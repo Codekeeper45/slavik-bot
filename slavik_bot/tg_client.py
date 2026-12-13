@@ -17,7 +17,8 @@ from typing import Any, Optional
 from collections import OrderedDict
 
 from PIL import Image, ImageOps
-from telethon import TelegramClient, events, utils as tl_utils
+from telethon import events, utils as tl_utils
+from .forum_delivery import ForumClient as TelegramClient
 from telethon.errors import (
     ChannelPrivateError,
     ChatWriteForbiddenError,
@@ -4415,7 +4416,7 @@ class SlavikUserbot:
         except Exception as exc:
             log.debug("visual focus unavailable: %s", exc)
         from .turn_context import speaker_context
-        speaker_note = speaker_context(recent, sender_id, msg_id, thread_id)
+        speaker_note = speaker_context(recent, sender_id, msg_id, thread_id, reply_to_id)
         visual_note = "\n".join(filter(None, (speaker_note, visual_note)))
         if visual_note:
             skill_block += "\n\n" + visual_note
@@ -5891,8 +5892,11 @@ class SlavikUserbot:
                 st["ok"] = False
                 _failed_steps.append(st)
                 tool_errors_count += 1
-        if tctx.target and sent_receipts:
-            evidence = await audit_receipts(self.client, chat_id, [r["msg_id"] for r in sent_receipts], tctx.target)
+        if sent_receipts and (tctx.target or int(delivery_thread or 0) > 1):
+            # A deleted parent may legitimately fall back to its topic root.
+            target = tctx.target or Target(int(delivery_thread), None)
+            evidence = await audit_receipts(self.client, chat_id, [r["msg_id"] for r in sent_receipts], target)
+            evidence["requested_reply"] = sent_receipts[0].get("reply_to")
             trace_steps.append({"tool": "delivery_receipt", "step": len(trace_steps)+1, **evidence})
             if evidence["ok"] is False:
                 _failed_steps.append(trace_steps[-1])

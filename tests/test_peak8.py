@@ -122,6 +122,18 @@ async def test_peak8_wire():
         assert kw["reasoning_effort"] == "none" and not kw["allow_fallback"]
 
 
+def test_short_chat_guidance_reaches_both_models_without_editing_content():
+    hint = " ".join(["Собеседник объясняет разницу между X и Y."] * 5)
+    tail = sc.format_style_coach_tail_block(hint)
+    assert hint in tail
+    for prompt in (sc.DEFAULT_STYLE_COACH_PROMPT, tail):
+        assert sc.CHAT_RHYTHM in prompt
+        assert "это не просто X" in prompt and "ты не X" in prompt
+        assert "по существу и полностью" in prompt
+    assert sc.CHAT_RHYTHM not in sc.format_style_coach_post_tool_echo(hint)
+    assert sc.format_style_coach_tail_block("") == ""
+
+
 def test_historical_reactions_are_scoped_and_before_trigger():
     with sqlite3.connect(":memory:") as d:
         d.execute("create table messages(chat_id,msg_id,reactions_json)")
@@ -222,3 +234,14 @@ async def test_consult_keeps_route_and_chat_scope(tmp_path):
             )
     finally:
         await db.close()
+
+
+def test_interleaved_call_is_distinct_from_current_reply():
+    from slavik_bot.turn_context import speaker_context
+
+    recent = [dict(msg_id=mid, sender_id=sid, thread_id=tid)
+              for mid, sid, tid in [(18, 1, 5), (19, 2, 5), (20, 3, 5), (21, 3, 9)]]
+    text = speaker_context(recent, 2, 22, 5, reply_to_id=18)
+    assert "#22 отвечает на #18" in text and "от других участников: #20" in text
+    assert "#21" not in text and "тот же автор в этой теме: #19" in text
+    assert "#20" not in speaker_context(recent, 2, 22, 5)

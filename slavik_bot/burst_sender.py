@@ -15,6 +15,7 @@ from telethon.errors import FloodWaitError, RPCError
 from telethon.extensions import html as tl_html
 from telethon.tl.functions.messages import SendMessageRequest
 from telethon.tl.types import InputReplyToMessage
+from .forum_delivery import send_in_topic, topic_root
 from .telemetry import emit_event
 from .typos import maybe_inject_human_typo, sanitize_stray_foreign_tokens
 
@@ -840,7 +841,7 @@ class AntiBanSender:
                 msg_plain, entities = text, None
             reply_hdr = InputReplyToMessage(
                 reply_to_msg_id=int(reply_to),
-                top_msg_id=(int(thread_id) if int(thread_id or 0) > 0 else None),
+                top_msg_id=topic_root(thread_id, reply_to),
                 quote_text=quote_text,
                 quote_offset=quote_offset,
             )
@@ -854,8 +855,8 @@ class AntiBanSender:
             res = await self._send_with_flood_guard(lambda r=req: client(r), chat_id=chat_id)
             return _extract_sent_msg_id(res)
         msg = await self._send_with_flood_guard(
-            lambda c=text, rt=reply_to, pm=parse_mode, lp=link_preview: client.send_message(
-                chat_id, c, reply_to=rt, parse_mode=pm, link_preview=lp
+            lambda c=text, rt=reply_to, pm=parse_mode, lp=link_preview: send_in_topic(
+                client.send_message, chat_id, c, thread_id=thread_id, reply_to=rt, parse_mode=pm, link_preview=lp
             ),
             chat_id=chat_id,
         )
@@ -916,9 +917,9 @@ class AntiBanSender:
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
                     raw_chunk, reply_to, quote_lookup=quote_lookup
                 )
-                if q_target and msg_thread_map is not None and q_target != reply_to:
+                if q_target and q_target != reply_to and (msg_thread_map is not None or thread_id):
                     # An inline quote is never permission to switch forum topics.
-                    if msg_thread_map.get(q_target) != int(thread_id or 0):
+                    if (msg_thread_map or {}).get(q_target) != int(thread_id or 0):
                         q_target, q_text, q_offset = None, "", 0
                 chunk = sanitize_stray_foreign_tokens(chunk)
                 if not chunk:
@@ -1009,24 +1010,24 @@ class AntiBanSender:
                             # Quote rejected (e.g. edited/deleted target) -> fall back to plain reply or thread/no reply
                             try:
                                 mid = await self._send_one_text(
-                                    client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                    client, chat_id, chunk, thread_id=thread_id, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
                                 )
                             except RPCError as e2:
                                 if not thread_id and _is_reply_error(e2):
                                     actual_rt = fallback_rt if fallback_rt != r_to else None
                                     mid = await self._send_one_text(
-                                        client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                        client, chat_id, chunk, thread_id=thread_id, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
                                     )
                                 else:
                                     raise
                         elif r_to and not thread_id and _is_reply_error(e):
                             actual_rt = fallback_rt if fallback_rt != r_to else None
                             mid = await self._send_one_text(
-                                client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                client, chat_id, chunk, thread_id=thread_id, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
                             )
                         elif eff_pm and "ENTIT" in str(e).upper():
                             mid = await self._send_one_text(
-                                client, chat_id, plain_chunk, reply_to=r_to, parse_mode=None, link_preview=False
+                                client, chat_id, plain_chunk, thread_id=thread_id, reply_to=r_to, parse_mode=None, link_preview=False
                             )
                         else:
                             raise
@@ -1135,7 +1136,7 @@ class AntiBanSender:
                     kw["force_document"] = True
                 if spoiler:
                     kw["spoiler"] = True
-                return await client.send_file(chat_id, file_obj, **kw)
+                return await send_in_topic(client.send_file, chat_id, file_obj, thread_id=thread_id, **kw)
             return _do
 
         if int(chat_id) in self._virtual_dm_inbox:
@@ -1243,8 +1244,8 @@ class AntiBanSender:
                             fo.seek(0)
                         except Exception:
                             pass
-                return await client.send_file(
-                    chat_id, file_objs, caption=caption, reply_to=rt, parse_mode=cap_pm,
+                return await send_in_topic(
+                    client.send_file, chat_id, file_objs, thread_id=thread_id, caption=caption, reply_to=rt, parse_mode=cap_pm,
                 )
             return _do
 

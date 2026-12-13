@@ -26,6 +26,8 @@ from typing import Any, Optional, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .forum_delivery import topic_root
+
 log = logging.getLogger("slavik.sticker_gif")
 
 # Per-chat short-term anti-repeat ring buffer of recently sent sticker/GIF doc_ids
@@ -1358,7 +1360,7 @@ async def send_gif_from_tool(
         rep_obj = (
             InputReplyToMessage(
                 reply_to_msg_id=eff_rt,
-                top_msg_id=(int(c.delivery_topic) if int(c.delivery_topic or 0) > 0 else None),
+                top_msg_id=topic_root(c.delivery_topic, eff_rt),
             )
             if eff_rt > 0
             else None

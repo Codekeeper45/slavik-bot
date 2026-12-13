@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T17:51:33.161Z
+    at: 2026-12-13T18:09:55.849Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -21,6 +21,10 @@ sources:
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
+  - id: openwiki-source-5bee1ba0f0dcc9b898593168
+    resource: repo://slavik_bot/forum_delivery.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
@@ -43,9 +47,11 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
+  - id: openwiki-source-299b8dc67fe754676c3813d6
+    resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-13T17:51:33.161Z" }
+generated: { by: "codex", at: "2026-12-13T18:09:55.849Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -91,6 +97,14 @@ GLM видит реплики, частоту повторов и до трёх 
 
 Обёртка `execute` передаёт аргументы в `execute_detailed`. Ключ кэша и тип операции определяются при обработке результата вызова через `execute_outcome`.
 
+## Доставка при удалении сообщения
+
+Для ответа внутри темы Славик передаёт Telegram и номер сообщения, и номер темы через `top_msg_id`. Если собеседник успел удалить сообщение, Telegram может опубликовать ответ в той же теме. В общем разделе и при отправке прямо в корень дополнительное поле отсутствует. При повторной попытке без цитаты тема сохраняется.
+
+После обычного текстового ответа в отдельную тему бот сверяет отправленные сообщения с Telegram. Квитанция хранит целевую тему отдельно от фактической. Если прочитать сообщение не удалось, фактическая тема и результат проверки остаются неизвестными. При расхождении история получает фактическую тему. Повторной публикации при проверке нет.
+
+Если между сообщением и ответом на него вклинились другие участники, обе модели получают номера их реплик отдельно от сообщений текущего автора.
+
 ## Факты для реплики
 
 Участие в разговоре и выбор шутки остаются за моделями. Terra и GLM получают ссылки на предыдущие сообщения того же автора в теме, а при наличии совпадений и [локальные визуальные наблюдения](visual-refs-art-and-safety.md). Ассоциации могут связать несколько фактов. Использовать их в каждой реплике не требуется.
@@ -125,7 +139,7 @@ sequenceDiagram
     end
     BOT->>BOT: Grounding retry + [SILENT] (read-only vs mutating) + 4-слойная валидация #msg_id + text_integrity
     BOT->>SEND: send_burst(..., already_typed_ms=gen_ms, HTML + tg://user?id=) [sender_pacing_ms]
-    BOT->>BOT: Сверить квитанции явного адреса
+    BOT->>BOT: Сверить явный адрес и тему ответа
     BOT->>OBS: evaluate_turn_anomalies() + save_turn_trace(phases_json)
     Note over BOT: _idle_sleep_scheduler() запускает Daily Sleep Cycle только при 0 активных ходов ≥90с
 ```

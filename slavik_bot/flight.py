@@ -397,11 +397,21 @@ async def save_receipts(con, cid, tid, ids, steps):
             proof = step.get("receipt") or (step if step.get("tool") == "delivery_receipt" else {})
             if isinstance(proof, dict) and mid in (proof.get("sent_ids") or []):
                 check = proof
-        topic = next((a.get("topic") for a in check.get("actual", []) if a.get("id") == mid), None)
+        observed = next((a for a in check.get("actual", [])
+                         if a.get("id") == mid and a.get("chat") == cid), {})
+        topic = observed.get("topic")
+        if topic is not None:
+            reply = observed.get("reply")
+            await con.execute(
+                """UPDATE messages SET thread_id=?,reply_to_msg_id=?
+                   WHERE chat_id=? AND msg_id=? AND is_bot=1""",
+                (topic, None if reply == topic else reply, cid, mid),
+            )
+        # A failed readback must not masquerade as the intended destination.
         await con.execute(
             """INSERT OR IGNORE INTO delivery_receipts VALUES(?,?,?,
-            coalesce(?,(SELECT thread_id FROM messages WHERE chat_id=? AND msg_id=?)),?,?,?)""",
-            (cid, mid, tid, topic, cid, mid, check.get("expected_topic"), check.get("ok"), time.time()),
+            CASE WHEN ? THEN ? ELSE (SELECT thread_id FROM messages WHERE chat_id=? AND msg_id=?) END,?,?,?)""",
+            (cid, mid, tid, bool(check), topic, cid, mid, check.get("expected_topic"), check.get("ok"), time.time()),
         )
         await con.execute(
             """UPDATE chat_feedback SET turn_id=? WHERE turn_id='' AND chat_id=? AND bot_msg_id=?""",

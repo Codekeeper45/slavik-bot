@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from ..forum_delivery import send_in_topic
+
 import asyncio
 import csv
 import inspect
@@ -1266,7 +1268,8 @@ async def exec_telegram_poll(
     reply_target = getattr(ctx, "delivery_reply", ctx.msg_id) or getattr(ctx, "delivery_topic", ctx.thread_id) or None
     sent = await ctx.sender.run_action_safe(
         ctx.chat_id,
-        lambda: ctx.client.send_file(ctx.chat_id, media_poll, reply_to=reply_target),
+        lambda: send_in_topic(ctx.client.send_file, ctx.chat_id, media_poll,
+                              thread_id=getattr(ctx, "delivery_topic", ctx.thread_id), reply_to=reply_target),
     )
     mid = int(getattr(sent, "id", 0) or 0)
     if mid:
@@ -1321,7 +1324,8 @@ async def exec_send_dice(ctx: Any, *, emoji: str = "🎲", record_fn: Any = None
     reply_target = getattr(ctx, "delivery_reply", ctx.msg_id) or getattr(ctx, "delivery_topic", ctx.thread_id) or None
     sent = await ctx.sender.run_action_safe(
         ctx.chat_id,
-        lambda: ctx.client.send_file(ctx.chat_id, InputMediaDice(emoticon=em), reply_to=reply_target),
+        lambda: send_in_topic(ctx.client.send_file, ctx.chat_id, InputMediaDice(emoticon=em),
+                              thread_id=getattr(ctx, "delivery_topic", ctx.thread_id), reply_to=reply_target),
     )
     mid = int(getattr(sent, "id", 0) or 0)
     val = getattr(getattr(sent, "media", None), "value", None)

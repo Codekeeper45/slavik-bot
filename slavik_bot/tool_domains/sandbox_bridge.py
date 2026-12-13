@@ -4,6 +4,7 @@ import tempfile
 
 from ._shared import *  # noqa: F401,F403
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+from ..forum_delivery import send_in_topic
 from ..media_gate import sniff_media_kind
 from ..netguard import assert_public_url
 from ..stream_moments import MAX_DURATION_SEC, NON_OWNER_MAX_DURATION_SEC
@@ -1398,7 +1399,8 @@ class SandboxBridgeMixin:
             expl = str(args.get("explanation") or "").strip()[:200] or None
             media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl, solution_entities=([] if expl else None))
             _rt_poll = (c.delivery_reply if c.target else None) or c.delivery_topic or c.delivery_reply
-            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=_rt_poll))
+            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: send_in_topic(
+                c.client.send_file, c.chat_id, media_poll, thread_id=c.delivery_topic, reply_to=_rt_poll))
             sent_id = sent_msg.id if sent_msg else None
             if sent_msg is not None and getattr(c, "db", None) is not None and hasattr(c.db, "upsert_chat_poll"):
                 try:
@@ -1463,7 +1465,8 @@ class SandboxBridgeMixin:
             em = resolve_dice_emoji(str(args.get("emoji") or "🎲"))
             self._consume_media_send()
             _rt = c.delivery_reply or (int(c.delivery_topic) if getattr(c, "delivery_topic", 0) else None)
-            sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=_rt))
+            sent = await c.sender.run_action_safe(c.chat_id, lambda: send_in_topic(
+                c.client.send_file, c.chat_id, InputMediaDice(emoticon=em), thread_id=c.delivery_topic, reply_to=_rt))
             val = getattr(getattr(sent, "media", None), "value", None)
             sent_id = sent.id if sent else None
             desc = format_dice_desc(em, val)
