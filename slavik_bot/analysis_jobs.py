@@ -106,6 +106,22 @@ async def ranking(db, jid, offset=0):
     )
 
 
+async def pending_brief(db, cid, actor):
+    if not getattr(db, "conn", None):
+        return ""
+    jobs = await rows(db, """SELECT j.id,j.stage,j.spec,
+        (SELECT count(*) FROM analysis_rows WHERE job_id=j.id) AS collected
+        FROM analysis_jobs j WHERE chat_id=? AND actor=? AND stage NOT IN ('done','cancelled')
+        ORDER BY updated DESC LIMIT 5""", cid, actor)
+    lines = []
+    for job in jobs:
+        spec = json.loads(job["spec"])
+        lines.append(f'#{job["id"]} {job["stage"]}, собрано {job["collected"]}, '
+                     f'запрошено {spec["limit"] or "за период"}, тема результата {spec["destination"] or 1}, '
+                     f'текст запроса {dump(spec["task"][:180])}')
+    return "\n".join(lines)
+
+
 async def command(c, args):
     if not c.jobs_enabled or c.trigger_kind != "direct":
         raise PermissionError("Нужен прямой запрос в действующем чате")
@@ -169,14 +185,16 @@ async def command(c, args):
             ok = await write(
                 db,
                 """UPDATE analysis_jobs SET stage='cancelled' WHERE id=?
-                AND stage IN ('collect','map','reduce','deliver')""",
+                AND stage IN ('collect','map','reduce','deliver','blocked')""",
                 jid,
             )
         else:
             ok = await write(
                 db,
-                """UPDATE analysis_jobs SET wake=0,attempts=0,error=''
-                WHERE id=? AND stage IN ('collect','map','reduce','deliver') AND wake>0""",
+                """UPDATE analysis_jobs SET wake=0,attempts=0,error='',
+                stage=CASE WHEN stage='blocked' THEN error ELSE stage END
+                WHERE id=? AND ((stage IN ('collect','map','reduce','deliver') AND wake>0)
+                OR (stage='blocked' AND error IN ('collect','map','reduce','deliver','verify')))""",
                 jid,
             )
         if not ok:
@@ -506,6 +524,13 @@ async def tick(bot):
             ]
             await step(bot, job, spec)
     except Exception as exc:
+        if isinstance(exc, PermissionError) or (job["stage"] == "deliver" and isinstance(exc, ValueError)):
+            # Preserve the original stage for explicit resume. Never resume an uncertain send.
+            await write(bot.db, """UPDATE analysis_jobs SET error=CASE WHEN stage='sending'
+                THEN 'delivery_unknown' ELSE stage END,
+                stage=CASE WHEN stage='sending' THEN 'uncertain' ELSE 'blocked' END
+                WHERE id=? AND stage IN (?, 'sending')""", job["id"], job["stage"])
+            return True
         response = getattr(exc, "response", None)
         retry = getattr(response, "headers", {}).get("retry-after", "")
         delay = max(

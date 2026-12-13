@@ -2162,6 +2162,9 @@ class ArtPipeline:
             if not sent_id:
                 raise RuntimeError("Telegram не вернул ID отправленного арта")
             job.delivered = True
+            from .turn_context import Target, audit_receipts
+            receipt = await audit_receipts(client, job.chat_id, [int(sent_id)],
+                                           Target(int(thread_id or 0), reply_to_msg_id or None))
             if sent_id:
                 try:
                     await self.db.save_art_generation(
@@ -2261,11 +2264,12 @@ class ArtPipeline:
                 chat_id=job.chat_id,
                 user_id=job.user_id,
                 msg_id=int(reply_to_msg_id or 0),
-                ok=True,
+                ok=receipt["ok"] is not False,
                 ms=art_ms,
                 echo_info=False,
                 data={
                     "job_id": job.job_id,
+                    "receipt": receipt,
                     "model": img_model,
                     "refs_count": job.refs_count,
                     "qa_verdict": job.qa_verdict or "off",

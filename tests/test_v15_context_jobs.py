@@ -403,3 +403,41 @@ async def test_stopped_page_cannot_advance_snapshot(ctx):
     state = json.loads(await jobs.command(ctx, dict(action="status", job_id=job["id"])))
     assert state["stage"] == "map" and state["processed"] == 0 and state["wake"] > 0
     assert not await jobs.rows(ctx.db, "SELECT * FROM analysis_notes")
+
+
+async def test_v15_voice_and_abstention(ctx):
+    from slavik_bot import voice_lab as voices
+    from slavik_bot.style_coach import generate_style_coach_hint
+    from slavik_bot.persona import build_static_system_prompt, SLAVIK_DEEP_PROMPT
+    await ctx.db.set_setting("voice_profile", "new")
+    active = voices.generation_profile(await voices.voice_profile(ctx.db, ctx.chat_id))
+    assert active == "dec8_plus"
+    assert voices.generation_profile("v14") == "new"
+    prompt = build_static_system_prompt({"id": "slavik", "system_prompt": SLAVIK_DEEP_PROMPT},
+                                        {}, [], voice_profile=active)
+    assert voices.PLUS_VOICE in prompt and "длинного тире" in prompt
+    llm = NS(chat_complete=AsyncMock(return_value={"content": "[PASS]"}))
+    hint = await generate_style_coach_hint(llm, chat_id=-55, chat_title="Тест", sender_name="Вася",
+        trigger_text="Спасибо", recent_msgs=[], plus=True, custom_prompt=voices.plus_coach_prompt())
+    assert hint["abstained"] and hint["ok"] and not hint["hint"] and not hint["error"]
+    assert "2 коротких захода" not in llm.chat_complete.call_args.kwargs["messages"][1]["content"]
+
+
+async def test_analysis_blocked_rechecks_and_private_brief(ctx):
+    j = json.loads(await jobs.command(ctx, {"action": "start", "limit": 12}))
+    assert "#1 " in await jobs.pending_brief(ctx.db, -55, 77)
+    assert not await jobs.pending_brief(ctx.db, -55, 78)
+    await jobs.write(ctx.db, "UPDATE chats SET enabled=0")
+    assert await jobs.tick(NS(db=ctx.db))
+    assert not await jobs.tick(NS(db=ctx.db))
+    assert json.loads(await jobs.command(ctx, {"action": "status"}))["stage"] == "blocked"
+    assert json.loads(await jobs.command(ctx, {"action": "resume","job_id": j["id"]}))["stage"] == "collect"
+
+
+async def test_quote_partial_is_not_a_success(monkeypatch):
+    from slavik_bot.tool_domains import primitives as pr
+    monkeypatch.setattr(pr, "_fetch_fx_rates", AsyncMock(return_value=({"KZT": 500}, "test")))
+    result = await pr.exec_live_quote(symbols=["USD/KZT","XAU/USD"])
+    assert result["partial"] and not result["ok"]
+    assert result["quotes"][0]["source"] == "test"
+    assert result["quotes"][1]["requested"] == "XAU/USD" and not result["quotes"][1]["ok"]

@@ -936,7 +936,18 @@ async def exec_live_quote(
                     return item
                 return {"symbol": f"{base}/{quote}", "ok": False, "error": f"Курс {base}/{quote} не найден"}
 
-            result["quotes"] = list(await asyncio.gather(*(_resolve_sym(s) for s in syms[:10])))
+            async def one(symbol):
+                try:
+                    quote = await _resolve_sym(symbol)
+                except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+                    quote = {"ok": False, "error": type(exc).__name__}
+                quote["requested"] = symbol
+                quote.setdefault("source", None)
+                return quote
+
+            result["quotes"] = list(await asyncio.gather(*(one(s) for s in syms[:10])))
+            for symbol in syms[10:]:
+                result["quotes"].append({"requested": symbol, "ok": False, "error": "max 10 symbols per call"})
 
         if weather_city and weather_city.strip():
             result["weather"] = await _fetch_weather(client, weather_city.strip())
@@ -957,6 +968,10 @@ async def exec_live_quote(
     finally:
         if own_client:
             await client.aclose()
+    parts = result.get("quotes", []) + [result[k] for k in ("weather", "time") if k in result]
+    success = sum(bool(part.get("ok")) for part in parts)
+    result["ok"] = bool(parts) and success == len(parts)
+    result["partial"] = 0 < success < len(parts)
     return result
 
 

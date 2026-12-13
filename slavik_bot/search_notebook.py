@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import weakref
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -243,13 +244,13 @@ CREATE TABLE IF NOT EXISTS search_findings (
 CREATE INDEX IF NOT EXISTS idx_search_findings_chat ON search_findings(chat_id, created_at DESC);
 """
 
-_TABLES_READY_DBS: set[int] = set()
+_TABLES_READY_DBS = weakref.WeakSet()
 
 
 async def ensure_search_tables(db: Any) -> None:
     if db is None or getattr(db, "conn", None) is None:
         return
-    db_id = id(db.conn)
+    db_id = db.conn
     if db_id in _TABLES_READY_DBS:
         return
     lock = getattr(db, "_write_lock", None)
@@ -635,7 +636,7 @@ async def resolve_chat_person(
         key=lambda x: (-x[0], x[1]),
     )
     match = None
-    if ranked and ranked[0][0] >= min_score:
+    if ranked and ranked[0][0] >= min_score and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
         sc0, uid0, dn0, un0, _ = ranked[0]
         match = (uid0, dn0, un0, sc0)
         # If query looks like a meaningful nickname/spelling different from display_name, learn the alias!

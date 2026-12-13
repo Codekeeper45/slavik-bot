@@ -118,14 +118,14 @@ def network(settings, calls, voice=None):
             if response.status_code in (429, 503):
                 delay = response.headers.get("retry-after", "")
                 cooldown = int(delay) + 30 if delay.isdigit() else 600
-                with (OUT / "pause-lock").open("a") as lock:
+                with (ROOT / "pause-lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     previous = (
-                        int((OUT / "pause").read_text())
-                        if (OUT / "pause").exists()
+                        int((ROOT / "pause").read_text())
+                        if (ROOT / "pause").exists()
                         else 0
                     )
-                    write(OUT / "pause", max(previous, int(time.time() + cooldown)))
+                    write(ROOT / "pause", max(previous, int(time.time() + cooldown)))
             return response
         finally:
             permit.reset(token)
@@ -206,8 +206,8 @@ async def run(settings, args):
                 continue
             if dest.exists():
                 continue
-            while (OUT / "pause").exists() and not (OUT / "stop").exists():
-                delay = int((OUT / "pause").read_text() or "0") - time.time()
+            while (ROOT / "pause").exists() and not (OUT / "stop").exists():
+                delay = int((ROOT / "pause").read_text() or "0") - time.time()
                 if delay <= 0:
                     break
                 await asyncio.sleep(min(delay, 60))
@@ -221,6 +221,12 @@ async def run(settings, args):
                 shutil.copyfile(SEED / "base.db", path)
                 with sqlite3.connect(path) as db:
                     cut_history(db, case)
+                    if args.profile:
+                        case["angle_only"] = args.profile == "angle"
+                        profile = "dec8_plus" if case["angle_only"] else args.profile
+                        db.execute("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES (?,?,?)",
+                                   (f"voice_profile_{case['chat_id']}", {"new":"v14", "dec8_plus":"new"}.get(profile, profile), case["origin_ts"]))
+                        db.commit()
                 db.close()
                 set_clock(case["origin_ts"])
                 branch = types.SimpleNamespace(
@@ -252,6 +258,9 @@ async def run(settings, args):
                 # Success means the run produced a recorded decision. Never infer task quality from this.
                 failed = bool(
                     result["execution_error"]
+                    or (args.profile and result["records"] and (
+                        result["voice_trace"].get("profile") != profile
+                        or result["voice_trace"].get("director_ok") is False))
                     or any(r["error"] for r in result["records"])
                     or not (result["records"] or result["gate_decisions"] == [False])
                     or not any(s == 200 for _, s in calls)
@@ -267,14 +276,14 @@ async def run(settings, args):
                     flush=True,
                 )
                 if failed:
-                    write(ROOT / "retry" / (key + ".json"), result)
+                    write(OUT / "retry" / (key + ".json"), result)
                     failures += 1
                     if failures >= 3:
                         raise RuntimeError("three consecutive invalid cases")
                 else:
                     failures = 0
                     write(dest, result)
-                    (ROOT / "retry" / (key + ".json")).unlink(missing_ok=True)
+                    (OUT / "retry" / (key + ".json")).unlink(missing_ok=True)
             if args.once:
                 return
 
@@ -287,6 +296,7 @@ if __name__ == "__main__":
     ap.add_argument("--start", default="2026-12-10")
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
+    ap.add_argument("--profile", choices=("new","dec8","dec8_plus","angle"))
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
     if (
@@ -312,8 +322,10 @@ if __name__ == "__main__":
         web_panel_token="",
         cliproxy_management_password="",
     )
+    if args.profile:
+        OUT = ROOT / args.profile
     OUT.mkdir(exist_ok=True)
-    (ROOT / "retry").mkdir(exist_ok=True)
+    (OUT / "retry").mkdir(exist_ok=True)
     logging.disable(logging.WARNING)
     if args.init:
         init(settings, args.start, args.days, no_examples=args.no_examples)
