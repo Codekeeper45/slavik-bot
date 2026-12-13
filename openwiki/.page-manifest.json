@@ -30,11 +30,11 @@
       "completedRunId": "6f9b8ac5-8391-4a1e-8202-d4f4b0f33129"
     },
     "/openwiki/mechanisms/memory-3-and-graph.md": {
+      "gitHead": "984a0c4e790fcd575bd656c28aa36ffb61e710d9",
+      "sourceFingerprint": "sha256:302d9e6c3df1cac46af24a8b7ff8de1d42d645d306e3d869e03dfc06de45fa0f",
       "pageVersion": "sha256:2c528e8a1d21321178fe172a9768d36b36ab97ae3781b908bc0789a5ecc06c9d",
       "completedBy": "codex",
-      "completedRunId": "25a29268-281d-439b-b14d-2c224d764843",
-      "gitHead": "984a0c4e790fcd575bd656c28aa36ffb61e710d9",
-      "sourceFingerprint": "sha256:302d9e6c3df1cac46af24a8b7ff8de1d42d645d306e3d869e03dfc06de45fa0f"
+      "completedRunId": "25a29268-281d-439b-b14d-2c224d764843"
     },
     "/openwiki/mechanisms/observability-exams-and-ai-reviewer.md": {
       "gitHead": "fcf74206757461a79bf1927dda8d5ddd27bd6412",
@@ -51,11 +51,11 @@
       "completedRunId": "940c0821-f6b3-464a-a3de-ad499cc5e92b"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
-      "pageVersion": "sha256:bc7de0ef116b43e0a1c3126136afb20d018f22ff631ac819a06769c765ce9f2d",
+      "pageVersion": "sha256:ceb7e217fc1d0e9bb7df83a1135e1004231c731c1e376ca3292a28ede7eb1cb5",
       "completedBy": "codex",
-      "completedRunId": "25a29268-281d-439b-b14d-2c224d764843",
-      "gitHead": "984a0c4e790fcd575bd656c28aa36ffb61e710d9",
-      "sourceFingerprint": "sha256:302d9e6c3df1cac46af24a8b7ff8de1d42d645d306e3d869e03dfc06de45fa0f"
+      "completedRunId": "3311c658-45e2-4ffb-a35b-a7784e278f1d",
+      "gitHead": "f55cb46dc743b98b4ea207c5dc44627b8cd33c81",
+      "sourceFingerprint": "sha256:5cd88441b71c4eb27d90b2cab31a591c30e26d4335660202491c0acab56b746b"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
       "gitHead": "fcf74206757461a79bf1927dda8d5ddd27bd6412",
@@ -65,11 +65,11 @@
       "completedRunId": "50b193a8-7385-4c58-b705-d75ae894b0e5"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
+      "gitHead": "984a0c4e790fcd575bd656c28aa36ffb61e710d9",
+      "sourceFingerprint": "sha256:302d9e6c3df1cac46af24a8b7ff8de1d42d645d306e3d869e03dfc06de45fa0f",
       "pageVersion": "sha256:aa513900dff2ed0d8272e3a0d9a9fc666f4efa74fe62fb9f7351fb1d4ce79fdc",
       "completedBy": "codex",
-      "completedRunId": "25a29268-281d-439b-b14d-2c224d764843",
-      "gitHead": "984a0c4e790fcd575bd656c28aa36ffb61e710d9",
-      "sourceFingerprint": "sha256:302d9e6c3df1cac46af24a8b7ff8de1d42d645d306e3d869e03dfc06de45fa0f"
+      "completedRunId": "25a29268-281d-439b-b14d-2c224d764843"
     },
     "/openwiki/product/overview-and-scenarios.md": {
       "gitHead": "fcf74206757461a79bf1927dda8d5ddd27bd6412",
