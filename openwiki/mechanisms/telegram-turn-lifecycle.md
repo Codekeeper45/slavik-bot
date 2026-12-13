@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Жизненный цикл хода в Telegram"
-description: "Уровень 3: сквозной путь сообщения в Slavik Bot v12.0 — наблюдение ассоциаций, триггеры Decision-1, последовательный пайплайн System 1 + Associations → StyleCoach, умная маршрутизация видеомонтажа, тул-луп (MAX_TURN_WALL_SEC=900s, video_director=600s, python_repl=420s), антибан-доставка burst_sender, отложенная доставка медиа media_outbox.py, graceful SIGTERM и исправленный restart_guard.py."
+description: "Как Славик v15 собирает контекст, принимает решение об участии, советуется с GLM, выбирает инструменты и проверяет отправку в нужную тему. Восстановление долгих заданий после сбоя."
 tags:
   - telegram
   - turn-lifecycle
@@ -13,54 +13,63 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-13T04:50:31.559Z
 sources:
-  - id: openwiki-source-f8b29e48a94c1298bd0aa689
-    resource: repo://scripts/restart_guard.py
+  - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
+    resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
-  - id: openwiki-source-095018c3bda77bd4f0025530
-    resource: repo://slavik_bot/clocktower/tg_bridge.py
-  - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
-    resource: repo://slavik_bot/commands.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
-  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
-    resource: repo://slavik_bot/db.py
-  - id: openwiki-source-1e363b4b117e01c310d34333
-    resource: repo://slavik_bot/harness.py
-  - id: openwiki-source-a75c95ae33635ca874d0c631
-    resource: repo://slavik_bot/living_engine.py
-  - id: openwiki-source-0b68bf9afe47fbec950a92df
-    resource: repo://slavik_bot/llm.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
-  - id: openwiki-source-720aef2e1b56d594ea969112
-    resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
-  - id: openwiki-source-aff942a1f1a815aa6626d740
-    resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-  - id: openwiki-source-8a5a386f99608b5444bca4d8
-    resource: repo://slavik_bot/typos.py
+  - id: openwiki-source-434bc46948d6f4594d3788f7
+    resource: repo://slavik_bot/turn_context.py
+  - id: openwiki-source-67848d5679d2d1c0587f8e97
+    resource: repo://slavik_bot/voice_lab.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+generated: { by: "codex", at: "2026-12-13T04:50:31.559Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
 
-> **Аналогия:** живой разговор за большим столом на гоночном пит-стопе: чтение памяти идёт по lock-free RO каналу, лёгкие реплики не тратят лишнее время на глубокое «размышление», песочница уже прогрета в фоне, сон памяти ждёт паузы в чатах, а печать ответа не делает лишний сон «печатает...», если бот уже думал дольше 0.8с. При этом в `v10.3` закрыты все обходы игнор-листа, налажено различение ручных сообщений Owner с аккаунта бота и добавлены нативные Telegram-упоминания людей без `@username`.
+Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
 
----
+## Что изменилось в v15
 
-## Сквозная диаграмма одного хода (`v10.3`)
+**Голос.** Настройка `voice_profile=new` выбирает декабрьскую основу с профилем генерации `dec8_plus`. Сохраняется приоритет индивидуальной настройки чата. `dec8` даёт декабрьский эталон, значение `v14` возвращает прежнего режиссёра на следующем ходе. Код команды владельца не менялся.
+
+Из окна диалога GLM видит сообщения Славика среди реплик людей. Дополнительные списки собственных ответов и примеров из `voice_wins` в этот вариант не передаются. Коуч может предложить два разных захода или вернуть `[PASS]`. Terra видит совет при его наличии и сама выбирает ход. Телеметрия `style_coach` различает профиль, успешное воздержание и ошибку вызова.
+
+**Контекст.** Воспоминания для коуча ограничены источниками, доступными Terra. Уточнения и правки того же автора поступают в рабочий контекст через `TurnUpdates`. Для адресации служит `delivery_target`. Он меняет адрес последующих публикаций в текущем чате, сохраняя исходную тему поиска. В квитанции `ok=null` означает отсутствие подтверждения. Проверка не повторяет отправку.
+
+**Долгий разбор.** При прямом обращении модели доступен `analysis_job`. У задания есть автор, чат, границы выборки и адрес результата. Снимок, промежуточные заметки и отметки об удалении сохраняются в SQLite вместе с очередью. Фоновый обработчик запускается после авторизации Telegram. Ограничение провайдера откладывает следующую попытку на том же маршруте.
+
+```mermaid
+flowchart LR
+  A[Запрос] --> B[Снимок истории]
+  B --> C[Разбор порциями]
+  C --> D[Сводка]
+  D --> E[Проверка прав и адреса]
+  E --> F[Отправка]
+  F --> G[Проверка ID в Telegram]
+  G --> H[Готово или проверка адреса]
+  F --> I[Неизвестный исход при сбое]
+  E --> J[Приостановлено]
+```
+
+При `blocked` требуется устранить причину и вызвать `resume`. Сбой в `sending` переводит задание в `uncertain`. Перед любым повтором нужно сверить фактические публикации и расход квоты. Остановленная или незавершённая задача остаётся видимой в `status`.
+
+## Сквозная диаграмма одного хода
 
 ```mermaid
 sequenceDiagram
@@ -80,6 +89,7 @@ sequenceDiagram
     BOT->>Q: _user_inflight + check_and_consume('msg')
     BOT->>BOT: _chat_lock(chat_id) + telemetry_scope(turn_id) [pre_turn_db_ms]
     BOT->>MEM: resolve_sliding_window() + lock-free RO recall_system1() [recall_ms]
+    BOT->>BOT: Подготовить совет GLM с учётом памяти и ветки
     BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, dyn_ctx)
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=900s (video_director=600s, python_repl=420s)
         BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
@@ -89,6 +99,7 @@ sequenceDiagram
     end
     BOT->>BOT: Grounding retry + [SILENT] (read-only vs mutating) + 4-слойная валидация #msg_id + text_integrity
     BOT->>SEND: send_burst(..., already_typed_ms=gen_ms, HTML + tg://user?id=) [sender_pacing_ms]
+    BOT->>BOT: Сверить квитанции явного адреса
     BOT->>OBS: evaluate_turn_anomalies() + save_turn_trace(phases_json)
     Note over BOT: _idle_sleep_scheduler() запускает Daily Sleep Cycle только при 0 активных ходов ≥90с
 ```
