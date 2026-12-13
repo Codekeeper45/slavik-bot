@@ -443,6 +443,9 @@ def _extract_reasoning_text(msg: dict[str, Any]) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
+CUSTOM_PREFIX = "custom/"   # models of the OpenAI-compatible provider set in the panel or .env
+
+
 class LLMClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -455,6 +458,15 @@ class LLMClient:
         self._audio_proxy_cooldown_until: float = 0.0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._usage_cb: Optional[Any] = None
+        self.configure_custom_provider()
+
+    def configure_custom_provider(self, base_url: str = "", api_key: str = "", models: str = "") -> None:
+        """The OpenAI-compatible provider: panel values (SQLite) first, then .env. Specs `custom/<model>` go there."""
+        st = self.settings
+        self.custom_base_url = str(base_url or getattr(st, "custom_llm_base_url", "") or "").strip().rstrip("/")
+        self.custom_api_key = str(api_key or getattr(st, "custom_llm_api_key", "") or "").strip()
+        raw = str(models or getattr(st, "custom_llm_models", "") or "")
+        self.custom_models = list(dict.fromkeys(m.strip() for m in raw.replace("\n", ",").split(",") if m.strip()))
 
     @staticmethod
     def _cooldown_key(mdl_spec: str) -> str:
@@ -583,7 +595,15 @@ class LLMClient:
             h["Authorization"] = f"Bearer {self.settings.openrouter_api_key}"
         return h
 
+    def _custom_headers(self) -> dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if self.custom_api_key:
+            h["Authorization"] = f"Bearer {self.custom_api_key}"
+        return h
+
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
+        if model_spec.startswith(CUSTOM_PREFIX) and self.custom_base_url:
+            return (self.custom_base_url, self._custom_headers(), model_spec[len(CUSTOM_PREFIX):])
         if model_spec.startswith("openrouter/") and self.settings.openrouter_api_key:
             return (
                 self.settings.openrouter_base_url,
@@ -1146,6 +1166,17 @@ class LLMClient:
 
     async def list_models(self) -> list[str]:
         found: list[str] = []
+        custom: list[str] = []
+        # 0. The OpenAI-compatible provider from the panel / .env: its /models plus the names listed by hand
+        if self.custom_base_url:
+            names = list(self.custom_models)
+            try:
+                r = await self._http.get(f"{self.custom_base_url}/models", headers=self._custom_headers(), timeout=10.0)
+                r.raise_for_status()
+                names += [str(m["id"]) for m in (r.json().get("data") or []) if isinstance(m, dict) and m.get("id")]
+            except Exception as e:
+                log.warning("custom provider list_models failed: %s", e)
+            custom = [CUSTOM_PREFIX + n for n in dict.fromkeys(names)]
         # 1. OpenCode Go models
         if self.settings.opencode_go_api_key:
             try:
@@ -1177,11 +1208,11 @@ class LLMClient:
             log.warning("cliproxy list_models failed: %s", e)
 
         if not found:
-            return list(FALLBACK_CHAT_MODELS) + [self.settings.default_image_model]
+            return custom + list(FALLBACK_CHAT_MODELS) + [self.settings.default_image_model]
         # Preserve OpenCode Go models at the top for convenience
         og = sorted({x for x in found if x.startswith("opencode-go/")})
         cp = sorted({x for x in found if not x.startswith("opencode-go/")})
-        return og + cp
+        return custom + og + cp
 
     async def chat_complete(
         self,
@@ -1215,7 +1246,7 @@ class LLMClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
-            if session_key and not mdl_spec.startswith(("opencode-go/", "openrouter/")):
+            if session_key and not mdl_spec.startswith(("opencode-go/", "openrouter/", CUSTOM_PREFIX)):
                 # v9.6 KV-Cache affinity for OpenAI-compatible CliProxy pools (safe 400-retry strips if unsupported)
                 _sk_id = _cliproxy_session_id(session_key)
                 payload["prompt_cache_key"] = _sk_id

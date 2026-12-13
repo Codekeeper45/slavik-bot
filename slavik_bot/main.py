@@ -97,6 +97,11 @@ async def run() -> None:
     maint: asyncio.Task | None = None
     try:
         llm = LLMClient(settings)
+        llm.configure_custom_provider(
+            await db.get_setting("custom_llm_base_url", ""),
+            await db.get_setting("custom_llm_api_key", ""),
+            await db.get_setting("custom_llm_models", ""),
+        )
         bot = SlavikUserbot(settings, db, llm)
         await bot.start()
 

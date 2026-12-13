@@ -682,6 +682,13 @@
           </div>
 
           <div class="ax-grid-3" style="margin-top:14px">
+            <div class="ax-field"><label class="ax-label" for="setCustomLlmUrl">Свой провайдер: URL (OpenAI-совместимый)</label><input id="setCustomLlmUrl" class="ax-input" type="url" placeholder="https://api.example.com/v1" autocomplete="off"></div>
+            <div class="ax-field"><label class="ax-label" for="setCustomLlmKey">Свой провайдер: API-ключ</label><input id="setCustomLlmKey" class="ax-input" type="password" placeholder="не задан" autocomplete="new-password"></div>
+            <div class="ax-field"><label class="ax-label" for="setCustomLlmModels">Свой провайдер: модели (через запятую)</label><input id="setCustomLlmModels" class="ax-input" type="text" placeholder="если у провайдера нет /models" autocomplete="off"></div>
+          </div>
+          <p class="ax-surface-desc" style="margin-top:6px">Модели своего провайдера появятся в списках как <code>custom/имя</code>. Пустое поле ключа оставляет сохранённый ключ, «-» стирает его.</p>
+
+          <div class="ax-grid-3" style="margin-top:14px">
             <div class="ax-field"><label class="ax-label" for="setVisionModel">Зрение / Vision (глобал)</label><select id="setVisionModel" class="ax-select"></select></div>
             <div class="ax-field"><label class="ax-label" for="setDreamModel">Ночной Сон (dream_model)</label><select id="setDreamModel" class="ax-select"></select></div>
             <div class="ax-field"><label class="ax-label" for="setVideoDirectorModel">Видео-режиссёр (субагент)</label><select id="setVideoDirectorModel" class="ax-select"></select></div>
@@ -1430,6 +1437,7 @@ function modelOptionsHtml(cur = '', { kind = 'chat', emptyLabel = '' } = {}) {
     pushGroup('CLI Proxy', restCp);
   } else {
     const chatAll = MODELS.filter(m => !NON_CHAT_MODEL_RE.test(m));
+    pushGroup('Свой провайдер', chatAll.filter(m => m.startsWith('custom/')));
     pushGroup('OpenCode Go', chatAll.filter(m => m.startsWith('opencode-go/')));
     pushGroup('CLI Proxy', chatAll.filter(m => !m.startsWith('opencode-go/')));
   }
@@ -1981,6 +1989,13 @@ async function loadAll(notify = false) {
   GLOBAL_CFG = cfg;
   DEFAULT_CONTEXT_AI_CONDITION = st.default_context_ai_condition || '';
   DEFAULT_STYLE_COACH_PROMPT = st.default_style_coach_prompt || '';
+  const cust = st.custom_llm || {};
+  const cuUrl = document.getElementById('setCustomLlmUrl');
+  if (cuUrl) cuUrl.value = cust.base_url || '';
+  const cuKey = document.getElementById('setCustomLlmKey');
+  if (cuKey) { cuKey.value = ''; cuKey.placeholder = cust.key_set ? 'задан (оставь пустым, чтобы не менять)' : 'не задан'; }
+  const cuMod = document.getElementById('setCustomLlmModels');
+  if (cuMod) cuMod.value = cust.models || '';
   document.getElementById('setChatModel').innerHTML = modelOptionsHtml(cfg.chat_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   document.getElementById('setAuxModel').innerHTML = modelOptionsHtml(cfg.aux_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   document.getElementById('setImgModel').innerHTML = modelOptionsHtml(cfg.image_model || 'gpt-image-2.6', { kind: 'image' });
@@ -2865,6 +2880,9 @@ async function saveSettings() {
           style_coach_model: document.getElementById('setStyleCoachModel')?.value || 'opencode-go/glm-5.3-flash',
           style_coach_intensity: document.getElementById('setStyleCoachIntensity')?.value || 'sharp',
           style_coach_prompt: (document.getElementById('setStyleCoachPrompt')?.value || '').trim(),
+          custom_llm_base_url: (document.getElementById('setCustomLlmUrl')?.value || '').trim(),
+          custom_llm_api_key: (document.getElementById('setCustomLlmKey')?.value || '').trim(),
+          custom_llm_models: (document.getElementById('setCustomLlmModels')?.value || '').trim(),
         },
       }),
     });
