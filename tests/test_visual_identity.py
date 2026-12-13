@@ -151,3 +151,23 @@ async def test_uncertain_spelling_is_evidence_not_an_alias(ctx):
     assert "проверь имя" in vi.brief([hit])
     assert not await vi.sightings(ctx.db, -66, query="Тач Ачивата")
     assert len(await vi.cards(ctx.db, -55)) == 3
+
+
+@pytest.mark.parametrize("as_file", [False, True])
+async def test_first_reply_caches_source_before_vision(ctx, as_file):
+    from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto
+    from slavik_bot.tg_client import SlavikUserbot
+    bot = SlavikUserbot.__new__(SlavikUserbot)
+    bot.db, bot.llm, bot.me = ctx.db, ctx.llm, None
+    bot.client = NS(download_media=AsyncMock(return_value=b"png"))
+    bot.settings = NS(default_aux_model="test", default_audio_model="test")
+    media = (MessageMediaDocument(document=NS(mime_type="image/png", attributes=[]))
+             if as_file else MessageMediaPhoto())
+    msg = NS(id=27, media=media, raw_text="", date=None, sender_id=77,
+             get_sender=AsyncMock(return_value=NS(first_name="Ира")))
+    bot.llm.vision_describe.return_value = "Герой в короне\n" + vi.MARK + json.dumps(heroes[-1:])
+    await bot._cache_single_message(msg, -55, ctx.chat)
+    await bot._cache_single_message(msg, -55, ctx.chat)
+    assert bot.llm.vision_describe.await_count == 1
+    assert (await ctx.db.get_message_by_id(-55, 27))["media_desc"] == "Герой в короне"
+    assert (await vi.sightings(ctx.db, -55, query="Квен"))[0]["msg_id"] == 27

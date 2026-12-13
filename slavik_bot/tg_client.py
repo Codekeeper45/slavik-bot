@@ -2017,7 +2017,8 @@ class SlavikUserbot:
                     raw = await self.client.download_media(msg, file=bytes)
                     if raw:
                         return "картинка-файл", await visual_identity.describe(self, msg, chat,
-                            raw, mime_type=mime, model=vis_mdl, allow_nsfw=allow_nsfw
+                            raw, mime_type=mime, model=vis_mdl, allow_nsfw=allow_nsfw,
+                            prompt="Кратко опиши картинку, персонажей и видимый текст на русском.",
                         )
                 return label, cheap_desc
         except Exception as e:
@@ -3787,7 +3788,7 @@ class SlavikUserbot:
                                 sender_name=sender_name, sender_username=sender_username,
                                 reply_to_msg_id=ev_rt, text=ev_txt,
                                 media_type=m_type, media_desc=m_desc, is_bot=False,
-                                thread_id=thread_id,
+                                thread_id=thread_id, prune=False,
                             )
                             self._spawn_bg(
                                 self.vec_mem.index_single_message(
@@ -3865,9 +3866,11 @@ class SlavikUserbot:
         need_desc = describe_media and bool(msg.media) and self._is_placeholder_media_desc((cached or {}).get("media_desc") or "")
         if cached and not need_desc:
             return
-        rt, rd = ("", "")
-        if msg.media:
-            rt, rd = await self._describe_incoming_media(msg, chat) if need_desc else self._media_label(msg)
+        rt, rd = self._media_label(msg) if msg.media else ("", "")
+        # Vision verifies the original message in SQLite. Cache a missing source first.
+        describe_after_save = need_desc and commit and rt in ("фото", "картинка-файл", "стикер")
+        if need_desc and not describe_after_save:
+            rt, rd = await self._describe_incoming_media(msg, chat)
         r_sender = await msg.get_sender()
         rn = (
             f"{getattr(r_sender, 'first_name', '') or ''} {getattr(r_sender, 'last_name', '') or ''}".strip()
@@ -3882,9 +3885,13 @@ class SlavikUserbot:
             text=txt, media_type=rt, media_desc=rd,
             is_bot=bool(self.me and msg.sender_id == self.me.id),
             ts=msg.date.timestamp() if msg.date else None,
-            commit=commit,
+            commit=commit, prune=False,
             thread_id=self._extract_thread_id(msg),
         )
+        if describe_after_save:
+            _, desc = await self._describe_incoming_media(msg, chat)
+            if desc:
+                await self.db.update_message_media_desc(chat_id, msg.id, desc)
         if commit and getattr(msg, "reactions", None) and hasattr(self.db, "upsert_message_reactions"):
             try:
                 c_map: dict[str, int] = {}
