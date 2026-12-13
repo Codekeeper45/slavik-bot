@@ -160,7 +160,10 @@ async def test_7_open_loops_ttl() -> None:
                 salience=9, authority_tier=int(AuthorityTier.ADMIN_POLICY), authored_at=time.time() - 96 * 3600,
             )
             s1 = await eng.recall_system1(chat_id=cid, query="квантовым мандарином", sender_id=1)
-            assert any(o["id"] == r_fresh["id"] for o in s1.open_loops)
+            # A new but unrelated request no longer crowds out the older, relevant one.
+            assert all(o["id"] != r_fresh["id"] for o in s1.open_loops)
+            recent = await eng.recall_system1(chat_id=cid, query="график активности", sender_id=1)
+            assert any(o["id"] == r_fresh["id"] for o in recent.open_loops)
             assert any(f["id"] == r_stale["id"] for f in s1.facts_situations)
         finally:
             await db.close()

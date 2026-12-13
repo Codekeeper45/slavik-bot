@@ -258,7 +258,7 @@ def assemble_chat_messages(
         )
     stable_preamble = "\n\n".join(stable_preamble_parts)
 
-    clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
+    clean_trig = (trigger_text or "").strip()
     trig_tail = f": «{clean_trig}»" if clean_trig else ""
 
     # Volatile turn-tail block (placed ONLY at the final user message so prefix KV-cache stays intact!)

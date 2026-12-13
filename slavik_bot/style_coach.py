@@ -107,6 +107,8 @@ def _compact_recent_dialogue(
         rep_s = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
         tag_bits = " ".join(x for x in (tm_s, f"{mid_s}{rep_s}".strip()) if x)
         tag = f"[{tag_bits}] " if tag_bits else ""
+        if r.get("_other_topic"):
+            tag += f"[другая тема #{r.get('thread_id') or 1}] "
         txt = str(r.get("text") or "").replace("\n", " ").strip()
         media_part = ""
         if r.get("media_desc"):
@@ -267,7 +269,7 @@ def build_style_coach_context(
                 + (f"\n• {recent_media_note.strip()[:200]}" if (recent_media_note or "").strip() else "")
             )
     if recalled_memory and str(recalled_memory).strip():
-        recalled.append("### ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА\n" + str(recalled_memory).strip()[:900])
+        recalled.insert(0, "### ВСПОМНИЛОСЬ ИЗ ПАМЯТИ ЧАТА\n" + str(recalled_memory).strip()[:900])
     if associations_text and str(associations_text).strip():
         recalled.append("### ВСПЛЫЛО В ГОЛОВЕ (ассоциации — можно вплести внезапно)\n" + str(associations_text).strip()[:520])
 
@@ -347,7 +349,10 @@ def build_style_coach_context(
     budget = max(800, int(max_chars or 4200))
     chosen: list[str] = []
     used = 0
-    for raw in lead + recalled + background:
+    # Reserve room for the source memory before lists of recent lines and popular examples.
+    priority = [x for x in lead if not x.startswith(("### НЕДАВНИЕ", "### ЧТО ЗАШЛО"))]
+    rest = [x for x in lead if x not in priority]
+    for raw in priority + recalled[:1] + rest + recalled[1:] + background:
         blk = (raw or "").strip()
         if not blk:
             continue
@@ -427,14 +432,14 @@ async def generate_style_coach_hint(
     nsfw_tag = "18+ / свободный чат (допустим жёстче юмор/мат по делу)" if allow_nsfw else "обычный чат (остро и дерзко, но без перебора жести)"
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
-    rep_part = f"\nРеплай на: {reply_preview.strip()[:400]}" if (reply_preview and reply_preview.strip()) else ""
+    rep_part = f"\nРеплай на: {reply_preview.strip()}" if (reply_preview and reply_preview.strip()) else ""
     extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:4200]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Owner" if is_owner else _safe_display_name(sender_name)[:40]
     user_msg = (
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
         f"{extra_part}\n\n"
         f"Последние реплики:\n{ctx_lines}{rep_part}\n\n"
-        f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()[:600]}\n\n"
+        f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()}\n\n"
         + (
             f"Славик сам советуется с тобой (что лучше сделать и/или как подать).\n{consult_request.strip()[:3500]}\n\n"
             "Если Славик спрашивает, ЧТО СДЕЛАТЬ / какую трактовку выбрать — сразу предложи 1 конкретный смелый ход (без переспрашивания человека: "
@@ -548,8 +553,11 @@ def format_style_coach_post_tool_echo(hint: str, *, intensity: str = DEFAULT_STY
     h = (hint or "").strip()
     if not h:
         return ""
-    first_ln = next((ln.strip() for ln in h.splitlines() if ln.strip()), "")[:180]
+    # The concrete examples follow the director's preamble.
+    first_ln = " ".join(h.split())
+    if len(first_ln) > 380:
+        first_ln = first_ln[:90] + " … " + first_ln[-285:]
     return (
-        f"\n\n[Тон ответа ({intensity}, не цитируй): подай результат сухо, живо и дерзко в голосе Славика, "
+        f"\n\n[Тон ответа ({intensity}, не цитируй): факты бери из результатов, версии можно высказывать смело от себя, "
         f"без отчёта техподдержки — вектор: {first_ln}]"
     )

@@ -165,7 +165,7 @@ class TurnAlbum:
                     bio = io.BytesIO(sl.raw)
                     bio.name = sl.name
                     sid = await self.sender.send_file_safe(
-                        self.client, self.chat_id, bio, caption=sl.caption or None, reply_to=self.reply_to,
+                        self.client, self.chat_id, bio, caption=sl.caption or None, reply_to=self.reply_to, thread_id=self.thread_id,
                         action="photo", allow_tg_links=self.allow_tg_links,
                     )
                     ids = [int(sid)] if sid else []

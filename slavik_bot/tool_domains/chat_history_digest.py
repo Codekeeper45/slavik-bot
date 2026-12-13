@@ -295,8 +295,8 @@ async def run_chat_ant_search(
     def _sender_matches(r: dict[str, Any]) -> bool:
         if not sender.strip():
             return True
-        if uid_f and int(r.get("sender_id") or 0) == int(uid_f):
-            return True
+        if uid_f:
+            return int(r.get("sender_id") or 0) == int(uid_f)
         return name_match_score(sender.strip(), r.get("sender_name") or "", r.get("sender_username") or "") >= 0.72
 
     if start_dt is not None and hasattr(executor, "_ensure_period_coverage"):
@@ -426,8 +426,9 @@ async def run_chat_ant_search(
                     if not _in_period(float(vh.get("ts") or 0)):
                         continue
                     vh_tid = int(vh.get("thread_id") or 0)
-                    # When scoped to specific topic(s), verify real thread_id from messages table if vec metadata omitted it
-                    if eff_tids and vh_tid == 0 and mid > 0 and executor.ctx.db is not None:
+                    # Vector rows may only carry a display name, which cannot establish authorship.
+                    m_chk = None
+                    if (uid_f or (eff_tids and vh_tid == 0)) and mid > 0 and executor.ctx.db is not None:
                         try:
                             m_chk = await executor.ctx.db.get_message_by_id(executor.ctx.chat_id, mid)
                             if m_chk:
@@ -440,9 +441,9 @@ async def run_chat_ant_search(
                         "msg_id": mid,
                         "ts": float(vh.get("ts") or 0),
                         "date_local": vh.get("date_local") or "",
-                        "sender_id": 0,
-                        "sender_name": vh.get("author") or "",
-                        "sender_username": "",
+                        "sender_id": int((m_chk or {}).get("sender_id") or vh.get("sender_id") or 0),
+                        "sender_name": (m_chk or {}).get("sender_name") or vh.get("author") or "",
+                        "sender_username": (m_chk or {}).get("sender_username") or "",
                         "text": vh.get("text") or "",
                         "media_type": "",
                         "media_desc": "",

@@ -405,7 +405,7 @@ class SlavikUserbot:
 
     async def _voice_new_turn(
         self, *, chat: dict[str, Any], chat_id: int, recent: list[dict[str, Any]], msg_id: int, sender_name: str,
-        trigger_text: str, trigger_kind: str, turn_id: str,
+        trigger_text: str, trigger_kind: str, turn_id: str, scene_context: str = "",
     ) -> dict[str, Any]:
         """Stage B: facts for the new voice. Kind of moment (Decision-1), director note (GLM), similar wins: all at once."""
         from . import voice_lab
@@ -416,12 +416,16 @@ class SlavikUserbot:
         for m in (recent or [])[-15:]:
             if int(m.get("msg_id") or 0) == int(msg_id):
                 continue
+            if m.get("_other_topic"):
+                continue
             who = "Славик (ты)" if m.get("is_bot") else _safe_display_name(str(m.get("sender_name") or "?"))[:24]
+            link = f" → #{m['reply_to_msg_id']}" if m.get("reply_to_msg_id") else ""
+            who = f"#{m.get('msg_id')}{link} {who} [{m.get('sender_id')}]"
             txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()[:220]
             md = re.sub(r"\s+", " ", str(m.get("media_desc") or "")).strip()[:120]
             if txt or md:
                 hist.append(f"{who}: {txt}" + (f" [{m.get('media_type') or 'медиа'}: {md}]" if md else ""))
-        trig_line = f"{_safe_display_name(sender_name)}: {re.sub(chr(10), ' ', trigger_text or '').strip()[:500]}"
+        trig_line = f"{_safe_display_name(sender_name)}: {re.sub(chr(10), ' ', trigger_text or '').strip()}"
         state = "\n".join(hist[-10:]) + f"\n[ПОСЛЕДНЕЕ СООБЩЕНИЕ] {trig_line}"
         try:
             tones = await voice_lab.recent_tones(self.db, chat_id)
@@ -431,7 +435,7 @@ class SlavikUserbot:
             voice_lab.classify_scene(self.llm, state, session_key=f"voice_scene_{chat_id}", nsfw=nsfw),
             voice_lab.director_note(
                 self.llm, chat_title=str(chat.get("title") or chat_id), nsfw=nsfw, history_lines=hist,
-                trigger_line=trig_line, recent_tones=tones,
+                trigger_line=trig_line, recent_tones=tones, scene_context=scene_context,
             ),
             voice_lab.find_voice_examples(self.db, self.llm, state[-1500:], nsfw=nsfw),
         )
@@ -447,6 +451,11 @@ class SlavikUserbot:
                   "director_ok": bool(note.get("ok")), "director_ms": note.get("ms"), "director_error": note.get("error") or "",
                   "examples": len(examples), "note": str(note.get("note") or "")[:600]},
         )
+        if getattr(self, "_historical_shadow", False):
+            self._historical_voice = {
+                "scene": scene, "drafts": drafts, "director_ok": bool(note.get("ok")),
+                "examples_retrieved": len(examples), "director_ms": int(note.get("ms") or 0),
+            }
         return {"scene": scene, "drafts": drafts, "block": block, "ms": ms, "tone": ""}
 
     def _series_map(self) -> dict[tuple[int, int], dict[str, Any]]:
@@ -495,8 +504,8 @@ class SlavikUserbot:
     def _series_note(rows: list[dict[str, Any]], sender_name: str) -> str:
         parts: list[str] = []
         for row in rows:
-            txt = re.sub(r"\s+", " ", str(row.get("text") or "")).strip()[:300]
-            md = re.sub(r"\s+", " ", str(row.get("media_desc") or "")).strip()[:200]
+            txt = str(row.get("text") or "").strip()
+            md = str(row.get("media_desc") or "").strip()
             body = " ".join(filter(None, [
                 f"[{row.get('media_type') or 'медиа'}: {md}]" if md else "",
                 f"«{txt}»" if txt else "",
@@ -663,6 +672,8 @@ class SlavikUserbot:
             self._spawn_bg(self._agenda_ticker())
             from .media_outbox import run_outbox_ticker
             self._spawn_bg(run_outbox_ticker(self))
+            from .analysis_jobs import worker
+            self._spawn_bg(worker(self))
         # Sandbox hygiene: kill containers orphaned by a previous crash/restart and start the idle reaper
         try:
             await self.sandbox.cleanup_orphans()
@@ -3969,7 +3980,7 @@ class SlavikUserbot:
                 recent = await self.db.get_recent_messages(chat_id, limit=66)
         # A quiet forum topic borrows the whole chat as context: mark what was said in OTHER topics, so Slavik never
         # takes art he sent to another topic for something «выше» in this one (06.12, #26842).
-        recent = mark_other_topic_rows(recent, thread_id)
+        recent = mark_other_topic_rows(recent, thread_id, general=not thread_id)
         summary_row = await self.db.get_summary(chat_id)
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
         # Focused dossier selection: current sender + reply target + up to 5 active recent participants + mentioned users
@@ -4489,7 +4500,21 @@ class SlavikUserbot:
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         if repeat_note:
             skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
-        clean_trig = (trigger_text or "").replace("\n", " ").strip()[:600]
+        clean_trig = (trigger_text or "").strip()
+        live_direct = trigger_kind == "direct" and (
+            not str(trigger_reason or "").startswith("shadow_bench:")
+            or getattr(self, "_historical_shadow", False)
+        )
+        coach_trigger = f"#{msg_id} · тема {thread_id or 1} · автор {sender_id}\n{clean_trig}"
+        initial_row = None
+        prior = []
+        if live_direct:
+            initial_row = await self.db.get_message_by_id(chat_id, msg_id)
+            prior = await self._series_followups(chat_id, sender_id, msg_id, thread_id)
+            if prior:
+                before_coach = self._series_note(prior, sender_name)
+                coach_trigger += "\n" + before_coach
+                recall_query += "\n" + before_coach
         stable_world_block = ""
         s1_res = None
         style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
@@ -4584,11 +4609,17 @@ class SlavikUserbot:
                 or (_sc_mode == "consult_only")
                 or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
             )
+            from .turn_context import recall_brief
+            shared_recall = recall_brief(s1_res)
             if _vprof == "new" and trigger_kind != "bot_callback_prompt":
                 # Stage B voice: director note + kind of moment + what already worked (instead of the StyleCoach brief)
                 _voice = await self._voice_new_turn(
                     chat=chat, chat_id=chat_id, recent=recent, msg_id=msg_id, sender_name=sender_name,
-                    trigger_text=trigger_text, trigger_kind=trigger_kind, turn_id=turn_id,
+                    trigger_text=coach_trigger, trigger_kind=trigger_kind, turn_id=turn_id,
+                    scene_context="\n".join(x for x in (
+                        f"В ответ на {reply_block}" if reply_block else "",
+                        str(rel_brief or "")[:450], shared_recall,
+                    ) if x),
                 )
                 style_coach_block = _voice.get("block") or ""
                 style_coach_res = {"ok": bool(style_coach_block), "hint": style_coach_block, "latency_ms": int(_voice.get("ms") or 0),
@@ -4610,12 +4641,6 @@ class SlavikUserbot:
                         or DEFAULT_STYLE_COACH_INTENSITY
                     )
                     _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
-                    _sc_recalled_lines: list[str] = []
-                    if s1_res is not None:
-                        for _f in (getattr(s1_res, "facts_situations", None) or [])[:5]:
-                            _sc_recalled_lines.append(f"• {str(_f.get('statement') or '')[:140]}")
-                        for _o in (getattr(s1_res, "open_loops", None) or [])[:2]:
-                            _sc_recalled_lines.append(f"• (незакрытое обещание) {str(_o.get('statement') or '')[:110]}")
                     _cap_bits: list[str] = []
                     if bool(chat.get("allow_stickers", 1)):
                         _cap_bits.append("стикеры и GIF (`send_sticker`)")
@@ -4649,7 +4674,7 @@ class SlavikUserbot:
                         recent_art_generations=recent_art_gens,
                         recent_reactions=recent_react_rows,
                         meme_hits=meme_hits,
-                        recalled_memory="\n".join(_sc_recalled_lines),
+                        recalled_memory=shared_recall,
                         associations_text=(assoc_res.block_text if assoc_res else ""),
                         matched_stickers=matched_stickers,
                         matched_gifs=matched_gifs,
@@ -4664,7 +4689,7 @@ class SlavikUserbot:
                         chat_id=chat_id,
                         chat_title=str(chat.get("title") or chat_id),
                         sender_name=sender_name,
-                        trigger_text=trigger_text,
+                        trigger_text=coach_trigger,
                         recent_msgs=recent,
                         model=_sc_mdl,
                         intensity=_sc_int,
@@ -4674,7 +4699,7 @@ class SlavikUserbot:
                         allow_reactions=bool(chat.get("allow_reactions", 1)),
                         is_owner=eff_is_owner,
                         owner_id=int(self.settings.owner_id or 0),
-                        reply_preview=reply_block[:400] if reply_block else "",
+                        reply_preview=reply_block or "",
                         extra_context=_sc_extra_ctx,
                         timeout=12.0,
                     )
@@ -4889,6 +4914,14 @@ class SlavikUserbot:
             trigger_kind=trigger_kind,
             is_owner_verified=eff_is_owner,
         )
+        from .turn_context import DELIVERY, TurnUpdates
+        from .analysis_jobs import JOB
+        if live_direct:
+            tctx.jobs_enabled = True
+            tctx.updates = TurnUpdates(msg_id, set(series_ids), original=(initial_row or {}).get("text"))
+            if series_rows:
+                tctx.trigger_text += "\n" + _ser_note
+            await tctx.updates.poll(tctx)
         tctx.ledger.turn_id = turn_id
         tctx.ledger.prefix_hash = assembled.prefix_hash
         tctx.ledger.dynamic_hash = assembled.dynamic_hash
@@ -4942,11 +4975,24 @@ class SlavikUserbot:
         from . import bot_buttons as _bb
         if (not is_dm) or _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
+        if live_direct:
+            extras = ([DELIVERY] if not is_dm else []) + [JOB]
+            turn_tools = list(turn_tools) + [t for t in extras if t["function"]["name"] not in _hidden_tools]
         consec_dups = 0
         progress_nudged = False
         budget_time_nudged = False
         try:
             for step in range(MAX_TOOL_STEPS + 1):
+                if tctx.updates:
+                    changes = await tctx.updates.consume(tctx)
+                    if changes:
+                        seen_now = tctx.updates.new_ids
+                        if seen_now:
+                            series_ids.extend(seen_now)
+                            self._cover_series(chat_id, seen_now, turn_id)
+                            reply_anchor = seen_now[-1]
+                            tctx.updates.new_ids = []
+                        messages.append({"role": "user", "content": "Уточнения автора во время работы\n" + changes})
                 last_step = (
                     step == MAX_TOOL_STEPS
                     or (step > 0 and (time.monotonic() - turn_t0) >= MAX_TURN_WALL_SEC)
@@ -5101,6 +5147,8 @@ class SlavikUserbot:
                             f"[ПРОВЕРКА ТЕКСТА]: в черновике битые символы ({integ}). Перепиши ту же реплику чистым русским текстом."
                         )})
                         continue
+                    if tctx.updates and not last_step and await tctx.updates.poll(tctx):
+                        continue
                     final_text = draft_text
                     trace_steps.append({
                         "step": step + 1, "tool": "final_answer", "ms": res["latency_ms"],
@@ -5144,6 +5192,8 @@ class SlavikUserbot:
                     if item["parse_err"]:
                         return item["parse_err"], item["parse_err"], 0, False
                     tc_t0 = time.monotonic()
+                    sent_before = set(tctx.sent_msg_ids_in_turn)
+                    item["parallel_batch"] = parallel_batch
                     base_to = 600.0 if item["fn"] == "video_director" else (420.0 if item["fn"] == "python_repl" else 150.0)
                     if item["fn"] == "toster_archive" and str((item.get("parsed_args") or {}).get("action") or "").lower() == "mashup":
                         base_to = 420.0      # words + build + ear check + send in one call
@@ -5161,6 +5211,9 @@ class SlavikUserbot:
                             out_val, raw_val, tc_ok = await asyncio.wait_for(
                                 executor.execute_detailed(item["fn"], item["parsed_args"]), timeout=_tc_to
                             )
+                        if not item.get("read_only"):
+                            item["sent_ids"] = sorted(set(tctx.sent_msg_ids_in_turn) - sent_before)
+                            item["destination"] = {"topic": tctx.delivery_topic, "reply": tctx.delivery_reply}
                         out_val = str(out_val)
                         raw_val = str(raw_val or out_val)
                         if tc_ok and hasattr(self, "meme_tracker"):
@@ -5222,6 +5275,7 @@ class SlavikUserbot:
                 # Pure AI agency: Slavik decides himself via chat_update when to narrate progress vs stay quiet (no blind watchdog).
                 _result_by_idx: dict[int, tuple[dict[str, Any], str, str, int, bool]] = {}
 
+                step_tools_start = time.monotonic()
                 for _ci, _cit in enumerate(prepared_calls):
                     if _cit["fn"] == "chat_update":
                         out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(_cit, parallel_batch=1)
@@ -5313,6 +5367,7 @@ class SlavikUserbot:
                         except (asyncio.CancelledError, Exception):
                             pass
 
+                total_tools_ms += int((time.monotonic() - step_tools_start) * 1000)
                 executed_results: list[tuple[dict[str, Any], str, str, int, bool]] = [
                     _result_by_idx[k] for k in range(len(prepared_calls))
                 ]
@@ -5332,7 +5387,6 @@ class SlavikUserbot:
                         ok_tool_names.add(fn)
                     else:
                         tool_errors_count += 1
-                    total_tools_ms += int(dur_ms or 0)
                     tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
                     is_dup_call = tsig in seen_tool_sigs
                     if is_dup_call:
@@ -5360,6 +5414,9 @@ class SlavikUserbot:
                         "ms": dur_ms,
                         "ok": tc_ok,
                         "dup": is_dup_call,
+                        "parallel_batch": item.get("parallel_batch", 1),
+                        "sent_ids": item.get("sent_ids", []),
+                        "default_destination": item.get("destination"),
                         "out_len": len(out_s),
                         "round_pt": int(res.get("prompt_tokens") or 0),
                         "round_ct": int(res.get("completion_tokens") or 0),
@@ -5403,11 +5460,20 @@ class SlavikUserbot:
             # Turn is over: no more pictures will join, the album leaves as soon as its arts are ready.
             self._spawn_bg(tctx.turn_album.seal())
 
+        delivery_thread = tctx.delivery_topic
+        if tctx.destination_error:
+            # The model can explain a failed address selection in the source conversation.
+            delivery_thread = thread_id
+            tctx.target = None
+        if tctx.target:
+            reply_anchor = tctx.delivery_reply
+            # Explicit destination wins over stale quote tags generated from source history.
+            final_text = strip_quote_tags(final_text)
         final_text = self._clean_final_text(final_text, trigger_text=trigger_text)
         from .tool_domains.batch_helpers import extract_inline_reactions, extract_inline_stickers
         final_text, inline_reacts = extract_inline_reactions(final_text, int(reply_anchor or msg_id or 0))
         final_text, inline_media_tags = extract_inline_stickers(final_text)
-        has_inline_media = bool(inline_media_tags and bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
+        has_inline_media = bool(not tctx.destination_error and inline_media_tags and bool((tctx.chat or chat).get("allow_stickers", 1)) and self.client is not None)
         _ir_known_ids = {int(msg_id or 0)} | set(series_ids) | {int(m.get("msg_id") or 0) for m in (recent or []) if m.get("msg_id")} | set(tctx.verified_msg_ids)
         if reply_to_id and int(reply_to_id) > 0:
             _ir_known_ids.add(int(reply_to_id))
@@ -5762,7 +5828,7 @@ class SlavikUserbot:
                     chat_username=chat_un,
                     auto_collapse=True,
                     allow_tg_links=allow_links,
-                    thread_id=thread_id,
+                    thread_id=delivery_thread,
                     msg_thread_map=(msg_thread_map if cand_link_ids else None),
                     return_receipts=True,
                     valid_msg_ids=(valid_link_ids if cand_link_ids else None),
@@ -5782,7 +5848,7 @@ class SlavikUserbot:
                     chat_username=chat_un,
                     auto_collapse=True,
                     allow_tg_links=allow_links,
-                    thread_id=thread_id,
+                    thread_id=delivery_thread,
                     return_receipts=True,
                     valid_msg_ids=(valid_link_ids if cand_link_ids else None),
                 )
@@ -5812,7 +5878,7 @@ class SlavikUserbot:
                     int(rc["msg_id"]),
                     str(rc.get("clean_text") or rc.get("text") or ""),
                     rc.get("reply_to"),
-                    thread_id=thread_id,
+                    thread_id=delivery_thread,
                 )
 
         # Zero-roundtrip inline `[sticker: ...]` / `[gif: ...]` delivery (autonomous expressive stickers/GIFs!)
@@ -5872,13 +5938,13 @@ class SlavikUserbot:
                             self.client, chat_id, final_text, reply_to=reply_anchor,
                             burst_enabled=bool(persona.get("burst_enabled", 1)),
                             max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
-                            thread_id=thread_id, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
+                            thread_id=delivery_thread, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
                             return_receipts=True,
                         ):
                             sent_receipts.append(rc)
                             await self._save_bot_message(
                                 chat_id, int(rc["msg_id"]), str(rc.get("clean_text") or rc.get("text") or ""),
-                                rc.get("reply_to"), thread_id=thread_id,
+                                rc.get("reply_to"), thread_id=delivery_thread,
                             )
                     except Exception as _fb_e:
                         log.warning("Reply after a missing sticker was not sent chat=%s: %s", chat_id, _fb_e)
@@ -5934,6 +6000,14 @@ class SlavikUserbot:
             if isinstance(st, dict) and st.get("ok") is False and st.get("tool") not in ("final_answer",)
         ]
 
+        tool_errors_count = len(_failed_steps)
+        if tctx.target and sent_receipts:
+            from .turn_context import audit_receipts
+            evidence = await audit_receipts(self.client, chat_id, [r["msg_id"] for r in sent_receipts], tctx.target)
+            trace_steps.append({"tool": "delivery_receipt", "step": len(trace_steps)+1, **evidence})
+            if evidence["ok"] is False:
+                _failed_steps.append(trace_steps[-1])
+                tool_errors_count += 1
         all_sent_ids = list(
             dict.fromkeys(
                 [int(x) for x in (getattr(tctx, "sent_msg_ids_in_turn", None) or ()) if int(x) > 0]
@@ -5992,6 +6066,10 @@ class SlavikUserbot:
             "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
             "llm_ms": int(total_ms),
             "tools_ms": int(total_tools_ms),
+            "tool_call_sum_ms": sum(int(st.get("ms") or 0) for st in trace_steps if st.get("tool") != "final_answer"),
+            "joined_ids": list(series_ids),
+            "source_topic": thread_id,
+            "delivery_topic": delivery_thread,
             "sandbox_boot_ms": int(sandbox_boot_ms_total),
             "sender_pacing_ms": int(sender_pacing_ms),
             "effort": last_effort_chosen,
@@ -6009,6 +6087,7 @@ class SlavikUserbot:
             pricing_cfg=pcfg_turn,
         )
         turn_flags, turn_anomaly_score, turn_efficiency = evaluate_turn_anomalies(
+            tool_steps=trace_steps,
             prompt_tokens=total_pt,
             cached_tokens=total_cat,
             completion_tokens=total_ct,
@@ -6137,7 +6216,7 @@ class SlavikUserbot:
             ))
         if series_ids:
             _series_done = bool(
-                all_sent_ids or tctx.sent_media_in_turn or tctx.sent_voice_in_turn or sent_inline_reaction
+                sent_receipts or tctx.sent_media_in_turn or tctx.sent_voice_in_turn or sent_inline_reaction
                 or tctx.replied_in_turn or _is_silent_opt_out
             ) and suppressed_reason != "empty_reply"
             self._close_series(chat_id, series_ids, _series_done)

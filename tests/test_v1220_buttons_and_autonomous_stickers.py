@@ -288,6 +288,8 @@ async def test_send_sticker_bugfixes_3345_caption_and_3352_live_fallback(tmp_pat
     ctx = SimpleNamespace(
         chat_id=cid,
         msg_id=100,
+        delivery_reply=100,
+        delivery_topic=0,
         sender_id=1,
         sender_name="Owner",
         is_owner=True,

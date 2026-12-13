@@ -294,8 +294,8 @@ class ChatHistoryMixin:
         def _sender_ok(sid: int, sname: str, suname: str) -> bool:
             if not sender.strip():
                 return True
-            if from_user_id and sid == from_user_id:
-                return True
+            if from_user_id:
+                return sid == from_user_id
             return name_match_score(sender.strip(), sname, suname) >= 0.72
 
         def _time_ok(ts_val: float) -> bool:
@@ -340,7 +340,9 @@ class ChatHistoryMixin:
                     if mid in seen_ids or (bid and mid >= bid) or (mid_floor and mid <= mid_floor):
                         continue
                     h_tid = int(h.get("thread_id") or 0)
-                    if sel_topics and len(sel_topics) > 0 and h_tid not in sel_topics:
+                    if (sel_topics and h_tid not in sel_topics) or (
+                        sel_topics is None and self.ctx.thread_id and h_tid != self.ctx.thread_id
+                    ):
                         continue
                     ts_val = float(h.get("ts") or 0)
                     if not _time_ok(ts_val):

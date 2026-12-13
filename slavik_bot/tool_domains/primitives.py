@@ -426,7 +426,7 @@ async def exec_inspect_attachment(
 # 3. chat_sql — Isolated Read-Only Analytical SQL over current chat_messages
 # ==============================================================================
 
-_CHAT_SQL_CACHE: dict[tuple[str, int], tuple[float, int, int, sqlite3.Connection, threading.Lock]] = {}
+_CHAT_SQL_CACHE: dict[tuple[str, int, int], tuple[float, int, int, sqlite3.Connection, threading.Lock]] = {}
 _CHAT_SQL_LOCK = threading.Lock()
 _CHAT_SQL_FORBIDDEN_RE = re.compile(
     r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER|LOAD_EXTENSION)\b",
@@ -457,18 +457,22 @@ def _sql_authorizer(action: int, arg1: Optional[str], arg2: Optional[str], db_na
     return sqlite3.SQLITE_OK
 
 
-def _build_isolated_chat_memdb(db_path: Path, chat_id: int) -> tuple[sqlite3.Connection, int]:
+def _build_isolated_chat_memdb(db_path: Path, chat_id: int, dataset_id: int = 0) -> tuple[sqlite3.Connection, int]:
     """Load ONLY this chat's messages into an isolated in-memory SQLite DB (`chat_messages` table only!).
     Cryptographically prevents access to any other chat, settings, memory, or host tables."""
     src = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         src.row_factory = sqlite3.Row
-        rows = src.execute(
-            """SELECT msg_id, ts, sender_id, sender_name, sender_username,
-                      reply_to_msg_id, text, media_type, media_desc, is_bot, thread_id
-               FROM messages WHERE chat_id = ? ORDER BY msg_id ASC""",
-            (int(chat_id),),
-        ).fetchall()
+        if dataset_id:
+            rows = src.execute("""SELECT r.* FROM analysis_rows r JOIN analysis_jobs j ON j.id=r.job_id
+                WHERE j.chat_id=? AND j.id=? ORDER BY r.msg_id""", (chat_id,dataset_id)).fetchall()
+        else:
+            rows = src.execute(
+                """SELECT msg_id, ts, sender_id, sender_name, sender_username,
+                          reply_to_msg_id, text, media_type, media_desc, is_bot, thread_id
+                   FROM messages WHERE chat_id = ? ORDER BY msg_id ASC""",
+                (int(chat_id),),
+            ).fetchall()
     finally:
         src.close()
 
@@ -533,6 +537,11 @@ def _build_isolated_chat_memdb(db_path: Path, chat_id: int) -> tuple[sqlite3.Con
             "INSERT INTO chat_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             batch,
         )
+    if dataset_id:
+        mem.execute("ALTER TABLE chat_messages ADD COLUMN score REAL")
+        mem.execute("ALTER TABLE chat_messages ADD COLUMN label TEXT")
+        mem.executemany("UPDATE chat_messages SET score=?,label=? WHERE msg_id=?",
+                        [(r["score"],r["label"],r["msg_id"]) for r in rows])
     mem.execute("CREATE INDEX idx_cm_ts ON chat_messages(ts)")
     mem.execute("CREATE INDEX idx_cm_sender ON chat_messages(sender_id)")
     mem.execute("CREATE INDEX idx_cm_reply ON chat_messages(reply_to_msg_id)")
@@ -551,6 +560,7 @@ def run_chat_sql_sync(
     limit: int = 200,
     max_limit: int = 500,
     timeout_ms: int = 180,
+    dataset_id: int = 0,
 ) -> dict[str, Any]:
     """Execute a strictly isolated read-only SQL SELECT on `chat_messages` of `chat_id`."""
     q = (sql or "").strip().rstrip(";").strip()
@@ -566,14 +576,19 @@ def run_chat_sql_sync(
 
     t0 = time.monotonic()
     # Check freshness signature (count, max_msg_id) from RO DB in <1ms
-    key = (str(db_path.resolve()), int(chat_id))
+    key = (str(db_path.resolve()), int(chat_id), dataset_id)
     src_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
-        sig_row = src_ro.execute(
-            "SELECT COUNT(*) AS c, COALESCE(MAX(msg_id), 0) AS mx, COALESCE(MIN(msg_id), 0) AS mn, "
-            "COALESCE(MIN(ts), 0.0) AS mts, COALESCE(MAX(ts), 0.0) AS xts FROM messages WHERE chat_id = ?",
-            (int(chat_id),),
-        ).fetchone()
+        if dataset_id:
+            sig_row = src_ro.execute("""SELECT count(*),max(msg_id),min(msg_id),min(ts),max(ts)
+                FROM analysis_rows WHERE job_id=? AND job_id IN (SELECT id FROM analysis_jobs WHERE chat_id=?)""",
+                (dataset_id,chat_id)).fetchone()
+        else:
+            sig_row = src_ro.execute(
+                "SELECT COUNT(*) AS c, COALESCE(MAX(msg_id), 0) AS mx, COALESCE(MIN(msg_id), 0) AS mn, "
+                "COALESCE(MIN(ts), 0.0) AS mts, COALESCE(MAX(ts), 0.0) AS xts FROM messages WHERE chat_id = ?",
+                (int(chat_id),),
+            ).fetchone()
         cur_cnt = int(sig_row[0] or 0) if sig_row else 0
         cur_max = int(sig_row[1] or 0) if sig_row else 0
         cur_min = int(sig_row[2] or 0) if sig_row else 0
@@ -590,21 +605,26 @@ def run_chat_sql_sync(
 
     now_m = time.monotonic()
     evicted_conns: list[tuple[sqlite3.Connection, threading.Lock]] = []
-    with _CHAT_SQL_LOCK:
-        cached = _CHAT_SQL_CACHE.get(key)
-        if cached and cached[1] == cur_cnt and cached[2] == cur_max and (now_m - cached[0]) < 120.0:
-            mem, entry_lock = cached[3], cached[4]
-        else:
-            if cached:
-                evicted_conns.append((cached[3], cached[4]))
-            if len(_CHAT_SQL_CACHE) >= 8:
-                old_k = next(iter(_CHAT_SQL_CACHE))
-                old_entry = _CHAT_SQL_CACHE.pop(old_k, None)
-                if old_entry and old_entry is not cached:
-                    evicted_conns.append((old_entry[3], old_entry[4]))
-            mem, _ = _build_isolated_chat_memdb(db_path, chat_id)
-            entry_lock = threading.Lock()
-            _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem, entry_lock)
+    if dataset_id:
+        # Private, mutable analysis data must never survive in the process-wide SQL cache.
+        mem, _ = _build_isolated_chat_memdb(db_path, chat_id, dataset_id)
+        entry_lock = threading.Lock()
+    else:
+        with _CHAT_SQL_LOCK:
+            cached = _CHAT_SQL_CACHE.get(key)
+            if cached and cached[1] == cur_cnt and cached[2] == cur_max and (now_m - cached[0]) < 120.0:
+                mem, entry_lock = cached[3], cached[4]
+            else:
+                if cached:
+                    evicted_conns.append((cached[3], cached[4]))
+                if len(_CHAT_SQL_CACHE) >= 8:
+                    old_k = next(iter(_CHAT_SQL_CACHE))
+                    old_entry = _CHAT_SQL_CACHE.pop(old_k, None)
+                    if old_entry and old_entry is not cached:
+                        evicted_conns.append((old_entry[3], old_entry[4]))
+                mem, _ = _build_isolated_chat_memdb(db_path, chat_id, dataset_id)
+                entry_lock = threading.Lock()
+                _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem, entry_lock)
 
     for old_mem, old_lock in evicted_conns:
         with old_lock:
@@ -663,6 +683,8 @@ def run_chat_sql_sync(
         finally:
             try:
                 mem.set_progress_handler(None, 0)
+                if dataset_id:
+                    mem.close()
             except Exception:
                 pass
 
@@ -1208,7 +1230,7 @@ async def exec_telegram_poll(
             media_kw["solution"] = explanation.strip()[:200]
             media_kw["solution_entities"] = []
     media_poll = InputMediaPoll(**media_kw)
-    reply_target = int(ctx.thread_id) if (getattr(ctx, "thread_id", 0) and int(ctx.thread_id) > 0) else ctx.msg_id
+    reply_target = getattr(ctx, "delivery_reply", ctx.msg_id) or getattr(ctx, "delivery_topic", ctx.thread_id) or None
     sent = await ctx.sender.run_action_safe(
         ctx.chat_id,
         lambda: ctx.client.send_file(ctx.chat_id, media_poll, reply_to=reply_target),
@@ -1220,7 +1242,7 @@ async def exec_telegram_poll(
     if getattr(ctx, "db", None) is not None and hasattr(ctx.db, "upsert_chat_poll"):
         try:
             from ..context_enrichment import extract_poll_snapshot
-            psnap = extract_poll_snapshot(sent, int(ctx.chat_id), int(getattr(ctx, "thread_id", 0) or 0))
+            psnap = extract_poll_snapshot(sent, int(ctx.chat_id), int(getattr(ctx, "delivery_topic", ctx.thread_id) or 0))
             if psnap:
                 await ctx.db.upsert_chat_poll(**psnap)
         except Exception:
@@ -1246,7 +1268,7 @@ async def exec_telegram_poll(
                 media_type="опрос",
                 media_desc=poll_desc,
                 is_bot=True,
-                thread_id=int(getattr(ctx, "thread_id", 0) or 0),
+                thread_id=int(getattr(ctx, "delivery_topic", ctx.thread_id) or 0),
             )
         except Exception:
             pass
@@ -1263,7 +1285,7 @@ async def exec_send_dice(ctx: Any, *, emoji: str = "🎲", record_fn: Any = None
     from ..context_enrichment import format_dice_desc, resolve_dice_emoji
 
     em = resolve_dice_emoji(emoji)
-    reply_target = ctx.msg_id or (int(ctx.thread_id) if getattr(ctx, "thread_id", 0) else None)
+    reply_target = getattr(ctx, "delivery_reply", ctx.msg_id) or getattr(ctx, "delivery_topic", ctx.thread_id) or None
     sent = await ctx.sender.run_action_safe(
         ctx.chat_id,
         lambda: ctx.client.send_file(ctx.chat_id, InputMediaDice(emoticon=em), reply_to=reply_target),

@@ -2095,10 +2095,9 @@ class ArtPipeline:
                         pack_doc = pres.get("input_doc")
                     except Exception as pe:
                         log.warning("Auto-add generated sticker to Slavik pack failed (sending standalone webp): %s", pe)
-                job.delivered = True
                 if pack_doc is not None:
                     sent_id = await self.sender.send_file_safe(
-                        client, job.chat_id, pack_doc, reply_to=reply_to_msg_id, action="typing",
+                        client, job.chat_id, pack_doc, reply_to=reply_to_msg_id, thread_id=thread_id, action="typing",
                     )
                 else:
                     bio = io.BytesIO(st_webp)
@@ -2108,7 +2107,7 @@ class ArtPipeline:
                         DocumentAttributeFilename(file_name="sticker.webp"),
                     ]
                     sent_id = await self.sender.send_file_safe(
-                        client, job.chat_id, bio, reply_to=reply_to_msg_id, action="typing", attributes=attrs,
+                        client, job.chat_id, bio, reply_to=reply_to_msg_id, thread_id=thread_id, action="typing", attributes=attrs,
                     )
                 refs_str = ", ".join(ref_sources[:16]) if ref_sources else "без рефов"
                 mtype_saved = "sticker"
@@ -2138,7 +2137,6 @@ class ArtPipeline:
                     if len(base_cap) > room:
                         base_cap = base_cap[: max(0, room - 1)].rstrip() + "…" if room > 1 else ""
                     art_caption = (f"{slavik_words}\n\n{base_cap}" if base_cap else slavik_words).strip()[:1000]
-                job.delivered = True
                 if album is not None and album_slot >= 0:
                     # Part of this turn's album: wait until every picture of the turn is ready, go out together.
                     sent_id, album_note = await album.fulfil(album_slot, img_bytes, name=bio.name, caption=art_caption or "")
@@ -2148,7 +2146,7 @@ class ArtPipeline:
                         job.chat_id,
                         bio,
                         caption=art_caption,
-                        reply_to=reply_to_msg_id,
+                        reply_to=reply_to_msg_id, thread_id=thread_id,
                         action="photo",
                         allow_tg_links=art_allow_links,
                     )
@@ -2161,6 +2159,9 @@ class ArtPipeline:
                     f"Сгенерированный арт{_album_part} [рефы: {refs_str}]{_qa_part}{_notes_part}: "
                     f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
                 )
+            if not sent_id:
+                raise RuntimeError("Telegram не вернул ID отправленного арта")
+            job.delivered = True
             if sent_id:
                 try:
                     await self.db.save_art_generation(
@@ -2732,11 +2733,10 @@ class ArtPipeline:
             # Send up to 3 preview stickers from the pack so the chat isn't flooded + truthful status!
             sent_ids: list[int] = []
             preview_n = min(3, len(input_docs) if input_docs else len(sliced_webps))
-            job.delivered = True
             for i in range(preview_n):
                 if input_docs:
                     sid = await self.sender.send_file_safe(
-                        client, job.chat_id, input_docs[i], reply_to=(reply_to_msg_id if i == 0 else None), action="typing"
+                        client, job.chat_id, input_docs[i], reply_to=(reply_to_msg_id if i == 0 else None), thread_id=thread_id, action="typing"
                     )
                 else:
                     bio = io.BytesIO(sliced_webps[i])
@@ -2746,9 +2746,10 @@ class ArtPipeline:
                         DocumentAttributeFilename(file_name="sticker.webp"),
                     ]
                     sid = await self.sender.send_file_safe(
-                        client, job.chat_id, bio, reply_to=(reply_to_msg_id if i == 0 else None), action="typing", attributes=attrs
+                        client, job.chat_id, bio, reply_to=(reply_to_msg_id if i == 0 else None), thread_id=thread_id, action="typing", attributes=attrs
                     )
                 if sid:
+                    job.delivered = True
                     sent_ids.append(int(sid))
 
             allow_links = bool(chat.get("allow_tg_links", 1))
@@ -2779,7 +2780,7 @@ class ArtPipeline:
             if _sheet_refs_html:
                 summary_msg = f"{summary_msg}\n\n{_sheet_refs_html}"
             sum_ids = await self.sender.send_burst(
-                client, job.chat_id, summary_msg, reply_to=reply_to_msg_id,
+                client, job.chat_id, summary_msg, reply_to=reply_to_msg_id, thread_id=thread_id,
                 burst_enabled=False, parse_mode="html", allow_tg_links=allow_links,
             )
             try:
@@ -2894,7 +2895,7 @@ class ArtPipeline:
             try:
                 await self.sender.send_burst(
                     client, job.chat_id, f"Не вышло собрать сет стикеров, сорян ({_user_facing_error(e)})",
-                    reply_to=reply_to_msg_id, burst_enabled=False,
+                    reply_to=reply_to_msg_id, thread_id=thread_id, burst_enabled=False,
                 )
             except Exception:
                 pass

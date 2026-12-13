@@ -170,7 +170,7 @@ class ShadowMessage:
         self.message = text or ""
         self.date = datetime.fromtimestamp(float(ts or time.time()), tz=timezone.utc)
         self.reply_to_msg_id = int(reply_to_msg_id) if reply_to_msg_id else None
-        self.reply_to = _ShadowReplyHeader(self.reply_to_msg_id, thread_id) if self.reply_to_msg_id else None
+        self.reply_to = _ShadowReplyHeader(self.reply_to_msg_id or 0, thread_id) if self.reply_to_msg_id or thread_id else None
         self.media_type = media_type or ""
         self.media_desc = media_desc or ""
         self._file_bytes = file_bytes

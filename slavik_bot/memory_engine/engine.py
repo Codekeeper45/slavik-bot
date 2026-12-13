@@ -1601,6 +1601,13 @@ class MemoryEngine:
                 ret_val = {"ok": True, "id": int(item_id), "pinned": bool(new_pin), "version_num": new_ver}
             elif op_l in ("archive", "resolve_loop"):
                 new_ver = int(row["version_num"]) + 1
+                if op_l == "resolve_loop" and source_msg_id:
+                    await self.conn.execute(
+                        """INSERT OR IGNORE INTO memory_evidence(
+                        item_version_id,chat_id,msg_id,content_rev,speaker_user_id,polarity,authority_tier,
+                        source_event_key,snippet,created_at) VALUES(?,?,?,1,?,1,?,?,?,?)""",
+                        (item_id,cid,source_msg_id,actor_user_id,eff_tier,
+                         f"resolve_loop:{item_id}:{new_ver}",reason[:240],now))
                 await self.conn.execute(
                     "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), version_num = ?, modified_at = ? WHERE id = ?",
                     (now, new_ver, now, int(item_id)),
@@ -2161,134 +2168,8 @@ class MemoryEngine:
         thread_id: int = 0,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Cache-preserving strided dialogue sliding window (default 50 messages, stride 16 -> 50..66).
-
-        Atomically selects messages and computes `earlier_count` from the SAME snapshot (never ID subtraction!).
-        Persists a monotonic `anchor_msg_id` so consecutive turns simply append to the dialogue prefix
-        (keeping bytes 100% identical across `stride` messages before advancing cleanly to the last `W` messages).
-        Strictly zero DB writes when `dry_run=True`.
-        """
-        await self.ensure_schema()
-        cid = int(chat_id)
-        tid = int(thread_id or 0)
-        pol = (await self.get_effective_policy(cid))["effective"]
-        win_size = max(10, min(150, int(pol.get("dialogue_window_size", 50))))
-        stride = max(0, min(40, int(pol.get("dialogue_window_stride", 16))))
-        char_budget = max(12000, min(120000, int(pol.get("dialogue_window_char_budget", 42000))))
-        fetch_lim = win_size + stride + 20
-
-        ro = self.ro_conn
-        cur_a = await ro.execute(
-            "SELECT anchor_msg_id, window_size FROM chat_window_state WHERE chat_id = ? AND thread_id = ?",
-            (cid, tid),
-        )
-        st_row = await cur_a.fetchone()
-        saved_anchor = int(st_row["anchor_msg_id"]) if st_row else 0
-        saved_wsize = int(st_row["window_size"]) if st_row else win_size
-
-        # Fetch latest (W + S + margin) messages chronologically in one query
-        if tid > 0:
-            cur_m = await ro.execute(
-                """SELECT * FROM messages WHERE chat_id = ? AND COALESCE(thread_id, 0) = ?
-                   ORDER BY msg_id DESC LIMIT ?""",
-                (cid, tid, fetch_lim),
-            )
-        else:
-            cur_m = await ro.execute(
-                "SELECT * FROM messages WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?",
-                (cid, fetch_lim),
-            )
-        latest_desc = [dict(r) for r in await cur_m.fetchall()]
-        latest_asc = list(reversed(latest_desc))
-
-        if not latest_asc:
-            return {
-                "messages": [],
-                "anchor_msg_id": 0,
-                "first_msg_id": 0,
-                "last_msg_id": 0,
-                "window_count": 0,
-                "earlier_count": 0,
-                "window_size": win_size,
-                "stride": stride,
-                "char_budget": char_budget,
-                "advanced": False,
-            }
-
-        # Filter by saved anchor if valid and policy window_size unchanged
-        anchored_msgs = (
-            [m for m in latest_asc if int(m.get("msg_id") or 0) >= saved_anchor]
-            if (saved_anchor > 0 and saved_wsize == win_size)
-            else []
-        )
-
-        # Estimate rendered footprint conservatively (matching prompt_assembler timestamps, names & reply snippets)
-        def _est_chars(ms: list[dict[str, Any]]) -> int:
-            total = 0
-            for m in ms:
-                rep_extra = 90 if m.get("reply_to_msg_id") else 0
-                total += min(1350, len(str(m.get("text") or "")) + len(str(m.get("media_desc") or "")) + 115 + rep_extra)
-            return total
-
-        advanced = False
-        if anchored_msgs and len(anchored_msgs) <= (win_size + stride) and _est_chars(anchored_msgs) <= char_budget:
-            # Anchor holds! Prefix stays byte-stable for KV-cache reuse!
-            # Make sure we still have at least win_size messages if the chat has enough history
-            if len(anchored_msgs) >= min(win_size, len(latest_asc)):
-                window_msgs = anchored_msgs
-                new_anchor = saved_anchor
-            else:
-                window_msgs = latest_asc[-win_size:]
-                new_anchor = int(window_msgs[0]["msg_id"])
-                advanced = (new_anchor != saved_anchor)
-        else:
-            # Advance anchor cleanly to the last `win_size` messages (or fewer if char_budget exceeded)
-            window_msgs = latest_asc[-win_size:]
-            while len(window_msgs) > 12 and _est_chars(window_msgs) > char_budget:
-                window_msgs = window_msgs[1:]
-            new_anchor = int(window_msgs[0]["msg_id"])
-            advanced = (new_anchor != saved_anchor)
-
-        first_id = int(window_msgs[0]["msg_id"])
-        last_id = int(window_msgs[-1]["msg_id"])
-
-        # Exact earlier message count from DB (NEVER subtract msg_ids!)
-        if tid > 0:
-            cur_ec = await ro.execute(
-                "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND COALESCE(thread_id, 0) = ? AND msg_id < ?",
-                (cid, tid, first_id),
-            )
-        else:
-            cur_ec = await ro.execute(
-                "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND msg_id < ?",
-                (cid, first_id),
-            )
-        ec_row = await cur_ec.fetchone()
-        earlier_count = int(ec_row["cnt"] if ec_row else 0)
-
-        if not dry_run and (advanced or not st_row):
-            async with self.db._write_lock:
-                await self.conn.execute(
-                    """INSERT INTO chat_window_state(chat_id, thread_id, anchor_msg_id, window_size, updated_at)
-                       VALUES(?, ?, ?, ?, ?)
-                       ON CONFLICT(chat_id, thread_id) DO UPDATE SET
-                         anchor_msg_id=excluded.anchor_msg_id, window_size=excluded.window_size, updated_at=excluded.updated_at""",
-                    (cid, tid, new_anchor, win_size, time.time()),
-                )
-                await self.conn.commit()
-
-        return {
-            "messages": window_msgs,
-            "anchor_msg_id": new_anchor,
-            "first_msg_id": first_id,
-            "last_msg_id": last_id,
-            "window_count": len(window_msgs),
-            "earlier_count": earlier_count,
-            "window_size": win_size,
-            "stride": stride,
-            "char_budget": char_budget,
-            "advanced": advanced,
-        }
+        from .dialogue_window import resolve_sliding_window
+        return await resolve_sliding_window(self, chat_id=chat_id, thread_id=thread_id, dry_run=dry_run)
 
     # ==========================================================================
     # Eq. 1 Calibration & System 1 Local Fast Recall (0 Network RTT)
@@ -3043,19 +2924,24 @@ class MemoryEngine:
             if not row:
                 continue
             l_uid = int(row["subject_user_id"] or 0)
-            # User-bound open_loop surfaces for that user, when they are mentioned, or when the query explicitly touches the topic
-            if l_uid > 0 and l_uid not in mentioned_uids:
-                l_toks = {t for t in _TOKEN_RE.findall(_norm_alias(str(row["statement"] or ""))) if len(t) >= 4}
-                if not (q_sig_toks and (q_sig_toks & l_toks)):
-                    continue
+            # A familiar author alone is not evidence that this promise concerns today's question.
+            # Reuse System 1's calibrated admission, plus explicit references and lexical evidence.
+            ref = f"O-{iid}"
+            explicit = ref.lower() in {token.strip("[](),.") for token in q_low.split()}
+            l_toks = set(_TOKEN_RE.findall(_norm_alias(str(row["statement"] or ""))))
+            overlap = len(q_sig_toks & l_toks)
+            admitted = any(f["id"] == iid for f in admitted_facts)
+            if not (explicit or admitted or overlap):
+                continue
             open_loops_out.append({
+                "match": (int(explicit), int(admitted), overlap, int(l_uid in mentioned_uids)),
                 "id": iid,
                 "version_num": int(row.get("version_num") or 1),
                 "statement": row["statement"],
                 "subject_user_id": l_uid,
                 "authored_at": float(row["authored_at"]),
             })
-        open_loops_out.sort(key=lambda x: (0 if (sender_id and x["subject_user_id"] == int(sender_id)) else 1, -x["authored_at"]))
+        open_loops_out.sort(key=lambda x: (x["match"], x["authored_at"]), reverse=True)
         open_loops_out = open_loops_out[:4]
 
         # --- Optional Eq. 2 Associative Graph Expansion (mode='ultra' OR enable_graph, within deadline) ---
@@ -3222,7 +3108,8 @@ class MemoryEngine:
             o_lines = []
             used_o = 0
             for o in open_loops_out[:4]:
-                ln = f"• [O-{o['id']} v{int(o.get('version_num') or 1)}] {o['statement'][:100]}"
+                age = max(0, int((time.time() - o["authored_at"]) / 86400))
+                ln = f"• [O-{o['id']} v{int(o.get('version_num') or 1)}] ({age} д. назад, исход неизвестен) {o['statement'][:100]}"
                 if used_o + len(ln) > cap_o and o_lines:
                     break
                 o_lines.append(ln)
@@ -3246,6 +3133,8 @@ class MemoryEngine:
                     deduped_in_render += 1
                     continue
                 fed_tag = f" · из чата «{it['source_chat_title']}»" if it.get("is_federated") and it.get("source_chat_title") else ""
+                age = max(0, int((time.time() - it["authored_at"]) / 86400))
+                fed_tag += f" · {it['kind']}, {age} д. назад"
                 v_num = int(it.get("version_num") or 1)
                 if it["tier"] == "HOT":
                     ln = f"• [M-{it['id']} v{v_num} {it['family']}/{it['provenance']}{fed_tag}] {it['statement'][:240]}"
@@ -3323,7 +3212,7 @@ class MemoryEngine:
                         for g in graph_pointers
                     ],
                     "portrait_uids": [int(p["user_id"]) for p in portraits_out],
-                    "open_loop_ids": [int(o["id"]) for o in open_loops_out],
+                    "open_loop_ids": [int(o["id"]) for o in rendered_open_loops],
                     "stable_world_chars": len(stable_world_block),
                     "rendered_dynamic_chars": len(rendered_dyn),
                     "federated_peers": [int(p["chat_id"]) for p in fed_peers],
@@ -3337,7 +3226,7 @@ class MemoryEngine:
             timed_out=timed_out,
             facts_situations=admitted_facts,
             portraits=portraits_out,
-            open_loops=open_loops_out,
+            open_loops=rendered_open_loops,
             graph_pointers=graph_pointers,
             stable_world_block=stable_world_block,
             rendered_dynamic_block=rendered_dyn,

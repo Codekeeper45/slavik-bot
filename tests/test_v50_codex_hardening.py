@@ -196,6 +196,9 @@ async def test_5_partial_send_error_records_receipts():
                     )
 
             class _FakeClient:
+                async def get_messages(self, chat_id, ids):
+                    return SimpleNamespace(chat_id=chat_id, id=ids, reply_to=None)
+
                 async def get_me(self):
                     return SimpleNamespace(id=7000000001, username="slavik_userbot")
 

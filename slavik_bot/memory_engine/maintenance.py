@@ -42,6 +42,10 @@ async def forget_user(
     async with engine.db._write_lock:
         g_ep, c_ep = await engine._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
 
+        # Purge derived analysis too. A summary cannot be safely split back into individual authors.
+        from ..analysis_jobs import erase_user_locked
+        await erase_user_locked(engine.conn, cid, uid, now)
+
         # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
         alias_terms: set[str] = set()
         if all_chats:

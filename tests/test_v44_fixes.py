@@ -4,7 +4,7 @@
    protected SDK restoration across IPython turns, and `show(path=...)` alias.
 2. Cyrillic filenames preserved by _safe_fname (no more _______________.xlsx).
 3. Same-turn SHA-256 duplicate file send block, repeated `show_*.png` block, and explicit python_repl receipt.
-4. `get_tool_result` anti-loop guards (max 4 reads/handle + reject duplicate offset even with different limit).
+4. `get_tool_result` anti-loop guards (allow new ranges, including a longer page from the same offset).
 5. `chat_update` Jaccard dedup (allows genuine progress updates, still blocks true paraphrases).
 6. `_do_send_voice` sticky voice_id across multi-voice turns + smart female/пикми fallback.
 7. `max_burst_override == 1` 3500-char hint + `tg_client` owner inflight cap=4, `[res#` compactor guard, post_voice_meta_ack.
@@ -265,13 +265,13 @@ print("CHART2_OK")
     g1 = await ex.execute("get_tool_result", {"handle": "res#1", "offset": 0, "limit": 200})
     assert g1.startswith("[res#1: символы 0..200"), f"1st get_tool_result failed: {g1}"
     g_dup = await ex.execute("get_tool_result", {"handle": "res#1", "offset": 0, "limit": 1000})
-    assert "СТОП" in g_dup and "уже выполнен в этом ходе" in g_dup, f"Duplicate offset not blocked: {g_dup}"
+    assert g_dup.startswith("[res#1: символы 0..1000") and "A"*1000 in g_dup
     for off in (200, 400, 600):
         gx = await ex.execute("get_tool_result", {"handle": "res#1", "offset": off, "limit": 200})
         assert gx.startswith(f"[res#1: символы {off}.."), f"Read at {off} failed: {gx}"
     g5 = await ex.execute("get_tool_result", {"handle": "res#1", "offset": 800, "limit": 200})
-    assert "СТОП" in g5 and "4 раза" in g5 and "уже выполнен в этом ходе" in g5, f"5th read not capped: {g5}"
-    print("[PASS] 4. get_tool_result anti-loop guards (dup offset block + cap=4/handle)")
+    assert g5.startswith("[res#1: символы 800..1000")
+    print("[PASS] 4. get_tool_result range pagination and repeated larger reads")
 
     # ── 5. chat_update Jaccard dedup ──
     u1 = await ex.execute("chat_update", {"text": "Ок, беру полгода чанками, ща посчитаю"})

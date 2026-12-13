@@ -10,6 +10,22 @@ class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
         try:
+            if name == "delivery_target":
+                from ..turn_context import choose
+                c.destination_error = True
+                destination = await choose(c, args)
+                c.destination_error = False
+                record_call_effect("delivery_target", json.loads(destination))
+                return destination
+            if name == "analysis_job":
+                from ..analysis_jobs import command
+                report = await command(c, args)
+                parsed = json.loads(report)
+                if parsed.get("ok") is False:
+                    set_call_ok(False)
+                if parsed.get("id"):
+                    record_call_effect("analysis_job", {"id": parsed["id"], "stage": parsed["stage"]})
+                return wrap_untrusted("analysis_job", report)
             # 0. DIRECT COMPACTED HANDLE READER + CONSOLIDATED TOOL ROUTER (100% backward-compatible with legacy names!)
             # ---- v9.6 ORTHOGONAL FUNDAMENTAL PRIMITIVES ----
             if name == "read_skill":
@@ -177,21 +193,9 @@ class ToolDispatchMixin:
                     return f"[{rk}: по запросу «{q_jump}» совпадений в полном выводе ({len(full_val)} симв.) не найдено.]"
                 off = max(0, int(args.get("offset") or 0))
                 lim = max(200, min(10000, int(args.get("limit") or 4500)))
-                reads = c.get_tool_result_reads.setdefault(rk, [])
-                if len(reads) >= 4:
-                    return (
-                        f"СТОП — достигнут лимит чтений {rk} (4 раза; уже выполнен в этом ходе). "
-                        "Хватит перечитывать один и тот же вывод — сразу дай итоговый ответ по уже собранным данным!"
-                    )
-                if off in reads:
-                    next_off = min(len(full_val), off + lim)
-                    hint_next = (
-                        f"Если нужна следующая часть, передай offset={next_off}; иначе дай финальный ответ!"
-                        if next_off < len(full_val)
-                        else "Весь нужный фрагмент уже прочитан — дай финальный ответ!"
-                    )
-                    return f"СТОП — {rk} с offset={off} уже выполнен в этом ходе (повтор запрещён). {hint_next}"
-                reads.append(off)
+                # Identical reads already use the executor's per-turn cache. Larger ranges are legitimate.
+                if off >= len(full_val):
+                    return f"[{rk}: конец, всего {len(full_val)} символов]"
                 chunk = full_val[off : off + lim]
                 hdr = f"[{rk}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
                 more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}) или query='...')" if (off + lim) < len(full_val) else ""
@@ -459,8 +463,8 @@ class ToolDispatchMixin:
                     if c.turn_album is None:
                         from ..album_batch import TurnAlbum
                         c.turn_album = TurnAlbum(
-                            sender=c.sender, client=c.client, chat_id=c.chat_id, reply_to=c.msg_id,
-                            thread_id=int(c.thread_id or 0), allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                            sender=c.sender, client=c.client, chat_id=c.chat_id, reply_to=c.delivery_reply,
+                            thread_id=int(c.delivery_topic or 0), allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
                         )
                     album_slot = c.turn_album.reserve("art", prompt[:80])
                 job = c.art.spawn_background_art(
@@ -469,7 +473,7 @@ class ToolDispatchMixin:
                     client=c.client,
                     chat=c.chat,
                     chat_id=c.chat_id,
-                    reply_to_msg_id=c.msg_id,
+                    reply_to_msg_id=c.delivery_reply,
                     user_id=c.sender_id,
                     user_name=c.sender_name,
                     raw_request=prompt,
@@ -482,7 +486,7 @@ class ToolDispatchMixin:
                     use_prompt_master=True,
                     as_sticker=as_sticker,
                     sticker_emoji=st_emoji,
-                    thread_id=int(c.thread_id or 0),
+                    thread_id=int(c.delivery_topic or 0),
                     ref_notes=ref_notes,
                     edit_mode=eff_edit_mode,
                     no_refs=no_refs_arg,
@@ -538,7 +542,7 @@ class ToolDispatchMixin:
                     client=c.client,
                     chat=c.chat,
                     chat_id=c.chat_id,
-                    reply_to_msg_id=c.msg_id,
+                    reply_to_msg_id=c.delivery_reply,
                     user_id=c.sender_id,
                     user_name=c.sender_name,
                     raw_request=prompt,
@@ -550,7 +554,7 @@ class ToolDispatchMixin:
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
-                    thread_id=int(c.thread_id or 0),
+                    thread_id=int(c.delivery_topic or 0),
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
                     job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
@@ -908,7 +912,7 @@ class ToolDispatchMixin:
                     if ip and Path(ip).is_file():
                         self._consume_media_send()
                         await c.sender.send_file_safe(
-                            c.client, c.chat_id, ip, caption=cap, reply_to=c.msg_id, action="photo",
+                            c.client, c.chat_id, ip, caption=cap, reply_to=c.delivery_reply, action="photo", thread_id=c.delivery_topic,
                             allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
                         )
                         c.sent_media_in_turn = True
@@ -926,7 +930,8 @@ class ToolDispatchMixin:
                 )
 
             if name == "send_sticker":
-                return await self._send_sticker_by_id(
+                before = set(c.sent_msg_ids_in_turn)
+                message = await self._send_sticker_by_id(
                     int(args.get("doc_id") or 0),
                     query=str(args.get("query") or ""),
                     emoji=str(args.get("emoji") or ""),
@@ -935,6 +940,10 @@ class ToolDispatchMixin:
                     live_search=bool(args.get("live_search", False)),
                     caption=str(args.get("caption") or ""),
                 )
+
+                if not set(c.sent_msg_ids_in_turn).difference(before):
+                    set_call_ok(False)
+                return message
 
             if name == "react_to_message":
                 from .batch_helpers import is_reaction_remove_token
@@ -985,18 +994,18 @@ class ToolDispatchMixin:
                     c.client,
                     c.chat_id,
                     p_txt,
-                    reply_to=(c.msg_id if not c.progress_texts_in_turn else None),
+                    reply_to=(c.delivery_reply if not c.progress_texts_in_turn else None),
                     burst_enabled=False,
                     max_burst=1,
                     human_typos=bool(c.chat.get("human_typos", 0)),
                     chat_username=str(c.chat.get("username") or ""),
                     auto_collapse=False,
                     allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                    thread_id=c.thread_id,
+                    thread_id=c.delivery_topic,
                     return_receipts=True,
                 )
                 norm_p = [
-                    rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": p_txt, "reply_to": c.msg_id}
+                    rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": p_txt, "reply_to": c.delivery_reply}
                     for rc in (receipts_p or [])
                 ]
                 for rc in norm_p:
@@ -1560,7 +1569,7 @@ class ToolDispatchMixin:
                     bio.name = "crop_stage1.jpg"
                     await c.sender.send_file_safe(
                         c.client, c.chat_id, bio, caption=res.get("public_prompt") or "",
-                        reply_to=c.msg_id, action="photo", thread_id=int(c.thread_id or 0),
+                        reply_to=c.delivery_reply, action="photo", thread_id=int(c.delivery_topic or 0),
                     )
                     c.sent_media_in_turn = True
                 return json.dumps(res, ensure_ascii=False)
@@ -1639,8 +1648,8 @@ class ToolDispatchMixin:
                     )
                     await c.sender.send_file_safe(
                         c.client, target_cid, bio, caption=cap,
-                        reply_to=(c.msg_id if target_cid == c.chat_id else None),
-                        action="photo", thread_id=int(c.thread_id or 0),
+                        reply_to=(c.delivery_reply if target_cid == c.chat_id else None),
+                        action="photo", thread_id=int(c.delivery_topic or 0),
                     )
                     c.sent_media_in_turn = True
                 return json.dumps(res, ensure_ascii=False, default=str)
@@ -1760,7 +1769,7 @@ class ToolDispatchMixin:
                 )
                 if pres.get("input_doc") is not None and bool(args.get("send_to_chat", True)):
                     self._consume_media_send()
-                    sent_id = await c.sender.send_file_safe(c.client, c.chat_id, pres["input_doc"], reply_to=c.msg_id, action="typing")
+                    sent_id = await c.sender.send_file_safe(c.client, c.chat_id, pres["input_doc"], reply_to=c.delivery_reply, action="typing", thread_id=c.delivery_topic)
                     await self._record_bot_media(sent_id, "sticker", f"Добавлено в стикерпак Славика ({desc})")
                     c.sent_media_in_turn = True
                 return f"Добавил стикер в стикерпак «{pres['pack_title']}» ({pres['count']} шт.): {pres['pack_url']}"

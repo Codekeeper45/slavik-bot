@@ -25,6 +25,10 @@ class SandboxBridgeMixin:
         permission flags and quotas as the direct tools (no bypass via python_repl)."""
         c = self.ctx
         args = args if isinstance(args, dict) else {}
+        if (method.startswith("send_") or method == "reply_to_message") and getattr(c, "updates", None):
+            update = await c.updates.poll(c)
+            if update:
+                raise RuntimeError("Отправка отложена. Уточнение автора — " + update)
         if method == "web_search":
             self._consume_rpc_budget("web", non_owner_max=10)
             return await self._do_web_search(
@@ -805,10 +809,10 @@ class SandboxBridgeMixin:
 
             _send_kw: dict[str, Any] = {
                 "caption": (None if as_circle else cap),
-                "reply_to": (c.msg_id or None),
+                "reply_to": (c.delivery_reply or None),
                 "action": ("record-round" if as_circle else ("document" if is_doc_upload else "video")),
                 "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
-                "thread_id": c.thread_id,
+                "thread_id": c.delivery_topic,
                 "thumb": thumb_b,
                 "spoiler": spoiler_b,
             }
@@ -915,11 +919,11 @@ class SandboxBridgeMixin:
             try:
                 _send_kw: dict[str, Any] = {
                     "caption": cap,
-                    "reply_to": (c.msg_id or None),
+                    "reply_to": (c.delivery_reply or None),
                     "voice_note": is_voice,
                     "action": act,
                     "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
-                    "thread_id": c.thread_id,
+                    "thread_id": c.delivery_topic,
                 }
                 if is_gif_video:
                     # In Telethon, nosound_video=True PREVENTS Telegram from treating silent MP4 as a GIF!
@@ -1172,7 +1176,7 @@ class SandboxBridgeMixin:
                     log.debug("Auto-add repl sticker to pack skipped: %s", pe)
             if pack_doc is not None:
                 sent_id = await c.sender.send_file_safe(
-                    c.client, c.chat_id, pack_doc, reply_to=c.msg_id, action="typing", thread_id=c.thread_id,
+                    c.client, c.chat_id, pack_doc, reply_to=c.delivery_reply, action="typing", thread_id=c.delivery_topic,
                 )
             else:
                 bio = io.BytesIO(data)
@@ -1182,7 +1186,7 @@ class SandboxBridgeMixin:
                     DocumentAttributeFilename(file_name="sticker.webp"),
                 ]
                 sent_id = await c.sender.send_file_safe(
-                    c.client, c.chat_id, bio, reply_to=c.msg_id, action="typing", attributes=attrs, thread_id=c.thread_id,
+                    c.client, c.chat_id, bio, reply_to=c.delivery_reply, action="typing", attributes=attrs, thread_id=c.delivery_topic,
                 )
             await self._record_bot_media(sent_id, "sticker", f"Стикер из python_repl ({fp.name})")
             c.sent_media_in_turn = True
@@ -1206,7 +1210,10 @@ class SandboxBridgeMixin:
             if not txt:
                 raise ValueError("Пустой текст сообщения")
             self._consume_media_send()
-            rt = int(args.get("reply_to") or c.msg_id)
+            from ..turn_context import resolve
+            rt = int(args.get("reply_to") or c.delivery_reply or c.delivery_topic or 0)
+            where = await resolve(c.client, c.chat_id, reply=rt) if args.get("reply_to") else None
+            quote_topic = where.topic if where else c.delivery_topic
             qt = str(args.get("quote_text") or "").strip()[:240]
             payload = f"[quote #{rt}: {qt}] {txt}" if qt else txt
             tgt_row = await c.db.get_message_by_id(c.chat_id, rt)
@@ -1217,7 +1224,7 @@ class SandboxBridgeMixin:
                     c.client, c.chat_id, payload, reply_to=rt, burst_enabled=("||" in txt), max_burst=2,
                     quote_lookup=ql, chat_username=str(c.chat.get("username") or ""), auto_collapse=True,
                     allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                    thread_id=c.thread_id,
+                    thread_id=quote_topic,
                     return_receipts=True,
                 )
             except PartialSendError as pse:
@@ -1233,7 +1240,7 @@ class SandboxBridgeMixin:
                 rc_txt = strip_quote_tags(str(rc.get("text") or ""))
                 if rc_txt:
                     delivered_texts.append(rc_txt)
-                await self._record_bot_media(int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to"))
+                await self._record_bot_media(int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to"), topic=quote_topic)
             if sent_ids:
                 c.sent_media_in_turn = True
                 c.replied_in_turn = True
@@ -1384,13 +1391,13 @@ class SandboxBridgeMixin:
                 correct = [ci]
             expl = str(args.get("explanation") or "").strip()[:200] or None
             media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl, solution_entities=([] if expl else None))
-            _rt_poll = int(c.thread_id) if (getattr(c, "thread_id", 0) and int(c.thread_id) > 0) else c.msg_id
+            _rt_poll = (c.delivery_reply if c.target else None) or c.delivery_topic or c.delivery_reply
             sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=_rt_poll))
             sent_id = sent_msg.id if sent_msg else None
             if sent_msg is not None and getattr(c, "db", None) is not None and hasattr(c.db, "upsert_chat_poll"):
                 try:
                     from ..context_enrichment import extract_poll_snapshot
-                    psnap = extract_poll_snapshot(sent_msg, int(c.chat_id), int(getattr(c, "thread_id", 0) or 0))
+                    psnap = extract_poll_snapshot(sent_msg, int(c.chat_id), int(getattr(c, "delivery_topic", 0) or 0))
                     if psnap:
                         await c.db.upsert_chat_poll(**psnap)
                 except Exception:
@@ -1427,9 +1434,9 @@ class SandboxBridgeMixin:
                 names.append(b.name)
                 kinds.append("video" if m_kind == "video" else "photo")
             ids = await c.sender.send_album_safe(
-                c.client, c.chat_id, bios, caption=cap, reply_to=c.msg_id,
+                c.client, c.chat_id, bios, caption=cap, reply_to=c.delivery_reply,
                 allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                thread_id=c.thread_id,
+                thread_id=c.delivery_topic,
             )
             self._consume_media_send()
             for idx_a, aid in enumerate(ids):
@@ -1449,7 +1456,7 @@ class SandboxBridgeMixin:
             from ..context_enrichment import format_dice_desc, resolve_dice_emoji
             em = resolve_dice_emoji(str(args.get("emoji") or "🎲"))
             self._consume_media_send()
-            _rt = c.msg_id or (int(c.thread_id) if getattr(c, "thread_id", 0) else None)
+            _rt = c.delivery_reply or (int(c.delivery_topic) if getattr(c, "delivery_topic", 0) else None)
             sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=_rt))
             val = getattr(getattr(sent, "media", None), "value", None)
             sent_id = sent.id if sent else None

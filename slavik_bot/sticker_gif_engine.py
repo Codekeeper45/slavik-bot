@@ -1283,8 +1283,8 @@ async def send_gif_from_tool(
             executor._consume_media_send()
             quota_consumed = True
             sent_sid = await c.sender.send_file_safe(
-                c.client, c.chat_id, inp, caption=caption, reply_to=c.msg_id, action="video",
-                thread_id=c.thread_id, allow_tg_links=allow_links,
+                c.client, c.chat_id, inp, caption=caption, reply_to=c.delivery_reply, action="video",
+                thread_id=c.delivery_topic, allow_tg_links=allow_links,
             )
         except FileReferenceExpiredError:
             # Refresh from account's Saved GIFs
@@ -1301,12 +1301,14 @@ async def send_gif_from_tool(
                 refreshed = None
             if refreshed is not None:
                 sent_sid = await c.sender.send_file_safe(
-                    c.client, c.chat_id, refreshed, caption=caption, reply_to=c.msg_id, action="video",
-                    thread_id=c.thread_id, allow_tg_links=allow_links,
+                    c.client, c.chat_id, refreshed, caption=caption, reply_to=c.delivery_reply, action="video",
+                    thread_id=c.delivery_topic, allow_tg_links=allow_links,
                 )
             else:
                 expired = True
         if not expired:
+            if not sent_sid:
+                raise RuntimeError("У GIF нет подтверждения отправки")
             await c.db.bump_saved_gif_use(eff_did)
             record_sent_doc(int(c.chat_id), eff_did, msg_id=int(sent_sid or 0), kind="gif")
             if sent_sid:
@@ -1346,17 +1348,17 @@ async def send_gif_from_tool(
     sent_sid = None
     if chosen_doc is not None:
         sent_sid = await c.sender.send_file_safe(
-            c.client, c.chat_id, chosen_doc, caption=caption, reply_to=c.msg_id, action="video",
-            thread_id=c.thread_id, allow_tg_links=allow_links,
+            c.client, c.chat_id, chosen_doc, caption=caption, reply_to=c.delivery_reply, action="video",
+            thread_id=c.delivery_topic, allow_tg_links=allow_links,
         )
     else:
         from .burst_sender import _extract_sent_msg_id
         peer = await c.client.get_input_entity(int(c.chat_id))
-        eff_rt = int(c.msg_id or 0) or (int(c.thread_id or 0) if int(c.thread_id or 0) > 0 else 0)
+        eff_rt = int(c.delivery_reply or 0) or (int(c.delivery_topic or 0) if int(c.delivery_topic or 0) > 0 else 0)
         rep_obj = (
             InputReplyToMessage(
                 reply_to_msg_id=eff_rt,
-                top_msg_id=(int(c.thread_id) if int(c.thread_id or 0) > 0 else None),
+                top_msg_id=(int(c.delivery_topic) if int(c.delivery_topic or 0) > 0 else None),
             )
             if eff_rt > 0
             else None
@@ -1373,6 +1375,8 @@ async def send_gif_from_tool(
             upd = await c.client(req_il)
         sent_sid = _extract_sent_msg_id(upd) or getattr(upd, "id", None)
 
+    if not sent_sid:
+        raise RuntimeError("У GIF нет подтверждения отправки")
     gdesc = str(live.get("desc") or q_eff)[:180]
     gtags = str(live.get("tags") or live.get("effective_query") or "")[:160]
     new_did = int(getattr(chosen_doc, "id", 0) or 0)
