@@ -84,6 +84,7 @@ class ToolContext:
     turn_id: str = ""
     trigger_kind: str = "direct"
     is_owner_verified: Optional[bool] = None
+    browser_enabled: bool = False
     last_tool_ok: bool = True
     last_raw_tool_out: str = ""
     last_repl_code: str = ""
@@ -1786,7 +1787,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
         _act_l = str(args.get("action") or "").strip().lower()
-        is_repeatable_interactive = name in ("click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
+        is_repeatable_interactive = name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
         if name == "click_bot_button" and not side_effect_free:
             if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
                 lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."
@@ -1861,7 +1862,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
-        elif not side_effect_free and not out.startswith("СТОП —"):
+        elif name != "browser" and not side_effect_free and not out.startswith("СТОП —"):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
         outcome = ToolOutcome(
             tool=name,

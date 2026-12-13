@@ -10,6 +10,7 @@ from ..pinterest import get_pinterest_client, parse_board_ref
 from ._shared import WEB_CRAWL_MAX_PAGES, wrap_untrusted
 
 WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
+    "browser",
     "web_search",
     "web_image_search",
     "pinterest_search",
@@ -51,6 +52,10 @@ def _strip_web_boilerplate(raw_text: str, max_chars: int = 220) -> str:
 async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> Optional[str]:
     """Handle Section 7 Web Research tools on behalf of `ToolExecutor`."""
     c = executor.ctx
+
+    if name == "browser":
+        from . import browser
+        return wrap_untrusted("публичная страница браузера", await browser.run(c, args))
 
     if name == "web_search":
         inc_img = bool(args.get("include_images", False))

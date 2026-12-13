@@ -4864,6 +4864,11 @@ class SlavikUserbot:
             if not _hidden_tools
             else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
         )
+        from .tool_domains import browser
+        if (not str(trigger_reason or "").startswith("shadow_bench:")
+                and not getattr(self, "_historical_shadow", False) and browser.available()):
+            tctx.browser_enabled = True
+            turn_tools = list(turn_tools) + [browser.TOOL_SCHEMA]
         # Chat-specific capability: the Toster show archive exists for the TosterScript fandom chats
         from .tool_domains import toster_archive as _ta
         _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")
@@ -5270,7 +5275,8 @@ class SlavikUserbot:
                     else:
                         tool_errors_count += 1
                     tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
-                    is_dup_call = tsig in seen_tool_sigs
+                    # Browser refs and page state change even with identical arguments.
+                    is_dup_call = fn != "browser" and tsig in seen_tool_sigs
                     if is_dup_call:
                         duplicate_tool_calls += 1
                     else:

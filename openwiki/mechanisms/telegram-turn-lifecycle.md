@@ -13,8 +13,12 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T18:09:55.849Z
+    at: 2026-12-13T18:19:08.083Z
 sources:
+  - id: openwiki-source-c19ca4d5b23b9fbd21e2f965
+    resource: repo://deploy/browser/install.sh
+  - id: openwiki-source-5298c1842009cc3c8aa14e21
+    resource: repo://deploy/browser/start.sh
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
@@ -41,17 +45,23 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-939af4e3cbdae21d096bf165
+    resource: repo://slavik_bot/tool_domains/browser.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-91dfd3ab435dca4d3713e40c
+    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-d2fee580b7705edc07a28094
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
+  - id: openwiki-source-a5db67fc5abfe6cc8e4ada55
+    resource: repo://tests/test_browser.py
   - id: openwiki-source-299b8dc67fe754676c3813d6
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-13T18:09:55.849Z" }
+generated: { by: "codex", at: "2026-12-13T18:19:08.083Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -96,6 +106,14 @@ flowchart LR
 GLM видит реплики, частоту повторов и до трёх популярных ответов из чата. Блоки идут в декабрьском порядке. При нехватке места приоритет получают отношения, недавние ответы, медиа и воспоминания. Коучу доступны только воспоминания с видимыми для Terra ссылками. Указатели на локальные источники у Terra различают автора и предмет сообщения. Совет GLM завершает запрос. Решение и формулировку выбирает Terra.
 
 Обёртка `execute` передаёт аргументы в `execute_detailed`. Ключ кэша и тип операции определяются при обработке результата вызова через `execute_outcome`.
+
+## Внешний браузер Camofox
+
+Славик выбирает `browser`, когда нужно взаимодействовать со страницей. `open` возвращает идентификатор вкладки и снимок доступных элементов. После `type`, `click` и навигации инструмент запрашивает новый снимок. `tabs` показывает и всплывающие вкладки. `vision` читает снимок экрана через модель зрения чата. При неопределённом результате нужно сначала проверить вкладку. Ответы страниц поступают модели как недоверенные данные.
+
+Вкладки разделены по чату, теме и автору. Действия выполняются последовательно. В историческом прогоне браузер отсутствует. У Славика свой экземпляр Camofox, доступ к профилям Гермеса ему не нужен.
+
+Для первой установки из корня проекта под пользователем сервиса собери образ командой `docker build -t slavik-browser:1.13.0 deploy/browser` и запусти `sh deploy/browser/install.sh`. Ключ хранится в `~/.config/slavik-browser/access`. По умолчанию сервис слушает на `127.0.0.1:9381` на хосте, внешний HTTPS-адрес задаёт `SLAVIK_BROWSER_URL`. В контейнере правила сети применяются до запуска браузера и сброса полномочий. Проверяй открытие публичной страницы, ввод, переход и чтение результата отдельной тестовой сессией.
 
 ## Доставка при удалении сообщения
 
