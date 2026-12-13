@@ -165,6 +165,18 @@ def set_clock(when):
     clock._replay = True
 
 
+def chain_case(pairs):
+    """A chronological replay with one database, original speakers and fresh bot turns."""
+    steps = [{**p["case"], "old_ids": p["old"]["sent"]} for p in pairs]
+    start = steps[0]
+    if len(steps) < 2 or any((s["chat_id"], s["thread_id"] or 0) !=
+                             (start["chat_id"], start["thread_id"] or 0) for s in steps):
+        raise ValueError("a chain must stay inside one chat topic")
+    if any(a["origin_msg_id"] >= b["origin_msg_id"] for a,b in zip(steps,steps[1:])):
+        raise ValueError("messages out of order")
+    return {**start, "prompts": [s["prompts"][0] for s in steps], "chain": steps}
+
+
 async def run(settings, args):
     from slavik_bot.shadow_bench.history import cut_history
     from slavik_bot.shadow_bench.runner import run_single_shadow_case
@@ -172,6 +184,10 @@ async def run(settings, args):
     calls = args.calls
     pairs = json.loads((ROOT / "cases.json").read_text())
     cases = [p["case"] for p in pairs if "case" in p]
+    if args.chain:
+        by_id = {p["old"]["id"]: p for p in pairs if "case" in p}
+        sequence = [by_id[i] for i in args.ids]
+        cases = [chain_case(sequence)]
     random.Random(1212).shuffle(cases)
     first = args.ids or [
         4424,
@@ -252,6 +268,8 @@ async def run(settings, args):
                     media_mode="mock",
                     case_timeout_sec=300,
                 )
+                if args.chain:
+                    result["chain_ids"] = args.ids
                 result["routes"] = list(calls)
                 result.update(args.voice)
                 result["topics"] = case["forum_topics"]
@@ -262,7 +280,7 @@ async def run(settings, args):
                         result["voice_trace"].get("profile") != profile
                         or result["voice_trace"].get("director_ok") is False))
                     or any(r["error"] for r in result["records"])
-                    or not (result["records"] or result["gate_decisions"] == [False])
+                    or not (result["records"] or result["gate_decisions"] and not any(result["gate_decisions"]))
                     or not any(s == 200 for _, s in calls)
                     or any(s in (429, 503) for _, s in calls)
                     or any(t.get("model") != "gpt-6.1-terra" for t in result["records"])
@@ -284,6 +302,8 @@ async def run(settings, args):
                     failures = 0
                     write(dest, result)
                     (OUT / "retry" / (key + ".json")).unlink(missing_ok=True)
+            if not args.ids:
+                await asyncio.sleep(25)  # pace the offline queue behind live traffic
             if args.once:
                 return
 
@@ -297,6 +317,7 @@ if __name__ == "__main__":
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
     ap.add_argument("--profile", choices=("new","dec8","dec8_plus","angle"))
+    ap.add_argument("--chain", action="store_true")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
     if (
@@ -325,6 +346,11 @@ if __name__ == "__main__":
     if args.profile:
         OUT = ROOT / args.profile
     OUT.mkdir(exist_ok=True)
+    if args.chain:
+        if not args.ids:
+            ap.error("--chain requires --ids")
+        OUT = OUT / "chains"
+        OUT.mkdir(exist_ok=True)
     (OUT / "retry").mkdir(exist_ok=True)
     logging.disable(logging.WARNING)
     if args.init:
