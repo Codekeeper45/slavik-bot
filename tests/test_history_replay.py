@@ -87,3 +87,20 @@ def test_shadow_message_keeps_topic_without_reply():
         thread_id=123,
     )
     assert topic_of(msg) == 123 and msg.reply_to_msg_id is None
+
+
+def test_chain_replay_uses_separate_authors_and_one_topic():
+    from scripts.replay_history import chain_case
+
+    def step(mid, author, thread):
+        return {"old":{"sent":[mid+1]}, "case":{"origin_msg_id":mid,"sender_id":author,
+                "chat_id":42,"thread_id":thread,"prompts":[str(mid)]}}
+
+    a, b = step(10, 77, 4), step(14, 78, 4)
+    out = chain_case([a,b])
+    assert out["prompts"] == ["10","14"]
+    assert [s["sender_id"] for s in out["chain"]] == [77,78]
+    with pytest.raises(ValueError):
+        chain_case([a,step(14,77,7)])
+    with pytest.raises(ValueError):
+        chain_case([b,a])

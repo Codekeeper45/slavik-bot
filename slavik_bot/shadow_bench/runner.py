@@ -617,6 +617,8 @@ async def run_single_shadow_case(
         import contextlib
         tel_cm = contextlib.nullcontext() if telemetry_already_isolated else isolated_shadow_telemetry(branch.root_dir)
         with tel_cm:
+            chain = case.get("chain") if historical else None
+            remap = {}
             for turn_idx, prompt_text in enumerate(prompts):
                 if turn_idx == 0 and context_mode == "at_msg_id" and origin_msg_id > 0:
                     cur_mid = origin_msg_id
@@ -624,14 +626,28 @@ async def run_single_shadow_case(
                     cur_mid = next_user_mid
                     next_user_mid += 1
 
-                trig_media = (case.get("trigger_media") or {}) if turn_idx == 0 else {}
+                current = chain[turn_idx] if chain else case
+                if chain:
+                    sender_id = current["sender_id"]
+                    sender_name = current.get("sender_name") or "Участник"
+                    sender_username = current.get("sender_username") or ""
+                    is_owner = current["is_owner"]
+                    if turn_idx:
+                        cur_mid = outbox.alloc_msg_id()
+                    remap[current["origin_msg_id"]] = cur_mid
+                old_reply = current.get("reply_to_msg_id")
+                reply = old_reply if not turn_idx else None
+                if chain and old_reply:
+                    reply = remap.get(old_reply, old_reply if old_reply < origin_msg_id else None)
+                first_bot_id = outbox.next_msg_id
+                trig_media = (current.get("trigger_media") or {}) if chain or turn_idx == 0 else {}
                 await case_db.save_message(
                     chat_id=chat_id,
                     msg_id=cur_mid,
                     sender_id=sender_id,
                     sender_name=sender_name,
                     sender_username=sender_username,
-                    reply_to_msg_id=(case.get("reply_to_msg_id") if turn_idx == 0 else None),
+                    reply_to_msg_id=reply,
                     text=str(prompt_text),
                     media_type=str(trig_media.get("media_type") or ""),
                     media_desc=str(trig_media.get("media_desc") or ""),
@@ -643,15 +659,15 @@ async def run_single_shadow_case(
                 )
                 prev_tid = _max_trace_id_in_sqlite(case_db_path)
                 chat_row = await case_db.get_chat(chat_id) or chat_row
-                trig_kind = str(case.get("trigger_kind") or "direct")
-                if turn_idx == 0 and trig_kind == "context_ai" and case.get("decision_gate"):
+                trig_kind = str(current.get("trigger_kind") or "direct")
+                if (chain or turn_idx == 0) and trig_kind == "context_ai" and current.get("decision_gate"):
                     # Replay the real Decision-1 gate first: most unasked-interjection failures happened there.
                     gate_ok = bool(await asyncio.wait_for(
                         bot._decide_context_reply(
                             _shadow_gate_event(
                                 chat_id=chat_id, msg_id=cur_mid, sender_id=sender_id, sender_name=sender_name,
                                 sender_username=sender_username, text=str(prompt_text),
-                                reply_to_msg_id=case.get("reply_to_msg_id"), thread_id=case_thread_id,
+                                reply_to_msg_id=reply, thread_id=case_thread_id,
                                 trigger_media=trig_media,
                             ),
                             str(prompt_text),
@@ -672,7 +688,7 @@ async def run_single_shadow_case(
                         sender_username=sender_username,
                         trigger_text=str(prompt_text),
                         is_dm=bool(case.get("is_dm")),
-                        reply_to_id=(int(case["reply_to_msg_id"]) if (turn_idx == 0 and case.get("reply_to_msg_id")) else None),
+                        reply_to_id=reply,
                         is_owner=is_owner,
                         trigger_kind=trig_kind,
                         trigger_reason=f"shadow_bench:{effective_case_id}",
@@ -680,6 +696,8 @@ async def run_single_shadow_case(
                     ),
                     timeout=case_timeout_sec,
                 )
+                if chain:
+                    remap.update(zip(current["old_ids"], range(first_bot_id, outbox.next_msg_id)))
                 if media_mode == "real":
                     try:
                         await bot.art.drain_active_jobs(timeout=max(120.0, float(case_timeout_sec)))

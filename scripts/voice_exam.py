@@ -1,11 +1,12 @@
 """Voice exam (stage B, AGENTS.md: no voice change without it): the same real scenes, three voices, a blind choice.
 
+  compare  — real v15 shadow replay results, grouped by case and generation profile.
   collect  — on the server, read-only: real scenes from the chat DB, with the kind of moment from Decision-1
              (all kinds: business, trouble, praise, a jab, banter), plus scenes from an extra JSON file.
   run      — on the server, network only: for every scene the answers of
                A  the 7-8 December voice (persona + StyleCoach note),
                B  the new voice (short character + director note + kind of moment), one answer,
-               C  the new voice with drafts for banter (what production does with voice_profile=new).
+               C  the new voice with drafts for banter (legacy v14.2 control).
              Tools are off in the exam: one reply as it would go to the chat.
   html     — on the laptop: a local page that shows each scene with the three answers in random order and
              keeps the choice in the browser. Never publish it: the scenes are people's real messages.
@@ -230,15 +231,16 @@ paint();
 NAMES = {"A": "7–8 декабря", "B": "новый", "C": "новый с черновиками и опытом", "none": "все мимо"}
 
 
-def build_html(args: argparse.Namespace) -> None:
-    res = json.load(open(args.results, encoding="utf-8"))
+def build_html(args: argparse.Namespace, *, rows=None, names=NAMES) -> None:
+    res = rows if rows is not None else json.loads(Path(args.results).read_text())
+
     rnd = random.Random(14)
     blocks = []
     for n, r in enumerate(res, 1):
         opts = [("A", r.get("A") or ""), ("B", r.get("B") or ""), ("C", r.get("C") or "")]
         rnd.shuffle(opts)
         buttons = "".join(
-            f'<button class="opt" data-v="{v}">{html.escape(t).replace("||", " ‖ ")} <span class="who">· {NAMES[v]}</span></button>'
+            f'<button class="opt" data-v="{v}">{html.escape(t).replace("||", " ‖ ")} <span class="who">· {names[v]}</span></button>'
             for v, t in opts
         )
         blocks.append(
@@ -249,8 +251,49 @@ def build_html(args: argparse.Namespace) -> None:
             f'<button class="opt bad" data-v="none">все мимо</button></section>'
         )
     page = PAGE.replace("__SCENES__", "\n".join(blocks)).replace("__STAMP__", json.dumps(str(int(time.time()))))
+    if rows is not None:
+        page = page.replace("7–8 дек.:", "Декабрь:").replace("новый с черновиками и опытом:", "v15:").replace("новый:", "v14.2:")
     Path(args.out).write_text(page, encoding="utf-8")
     print(f"{args.out}: {len(res)} scenes")
+
+
+def compare_replays(args: argparse.Namespace) -> None:
+    """Render only complete matched triples, without generating any additional answers."""
+    root = Path(args.directory)
+    profiles = {"A": "dec8", "B": "new", "C": "dec8_plus"}
+    db = sqlite3.connect(f"file:{root / 'snapshot.db'}?mode=ro&immutable=1", uri=True)
+    db.row_factory = sqlite3.Row
+    scenes = []
+    try:
+        for pair in json.loads((root / "cases.json").read_text()):
+            case = pair.get("case")
+            if not case:
+                continue
+            key = str(int(case["case_id"]))
+            answers = {}
+            for letter, profile in profiles.items():
+                path = root / profile / f"{key}.json"
+                if not path.exists():
+                    break
+                result = json.loads(path.read_text())
+                if result.get("execution_error") or result.get("voice_trace", {}).get("profile") != profile:
+                    break
+                out = result["outbox"]
+                texts = [str(m["text"]) for m in out["messages"] if m.get("text")]
+                texts += [f"[{kind}]" for kind in ("files","stickers","voices","reactions","art_jobs") if out.get(kind)]
+                answers[letter] = "\n".join(texts) or "[пауза]"
+            if len(answers) != 3:
+                continue
+            history = db.execute("""SELECT * FROM messages WHERE chat_id=? AND msg_id<?
+                AND ts<? AND coalesce(thread_id,0)=? ORDER BY msg_id DESC LIMIT 6""",
+                (case["chat_id"],case["origin_msg_id"],case["origin_ts"],case["thread_id"] or 0)).fetchall()
+            scenes.append(dict(id=key, chat=case["chat_title"], history=[_line(x) for x in reversed(history)],
+                               trigger=f'{case["sender_name"]}: {case["prompts"][0]}', **answers))
+    finally:
+        db.close()
+    if not scenes:
+        raise ValueError("Нет полных троек для сравнения")
+    build_html(args, rows=scenes, names={"A":"Декабрь", "B":"v14.2", "C":"v15", "none":"все мимо"})
 
 
 def main() -> None:
@@ -262,7 +305,12 @@ def main() -> None:
     r = sub.add_parser("run"); r.add_argument("--scenes", required=True); r.add_argument("--out", required=True); r.add_argument("--conc", type=int, default=3)
     r.add_argument("--wins-status", default="", help="подмешать в C примеры из voice_wins с этим статусом (live, trial)")
     h = sub.add_parser("html"); h.add_argument("--results", required=True); h.add_argument("--out", required=True)
+    comp = sub.add_parser("compare")
+    comp.add_argument("--directory", required=True)
+    comp.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.cmd == "compare":
+        return compare_replays(args)
     if args.cmd == "collect":
         asyncio.run(collect(args))
     elif args.cmd == "run":
