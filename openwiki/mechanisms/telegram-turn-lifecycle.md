@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T04:50:31.559Z
+    at: 2026-12-13T09:20:54.079Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -23,14 +23,16 @@ sources:
     resource: repo://slavik_bot/context_threads.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
+  - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
+    resource: repo://slavik_bot/memory_engine/evolution.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
+  - id: openwiki-source-aff942a1f1a815aa6626d740
+    resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
-  - id: openwiki-source-2634c28d2e6587b408b02aaa
-    resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
   - id: openwiki-source-67848d5679d2d1c0587f8e97
@@ -48,7 +50,9 @@ generated: { by: "codex", at: "2026-12-13T04:50:31.559Z" }
 
 **Голос.** Настройка `voice_profile=new` выбирает декабрьскую основу с профилем генерации `dec8_plus`. Сохраняется приоритет индивидуальной настройки чата. `dec8` даёт декабрьский эталон, значение `v14` возвращает прежнего режиссёра на следующем ходе. Код команды владельца не менялся.
 
-Из окна диалога GLM видит сообщения Славика среди реплик людей. Дополнительные списки собственных ответов и примеров из `voice_wins` в этот вариант не передаются. Коуч может предложить два разных захода или вернуть `[PASS]`. Terra видит совет при его наличии и сама выбирает ход. Телеметрия `style_coach` различает профиль, успешное воздержание и ошибку вызова.
+GLM получает реплики Славика вместе с остальным диалогом. В режиме `dec8_plus` дополнительные списки его ответов и примеров из `voice_wins` коучу не передаются. Декабрьский режиссёр предлагает угол, тон и два варианта начала ответа. Дополнительная подсказка помогает отличить повод для шутки от искреннего вопроса или беды. Terra сама выбирает ход. После вызова инструментов ей снова доступно краткое напоминание о совете.
+
+**Память о себе.** По тексту обращения Славик ищет до двух активных записей о себе в общей памяти и памяти этого чата. Они дополняют раздел «О себе». Настройка `self_growth_enabled=0` приостанавливает добавление и обновление взглядов через `upsert_evolution_entry` кроме импорта прежних записей. Существующая история доступна для чтения. Ночной отбор ответов управляется отдельно через `voice_wins_enabled`.
 
 **Контекст.** Воспоминания для коуча ограничены источниками, доступными Terra. Уточнения и правки того же автора поступают в рабочий контекст через `TurnUpdates`. Для адресации служит `delivery_target`. Он меняет адрес последующих публикаций в текущем чате, сохраняя исходную тему поиска. В квитанции `ok=null` означает отсутствие подтверждения. Проверка не повторяет отправку.
 
@@ -89,7 +93,7 @@ sequenceDiagram
     BOT->>Q: _user_inflight + check_and_consume('msg')
     BOT->>BOT: _chat_lock(chat_id) + telemetry_scope(turn_id) [pre_turn_db_ms]
     BOT->>MEM: resolve_sliding_window() + lock-free RO recall_system1() [recall_ms]
-    BOT->>BOT: Подготовить совет GLM с учётом памяти и ветки
+    BOT->>BOT: Найти уместные воспоминания о себе и запросить совет GLM
     BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, dyn_ctx)
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=900s (video_director=600s, python_repl=420s)
         BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
