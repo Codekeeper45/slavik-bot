@@ -4297,10 +4297,6 @@ class SlavikUserbot:
                     sbx_status = ""
         _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
         _search_nb_blk = ""
-        _self_evo_blk = ""
-        _pers_guidance = None
-        _pers_dyn_blk = ""
-        _planned_model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         try:
             from .search_notebook import format_search_notebook_block, list_recent_findings
             _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=6)
@@ -4308,60 +4304,10 @@ class SlavikUserbot:
         except Exception:
             _search_nb_blk = ""
         if _is_slavik_persona:
-            try:
-                from .memory_engine.evolution import _norm_topic, format_self_evolution_block, list_evolution_entries
-                _evo_rows = await list_evolution_entries(self.db, chat_id, include_global=True, status="active", limit=10)
-                _self_evo_blk = format_self_evolution_block(_evo_rows, max_chars=720)
-                if _evo_rows and self_lore_hits:
-                    _evo_topics = {_norm_topic(r.get("topic") or "") for r in _evo_rows if r.get("topic")}
-                    self_lore_hits = [
-                        sl for sl in self_lore_hits
-                        if not (
-                            str(sl.get("slug") or "").startswith("self_note_")
-                            and _norm_topic(sl.get("title") or "") in _evo_topics
-                        )
-                    ]
-            except Exception:
-                _self_evo_blk = ""
-        _bot_reps_f = [str(m.get("text") or "").strip() for m in recent if m.get("is_bot") and str(m.get("text") or "").strip()][-20:]
-        if len(_bot_reps_f) < 16 and hasattr(self.db, "get_recent_bot_interactions"):
-            try:
-                _extra_bot = await self.db.get_recent_bot_interactions(chat_id, limit=20, thread_id=(thread_id or None))
-                _seen_br = set(_bot_reps_f)
-                _older_br = [
-                    str(bt.get("text") or "").strip()
-                    for bt in reversed(_extra_bot or ())
-                    if str(bt.get("text") or "").strip() and str(bt.get("text") or "").strip() not in _seen_br
-                ]
-                _bot_reps_f = (_older_br + _bot_reps_f)[-20:]
-            except Exception:
-                pass
-        if _is_slavik_persona:
-            try:
-                from .personality_engine import compose_personality_guidance
-                _ripe_loops: list[dict[str, Any]] = []
-                if hasattr(self.memory_engine, "list_ripe_open_loops"):
-                    try:
-                        _ripe_loops = await self.memory_engine.list_ripe_open_loops(chat_id, min_age_sec=12 * 3600.0, max_age_sec=7 * 86400.0, limit=4)
-                    except Exception:
-                        _ripe_loops = []
-                _pers_guidance, meme_hits = compose_personality_guidance(
-                    chat_id=chat_id,
-                    sender_id=sender_id,
-                    active_model=str(_planned_model or ""),
-                    style_coach_ok=True,
-                    golden_replies=golden_replies,
-                    recent_bot_replies=_bot_reps_f,
-                    meme_hits=meme_hits,
-                    ripe_open_loops=_ripe_loops,
-                    meme_tracker=getattr(self, "meme_tracker", None),
-                    loop_tracker=getattr(self, "loop_tracker", None),
-                )
-                _pers_dyn_blk = _pers_guidance.render_dyn_block(max_chars=520)
-            except Exception as _pe:
-                log.debug("PersonalityEngine guidance skipped: %s", _pe)
-                _pers_guidance = None
-                _pers_dyn_blk = ""
+            from .memory_engine.evolution import search_self_entries
+            matches = await search_self_entries(self.db, chat_id, trigger_text)
+            existing = {item.get("content") for item in self_lore_hits or ()}
+            self_lore_hits = list(self_lore_hits or ()) + [m for m in matches if m["content"] not in existing]
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
             owner_id=self.settings.owner_id,
@@ -4399,8 +4345,6 @@ class SlavikUserbot:
                 else ""
             ),
             search_notebook_block=_search_nb_blk,
-            self_evolution_block=_self_evo_blk,
-            personality_guidance_block=_pers_dyn_blk,
         )
 
         reply_block = ""
@@ -4669,8 +4613,10 @@ class SlavikUserbot:
                         self_lore=(self_lore_hits if _is_slavik_persona else None),
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
-                        golden_replies=golden_replies,
-                        recent_bot_replies=_bot_reps_f[-8:],
+                        golden_replies=None if plus_voice else golden_replies,
+                        recent_bot_replies=None if plus_voice else [
+                            str(m["text"]) for m in recent if m.get("is_bot") and m.get("text")
+                        ][-8:],
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
@@ -4753,15 +4699,6 @@ class SlavikUserbot:
             raise
         except Exception as m3_e:
             log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
-
-        if not plus_voice and _is_slavik_persona and not style_coach_block and not (_pers_guidance and _pers_guidance.voice_parity_block):
-            try:
-                from .personality_engine import build_voice_parity_block
-                _vp_fb = build_voice_parity_block(str(_planned_model or ""), golden_replies, style_coach_ok=False)
-                if _vp_fb:
-                    dyn_ctx = dyn_ctx + "\n\n" + _vp_fb
-            except Exception:
-                pass
 
         assembled = assemble_chat_messages(
             static_sys=static_sys,

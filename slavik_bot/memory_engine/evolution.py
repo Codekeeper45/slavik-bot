@@ -834,10 +834,10 @@ async def search_self_entries(db: Any, chat_id: int, query: str, *, limit: int =
     try:
         cur = await _ro_conn(db).execute(
             """SELECT m.* FROM memory_fts_v3 f JOIN memory_items m ON m.id = f.item_id
-               WHERE memory_fts_v3 MATCH ? AND m.family = 'self' AND m.status = 'active'
+               WHERE memory_fts_v3 MATCH ? AND m.scope_chat_id IN (0, ?) AND m.family = 'self' AND m.status = 'active'
                  AND m.superseded_by_id IS NULL
                ORDER BY rank LIMIT ?""",
-            (match, lim),
+            (match, int(chat_id), lim),
         )
         rows = await cur.fetchall()
     except Exception:
