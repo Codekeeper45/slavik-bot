@@ -854,6 +854,8 @@ class Database:
         await self.conn.executescript(SCHEMA_SQL + analysis_schema)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self._apply_migrations()
+        from .flight import bootstrap
+        await bootstrap(self)
         await self._sync_vec_fts_rowids()
         await self.conn.commit()
         if str(self.path) != ":memory:" and self.path.exists():
@@ -936,6 +938,8 @@ class Database:
             pass
 
     async def close(self) -> None:
+        if hasattr(self, "flight"):
+            await self.flight.flush()
         for ec in list(self._extra_conns):
             try:
                 await ec.close()
@@ -1538,6 +1542,7 @@ class Database:
         deleted = 0
         async with self._vec_lock:
             async with self._write_lock:
+                await self.flight.erase_locked(chat_id, ids)
                 for i in range(0, len(ids), 400):
                     chunk = ids[i : i + 400]
                     ph = ",".join("?" for _ in chunk)
@@ -2929,6 +2934,7 @@ class Database:
         """Keep audit_log, usage_window, and done agenda_items bounded so SQLite never bloats."""
         now = time.time()
         async with self._write_lock:
+            await self.flight.prune_locked()
             c1 = await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now - 48 * 3600,))
             c2 = await self.conn.execute(
                 "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 5000)"
@@ -2937,16 +2943,16 @@ class Database:
                 "DELETE FROM agenda_items WHERE status != 'pending' AND ping_at < ?", (now - 30 * 86400,)
             )
             await self.conn.execute(
-                "DELETE FROM turn_traces WHERE id NOT IN (SELECT id FROM turn_traces ORDER BY id DESC LIMIT 5000)"
+                "DELETE FROM turn_traces WHERE ts<?", (now-180*86400,)
             )
             c4 = await self.conn.execute(
-                "DELETE FROM decision_log WHERE id NOT IN (SELECT id FROM decision_log ORDER BY id DESC LIMIT 20000)"
+                "DELETE FROM decision_log WHERE ts<?", (now-180*86400,)
             )
             c5 = await self.conn.execute(
-                "DELETE FROM chat_feedback WHERE id NOT IN (SELECT id FROM chat_feedback ORDER BY id DESC LIMIT 20000)"
+                "DELETE FROM chat_feedback WHERE ts<?", (now-180*86400,)
             )
             c6 = await self.conn.execute(
-                "DELETE FROM model_usage_log WHERE id NOT IN (SELECT id FROM model_usage_log ORDER BY id DESC LIMIT 50000)"
+                "DELETE FROM model_usage_log WHERE ts<?", (now-180*86400,)
             )
             await self.conn.execute(
                 "DELETE FROM benchmark_snapshots WHERE id NOT IN (SELECT id FROM benchmark_snapshots ORDER BY id DESC LIMIT 3000)"
@@ -3223,6 +3229,8 @@ class Database:
         summary: str = "",
         error: str = "",
     ) -> None:
+        if chat_id > 0:
+            summary, error = "", "error" if error else ""
         async with self._write_lock:
             await self.conn.execute(
                 """
@@ -3769,6 +3777,21 @@ class Database:
         efficiency: Optional[dict[str, Any]] = None,
         phases: Optional[dict[str, Any]] = None,
     ) -> int:
+        from .flight import record, clean, save_receipts
+        from .telemetry import current_turn_id
+        import uuid
+        turn_id = turn_id or uuid.uuid4().hex[:16]
+        reasoning_preview = ""
+        if chat_id > 0:
+            trigger_text = final_text = ""
+            recall_summary = {}
+            steps = [{k:s[k] for k in ("tool","step","ms","ok","out_len") if k in s} for s in steps]
+            error = "error" if error else ""
+        else:
+            steps, trigger_text, final_text, recall_summary, error = clean([steps,trigger_text,final_text,recall_summary,error])
+        if current_turn_id() == turn_id:
+            record("turn.final", dict(steps=steps, text=final_text, recall=recall_summary, phases=phases),
+                   ms=total_ms, ok=not error)
         async with self._write_lock:
             cur = await self.conn.execute(
                 """
@@ -3791,7 +3814,7 @@ class Database:
                     str(trigger_kind or "direct")[:32],
                     str(trigger_text or "")[:600],
                     str(final_text or "")[:1200],
-                    json.dumps([int(x) for x in (sent_msg_ids or ())[:20]]),
+                    json.dumps([int(x) for x in (sent_msg_ids or ())]),
                     json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:6000],
                     (float(decision_score) if decision_score is not None else None),
                     str(reasoning_preview or "")[:1500],
@@ -3813,6 +3836,7 @@ class Database:
                     json.dumps(phases or {}, ensure_ascii=False, default=str)[:1200],
                 ),
             )
+            await save_receipts(self.conn,chat_id,turn_id,sent_msg_ids,steps)
             await self.conn.commit()
             return int(cur.lastrowid or 0)
 
@@ -3904,6 +3928,11 @@ class Database:
         mid = int(bot_msg_id or 0)
         if mid <= 0:
             return None
+        hit = await (await self.conn.execute("""SELECT d.turn_id,d.ts,d.thread_id,t.trigger_kind
+            FROM delivery_receipts d LEFT JOIN turn_traces t ON t.turn_id=d.turn_id
+            WHERE d.chat_id=? AND d.msg_id=?""",(chat_id, mid))).fetchone()
+        if hit:
+            return await self.get_turn_trace_by_turn_id(hit["turn_id"]) or dict(hit)
         cur = await self.conn.execute(
             "SELECT * FROM turn_traces WHERE chat_id = ? AND sent_msg_ids_json LIKE ? ORDER BY id DESC LIMIT 10",
             (int(chat_id), f"%{mid}%"),
@@ -3934,6 +3963,16 @@ class Database:
     ) -> int:
         if self.conn is None:
             return 0
+        from .telemetry import current_scope
+        scope = current_scope()
+        if scope["chat_id"] == chat_id and scope["msg_id"] == msg_id:
+            turn_id = turn_id or scope["turn_id"]
+            from .flight import record
+            record("decision",dict(subsystem=subsystem,input=input_state,decision=decision,score=score,meta=meta),
+                   ms=latency_ms,sources=(meta or {}).get("recent_msg_ids") or ())
+        if chat_id > 0:
+            reason = input_state = ""
+            meta = {}
         async with self._write_lock:
             cur = await self.conn.execute(
                 """
@@ -4028,6 +4067,15 @@ class Database:
     ) -> int:
         if self.conn is None:
             return 0
+        if chat_id > 0:
+            actor_name = preview = emoji = sentiment = ""
+            meta = {}
+        if bot_msg_id and (not turn_id or not thread_id):
+            receipt = await (await self.conn.execute("SELECT * FROM delivery_receipts WHERE chat_id=? AND msg_id=?",
+                                                       (chat_id,bot_msg_id))).fetchone()
+            if receipt:
+                turn_id = turn_id or receipt["turn_id"]
+                thread_id = thread_id or receipt["thread_id"]
         async with self._write_lock:
             cur = await self.conn.execute(
                 """
@@ -4321,6 +4369,8 @@ class Database:
     ) -> int:
         if self.conn is None:
             return 0
+        if chat_id > 0 and error:
+            error = "error"
         if cost_usd is None or cost_rub is None:
             from .pricing import estimate_usage_cost
             pcfg = await self.get_pricing_config()
@@ -4847,6 +4897,7 @@ class Database:
         chat_id: int = 0,
         reviewer: str = "antigravity",
         bot_version: str = "",
+        reviewed_ids: Optional[list[int]] = None,
         from_trace_id: int = 0,
         to_trace_id: int = 0,
         turns_reviewed: int = 0,
@@ -4861,6 +4912,9 @@ class Database:
         if not bot_version:
             from .telemetry import get_bot_version
             bot_version = get_bot_version()
+        selected = sorted(set(int(x) for x in (reviewed_ids or [])))
+        if selected:
+            from_trace_id,to_trace_id,turns_reviewed=selected[0],selected[-1],len(selected)
         norm_actions: list[dict[str, Any]] = []
         for idx, it in enumerate(action_items or (), 1):
             if not isinstance(it, dict):
@@ -4894,6 +4948,17 @@ class Database:
                     json.dumps(norm_actions, ensure_ascii=False)[:8000],
                 ),
             )
+            if from_trace_id and to_trace_id and turns_reviewed:
+                covered = await self.conn.execute("""SELECT id FROM turn_traces
+                    WHERE id BETWEEN ? AND ? AND (?=0 OR chat_id=?)""",
+                    (from_trace_id,to_trace_id,chat_id,chat_id))
+                ids = await covered.fetchall()
+                if selected:
+                    wanted=set(selected)
+                    ids=[r for r in ids if r[0] in wanted]
+                if len(ids) == turns_reviewed:
+                    await self.conn.executemany("INSERT OR IGNORE INTO review_coverage VALUES(?,?)",
+                                                [(i[0],cur.lastrowid) for i in ids])
             await self.conn.commit()
             return int(cur.lastrowid or 0)
 
@@ -4953,85 +5018,8 @@ class Database:
         return rev
 
     async def get_ai_reviewer_status(self, *, chat_id: Optional[int] = None) -> dict[str, Any]:
-        """Compute unreviewed turns/anomalies watermark & whether Antigravity should be called."""
-        thr_turns = max(5, min(500, int(float(await self.get_setting("ai_review_threshold_turns", "25") or 25))))
-        thr_anom = max(1, min(100, int(float(await self.get_setting("ai_review_threshold_anomalies", "6") or 6))))
-        dm_enabled = int(float(await self.get_setting("ai_review_dm_enabled", "1") or 1))
-        last_dm_ts = float(await self.get_setting("ai_review_last_dm_ts", "0") or 0.0)
-
-        cid_q = int(chat_id) if (chat_id is not None and int(chat_id) != 0) else None
-        if cid_q is not None:
-            cur_r = await self.conn.execute(
-                "SELECT * FROM ai_reviews WHERE chat_id IN (?, 0) ORDER BY id DESC LIMIT 1",
-                (cid_q,),
-            )
-        else:
-            cur_r = await self.conn.execute("SELECT * FROM ai_reviews ORDER BY id DESC LIMIT 1")
-        last_row = await cur_r.fetchone()
-        last_rev = self._hydrate_ai_review(last_row) if last_row else None
-        watermark_id = int(last_rev["to_trace_id"]) if last_rev else 0
-
-        if cid_q is not None:
-            cur_c = await self.conn.execute(
-                """
-                SELECT COUNT(*) AS n,
-                       SUM(CASE WHEN anomaly_score >= 20 OR error != '' THEN 1 ELSE 0 END) AS anom,
-                       SUM(CASE WHEN error != '' THEN 1 ELSE 0 END) AS errs,
-                       MAX(id) AS max_id,
-                       MIN(id) AS min_id
-                FROM turn_traces
-                WHERE id > ? AND chat_id = ?
-                """,
-                (watermark_id, cid_q),
-            )
-        else:
-            cur_c = await self.conn.execute(
-                """
-                SELECT COUNT(*) AS n,
-                       SUM(CASE WHEN anomaly_score >= 20 OR error != '' THEN 1 ELSE 0 END) AS anom,
-                       SUM(CASE WHEN error != '' THEN 1 ELSE 0 END) AS errs,
-                       MAX(id) AS max_id,
-                       MIN(id) AS min_id
-                FROM turn_traces
-                WHERE id > ?
-                """,
-                (watermark_id,),
-            )
-        rc = await cur_c.fetchone()
-        unrev_turns = int((rc["n"] if rc else 0) or 0)
-        unrev_anom = int((rc["anom"] if rc else 0) or 0)
-        unrev_errs = int((rc["errs"] if rc else 0) or 0)
-        max_tid = int((rc["max_id"] if rc else 0) or watermark_id)
-        min_tid = int((rc["min_id"] if rc else 0) or 0)
-
-        reasons: list[str] = []
-        if unrev_turns >= thr_turns:
-            reasons.append(f"накопилось {unrev_turns}/{thr_turns} новых ходов")
-        if unrev_anom >= thr_anom:
-            reasons.append(f"накопилось {unrev_anom}/{thr_anom} подозрительных/нерациональных ходов")
-        needs_review = bool(reasons)
-
-        scope_hint = f" по чату {cid_q}" if cid_q is not None else " по всем чатам"
-        prompt_cmd = (
-            f"Проведи качественное ИИ-ревью Славика{scope_hint}: накопилось {unrev_turns} ходов "
-            f"(аномалий: {unrev_anom}, ошибок: {unrev_errs}, trace_id {min_tid or watermark_id}..{max_tid}). "
-            "Забери пакет через scripts/ai_review_cli.py pack, оцени рациональность тулов, память, токены, Decision-1 и запиши вердикт обратно через submit."
-        )
-        return {
-            "needs_review": needs_review,
-            "reasons": reasons,
-            "unreviewed_turns": unrev_turns,
-            "unreviewed_anomalies": unrev_anom,
-            "unreviewed_errors": unrev_errs,
-            "watermark_trace_id": watermark_id,
-            "latest_trace_id": max_tid,
-            "threshold_turns": thr_turns,
-            "threshold_anomalies": thr_anom,
-            "dm_enabled": bool(dm_enabled),
-            "last_dm_ts": last_dm_ts,
-            "prompt_for_antigravity": prompt_cmd,
-            "last_review": last_rev,
-        }
+        from .scenes import get_ai_reviewer_status
+        return await get_ai_reviewer_status(self,chat_id=chat_id)
 
     # ---- v9.6.8: Generated Art Metadata & Live Message Reactions ----
     @staticmethod

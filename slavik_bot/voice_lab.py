@@ -285,6 +285,8 @@ async def ensure_tables(db: Any) -> None:
 
 
 async def record_voice_turn(db: Any, *, chat_id: int, turn_id: str, profile: str, scene: str, tone: str, reply: str) -> None:
+    if chat_id > 0:
+        return
     await ensure_tables(db)
     async with db._write_lock:
         await db.conn.execute(

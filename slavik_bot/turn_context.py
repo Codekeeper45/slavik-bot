@@ -103,7 +103,7 @@ async def choose(c, args):
 
 @dataclass
 class TurnUpdates:
-    """Observe only linked messages. Never consume a different author's request."""
+    """Unlinked context is advisory only. Never consume a different author's request."""
 
     cursor: int
     linked: set[int] = field(default_factory=set)
@@ -127,9 +127,13 @@ class TurnUpdates:
                     row.get("sender_id") != c.sender_id
                     or row.get("is_bot")
                     or int(row.get("thread_id") or 0) != c.thread_id
-                    or row.get("reply_to_msg_id") not in self.linked
+                    or (row.get("reply_to_msg_id") and row["reply_to_msg_id"] not in self.linked)
                     or self.cursor in self.linked
                 ):
+                    continue
+                if not row.get("reply_to_msg_id"):
+                    self.pending.append(f"Без привязки, связь с задачей неизвестна #{self.cursor} "
+                                        f"{row.get('text') or ''} {row.get('media_desc') or ''}")
                     continue
                 self.linked.add(self.cursor)
                 self.new_ids.append(self.cursor)

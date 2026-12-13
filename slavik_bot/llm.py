@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import logging
 import re
@@ -1228,6 +1229,7 @@ class LLMClient:
         allow_empty: bool = False,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        from .flight import chat_post
         primary = model or self.settings.default_chat_model
         raw_candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
         candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
@@ -1270,7 +1272,7 @@ class LLMClient:
             if timeout is not None and float(timeout) > 0:
                 rem_budget = min(rem_budget, max(1.5, float(timeout)))
             try:
-                r = await self._http.post(
+                r = await chat_post(self._http.post,
                     f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                 )
                 if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key")):
@@ -1283,7 +1285,7 @@ class LLMClient:
                         payload.pop("reasoning_effort", None)
                         stripped_any = True
                     if stripped_any:
-                        r = await self._http.post(
+                        r = await chat_post(self._http.post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
                 if r.status_code >= 400:
@@ -1366,7 +1368,7 @@ class LLMClient:
                     )
                     retry_payload = dict(payload)
                     retry_payload["reasoning_effort"] = "none"
-                    r2 = await self._http.post(
+                    r2 = await chat_post(self._http.post,
                         f"{base_url}/chat/completions", headers=headers, json=retry_payload, timeout=rem_budget
                     )
                     if r2.status_code < 400:

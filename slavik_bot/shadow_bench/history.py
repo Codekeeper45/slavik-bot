@@ -41,7 +41,11 @@ def manifest(conn: sqlite3.Connection, start, end, owner):
                 "completion_tokens",
             )
         }
-        old["steps"] = json.loads(t["steps_json"] or "[]")
+        try:
+            old["steps"] = json.loads(t["steps_json"] or "[]")
+        except ValueError:
+            old["steps"] = []
+            old["steps_incomplete"] = True
         old["sent"] = json.loads(t["sent_msg_ids_json"] or "[]")
         if t["trigger_kind"] == "art_bg":
             pairs.append({"old": old})
@@ -60,7 +64,7 @@ def manifest(conn: sqlite3.Connection, start, end, owner):
             "origin_msg_id": t["trigger_msg_id"],
             "chat_id": t["chat_id"],
             "chat_title": t["title"],
-            "is_dm": t["chat_type"] == "private",
+            "is_dm": t["chat_type"] in ("private","dm"),
             "sender_id": uid,
             "sender_name": t["sender_name"],
             "sender_username": t["sender_username"],
@@ -98,7 +102,8 @@ def clean_seed(conn: sqlite3.Connection, start, *, no_examples=False):
     # Remove mutable state without a historical timestamp and prevent direct answer leakage.
     # A snapshot can contain jobs and source text from after the trigger.
     # Older snapshots predate background analysis and have none of these tables.
-    for table in ("analysis_rows", "analysis_notes", "analysis_jobs", "analysis_erasure"):
+    for table in ("task_runs","trace_spans","trace_blobs","trace_sources","context_snapshots",
+                  "scene_evaluations","review_coverage","delivery_receipts","recorder_stats","analysis_rows", "analysis_notes", "analysis_jobs", "analysis_erasure"):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             conn.execute(f"DELETE FROM {table}")
     for table in [

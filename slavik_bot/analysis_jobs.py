@@ -9,6 +9,8 @@ import logging
 import time
 from datetime import datetime
 
+from . import flight
+from .telemetry import current_turn_id, telemetry_scope
 from .turn_context import resolve, schema, topic_of
 
 log = logging.getLogger(__name__)
@@ -18,9 +20,17 @@ JOB = schema(
     "Запусти долгий разбор истории по поручению автора через start. Сам вернёшься с итогом по адресу "
     "delivery_target после обработки, даже при лимите. limit — последние N записей до запроса, "
     "since/until — интервал ISO с часовым поясом [от,до), topic_id — область выборки (по умолчанию весь чат). "
-    "status, results (рейтинг с offset), cancel, resume, sql (SELECT по chat_messages снимка, включая score и label).",
+    "amend меняет инструкции отчёта, reclassify=true пересчитывает оценки по новому критерию. "
+    "add_source добавляет источник message_id из чата, compare добавляет итог завершённого compare_job_id для сравнения. "
+    "Для правки нужен job_id. status, results (рейтинг с offset), cancel, resume, sql (SELECT по chat_messages снимка, включая score и label).",
     {
-        "action": {"enum": ["start", "status", "results", "cancel", "resume", "sql"], "type": "string"},
+        "action": {
+            "enum": ["start", "status", "results", "cancel", "resume", "sql", "amend", "compare", "add_source"],
+            "type": "string",
+        },
+        "reclassify": {"type": "boolean"},
+        "message_id": {"type": "integer"},
+        "compare_job_id": {"type": "integer"},
         "job_id": {"type": "integer"},
         "instructions": {"type": "string"},
         "limit": {"type": "integer", "minimum": 1},
@@ -109,16 +119,23 @@ async def ranking(db, jid, offset=0):
 async def pending_brief(db, cid, actor):
     if not getattr(db, "conn", None):
         return ""
-    jobs = await rows(db, """SELECT j.id,j.stage,j.spec,
+    jobs = await rows(
+        db,
+        """SELECT j.id,j.stage,j.spec,
         (SELECT count(*) FROM analysis_rows WHERE job_id=j.id) AS collected
         FROM analysis_jobs j WHERE chat_id=? AND actor=? AND stage NOT IN ('done','cancelled')
-        ORDER BY updated DESC LIMIT 5""", cid, actor)
+        ORDER BY updated DESC LIMIT 5""",
+        cid,
+        actor,
+    )
     lines = []
     for job in jobs:
         spec = json.loads(job["spec"])
-        lines.append(f'#{job["id"]} {job["stage"]}, собрано {job["collected"]}, '
-                     f'запрошено {spec["limit"] or "за период"}, тема результата {spec["destination"] or 1}, '
-                     f'текст запроса {dump(spec["task"][:180])}')
+        lines.append(
+            f"#{job['id']} {job['stage']}, собрано {job['collected']}, "
+            f"запрошено {spec['limit'] or 'за период'}, тема результата {spec['destination'] or 1}, "
+            f"текст запроса {dump(spec['task'][:180])}"
+        )
     return "\n".join(lines)
 
 
@@ -127,7 +144,17 @@ async def command(c, args):
         raise PermissionError("Нужен прямой запрос в действующем чате")
     db = c.db
     action = args["action"]
-    if action not in ("start", "status", "results", "resume", "cancel", "sql"):
+    if action not in (
+        "start",
+        "status",
+        "results",
+        "resume",
+        "cancel",
+        "sql",
+        "amend",
+        "compare",
+        "add_source",
+    ):
         raise ValueError("Неизвестная операция")
     jid = int(args.get("job_id") or 0)
     if action == "start":
@@ -151,6 +178,7 @@ async def command(c, args):
             username=c.sender_username,
         )
         key = hashlib.sha256(dump([c.chat_id, c.sender_id, c.msg_id, spec]).encode()).hexdigest()
+        spec.update(origin=current_turn_id(), version=1)
         await write(
             db,
             """INSERT OR IGNORE INTO analysis_jobs
@@ -178,6 +206,60 @@ async def command(c, args):
         raise ValueError("Нет доступного задания в этом чате")
     job = found[0]
     jid = job["id"]
+    if action in ("amend", "compare", "add_source"):
+        if not args.get("job_id") or job["stage"] not in ("collect", "map", "reduce", "deliver"):
+            raise ValueError("Для правки нужно активное задание до начала отправки")
+        spec = json.loads(job["spec"])
+        note = str(args.get("instructions") or "").strip()
+        change = {"action": action, "message_id": c.msg_id, "note": note}
+        if action == "add_source":
+            src = await db.get_message_by_id(c.chat_id, int(args.get("message_id") or 0))
+            if not src:
+                raise ValueError("Источник в этом чате не найден")
+            change["source_id"] = src["msg_id"]
+        elif action == "compare":
+            other = await rows(
+                db,
+                """SELECT id FROM analysis_jobs WHERE chat_id=? AND actor=?
+                AND stage='done' AND id=?""",
+                c.chat_id,
+                job["actor"],
+                int(args.get("compare_job_id") or 0),
+            )
+            if not other:
+                raise ValueError("Нет готового отчёта этого автора в текущем чате")
+            change["compare"] = other[0]["id"]
+        elif not note:
+            raise ValueError("Нужны новые инструкции")
+        spec["version"] = spec.get("version", 1) + 1
+        spec.setdefault("changes", []).append(change)
+        remap = args.get("reclassify") is True
+        if remap:
+            if not note:
+                raise ValueError("Для пересчёта укажи новый критерий")
+            spec["instructions"] = note
+        stage = (
+            job["stage"]
+            if job["stage"] == "collect"
+            else "map"
+            if remap
+            else "reduce"
+            if job["stage"] == "deliver"
+            else job["stage"]
+        )
+        async with db._write_lock:
+            cur = await db.conn.execute(
+                """UPDATE analysis_jobs SET spec=?,updated=?,stage=?,result=''
+                WHERE id=? AND stage=? AND updated=?""",
+                (dump(spec), time.time(), stage, jid, job["stage"], job["updated"]),
+            )
+            if cur.rowcount and remap:
+                await db.conn.execute("UPDATE analysis_rows SET label=NULL,score=NULL WHERE job_id=?", (jid,))
+                await db.conn.execute("DELETE FROM analysis_notes WHERE job_id=?", (jid,))
+            await db.conn.commit()
+            if not cur.rowcount:
+                raise ValueError("Состояние изменилось, проверь status")
+        return await command(c, dict(action="status", job_id=jid))
     if action in ("cancel", "resume"):
         if not args.get("job_id"):
             raise ValueError("Укажи job_id")
@@ -208,6 +290,10 @@ async def command(c, args):
     spec = json.loads(job["spec"])
     out = {k: job[k] for k in ("id", "stage", "wake", "error", "result", "receipts")}
     out.update(await stats(db, jid))
+    out.update(
+        version=spec.get("version", 1), changes=spec.get("changes", []), instructions=spec["instructions"]
+    )
+    flight.record("analysis." + action, out, job=jid)
     out["requested"] = {k: spec[k] for k in ("limit", "since", "until", "topic", "destination", "reply")}
     if action == "results":
         offset = max(0, int(args.get("offset", 0)))
@@ -294,6 +380,21 @@ async def collect(bot, job, spec):
 
 
 async def ask(bot, job, spec, instruction, data):
+    changes = []
+    for update in spec.get("changes", []) if job["stage"] == "reduce" else ():
+        info = dict(update)
+        if "source_id" in info:
+            m = await bot.db.get_message_by_id(job["chat_id"], info["source_id"])
+            info["source"] = {k: m.get(k) for k in ("text", "media_desc", "ts", "sender_name")} if m else None
+        if "compare" in info:
+            info["report"] = await rows(
+                bot.db,
+                "SELECT result FROM analysis_jobs WHERE chat_id=? AND actor=? AND id=? AND stage='done'",
+                job["chat_id"],
+                job["actor"],
+                info["compare"],
+            )
+        changes.append(info)
     res = await bot.llm.chat_complete(
         [
             {
@@ -303,7 +404,14 @@ async def ask(bot, job, spec, instruction, data):
             },
             {
                 "role": "user",
-                "content": dump({"request": spec["task"], "criteria": spec["instructions"], "data": data}),
+                "content": dump(
+                    {
+                        "request": spec["task"],
+                        "criteria": spec["instructions"],
+                        "amendments": changes,
+                        "data": data,
+                    }
+                ),
             },
         ],
         model=MODEL,
@@ -323,23 +431,47 @@ async def classify(bot, job, spec):
         if job["error"].strip() in ("JSONDecodeError", "ValueError", "TypeError", "KeyError")
         else 40
     )
+    width = 1 if job["attempts"] or not (await stats(bot.db, jid))["processed"] else 2
     batch = await rows(
         bot.db,
         """SELECT msg_id,sender_id,sender_name,ts,thread_id,reply_to_msg_id,
         text,media_type,media_desc,is_bot FROM analysis_rows WHERE job_id=? AND label IS NULL
         ORDER BY msg_id LIMIT ?""",
         jid,
-        page_size,
+        page_size * width,
     )
     if not batch:
         await checkpoint(bot.db, job, "reduce")
         return
+    pages = []
+    while batch and len(pages) < width:
+        part = batch[:page_size]
+        pages.append(trim_batch(part))
+        batch = batch[len(pages[-1]) :]
+    results = await asyncio.gather(*(classify_page(bot, job, spec, p) for p in pages), return_exceptions=True)
+    inserts = []
+    for result in results:
+        if not isinstance(result, BaseException):
+            inserts.extend(result)
+    failure = next((v for v in results if isinstance(v, BaseException)), None)
+    if inserts:
+        await checkpoint(bot.db, job, "map", inserts=inserts)
+    if failure:
+        raise failure
+
+
+def trim_batch(batch):
     size = 0
     for i, r in enumerate(batch):
         size += len(dump(r))
         if i and size > 32000:
             batch = batch[:i]
             break
+    return batch
+
+
+async def classify_page(bot, job, spec, batch):
+    jid = job["id"]
     raw = await ask(
         bot,
         job,
@@ -361,22 +493,15 @@ async def classify(bot, job, spec):
         values.append((score, label, jid, mid))
     if pending or not isinstance(data["note"], str) or not data["note"].strip():
         raise ValueError("incomplete analysis")
-    await checkpoint(
-        bot.db,
-        job,
-        "map",
-        inserts=[
-            ("UPDATE analysis_rows SET score=?,label=? WHERE job_id=? AND msg_id=?", values),
-            ("INSERT INTO analysis_notes VALUES(?,?,?,?)", [(jid, 0, batch[0]["msg_id"], data["note"])]),
-        ],
-    )
+    return [
+        ("UPDATE analysis_rows SET score=?,label=? WHERE job_id=? AND msg_id=?", values),
+        ("INSERT INTO analysis_notes VALUES(?,?,?,?)", [(jid, 0, batch[0]["msg_id"], data["note"])]),
+    ]
 
 
 async def reduce_notes(bot, job, spec):
     db, jid = bot.db, job["id"]
-    notes = await rows(
-        db, "SELECT * FROM analysis_notes WHERE job_id=? ORDER BY level,first_id LIMIT 17", jid
-    )
+    notes = await rows(db, "SELECT * FROM analysis_notes WHERE job_id=? ORDER BY level,first_id LIMIT 17", jid)
     if len(notes) > 16:
         group = [r for r in notes[:16] if r["level"] == notes[0]["level"]]
         note = (
@@ -494,6 +619,17 @@ async def verify(bot, job, spec):
     )
     if spec["reply"]:
         ok = ok and messages[0].reply_to_msg_id == spec["reply"]
+    evidence = dict(
+        tool="delivery_receipt",
+        sent_ids=ids,
+        ok=ok,
+        expected_topic=spec["destination"],
+        actual=[dict(id=m.id, topic=topic_of(m)) for m in messages if m],
+    )
+    async with bot.db._write_lock:
+        await flight.save_receipts(bot.db.conn, job["chat_id"], current_turn_id(), ids, [evidence])
+        await bot.db.conn.commit()
+    flight.record("analysis.delivery", evidence, job=job["id"], ok=ok)
     await checkpoint(bot.db, job, "done" if ok else "check_address")
 
 
@@ -508,6 +644,20 @@ async def tick(bot):
         return False
     job = found[0]
     spec = json.loads(job["spec"])
+    with (
+        telemetry_scope(
+            turn_id="analysis-" + str(job["id"]),
+            chat_id=job["chat_id"],
+            msg_id=job["trigger"],
+            user_id=job["actor"],
+        ),
+        flight.bind(bot.db, spec["destination"], spec.get("origin")),
+    ):
+        flight.record("analysis." + job["stage"], dict(version=spec.get("version", 1)), job=job["id"])
+        return await run_stage(bot, job, spec)
+
+
+async def run_stage(bot, job, spec):
     try:
         chat = await bot.db.get_chat(job["chat_id"])
         if (
@@ -519,17 +669,20 @@ async def tick(bot):
         if job["stage"] == "deliver":
             await deliver(bot, job, spec, chat)
         else:
-            step = {"collect": collect, "map": classify, "reduce": reduce_notes, "verify": verify}[
-                job["stage"]
-            ]
+            step = {"collect": collect, "map": classify, "reduce": reduce_notes, "verify": verify}[job["stage"]]
             await step(bot, job, spec)
     except Exception as exc:
         if isinstance(exc, PermissionError) or (job["stage"] == "deliver" and isinstance(exc, ValueError)):
             # Preserve the original stage for explicit resume. Never resume an uncertain send.
-            await write(bot.db, """UPDATE analysis_jobs SET error=CASE WHEN stage='sending'
+            await write(
+                bot.db,
+                """UPDATE analysis_jobs SET error=CASE WHEN stage='sending'
                 THEN 'delivery_unknown' ELSE stage END,
                 stage=CASE WHEN stage='sending' THEN 'uncertain' ELSE 'blocked' END
-                WHERE id=? AND stage IN (?, 'sending')""", job["id"], job["stage"])
+                WHERE id=? AND stage IN (?, 'sending')""",
+                job["id"],
+                job["stage"],
+            )
             return True
         response = getattr(exc, "response", None)
         retry = getattr(response, "headers", {}).get("retry-after", "")

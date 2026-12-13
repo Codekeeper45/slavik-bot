@@ -14,10 +14,8 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-13T12:13:33.921Z
 sources:
-  - id: openwiki-source-8610a9e6344cc53b9dbe4b92
-    resource: repo://scripts/ai_review_cli.py
   - id: openwiki-source-d0259806d7934bf10ae6ea3e
     resource: repo://scripts/run_omni_polygon.py
   - id: openwiki-source-2f38195307cd9aaac1f44bd6
@@ -30,6 +28,8 @@ sources:
     resource: repo://slavik_bot/diagnostics.py
   - id: openwiki-source-2eb541d46bb544ba6f513638
     resource: repo://slavik_bot/evolution_scoring.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-14dd0837986d7a4e59cd6960
@@ -38,6 +38,8 @@ sources:
     resource: repo://slavik_bot/panel/routers/telemetry.py
   - id: openwiki-source-bce097d3435748dcfa62518b
     resource: repo://slavik_bot/pricing.py
+  - id: openwiki-source-330d820bd083c517b1d00e1c
+    resource: repo://slavik_bot/scenes.py
   - id: openwiki-source-bed99598145e0a378b9fdab2
     resource: repo://slavik_bot/shadow_bench/artifact_qa.py
   - id: openwiki-source-c67887ae62397db95336ddd0
@@ -54,7 +56,7 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-59dba44789b6244b32f4392a
     resource: repo://slavik_bot/time_parser.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+generated: { by: "codex", at: "2026-12-13T12:13:33.921Z" }
 ---
 
 # Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик
@@ -62,6 +64,26 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 > **Аналогия:** бортовой самописец с разложением каждого полёта по 6 фазам времени, счётчиком топлива (₽/$), детектором «холостых кругов» (лишних небатченных вызовов), испытательным полигоном на **252** кейса (включая архив Тостера и мешапы `mashup_exam` / `scripts/mashup_bench.py`, с автоматической инспекцией сгенерированных картинок/документов/войсов) и главным ИИ-Экзаменатором (Antigravity), задающим честный потолок оценки.
 
 ---
+
+## Сцена и ручное ревью в v16
+
+В панели «Телеметрия» можно открыть ссылку Telegram, номер хода с решёткой или turn_id. Слева история чата из базы на момент просмотра, справа сохранённые запросы и видимые ответы моделей. Метка «Вне окна» относится к хвосту диалога. Источник мог попасть в запрос через память или инструмент. Для старого хода без снимков точное содержимое запроса неизвестно.
+
+Очередь записывает сжатые фрагменты с дедупликацией. Подробные снимки группы хранятся до 14 дней, в личных сообщениях новые снимки не содержат переписку. При нехватке диска или превышении порога 1 ГиБ старые подробности сокращаются. Статистика и ручные оценки имеют срок 180 дней. Сроки относятся к телеметрии, у рабочей памяти чата свой жизненный цикл.
+
+ИИ-оценку запускает владелец вручную. Для выгрузки служит команда `python scripts/ai_review_cli.py export --scenes`. Диапазон ограничивают `--after` (не включительно) и `--through` (включительно). При отправке отчёта через submit передают `reviewed_ids` или обе границы и точное число рассмотренных ходов. Отдельная оценка сцены не закрывает остальные ходы. Реакции, время и доставка служат свидетельствами, оценку качества выставляет экзаменатор.
+
+```mermaid
+flowchart LR
+ A[Событие Telegram] --> B[Ход]
+ B --> C[Запрос и видимый результат]
+ B --> D[Квитанция доставки]
+ C --> E[Сцена]
+ D --> E
+ E --> F[Ручное ревью]
+```
+
+См. [жизненный цикл](./telegram-turn-lifecycle.md) и [инструменты](./tools-sandbox-and-skills.md).
 
 ## Замкнутый цикл наблюдаемости, Omni-Gauntlet v2 и ИИ-Экзаменатора
 

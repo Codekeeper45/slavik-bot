@@ -303,5 +303,5 @@ async def nightly_art_review(db: Any, llm: Any, *, now: Optional[float] = None) 
     # the last 15 minutes stay for the next night: people are still reacting to them
     batch = await collect_art_batch(db_fetch(db), since_ts=ts - 86400.0 - 900.0, until_ts=ts - 900.0)
     reviewed = await review_arts(llm, batch, model=await _review_model(db))
-    added = await store_lessons(db, llm, reviewed)
+    added = await store_lessons(db, llm, reviewed, status="candidate")
     return {"ok": True, "arts": len(batch), "reviewed": len(reviewed), "added": added}

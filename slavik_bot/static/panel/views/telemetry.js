@@ -24,6 +24,7 @@ import {
 import { renderExamsTab } from "./telemetry_exams.js?v=109";
 import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=109";
 
+import { inspector } from "./scene.js?v=16";
 const HOURS_OPTIONS = [
   { h: 6, label: "6ч" },
   { h: 24, label: "24ч" },
@@ -735,6 +736,7 @@ function renderChartsSection(host, usage, reloadFn) {
 
 async function renderRawExplorer(host, benchmark, chatId, openTabAndTurn) {
   host.innerHTML = "";
+  inspector(host,chatId);
   const tabsSeg = el("div", { class: "seg-group" });
   const bodyHost = el("div", { class: "col", style: "gap:12px" });
 
@@ -979,6 +981,7 @@ async function loadTurnDossier(host, turnRef) {
     ),
   );
 
+  inspector(box,tr.chat_id,dos.turn_id);
   // v10.9 Full 7-Phase Waterfall bar (including StyleCoach, using theme-adaptive --series-* tokens)
   const ph = tr.phases && typeof tr.phases === "object" ? tr.phases : {};
   const wall = Math.max(1, Number(tr.total_ms || 0));

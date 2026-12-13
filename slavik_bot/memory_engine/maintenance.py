@@ -45,6 +45,7 @@ async def forget_user(
         # Purge derived analysis too. A summary cannot be safely split back into individual authors.
         from ..analysis_jobs import erase_user_locked
         await erase_user_locked(engine.conn, cid, uid, now)
+        await engine.db.flight.erase_locked(cid)
 
         # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
         alias_terms: set[str] = set()

@@ -260,6 +260,7 @@ class SandboxManager:
             "-v", f"{ws}:/workspace:rw",
             *(["-v", f"{chat_ws_ro}:/chat_workspace:ro"] if chat_ws_ro is not None else []),
             "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
+            "-v", f"{self.worker_script.parent / 'sandbox_project.py'}:/app/sandbox_project.py:ro",
             *(
                 ["-v", f"{self.worker_script.parent / 'sandbox_video_helpers.py'}:/app/sandbox_video_helpers.py:ro"]
                 if (self.worker_script.parent / "sandbox_video_helpers.py").is_file()

@@ -764,6 +764,8 @@ class SandboxBridgeMixin:
                 priv_fp = Path(td) / _safe_fname(fp.name, "video.mp4")
                 priv_fp.write_bytes(raw_v)
                 qa = await preflight_verify_media(priv_fp)
+                from ..flight import record
+                record("video.preflight",qa,artifact=hashlib.sha256(raw_v).hexdigest(),ok=qa.get("ok"))
                 if not qa.get("ok") and not bool(args.get("skip_preflight", False)):
                     # Warn only on hard-broken videos (zero duration / missing stream)
                     if not (qa.get("info") or {}).get("vcodec") and fp.suffix.lower() in VIDEO_EXTS:
@@ -849,6 +851,8 @@ class SandboxBridgeMixin:
                 ws_root=self._ws_root(),
                 safe_write_fn=lambda p, b: safe_write_workspace(p, b, root=self._ws_root()),
             )
+            record("video.delivery",dict(sent_id=sent_id,format=mtype,duration=dur_i,width=w_i,height=h_i),
+                   artifact=f_sha,ok=bool(sent_id))
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             return {
                 "ok": True,
@@ -971,6 +975,8 @@ class SandboxBridgeMixin:
             mtype = "voice" if is_voice else ("gif" if is_gif_video else ("photo" if method == "send_photo" else "document"))
             if img_mime and mtype == "document":
                 mtype = "photo"
+            from ..flight import record
+            record("file.delivery",dict(sent_id=sent_id,format=mtype,name=bio.name,size=len(data)),artifact=f_sha,ok=bool(sent_id))
             saved_desc = f"Создано в python_repl ({bio.name})"
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)

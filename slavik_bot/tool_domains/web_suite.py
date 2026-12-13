@@ -17,6 +17,7 @@ async def _call_safe_get(*a, **kw):
     return await _tmod.safe_get(*a, **kw)
 
 class WebSuiteMixin:
+    _recent_searches = {}
     _tavily_until: dict[tuple[str, int], float] = {}
 
     async def _tavily_post(
@@ -30,7 +31,14 @@ class WebSuiteMixin:
         if not key:
             raise RuntimeError("TAVILY_API_KEY не настроен")
         import time
+        import hashlib
         scope = ep, hash(key)
+        db = getattr(self.ctx,"db",None)
+        slot = "web_unavailable_"+ep+"_"+hashlib.sha256(key.encode()).hexdigest()[:12]
+        if scope not in self._tavily_until and hasattr(db,"get_setting"):
+            saved=float(await db.get_setting(slot,"0") or 0)
+            if saved>time.time():
+                self._tavily_until[scope]=time.monotonic()+saved-time.time()
         left = self._tavily_until.get(scope, 0) - time.monotonic()
         if left > 0:
             raise RuntimeError(f"Tavily {ep} недоступен ещё {int(left)+1} с. Другие методы независимы.")
@@ -44,7 +52,10 @@ class WebSuiteMixin:
         if r.status_code != 200:
             if r.status_code in (429, 432):
                 retry = r.headers.get("retry-after", "")
-                self._tavily_until[scope] = time.monotonic() + (int(retry) if retry.isdigit() else 60)
+                wait=int(retry) if retry.isdigit() else (3600 if r.status_code==432 else 60)
+                self._tavily_until[scope] = time.monotonic() + wait
+                if hasattr(db,"set_setting"):
+                    await db.set_setting(slot,str(time.time()+wait))
             detail = (r.text or "")[:240]
             try:
                 j = r.json()
@@ -128,7 +139,21 @@ class WebSuiteMixin:
             payload["include_raw_content"] = "markdown"
         if time_range in ("day", "week", "month", "year"):
             payload["time_range"] = time_range
-        data = await self._tavily_post("search", payload, timeout=40.0)
+        import time
+        import json
+        key=(getattr(self.ctx,"chat_id",0),json.dumps(payload,sort_keys=True))
+        try:
+            data = await self._tavily_post("search", payload, timeout=40.0)
+        except RuntimeError as exc:
+            cached=self._recent_searches.get(key)
+            if not cached or time.time()-cached[0]>3600:
+                raise RuntimeError(f"{exc}. Независимые источники: web_extract и fetch_url по известному URL, live_quote для котировок.") from exc
+            data=dict(cached[1],answer=f"Кэш по этому запросу, возраст {int(time.time()-cached[0])} с. "+(cached[1].get("answer") or ""))
+        else:
+            if key[0]<0:
+                if len(self._recent_searches)>=64:
+                    self._recent_searches.pop(next(iter(self._recent_searches)))
+                self._recent_searches[key]=(time.time(),data)
         images_clean: list[dict[str, str]] = []
         if include_images:
             for item in (data.get("images") or []):

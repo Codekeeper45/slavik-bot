@@ -1100,7 +1100,8 @@ class SlavikUserbot:
         @self.client.on(events.NewMessage(incoming=True))
         async def on_new_message(event):
             try:
-                await self._handle_incoming(event)
+                with telemetry_scope(turn_id=uuid.uuid4().hex[:16], chat_id=int(event.chat_id or 0), msg_id=event.id):
+                    await self._handle_incoming(event)
             except Exception:
                 log.exception("Unhandled error in on_new_message")
 
@@ -2125,6 +2126,7 @@ class SlavikUserbot:
                     bot_msg_id=int(reply_to_id),
                     actor_user_id=int(sender_id or 0),
                     actor_name=sender_name,
+                    thread_id=thread_id, followup_msg_id=msg_id,
                     feedback_kind="reply_to_bot",
                     sentiment=fb_sent,
                     delay_sec=delay,
@@ -2164,6 +2166,7 @@ class SlavikUserbot:
                     bot_msg_id=int(auto_hit.get("bot_msg_id") or 0),
                     actor_user_id=int(sender_id or 0),
                     actor_name=sender_name,
+                    thread_id=thread_id, followup_msg_id=msg_id,
                     feedback_kind="post_autonomous_followup",
                     sentiment=fb_auto_sent,
                     delay_sec=round(age, 2),
@@ -3085,6 +3088,8 @@ class SlavikUserbot:
                             await self.db.bump_sticker_like(_hdid, delta=_delta)
                 except Exception:
                     pass
+            if not turn_hit and hasattr(self.db, "find_turn_by_sent_msg_id"):
+                turn_hit = await self.db.find_turn_by_sent_msg_id(chat_id, msg_id)
             t_id = str((turn_hit or {}).get("turn_id") or "")
             tkind = str((turn_hit or {}).get("trigger_kind") or "")
             bot_ts = float((turn_hit or {}).get("ts") or 0.0)
@@ -3420,6 +3425,11 @@ class SlavikUserbot:
         if not chat.get("enabled") and not (is_dm and is_owner) and not is_scoped_game_dm:
             return
 
+        from . import flight
+        # Incoming updates each run in a separate Telethon task.
+        if not is_ignored_sender:
+            with flight.bind(self.db, thread_id):
+                flight.record("incoming", dict(author=sender_name, text=text, reply=reply_to_id, media=bool(event.media)))
         # Telemetry strictly AFTER chat-enabled privacy gate so disabled/private chats are NEVER logged!
         emit_event(
             "incoming_msg",
@@ -3519,7 +3529,10 @@ class SlavikUserbot:
             ):
                 return
 
-        triggered = await self._is_triggered(event, text, chat, is_dm)
+        with flight.bind(self.db,thread_id):
+            triggered = await self._is_triggered(event, text, chat, is_dm)
+            if not is_ignored_sender:
+                flight.record("triggered" if triggered else "no_trigger")
         trigger_kind = self._trigger_kinds.pop((chat_id, int(event.id)), "direct") if triggered else ""
         tmeta = self._pop_trigger_meta(chat_id, int(event.id))
         trigger_reason = str(tmeta.get("reason") or "")
@@ -3955,7 +3968,10 @@ class SlavikUserbot:
         trigger_reason: str = "",
         repeat_note: str = "",
     ) -> None:
-        turn_id = uuid.uuid4().hex[:10]
+        from . import flight
+        from .telemetry import current_scope
+        incoming = current_scope()
+        turn_id = (incoming["turn_id"] if incoming["chat_id"] == chat_id and incoming["msg_id"] == msg_id else "") or uuid.uuid4().hex[:16]
         _pre_t0 = time.monotonic()
         self._active_turns_count = int(getattr(self, "_active_turns_count", 0) or 0) + 1
         self._last_turn_activity_ts = _pre_t0
@@ -3966,6 +3982,9 @@ class SlavikUserbot:
             msg_id=int(msg_id or 0),
         )
         _scope_cm.__enter__()
+        _flight_cm = flight.bind(self.db, thread_id)
+        _flight_cm.__enter__()
+        flight.record("started", dict(trigger=trigger_text, kind=trigger_kind))
         try:
             if decision_log_id and hasattr(self.db, "link_decision_turn"):
                 try:
@@ -4747,6 +4766,10 @@ class SlavikUserbot:
             style_coach_block=style_coach_block,
         )
         messages = assembled.messages
+        flight.record("context", dict(tail=sorted(assembled.tail_ids),
+                candidates=[m.get("msg_id") for m in recent], prefix=assembled.prefix_hash,
+                dynamic=assembled.dynamic_hash, memory=list(getattr(s1_res,"shown_refs",()) or ()),
+                coach=style_coach_block), sources=[m.get("msg_id") for m in recent])
         series_rows: list[dict[str, Any]] = []
         if trigger_kind in ("direct", "context_ai") and not str(trigger_reason or "").startswith("shadow_bench:"):
             try:
@@ -5201,6 +5224,8 @@ class SlavikUserbot:
                         raw_val = out_val
                         tc_ok = False
                     dur_ms = int((time.monotonic() - tc_t0) * 1000)
+                    flight.record("tool." + item["fn"], dict(step=step+1, args=item["parsed_args"],
+                                    raw=raw_val, visible=out_val, parallel=parallel_batch), ms=dur_ms, ok=tc_ok)
                     emit_event(
                         "tool_exec",
                         chat_id=chat_id,
@@ -5978,6 +6003,9 @@ class SlavikUserbot:
             if evidence["ok"] is False:
                 _failed_steps.append(trace_steps[-1])
                 tool_errors_count += 1
+        flight.record("ledger",dict(read=tctx.ledger.read_refs,shown=tctx.ledger.prompt_shown_refs,
+               written=tctx.ledger.written_refs,reactions=tctx.ledger.reactions_sent,
+               effects=[dict(tool=o.tool,call_id=o.call_id,ok=o.ok,effects=o.side_effects) for o in tctx.ledger.outcomes]))
         all_sent_ids = list(
             dict.fromkeys(
                 [int(x) for x in (getattr(tctx, "sent_msg_ids_in_turn", None) or ()) if int(x) > 0]
@@ -6226,6 +6254,7 @@ class SlavikUserbot:
                     final_answer=final_text,
                 )
             )
+        _flight_cm.__exit__(None, None, None)
         _scope_cm.__exit__(None, None, None)
 
     # Used ONLY for the lightweight non-blocking [turn_meta] hint to Slavik himself (Slavik decides whether to call chat_update!).

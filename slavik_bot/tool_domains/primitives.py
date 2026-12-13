@@ -905,6 +905,24 @@ async def exec_live_quote(
                     base, quote = raw_s[:3], raw_s[3:]
                 else:
                     base, quote = raw_s, "USD"
+                if base in {"XAU","XAG","XPT","XPD"}:
+                    import math
+                    url="https://api.gold-api.com/price/"+base
+                    response=await client.get(url,timeout=6.0)
+                    response.raise_for_status()
+                    point=response.json()
+                    price=float(point["price"])
+                    if (point.get("symbol")!=base or point.get("currency","USD")!="USD"
+                            or not math.isfinite(price) or price<=0 or not point.get("updatedAt")):
+                        raise ValueError("invalid metal quote")
+                    source=url
+                    if quote!="USD":
+                        fx,provider=await _fetch_fx_rates(client,"USD")
+                        price*=float(fx[quote])
+                        source+=" + "+provider
+                    return dict(ok=True,symbol=base+"/"+quote,price=round(price,4),
+                                per_gram=round(price/31.1034768,5),unit="troy oz",source=source,
+                                metal_timestamp=point["updatedAt"],history_available=False)
                 if base in _CRYPTO_TICKERS:
                     return await _fetch_crypto_quote(client, base, quote, history_days=history_days)
                 rates, src = await _fetch_fx_rates(client, base)

@@ -22,6 +22,7 @@ class ArtCall:
     """What Slavik decided about a picture the self-check has remarks on."""
 
     redo: bool = False
+    original: bool = False
     fix: str = ""   # what to change when redrawing
     say: str = ""   # his caption, may be empty
 
@@ -62,6 +63,7 @@ async def ask_slavik_about_art(
     remark: str,
     image_part: Optional[dict[str, Any]],
     can_redo: bool,
+    original_part: Optional[dict[str, Any]] = None,
     can_say: bool = True,
     redone: bool = False,
     thread_id: int = 0,
@@ -102,6 +104,9 @@ async def ask_slavik_about_art(
             'Ответь одной строкой JSON: ' + ('{"do":"send","say":""}' if can_say else '{"do":"send"}') + (' или {"do":"redo","fix":"…"}' if can_redo else "")
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
+        if original_part:
+            content.extend([{"type":"text","text":"Первый вариант до правки"},original_part,
+                            {"type":"text","text":"Далее переделанный. Сравни с заказом. Если первый точнее, добавь в JSON original=true. Подпись к выбранному."}])
         if image_part:
             content.append(image_part)
         res = await asyncio.wait_for(
@@ -117,7 +122,7 @@ async def ask_slavik_about_art(
             return ArtCall()
         if can_redo and str(data.get("do") or "").strip().lower() == "redo":
             return ArtCall(redo=True, fix=re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:600] or fix_hint or prob)
-        return ArtCall(say=clean_caption(data.get("say")) if can_say else "")
+        return ArtCall(original=bool(original_part and data.get("original") is True),say=clean_caption(data.get("say")) if can_say else "")
     except Exception as e:
         log.warning("Slavik's word on an art was not received: %s", e)
         return ArtCall()

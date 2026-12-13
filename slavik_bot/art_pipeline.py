@@ -1339,6 +1339,9 @@ class ArtPipeline:
         sys_msg = (
             "Ты арт-директор Славика. Славик рисует для своих чатов, и его картинки должны попадать в то, чего хочет человек, "
             "цеплять и не выглядеть типовой ИИ-картинкой.\n"
+            "Для выбора техники учитывай, что должно читаться в маленькой превью, композицию, свет и контраст силуэтов. "
+            "При необходимости изолировать героя на групповом фото добавь в JSON crops, объект с ключами номеров рефов от 1 "
+            "и значениями [лево,верх,право,низ] целыми от 0 до 1000. Кадрируй только если все нужные герои останутся видны. "
             "Для каждого героя уточни, с какого кадра брать внешность и где именно он на групповом снимке. "
             "Референсы композиции и стиля не задают число героев. Временный костюм или соседний персонаж могут не относиться к заказу. "
             "Если сомневаешься, смотри на саму именную плашку и исходное пожелание.\n"
@@ -1752,7 +1755,7 @@ class ArtPipeline:
             self.jobs = self.jobs[-60:]
 
         task = asyncio.create_task(
-            self._run_job(
+            self._observed_job(self._run_job,
                 job=job,
                 client=client,
                 chat=chat,
@@ -1812,6 +1815,21 @@ class ArtPipeline:
         task.add_done_callback(_cleanup_art_task)
         return job
 
+    async def _observed_job(self, run, **params):
+        from .flight import bind, record
+        from .telemetry import current_turn_id, telemetry_scope, emit_event
+        job=params["job"]
+        task=current_turn_id()
+        with telemetry_scope(turn_id="art-"+job.job_id,chat_id=job.chat_id,user_id=job.user_id,
+                             msg_id=job.reply_to_msg_id),bind(self.db,params.get("thread_id",0),task):
+            emit_event("art_job_started",data=dict(job_id=job.job_id))
+            record("art.queued",job=job.job_id)
+            try:
+                return await run(**params)
+            finally:
+                record("art."+job.status,job=job.job_id,ok=job.delivered)
+                emit_event("art_job_finished",data=dict(job_id=job.job_id),ok=job.delivered)
+
     async def _run_job(
         self,
         *,
@@ -1836,6 +1854,9 @@ class ArtPipeline:
         album: Any = None,
         album_slot: int = -1,
     ) -> None:
+        from . import art_evidence, flight
+        flight.record("art.started",dict(request=job.raw_request,ask=job.ask,refs=ref_msg_ids),
+                      sources=ref_msg_ids or (),job=job.job_id,ms=int((time.time()-job.created_at)*1000))
         job.status = "running"
         album_note = ""
         if no_refs:
@@ -1864,6 +1885,12 @@ class ArtPipeline:
                 try:
                     mr = await self.db.get_message_by_id(job.chat_id, int(mid))
                     cached_msg_rows[int(mid)] = mr
+                    if getattr(self.db,"conn",None):
+                        from .visual_identity import brief
+                        from .analysis_jobs import rows
+                        identities=await rows(self.db,"SELECT * FROM visual_sightings WHERE chat_id=? AND msg_id=?",job.chat_id,mid)
+                        if identities:
+                            pre_ref_context.append(brief(identities))
                     art_gen_meta = await self.db.get_art_generation(job.chat_id, int(mid))
                     if art_gen_meta:
                         from .tool_domains.batch_helpers import format_art_generation_meta
@@ -2098,6 +2125,14 @@ class ArtPipeline:
             # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
             # spell out exactly what to take from each ref, every text element to render, and a checklist for self-check.
             plan: dict[str, Any]
+            if getattr(self.db,"conn",None):
+                from .visual_identity import focus
+                try:
+                    anchors=await focus(self.db,job.chat_id,0,(job.ask or {}).get("text") or job.raw_request)
+                    if anchors:
+                        pre_ref_context[:0]=anchors.splitlines()
+                except Exception as err:
+                    log.debug("art identity evidence unavailable: %s",type(err).__name__)
             pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id, kind="community")
             pre_lore_ctx = [
                 f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
@@ -2109,6 +2144,10 @@ class ArtPipeline:
                     job.chat_id, allow_nsfw=allow_nsfw,
                     order_text=f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}",
                 )
+                if not edit_mode:
+                    ideas=await art_evidence.concepts(self.db,self.llm,chat,job.raw_request+"\n"+order_ctx)
+                    if ideas:
+                        pre_ref_context.extend("Идея GLM, можно выбрать свою. Факты из заказа и рефов. "+idea for idea in ideas.splitlines() if idea.strip())
                 plan = await self.run_prompt_master(
                     job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
                     roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
@@ -2127,6 +2166,18 @@ class ArtPipeline:
                     "web_ref_query": "",
                 }
 
+            if not edit_mode and isinstance(plan.get("crops"),dict):
+                for i,(raw,_) in enumerate(ref_images):
+                    box=plan["crops"].get(str(i+1))
+                    if box and i<len(ref_entries) and ref_entries[i].get("kind")=="chat_msg":
+                        try:
+                            region=await asyncio.to_thread(art_evidence.crop,raw,box)
+                            if region:
+                                ref_images[i]=region
+                                ref_entries[i]["crop"]=box
+                                ref_labels[i]+=" (cropped to selected region)"
+                        except Exception:
+                            log.info("Invalid reference region, retaining source")
             prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
             scene_prompt = prompt  # Clean Prompt Master / scene description for provenance memory
             plan_checklist = [str(x) for x in (plan.get("checklist") or []) if str(x).strip()][:20]
@@ -2171,7 +2222,10 @@ class ArtPipeline:
                 prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars[-4:])
                 job.applied_clarifications_count = len(_pre_clars)
             job.stage_generation_started = True
+            flight.record("art.plan",dict(plan=plan,refs=ref_entries,labels=ref_labels,prompt=prompt,
+                          hashes=[flight.digest(r[0]) for r in ref_images]),job=job.job_id)
             img_bytes, mime = await self.llm.generate_image(prompt, ref_images=ref_images, model=img_model, **_nsfw_kw)
+            await art_evidence.variant(job,img_bytes,"first")
 
             # 4b. Helper to execute any LATE clarifications that arrived AFTER `generate_image()` started (#2112)
             # so mid-render (and mid-QA) edits are genuinely applied before delivery and preserved across QA repair!
@@ -2196,6 +2250,8 @@ class ArtPipeline:
                     _late_refs = [(img_bytes, mime)] + list(ref_images[:5])
                     img_bytes, mime = await self.llm.generate_image(_late_edit_prompt, ref_images=_late_refs, model=img_model, **_nsfw_kw)
                     job.late_edit_applied = True
+                    job.qa_verdict = "Изменено после проверки, новая версия не проверена"
+                    await art_evidence.variant(job,img_bytes,"clarified")
                 except Exception as le_err:
                     log.warning("Late clarification edit pass failed for job %s (keeping base render): %s", job.job_id, le_err)
 
@@ -2217,6 +2273,7 @@ class ArtPipeline:
                     "order_context": order_ctx, "intent": str(plan.get("intent") or ""),
                 }
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                flight.record("art.qa",dict(hint=hint),job=job.job_id,ok=None if hint=="qa_skipped" else ok)
                 if ok and hint == "qa_skipped":
                     job.qa_verdict = "пропущена (ошибка проверки)"
                 elif ok and hint:
@@ -2228,16 +2285,17 @@ class ArtPipeline:
                 if not ok and hint:
                     from .art_review import ask_slavik_about_art
 
-                    async def _slavik_decides(remark: str, *, redone: bool):
+                    async def _slavik_decides(remark: str, *, redone: bool, original=None):
                         return await ask_slavik_about_art(
                             db=self.db, llm=self.llm, settings=self.settings, chat=chat, author=job.user_name,
                             order=(job.ask or {}).get("text") or job.raw_request, remark=remark,
                             image_part=await asyncio.to_thread(_vision_part, img_bytes, mime),
-                            can_redo=not redone, can_say=not as_sticker, redone=redone, thread_id=int(thread_id or 0),
+                            original_part=original, can_redo=not redone, can_say=not as_sticker, redone=redone, thread_id=int(thread_id or 0),
                         )
 
                     call = await _slavik_decides(hint, redone=False)
                     if call.redo:
+                        original=(img_bytes,mime)
                         job.status = "qa_repair"
                         try:
                             img_bytes, mime = await self.llm.generate_image(
@@ -2250,16 +2308,24 @@ class ArtPipeline:
                             call = await _slavik_decides(f"{hint} (переделать не получилось, картинка прежняя)", redone=True)
                         else:
                             ok2, hint2 = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
-                            if ok2 or not hint2:
+                            await art_evidence.variant(job,img_bytes,"repair",hint=hint2,
+                                verified=None if hint2=="qa_skipped" else ok2)
+                            if ok2 and hint2!="qa_skipped":
                                 job.qa_verdict = f"ПЕРЕДЕЛАНО, теперь OK (было: {hint[:200]})"
                             else:
-                                job.qa_verdict = f"ПЕРЕДЕЛАНО, осталось: {hint2[:300]}"
-                                call = await _slavik_decides(hint2, redone=True)
+                                remaining=hint2 if hint2 and hint2!="qa_skipped" else "повторная проверка недоступна"
+                                job.qa_verdict = f"ПЕРЕДЕЛАНО, осталось: {remaining[:300]}"
+                                call = await _slavik_decides(remaining, redone=True,
+                                    original=await asyncio.to_thread(_vision_part,*original))
+                                if getattr(call,"original",False):
+                                    img_bytes,mime=original
+                                    job.qa_verdict=f"Выбран первый вариант. Замечания: {hint[:300]}"
                         job.status = "running"
                     slavik_words = call.say
 
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
             await _drain_late_clarifications()
+            flight.record("art.selected",dict(qa=job.qa_verdict),job=job.job_id,artifact=flight.digest(img_bytes))
             job.status = "delivering"  # from here on the order can no longer be amended
 
             if as_sticker and chat.get("allow_stickers", 1):
@@ -2426,11 +2492,14 @@ class ArtPipeline:
                         cached_tokens=0,
                         completion_tokens=0,
                         total_ms=int((time.monotonic() - t0) * 1000),
+                        turn_id="art-"+job.job_id,sent_msg_ids=[int(sent_id)],
                         trigger_kind="art_bg",
                         bot_version=get_bot_version(),
                     )
                 except Exception as tr_err:
                     log.warning("save_turn_trace(art_delivered) failed: %s", tr_err)
+                flight.record("art.delivered",dict(sent_id=sent_id,thread=thread_id),job=job.job_id,
+                              artifact=flight.digest(img_bytes),ok=True,ms=int((time.monotonic()-t0)*1000))
                 # Auto-archive generated art/sticker into THIS chat's isolated visual gallery (SFW only)
                 if not allow_nsfw:
                     g_bytes = st_webp if (as_sticker and chat.get("allow_stickers", 1)) else img_bytes
@@ -2486,6 +2555,7 @@ class ArtPipeline:
                     pass
             await _refund_job_quota(job)
             art_ms = int((time.monotonic() - t0) * 1000)
+            flight.record("art.failed",dict(error=type(e).__name__),job=job.job_id,ok=False)
             log.warning("Background art job %s failed: %s", job.job_id, e)
             emit_event(
                 "art_job_result",
@@ -2564,7 +2634,7 @@ class ArtPipeline:
         if len(self.jobs) > 60:
             self.jobs = self.jobs[-60:]
         task = asyncio.create_task(
-            self._run_sticker_sheet_job(
+            self._observed_job(self._run_sticker_sheet_job,
                 job=job,
                 client=client,
                 chat=chat,
@@ -3047,7 +3117,7 @@ class ArtPipeline:
                     cached_tokens=0,
                     completion_tokens=0,
                     total_ms=int((time.monotonic() - t0) * 1000),
-                    trigger_kind="art_bg",
+                    trigger_kind="art_bg", turn_id="art-"+job.job_id, sent_msg_ids=sent_ids,
                     bot_version=get_bot_version(),
                 )
             except Exception as tr_err:

@@ -153,6 +153,15 @@ async def sightings(db, cid, *, query="", subject=0, limit=10):
         ON m.chat_id=v.chat_id AND m.msg_id=v.msg_id AND m.sender_id=v.source_user
         WHERE {where} ORDER BY v.changed_at DESC LIMIT ?""", (*values, int(limit)))
     hits = [dict(r) for r in await cur.fetchall()]
+    if hits:
+        # Co-labelled characters are independent identities. No inference from caption aliases.
+        placeholders=",".join("?" for _ in hits)
+        peers=await (await db.conn.execute(
+            f"""SELECT msg_id,slug,name FROM visual_sightings WHERE chat_id=?
+                AND msg_id IN ({placeholders}) AND source_kind IN ('label','correction') AND subject_id=0""",
+            (cid,*(r["msg_id"] for r in hits)))).fetchall()
+        for r in hits:
+            r["others"]=[p["name"] for p in peers if p["msg_id"]==r["msg_id"] and p["slug"]!=r["slug"]]
     if hits or subject or len(query) < 5 or query.startswith(("@", "seen_", "portrait_")):
         return hits
     # A small label may be off by one letter. Surface the original spelling, never merge it.
@@ -180,6 +189,7 @@ async def cards(db, cid):
         })
         if len(d["observations"]) < 4:
             d["observations"].append(r)
+            d["not_to_confuse_with"]=", ".join(dict.fromkeys(n for o in d["observations"] for n in o.get("others",[])))
     return list(out.values())
 
 
@@ -189,7 +199,8 @@ def brief(rows):
     return "\n".join(
         ("Возможное совпадение, проверь имя: " if r.get("possible_spelling") else "") +
         f"{r['name']} · ref_msg_ids=[{r['msg_id']}] · {provenance[r['source_kind']]} · "
-        f"{r['location']} {r['appearance']}" for r in rows
+        f"{r['location']} {r['appearance']}" +
+        (" · отдельные герои в том же кадре: "+", ".join(r["others"]) if r.get("others") else "") for r in rows
     )
 
 

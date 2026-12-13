@@ -17,8 +17,10 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-13T12:13:33.921Z
 sources:
+  - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
+    resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-f15d02602bb91f630e852bf9
     resource: repo://slavik_bot/archive_clips.py
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
@@ -35,6 +37,8 @@ sources:
     resource: repo://slavik_bot/pinterest.py
   - id: openwiki-source-4ad56e07784d2492a9d306df
     resource: repo://slavik_bot/sandbox_audio_mashup.py
+  - id: openwiki-source-842df21d65f0cb917a36cc49
+    resource: repo://slavik_bot/sandbox_project.py
   - id: openwiki-source-8372b41612c87ae7b7b48d22
     resource: repo://slavik_bot/sandbox_repl.py
   - id: openwiki-source-6079c2f5eedcf5ab8eef56ee
@@ -55,8 +59,6 @@ sources:
     resource: repo://slavik_bot/tool_domains/archive_find.py
   - id: openwiki-source-89318d78ddc685cc8a521d01
     resource: repo://slavik_bot/tool_domains/archive_mashup.py
-  - id: openwiki-source-df37e768100836f89312588f
-    resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
     resource: repo://slavik_bot/tool_domains/chat_history_digest.py
   - id: openwiki-source-c685f0d87c0d861ff3e94aec
@@ -77,12 +79,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-da826c48c486675b27848930
     resource: repo://slavik_bot/tool_domains/toster_archive.py
-  - id: openwiki-source-91dfd3ab435dca4d3713e40c
-    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-4d15b67b693d1461968c638a
     resource: repo://slavik_bot/tool_domains/web_suite.py
-  - id: openwiki-source-d2fee580b7705edc07a28094
-    resource: repo://slavik_bot/tools.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
@@ -93,7 +91,7 @@ sources:
     resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-b0a58ea0de3a85502a963947
     resource: repo://slavik_bot/word_splice.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+generated: { by: "codex", at: "2026-12-13T12:13:33.921Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -101,6 +99,12 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 > **Аналогия:** инструменты Славика разложены по 14 компактным доменным секциям `slavik_bot/tool_domains/*` вокруг фасада `ToolExecutor`. Быстрые операции (чтение скиллов, парсинг документов, SQL-срезы по чату, котировки, опросы, списки участников `chat_info`, батч-осмотр картинок) идут напрямую на хосте без Docker; рядом дежурит прогретый `SandboxWarmPool`, для тяжёлого монтажа вызывается выделенный субагент-режиссёр **`video_director`** на базе **`gpt-6.2-sol`**, а для многослойной моушн-графики к хосту внешне подключён headless Rust-редактор **Kimo MCP (`kimo-mcp v26.11.1`)**, не утяжеляющий образ контейнера `slavik-sandbox:v5`.
 
 ---
+
+## Поручения и проверка результата в v16
+
+У `analysis_job` есть amend, add_source и compare. До начала отправки можно изменить инструкцию для отчёта, передать номер сообщения текущего чата или сравнить с готовой работой того же автора. Изменение критерия с reclassify требует новой классификации. Очередь может обрабатывать две страницы одновременно. Переход к отправке выполняется по актуальной версии записи.
+
+В Python-песочнице `check_project` разбирает файлы и ZIP. Проверка синтаксиса и список импортов не подтверждают запуск. Для проверки запуска или тестов передают команды явно. `live_quote` получает котировки XPT, XPD, XAU и XAG с отметкой времени. Tavily учитывает время недоступности по методу и ключу. Состояния видны в [телеметрии](./observability-exams-and-ai-reviewer.md).
 
 ## 1. Модульная архитектура `ToolExecutor` (`tools.py`, `tool_domains/*`, видео-режиссёр и Kimo MCP)
 

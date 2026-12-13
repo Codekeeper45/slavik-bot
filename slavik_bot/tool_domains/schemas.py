@@ -988,7 +988,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "live_quote",
-            "description": "КОГДА: курсы (USD/KZT, USD/RUB), крипта (BTC/USD, TON/USD), history_days=7, погода (weather_city) или время (timezone).",
+            "description": "КОГДА: курсы USD/KZT, BTC/USD, металлы XPT/XPD/XAU/XAG (унция, грамм), history_days, погода weather_city, время timezone.",
             "parameters": {
                 "type": "object",
                 "properties": {

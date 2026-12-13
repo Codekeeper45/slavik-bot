@@ -5,7 +5,7 @@ import { renderParticipants } from "./views/participants.js?v=109";
 import { renderWorld } from "./views/world.js?v=110";
 import { renderGraph } from "./views/graph.js?v=109";
 import { renderPolicy } from "./views/policy.js?v=109";
-import { renderTelemetry } from "./views/telemetry.js?v=109";
+import { renderTelemetry } from "./views/telemetry.js?v=116";
 import { renderGames } from "./views/games.js?v=109";
 
 const VIEWS = {

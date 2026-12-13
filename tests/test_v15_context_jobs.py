@@ -440,7 +440,31 @@ async def test_analysis_blocked_rechecks_and_private_brief(ctx):
 async def test_quote_partial_is_not_a_success(monkeypatch):
     from slavik_bot.tool_domains import primitives as pr
     monkeypatch.setattr(pr, "_fetch_fx_rates", AsyncMock(return_value=({"KZT": 500}, "test")))
-    result = await pr.exec_live_quote(symbols=["USD/KZT","XAU/USD"])
+    # Metal quotes have their own provider since v16. Model a real upstream outage.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req:httpx.Response(503))) as client:
+        result = await pr.exec_live_quote(symbols=["USD/KZT","XAU/USD"],http_client=client)
     assert result["partial"] and not result["ok"]
     assert result["quotes"][0]["source"] == "test"
     assert result["quotes"][1]["requested"] == "XAU/USD" and not result["quotes"][1]["ok"]
+
+async def test_revise_job_while_running(ctx):
+    db=ctx.db
+    start=json.loads(await jobs.command(ctx,dict(action="start",limit=30)))
+    jid=start["id"]
+    stale=(await jobs.rows(db,"SELECT * FROM analysis_jobs WHERE id=?",jid))[0]
+    await db.save_message(ctx.chat_id,28,77,"Автор","",None,"источник")
+    updated=json.loads(await jobs.command(ctx,dict(action="amend",job_id=jid,instructions="добавь сравнение")))
+    assert updated["version"]==2
+    assert not await jobs.checkpoint(db,stale,"map")
+    source=json.loads(await jobs.command(ctx,dict(action="add_source",job_id=jid,message_id=28)))
+    assert source["changes"][-1]["source_id"]==28
+    await jobs.write(db,"UPDATE analysis_jobs SET stage='sending'")
+    with pytest.raises(ValueError):
+        await jobs.command(ctx,dict(action="amend",job_id=jid,instructions="другое"))
+
+
+async def test_unlinked_not_consumed(ctx):
+    u=TurnUpdates(ctx.msg_id)
+    await ctx.db.save_message(ctx.chat_id,ctx.msg_id+1,ctx.sender_id,"Автор","",None,"покажи ещё график")
+    assert "график" in await u.consume(ctx)
+    assert not u.new_ids and not await u.poll(ctx)
