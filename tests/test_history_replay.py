@@ -64,7 +64,9 @@ async def test_replay_uses_original_text_and_no_future_messages(tmp_path):
                 "INSERT INTO voice_wins(ts,turn_id,scene,reply) VALUES(9,?,'context','example')",
                 (turn,),
             )
+        conn.execute("INSERT INTO analysis_rows(job_id,msg_id,ts,sender_id,text) VALUES(1,3,5,11,'answer')")
         clean_seed(conn, 1)
+        assert conn.execute("SELECT COUNT(*) FROM analysis_rows").fetchone()[0] == 0
         assert [r[0] for r in conn.execute("SELECT turn_id FROM voice_wins")] == [
             "previous"
         ]

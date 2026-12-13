@@ -414,3 +414,24 @@ def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
     assert "РАБОЧАЯ ТЕТРАДЬ ПОИСКА" in dyn and "F-1" in dyn
     assert "МОЙ ЖИВОЙ ОПЫТ И СДВИГИ" in dyn and "E-1" in dyn
     assert "F-1" not in s_sfw and "E-1" not in s_sfw
+
+
+@pytest.mark.asyncio
+async def test_paused_growth_preserves_relevant_self_memory_only(tmp_path):
+    from slavik_bot.memory_engine.evolution import search_self_entries
+
+    db = Database(tmp_path / "peak.db")
+    await db.connect()
+    try:
+        await MemoryEngine(db).ensure_schema()
+        for scope, stmt in ((0, "гитара общая"), (-1, "гитара местная"), (-2, "гитара чужая"), (-1, "пианино")):
+            entry = await upsert_evolution_entry(db, scope_chat_id=scope, topic=stmt, statement=stmt)
+            assert entry["ok"]
+        await db.set_setting("self_growth_enabled", "0")
+        blocked = await upsert_evolution_entry(db, scope_chat_id=-1, topic="гитара", statement="гитара новая")
+        assert blocked["error"] == "self_growth_paused"
+        rows = await search_self_entries(db, -1, "гитара", limit=6)
+        assert {row["content"] for row in rows} == {"гитара общая", "гитара местная"}
+        assert await search_self_entries(db, -1, "") == []
+    finally:
+        await db.close()

@@ -96,6 +96,11 @@ def clean_seed(conn: sqlite3.Connection, start, *, no_examples=False):
         )
 
     # Remove mutable state without a historical timestamp and prevent direct answer leakage.
+    # A snapshot can contain jobs and source text from after the trigger.
+    # Older snapshots predate background analysis and have none of these tables.
+    for table in ("analysis_rows", "analysis_notes", "analysis_jobs", "analysis_erasure"):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            conn.execute(f"DELETE FROM {table}")
     for table in [
         "turn_traces",
         "decision_log",
