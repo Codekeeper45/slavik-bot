@@ -102,6 +102,7 @@ class ToolDispatchMixin:
                     owner_id=int(c.settings.owner_id or 0),
                     timeout=15.0,
                     consult_request=req_sc,
+                    peak8=speech == "peak8",
                     voice17=adult,
                     adult_voice=adult,
                 )

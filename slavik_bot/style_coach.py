@@ -81,6 +81,12 @@ DEFAULT_STYLE_COACH_PROMPT = (
 )
 
 
+PEAK8_DIRECTOR = (DEFAULT_STYLE_COACH_PROMPT
+    .replace("или нативную GIF в тему (`send_sticker(doc_id=...)` / `send_sticker(kind='gif', query='...')` — можно сольно без слов или с одной короткой фразой!),",
+             '(`send_sticker`) или')
+)
+
+
 def _compact_recent_dialogue(
     recent_msgs: Sequence[dict[str, Any]],
     max_items: int = 16,
@@ -134,20 +140,21 @@ _GAG_STOPWORDS: frozenset[str] = frozenset({
 _MOTIF_FLEETING_RE = re.compile(r"[еоий](?=[кнлмрст]$)")
 
 
-def _motif_root_key(tok: str) -> str:
+def _motif_root_key(tok: str, *, minimum: int = 4) -> str:
     """Collapse Russian fleeting-vowel stem alternations (e.g. `сухпаек` / `сухпайк`, `звонок` / `звонк`)."""
     t = str(tok or "").strip().lower().replace("ё", "е")
-    if len(t) >= 4:
+    if len(t) >= minimum:
         collapsed = _MOTIF_FLEETING_RE.sub("", t)
-        if len(collapsed) >= 3:
+        if len(collapsed) >= minimum - 1:
             return collapsed
     return t
 
 
-def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 2) -> list[tuple[str, int]]:
+def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 2, peak8: bool = False) -> list[tuple[str, int]]:
     """Zero-LLM detector of running gags/motifs Slavik repeated across his last ~8 replies in this chat."""
     from .memory_engine.associations import extract_focus_terms
 
+    minimum = 5 if peak8 else 4
     counts: dict[str, int] = {}
     sample_word: dict[str, str] = {}
     for rep in list(recent_bot_replies or [])[-10:]:
@@ -156,10 +163,10 @@ def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats
             continue
         seen_in_msg: set[str] = set()
         for tok in extract_focus_terms(txt, max_terms=18):
-            if len(tok) < 4 or tok in _GAG_STOPWORDS or tok.isdigit():
+            if len(tok) < minimum or tok in _GAG_STOPWORDS or tok.isdigit():
                 continue
-            rkey = _motif_root_key(tok)
-            if rkey in _GAG_STOPWORDS or len(rkey) < 3:
+            rkey = _motif_root_key(tok, minimum=minimum)
+            if not peak8 and (rkey in _GAG_STOPWORDS or len(rkey) < 3):
                 continue
             if rkey not in seen_in_msg:
                 seen_in_msg.add(rkey)
@@ -175,10 +182,34 @@ def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats
     return repeated[:6]
 
 
+
+def peak8_recent_replies(recent_bot_turns, recent) -> list[str]:
+    """18b6b0c combined the separate bot history and the visible window for GLM."""
+    own = [str(row.get("text") or "").strip() for row in (recent_bot_turns or ())[:8]]
+    own = [text for text in own if text]
+    for row in reversed(recent or ()):
+        if len(own) >= 8:
+            break
+        text = str(row.get("text") or "").strip()
+        if row.get("is_bot") and text and text not in own and row.get("media_type") != "system_quota_notice":
+            own.append(text)
+    return list(reversed(own))
+
+
+def peak8_recall(recall) -> str:
+    facts = (getattr(recall, "facts_situations", None) or [])[:5]
+    loops = (getattr(recall, "open_loops", None) or [])[:2]
+    return "\n".join(
+        [f"• {str(f.get('statement') or '')[:140]}" for f in facts]
+        + [f"• (незакрытое обещание) {str(f.get('statement') or '')[:110]}" for f in loops]
+    )
+
+
 def build_style_coach_context(
     *,
     chat_custom_note: str = "",
     chat_domain_brief: str = "",
+    peak8: bool = False,
     self_profile: Optional[dict[str, Any]] = None,
     self_core: str = "",
     self_lore: Optional[Sequence[dict[str, Any]]] = None,
@@ -211,10 +242,11 @@ def build_style_coach_context(
     lead: list[str] = []
     recalled: list[str] = []
     background: list[str] = []
+    own, liked, avatar, lore, reactions, enrich, arts, memes, media, caps = ([] for _ in range(10))
 
     if chat_custom_note and str(chat_custom_note).strip():
         lead.append(f"• Вайб/правила чата: {str(chat_custom_note).strip()[:240]}")
-    if chat_domain_brief and str(chat_domain_brief).strip():
+    if not peak8 and chat_domain_brief and str(chat_domain_brief).strip():
         lead.append(f"### ПРОФИЛЬ И СПЕЦИФИКА ЭТОГО ЧАТА\n{str(chat_domain_brief).strip()[:300]}")
     if self_core and str(self_core).strip():
         core_lines = [ln.strip() for ln in str(self_core).splitlines() if ln.strip() and not ln.strip().startswith("###")]
@@ -227,14 +259,14 @@ def build_style_coach_context(
     if recent_bot_replies:
         rb_clean = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-8:] if str(x or "").strip()]
         if rb_clean:
-            overused = detect_overused_bot_motifs(rb_clean)
+            overused = detect_overused_bot_motifs(rb_clean, peak8=peak8)
             ov_warn = (
                 "\n⚠️ УЖЕ ЗАЕЗЖЕННЫЕ МОТИВЫ В ТВОИХ НЕДАВНИХ РЕПЛИКАХ (НЕ ПОВТОРЯЙ ИХ В ЭТОМ ХОДЕ): "
                 + ", ".join(f"«{w}» ({n}x)" for w, n in overused)
                 if overused
                 else ""
             )
-            lead.append(
+            own.append(
                 "### НЕДАВНИЕ РЕПЛИКИ СЛАВИКА В ЭТОМ ЧАТЕ (анти-повтор шуток и шаблонов)\n"
                 + "\n".join(f"• {r}" for r in rb_clean[-6:])
                 + ov_warn
@@ -247,9 +279,17 @@ def build_style_coach_context(
             if gtxt:
                 g_lines.append(f"• «{gtxt}» (+{likes})")
         if g_lines:
-            lead.append("### ЧТО ЗАШЛО В ЭТОМ ЧАТЕ (живой голос Славика, не копируй дословно)\n" + "\n".join(g_lines))
+            liked.append("### ЧТО ЗАШЛО В ЭТОМ ЧАТЕ (живой голос Славика, не копируй дословно)\n" + "\n".join(g_lines))
 
-    if matched_stickers or matched_gifs:
+    if peak8 and matched_stickers:
+        st_lines = [
+            f"id={st.get('doc_id')} {st.get('alt_emoji','')} ({str(st.get('description') or st.get('mood_tags') or st.get('pack_title') or '')[:45]})"
+            for st in list(matched_stickers)[:4]
+            if st.get("doc_id")
+        ]
+        if st_lines:
+            media.append("### СТИКЕРЫ ПОД РУКОЙ (можно ответить одним стикером send_sticker)\n• " + "\n• ".join(st_lines))
+    elif not peak8 and (matched_stickers or matched_gifs):
         st_lines = [
             f"id={st.get('doc_id')} {st.get('alt_emoji','')} ({str(st.get('description') or st.get('mood_tags') or st.get('pack_title') or '')[:55]}"
             + (f", текст «{str(st.get('ocr_text') or '')[:24]}»" if st.get("ocr_text") else "")
@@ -295,7 +335,7 @@ def build_style_coach_context(
             if r.get("title") or r.get("content")
         ]
         if sl_lines:
-            background.append("### О СЕБЕ (фон к месту)\n" + "\n".join(sl_lines))
+            lore.append("### О СЕБЕ (фон к месту)\n" + "\n".join(sl_lines))
     if recent_reactions:
         from .prompt_assembler import _safe_display_name
         from .tool_domains.batch_helpers import format_reactions_inline
@@ -318,7 +358,7 @@ def build_style_coach_context(
             snip = str(rm.get("text") or rm.get("media_desc") or "").replace("\n", " ").strip()[:40]
             rx_lines.append(f"• {who_r}" + (f" («{snip}»)" if snip else "") + f": {rf}")
         if rx_lines:
-            background.append("### РЕАКЦИИ\n" + "\n".join(rx_lines))
+            reactions.append("### РЕАКЦИИ\n" + "\n".join(rx_lines))
     if enrichment_bundle:
         try:
             from .context_enrichment import render_enrichment_blocks
@@ -329,7 +369,7 @@ def build_style_coach_context(
                 trimmed_bundle["roles"] = {}
             eb = render_enrichment_blocks(trimmed_bundle, owner_id=owner_id, sender_id=sender_id)
             if eb:
-                background.append("\n".join(eb)[:750])
+                enrich.append("\n".join(eb)[:750])
         except Exception:
             pass
     if recent_art_generations:
@@ -337,22 +377,28 @@ def build_style_coach_context(
         ag_lines = [format_art_generation_compact(g) for g in list(recent_art_generations)[-2:]]
         ag_lines = [x for x in ag_lines if x]
         if ag_lines:
-            background.append("### НЕДАВНИЕ АРТЫ\n" + "\n".join(ag_lines))
+            arts.append("### НЕДАВНИЕ АРТЫ\n" + "\n".join(ag_lines))
     if meme_hits:
         m_lines = [f"мем #{mv.get('id')}: {str(mv.get('title') or mv.get('description') or '')[:55]}" for mv in list(meme_hits)[:3]]
-        background.append("### ЛОКАЛЬНЫЕ МЕМЫ СЕЙФА (можно кинуть через media_vault)\n• " + "\n• ".join(m_lines))
+        memes.append("### ЛОКАЛЬНЫЕ МЕМЫ СЕЙФА (можно кинуть через media_vault)\n• " + "\n• ".join(m_lines))
     if isinstance(self_profile, dict) and self_profile.get("avatar_desc"):
-        background.append(f"• Аватарка Славика (парень с аниме-артом на аве): {str(self_profile['avatar_desc']).strip()[:120]}")
+        avatar.append(f"• Аватарка Славика (парень с аниме-артом на аве): {str(self_profile['avatar_desc']).strip()[:120]}")
     if capabilities_hint and str(capabilities_hint).strip():
-        background.append(f"• Доступные спонтанные ходы: {str(capabilities_hint).strip()[:200]}")
+        caps.append(f"• Доступные спонтанные ходы: {str(capabilities_hint).strip()[:200]}")
 
+    if peak8:
+        # The original director got the entire scene in this order, then one truncation.
+        blocks = (lead + avatar + lore + liked + own + background + enrich + arts
+                  + reactions + memes + media + recalled + caps)
+        joined = "\n\n".join(b for b in blocks if b and b.strip()).strip()
+        return joined[: max_chars - 3].rstrip() + "..." if len(joined) > max_chars else joined
+
+    background += lore + reactions + enrich + arts + memes + avatar + caps
     budget = max(800, int(max_chars or 4400))
     chosen: list[str] = []
     used = 0
     # Reserve room for the source memory before lists of recent lines and popular examples.
-    priority = [x for x in lead if not x.startswith(("### НЕДАВНИЕ", "### ЧТО ЗАШЛО"))]
-    rest = [x for x in lead if x not in priority]
-    for raw in priority + recalled[:1] + rest + recalled[1:] + background:
+    for raw in lead + recalled[:1] + own + liked + recalled[1:] + background:
         blk = (raw or "").strip()
         if not blk:
             continue
@@ -406,6 +452,7 @@ async def generate_style_coach_hint(
     intensity: str = DEFAULT_STYLE_COACH_INTENSITY,
     custom_prompt: str = "",
     plus: bool = False,
+    peak8: bool = False,
     trigger_kind: str = "direct",
     allow_nsfw: bool = False,
     allow_reactions: bool = True,
@@ -432,7 +479,7 @@ async def generate_style_coach_hint(
     lvl = (intensity or "").strip().lower()
     if lvl not in VALID_STYLE_COACH_INTENSITIES:
         lvl = DEFAULT_STYLE_COACH_INTENSITY
-    sys_base = (custom_prompt or "").strip()[:4000] or DEFAULT_STYLE_COACH_PROMPT
+    sys_base = (custom_prompt or "").strip()[:4000] or (PEAK8_DIRECTOR if peak8 else DEFAULT_STYLE_COACH_PROMPT)
     if plus and not custom_prompt.strip():
         sys_base = sys_base.replace("обязательно сверься с блоком «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА»", "сверься со своими репликами в диалоге")
     from .voice_v17 import DIRECTOR, SPEECH, BRIEF, ADULT_SPEECH, ADULT_BRIEF

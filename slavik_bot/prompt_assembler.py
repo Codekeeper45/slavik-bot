@@ -111,6 +111,7 @@ def assemble_chat_messages(
     trigger_kind: str = "direct",
     trigger_reason: str = "",
     style_coach_block: str = "",
+    voice_profile: str = "dec8",
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
@@ -311,6 +312,19 @@ def assemble_chat_messages(
             f"но похоже, что она адресована тебе.{speaker_sep_note} "
             "Если это и правда тебе, отвечай как обычно: на просьбу делом, на разговор коротко и по-своему. "
             "Если говорят не с тобой или сказать нечего, `[SILENT]` здесь абсолютно нормально."
+        )
+    elif voice_profile == "peak8" and trigger_kind in ("context_ai", "spontaneous"):
+        volatile_parts.append(
+            f"Контекст момента: напрямую к тебе не обращались — ты сам решил вклиниться после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
+            "Не будь скучным комментатором последних двух строк, не поддакивай и не пиши книжных афоризмов. "
+            "Принеси живую инициативу: неожиданное воспоминание из чата/памяти, смешную байку или анекдот (включая острый/чёрный юмор к месту), "
+            "меткий стикер (`send_sticker`), локальный мем (`media_vault`), опрос, быстрый фактчекинг или спонтанный визуальный/кодовый ход; если добавить реально нечего — `[SILENT]`."
+            + (
+                " Это вклинивание по решению Decision-1: если утверждаешь спорный факт — проверь первоисточник, "
+                "и не отвечай за другого человека на вопрос, заданный лично ему."
+                if trigger_kind == "context_ai"
+                else ""
+            )
         )
     elif trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(

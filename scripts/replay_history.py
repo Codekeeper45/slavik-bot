@@ -104,10 +104,20 @@ def network(settings, calls, voice=None):
         if request.method != "POST" or model not in allowed.get(str(request.url), ()):
             calls.append([model[:60], "blocked"])
             raise PermissionError("route outside replay")
+        if voice is not None and model == "glm-5.3-flash":
+            from slavik_bot.style_coach import PEAK8_DIRECTOR
+            msgs = json.loads(request.content)["messages"]
+            if msgs[0]["content"].startswith(PEAK8_DIRECTOR):
+                voice["peak8_coach"] = True
+                voice["recent_own"] = "### НЕДАВНИЕ РЕПЛИКИ" in msgs[-1]["content"]
+                voice["liked"] = "### ЧТО ЗАШЛО" in msgs[-1]["content"]
         if voice is not None and model == "gpt-6.1-terra":
             data = json.loads(request.content)
             if data.get("tools") and "voice_examples_sent" not in voice:
                 messages = json.dumps(data["messages"], ensure_ascii=False)
+                from slavik_bot.persona import PEAK8_DEEP_PROMPT, PEAK8_SELF_CORE
+                voice["peak8_persona"] = data["messages"][0]["content"].startswith(PEAK8_DEEP_PROMPT.strip())
+                voice["peak8_core"] = any(PEAK8_SELF_CORE in str(m.get("content")) for m in data["messages"])
                 voice["adult18"] = "### ЮМОР ВО ВЗРОСЛОМ ЧАТЕ" in messages
                 voice["speech17"] = "### ЖИВАЯ РЕЧЬ" in messages
                 voice["coauthor17"] = "### Идея соавтора" in messages
@@ -168,6 +178,21 @@ def set_clock(when):
             ):
                 mod.datetime = Date
     clock._replay = True
+
+
+def restore_reactions(db, chat_id, cutoff):
+    counts = {}
+    for mid, emoji, n in db.execute(
+        """SELECT msg_id,emoji,count(*) FROM message_reactions
+        WHERE chat_id=? AND ts>0 AND ts<? AND is_bot_self=0 GROUP BY msg_id,emoji""",
+        (chat_id, cutoff),
+    ):
+        counts.setdefault(mid, {})[emoji] = n
+    db.executemany(
+        "UPDATE messages SET reactions_json=? WHERE chat_id=? AND msg_id=?",
+        [(json.dumps({"counts": values}), chat_id, mid) for mid, values in counts.items()],
+    )
+    db.commit()
 
 
 def chain_case(pairs):
@@ -242,6 +267,8 @@ async def run(settings, args):
                 shutil.copyfile(SEED / "base.db", path)
                 with sqlite3.connect(path) as db:
                     cut_history(db, case)
+                    # The current aggregate is unsafe for replay. Only reactions already recorded then can count.
+                    restore_reactions(db, case["chat_id"], case["origin_ts"])
                     if args.profile:
                         from slavik_bot.voice_lab import generation_profile
                         profile = args.profile
@@ -324,7 +351,7 @@ if __name__ == "__main__":
     ap.add_argument("--start", default="2026-12-10")
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
-    ap.add_argument("--profile", choices=("dec8","dec8_plus","v17","v17_glm54","v17_duet","v18","v18_glm54","v18_duet"))
+    ap.add_argument("--profile", choices=("peak8","dec8","dec8_plus","v17","v17_glm54","v17_duet","v18","v18_glm54","v18_duet"))
     ap.add_argument("--chain", action="store_true")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()

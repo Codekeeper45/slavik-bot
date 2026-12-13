@@ -19,7 +19,7 @@ from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, UserBa
 from .time_parser import compute_next_recurrence
 from .memory_engine.associations import extract_focus_terms
 from .memory_engine.dream import run_chat_dream
-from .persona import DEFAULT_PERSONAS, SLAVIK_SELF_CORE, build_static_system_prompt
+from .persona import DEFAULT_PERSONAS, build_static_system_prompt, self_core_for
 from .memory import format_history_lines
 from .telemetry import emit_event
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
@@ -231,11 +231,12 @@ async def run_proactive_agenda_turn(
             stable_world = s1.stable_world_block or ""
         except Exception:
             pass
-    if str(persona.get("id") or "slavik") == "slavik":
-        stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
     from .voice_lab import voice_profile as _voice_profile, generation_profile
     _vp = await _voice_profile(bot.db, int(chat.get("chat_id") or 0)) if str(persona.get("id") or "slavik").startswith("slavik") else "dec8"
     speech = generation_profile(_vp, chat_id=cid, allow_nsfw=bool(chat.get("allow_nsfw")))
+    if str(persona.get("id") or "slavik") == "slavik":
+        core = self_core_for(speech)
+        stable_world = (core + "\n\n" + stable_world) if stable_world.strip() else core
     static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers, voice_profile=speech)
     hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(bot.settings.owner_id or 0))
     ctx_parts: list[str] = []

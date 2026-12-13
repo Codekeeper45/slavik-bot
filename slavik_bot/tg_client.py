@@ -90,6 +90,8 @@ from .style_coach import (
     DEFAULT_STYLE_COACH_MODE,
     DEFAULT_STYLE_COACH_MODEL,
     build_style_coach_context,
+    peak8_recent_replies,
+    peak8_recall,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
@@ -105,7 +107,7 @@ from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
     SELF_LORE,
-    SLAVIK_SELF_CORE,
+    self_core_for,
     build_dynamic_context_block,
     build_static_system_prompt,
 )
@@ -4309,6 +4311,8 @@ class SlavikUserbot:
             _vprof, chat_id=chat_id, allow_nsfw=bool(chat.get("allow_nsfw", 0))
         )
         from . import voice_v17
+        peak8 = _vprof == "peak8"
+        self_core = self_core_for(_vprof)
         candidate_voice = _vprof in voice_v17.PROFILES
         plus_voice = _vprof == "dec8_plus" or candidate_voice
         voice_sources = []
@@ -4546,9 +4550,9 @@ class SlavikUserbot:
             # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
             if _is_slavik_persona:
                 stable_world_block = (
-                    SLAVIK_SELF_CORE + "\n\n" + stable_world_block
+                    self_core + "\n\n" + stable_world_block
                     if stable_world_block.strip()
-                    else SLAVIK_SELF_CORE
+                    else self_core
                 )
             # Phase 4+: Fast local unconscious associations (focus + local dense + 1-2 hop graph + episodes + lore + optional Toster archive)
             if hasattr(self, "associations"):
@@ -4605,7 +4609,7 @@ class SlavikUserbot:
             from .turn_context import recall_brief
             shared_recall = recall_brief(s1_res)
             origin_note = ""
-            if candidate_voice and shared_recall:
+            if (candidate_voice or peak8) and shared_recall:
                 origin_note, voice_sources = await voice_v17.origins(
                     self.db, s1_res, chat_id, msg_id, time.time()
                 )
@@ -4638,8 +4642,8 @@ class SlavikUserbot:
                     )
                     _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
                     _cap_bits: list[str] = []
-                    if bool(chat.get("allow_stickers", 1)):
-                        _cap_bits.append("стикеры и GIF (`send_sticker`)")
+                    if bool(chat.get("allow_stickers", 1)) and (not peak8 or matched_stickers):
+                        _cap_bits.append("стикеры (`send_sticker`)" if peak8 else "стикеры и GIF (`send_sticker`)")
                     if meme_hits or vault_items:
                         _cap_bits.append("мемы сейфа (`media_vault`)")
                     if bool(chat.get("allow_art", 1)):
@@ -4654,25 +4658,30 @@ class SlavikUserbot:
                             if _swp.startswith("Культура"):
                                 _sc_domain_brief = _swp[:420]
                                 break
+                    if peak8:
+                        own_replies = peak8_recent_replies(recent_bot_turns, recent)
+                    elif plus_voice:
+                        own_replies = None
+                    else:
+                        own_replies = [str(m["text"]) for m in recent if m.get("is_bot") and m.get("text")][-8:]
                     _sc_extra_ctx = build_style_coach_context(
+                        peak8=peak8,
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         chat_domain_brief=_sc_domain_brief,
                         self_profile=self_prof,
-                        self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
+                        self_core=(self_core if _is_slavik_persona else ""),
                         self_lore=(self_lore_hits if _is_slavik_persona else None),
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=None if plus_voice else golden_replies,
-                        recent_bot_replies=None if plus_voice else [
-                            str(m["text"]) for m in recent if m.get("is_bot") and m.get("text")
-                        ][-8:],
+                        recent_bot_replies=own_replies,
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
                         recent_art_generations=recent_art_gens,
                         recent_reactions=recent_react_rows,
                         meme_hits=meme_hits,
-                        recalled_memory=shared_recall,
+                        recalled_memory=peak8_recall(s1_res) if peak8 else shared_recall,
                         associations_text=(assoc_res.block_text if assoc_res else ""),
                         matched_stickers=matched_stickers,
                         matched_gifs=matched_gifs,
@@ -4682,7 +4691,7 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         include_profiles=False,
                     )
-                    if origin_note:
+                    if origin_note and not peak8:
                         _sc_extra_ctx = origin_note + "\n" + _sc_extra_ctx
                     if visual_note:
                         _sc_extra_ctx = visual_note + "\n" + _sc_extra_ctx
@@ -4696,6 +4705,7 @@ class SlavikUserbot:
                         model=_sc_mdl,
                         intensity=_sc_int,
                         custom_prompt=_sc_prm,
+                        peak8=peak8,
                         plus=plus_voice,
                         voice17=candidate_voice,
                         adult_voice=_vprof in voice_v17.ADULT,
@@ -4783,6 +4793,7 @@ class SlavikUserbot:
             trigger_kind=trigger_kind,
             trigger_reason=trigger_reason,
             style_coach_block=style_coach_block,
+            voice_profile=_vprof,
         )
         messages = assembled.messages
         flight.record("context", dict(tail=sorted(assembled.tail_ids),
@@ -6423,9 +6434,12 @@ class SlavikUserbot:
         sender_uname = self.settings.owner_username if as_owner else "guest_user"
         stickers = await self.db.list_stickers(approved_only=True)
 
-        static_sys = build_static_system_prompt(persona=persona, chat=fake_chat, stickers=stickers)
+        from .voice_lab import generation_profile, voice_profile
+        profile = generation_profile(await voice_profile(self.db, 0)) if persona_id.startswith("slavik") else "dec8"
+        static_sys = build_static_system_prompt(persona=persona, chat=fake_chat, stickers=stickers, voice_profile=profile)
         dyn_ctx = build_dynamic_context_block(
             chat=fake_chat,
+            voice_profile=profile,
             owner_id=self.settings.owner_id,
             owner_username=self.settings.owner_username,
             sender_id=sender_id,

@@ -1,0 +1,164 @@
+"""Pin the archived voice independently of newer tool protocols and style profiles."""
+
+import hashlib
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from scripts.replay_history import restore_reactions
+from slavik_bot import persona as p
+from slavik_bot import style_coach as sc
+from slavik_bot import voice_lab
+from slavik_bot.db import Database
+from slavik_bot.voice_v17 import ADULT_SPEECH, SPEECH
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_peak8_archive_and_persona_scope():
+    # Built-in strings from 18b6b0c, not hashes of the current default preset.
+    assert (
+        digest(p.PEAK8_DEEP_PROMPT)
+        == "a455527baf0018669ba5cfa2121830fcc40c710bd3d76cb5c9ac24077bc95e91"
+    )
+    assert (
+        digest(p.self_core_for("peak8"))
+        == "a5e9c6c85bb05357ef7616b845f5ade3b29ba5722b616cd5ba4548653cf6c4d8"
+    )
+    assert (
+        digest(sc.PEAK8_DIRECTOR)
+        == "474a5a45c04c16c83ec56e968eacdc2c6c9096b22d686b64d6345add66becfc7"
+    )
+    assert (
+        digest(sc.format_style_coach_tail_block("идея"))
+        == "737a719cca6a64c3309f66339b8c724e5ad1ddd49e9179c81116124803712a1d"
+    )
+    assert (
+        digest(sc.format_style_coach_post_tool_echo("идея"))
+        == "8eb01933d8fdf3b1957042c3563c76b9a673d5d377a45ac16f306cefabff102b"
+    )
+    for nsfw in (0, 1):
+        chat = {"chat_id": -10, "allow_nsfw": nsfw}
+        profile = voice_lab.generation_profile(
+            "peak8", chat_id=-10, allow_nsfw=bool(nsfw)
+        )
+        assert profile == "peak8"
+        sys = p.build_static_system_prompt(p.DEFAULT_PERSONAS[0], chat, [], profile)
+        assert sys.startswith(p.PEAK8_DEEP_PROMPT.strip())
+        assert p.AUTONOMOUS_SKILLS_RULES.rstrip() in sys
+        assert SPEECH not in sys and ADULT_SPEECH not in sys
+        assert ("РЕЖИМ 18+" in sys) == bool(nsfw)
+        assert p.build_static_system_prompt(
+            {"id": "slavik", "system_prompt": "свой текст"}, chat, [], profile
+        ).startswith("свой текст")
+
+
+def scene():
+    return {
+        "chat_custom_note": "чаты",
+        "self_core": p.PEAK8_SELF_CORE,
+        "self_profile": {"avatar_desc": "аватар"},
+        "self_lore": [{"title": "один", "content": "два"}],
+        "daily_vibe": "настрой",
+        "relationship_brief": "товарищ",
+        "golden_replies": [{"text": "помню", "likes": 4}],
+        "recent_bot_replies": [
+            "процессор и гигабайты",
+            "гигабайты исчезли",
+            "паёк",
+            "паёк",
+            "паёк",
+        ],
+        "summary_row": {"rolling_summary": "сводка", "daily_pulse": "вчера"},
+        "matched_lore": [{"title": "игра", "content": "кубики"}],
+        "recent_reactions": [
+            {
+                "msg_id": 45,
+                "is_bot": True,
+                "text": "встреча",
+                "reactions": {"counts": {"😂": 2}},
+            }
+        ],
+        "meme_hits": [{"id": 5, "title": "кот"}],
+        "recalled_memory": "вчера",
+        "associations_text": "связь",
+        "matched_stickers": [{"doc_id": 5, "alt_emoji": "🎯", "description": "цель"}],
+        "capabilities_hint": "полёт",
+    }
+
+
+def test_peak8_context_matches_archived_builder():
+    context = sc.build_style_coach_context(**scene(), peak8=True)
+    assert (
+        digest(context)
+        == "e30cca16e081302877835f40b17d397be3c4ccde891274582a8cd4b676f5e38d"
+    )
+    assert sc.peak8_recent_replies(
+        [{"text": "вне окна"}],
+        [
+            {"text": "чужая реплика"},
+            {"is_bot": True, "text": "моя"},
+            {"is_bot": True, "text": "вне окна"},
+            {"is_bot": True, "text": "лимит", "media_type": "system_quota_notice"},
+        ],
+    ) == ["моя", "вне окна"]
+    recall = SimpleNamespace(
+        facts_situations=[{"statement": "первая"}], open_loops=[{"statement": "долг"}]
+    )
+    assert sc.peak8_recall(recall) == "• первая\n• (незакрытое обещание) долг"
+    assert sc.peak8_recall(None) == ""
+
+
+async def test_peak8_database_and_wire(tmp_path):
+    db = Database(tmp_path / "voice.db")
+    await db.connect()
+    try:
+        await db.set_setting("voice_profile", "peak8")
+        await db.set_setting("voice_profile_-12", "new")
+        assert await voice_lab.voice_profile(db, -10) == "peak8"
+        assert await voice_lab.voice_profile(db, -12) == "new"
+    finally:
+        await db.close()
+    mock = SimpleNamespace(chat_complete=AsyncMock(return_value={"content": "идея"}))
+    for consult in ("", "вопрос"):
+        await sc.generate_style_coach_hint(
+            mock,
+            chat_id=-10,
+            chat_title="Тест",
+            sender_name="Саша",
+            trigger_text="Привет",
+            recent_msgs=[],
+            peak8=True,
+            consult_request=consult,
+            reply_preview="к" * 440 + "финиш",
+            allow_nsfw=True,
+        )
+        kw = mock.chat_complete.call_args.kwargs
+        system, user = [x["content"] for x in kw["messages"]]
+        assert system.startswith(sc.PEAK8_DIRECTOR)
+        assert sc.PLUS_COACH_PRINCIPLES not in system and SPEECH not in system
+        assert "финиш" in user
+        assert kw["model"] == "opencode-go/glm-5.3-flash" and kw["max_tokens"] == 700
+        assert kw["reasoning_effort"] == "none" and not kw["allow_fallback"]
+
+
+def test_historical_reactions_are_scoped_and_before_trigger():
+    with sqlite3.connect(":memory:") as d:
+        d.execute("create table messages(chat_id,msg_id,reactions_json)")
+        d.execute("create table message_reactions(chat_id,msg_id,emoji,ts,is_bot_self)")
+        d.executemany("insert into messages values (?,1,'')", [(-5,), (-6,)])
+        d.executemany(
+            "insert into message_reactions values (?,?,?,?,?)",
+            [
+                (-5, 1, "a", 9, 0),
+                (-5, 1, "b", 10, 0),
+                (-5, 1, "a", 8, 1),
+                (-6, 1, "a", 8, 0),
+            ],
+        )
+        restore_reactions(d, -5, 10)
+        assert d.execute(
+            "select reactions_json from messages order by chat_id desc"
+        ).fetchall() == [('{"counts": {"a": 1}}',), ("",)]
