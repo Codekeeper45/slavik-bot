@@ -13,29 +13,23 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-13T09:53:56.549Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
-  - id: openwiki-source-483f588e5f424fc9865733e2
-    resource: repo://slavik_bot/benchmark_suite.py
-  - id: openwiki-source-0b68bf9afe47fbec950a92df
-    resource: repo://slavik_bot/llm.py
   - id: openwiki-source-7a259b04520569651b2b2817
     resource: repo://slavik_bot/media_gate.py
   - id: openwiki-source-c03cb24f0b2abc71c7fdd229
     resource: repo://slavik_bot/media_utils.py
   - id: openwiki-source-fa414a7570aa2169b5f8beba
     resource: repo://slavik_bot/ref_engine.py
-  - id: openwiki-source-b9ae03d0840402737f21af94
-    resource: repo://slavik_bot/sticker_pack.py
   - id: openwiki-source-df37e768100836f89312588f
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
-  - id: openwiki-source-2634c28d2e6587b408b02aaa
-    resource: repo://slavik_bot/tool_domains/dispatch.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+  - id: openwiki-source-b13cb14ebe3585068d04ba8d
+    resource: repo://slavik_bot/visual_identity.py
+generated: { by: "codex", at: "2026-12-13T09:53:56.549Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -59,12 +53,13 @@ sequenceDiagram
     participant PACK as SlavikStickerPackManager (@Stickers)
     participant SEND as AntiBanSender → Telegram
 
+    USR->>REF: Фото или стикер, описание и локальные наблюдения
     USR->>TOOL: «Нарисуй [персонаж/участник] в сцене X»
     opt Нужны проверенные референсы
         TOOL->>Q: peek_art_remaining() (read-only pre-flight баннер при 0 квоте)
         TOOL->>REF: deep_visual_search(query, on_image_text, precision='strict')
         REF->>REF: Visual Entity Registry + FTS5 (caption/ocr/visual) + Tesseract OCR + стикерпаки
-        REF->>LLM: 1-call Contact-Sheet Pixel Judge (тайлы [1..N])
+        REF->>LLM: Сверка пикселей и именных плашек
         LLM-->>REF: EXACT_MATCH | CAPTION_ONLY_TRAP | WRONG_CHARACTER | FANART
         REF-->>TOOL: Верифицированные media_id / файлы (+ discovered_vault_ids)
     end
@@ -75,7 +70,8 @@ sequenceDiagram
     ART->>LLM: generate_image(prompt, ref_images) — фильтр самой модели (Ст. 6)
     LLM-->>ART: img_bytes, mime
     opt visual_qa_enabled == '1'
-        ART->>LLM: visual_qa_check() (качество/рефы без локального NSFW) → при браке 1 qa_repair
+        ART->>LLM: Сверить с исходным заказом и референсами
+        LLM-->>ART: Замечания для решения Славика
     end
     opt as_sticker=True
         ART->>ART: convert_image_to_sticker_webp() (512x512 RGBA + die-cut обводка)
@@ -88,6 +84,12 @@ sequenceDiagram
 ```
 
 ---
+
+## Как появляется визуальная карточка
+
+Обычный анализ фотографии или стикера может вернуть описание и отдельные наблюдения по подписанным героям. Для каждого сохраняются источник, место на кадре и внешность. При поиске старого оригинала есть второй путь через сверку плашки на пикселях. Результат сопоставления остаётся наблюдением. Ошибка чтения мелкого имени возможна. Сходные написания выдаются отдельно, без слияния.
+
+В [памяти чата](memory-3-and-graph.md) хранятся ссылки на сообщения. Славик может сравнить несколько изображений через `chat_inspect_image`. Действия `media_vault` включают `looks`, `learn_look` и `forget_look`. В [диалоге](telegram-turn-lifecycle.md) учитываются характерные черты, а в арт-директоре также исходный заказ и роли референсов. Одежду из отдельного кадра нельзя автоматически считать постоянной.
 
 ## RefEngine 2.0: поиск референсов и защита от «ловушек подписей» (`slavik_bot/ref_engine.py`)
 
@@ -124,7 +126,7 @@ sequenceDiagram
    - Кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
 2. **Генерация (Ст. 6 Конституции), групповая полнота Visual QA и поздние in-flight уточнения (`art_pipeline.py#L1435-L1505`, `#L1925-L2020`, `tool_domains/dispatch.py#L351-L425`):**
    - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне и `visual_qa_check` сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
-   - `visual_qa_check()` принимает явные списки `expected_people` (все запрошенные участники группового портрета) и `unverified_people` (участники без загруженного референса): при непустом `missing_people` QA принудительно выставляет `ok=False` и запускает `qa_repair`, а для участников без рефа дописывает «сходство не подтверждено для: ...» (`#2073–2075`).
+   - При замечаниях к результату Славик получает изображение и исходный текст заказа. Он может отправить картинку или один раз запросить исправление.
    - В `v11.1` `ArtJob` хранит `reply_to_msg_id`, `stage_generation_started`, `pending_clarifications`, `applied_clarifications_count` и `late_edit_applied`. Метод `attach_clarification_to_active_job()` и маршрутизация в `dispatch.py#L351-L425` (ДО списания квоты!) работают в двух фазах: до старта рендера вшивают правку напрямую (`folded=True`), а **после старта рендера** (`stage_generation_started=True`) ставят реальный автоматический проход `clarification_edit` (`queued_late_edit=True`), который `_drain_late_clarifications()` в `_run_job()` исполняет сразу после первого рендера (беря свежий кадр как Reference #1 + сохраняя правку в `prompt` на случай `qa_repair`) и повторно проверяет перед финальной доставкой. При этом новые независимые заказы того же пользователя (даже со словами «фон» или «очки», начинающиеся с `нарисуй`/`сгенерируй`/`создай` без реплая на активный джоб и без перекрытия темы) явно исключаются (`is_fresh_standalone_order`) и никогда не перехватываются как уточнение!
    - Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).
 3. **Единый альбом на ход — `TurnAlbum` (`slavik_bot/album_batch.py#L46-L206`):**

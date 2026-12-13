@@ -13,10 +13,8 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-09T19:10:42.090Z
+    at: 2026-12-13T09:53:56.549Z
 sources:
-  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
-    resource: repo://slavik_bot/db.py
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
   - id: openwiki-source-d7f4de37015be62d8e76a0fe
@@ -31,8 +29,6 @@ sources:
     resource: repo://slavik_bot/memory_engine/equations.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
     resource: repo://slavik_bot/memory_engine/evolution.py
-  - id: openwiki-source-67d5741b09683050c50448c6
-    resource: repo://slavik_bot/memory_engine/local_dense.py
   - id: openwiki-source-00df8ed2c7429bfaf2d03e90
     resource: repo://slavik_bot/memory_engine/maintenance.py
   - id: openwiki-source-ba74cd7d3caa2d696eb735db
@@ -45,11 +41,11 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
-  - id: openwiki-source-cc53dd4c12905bfddec161cd
-    resource: repo://slavik_bot/tool_domains/memory_agency.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
+  - id: openwiki-source-b13cb14ebe3585068d04ba8d
+    resource: repo://slavik_bot/visual_identity.py
+generated: { by: "codex", at: "2026-12-13T09:53:56.549Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -187,6 +183,12 @@ flowchart TB
 - **Реакции и удаления:** `classify_reaction()` раскладывает входящие эмодзи на `toxic / positive / funny / neutral` (для `nudge_portrait` и записи лёгких эпизодов в `relationship_events`), а `can_react_to_deletion()` держит 10-минутный кулдаун на подкол об удалённом сообщении.
 
 ---
+
+## Зрительная память участников и героев
+
+Таблица `visual_sightings` хранит наблюдения отдельно от ручных карточек `visual_entities`. Портрет привязан к аккаунту в конкретном чате по представлению автора на своём фото или в ответе на него. Поиск по внешности использует описания и ссылки на источники. Биометрических шаблонов нет. Наблюдения не передаются связанным чатам.
+
+При удалении сообщения или изменении его текста, типа медиа или автора триггер убирает связанную запись. Забывание пользователя очищает привязки. Исторический прогон отсекает более поздние наблюдения. Подробнее см. [обработку изображений](visual-refs-art-and-safety.md).
 
 ## Связи с другими подсистемами и последствия изменений
 

@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T09:20:54.079Z
+    at: 2026-12-13T09:53:56.549Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -39,7 +39,7 @@ sources:
     resource: repo://slavik_bot/voice_lab.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-13T04:50:31.559Z" }
+generated: { by: "codex", at: "2026-12-13T09:53:56.549Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -72,6 +72,10 @@ flowchart LR
 ```
 
 При `blocked` требуется устранить причину и вызвать `resume`. Сбой в `sending` переводит задание в `uncertain`. Перед любым повтором нужно сверить фактические публикации и расход квоты. Остановленная или незавершённая задача остаётся видимой в `status`.
+
+## Факты для реплики
+
+Участие в разговоре и выбор шутки остаются за моделями. Terra и GLM получают ссылки на предыдущие сообщения того же автора в теме, а при наличии совпадений и [локальные визуальные наблюдения](visual-refs-art-and-safety.md). Ассоциации могут связать несколько фактов. Использовать их в каждой реплике не требуется.
 
 ## Сквозная диаграмма одного хода
 
