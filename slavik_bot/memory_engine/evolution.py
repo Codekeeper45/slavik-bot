@@ -818,6 +818,39 @@ async def _run_locked(lock: Any, coro_fn: Any) -> Any:
         return await coro_fn()
 
 
+async def search_self_entries(db: Any, chat_id: int, query: str, *, limit: int = 2) -> list[dict[str, Any]]:
+    """Self-memory the 8 December way: only what fits the conversation, shaped as `О СЕБЕ` lore rows.
+
+    Full-text search over active `memory_items(family='self')` of this chat and the global scope (0).
+    """
+    lim = max(0, min(6, int(limit)))
+    if lim == 0 or db is None or _ro_conn(db) is None or not await _has_memory_items(db):
+        return []
+    from .engine import _build_multi_scope_fts_match
+
+    match = _build_multi_scope_fts_match([int(chat_id), 0], str(query or "")[:400])
+    if not match:
+        return []
+    try:
+        cur = await _ro_conn(db).execute(
+            """SELECT m.* FROM memory_fts_v3 f JOIN memory_items m ON m.id = f.item_id
+               WHERE memory_fts_v3 MATCH ? AND m.family = 'self' AND m.status = 'active'
+                 AND m.superseded_by_id IS NULL
+               ORDER BY rank LIMIT ?""",
+            (match, lim),
+        )
+        rows = await cur.fetchall()
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows or ():
+        e = _row_to_evo_dict(r)
+        stmt = str(e.get("statement") or "").replace("\n", " ").strip()
+        if stmt:
+            out.append({"slug": f"self_mem_{int(e.get('id') or 0)}", "title": str(e.get("topic") or "").strip()[:75], "content": stmt})
+    return out
+
+
 def format_self_evolution_block(entries: Sequence[dict[str, Any]], *, max_chars: int = 720) -> str:
     """Render compact unified autobiographical trajectory for `dyn_ctx` (0% KV-cache impact, never overwrites core)."""
     if not entries:
