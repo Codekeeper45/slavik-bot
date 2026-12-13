@@ -12,6 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
+# The bench catalog (benchmarks/cases) replays real chat scenes, so it stays private;
+# the public repository ships without it and these checks are skipped there.
+_CATALOG = Path(__file__).resolve().parents[1] / "benchmarks" / "cases"
+requires_catalog = pytest.mark.skipif(not _CATALOG.is_dir(), reason="private bench catalog is not in this checkout")
 from PIL import Image
 
 from slavik_bot.burst_sender import AntiBanSender
@@ -360,6 +365,7 @@ def test_v96_batching_anomaly_and_tools_decomposition():
 
 
 # 10. Omni-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
+@requires_catalog
 def test_v96_omni_gauntlet_catalog_integrity():
     meta = catalog_summary()
     assert meta["total_cases"] == 258   # every catalogued case; update together with the catalog
