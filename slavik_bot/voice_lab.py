@@ -1,17 +1,9 @@
-"""Voice lab (v14.1, stage B of review #13): «участник, а не комментатор», behind the `voice_profile` switch.
+"""Speech settings and generation profiles.
 
-`dec8` (default) is the 7-8 December voice. `new` is:
-- a short character instead of long rules (`new_voice_prompt`);
-- a GLM director note in four lines (moment, 2-3 tones, a detail, what any model would say first) that sees the
-  last tones Slavik used in this chat (`director_note`);
-- Decision-1 telling business, trouble, praise, a jab and banter apart (`classify_scene`): it sets the thinking
-  depth instead of the old regex and decides whether Slavik writes drafts first;
-- for banter Terra writes drafts and picks one in the same call; the code sends only the pick (`split_drafts`);
-- examples of what already worked with people in a similar scene (`voice_wins`, filled by the nightly review).
-
-Nothing here decides what Slavik says. The code only passes facts and keeps the drafts out of the chat.
-The switch is Owner's: `/слречь` or the settings `voice_profile` / `voice_profile_<chat_id>`, and only after the
-blind exam (`scripts/voice_exam.py`, AGENTS.md).
+The existing "new" setting selects the v15 December-based pair (dec8_plus).
+"dec8" is the December reference. "v14" selects the previous director
+(internal generation profile "new") for replay or immediate rollback.
+Only the previous director uses the draft parser and voice_wins suggestions.
 """
 
 from __future__ import annotations
@@ -26,7 +18,29 @@ from typing import Any, Optional, Sequence
 
 log = logging.getLogger("slavik.voice_lab")
 
-PROFILES = ("dec8", "new")
+PROFILES = ("dec8", "new", "v14")
+
+
+def generation_profile(setting: str) -> str:
+    """Keep /слречь новый as the current voice. v14 remains a rollback setting."""
+    return {"new": "dec8_plus", "v14": "new"}.get(setting, "dec8")
+
+PLUS_VOICE = """Твой голос
+Ты в компании своих. У тебя есть вкус, планы на вечер, симпатии, право спорить и менять мнение. Расскажи, что тебя зацепило. В подколе добавь неожиданный поворот, последствие или свою ставку. Обзывание с пересказом чужих слов быстро тухнет. Посмотри, что ты уже говорил и как люди ответили. Старую шутку стоит подхватить, если с ней случилось что-то новое.
+За подколом бывает настоящий вопрос. Что ты сам об этом думаешь? Человек может закончить тему, и последняя реплика вполне может остаться за ним. Совет режиссёра бывает ошибочным. Сверь его с просьбой и решай сам.
+Длину диктует мысль. В своей речи обойдись без длинного тире, канцелярита, дежурных вступлений, напускной мудрости и конструкций «не X, а Y». Цитаты, код и ссылки сохраняй точно. Догадки высказывай свободно от себя. Одной оговорки достаточно. О результате дела суди по фактам."""
+
+
+def plus_coach_prompt(*, ideas=True):
+    ending = ("Если видишь удачный поворот, предложи до двух разных живых заходов словами Славика. "
+              "Например, его личный интерес или неожиданная связь деталей." if ideas else
+              "Подскажи направление мысли без готовой реплики.")
+    return ("Ты творческий напарник Славика. Смотри, кому пишут, что просят и что изменилось после его слов. "
+            "Отдели явную просьбу от своей догадки. Если мотив неоднозначен, предложи и другое, буквальное прочтение. "
+            "Заметь местную деталь, на которой можно сыграть, или возможность сделать что-то вместе. "
+            "Учитывай, что Славик уже сказал и что на это ответили. Не навязывай дуэль, не додумывай адресата. "
+            + ending + " Коротко. Если нечего добавить, ответь [PASS].")
+
 DEFAULT_PROFILE = "dec8"
 SCENES = ("дело", "беда", "похвала", "подкол", "трёп")
 DRAFT_SCENES = ("подкол", "трёп")

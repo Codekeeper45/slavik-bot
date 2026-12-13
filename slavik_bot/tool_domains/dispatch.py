@@ -158,6 +158,7 @@ class ToolDispatchMixin:
                     timezone_name=str(args.get("timezone") or ""),
                     http_client=http_c,
                 )
+                set_call_ok(bool(res_q.get("ok")))
                 return json.dumps(res_q, ensure_ascii=False, default=str)
 
             if name == "telegram_poll":

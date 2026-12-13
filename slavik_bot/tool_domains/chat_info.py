@@ -11,6 +11,7 @@ Privacy boundary (AGENTS.md Art. 4 & Art. 6):
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Optional
 
@@ -363,12 +364,33 @@ async def _exec_members(
     ]
     if restricted_note:
         lines.append(f"⚠️ {restricted_note}")
+    aliases = {}
+    if getattr(c.db, "conn", None):
+        from ..search_notebook import ensure_search_tables
+        await ensure_search_tables(c.db)
+        ids = [int(m.get("user_id") or 0) for m in members]
+        cur = await c.db.conn.execute(
+            "SELECT user_id,aliases_json,prev_names FROM chat_people_directory WHERE chat_id=? "
+            f"AND user_id IN ({','.join('?' for _ in ids)})", (target_cid, *ids))
+        for uid, raw, prev in await cur.fetchall():
+            names = []
+            for value in (raw, prev):
+                try:
+                    data = json.loads(value or "[]")
+                except ValueError:
+                    continue
+                if isinstance(data, list):
+                    names.extend(n for n in data if isinstance(n, str) and n)
+            aliases[uid] = list(dict.fromkeys(names))
     for m in members:
         uid = int(m.get("user_id") or 0)
         nm = str(m.get("name") or uid)
         un = str(m.get("username") or "").lstrip("@")
         mention = m.get("mention") or _fmt_mention(nm, un, uid)
         tags: list[str] = []
+        known = [a for a in aliases.get(uid, ()) if a not in (nm, un)]
+        if known:
+            tags.append("имена в архиве: " + ", ".join(known[:6]))
         role = str(m.get("role") or "member")
         if role == "creator":
             tags.append("создатель")

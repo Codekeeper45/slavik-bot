@@ -394,6 +394,7 @@ async def generate_style_coach_hint(
     model: str = DEFAULT_STYLE_COACH_MODEL,
     intensity: str = DEFAULT_STYLE_COACH_INTENSITY,
     custom_prompt: str = "",
+    plus: bool = False,
     trigger_kind: str = "direct",
     allow_nsfw: bool = False,
     allow_reactions: bool = True,
@@ -446,7 +447,7 @@ async def generate_style_coach_hint(
             "что нарисовать, что исправить, какой тул/стикер/угол выбрать) + 2–3 коротких живых варианта реплики в голосе Славика, опираясь ТОЛЬКО на "
             "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
             if (consult_request or "").strip()
-            else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+            else "Твой совет, если есть:" if plus else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
         )
     )
     if llm is None or not hasattr(llm, "chat_complete"):
@@ -472,16 +473,20 @@ async def generate_style_coach_hint(
             timeout=eff_timeout + 0.5,
         )
         hint = str((res or {}).get("content") or "").strip()
+        abstained = plus and hint == "[PASS]"
+        if abstained:
+            hint = ""
         if len(hint) > 1200:
             hint = hint[:1197].rstrip() + "..."
         lat_ms = int((time.monotonic() - t0) * 1000)
         return {
-            "ok": bool(hint),
+            "ok": bool(hint) or abstained,
+            "abstained": abstained,
             "hint": hint,
             "model": str((res or {}).get("model") or mdl),
             "intensity": lvl,
             "latency_ms": lat_ms,
-            "error": "" if hint else "empty_hint",
+            "error": "" if hint or abstained else "empty_hint",
         }
     except asyncio.TimeoutError:
         return {
@@ -523,12 +528,15 @@ def format_style_coach_tail_block(
     *,
     intensity: str = DEFAULT_STYLE_COACH_INTENSITY,
     pinned_facets: Sequence[str] = (),
+    plus: bool = False,
     allow_nsfw: bool = False,
 ) -> str:
     """The hidden director's note for the very end of `volatile_tail`, plus the modes Owner pinned in this chat."""
     from .personality_facets import format_pinned_facets_block
 
-    parts = [_format_director_note(hint, intensity=intensity), format_pinned_facets_block(pinned_facets, allow_nsfw=allow_nsfw)]
+    note = (f"[Идеи напарника, его догадки могут быть ошибочны]\n{hint}" if plus and hint
+            else _format_director_note(hint, intensity=intensity))
+    parts = [note, format_pinned_facets_block(pinned_facets, allow_nsfw=allow_nsfw)]
     return "\n\n".join(x for x in parts if x)
 
 

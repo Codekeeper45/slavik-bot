@@ -576,6 +576,7 @@ async def run_single_shadow_case(
         if historical and case.get("bot_user_id"):
             shadow_client.me.id = int(case["bot_user_id"])
         bot._historical_shadow = historical
+        bot._shadow_angle_only = historical and bool(case.get("angle_only"))
         bot.client = shadow_client
         bot.me = shadow_client.me
         bot.connected = True

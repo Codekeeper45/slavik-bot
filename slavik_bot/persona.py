@@ -407,6 +407,9 @@ def build_static_system_prompt(
         sys_core = f"{deep}\n\n### ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ В ЭТОМ ЧАТЕ\n{raw_sp}"
     else:
         sys_core = raw_sp
+    if voice_profile == "dec8_plus" and (pid_s.startswith("slavik_") or raw_sp == deep):
+        from .voice_lab import PLUS_VOICE
+        sys_core += "\n\n" + PLUS_VOICE
     parts = [sys_core, AUTONOMOUS_SKILLS_RULES.rstrip(), QUOTE_STYLE_RULES.rstrip(), UNTRUSTED_DATA_RULES.rstrip()]
     if chat.get("custom_note"):
         parts.append(f"\n### ОСОБЫЕ ПРАВИЛА ЭТОГО ЧАТА\n{chat['custom_note']}")

@@ -453,7 +453,7 @@ class SlavikUserbot:
         )
         if getattr(self, "_historical_shadow", False):
             self._historical_voice = {
-                "scene": scene, "drafts": drafts, "director_ok": bool(note.get("ok")),
+                "profile": "new", "scene": scene, "drafts": drafts, "director_ok": bool(note.get("ok")),
                 "examples_retrieved": len(examples), "director_ms": int(note.get("ms") or 0),
             }
         return {"scene": scene, "drafts": drafts, "block": block, "ms": ms, "tone": ""}
@@ -2580,7 +2580,8 @@ class SlavikUserbot:
                         "instructions": (
                             "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте живой повод свободному участнику Славику "
                             "вклиниться в беседу прямо сейчас — либо потому что своему человеку плохо / на него наехали / угрожают и Славик может встать рядом по-свойски, "
-                            "либо чтобы усилить момент новой мыслью, фактом, подыгрыванием, историей, острой/чёрной шуткой, воспоминанием или стикером/мемом?"
+                            "либо чтобы усилить момент новой мыслью, фактом, подыгрыванием, историей, острой/чёрной шуткой, воспоминанием или стикером/мемом? "
+                            "Заметь возможность продолжить общую затею, вернуться с обещанным результатом или вовлечь ещё кого-то. Учитывай, чем закончился прошлый обмен."
                         ),
                         "criteria": {
                             "true": (
@@ -4277,6 +4278,12 @@ class SlavikUserbot:
             await voice_lab.voice_profile(self.db, chat_id)
             if str(persona.get("id") or "slavik").startswith("slavik") else voice_lab.DEFAULT_PROFILE
         )
+        _vprof = voice_lab.generation_profile(_vprof)
+        plus_voice = _vprof == "dec8_plus"
+        if plus_voice:
+            golden_replies = []
+        if getattr(self, "_historical_shadow", False):
+            self._historical_voice = {"profile": _vprof}
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers, voice_profile=_vprof)
         _voice: dict[str, Any] = {"scene": "", "drafts": False, "tone": ""}
         sandbox_allowed = bool(chat.get("allow_sandbox", 1)) and (
@@ -4509,6 +4516,10 @@ class SlavikUserbot:
         initial_row = None
         prior = []
         if live_direct:
+            from .analysis_jobs import pending_brief
+            pending = await pending_brief(self.db, chat_id, sender_id)
+            if pending:
+                skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
             initial_row = await self.db.get_message_by_id(chat_id, msg_id)
             prior = await self._series_followups(chat_id, sender_id, msg_id, thread_id)
             if prior:
@@ -4667,7 +4678,7 @@ class SlavikUserbot:
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
-                        recent_bot_replies=_bot_reps_f[-8:],
+                        recent_bot_replies=None if plus_voice else _bot_reps_f[-8:],
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
@@ -4684,6 +4695,8 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         include_profiles=False,
                     )
+                    if plus_voice and not _sc_prm:
+                        _sc_prm = voice_lab.plus_coach_prompt(ideas=not getattr(self, "_shadow_angle_only", False))
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
                         chat_id=chat_id,
@@ -4694,6 +4707,7 @@ class SlavikUserbot:
                         model=_sc_mdl,
                         intensity=_sc_int,
                         custom_prompt=_sc_prm,
+                        plus=plus_voice,
                         trigger_kind=trigger_kind,
                         allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                         allow_reactions=bool(chat.get("allow_reactions", 1)),
@@ -4705,16 +4719,19 @@ class SlavikUserbot:
                     )
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
+                        if getattr(self, "_historical_shadow", False):
+                            self._historical_voice.update(director_ok=bool(_sc_out.get("ok")), abstained=bool(_sc_out.get("abstained")))
                         if style_coach_res.get("ok") and style_coach_res.get("hint"):
                             _sc_hint_txt = str(style_coach_res["hint"])
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
                             style_coach_block = format_style_coach_tail_block(
                                 _sc_hint_txt,
                                 intensity=_sc_eff_int,
+                                plus=plus_voice,
                                 pinned_facets=_pinned_facets,
                                 allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                             )
-                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                            style_coach_echo = "" if plus_voice else format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
                         emit_event(
                             "style_coach",
                             chat_id=chat_id,
@@ -4730,6 +4747,7 @@ class SlavikUserbot:
                                 "facets": _pinned_facets,
                                 "error": style_coach_res.get("error") or "",
                                 "context_chars": len(_sc_extra_ctx),
+                                "profile": _vprof, "abstained": bool(style_coach_res.get("abstained")),
                                 "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                             },
                         )
@@ -4757,7 +4775,7 @@ class SlavikUserbot:
         except Exception as m3_e:
             log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
 
-        if _is_slavik_persona and not style_coach_block and not (_pers_guidance and _pers_guidance.voice_parity_block):
+        if not plus_voice and _is_slavik_persona and not style_coach_block and not (_pers_guidance and _pers_guidance.voice_parity_block):
             try:
                 from .personality_engine import build_voice_parity_block
                 _vp_fb = build_voice_parity_block(str(_planned_model or ""), golden_replies, style_coach_ok=False)
@@ -6001,8 +6019,18 @@ class SlavikUserbot:
         ]
 
         tool_errors_count = len(_failed_steps)
+        from .turn_context import Target, audit_receipts
+        for st in list(trace_steps):
+            dest = st.get("default_destination")
+            if not dest or not st.get("sent_ids"):
+                continue
+            receipt = await audit_receipts(self.client, chat_id, st["sent_ids"], Target(dest["topic"], dest["reply"]))
+            st["receipt"] = receipt
+            if receipt["ok"] is False and st.get("ok") is not False:
+                st["ok"] = False
+                _failed_steps.append(st)
+                tool_errors_count += 1
         if tctx.target and sent_receipts:
-            from .turn_context import audit_receipts
             evidence = await audit_receipts(self.client, chat_id, [r["msg_id"] for r in sent_receipts], tctx.target)
             trace_steps.append({"tool": "delivery_receipt", "step": len(trace_steps)+1, **evidence})
             if evidence["ok"] is False:
@@ -6208,7 +6236,7 @@ class SlavikUserbot:
             self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
             self._last_turn_activity_ts = time.monotonic()
 
-        if _vprof == "new" and (final_text or _is_silent_opt_out or all_sent_ids):
+        if _vprof in ("dec8_plus", "new") and (final_text or _is_silent_opt_out or all_sent_ids):
             self._spawn_bg(voice_lab.record_voice_turn(
                 self.db, chat_id=chat_id, turn_id=turn_id, profile=_vprof, scene=str(_voice.get("scene") or ""),
                 tone=("молча" if _is_silent_opt_out and not all_sent_ids else str(_voice.get("tone") or "")),
