@@ -353,6 +353,8 @@ class ArtJob:
     # Set by whoever charged the limit for this picture: an async no-arg callable that gives the charge back.
     quota_refund: Any = None
     refunded: bool = False
+    # v15.2: the order as the person wrote it: {"msg_id", "author", "text", "reply_to"}
+    ask: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -375,6 +377,21 @@ class ArtJob:
             "created_at": self.created_at,
             "finished_at": self.finished_at,
         }
+
+
+ORDER_CONTEXT_LINES = 12
+
+
+def _order_line(row: dict[str, Any], *, mark: bool = False) -> str:
+    """One chat message for the art director: who, what they wrote, what was in the picture."""
+    who = "Славик" if row.get("is_bot") else (re.sub(r"\s+", " ", str(row.get("sender_name") or "?")).strip()[:28] or "?")
+    txt = re.sub(r"\s+", " ", str(row.get("text") or "")).strip()[:320]
+    if row.get("media_type"):
+        md = _clean_ref_desc(row.get("media_desc") or "", max_len=180)
+        txt = (txt + f" [{row['media_type']}{': ' + md if md else ''}]").strip()
+    if not txt:
+        return ""
+    return f"#{int(row.get('msg_id') or 0)} {who}: {txt}" + ("   ← ЗАКАЗ" if mark else "")
 
 
 _NOOP_EDIT_HEDGES_RE = re.compile(
@@ -1167,6 +1184,61 @@ class ArtPipeline:
         log.warning("Art ref URL download failed (%s) %s -> %s", label, u[:120], last_reason)
         return None
 
+    async def order_context(self, chat_id: int, ask: Optional[dict[str, Any]] = None, *, thread_id: int = 0) -> str:
+        """The person's own words and the talk right before the order, as the chat saw it (facts, no judgement)."""
+        ask = dict(ask or {})
+        ask_mid = int(ask.get("msg_id") or 0)
+        try:
+            rows = await self.db.get_recent_messages(int(chat_id), limit=60, thread_id=int(thread_id or 0) or None)
+        except Exception:
+            rows = []
+        if ask_mid:
+            rows = [r for r in rows if int(r.get("msg_id") or 0) <= ask_mid]
+        rows = rows[-ORDER_CONTEXT_LINES:]
+        seen = {int(r.get("msg_id") or 0) for r in rows}
+        lines = [ln for ln in (_order_line(r, mark=bool(ask_mid) and int(r.get("msg_id") or 0) == ask_mid) for r in rows) if ln]
+        ask_text = re.sub(r"\s+", " ", str(ask.get("text") or "")).strip()[:600]
+        if ask_text and (not ask_mid or ask_mid not in seen):
+            lines.append(f"{str(ask.get('author') or '?')[:28]}: {ask_text}   ← ЗАКАЗ")
+        reply_to = int(ask.get("reply_to") or 0)
+        if reply_to and reply_to not in seen:
+            try:
+                r_row = await self.db.get_message_by_id(int(chat_id), reply_to)
+            except Exception:
+                r_row = None
+            r_line = _order_line(r_row) if r_row else ""
+            if r_line:
+                lines.insert(0, f"(заказ отвечает на это сообщение) {r_line}")
+        return "\n".join(lines)
+
+    async def art_director_context(
+        self, chat_id: int, *, allow_nsfw: bool, order_text: str
+    ) -> tuple[str, list[str], list[str]]:
+        """Slavik's taste and look (canon cards), the manner of this chat's last pictures, lessons from earlier ones."""
+        canon_parts: list[str] = []
+        for slug in ("self_drawing", "self_look"):
+            try:
+                row = await self.db.get_lore(slug)
+            except Exception:
+                row = None
+            if row and str(row.get("content") or "").strip():
+                canon_parts.append(f"{row.get('title') or slug}: {str(row['content']).strip()[:800]}")
+        recent: list[str] = []
+        try:
+            for r in reversed(await self.db.list_recent_art_generations(int(chat_id), limit=6)):
+                plan = r.get("plan") or {}
+                if plan.get("style"):
+                    recent.append(f"{str(plan.get('idea') or '')[:140]} → {str(plan['style'])[:120]}")
+        except Exception:
+            pass
+        lessons: list[str] = []
+        try:
+            from .art_lessons import lessons_for_order
+            lessons = await lessons_for_order(self.db, self.llm, chat_id=int(chat_id), nsfw=allow_nsfw, order_text=order_text)
+        except Exception as e:
+            log.debug("art lessons skipped: %s", e)
+        return "\n".join(canon_parts), recent[:4], lessons
+
     async def run_prompt_master(
         self,
         raw_request: str,
@@ -1181,11 +1253,18 @@ class ArtPipeline:
         edit_mode: bool = False,
         ref_images: Optional[list[tuple[bytes, str]]] = None,
         ref_image_labels: Optional[list[str]] = None,
+        order_context: str = "",
+        art_canon: str = "",
+        recent_styles: Optional[list[str]] = None,
+        lessons: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        """Fast prompt-master: converts casual Russian art request into structured prompt + ref plan.
+        """The art director: turns Slavik's order into one English prompt for the image model, plus a ref plan.
 
-        When the references are already loaded it sees their pixels (not only short descriptions) and returns a
-        `checklist` of concrete, verifiable requirements that the visual self-check later compares against."""
+        v15.2: it reads the person's own words and the talk before the order (`order_context`), not only Slavik's
+        retelling; it knows Slavik's taste and look (`art_canon`), the manner of this chat's last pictures and, when
+        Embro has switched them on, lessons from how people took earlier pictures. It returns `intent` (what the
+        person wants), `style`, and a `checklist` of verifiable requirements for the visual self-check.
+        When the references are already loaded it sees their pixels (not only short descriptions)."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
         # "Промпт-мастер" model role from the panel; when ref pixels are attached prefer vision_model first.
         aux_model = (
@@ -1220,42 +1299,74 @@ class ArtPipeline:
             "вернуть исходник без изменений; про сохранность напиши коротко в конце (сохрани персонажей, стиль, реплики и общую сцену).\n"
             if edit_mode
             else (
-                "- РЕФЕРЕНСЫ = ТОЛЬКО ВНЕШНОСТЬ ПЕРСОНАЖЕЙ, НИКОГДА НЕ КОПИЯ СТАРОЙ СЦЕНЫ (КРИТИЧНО): "
-                "изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» ниже — ты видишь, что РЕАЛЬНО нарисовано на каждом рефе. "
-                "Бери с референсов ТОЛЬКО узнаваемое лицо, причёску, костюм и дизайн нужных персонажей, а старый сюжет, фон, позу, реквизит и лишних героев с рефа ПОЛНОСТЬЮ ОТБРОСЬ! "
-                "В самом `prompt` чётко укажи, с какого рефа какого персонажа брать и что новый кадр имеет СОВЕРШЕННО НОВУЮ уникальную сцену, фон и ракурс — без повторов старых артов!\n"
+                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ: изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и сами картинки — ты видишь, что реально нарисовано на каждом рефе. "
+                "С рефов бери узнаваемое лицо, причёску, костюм и дизайн нужных персонажей (или то, что сказано в указаниях по рефам); "
+                "старый сюжет, фон, позу, реквизит и лишних героев с рефа не переноси, кадр новый. "
+                "В prompt назови, с какого рефа какого персонажа брать; что сцена новая, хватит одной короткой фразы в конце.\n"
             )
         )
+        nsfw_rule = (
+            "- 18+ в этом чате включён для грубого юмора, мата и жести, но в чате бывают подростки: без наготы, секса и сексуальных поз. "
+            "«Соблазнительно» и «дерзко» передавай характером: уверенный взгляд, хитрая улыбка, эффектная поза в каноничном наряде. "
+            "Каноничный наряд остаётся каноничным: не закутывай персонажа в лишнюю одежду по своей инициативе.\n"
+            if allow_nsfw
+            else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести. Каноничный наряд персонажа остаётся каноничным.\n"
+        )
         sys_msg = (
-            "Ты — креативный арт-директор и промпт-инженер уровня Pocket Bitik с сильным визуальным вкусом.\n"
-            "Преврати запрос пользователя в ОДИН самодостаточный, выразительный визуальный промпт на английском.\n"
+            "Ты арт-директор Славика. Славик рисует для своих чатов, и его картинки должны попадать в то, чего хочет человек, "
+            "цеплять и не выглядеть типовой ИИ-картинкой.\n"
+            "Сделай из заказа ОДИН самодостаточный промпт для генератора картинок на английском.\n"
             "Верни СТРОГО JSON-объект:\n"
-            '{"idea": "одна фраза на русском — суть кадра", '
+            '{"intent": "по-русски, одна фраза: чего на самом деле хочет человек и какое чувство должна вызвать картинка", '
+            '"idea": "одна фраза на русском — суть кадра", '
+            '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
-            '"prompt": "vivid, concrete English art-directed prompt (100-180 words; longer when needed to list every required element and text)", '
+            '"prompt": "the English prompt in connected sentences (120-220 words; longer only when needed to list every required element and text)", '
             '"include_sender_avatar": true/false, '
             '"participant_names": ["..."], '
             '"fandom_queries": ["..."], '
             '"web_ref_query": "", '
             '"checklist": ["короткое проверяемое требование", "..."]}\n'
-            "ПРАВИЛА АРТ-ДИРЕКШНА И АНТИ-НЕЙРОСЛОПА:\n"
+            "КАК РАБОТАТЬ:\n"
             + sticker_rules
+            + "- ПОЙМИ ПРОСЬБУ. Главное — слова самого человека и разговор перед заказом (блок «ЗАКАЗ ИЗ ЧАТА»). "
+            "«Заказ Славика» — его пересказ и режиссёрский черновик: его идеи, шутки и выбор рефов бери, но если он что-то потерял, "
+            "перепутал или смягчил без причины, верни это из слов человека. Пойми жанр и цель: мем или шутка, открытка, красота, эпик, "
+            "аватарка, обложка, комикс, перевод, правка. Шутка должна читаться с одного взгляда.\n"
+            "- ОДНА ИДЕЯ И ПИК МОМЕНТА: зритель увидит ТОЛЬКО картинку, без чата и подписи. Причина и следствие читаются из поз, мимики, "
+            "взглядов и мизансцены. Показывай живой момент действия и реакции, а не позирование в камеру.\n"
+            "- МАНЕРА ПОД ЭТУ ПРОСЬБУ. Стиль, который назвал человек, стиль исходника (правка, перевод, кадр из аниме или игры) и "
+            "канонический стиль фандома — закон. Иначе выбери медиум и манеру, которые лучше всего служат идее и настроению, и опиши их "
+            "конкретно: техника и фактура, палитра из 2–3 главных цветов, свет (источник, направление, время суток, погода), камера "
+            "(план, ракурс, глубина). Не бери одну и ту же манеру по привычке: манеру последних артов чата повторяй, только если человек "
+            "хочет так же. Когда стиль на твоё усмотрение, рисуй во вкусе Славика (блок «ВКУС И ОБЛИК СЛАВИКА»).\n"
+            "- АТМОСФЕРА через конкретику: что в воздухе (пар, пыль в луче, снег, дождь на стекле), какие мелкие детали говорят о месте, "
+            "времени и истории. Чувства передавай телом: плечи, руки, взгляд, а не словами вроде 'happy'.\n"
+            "- АНТИ-НЕЙРОСЛОП: никаких 'masterpiece, best quality, 8k', 'epic cinematic lighting', 'vibrant', пластикового 3D-глянца, "
+            "бессмысленного неона, случайных искр и боке ради боке. Генератор лучше понимает связный текст: пиши сцену живыми "
+            "предложениями, а не кучей тегов, и начинай prompt с самой сцены, а не с оговорок.\n"
+            "- ЛЮДИ И ПЕРСОНАЖИ: для каждого пол и возраст на вид, узнаваемые черты, одежда и с какого рефа его брать, чтобы генератор "
+            "их не путал и не смешивал. Если рефы одного персонажа расходятся (старый арт и текущая аватарка), главная — текущая "
+            "аватарка, черты описывай по ней. Если в кадре сам Славик, рисуй его по блоку «ВКУС И ОБЛИК СЛАВИКА», если человек не "
+            "попросил другого облика. Сколько людей просили, столько и рисуй: никого лишнего, никого не забыть, никого не раздвоить.\n"
+            "- ЗОНЫ АРТЕФАКТОВ: у каждого ровно две руки; опиши, что делает каждая и как держит предмет (или спрячь руки), куда смотрят, "
+            "кто впереди и кто кого касается, как сидят очки и наушники. Если важно узнать человека, его лицо видно, а не спина. "
+            "Мелкие лица и толпу на фоне упрощай.\n"
             + ref_mode_rule
-            + "- ОДНА ЯСНАЯ САМОДОСТАТОЧНАЯ ИДЕЯ: зритель увидит ТОЛЬКО картинку без чата и подписи. Причина и следствие должны читаться из мизансцены, поз, мимики и ракурса.\n"
-            "- ПИК СОБЫТИЯ: показывай кульминацию действия и живую реакцию персонажей в сам момент события, а НЕ скучное статичное позирование в камеру.\n"
-            "- АНТИ-НЕЙРОСЛОП (СТРОГО): НИКОГДА не используй дешёвые ИИ-клише вроде 'vibrant anime-comic', 'epic cinematic lighting', 'masterpiece, best quality, 8k', пластиковый 3D-глянец, бессмысленный teal-and-orange неон и случайные летающие искры. Выбери ОДИН убедительный физический медиум под идею (например: candid 35mm film photography with natural grain & practical lighting; или late-90s hand-inked cel-shaded anime frame with painted gouache background; или gritty editorial ink-and-wash graphic novel) и опиши конкретную камеру/ракурс, направление света, палитру и фактуру.\n"
-            "- ЗОНЫ АРТЕФАКТОВ ПРОПИСЫВАЙ ПОДРОБНО: что делает каждая рука и как держит предмет (или спрячь руки), направление взгляда, кто кого касается и кто впереди, как сидят очки/наушники; мелкие лица и толпы на фоне упрощай.\n"
-            "- НАДПИСИ В КАДРЕ: в новой сцене — только если нужны по смыслу, коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке). "
+            + "- НАДПИСИ В КАДРЕ: в новой сцене — только если нужны по смыслу, коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке). "
             "Если запрос требует конкретный текст на картинке (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ текстовый элемент отдельно и дословно, по порядку чтения, с местом (кадр, облако/табличка/подпись, чьё) и точным итоговым текстом. "
             "Сверь с рефом: сколько текстовых мест на исходнике, столько и элементов — ничего не склеивай, мелкие подписи и звуки отдельными пунктами; если в запросе реплик меньше, чем мест на исходнике, недостающие переведи сам по смыслу. Ни одно место не оставляй пустым. Надписи, которые не переводятся (подписи авторов, ники, ссылки, водяные знаки), перечисли дословно как «оставить без изменений, символ в символ».\n"
             "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи коротко в конце (без 'Change nothing else').\n"
-            "- CHECKLIST (6–20 пунктов, по-русски): конкретные проверяемые требования к результату — каждый запрошенный элемент, каждый реф и что с него должно быть узнаваемо, каждый текстовый элемент с точным текстом и местом, что при правке должно остаться без изменений. Без общих слов про «красиво».\n"
-            "- ТОЧНОСТЬ ПЕРСОНАЖЕЙ И РЕФЕРЕНСОВ: если упомянуты конкретные персонажи (из чата, фандома или аватарок), явно пропиши для КАЖДОГО пол, ключевые черты/одежду и привязку к референсу, чтобы генератор НЕ путал и НЕ смешивал персонажей.\n"
+            "- ПЕРЕВОД комикса, манги или мема делай как хороший локализатор: живые разговорные реплики, шутки, обращения и звуки "
+            "адаптированы под русский, а не переведены слово в слово; реплика помещается в своё облако.\n"
+            "- CHECKLIST (6–20 пунктов, по-русски): первым пунктом главное, чего хотел человек; дальше каждый запрошенный элемент, "
+            "каждый реф и что с него должно узнаваться, каждый текстовый элемент с точным текстом и местом, при правке — что должно "
+            "остаться без изменений. Без общих слов про «красиво».\n"
             "- Если просят «нарисуй меня / со мной / мою аву» -> include_sender_avatar=true. ИНАЧЕ СТРОГО include_sender_avatar=false (НИКОГДА не добавляй автора запроса, если он себя не просил!).\n"
             "- Если упомянуты участники чата (даже кириллицей или в падеже) -> сопоставь их со списком участников и добавь точные имена в participant_names. НИКОГДА не добавляй Славика или посторонних, которых не просили!\n"
             "- Если упомянуты персонажи из фандома чата -> добавь в fandom_queries.\n"
             "- Если нужен внешний каноничный персонаж (из аниме/игр/фильмов, НЕ из приватного чата) -> короткий точный публичный запрос на английском в web_ref_query, иначе пустая строка.\n"
-            + ("" if allow_nsfw else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести.\n")
+            + nsfw_rule
             + (f"- Обязательный стиль-префикс: {style_prefix}\n" if style_prefix else "")
         )
         canon_block = (
@@ -1272,15 +1383,33 @@ class ArtPipeline:
         )
         notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:420]
         notes_block = f"УКАЗАНИЯ ПО РЕФЕРЕНСАМ (что именно брать / что игнорировать): {notes_clean}\n" if notes_clean else ""
+        order_block = (
+            f"ЗАКАЗ ИЗ ЧАТА (слова человека и разговор перед заказом, это главное):\n{str(order_context).strip()[:3000]}\n"
+            if str(order_context or "").strip() else ""
+        )
+        taste_block = f"ВКУС И ОБЛИК СЛАВИКА:\n{str(art_canon).strip()[:1600]}\n" if str(art_canon or "").strip() else ""
+        recent_block = (
+            "ПОСЛЕДНИЕ АРТЫ ЭТОГО ЧАТА (идея → манера):\n" + "\n".join(f"- {x[:220]}" for x in (recent_styles or [])[:4]) + "\n"
+            if recent_styles else ""
+        )
+        lessons_block = (
+            "ОПЫТ ПРОШЛЫХ АРТОВ (как люди приняли похожие заказы; это принципы, а не шаблоны):\n"
+            + "\n".join(f"- {x[:420]}" for x in (lessons or [])[:4]) + "\n"
+            if lessons else ""
+        )
         user_msg = (
             f"Автор запроса: {sender_name}\n"
             f"Активные участники этого чата: {', '.join((roster_lines or [])[:25]) or 'неизвестно'}\n"
             f"Доступные карточки фандома: {', '.join(lore_titles[:20]) or 'нет'}\n"
+            f"{order_block}"
+            f"{taste_block}"
             f"{canon_block}"
+            f"{recent_block}"
+            f"{lessons_block}"
             f"{refs_block}"
             f"{notes_block}"
             f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (следуй указаниям ref_notes; по умолчанию с рефов бери внешность персонажей)'}\n"
-            f"Запрос: {raw_request}"
+            f"Заказ Славика (его пересказ и черновик): {raw_request}"
         )
         user_contents: list[tuple[Any, str]] = []
         if ref_images:
@@ -1294,13 +1423,13 @@ class ArtPipeline:
         user_contents.append((user_msg, aux_model))  # text-only retry if the model or provider rejects images
         for content, call_model in user_contents:
             try:
-                pm_effort = "low" if (isinstance(content, list) and (edit_mode or ref_images)) else "none"
+                # v15.2: the art director always thinks a moment: the style and the atmosphere are chosen, not defaulted
                 res = await self.llm.chat_complete(
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
                     model=call_model,
-                    temperature=0.35,
-                    reasoning_effort=pm_effort,
-                    max_tokens=1800,
+                    temperature=0.5,
+                    reasoning_effort="low",
+                    max_tokens=2400,
                     session_key="prompt_master",
                     allow_fallback=not isinstance(content, list),
                 )
@@ -1309,6 +1438,8 @@ class ArtPipeline:
                     if not isinstance(data.get("checklist"), list):
                         data["checklist"] = []
                     data["checklist"] = [str(x).strip()[:300] for x in data["checklist"] if str(x).strip()][:20]
+                    for key in ("intent", "idea", "style"):
+                        data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
                     return data
             except Exception as e:
                 log.warning("Prompt master %s failed: %s", "vision" if isinstance(content, list) else "text", e)
@@ -1338,6 +1469,8 @@ class ArtPipeline:
         edit_mode: bool = False,
         expected_people: Optional[list[str]] = None,
         unverified_people: Optional[list[str]] = None,
+        order_context: str = "",
+        intent: str = "",
     ) -> tuple[bool, str]:
         """Visual self-check of a generated image against the request, the Prompt Master checklist, EVERY reference,
         and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
@@ -1360,6 +1493,11 @@ class ArtPipeline:
             "Ты — строгий проверщик сгенерированной картинки. Первое изображение — РЕЗУЛЬТАТ. "
             + (f"Дальше {len(refs)} референс(ов), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
             + "Сверь результат с запросом, со списком требований и с каждым референсом.\n"
+            + (
+                f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()[:2000]}\n"
+                if str(order_context or "").strip() else ""
+            )
+            + (f"Суть заказа: {str(intent).strip()[:300]}\n" if str(intent or "").strip() else "")
             + (f"Запрос пользователя: {raw_request[:1200]}\n" if raw_request else "")
             + f"Промпт генератора: {prompt[:2500]}\n"
             + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
@@ -1373,11 +1511,13 @@ class ArtPipeline:
             )
             + "Найди реальные проблемы:\n"
             "1) артефакты: проследи у каждого персонажа все конечности ОТ ПЛЕЧА/РУКАВА (включая края кадра) — лишние, сросшиеся или искажённые руки и пальцы, поломанные лица, слипшиеся или перепутанные персонажи, мусорный или нечитаемый текст;\n"
-            "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее;\n"
+            "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее; "
+            "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
             + people_clause
-            + "Мелкие стилистические расхождения проблемой не считай. Различай тяжесть найденных проблем:\n"
+            + "Мелкие стилистические расхождения проблемой не считай, но стиль, который человек прямо назвал, — требование. "
+            "Различай тяжесть найденных проблем:\n"
             "- `severity: \"critical\"` — сломанная анатомия (лишние/сросшиеся руки, пальцы, два рта, кривое лицо), "
             "чужой или пропущенный персонаж, битый/нечитаемый текст, крупные артефактные пятна, или при правке изменение НЕ применено.\n"
             "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
@@ -1567,6 +1707,7 @@ class ArtPipeline:
         no_refs: bool = False,
         album: Any = None,
         album_slot: int = -1,
+        ask: Optional[dict[str, Any]] = None,
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -1576,6 +1717,7 @@ class ArtPipeline:
             raw_request=raw_request,
             refs_planned=list(refs_planned or [])[:16],
             reply_to_msg_id=int(reply_to_msg_id or 0),
+            ask={k: v for k, v in dict(ask or {}).items() if k in ("msg_id", "author", "text", "reply_to")},
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -1631,6 +1773,7 @@ class ArtPipeline:
                 "ref_notes": str(ref_notes or "").strip()[:500],
                 "edit_mode": bool(edit_mode),
                 "no_refs": bool(no_refs),
+                "ask": dict(job.ask),
             },
         )
 
@@ -1932,12 +2075,18 @@ class ArtPipeline:
                 f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
                 for lr in pre_lore if str(lr.get("content") or "").strip()
             ]
+            order_ctx = await self.order_context(job.chat_id, job.ask, thread_id=int(thread_id or 0))
             if use_prompt_master:
+                art_canon, recent_styles, art_lessons_now = await self.art_director_context(
+                    job.chat_id, allow_nsfw=allow_nsfw,
+                    order_text=f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}",
+                )
                 plan = await self.run_prompt_master(
                     job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
                     roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
                     ref_context=pre_ref_context, ref_notes=ref_notes, edit_mode=edit_mode,
                     ref_images=ref_images, ref_image_labels=ref_labels,
+                    order_context=order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_lessons_now,
                 )
             else:
                 style_prefix = await self.db.get_setting("art_style_prefix", "")
@@ -2037,6 +2186,7 @@ class ArtPipeline:
                     "raw_request": job.raw_request, "checklist": plan_checklist,
                     "ref_images": ref_images, "ref_labels": ref_labels, "edit_mode": bool(edit_mode),
                     "expected_people": expected_people_all, "unverified_people": unresolved_people,
+                    "order_context": order_ctx, "intent": str(plan.get("intent") or ""),
                 }
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
                 if ok and hint == "qa_skipped":
@@ -2180,6 +2330,12 @@ class ArtPipeline:
                         refs=ref_entries,
                         participants=all_pnames,
                         qa_verdict=job.qa_verdict or "off",
+                        plan={
+                            "intent": plan.get("intent") or "", "idea": plan.get("idea") or "",
+                            "style": plan.get("style") or "",
+                            "ask": (job.ask or {}).get("text") or "", "ask_author": (job.ask or {}).get("author") or "",
+                            "ask_msg_id": str(int((job.ask or {}).get("msg_id") or 0) or ""),
+                        },
                     )
                     from .memory_engine.visual_memory import record_sent_media
                     await record_sent_media(
@@ -2553,6 +2709,7 @@ class ArtPipeline:
                         ref_notes=str(sp.get("ref_notes") or ""),
                         edit_mode=bool(sp.get("edit_mode", False)),
                         no_refs=bool(sp.get("no_refs", False)),
+                        ask=sp.get("ask") if isinstance(sp.get("ask"), dict) else None,
                     )
                 resumed += 1
             except Exception as e:

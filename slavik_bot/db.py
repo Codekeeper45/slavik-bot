@@ -753,6 +753,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("stickers", "chat_scope", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "vision_done", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "likes_count", "INTEGER NOT NULL DEFAULT 0"),
+    # v15.2: the art director's plan (what the person wanted, the idea, the chosen style, the person's own words)
+    ("art_generations", "plan_json", "TEXT NOT NULL DEFAULT '{}'"),
 ]
 
 
@@ -5061,10 +5063,14 @@ class Database:
         refs: Optional[Sequence[Any]] = None,
         participants: Optional[Sequence[str]] = None,
         qa_verdict: str = "",
+        plan: Optional[dict[str, Any]] = None,
     ) -> None:
         if int(msg_id or 0) <= 0:
             return
         refs_s = self._dumps_bounded_list(list(refs or []), 8000, drop_oldest=False)
+        plan_s = json.dumps(
+            {str(k)[:24]: str(v)[:1200] for k, v in dict(plan or {}).items() if str(v or "").strip()}, ensure_ascii=False
+        )[:6000]
         parts_s = self._dumps_bounded_list(
             [str(p) for p in (participants or []) if str(p).strip()], 2000, drop_oldest=False
         )
@@ -5074,8 +5080,8 @@ class Database:
                 INSERT INTO art_generations(
                     chat_id, msg_id, job_id, kind, model, edit_mode,
                     raw_request, scene_prompt, ref_notes, refs_json,
-                    participants_json, qa_verdict, created_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    participants_json, qa_verdict, created_at, plan_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, msg_id) DO UPDATE SET
                     job_id=excluded.job_id,
                     kind=excluded.kind,
@@ -5086,7 +5092,8 @@ class Database:
                     ref_notes=excluded.ref_notes,
                     refs_json=excluded.refs_json,
                     participants_json=excluded.participants_json,
-                    qa_verdict=excluded.qa_verdict
+                    qa_verdict=excluded.qa_verdict,
+                    plan_json=excluded.plan_json
                 """,
                 (
                     int(chat_id),
@@ -5102,6 +5109,7 @@ class Database:
                     parts_s,
                     str(qa_verdict or "")[:160],
                     time.time(),
+                    plan_s,
                 ),
             )
             await self.conn.commit()
@@ -5117,6 +5125,11 @@ class Database:
         except Exception:
             d["participants"] = []
         d["edit_mode"] = bool(d.get("edit_mode"))
+        try:
+            plan_d = json.loads(d.get("plan_json") or "{}")
+            d["plan"] = plan_d if isinstance(plan_d, dict) else {}
+        except Exception:
+            d["plan"] = {}
         return d
 
     async def get_art_generation(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:

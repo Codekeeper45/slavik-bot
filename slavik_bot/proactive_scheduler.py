@@ -102,6 +102,14 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         log.info("Nightly voice review: %s", _vr)
                 except Exception as vr_e:
                     log.warning("Nightly voice review failed: %s", vr_e)
+                # v15.2: the same night window for the art lessons (also off until Embro switches them on)
+                try:
+                    from .art_lessons import nightly_art_review
+                    _ar = await nightly_art_review(bot.db, bot.llm)
+                    if _ar.get("ok"):
+                        log.info("Nightly art review: %s", _ar)
+                except Exception as ar_e:
+                    log.warning("Nightly art review failed: %s", ar_e)
             # v13: Batched outcome-driven «Послевкусие» every ~12 min per enabled chat when idle (only if new chat_feedback arrived!)
             try:
                 _af_last_map = getattr(bot, "_afterthought_last_ts", None)

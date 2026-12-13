@@ -104,6 +104,7 @@ ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник вла�
 • <code>/слчатлимит +50</code> · <code>/слартлимит +10</code> · <code>/сллимиты сброс</code> · <code>/слудали [1..10]</code>
 • <code>/слголос [список | имя | имя | стиль | сброс]</code> — голоса TTS (Fish Audio / Gemini)
 • <code>/слречь [новый | декабрь] [здесь]</code> · <code>/слречь опыт вкл|выкл</code> — манера речи и ночной опыт (только после экзамена голоса)
+• <code>/слартопыт вкл|выкл</code> — ночной разбор артов: что зашло и что ругали, уроки для арт-директора
 • <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> · <code>/слалив</code> · <code>/слпинг</code> · панель <b>Slavik Control Panel</b></blockquote>"""
 
 class CommandHandler:
@@ -1676,6 +1677,30 @@ class CommandHandler:
             await reply_html(
                 f"Манера речи везде: <code>{esc_html(glob)}</code> · в этом чате сейчас: <code>{esc_html(eff)}</code>"
                 f" · ночной опыт: <code>{'вкл' if exp_on else 'выкл'}</code>"
+            )
+            return True
+
+        # ---- v15.2: art lessons switch. The nightly review of how people took the pictures; the art director then
+        # gets the closest lessons. Off until Embro has looked at the trial (scripts/art_lessons_trial.py). ----
+        if cmd in ("слартопыт", "slartexp"):
+            if not is_owner:
+                await reply_html("Опыт артов переключает только Embro")
+                return True
+            words = [a.lower() for a in args]
+            if any(w in ("вкл", "on", "да") for w in words):
+                await self.db.set_setting("art_lessons_enabled", "1")
+            elif any(w in ("выкл", "off", "нет") for w in words):
+                await self.db.set_setting("art_lessons_enabled", "0")
+            elif words:
+                await reply_html("Так: <code>/слартопыт вкл</code> · <code>/слартопыт выкл</code>")
+                return True
+            from .art_lessons import ensure_tables as _art_lessons_tables
+            await _art_lessons_tables(self.db)
+            cur = await self.db.conn.execute("SELECT verdict, COUNT(*) FROM art_lessons WHERE status = 'live' GROUP BY verdict")
+            counts = {str(r[0]): int(r[1]) for r in await cur.fetchall()}
+            on = str(await self.db.get_setting("art_lessons_enabled", "0") or "0") == "1"
+            await reply_html(
+                f"Опыт артов: <code>{'вкл' if on else 'выкл'}</code> · уроков: зашло {counts.get('зашло', 0)}, мимо {counts.get('мимо', 0)}"
             )
             return True
 
