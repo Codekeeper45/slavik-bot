@@ -1,8 +1,8 @@
 {
-  "updatedAt": "2026-12-09T19:16:03.246Z",
+  "updatedAt": "2026-12-13T04:55:12.403Z",
   "command": "update",
   "gitHead": "fcf74206757461a79bf1927dda8d5ddd27bd6412",
-  "model": "host-agent/antigravity",
+  "model": "host-agent/codex",
   "status": "interrupted",
   "language": "ru"
 }
