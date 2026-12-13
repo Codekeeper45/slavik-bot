@@ -551,8 +551,8 @@ async def test_w3_style_coach_anti_gag_and_persona_budgets():
     assert any("сухпа" in m for m, _ in motifs)
     ctx_sc = build_style_coach_context(recent_bot_replies=bot_replies)
     assert "НЕДАВНИЕ РЕПЛИКИ СЛАВИКА" in ctx_sc
-    assert "УЖЕ ЗАЕЗЖЕННЫЕ МОТИВЫ" in ctx_sc
-    assert "анти-зеркало" in DEFAULT_STYLE_COACH_PROMPT.lower()
+    assert "Повторяющиеся слова Славика" in ctx_sc
+    assert "зеркалит собеседника" in DEFAULT_STYLE_COACH_PROMPT.lower()
 
     # Persona prompt includes self-repair + control case + non-mirroring within <= 18,500 chars even with 12 stickers
     st12 = [{"doc_id": i, "alt_emoji": "🔥", "pack_short": f"p{i}", "description": "x" * 85} for i in range(1, 13)]

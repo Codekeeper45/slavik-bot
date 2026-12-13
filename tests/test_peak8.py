@@ -2,15 +2,18 @@
 
 import hashlib
 import sqlite3
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from scripts.replay_history import restore_reactions
+from slavik_bot import memory_sources as v
 from slavik_bot import persona as p
 from slavik_bot import style_coach as sc
-from slavik_bot import voice_lab
 from slavik_bot.db import Database
-from slavik_bot.voice_v17 import ADULT_SPEECH, SPEECH
+from slavik_bot.memory_engine.engine import MemoryEngine
+from slavik_bot.tool_domains.dispatch import ToolDispatchMixin
+from slavik_bot.turn_context import recall_brief
 
 
 def digest(text):
@@ -20,45 +23,35 @@ def digest(text):
 def test_peak8_archive_and_persona_scope():
     # Built-in strings from 18b6b0c, not hashes of the current default preset.
     assert (
-        digest(p.PEAK8_DEEP_PROMPT)
+        digest(p.SLAVIK_DEEP_PROMPT)
         == "a455527baf0018669ba5cfa2121830fcc40c710bd3d76cb5c9ac24077bc95e91"
     )
     assert (
-        digest(p.self_core_for("peak8"))
+        digest(p.SLAVIK_SELF_CORE)
         == "a5e9c6c85bb05357ef7616b845f5ade3b29ba5722b616cd5ba4548653cf6c4d8"
     )
-    assert (
-        digest(sc.PEAK8_DIRECTOR)
-        == "474a5a45c04c16c83ec56e968eacdc2c6c9096b22d686b64d6345add66becfc7"
-    )
-    assert (
-        digest(sc.format_style_coach_tail_block("идея"))
-        == "737a719cca6a64c3309f66339b8c724e5ad1ddd49e9179c81116124803712a1d"
-    )
+    assert "прямо из роли" in sc.format_style_coach_tail_block("идея")
+    assert "ЗАПРЕТИ старый гэг" not in sc.DEFAULT_STYLE_COACH_PROMPT
     assert (
         digest(sc.format_style_coach_post_tool_echo("идея"))
         == "8eb01933d8fdf3b1957042c3563c76b9a673d5d377a45ac16f306cefabff102b"
     )
     for nsfw in (0, 1):
         chat = {"chat_id": -10, "allow_nsfw": nsfw}
-        profile = voice_lab.generation_profile(
-            "peak8", chat_id=-10, allow_nsfw=bool(nsfw)
-        )
-        assert profile == "peak8"
-        sys = p.build_static_system_prompt(p.DEFAULT_PERSONAS[0], chat, [], profile)
-        assert sys.startswith(p.PEAK8_DEEP_PROMPT.strip())
+        sys = p.build_static_system_prompt(p.DEFAULT_PERSONAS[0], chat, [])
+        assert sys.startswith(p.SLAVIK_DEEP_PROMPT.strip())
         assert p.AUTONOMOUS_SKILLS_RULES.rstrip() in sys
-        assert SPEECH not in sys and ADULT_SPEECH not in sys
+        assert "### ЖИВАЯ РЕЧЬ" not in sys
         assert ("РЕЖИМ 18+" in sys) == bool(nsfw)
         assert p.build_static_system_prompt(
-            {"id": "slavik", "system_prompt": "свой текст"}, chat, [], profile
+            {"id": "slavik", "system_prompt": "свой текст"}, chat, []
         ).startswith("свой текст")
 
 
 def scene():
     return {
         "chat_custom_note": "чаты",
-        "self_core": p.PEAK8_SELF_CORE,
+        "self_core": p.SLAVIK_SELF_CORE,
         "self_profile": {"avatar_desc": "аватар"},
         "self_lore": [{"title": "один", "content": "два"}],
         "daily_vibe": "настрой",
@@ -89,12 +82,12 @@ def scene():
     }
 
 
-def test_peak8_context_matches_archived_builder():
-    context = sc.build_style_coach_context(**scene(), peak8=True)
-    assert (
-        digest(context)
-        == "e30cca16e081302877835f40b17d397be3c4ccde891274582a8cd4b676f5e38d"
-    )
+def test_peak8_context_keeps_archive_order_and_reports_repetitions():
+    context = sc.build_style_coach_context(**scene())
+    assert "Повторяющиеся слова" in context
+    assert "НЕ ПОВТОРЯЙ" not in context
+    assert context.index("### ЧТО ЗАШЛО") < context.index("### НЕДАВНИЕ РЕПЛИКИ")
+    assert context.index("### НЕДАВНИЕ РЕПЛИКИ") < context.index("### ВСПОМНИЛОСЬ")
     assert sc.peak8_recent_replies(
         [{"text": "вне окна"}],
         [
@@ -104,23 +97,9 @@ def test_peak8_context_matches_archived_builder():
             {"is_bot": True, "text": "лимит", "media_type": "system_quota_notice"},
         ],
     ) == ["моя", "вне окна"]
-    recall = SimpleNamespace(
-        facts_situations=[{"statement": "первая"}], open_loops=[{"statement": "долг"}]
-    )
-    assert sc.peak8_recall(recall) == "• первая\n• (незакрытое обещание) долг"
-    assert sc.peak8_recall(None) == ""
 
 
-async def test_peak8_database_and_wire(tmp_path):
-    db = Database(tmp_path / "voice.db")
-    await db.connect()
-    try:
-        await db.set_setting("voice_profile", "peak8")
-        await db.set_setting("voice_profile_-12", "new")
-        assert await voice_lab.voice_profile(db, -10) == "peak8"
-        assert await voice_lab.voice_profile(db, -12) == "new"
-    finally:
-        await db.close()
+async def test_peak8_wire():
     mock = SimpleNamespace(chat_complete=AsyncMock(return_value={"content": "идея"}))
     for consult in ("", "вопрос"):
         await sc.generate_style_coach_hint(
@@ -130,15 +109,14 @@ async def test_peak8_database_and_wire(tmp_path):
             sender_name="Саша",
             trigger_text="Привет",
             recent_msgs=[],
-            peak8=True,
             consult_request=consult,
             reply_preview="к" * 440 + "финиш",
             allow_nsfw=True,
         )
         kw = mock.chat_complete.call_args.kwargs
         system, user = [x["content"] for x in kw["messages"]]
-        assert system.startswith(sc.PEAK8_DIRECTOR)
-        assert sc.PLUS_COACH_PRINCIPLES not in system and SPEECH not in system
+        assert system.startswith(sc.DEFAULT_STYLE_COACH_PROMPT)
+        assert "продолжение игры" in system and "Встречный вопрос" not in system
         assert "финиш" in user
         assert kw["model"] == "opencode-go/glm-5.3-flash" and kw["max_tokens"] == 700
         assert kw["reasoning_effort"] == "none" and not kw["allow_fallback"]
@@ -162,3 +140,85 @@ def test_historical_reactions_are_scoped_and_before_trigger():
         assert d.execute(
             "select reactions_json from messages order by chat_id desc"
         ).fetchall() == [('{"counts": {"a": 1}}',), ("",)]
+
+
+async def test_scope_time_and_speaker(tmp_path):
+    db = Database(tmp_path / "local.db")
+    await db.connect()
+    try:
+        await db.upsert_chat(-55, "Test", "test")
+        engine = MemoryEngine(db)
+        await engine.ensure_schema()
+        await db.save_message(-55, 45, 31, "Вася", "", None, "Ира обещала шахматы")
+        await engine.upsert_memory_item(
+            chat_id=-55,
+            statement="Ира обещала шахматы",
+            family="atomic",
+            subject_user_id=24,
+            speaker_user_id=31,
+            source_msg_id=45,
+        )
+        row = dict(
+            await (
+                await db.conn.execute(
+                    "select * from memory_items where subject_user_id=24"
+                )
+            ).fetchone()
+        )
+        result = SimpleNamespace(
+            shown_refs=["M-" + str(row["id"])], facts_situations=[row], open_loops=[]
+        )
+        now = time.time() + 1
+        note, ids = await v.origins(db, result, -55, 48, now)
+        assert ids == [45] and "автор 31" in note and "о ком 24" in note
+        assert "0 д. назад" in recall_brief(result, now=now)
+        for cid, mid, ts in [
+            (-77, 48, now),
+            (-55, 45, now),
+            (-55, 48, now - 900),
+            (11, 48, now),
+        ]:
+            assert await v.origins(db, result, cid, mid, ts) == ("", [])
+        row["is_federated"] = True
+        assert await v.origins(db, result, -55, 48, now) == ("", [])
+        row["is_federated"] = False
+        result.shown_refs = []
+        assert await v.origins(db, result, -55, 48, now) == ("", [])
+    finally:
+        await db.close()
+
+
+async def test_consult_keeps_route_and_chat_scope(tmp_path):
+    db = Database(tmp_path / "voice.db")
+    await db.connect()
+    try:
+        await db.upsert_chat(-11, "Test", "test")
+        await db.set_setting("style_coach_enabled", "1")
+
+        async def complete(**kwargs):
+            return {"model": kwargs["model"], "content": "идея"}
+
+        ctx = SimpleNamespace(
+            db=db,
+            chat_id=-11,
+            chat={},
+            sender_name="Юра",
+            trigger_text="Привет",
+            thread_id=0,
+            trigger_kind="direct",
+            llm=SimpleNamespace(chat_complete=AsyncMock(side_effect=complete)),
+            is_owner_verified=False,
+            settings=SimpleNamespace(owner_id=1),
+        )
+        for flag in (1, 0):
+            ctx.chat["allow_nsfw"] = flag
+            await ToolDispatchMixin._execute_inner(
+                SimpleNamespace(ctx=ctx), "style_consult", {"goal": "тон"}
+            )
+            req = ctx.llm.chat_complete.call_args.kwargs
+            assert req["model"] == sc.DEFAULT_STYLE_COACH_MODEL
+            assert ("18+ / свободный чат" in req["messages"][1]["content"]) == bool(
+                flag
+            )
+    finally:
+        await db.close()

@@ -2,18 +2,11 @@ from __future__ import annotations
 
 from .tool_domains._shared import *  # noqa: F401,F403
 from .tool_domains._shared import (
-    _ADULT_EXCLUDE_DOMAINS,
-    _AUX_BARE_MSG_ID_RE,
-    _AUX_BRACKET_MSG_ID_RE,
-    _AUX_MD_MSG_LINK_RE,
-    _AUX_PAREN_MSG_ID_RE,
-    _NON_IMAGE_PROXY_URL_PARTS,
-    _SAFE_FNAME_RE,
-    _SECRET_HINT_RE,
-    _is_ssrf_blocked,
+    _NON_IMAGE_PROXY_URL_PARTS as _NON_IMAGE_PROXY_URL_PARTS,
+    _is_ssrf_blocked as _is_ssrf_blocked,
     _msg_file_size,
-    _safe_fname,
-    _sanitize_llm_msg_ids,
+    _safe_fname as _safe_fname,
+    _sanitize_llm_msg_ids as _sanitize_llm_msg_ids,
 )
 from .tool_domains.chat_history import ChatHistoryMixin
 from .tool_domains.dispatch import ToolDispatchMixin
@@ -102,7 +95,6 @@ class ToolContext:
     destination_error: bool = False
     updates: Any = None
     jobs_enabled: bool = False
-    speech_profile: str = "dec8"
 
     @property
     def delivery_topic(self):
@@ -1762,11 +1754,6 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         outputs are size-capped and third-party content is wrapped as untrusted data.
         Failed/refused outputs are NEVER cached; mutating calls invalidate cached read results."""
         args = args if isinstance(args, dict) else {}
-        try:
-            key = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
-        except Exception:
-            key = f"{name}:{args!r}"
-        side_effect_free = self.is_read_only_call(name, args)
         display_out, _, _ = await self.execute_detailed(name, args)
         return display_out
 

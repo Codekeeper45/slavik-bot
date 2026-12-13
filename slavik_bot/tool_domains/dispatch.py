@@ -64,11 +64,7 @@ class ToolDispatchMixin:
                 if not (facts_sc or draft_sc or goal_sc):
                     return "Ошибка: передай goal (вопрос «что сделать» или цель подачи), facts и/или draft."
                 mdl_sc = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-                from ..voice_v17 import ADULT, coach_model
-                speech = getattr(c, "speech_profile", "")
-                adult = speech in ADULT and c.chat_id < 0 and bool(c.chat.get("allow_nsfw"))
-                if adult:
-                    mdl_sc = coach_model(speech, c.chat, mdl_sc)
+                mdl_sc = str(c.chat.get("style_coach_model_override") or "").strip() or mdl_sc
                 base_int_sc = str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower() or DEFAULT_STYLE_COACH_INTENSITY
                 _int_levels = ("soft", "balanced", "sharp", "spicy")
                 if base_int_sc not in _int_levels:
@@ -102,9 +98,6 @@ class ToolDispatchMixin:
                     owner_id=int(c.settings.owner_id or 0),
                     timeout=15.0,
                     consult_request=req_sc,
-                    peak8=speech == "peak8",
-                    voice17=adult,
-                    adult_voice=adult,
                 )
                 if not res_sc.get("ok"):
                     return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."

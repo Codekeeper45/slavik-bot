@@ -11,7 +11,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 log = logging.getLogger("slavik.commands")
 
@@ -27,14 +27,14 @@ from telethon.tl.types import (
 )
 
 from .art_pipeline import ArtPipeline, convert_image_to_sticker_webp
-from .burst_sender import AntiBanSender, build_tg_msg_url, render_telegram_html, strip_html_tags
+from .burst_sender import AntiBanSender, build_tg_msg_url
 from .context_enrichment import has_real_reply, real_reply_to_msg_id
 from .config import Settings
 from .db import Database
 from .media_utils import download_best_visual
 from .diagnostics import parse_natural_when
 from .fish_voice import FishVoiceCatalog
-from .gemini_tts import GEMINI_VOICES, resolve_gemini_voice, search_gemini_voices
+from .gemini_tts import GEMINI_VOICES, resolve_gemini_voice
 from .llm import LLMClient
 from .memory import MemoryManager
 from .netguard import safe_get
@@ -103,7 +103,7 @@ ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник вла�
 • <code>/слтариф plus|pro|pro10|max|free [дней]</code> · <code>/сллимит +2|-2|=30|арт +2|сброс</code> (реплаем)
 • <code>/слчатлимит +50</code> · <code>/слартлимит +10</code> · <code>/сллимиты сброс</code> · <code>/слудали [1..10]</code>
 • <code>/слголос [список | имя | имя | стиль | сброс]</code> — голоса TTS (Fish Audio / Gemini)
-• <code>/слречь [новый | декабрь] [здесь]</code> · <code>/слречь опыт вкл|выкл</code> — манера речи и ночной опыт (только после экзамена голоса)
+• <code>/слречь</code> показывает манеру речи и настройки коуча
 • <code>/слартопыт вкл|выкл</code> — ночной разбор артов: что зашло и что ругали, уроки для арт-директора
 • <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> · <code>/слалив</code> · <code>/слпинг</code> · панель <b>Slavik Control Panel</b></blockquote>"""
 
@@ -651,8 +651,6 @@ class CommandHandler:
         """Download full-res image bytes (or extract a full-res frame from video/GIF via ffmpeg) for sticker conversion."""
         if not msg or not getattr(msg, "media", None):
             return b""
-        size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
-        mime = (getattr(getattr(msg, "file", None), "mime_type", "") or "").lower()
         try:
             raw, _ = await download_best_visual(client, msg, max_bytes=16_000_000)
             return raw or b""
@@ -1647,40 +1645,21 @@ class CommandHandler:
             await reply_html(f"Добавил <b>{delta:+d}</b> картинок к дневному бюджету чата")
             return True
 
-        # ---- v14.1: speech switch (stage B). Embro switches it only after the blind exam (AGENTS.md).
-        # Not /слголос: that one is the TTS voice and is handled above. ----
+        # Speech diagnostics. TTS has separate controls.
         if cmd in ("слречь", "slspeech"):
             if not is_owner:
-                await reply_html("Голос Славика переключает только Embro")
+                await reply_html("Настройки речи доступны только Embro")
                 return True
-            from .voice_lab import PROFILES, generation_profile, voice_profile
-            words = [a.lower() for a in args]
-            here = any(w in ("здесь", "тут", "here") for w in words)
-            alias = {"new": "new", "новый": "new", "dec8": "dec8", "декабрь": "dec8", "старый": "dec8"}
-            alias.update({profile: profile for profile in PROFILES})
-            alias["пик8"] = "peak8"
-            want = next((alias[w] for w in words if w in alias), "")
-            if any(w in ("опыт", "experience") for w in words):
-                # the nightly review that keeps what landed (voice_wins); used only by the new speech
-                if any(w in ("вкл", "on", "да") for w in words):
-                    await self.db.set_setting("voice_wins_enabled", "1")
-                elif any(w in ("выкл", "off", "нет") for w in words):
-                    await self.db.set_setting("voice_wins_enabled", "0")
-            elif any(w in ("сброс", "reset") for w in words) and here:
-                await self.db.set_setting(f"voice_profile_{chat_id}", "")
-            elif want in PROFILES:
-                await self.db.set_setting(f"voice_profile_{chat_id}" if here else "voice_profile", want)
-            elif words:
-                await reply_html("Так: <code>/слречь пик8</code> · <code>/слречь новый</code> · <code>/слречь декабрь</code> · <code>v17</code> / <code>v17_glm54</code> / <code>v17_duet</code> · только в группах 18+ <code>v18</code> / <code>v18_glm54</code> / <code>v18_duet</code> · добавь <code>здесь</code> только для этого чата · <code>/слречь сброс здесь</code> · <code>/слречь опыт вкл|выкл</code>")
-                return True
-            glob = str(await self.db.get_setting("voice_profile", "dec8") or "dec8")
-            _speech_chat = await self.db.get_chat(chat_id) or {}
-            eff = generation_profile(await voice_profile(self.db, chat_id), chat_id=chat_id,
-                                     allow_nsfw=bool(_speech_chat.get("allow_nsfw")))
-            exp_on = str(await self.db.get_setting("voice_wins_enabled", "0") or "0") == "1"
+            from .style_coach import DEFAULT_STYLE_COACH_MODEL, DEFAULT_STYLE_COACH_INTENSITY, DEFAULT_STYLE_COACH_MODE
+            cfg = await self.db.get_chat(chat_id) or {}
+            model = str(cfg.get("style_coach_model_override") or "").strip() or await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL)
+            intensity = str(cfg.get("style_coach_intensity_override") or "").strip() or await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY)
+            mode = await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE)
+            enabled = await self.db.get_setting("style_coach_enabled", "0")
+            state = "выключен" if enabled != "1" else "по запросу" if mode == "consult_only" else "включён"
             await reply_html(
-                f"Манера речи везде: <code>{esc_html(glob)}</code> · в этом чате сейчас: <code>{esc_html(eff)}</code>"
-                f" · ночной опыт: <code>{'вкл' if exp_on else 'выкл'}</code>"
+                f"Манера речи · <code>peak8</code> (8 декабря)\n"
+                f"Коуч {state} · <code>{esc_html(model)}</code> · {esc_html(intensity)}"
             )
             return True
 
@@ -2398,7 +2377,6 @@ class CommandHandler:
             if sub in ("reset", "сброс", "очистить"):
                 # Safety catch: the reset wipes the whole local archive of the chat (not just the
                 # recent window), so it runs only after a fresh, chat-bound confirmation code.
-                from .persona import TZ_LOCAL
 
                 now_ts = time.time()
                 pending = self._pending_resets.get(chat_id)

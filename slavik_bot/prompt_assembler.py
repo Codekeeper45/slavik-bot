@@ -111,7 +111,6 @@ def assemble_chat_messages(
     trigger_kind: str = "direct",
     trigger_reason: str = "",
     style_coach_block: str = "",
-    voice_profile: str = "dec8",
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
@@ -313,7 +312,7 @@ def assemble_chat_messages(
             "Если это и правда тебе, отвечай как обычно: на просьбу делом, на разговор коротко и по-своему. "
             "Если говорят не с тобой или сказать нечего, `[SILENT]` здесь абсолютно нормально."
         )
-    elif voice_profile == "peak8" and trigger_kind in ("context_ai", "spontaneous"):
+    elif trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
             f"Контекст момента: напрямую к тебе не обращались — ты сам решил вклиниться после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
             "Не будь скучным комментатором последних двух строк, не поддакивай и не пиши книжных афоризмов. "
@@ -322,18 +321,6 @@ def assemble_chat_messages(
             + (
                 " Это вклинивание по решению Decision-1: если утверждаешь спорный факт — проверь первоисточник, "
                 "и не отвечай за другого человека на вопрос, заданный лично ему."
-                if trigger_kind == "context_ai"
-                else ""
-            )
-        )
-    elif trigger_kind in ("context_ai", "spontaneous"):
-        volatile_parts.append(
-            f"Контекст момента: напрямую к тебе не обращались — ты читаешь чат со стороны после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
-            "Молчать (`[SILENT]`) здесь абсолютно нормально: не выдумывай дежурную подъёбку комментатора, не поддакивай, не пересказывай чужую фразу и не пиши книжных афоризмов. "
-            "Есть что принести — приноси: неожиданное воспоминание из чата/памяти, смешную байку или анекдот (включая острый/чёрный юмор к месту), "
-            "поддержку своему, меткий стикер (`send_sticker`), локальный мем (`media_vault`), опрос или быстрый фактчекинг; если добавить реально нечего или ты уже пошутил об этом выше — `[SILENT]`."
-            + (
-                " Спорный факт проверь по первоисточнику и не отвечай за другого человека на вопрос, заданный лично ему."
                 if trigger_kind == "context_ai"
                 else ""
             )
@@ -348,8 +335,7 @@ def assemble_chat_messages(
         volatile_parts.append(
             f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{speaker_sep_note} "
             "Обращайся естественно тому, кому уместно по ситуации (автору, другому участнику или всему чату). "
-            "На прикладную задачу отвечай чётко без лишних лекций; в живой беседе не ограничивайся сухим комментарием — "
-            "можешь вспомнить прошлый эпизод, выдать байку/анекдот/чёрную шутку, кинуть стикер или мем, запустить код/арт по делу или повернуть разговор в свою сторону (без афоризмов и анкетных допросов)."
+            "На прикладную задачу отвечай чётко без лишних лекций."
         )
     # The director's note goes last, right before generation (the 7-8 December order).
     if style_coach_block and style_coach_block.strip():

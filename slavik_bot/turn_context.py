@@ -184,11 +184,11 @@ def recall_brief(result, *, now=None):
         return ""
     visible = set(result.shown_refs or ())
     lines = []
-    for item in result.open_loops:
+    for item in result.open_loops[:2]:
         ref = f"O-{item['id']}"
         if ref in visible:
             lines.append(f"[{ref} · исход неизвестен] {item['statement'][:120]}")
-    for item in result.facts_situations:
+    for item in result.facts_situations[:5]:
         ref = f"M-{item['id']}"
         if ref not in visible:
             continue
