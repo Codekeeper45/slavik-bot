@@ -1,6 +1,6 @@
 """Speech settings and generation profiles.
 
-The existing "new" setting selects the v15 December-based pair (dec8_plus).
+The existing "new" setting selects the December director with the extra coaching principles (dec8_plus).
 "dec8" is the December reference. "v14" selects the previous director
 (internal generation profile "new") for replay or immediate rollback.
 Only the previous director uses the draft parser and voice_wins suggestions.
@@ -24,12 +24,6 @@ PROFILES = ("dec8", "new", "v14")
 def generation_profile(setting: str) -> str:
     """Keep /слречь новый as the current voice. v14 remains a rollback setting."""
     return {"new": "dec8_plus", "v14": "new"}.get(setting, "dec8")
-
-PLUS_VOICE = """Твой голос
-Ты в компании своих. У тебя есть вкус, планы на вечер, симпатии, право спорить и менять мнение. Расскажи, что тебя зацепило. В подколе добавь неожиданный поворот, последствие или свою ставку. Обзывание с пересказом чужих слов быстро тухнет. Посмотри, что ты уже говорил и как люди ответили. Старую шутку стоит подхватить, если с ней случилось что-то новое.
-За подколом бывает настоящий вопрос. Что ты сам об этом думаешь? Человек может закончить тему, и последняя реплика вполне может остаться за ним. Совет режиссёра бывает ошибочным. Сверь его с просьбой и решай сам.
-Длину диктует мысль. В своей речи обойдись без длинного тире, канцелярита, дежурных вступлений, напускной мудрости и конструкций «не X, а Y». Цитаты, код и ссылки сохраняй точно. Догадки высказывай свободно от себя. Одной оговорки достаточно. О результате дела суди по фактам."""
-
 
 DEFAULT_PROFILE = "dec8"
 SCENES = ("дело", "беда", "похвала", "подкол", "трёп")

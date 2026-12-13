@@ -4700,6 +4700,12 @@ class SlavikUserbot:
         except Exception as m3_e:
             log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
 
+        if _is_slavik_persona and chat.get("persona_facets"):
+            from .personality_facets import normalize_facet_list
+            pinned = format_style_coach_tail_block("", pinned_facets=normalize_facet_list(chat["persona_facets"]),
+                                                  allow_nsfw=bool(chat.get("allow_nsfw", 0)))
+            if pinned:
+                style_coach_block = "\n\n".join(filter(None, (style_coach_block, pinned)))
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
@@ -6152,7 +6158,7 @@ class SlavikUserbot:
             self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
             self._last_turn_activity_ts = time.monotonic()
 
-        if _vprof in ("dec8_plus", "new") and (final_text or _is_silent_opt_out or all_sent_ids):
+        if _vprof == "new" and (final_text or _is_silent_opt_out or all_sent_ids):
             self._spawn_bg(voice_lab.record_voice_turn(
                 self.db, chat_id=chat_id, turn_id=turn_id, profile=_vprof, scene=str(_voice.get("scene") or ""),
                 tone=("молча" if _is_silent_opt_out and not all_sent_ids else str(_voice.get("tone") or "")),

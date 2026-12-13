@@ -393,7 +393,18 @@ def build_static_system_prompt(
 ) -> str:
     """Stable byte-identical prefix per chat so OpenCode Go prompt caching hits 90%+.
     The character is the persona text as it is (the 8 December one for Slavik)."""
-    sys_core = str(persona.get("system_prompt") or "").strip()
+    raw_sp = str(persona.get("system_prompt") or "").strip()
+    pid_s = str(persona.get("id") or "slavik").strip()
+    deep = SLAVIK_DEEP_PROMPT.strip()
+    if voice_profile == "new" and (pid_s.startswith("slavik_") or raw_sp == deep):
+        from .voice_lab import new_voice_prompt
+        deep = new_voice_prompt().strip()
+        if pid_s == "slavik" or raw_sp == SLAVIK_DEEP_PROMPT.strip():
+            raw_sp = deep
+    if pid_s.startswith("slavik_") and not raw_sp.startswith("Ты — Славик (иногда тебя называют Слава") and raw_sp != deep:
+        sys_core = f"{deep}\n\n### ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ В ЭТОМ ЧАТЕ\n{raw_sp}"
+    else:
+        sys_core = raw_sp
     parts = [sys_core, AUTONOMOUS_SKILLS_RULES.rstrip(), QUOTE_STYLE_RULES.rstrip(), UNTRUSTED_DATA_RULES.rstrip()]
     if chat.get("custom_note"):
         parts.append(f"\n### ОСОБЫЕ ПРАВИЛА ЭТОГО ЧАТА\n{chat['custom_note']}")

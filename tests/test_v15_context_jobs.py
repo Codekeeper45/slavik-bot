@@ -405,7 +405,7 @@ async def test_stopped_page_cannot_advance_snapshot(ctx):
     assert not await jobs.rows(ctx.db, "SELECT * FROM analysis_notes")
 
 
-async def test_v15_voice_and_abstention(ctx):
+async def test_peak_voice_uses_december_character_and_two_director_ideas(ctx):
     from slavik_bot import voice_lab as voices
     from slavik_bot.style_coach import generate_style_coach_hint
     from slavik_bot.persona import build_static_system_prompt, SLAVIK_DEEP_PROMPT
@@ -415,12 +415,15 @@ async def test_v15_voice_and_abstention(ctx):
     assert voices.generation_profile("v14") == "new"
     prompt = build_static_system_prompt({"id": "slavik", "system_prompt": SLAVIK_DEEP_PROMPT},
                                         {}, [], voice_profile=active)
-    assert voices.PLUS_VOICE in prompt and "длинного тире" in prompt
-    llm = NS(chat_complete=AsyncMock(return_value={"content": "[PASS]"}))
+    assert prompt.startswith(SLAVIK_DEEP_PROMPT.strip()) and "Твой голос\n" not in prompt
+    llm = NS(chat_complete=AsyncMock(return_value={"content": "Первый заход. Второй заход."}))
     hint = await generate_style_coach_hint(llm, chat_id=-55, chat_title="Тест", sender_name="Вася",
-        trigger_text="Спасибо", recent_msgs=[], plus=True, custom_prompt=voices.plus_coach_prompt())
-    assert hint["abstained"] and hint["ok"] and not hint["hint"] and not hint["error"]
-    assert "2 коротких захода" not in llm.chat_complete.call_args.kwargs["messages"][1]["content"]
+        trigger_text="Спасибо", recent_msgs=[], plus=True)
+    assert hint["ok"] and hint["hint"].startswith("Первый заход")
+    sys_msg, user_msg = llm.chat_complete.call_args.kwargs["messages"]
+    assert "2 коротких захода" in user_msg["content"]
+    assert "Спокойствие и панч" in sys_msg["content"]
+    assert "НЕДАВНИЕ РЕПЛИКИ СЛАВИКА" not in sys_msg["content"]
 
 
 async def test_analysis_blocked_rechecks_and_private_brief(ctx):

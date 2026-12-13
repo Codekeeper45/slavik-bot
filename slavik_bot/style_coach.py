@@ -386,7 +386,9 @@ PLUS_COACH_PRINCIPLES = (
     "если человек правда может навредить себе, без шуток, коротко и один раз, не повторяя ту же заботу.\n"
     "- Спокойствие и панч: не подкалывай на каждом слове. Если человек просто рассказывает, гордится или ему плохо, "
     "веди к нормальному человеческому ответу. Если подкол уместен, ищи поворот, последствие или ставку Славика, а не обзывание "
-    "с пересказом чужих слов. За подколом бывает настоящий вопрос: тогда Славик говорит, что сам думает."
+    "с пересказом чужих слов. За подколом бывает настоящий вопрос: тогда Славик говорит, что сам думает. "
+    "Дай ему роль в происходящем. Можно просто согласиться или оставить последнее слово человеку. "
+    "Не навязывай скрытый мотив, если вопрос можно понять буквально. В своей речи обойдись без длинного тире и канцелярита."
 )
 
 
@@ -426,6 +428,8 @@ async def generate_style_coach_hint(
     if lvl not in VALID_STYLE_COACH_INTENSITIES:
         lvl = DEFAULT_STYLE_COACH_INTENSITY
     sys_base = (custom_prompt or "").strip()[:4000] or DEFAULT_STYLE_COACH_PROMPT
+    if plus and not custom_prompt.strip():
+        sys_base = sys_base.replace("обязательно сверься с блоком «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА»", "сверься со своими репликами в диалоге")
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5")
     sys_msg = (
@@ -527,7 +531,17 @@ def should_skip_style_coach_trivial(trigger_text: str, *, has_media: bool = Fals
     )
 
 
-def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:
+def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY,
+                                  pinned_facets: Sequence[str] = (), allow_nsfw: bool = False) -> str:
+    """Explicitly pinned owner settings only. Unpinned chats get the December note unchanged."""
+    if not pinned_facets:
+        return _director_tail(hint, intensity)
+    from .personality_facets import format_pinned_facets_block
+    return "\n\n".join(filter(None, (_director_tail(hint, intensity),
+                         format_pinned_facets_block(pinned_facets, allow_nsfw=allow_nsfw))))
+
+
+def _director_tail(hint: str, intensity: str) -> str:
     """Format the hidden director's note for injection strictly at the very end of `volatile_tail`."""
     h = (hint or "").strip()
     if not h:
