@@ -235,7 +235,8 @@ async def run_proactive_agenda_turn(
         stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
     from .voice_lab import voice_profile as _voice_profile, generation_profile
     _vp = await _voice_profile(bot.db, int(chat.get("chat_id") or 0)) if str(persona.get("id") or "slavik").startswith("slavik") else "dec8"
-    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers, voice_profile=generation_profile(_vp))
+    speech = generation_profile(_vp, chat_id=cid, allow_nsfw=bool(chat.get("allow_nsfw")))
+    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers, voice_profile=speech)
     hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(bot.settings.owner_id or 0))
     ctx_parts: list[str] = []
     if stable_world.strip():
@@ -322,6 +323,7 @@ async def run_proactive_agenda_turn(
 
     turn_id = f"ag_{uuid.uuid4().hex[:8]}"
     tctx = ToolContext(
+        speech_profile=speech,
         client=bot.client,
         db=bot.db,
         llm=bot.llm,

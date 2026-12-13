@@ -23,6 +23,15 @@ from slavik_bot.persona import SLAVIK_DEEP_PROMPT, SLAVIK_SELF_CORE
 from slavik_bot.turn_context import recall_brief
 
 VARIANTS = {"A": "dec8_plus", "B": "v17", "C": "v17_glm54", "D": "v17_duet"}
+ADULT_VARIANTS = dict(zip("ABCD", ("dec8_plus", *v.ADULT), strict=True))
+
+
+def hint_key(key, variants):
+    if key != "D":
+        return key
+    return "C" if variants == ADULT_VARIANTS else "B"
+
+
 TERRA = "gpt-6.1-terra"
 
 
@@ -51,7 +60,21 @@ def restore_text(db, cid, cutoff, messages):
             m["text"] = prior[m["msg_id"]] or ""
 
 
-def load_scene(db, ident, group):
+def past_reactions(db, cid, cutoff, history):
+    # Current aggregate counters may include reactions that came after the reply.
+    for msg in history:
+        msg["reactions"] = [
+            {"emoji": emoji, "count": count}
+            for emoji, count in db.execute(
+                """SELECT emoji, count(*) FROM message_reactions
+                WHERE chat_id=? AND msg_id=? AND ts>0 AND ts<? AND is_bot_self=0
+                GROUP BY emoji ORDER BY count(*) DESC, emoji""",
+                (cid, msg["msg_id"], cutoff),
+            )
+        ]
+
+
+def load_scene(db, ident, group, *, adult=False):
     t = db.execute(
         """SELECT t.*, c.title, c.allow_nsfw, c.style_coach_intensity_override
         FROM turn_traces t JOIN chats c USING(chat_id)
@@ -67,6 +90,8 @@ def load_scene(db, ident, group):
     cur = db.execute(select + "msg_id=?", (cid, mid)).fetchone()
     if not cur or cur["ts"] > t["ts"]:
         raise ValueError(f"Missing original {ident}")
+    if adult and not t["allow_nsfw"]:
+        raise ValueError("NSFW group required")
     cutoff = cur["ts"]
     history = [
         dict(x)
@@ -87,6 +112,8 @@ def load_scene(db, ident, group):
     cur = dict(cur)
     reply = dict(reply) if reply else None
     restore_text(db, cid, cutoff, history + [cur] + ([reply] if reply else []))
+    if adult:
+        past_reactions(db, cid, cutoff, history)
     try:
         saved = json.loads(t["recall_json"] or "{}").get("admitted_previews", [])
     except ValueError:
@@ -145,7 +172,7 @@ def collect(args):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         scenes = [
-            load_scene(db, int(row[n]), row[0])
+            load_scene(db, int(row[n]), row[0], adult=args.adult)
             for n in range(1, max(map(len, buckets)))
             for row in buckets
             if n < len(row)
@@ -173,17 +200,20 @@ def describe(s, owner):
     return history, reply, trigger
 
 
-async def trial(client, scene, out, owner, key):
+async def trial(client, scene, out, owner, key, variants=VARIANTS):
     cur = scene["trigger"]
     history, reply, trigger = describe(scene, owner)
-    profile = VARIANTS[key]
+    profile = variants[key]
+    adult = profile in v.ADULT
+    if variants == ADULT_VARIANTS and (not scene["nsfw"] or scene["cid"] >= 0):
+        raise ValueError("NSFW group required")
     candidate = key != "A"
     extra = scene["refs"] if candidate else ""
     memo = "\n".join(filter(None, [scene["memo"], extra]))
-    part = "B" if key == "D" else key
+    part = hint_key(key, variants)
     note = out["coaches"].get(part)
     if not note:
-        model = v.STRONG if key == "C" else sc.DEFAULT_STYLE_COACH_MODEL
+        model = v.coach_model(profile, {}, sc.DEFAULT_STYLE_COACH_MODEL)
         note = await sc.generate_style_coach_hint(
             client,
             chat_id=scene["cid"],
@@ -195,6 +225,7 @@ async def trial(client, scene, out, owner, key):
             intensity=scene["intensity"],
             plus=True,
             voice17=candidate,
+            adult_voice=adult,
             at=cur["ts"],
             trigger_kind=scene["kind"],
             allow_nsfw=scene["nsfw"],
@@ -219,6 +250,7 @@ async def trial(client, scene, out, owner, key):
         + "\n"
         + SLAVIK_SELF_CORE
         + ("\n" + v.SPEECH if candidate else "")
+        + ("\n" + v.ADULT_SPEECH if adult else "")
     )
     mode = (
         "Взрослый режим чата. При подростках без секса и флирта."
@@ -288,11 +320,16 @@ async def run(args):
 
     lock = (args.out / ".lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    variants = ADULT_VARIANTS if args.adult else VARIANTS
     stamp = fingerprint(args.scenes)
+    if args.adult:
+        if not all(s["nsfw"] and s["cid"] < 0 for s in scenes):
+            raise ValueError("NSFW group required")
+        stamp = hashlib.sha256((stamp + "v18").encode()).hexdigest()
     manifest = args.out / "run.json"
     if manifest.exists() and json.loads(manifest.read_text())["stamp"] != stamp:
         raise ValueError("inputs changed, use a separate output directory")
-    write(manifest, {"stamp": stamp, "n": len(scenes), "variants": VARIANTS})
+    write(manifest, {"stamp": stamp, "n": len(scenes), "variants": variants})
     pause = {}
     strong = asyncio.Semaphore(2)
     import contextlib
@@ -317,20 +354,26 @@ async def run(args):
                 "errors": {},
             }
         )
-        keys = list(VARIANTS)
+        keys = list(variants)
         offset = s["id"] % len(keys)
         for key in keys[offset:] + keys[:offset]:
-            coach = "B" if key == "D" else key
-            route = "54" if key == "C" else "flash"
+            coach = hint_key(key, variants)
+            route = "54" if coach == "C" else "flash"
             if key in data["answers"] or time.monotonic() < pause.get("terra", 0):
                 continue
             if coach not in data["coaches"] and time.monotonic() < pause.get(route, 0):
                 continue
             try:
-                async with strong if key == "C" else contextlib.nullcontext():
-                    if time.monotonic() < pause.get(route, 0):
+                async with (
+                    strong
+                    if coach == "C" and coach not in data["coaches"]
+                    else contextlib.nullcontext()
+                ):
+                    if coach not in data["coaches"] and time.monotonic() < pause.get(
+                        route, 0
+                    ):
                         continue
-                    await trial(client, s, data, settings.owner_id, key)
+                    await trial(client, s, data, settings.owner_id, key, variants)
                 data["errors"].pop(key, None)
             except (httpx.HTTPError, RuntimeError, TimeoutError) as exc:
                 code = getattr(getattr(exc, "response", None), "status_code", 0)
@@ -389,6 +432,9 @@ if __name__ == "__main__":
     for name in ("db", "scenes", "groups", "out"):
         p.add_argument("--" + name, type=Path)
     p.add_argument("--concurrency", type=int, default=3)
+    p.add_argument(
+        "--adult", action="store_true", help="Compare v18 only in enabled NSFW groups"
+    )
     p.add_argument("--resume", action="store_true")
     args = p.parse_args()
     if args.mode == "collect":

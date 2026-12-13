@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T12:48:04.772Z
+    at: 2026-12-13T14:39:19.186Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -27,12 +27,16 @@ sources:
     resource: repo://slavik_bot/memory_engine/evolution.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-720aef2e1b56d594ea969112
+    resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-2634c28d2e6587b408b02aaa
+    resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
   - id: openwiki-source-67848d5679d2d1c0587f8e97
@@ -41,7 +45,7 @@ sources:
     resource: repo://slavik_bot/voice_v17.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-13T12:48:04.772Z" }
+generated: { by: "codex", at: "2026-12-13T14:39:19.186Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -82,6 +86,10 @@ flowchart LR
 ## Внешность в ответах на старые сообщения
 
 Если исходного фото, стикера или картинки-файла ещё нет в базе, при обычном ответе Славик сначала сохраняет исходное сообщение. Так Vision может сразу связать внешность с источником. Когда описание готово, Славик обновляет только поле описания. Повторная запись медиа не запускает очистку истории.
+
+## Подача в группах 18+
+
+На каждом ходе настройка чата или глобальный профиль проходят через `generation_profile`. Только в группе с NSFW профили v18 добавляют взрослую подачу в контекст Terra и коуча. При ручном запросе `style_consult` используется профиль текущего хода и сохраняется ограничение интенсивности. При инициативе по расписанию системная подсказка учитывает тот же флаг. Права на инициативу задаются отдельно. Подробнее в [разделе о моделях](./llm-models-and-voice.md).
 
 ## Источники реплик в v17
 

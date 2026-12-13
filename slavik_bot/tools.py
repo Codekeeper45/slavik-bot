@@ -102,6 +102,7 @@ class ToolContext:
     destination_error: bool = False
     updates: Any = None
     jobs_enabled: bool = False
+    speech_profile: str = "dec8"
 
     @property
     def delivery_topic(self):

@@ -416,6 +416,7 @@ async def generate_style_coach_hint(
     timeout: float = 12.0,
     consult_request: str = "",
     voice17: bool = False,
+    adult_voice: bool = False,
     at: float | None = None,
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
@@ -434,9 +435,12 @@ async def generate_style_coach_hint(
     sys_base = (custom_prompt or "").strip()[:4000] or DEFAULT_STYLE_COACH_PROMPT
     if plus and not custom_prompt.strip():
         sys_base = sys_base.replace("обязательно сверься с блоком «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА»", "сверься со своими репликами в диалоге")
-    from .voice_v17 import DIRECTOR, SPEECH, BRIEF
+    from .voice_v17 import DIRECTOR, SPEECH, BRIEF, ADULT_SPEECH, ADULT_BRIEF
+    adult_voice = adult_voice and voice17 and allow_nsfw and chat_id < 0
     if voice17:
         sys_base = ((custom_prompt or "").strip()[:4000] or DIRECTOR) + "\n" + SPEECH
+    if adult_voice:
+        sys_base += "\n" + ADULT_SPEECH
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = (datetime.now(TZ_LOCAL) if at is None else datetime.fromtimestamp(at, TZ_LOCAL)).strftime("%Y-%m-%d %H:%M UTC+5")
     sys_msg = (
@@ -466,7 +470,7 @@ async def generate_style_coach_hint(
             "что нарисовать, что исправить, какой тул/стикер/угол выбрать) + 2–3 коротких живых варианта реплики в голосе Славика, опираясь ТОЛЬКО на "
             "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
             if (consult_request or "").strip()
-            else BRIEF if voice17 else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+            else ADULT_BRIEF if adult_voice else BRIEF if voice17 else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
         )
     )
     if llm is None or not hasattr(llm, "chat_complete"):

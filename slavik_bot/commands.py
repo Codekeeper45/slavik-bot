@@ -1653,7 +1653,7 @@ class CommandHandler:
             if not is_owner:
                 await reply_html("Голос Славика переключает только Embro")
                 return True
-            from .voice_lab import PROFILES, voice_profile
+            from .voice_lab import PROFILES, generation_profile, voice_profile
             words = [a.lower() for a in args]
             here = any(w in ("здесь", "тут", "here") for w in words)
             alias = {"new": "new", "новый": "new", "dec8": "dec8", "декабрь": "dec8", "старый": "dec8"}
@@ -1670,10 +1670,12 @@ class CommandHandler:
             elif want in PROFILES:
                 await self.db.set_setting(f"voice_profile_{chat_id}" if here else "voice_profile", want)
             elif words:
-                await reply_html("Так: <code>/слречь новый</code> · <code>/слречь декабрь</code> · <code>v17</code> / <code>v17_glm54</code> / <code>v17_duet</code> · добавь <code>здесь</code> только для этого чата · <code>/слречь сброс здесь</code> · <code>/слречь опыт вкл|выкл</code>")
+                await reply_html("Так: <code>/слречь новый</code> · <code>/слречь декабрь</code> · <code>v17</code> / <code>v17_glm54</code> / <code>v17_duet</code> · только в группах 18+ <code>v18</code> / <code>v18_glm54</code> / <code>v18_duet</code> · добавь <code>здесь</code> только для этого чата · <code>/слречь сброс здесь</code> · <code>/слречь опыт вкл|выкл</code>")
                 return True
             glob = str(await self.db.get_setting("voice_profile", "dec8") or "dec8")
-            eff = await voice_profile(self.db, chat_id)
+            _speech_chat = await self.db.get_chat(chat_id) or {}
+            eff = generation_profile(await voice_profile(self.db, chat_id), chat_id=chat_id,
+                                     allow_nsfw=bool(_speech_chat.get("allow_nsfw")))
             exp_on = str(await self.db.get_setting("voice_wins_enabled", "0") or "0") == "1"
             await reply_html(
                 f"Манера речи везде: <code>{esc_html(glob)}</code> · в этом чате сейчас: <code>{esc_html(eff)}</code>"

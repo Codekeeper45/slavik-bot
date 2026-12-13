@@ -4305,7 +4305,9 @@ class SlavikUserbot:
             await voice_lab.voice_profile(self.db, chat_id)
             if str(persona.get("id") or "slavik").startswith("slavik") else voice_lab.DEFAULT_PROFILE
         )
-        _vprof = voice_lab.generation_profile(_vprof)
+        _vprof = voice_lab.generation_profile(
+            _vprof, chat_id=chat_id, allow_nsfw=bool(chat.get("allow_nsfw", 0))
+        )
         from . import voice_v17
         candidate_voice = _vprof in voice_v17.PROFILES
         plus_voice = _vprof == "dec8_plus" or candidate_voice
@@ -4624,10 +4626,9 @@ class SlavikUserbot:
                                    "model": voice_lab.DIRECTOR_MODEL, "intensity": "voice_new"}
             elif _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
-                    _sc_mdl = (
-                        str(chat.get("style_coach_model_override") or "").strip()
-                        or (voice_v17.STRONG if _vprof == "v17_glm54" else "")
-                        or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
+                    _sc_mdl = voice_v17.coach_model(
+                        _vprof, chat,
+                        str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
                         or DEFAULT_STYLE_COACH_MODEL
                     )
                     _sc_int = (
@@ -4697,6 +4698,7 @@ class SlavikUserbot:
                         custom_prompt=_sc_prm,
                         plus=plus_voice,
                         voice17=candidate_voice,
+                        adult_voice=_vprof in voice_v17.ADULT,
                         trigger_kind=trigger_kind,
                         allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                         allow_reactions=bool(chat.get("allow_reactions", 1)),
@@ -4879,6 +4881,7 @@ class SlavikUserbot:
         )
 
         tctx = ToolContext(
+            speech_profile=_vprof,
             client=self.client,
             db=self.db,
             llm=self.llm,

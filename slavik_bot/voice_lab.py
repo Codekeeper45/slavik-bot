@@ -18,13 +18,15 @@ from typing import Any, Optional, Sequence
 
 log = logging.getLogger("slavik.voice_lab")
 
-from .voice_v17 import PROFILES as V17_PROFILES
+from .voice_v17 import ADULT, PROFILES as V17_PROFILES
 
 PROFILES = ("dec8", "new", "v14", *V17_PROFILES)
 
 
-def generation_profile(setting: str) -> str:
+def generation_profile(setting: str, *, chat_id: int = 0, allow_nsfw: bool = False) -> str:
     """Keep /слречь новый as the current voice. v14 remains a rollback setting."""
+    if setting in ADULT and not (chat_id < 0 and allow_nsfw):
+        return "dec8_plus"
     if setting in V17_PROFILES:
         return setting
     return {"new": "dec8_plus", "v14": "new"}.get(setting, "dec8")

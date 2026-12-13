@@ -46,7 +46,9 @@ summary{cursor:pointer;padding:8px 0}#tags{display:flex;gap:6px;flex-wrap:wrap}
 </main>
 <script>
 const data=__PAYLOAD__;
-const names={A:'Декабрьский профиль v16',B:'Новая подача · Flash',C:'Новая подача · GLM 5.4',D:'Соавтор · Flash',none:'Все мимо'};
+const adult=data.variants.D==='v18_duet', shared=adult?'C':'B';
+if(adult) document.querySelector('header strong').textContent='Славик / 18+';
+const names=adult?{A:'Декабрьский профиль v16',B:'Взрослый · Flash',C:'Взрослый · GLM 5.4',D:'Соавтор · GLM 5.4',none:'Все мимо'}:{A:'Декабрьский профиль v16',B:'Новая подача · Flash',C:'Новая подача · GLM 5.4',D:'Соавтор · Flash',none:'Все мимо'};
 const $=id=>document.getElementById(id),storeKey='slavik17_'+data.stamp;
 let saved={},rows=data.rows,i=0,open=false;
 function warn(){ $('hint').textContent='Сохранение в этом браузере недоступно. Скачай выбор перед закрытием.' }
@@ -97,7 +99,8 @@ function paint(){
   $('prev').disabled=i===0;$('next').disabled=i===rows.length-1;
   $('none').setAttribute('aria-pressed',String(current?.choice==='none'));
   $('tags').replaceChildren();
-  for(const label of ['Естественность','Оригинальность','Попадание в момент','Хлёсткость','Память','Пересказ','Канцелярит','Факты','Характер']){
+  const moreTags=adult?['Смелость','Неожиданность','Краткость','Подхватил шутку','Лишняя пошлость','Не к месту']:[];
+  for(const label of [...moreTags,'Естественность','Оригинальность','Попадание в момент','Хлёсткость','Память','Пересказ','Канцелярит','Факты','Характер']){
     const b=button(label,()=>{const a=current.reasons;a.includes(label)?a.splice(a.indexOf(label),1):a.push(label);persist();paint()},!!current?.reasons.includes(label));
     b.disabled=!current;$('tags').append(b)
   }
@@ -112,8 +115,8 @@ function paint(){
     const answers=Object.fromEntries(r.answers);
     for(const key of ['A','B','C']){
       const note=r.notes[key];if(!note)continue;
-      add((key==='B'?'Общий совет Flash для двух вариантов':'Совет GLM · '+names[key])+' · '+note.ms+' мс',note.hint);
-      for(const k of key==='B'?['B','D']:[key]) add(names[k]+' · Terra · '+r.timing[k]+' мс',answers[k])
+      add((key===shared?'Общий совет '+(adult?'GLM 5.4':'Flash')+' для двух вариантов':'Совет GLM · '+names[key])+' · '+note.ms+' мс',note.hint);
+      for(const k of key===shared?[shared,'D']:[key]) add(names[k]+' · Terra · '+r.timing[k]+' мс',answers[k])
     }
   }
   $('total').textContent=open?Object.entries(names).map(([k,v])=>v+' · '+data.rows.filter(x=>votes[x.id]?.choice===k).length).join('\n'):'';
@@ -128,7 +131,7 @@ $('none').onclick=()=>pick('none');
 $('first').onclick=()=>go(rows.findIndex(r=>!votes[r.id]));
 $('reveal').onclick=()=>{open=!open;paint()};
 $('save').onclick=()=>{
-  const a=document.createElement('a');a.download='slavik17-choice.json';
+  const a=document.createElement('a');a.download=adult?'slavik18-choice.json':'slavik17-choice.json';
   a.href=URL.createObjectURL(new Blob([JSON.stringify({run:data.stamp,votes},null,2)],{type:'application/json'}));
   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500)
 };

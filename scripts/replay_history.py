@@ -108,6 +108,7 @@ def network(settings, calls, voice=None):
             data = json.loads(request.content)
             if data.get("tools") and "voice_examples_sent" not in voice:
                 messages = json.dumps(data["messages"], ensure_ascii=False)
+                voice["adult18"] = "### ЮМОР ВО ВЗРОСЛОМ ЧАТЕ" in messages
                 voice["speech17"] = "### ЖИВАЯ РЕЧЬ" in messages
                 voice["coauthor17"] = "### Идея соавтора" in messages
                 voice["duet17"] = "Удачную строку можешь оставить дословно" in messages
@@ -242,9 +243,13 @@ async def run(settings, args):
                 with sqlite3.connect(path) as db:
                     cut_history(db, case)
                     if args.profile:
+                        from slavik_bot.voice_lab import generation_profile
                         profile = args.profile
                         db.execute("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES (?,?,?)",
                                    (f"voice_profile_{case['chat_id']}", {"new":"v14", "dec8_plus":"new"}.get(profile, profile), case["origin_ts"]))
+                        if profile.startswith("v18"):
+                            nsfw = db.execute("SELECT allow_nsfw FROM chats WHERE chat_id=?", (case["chat_id"],)).fetchone()
+                            profile = generation_profile(profile, chat_id=case["chat_id"], allow_nsfw=bool(nsfw and nsfw[0]))
                         db.commit()
                 db.close()
                 set_clock(case["origin_ts"])
@@ -319,7 +324,7 @@ if __name__ == "__main__":
     ap.add_argument("--start", default="2026-12-10")
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
-    ap.add_argument("--profile", choices=("dec8","dec8_plus","v17","v17_glm54","v17_duet"))
+    ap.add_argument("--profile", choices=("dec8","dec8_plus","v17","v17_glm54","v17_duet","v18","v18_glm54","v18_duet"))
     ap.add_argument("--chain", action="store_true")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()

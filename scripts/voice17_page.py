@@ -60,7 +60,13 @@ def build(directory, out, *, originals=None):
         if i < len(a)
     ]
     payload = json.dumps(
-        {"stamp": run["stamp"], "target": run["n"], "rows": ordered, "carry": carry},
+        {
+            "stamp": run["stamp"],
+            "variants": run["variants"],
+            "target": run["n"],
+            "rows": ordered,
+            "carry": carry,
+        },
         ensure_ascii=False,
     )
     page = (

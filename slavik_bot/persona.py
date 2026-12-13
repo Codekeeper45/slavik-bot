@@ -408,8 +408,11 @@ def build_static_system_prompt(
         sys_core = f"{deep}\n\n### ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ В ЭТОМ ЧАТЕ\n{raw_sp}"
     else:
         sys_core = raw_sp
-    from .voice_v17 import PROFILES, SPEECH
-    if voice_profile in PROFILES:
+    from .voice_v17 import ADULT, ADULT_SPEECH, PROFILES, SPEECH
+    if voice_profile in ADULT:
+        if chat.get("allow_nsfw") and int(chat.get("chat_id") or 0) < 0:
+            sys_core += "\n\n" + SPEECH + "\n" + ADULT_SPEECH
+    elif voice_profile in PROFILES:
         sys_core += "\n\n" + SPEECH
     parts = [sys_core, AUTONOMOUS_SKILLS_RULES.rstrip(), QUOTE_STYLE_RULES.rstrip(), UNTRUSTED_DATA_RULES.rstrip()]
     if chat.get("custom_note"):
