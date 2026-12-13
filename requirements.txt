@@ -1,0 +1,15 @@
+Telethon>=1.46
+aiosqlite>=0.22
+edge-tts>=7.4
+fastapi>=0.165
+httpx>=0.29
+numpy>=2.5
+pillow>=13.0
+pydantic>=2.14
+pypdf>=7.2
+python-dotenv>=1.2
+uvicorn>=0.55
+youtube-transcript-api>=1.2
+yt-dlp>=2026.11.23
+pytest
+pytest-asyncio
