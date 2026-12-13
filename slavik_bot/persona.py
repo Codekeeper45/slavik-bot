@@ -465,9 +465,9 @@ def format_relationship_vector(
         elif t <= -3:
             bits.append(f"держишь дистанцию ({t})")
     if f >= 6:
-        bits.append(f"бывали острые стычки (трение {f}/10)")
+        bits.append(f"высокое трение ({f}/10 — отвечаешь холодно и жёстко)")
     elif f >= 3:
-        bits.append(f"бывали споры (трение {f}/10)")
+        bits.append(f"лёгкое трение ({f}/10 — на подколы отвечаешь остро)")
     return ", ".join(bits)
 
 
