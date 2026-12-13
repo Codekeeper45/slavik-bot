@@ -238,8 +238,7 @@ async def run(settings, args):
                 with sqlite3.connect(path) as db:
                     cut_history(db, case)
                     if args.profile:
-                        case["angle_only"] = args.profile == "angle"
-                        profile = "dec8_plus" if case["angle_only"] else args.profile
+                        profile = args.profile
                         db.execute("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES (?,?,?)",
                                    (f"voice_profile_{case['chat_id']}", {"new":"v14", "dec8_plus":"new"}.get(profile, profile), case["origin_ts"]))
                         db.commit()
@@ -316,7 +315,7 @@ if __name__ == "__main__":
     ap.add_argument("--start", default="2026-12-10")
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
-    ap.add_argument("--profile", choices=("new","dec8","dec8_plus","angle"))
+    ap.add_argument("--profile", choices=("dec8","dec8_plus"))
     ap.add_argument("--chain", action="store_true")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()

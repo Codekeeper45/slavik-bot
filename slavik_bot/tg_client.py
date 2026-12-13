@@ -4280,8 +4280,6 @@ class SlavikUserbot:
         )
         _vprof = voice_lab.generation_profile(_vprof)
         plus_voice = _vprof == "dec8_plus"
-        if plus_voice:
-            golden_replies = []
         if getattr(self, "_historical_shadow", False):
             self._historical_voice = {"profile": _vprof}
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers, voice_profile=_vprof)
@@ -4606,8 +4604,6 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
-            from .personality_facets import normalize_facet_list
-            _pinned_facets = normalize_facet_list(chat.get("persona_facets") or "") if _is_slavik_persona else []
             _sc_mode = str(await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE) or DEFAULT_STYLE_COACH_MODE).strip().lower()
             _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
             _tgt_has_media = bool(tgt_for_recall and (tgt_for_recall.get("media_type") or tgt_for_recall.get("media_desc")))
@@ -4635,10 +4631,6 @@ class SlavikUserbot:
                 style_coach_block = _voice.get("block") or ""
                 style_coach_res = {"ok": bool(style_coach_block), "hint": style_coach_block, "latency_ms": int(_voice.get("ms") or 0),
                                    "model": voice_lab.DIRECTOR_MODEL, "intensity": "voice_new"}
-                if _pinned_facets:
-                    style_coach_block = "\n\n".join(x for x in (style_coach_block, format_style_coach_tail_block(
-                        "", pinned_facets=_pinned_facets, allow_nsfw=bool(chat.get("allow_nsfw", 0))
-                    )) if x)
             elif _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
                     _sc_mdl = (
@@ -4678,7 +4670,7 @@ class SlavikUserbot:
                         daily_vibe=str((dl or {}).get("vibe") or ""),
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
-                        recent_bot_replies=None if plus_voice else _bot_reps_f[-8:],
+                        recent_bot_replies=_bot_reps_f[-8:],
                         summary_row=summary_row,
                         matched_lore=lore_hits,
                         enrichment_bundle=enrichment_bundle,
@@ -4695,8 +4687,6 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         include_profiles=False,
                     )
-                    if plus_voice and not _sc_prm:
-                        _sc_prm = voice_lab.plus_coach_prompt(ideas=not getattr(self, "_shadow_angle_only", False))
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
                         chat_id=chat_id,
@@ -4720,18 +4710,12 @@ class SlavikUserbot:
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
                         if getattr(self, "_historical_shadow", False):
-                            self._historical_voice.update(director_ok=bool(_sc_out.get("ok")), abstained=bool(_sc_out.get("abstained")))
+                            self._historical_voice.update(director_ok=bool(_sc_out.get("ok")))
                         if style_coach_res.get("ok") and style_coach_res.get("hint"):
                             _sc_hint_txt = str(style_coach_res["hint"])
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                            style_coach_block = format_style_coach_tail_block(
-                                _sc_hint_txt,
-                                intensity=_sc_eff_int,
-                                plus=plus_voice,
-                                pinned_facets=_pinned_facets,
-                                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                            )
-                            style_coach_echo = "" if plus_voice else format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                            style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
                         emit_event(
                             "style_coach",
                             chat_id=chat_id,
@@ -4744,10 +4728,9 @@ class SlavikUserbot:
                             data={
                                 "model": style_coach_res.get("model") or "",
                                 "intensity": style_coach_res.get("intensity") or "",
-                                "facets": _pinned_facets,
                                 "error": style_coach_res.get("error") or "",
                                 "context_chars": len(_sc_extra_ctx),
-                                "profile": _vprof, "abstained": bool(style_coach_res.get("abstained")),
+                                "profile": _vprof,
                                 "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                             },
                         )
@@ -4766,10 +4749,6 @@ class SlavikUserbot:
                         echo_info=False,
                         data={"error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}"},
                     )
-            if _pinned_facets and not style_coach_block:
-                style_coach_block = format_style_coach_tail_block(
-                    "", pinned_facets=_pinned_facets, allow_nsfw=bool(chat.get("allow_nsfw", 0))
-                )
         except asyncio.CancelledError:
             raise
         except Exception as m3_e:
