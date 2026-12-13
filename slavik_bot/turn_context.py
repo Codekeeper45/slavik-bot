@@ -176,7 +176,7 @@ async def audit_receipts(client, chat_id, ids, target):
     return evidence
 
 
-def recall_brief(result):
+def recall_brief(result, *, now=None):
     """Expose only memory refs visible to Terra. Keep the origin and avoid duplicate promises."""
     import time
 
@@ -193,7 +193,7 @@ def recall_brief(result):
         if ref not in visible:
             continue
         origin = item.get("provenance") or "воспоминание"
-        age = max(0, int((time.time() - item["authored_at"]) / 86400))
+        age = max(0, int(((time.time() if now is None else now) - item["authored_at"]) / 86400))
         source = " · другой чат" if item.get("is_federated") else ""
         lines.append(f"[{ref} · {origin} · {age} д. назад{source}] {item['statement'][:140]}")
     return "\n".join(lines)[:900]

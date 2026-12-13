@@ -4306,7 +4306,10 @@ class SlavikUserbot:
             if str(persona.get("id") or "slavik").startswith("slavik") else voice_lab.DEFAULT_PROFILE
         )
         _vprof = voice_lab.generation_profile(_vprof)
-        plus_voice = _vprof == "dec8_plus"
+        from . import voice_v17
+        candidate_voice = _vprof in voice_v17.PROFILES
+        plus_voice = _vprof == "dec8_plus" or candidate_voice
+        voice_sources = []
         if getattr(self, "_historical_shadow", False):
             self._historical_voice = {"profile": _vprof}
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers, voice_profile=_vprof)
@@ -4599,6 +4602,13 @@ class SlavikUserbot:
             )
             from .turn_context import recall_brief
             shared_recall = recall_brief(s1_res)
+            origin_note = ""
+            if candidate_voice and shared_recall:
+                origin_note, voice_sources = await voice_v17.origins(
+                    self.db, s1_res, chat_id, msg_id, time.time()
+                )
+                if origin_note:
+                    dyn_ctx += "\n\nИсточники воспоминаний\n" + origin_note
             if _vprof == "new" and trigger_kind != "bot_callback_prompt":
                 # Stage B voice: director note + kind of moment + what already worked (instead of the StyleCoach brief)
                 _voice = await self._voice_new_turn(
@@ -4616,6 +4626,7 @@ class SlavikUserbot:
                 try:
                     _sc_mdl = (
                         str(chat.get("style_coach_model_override") or "").strip()
+                        or (voice_v17.STRONG if _vprof == "v17_glm54" else "")
                         or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
                         or DEFAULT_STYLE_COACH_MODEL
                     )
@@ -4670,6 +4681,8 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         include_profiles=False,
                     )
+                    if origin_note:
+                        _sc_extra_ctx = origin_note + "\n" + _sc_extra_ctx
                     if visual_note:
                         _sc_extra_ctx = visual_note + "\n" + _sc_extra_ctx
                     _sc_out = await generate_style_coach_hint(
@@ -4683,6 +4696,7 @@ class SlavikUserbot:
                         intensity=_sc_int,
                         custom_prompt=_sc_prm,
                         plus=plus_voice,
+                        voice17=candidate_voice,
                         trigger_kind=trigger_kind,
                         allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                         allow_reactions=bool(chat.get("allow_reactions", 1)),
@@ -4699,8 +4713,11 @@ class SlavikUserbot:
                         if style_coach_res.get("ok") and style_coach_res.get("hint"):
                             _sc_hint_txt = str(style_coach_res["hint"])
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                            style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
-                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                            if candidate_voice:
+                                style_coach_block = voice_v17.tail(_sc_hint_txt, _vprof)
+                            else:
+                                style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                                style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
                         emit_event(
                             "style_coach",
                             chat_id=chat_id,
@@ -4769,7 +4786,7 @@ class SlavikUserbot:
         flight.record("context", dict(tail=sorted(assembled.tail_ids),
                 candidates=[m.get("msg_id") for m in recent], prefix=assembled.prefix_hash,
                 dynamic=assembled.dynamic_hash, memory=list(getattr(s1_res,"shown_refs",()) or ()),
-                coach=style_coach_block), sources=[m.get("msg_id") for m in recent])
+                coach=style_coach_block, voice_profile=_vprof), sources=[m.get("msg_id") for m in recent] + voice_sources)
         series_rows: list[dict[str, Any]] = []
         if trigger_kind in ("direct", "context_ai") and not str(trigger_reason or "").startswith("shadow_bench:"):
             try:

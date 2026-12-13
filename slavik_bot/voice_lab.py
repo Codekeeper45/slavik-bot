@@ -18,11 +18,15 @@ from typing import Any, Optional, Sequence
 
 log = logging.getLogger("slavik.voice_lab")
 
-PROFILES = ("dec8", "new", "v14")
+from .voice_v17 import PROFILES as V17_PROFILES
+
+PROFILES = ("dec8", "new", "v14", *V17_PROFILES)
 
 
 def generation_profile(setting: str) -> str:
     """Keep /слречь новый as the current voice. v14 remains a rollback setting."""
+    if setting in V17_PROFILES:
+        return setting
     return {"new": "dec8_plus", "v14": "new"}.get(setting, "dec8")
 
 DEFAULT_PROFILE = "dec8"

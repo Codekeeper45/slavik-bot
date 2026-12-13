@@ -14,12 +14,18 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T12:13:33.921Z
+    at: 2026-12-13T12:48:04.772Z
 sources:
   - id: openwiki-source-d0259806d7934bf10ae6ea3e
     resource: repo://scripts/run_omni_polygon.py
   - id: openwiki-source-2f38195307cd9aaac1f44bd6
     resource: repo://scripts/run_slavik_exam.py
+  - id: openwiki-source-29f926cdff542b89004d8a23
+    resource: repo://scripts/voice_exam.py
+  - id: openwiki-source-57cd27d69a4cf65f9f49674f
+    resource: repo://scripts/voice17_page.py
+  - id: openwiki-source-07786b2e353a0d7bd7c65c9d
+    resource: repo://scripts/voice17_run.py
   - id: openwiki-source-483f588e5f424fc9865733e2
     resource: repo://slavik_bot/benchmark_suite.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
@@ -56,7 +62,7 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-59dba44789b6244b32f4392a
     resource: repo://slavik_bot/time_parser.py
-generated: { by: "codex", at: "2026-12-13T12:13:33.921Z" }
+generated: { by: "codex", at: "2026-12-13T12:48:04.772Z" }
 ---
 
 # Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик
@@ -64,6 +70,14 @@ generated: { by: "codex", at: "2026-12-13T12:13:33.921Z" }
 > **Аналогия:** бортовой самописец с разложением каждого полёта по 6 фазам времени, счётчиком топлива (₽/$), детектором «холостых кругов» (лишних небатченных вызовов), испытательным полигоном на **252** кейса (включая архив Тостера и мешапы `mashup_exam` / `scripts/mashup_bench.py`, с автоматической инспекцией сгенерированных картинок/документов/войсов) и главным ИИ-Экзаменатором (Antigravity), задающим честный потолок оценки.
 
 ---
+
+## Слепой экзамен v17
+
+1. `scripts/voice17_run.py collect` читает SQLite в режиме только чтения. В приватном файле `--groups` каждая строка содержит имя подборки без пробелов и номера ходов. Передаются пути `--db` и `--scenes`. История ограничена текущей темой и временем сообщения. Если в журнале есть более поздняя правка, берётся текст до неё.
+2. `scripts/voice17_run.py run --scenes SCENES --out RESULTS --resume` сравнивает четыре варианта на одинаковых репликах. Два кандидата используют один совет Flash. GLM и Terra работают без резервных маршрутов. При ограничении провайдера прогон делает паузу, готовые ответы сохраняются. Это сравнение текста без вызовов инструментов. Полный обработчик проверяется отдельно в изолированной копии через `scripts/replay_history.py`.
+3. На машине владельца `scripts/voice_exam.py blind17 --directory RESULTS --out PRIVATE.html` показывает только полные четвёрки. Необязательный `--originals` принимает JSON с исходными репликами по номерам ходов. После раскрытия доступны советы и времена. Страница хранит выбор локально и выгружает его в JSON. Файлы содержат переписку, их нельзя публиковать.
+
+Результат экзамена не меняет профиль автоматически. Краткость и задержка измеряются отдельно от оценки юмора.
 
 ## Сцена и ручное ревью в v16
 

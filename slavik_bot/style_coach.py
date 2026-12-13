@@ -415,6 +415,8 @@ async def generate_style_coach_hint(
     extra_context: str = "",
     timeout: float = 12.0,
     consult_request: str = "",
+    voice17: bool = False,
+    at: float | None = None,
 ) -> dict[str, Any]:
     """Run the fast fail-open hidden style-director model and return a compact style brief.
 
@@ -432,14 +434,17 @@ async def generate_style_coach_hint(
     sys_base = (custom_prompt or "").strip()[:4000] or DEFAULT_STYLE_COACH_PROMPT
     if plus and not custom_prompt.strip():
         sys_base = sys_base.replace("обязательно сверься с блоком «НЕДАВНИЕ РЕПЛИКИ СЛАВИКА»", "сверься со своими репликами в диалоге")
+    from .voice_v17 import DIRECTOR, SPEECH, BRIEF
+    if voice17:
+        sys_base = ((custom_prompt or "").strip()[:4000] or DIRECTOR) + "\n" + SPEECH
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
-    now_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M UTC+5")
+    now_str = (datetime.now(TZ_LOCAL) if at is None else datetime.fromtimestamp(at, TZ_LOCAL)).strftime("%Y-%m-%d %H:%M UTC+5")
     sys_msg = (
         f"{sys_base}\n\n"
         f"Сейчас {now_str}. Активный градус режиссуры ({lvl}): {lvl_desc}\n"
         "Опорные принципы:\n"
         f"{COACH_PRINCIPLES}"
-        + (PLUS_COACH_PRINCIPLES if plus else "")
+        + (PLUS_COACH_PRINCIPLES if plus and not voice17 else "")
     )
     from .prompt_assembler import _safe_display_name
 
@@ -461,12 +466,14 @@ async def generate_style_coach_hint(
             "что нарисовать, что исправить, какой тул/стикер/угол выбрать) + 2–3 коротких живых варианта реплики в голосе Славика, опираясь ТОЛЬКО на "
             "переданные факты; каждый 1–2 короткие фразы. Без «я зря», «сорян», «А, точно», без ассистентских штампов."
             if (consult_request or "").strip()
-            else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
+            else BRIEF if voice17 else "Короткая острая режиссура (угол + тон + 2 коротких захода в голосе Славика, без воды и выдумки фактов):"
         )
     )
     if llm is None or not hasattr(llm, "chat_complete"):
         return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
     eff_timeout = max(1.5, float(timeout))
+    # GLM-5.4 rejects "none". Dropping that field leaves too little output after thinking.
+    strong = voice17 and mdl == "opencode-go/glm-5.4"
     try:
         res = await asyncio.wait_for(
             llm.chat_complete(
@@ -477,8 +484,8 @@ async def generate_style_coach_hint(
                 model=mdl,
                 tools=None,
                 temperature=0.95,
-                reasoning_effort="none",
-                max_tokens=700,
+                reasoning_effort="low" if strong else "none",
+                max_tokens=2200 if strong else 700,
                 session_key=f"style_coach_{chat_id}",
                 allow_fallback=False,
                 allow_empty=True,

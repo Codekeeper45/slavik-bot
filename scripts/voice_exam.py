@@ -1,5 +1,6 @@
 """Voice exam (stage B, AGENTS.md: no voice change without it): the same real scenes, three voices, a blind choice.
 
+  blind17  — four matched voices. Use --directory RESULTS --out PRIVATE.html on the laptop.
   compare  — real v15 shadow replay results, grouped by case and generation profile.
   collect  — on the server, read-only: real scenes from the chat DB, with the kind of moment from Decision-1
              (all kinds: business, trouble, praise, a jab, banter), plus scenes from an extra JSON file.
@@ -308,7 +309,15 @@ def main() -> None:
     comp = sub.add_parser("compare")
     comp.add_argument("--directory", required=True)
     comp.add_argument("--out", required=True)
+    blind = sub.add_parser("blind17")
+    blind.add_argument("--directory", required=True)
+    blind.add_argument("--out", required=True)
+    blind.add_argument("--originals", help="Private JSON map of trace ID to original group reply for reveal")
     args = ap.parse_args()
+    if args.cmd == "blind17":
+        from scripts.voice17_page import build
+        build(args.directory, args.out, originals=args.originals)
+        return
     if args.cmd == "compare":
         return compare_replays(args)
     if args.cmd == "collect":

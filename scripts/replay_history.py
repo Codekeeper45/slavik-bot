@@ -81,7 +81,7 @@ def network(settings, calls, voice=None):
             "gpt-6.1-terra",
             "gpt-6-luna",
         },
-        settings.opencode_go_base_url + "/chat/completions": {"glm-5.3-flash"},
+        settings.opencode_go_base_url + "/chat/completions": {"glm-5.3-flash", "glm-5.4"},
         EMBEDDINGS_BASE_URL + "/embeddings": {"gemini-embedding-2"},
         SYSTEMONE_BASE_URL + "/systemone": {"gemini-decision-1", "gpt-6-luna-decision"},
     }
@@ -108,6 +108,10 @@ def network(settings, calls, voice=None):
             data = json.loads(request.content)
             if data.get("tools") and "voice_examples_sent" not in voice:
                 messages = json.dumps(data["messages"], ensure_ascii=False)
+                voice["speech17"] = "### ЖИВАЯ РЕЧЬ" in messages
+                voice["coauthor17"] = "### Идея соавтора" in messages
+                voice["duet17"] = "Удачную строку можешь оставить дословно" in messages
+                voice["origin17"] = "Источники воспоминаний" in messages
                 voice["voice_examples_sent"] = "### ТАК У ТЕБЯ УЖЕ ЗАХОДИЛО" in messages
         item = [model, "network"]
         calls.append(item)
@@ -315,7 +319,7 @@ if __name__ == "__main__":
     ap.add_argument("--start", default="2026-12-10")
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
-    ap.add_argument("--profile", choices=("dec8","dec8_plus"))
+    ap.add_argument("--profile", choices=("dec8","dec8_plus","v17","v17_glm54","v17_duet"))
     ap.add_argument("--chain", action="store_true")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()

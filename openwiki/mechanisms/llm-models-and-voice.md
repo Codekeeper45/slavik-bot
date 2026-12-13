@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "LLM-роутинг, Decision-1, голос Славика и StyleCoach (v13)"
-description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy + providers_health.py, OpenRouter), Decision-1 с wall-clock бюджетом и 429-фоллбэком (v13), голосовой слой Славика с сохранённой дерзостью и честным «не помню», StyleCoach в режиме editor (до 260 симв., без готовых фраз, анти-повтор идей), video_director (gpt-6.2-sol), видео-зрение и Fish Audio TTS/STT."
+title: "Маршрутизация моделей и голос Славика"
+description: "Маршруты LLMClient, Decision-1, StyleCoach, экспериментальные профили v17, зрение и синтез речи."
 tags:
   - llm
   - decision-1
@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-09T19:10:42.090Z
+    at: 2026-12-13T12:48:04.772Z
 sources:
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
@@ -34,7 +34,11 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
-generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
+  - id: openwiki-source-67848d5679d2d1c0587f8e97
+    resource: repo://slavik_bot/voice_lab.py
+  - id: openwiki-source-f21c2c8e993f7fa62125a281
+    resource: repo://slavik_bot/voice_v17.py
+generated: { by: "codex", at: "2026-12-13T12:48:04.772Z" }
 ---
 
 # LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
@@ -86,7 +90,7 @@ flowchart LR
 | Вспомогательные задачи и Vision | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy / Google GenAI (`gemini-2.5-flash` → `2.5-flash-lite` → `3-flash-preview`, с кэшем `_gemini_dead_km` для 404 «new users» ключей) | Для Vision: `vision_model → default_aux_model → default_chat_model → FALLBACK_VISION_MODELS` |
 | Субагент-режиссёр монтажа (`v11.7–v11.9`) | `run_video_director()` (`video_director.py#L236-L495`) | `gpt-6.2-sol` (`Settings.default_video_director_model` в `config.py#L64`, `effort="medium"`) | Local CliProxy (`video_director_model` live-редактируется в веб-панели) | Автономный цикл до 18 раундов (`DIRECTOR_WALL_BUDGET_SEC=420s`, резерв на запасную сборку `60s`, nudge к рендеру за `100s` до дедлайна, чистый выход при `rem<=30s` после успешного `send_video`) + обязательный QA глазами (сверка табличек говорящего под хвостом облака!) и ушами (`inspect_video` / `verify_mashup`) |
 | Нативное видео-зрение (`v11.4–v11.6`) | `video_describe()` (`llm.py#L1425-L1660`) | `openrouter/stealth/tinsel-alpha` (`$0/$0` в `pricing.py`) | OpenRouter (`OPENROUTER_BASE_URL`, `video_url` base64 MP4/MOV, `max_tokens=64000`) + параллельный STT с таймкодами (`timestamps=True`, `timeout=25s`) | Авто-конвертация WebM/MKV/крупных клипов в компактный MP4 (`<=12 МБ`) через `_prepare_video_for_tinsel()` (аудио-файлы без `vcodec` пропускают видео-подготовку без ошибки `rc=234`); при ошибке OpenRouter — автоматический fallback на 8-кадровый контакт-лист с таймкодами + `vision_describe()` |
-| Режиссёр стиля (`StyleCoach`, `v13`) | `generate_style_coach_hint()` (`style_coach.py#L414`) | `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`), режим по умолчанию `editor` (`DEFAULT_STYLE_COACH_MODE = "editor"`, `max_tokens=240`) | OpenCode Go / CliProxy (fail-open, без pre-written фраз и без пост-тулового эха; режимы `editor` / `full` / `consult_only`) | При сбое/таймауте возвращает `ok=False`, не задерживая основной ход; `should_skip_style_coach_trivial()` выведен с горячего пути по Ст. 2 Конституции |
+| Режиссёр стиля | `generate_style_coach_hint()` | По умолчанию GLM-5.3-Flash | OpenCode Go | Режимы `full` и `consult_only` |
 | Быстрый классификатор и скоринг чанков (`v13`) | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L651`, `#L836`) | `gemini-decision-1` | OpenCode Go SystemOne с общим wall-clock бюджетом и `asyncio.wait_for` на кандидата + внешним таймаутом `9.2s` в `tg_client.py` | При HTTP `429` на основном кандидате пробует `gpt-6-luna-decision` вместо немедленного `break`; короткий `180s` cooldown ставится только если все кандидаты вернули `429`; в `score_chat_chunks` — LLM JSON-ранжировщик `_score_batch_llm_fallback` |
 | Модерация веб/песочница-медиа (fail-closed) | `check_image_safety()` (`llm.py#L1255`) | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) + 10-мин cooldown при `429` | При `429` OpenCode Go пропускает `opencode-go/*` → CliProxy Vision (`gpt-6.1-terra` и резервы) → прямой Google GenAI Vision → при полном отказе `safe=False` (`fail_closed`) |
 | Семантические эмбеддинги | `embed_texts()` (`llm.py#L539`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
@@ -118,10 +122,18 @@ flowchart LR
 - При получении HTTP `429` на `gemini-decision-1` цикл сначала пробует резервного кандидата `gpt-6-luna-decision`, и только если все кандидаты вернули `429`, включает укороченный `180s` cooldown через `DecisionProviderCooldownError(RuntimeError)` (`llm.py#L101-L102`), отделяя недоступность провайдера (`decision="provider_cooldown"`) от осмысленной тишины (`decision="skip"`).
 - `score_chat_chunks()` (`llm.py#L836-L950`) параллельно оценивает батчи истории и при отказе SystemOne переключается на не-Google LLM JSON-ранжировщик.
 
-### 4. Редактор стиля `StyleCoach` в режиме `editor` и анти-повтор идей (`v13`, `slavik_bot/style_coach.py`)
-- Работает на `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`) и поддерживает три режима (`VALID_STYLE_COACH_MODES = ("editor", "full", "consult_only")`, по умолчанию **`editor`** — `style_coach.py#L35-L50`).
-- В режиме **`editor`** (`EDITOR_STYLE_COACH_PROMPT`, `max_tokens=240`, до `260` символов) коуч **не пишет готовых реплик-шаблонов** (исключая «ниточки кукловода», когда основная модель копировала заходы коуча), сохраняет острый дерзкий характер Славика в споре и стёбе, и ловит **концептуальный повтор идей/метафор** на 2+ хода вперёд (дополняя zero-LLM детекторы `detect_overused_bot_motifs()` и `detect_speech_cliche_repetition()` в `build_style_coach_context()`, где лимит `relationship_brief` расширен до `700` симв. и убран нажим «давно не было стикера»).
-- В `tg_client.py` с горячего пути убраны безусловное пост-туловое эхо коуча (которое толкало к натужному сарказму на технических ответах) и regex-пропуск `should_skip_style_coach_trivial()` (Статья 2 Конституции). Явный `style_consult` продолжает работать по инициативе самого Славика.
+### 4. Режиссура и соавторство
+
+Глобальная настройка `voice_profile=new` по-прежнему выбирает декабрьский профиль `dec8_plus`. Настройка чата приоритетнее глобальной. В режиме `full` Славик получает совет до ответа, в `consult_only` совет запрашивает сам.
+
+| Профиль | Подсказка | Выбор Terra |
+|---|---|---|
+| `new` | Декабрьская режиссура с двумя заходами | Своя формулировка |
+| `v17` | Наблюдение, возможная реплика и другая идея по ситуации | Своя формулировка |
+| `v17_glm54` | Тот же подход с GLM-5.4, если чат не задал другую модель | Своя формулировка |
+| `v17_duet` | Как в `v17` | Можно оставить удачную строку дословно |
+
+В экспериментальных профилях обе модели получают общие принципы живой речи. Они сами решают, когда уместен юмор. Текст не переписывается фильтром. Для GLM-5.4 в этих профилях задаются `low` и 2200 токенов с учётом рассуждений. При ошибке совета основной ход продолжается. Переключение владельцем только после [слепого сравнения](./observability-exams-and-ai-reviewer.md).
 
 ### 5. Политика безопасности изображений и Ст. 6 Конституции
 - **Для генерации артов (`ArtPipeline` / `generate_art`):** согласно Статье 6 Конституции (`AGENTS.md`), локальные текстовые и визуальные NSFW-фильтры сняты — решение принимает встроенный фильтр самой модели генерации.

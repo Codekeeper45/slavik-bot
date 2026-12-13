@@ -1657,6 +1657,7 @@ class CommandHandler:
             words = [a.lower() for a in args]
             here = any(w in ("здесь", "тут", "here") for w in words)
             alias = {"new": "new", "новый": "new", "dec8": "dec8", "декабрь": "dec8", "старый": "dec8"}
+            alias.update({profile: profile for profile in PROFILES})
             want = next((alias[w] for w in words if w in alias), "")
             if any(w in ("опыт", "experience") for w in words):
                 # the nightly review that keeps what landed (voice_wins); used only by the new speech
@@ -1669,7 +1670,7 @@ class CommandHandler:
             elif want in PROFILES:
                 await self.db.set_setting(f"voice_profile_{chat_id}" if here else "voice_profile", want)
             elif words:
-                await reply_html("Так: <code>/слречь новый</code> · <code>/слречь декабрь</code> · добавь <code>здесь</code> только для этого чата · <code>/слречь сброс здесь</code> · <code>/слречь опыт вкл|выкл</code>")
+                await reply_html("Так: <code>/слречь новый</code> · <code>/слречь декабрь</code> · <code>v17</code> / <code>v17_glm54</code> / <code>v17_duet</code> · добавь <code>здесь</code> только для этого чата · <code>/слречь сброс здесь</code> · <code>/слречь опыт вкл|выкл</code>")
                 return True
             glob = str(await self.db.get_setting("voice_profile", "dec8") or "dec8")
             eff = await voice_profile(self.db, chat_id)
