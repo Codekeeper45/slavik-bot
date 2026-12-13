@@ -71,7 +71,7 @@ async def collect(args: argparse.Namespace) -> None:
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for t in turns:
         rows = con.execute(
-            "SELECT * FROM messages WHERE chat_id = ? AND msg_id <= ? ORDER BY msg_id DESC LIMIT 13",
+            "SELECT * FROM messages WHERE chat_id = ?1 AND msg_id <= ?2 AND thread_id=(SELECT thread_id FROM messages WHERE chat_id=?1 AND msg_id=?2) ORDER BY msg_id DESC LIMIT 13",
             (t["chat_id"], t["trigger_msg_id"]),
         ).fetchall()[::-1]
         if not rows or int(rows[-1]["msg_id"]) != int(t["trigger_msg_id"]) or rows[-1]["is_bot"]:
@@ -131,6 +131,9 @@ async def run(args: argparse.Namespace) -> None:
     async def one(s: dict[str, Any]) -> dict[str, Any]:
         async with sem:
             view = f"Чат: {s['chat']}\n\nПереписка:\n" + "\n".join(s["history"]) + f"\n\nПоследнее сообщение, после которого твой ход:\n{s['trigger']}"
+            context = str(s.get("scene_context") or "")
+            if context:
+                view = context + "\n\n" + view
             state = "\n".join(s["history"][-10:]) + "\n[ПОСЛЕДНЕЕ СООБЩЕНИЕ] " + s["trigger"]
             coach_sys = sc.DEFAULT_STYLE_COACH_PROMPT + f"\n\nАктивный градус режиссуры (sharp): {sc.INTENSITY_DESCRIPTIONS['sharp']}\n" + principles
             coach_res, (kind, _), note = await asyncio.gather(
@@ -139,7 +142,7 @@ async def run(args: argparse.Namespace) -> None:
                                   session_key="voice_exam_coach", allow_fallback=False),
                 vl.classify_scene(llm, state, nsfw=bool(s.get("nsfw"))),
                 vl.director_note(llm, chat_title=s["chat"], nsfw=bool(s.get("nsfw")), history_lines=s["history"],
-                                 trigger_line=s["trigger"]),
+                                 trigger_line=s["trigger"], scene_context=context),
             )
             coach_block = sc.format_style_coach_tail_block(str(coach_res.get("content") or "")[:1200], intensity="sharp")
             drafts = kind in vl.DRAFT_SCENES

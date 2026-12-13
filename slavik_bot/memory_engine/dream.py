@@ -44,7 +44,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
  "domain_lore": [{"topic": "термин/продукт/тема чата", "aliases": "синоним1, синоним2, аббревиатура", "content": "чёткое инсайдерское знание для этого чата (1-2 фразы)", "src": [id]}],
  "self_evolution": [{"category": "view|habit|community_note|lesson|taste|pet_peeve|curiosity", "topic": "тема", "statement": "реальный сдвиг взгляда/вкуса/зацепки/интереса Славика (1 фраза)", "src": [id], "finding_id": 0}],
  "cleanup": {
-   "resolved_loops": [{"item_id": 1, "how": "чем закрылась", "src": [id]}],
+   "resolved_loops": [{"item_id": 1, "state": "open|in_progress|uncertain|resolved|cancelled|superseded", "how": "что изменилось, по чьим словам. При сомнении uncertain. Шутка, цитата и план не подтверждают исполнение", "src": [id]}],
    "duplicates": [{"keep": 1, "drop": [2], "why": "..."}],
    "cool_down": [{"item_id": 1, "why": "..."}]
  },
@@ -213,8 +213,13 @@ def verify_dream_output(
             continue
         iid = _to_int(lp.get("item_id"))
         vs = _valid_src(lp.get("src"))
-        if iid and iid in open_loop_ids and vs:
+        loop = active_items_by_id.get(iid) or {}
+        vs = [mid for mid in vs if float(msg_rows_by_id[mid].get("ts") or 0) >= float(loop.get("authored_at") or 0)]
+        state = lp.get("state", "resolved")  # legacy JSON only listed completed loops
+        if (iid and iid in open_loop_ids and iid not in protected_ids and vs
+                and state in ("resolved", "cancelled", "superseded") and str(lp.get("how") or "").strip()):
             lp2 = dict(lp)
+            lp2["state"] = state
             lp2["item_id"] = iid
             lp2["src"] = vs
             out["cleanup"]["resolved_loops"].append(lp2)
@@ -430,6 +435,7 @@ async def run_chat_dream(
     force: bool = False,
     model_override: str = "",
     min_messages: int = 8,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Slavik's nightly «Сон» for one chat (strictly gated on `dream_enabled=1` unless `force=True`)."""
     cid = int(chat_id)
@@ -500,11 +506,11 @@ async def run_chat_dream(
         elif r.get("media_type"):
             body += f" [{r['media_type']}]"
         rep = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
-        day_lines.append(f"#{r['msg_id']} [{tm}]{rep} {who}: {body[:400]}")
+        day_lines.append(f"#{r['msg_id']} [{tm} · тема {r.get('thread_id') or 1}]{rep} {who}: {body[:400]}")
 
     # Load active memory items in this chat
     cur_mi = await memory_engine.ro_conn.execute(
-        """SELECT id, family, kind, subject_user_id, statement, salience, pinned, authority_tier, status
+        """SELECT id, family, kind, subject_user_id, statement, salience, pinned, authority_tier, status, authored_at, version_num
            FROM memory_items
            WHERE scope_chat_id = ? AND status = 'active' AND superseded_by_id IS NULL
            ORDER BY family, salience DESC, id DESC LIMIT 120""",
@@ -587,6 +593,9 @@ async def run_chat_dream(
         self_memory_since=self_since,
         findings_by_id=findings_by_id,
     )
+
+    if dry_run:
+        return {"ok": True, "dry_run": True, "verified": verified, "verification": vstats, "chat_id": cid}
 
     applied = {
         "insights": 0,
@@ -782,9 +791,12 @@ async def run_chat_dream(
         try:
             r_cl = await memory_engine.change_item(
                 item_id=int(lp["item_id"]),
-                op="archive",
+                op="resolve_loop",
+                expected_version=int(active_by_id[int(lp["item_id"])]["version_num"]),
+                source_msg_id=lp["src"][0],
+                actor_user_id=msg_by_id[lp["src"][0]]["sender_id"],
                 authority_tier=int(AuthorityTier.ADMIN_POLICY),
-                reason=f"dream_resolved:{str(lp.get('how') or '')[:80]}",
+                reason=f"dream_{lp['state']} {lp['src']} {str(lp.get('how') or '')[:80]}",
                 expected_chat_id=cid,
             )
             if r_cl.get("ok"):

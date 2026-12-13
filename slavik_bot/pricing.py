@@ -245,6 +245,7 @@ def evaluate_turn_anomalies(
     suppressed_reason: str = "",
     final_text_len: int = 0,
     sent_media_or_voice: bool = False,
+    tool_steps: list[dict[str, Any]] | None = None,
     error: str = "",
 ) -> tuple[list[str], int, dict[str, Any]]:
     """Detect both hard failures AND silent irrationality/waste on zero-error turns.
@@ -282,6 +283,14 @@ def evaluate_turn_anomalies(
 
     from collections import Counter as _Counter
     _bt_counts = _Counter(t for t in tnames if t in _BATCHABLE_TOOLS)
+    if tool_steps is not None:
+        rounds_seen = set()
+        for st in tool_steps:
+            name = st.get("tool")
+            args = st.get("args_obj") or {}
+            if name in _BATCHABLE_TOOLS and not any(isinstance(v, list) and len(v) > 1 for v in args.values()):
+                rounds_seen.add((name, st.get("step")))
+        _bt_counts = _Counter(name for name, _ in rounds_seen)
     _unbatched_extra = sum(cnt - 1 for cnt in _bt_counts.values() if cnt >= 3)
     if _unbatched_extra > 0:
         flags.append("unbatched_serial_calls")

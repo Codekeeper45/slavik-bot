@@ -117,7 +117,8 @@ class MediaSocialMixin:
     _UNSET = object()
 
     async def _record_bot_media(
-        self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "", reply_to: Any = _UNSET
+        self, sent_id: Optional[int], media_type: str, media_desc: str, caption: str = "", reply_to: Any = _UNSET,
+        topic: Optional[int] = None,
     ) -> None:
         if not sent_id:
             return
@@ -131,8 +132,8 @@ class MediaSocialMixin:
             me = await self.ctx.client.get_me()
             me_id = me.id if me else 0
             me_un = (getattr(me, "username", "") or "") if me else ""
-            resolved_reply = self.ctx.msg_id if reply_to is self._UNSET else (int(reply_to) if reply_to else None)
-            tid = int(self.ctx.thread_id or 0)
+            resolved_reply = self.ctx.delivery_reply if reply_to is self._UNSET else (int(reply_to) if reply_to else None)
+            tid = int(self.ctx.delivery_topic or 0) if topic is None else topic
             cap_clean = (caption or "").strip()
             md_clean = (media_desc or "")[:360]
             await self.ctx.db.save_message(
@@ -382,6 +383,8 @@ class MediaSocialMixin:
                     tgt_txt = tm.raw_text or ""
             except Exception:
                 pass
+        from ..turn_context import resolve
+        destination = await resolve(c.client, c.chat_id, reply=int(target_id))
         ql = {target_id: tgt_txt} if tgt_txt else {}
         chat_bcap = int(c.chat.get("max_burst_override") or 0)
         rep_max_burst = 1 if chat_bcap == 1 else (min(2, chat_bcap) if chat_bcap > 0 else 2)
@@ -399,7 +402,7 @@ class MediaSocialMixin:
                 chat_username=str(c.chat.get("username") or ""),
                 auto_collapse=True,
                 allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                thread_id=c.thread_id,
+                thread_id=destination.topic,
                 return_receipts=True,
             )
         except PartialSendError as pse:
@@ -416,7 +419,7 @@ class MediaSocialMixin:
             if rc_txt:
                 delivered_texts.append(rc_txt)
             await self._record_bot_media(
-                int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to")
+                int(rc["msg_id"]), "", "", caption=rc_txt, reply_to=rc.get("reply_to"), topic=destination.topic
             )
         if sent_ids:
             c.reply_calls_in_turn += 1
@@ -473,11 +476,11 @@ class MediaSocialMixin:
             self.ctx.chat_id,
             str(fp),
             caption=(caption.strip() or None),
-            reply_to=self.ctx.msg_id,
+            reply_to=self.ctx.delivery_reply,
             voice_note=(kind == "voice"),
             action=action,
             allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
-            thread_id=self.ctx.thread_id,
+            thread_id=self.ctx.delivery_topic,
         )
         await self.ctx.db.bump_media_use(int(media_id))
         await self._record_bot_media(sent_id, kind, f"Из медиа-сейфа #{media_id}: {item.get('title', '')}", caption=caption)
@@ -605,7 +608,7 @@ class MediaSocialMixin:
             if pack_info and pack_info.get("input_doc") is not None:
                 sent_id = await c.sender.send_file_safe(
                     c.client, c.chat_id, pack_info["input_doc"],
-                    reply_to=c.msg_id, action="typing", thread_id=c.thread_id,
+                    reply_to=c.delivery_reply, action="typing", thread_id=c.delivery_topic,
                 )
                 await self._record_bot_media(sent_id, "sticker", f"Видео-стикер из #{mid}: {desc}")
                 c.sent_media_in_turn = True
@@ -643,7 +646,7 @@ class MediaSocialMixin:
             ]
             sent_id = await c.sender.send_file_safe(
                 c.client, c.chat_id, bio,
-                reply_to=c.msg_id, action="typing", attributes=attrs, thread_id=c.thread_id,
+                reply_to=c.delivery_reply, action="typing", attributes=attrs, thread_id=c.delivery_topic,
             )
             await self._record_bot_media(sent_id, "sticker", f"Видео-стикер (без пака) из #{mid}: {desc}")
             c.sent_media_in_turn = True
@@ -682,8 +685,8 @@ class MediaSocialMixin:
         cap_txt = (caption or "").strip() or None
         sent_id = await c.sender.send_file_safe(
             c.client, c.chat_id, bio,
-            caption=cap_txt, reply_to=c.msg_id, action="video",
-            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)), thread_id=c.thread_id,
+            caption=cap_txt, reply_to=c.delivery_reply, action="video",
+            allow_tg_links=bool(c.chat.get("allow_tg_links", 1)), thread_id=c.delivery_topic,
         )
         await self._record_bot_media(sent_id, "gif", f"GIF с субтитрами из #{mid}: {resolved_sub or top_text}", caption=(cap_txt or ""))
         c.sent_media_in_turn = True

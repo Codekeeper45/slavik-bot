@@ -62,7 +62,6 @@ class ToolContext:
     sent_files_log_in_turn: list[str] = field(default_factory=list)
     verified_msg_ids: set[int] = field(default_factory=set)
     discovered_vault_ids: set[int] = field(default_factory=set)
-    get_tool_result_reads: dict[str, list[int]] = field(default_factory=dict)
     ledger: TurnLedger = field(default_factory=TurnLedger)
     before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)
     last_voice_id_in_turn: str = ""
@@ -98,6 +97,19 @@ class ToolContext:
     repl_code_history: list[str] = field(default_factory=list)
     own_repl_code: str = ""  # code our own pipeline runs in python_repl right now (never set from model arguments)
     repl_notes: list[str] = field(default_factory=list)  # facts for Slavik from sandbox calls that return a bare value
+
+    target: Any = None
+    destination_error: bool = False
+    updates: Any = None
+    jobs_enabled: bool = False
+
+    @property
+    def delivery_topic(self):
+        return self.target.topic if self.target else self.thread_id
+
+    @property
+    def delivery_reply(self):
+        return self.target.reply if self.target else self.msg_id
 
     @property
     def is_owner(self) -> bool:
@@ -1350,7 +1362,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
         sent_id = await c.sender.send_file_safe(
-            c.client, c.chat_id, bio, reply_to=c.msg_id, voice_note=True, action="record-audio", thread_id=c.thread_id
+            c.client, c.chat_id, bio, reply_to=c.delivery_reply, voice_note=True, action="record-audio", thread_id=c.delivery_topic
         )
         eff_prov = tts_meta.get("provider") or prov
         eff_model = tts_meta.get("model") or (c.settings.fish_audio_model if eff_prov == "fish" else eff_prov)
@@ -1540,8 +1552,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 ldoc = live_st["document"]
                 self._consume_media_send()
                 sent_sid_l = await c.sender.send_file_safe(
-                    c.client, c.chat_id, ldoc, reply_to=c.msg_id, action="typing", thread_id=c.thread_id
+                    c.client, c.chat_id, ldoc, reply_to=c.delivery_reply, action="typing", thread_id=c.delivery_topic
                 )
+                if not sent_sid_l:
+                    raise RuntimeError("У стикера нет подтверждения отправки")
                 ldid = int(getattr(ldoc, "id", 0) or 0)
                 ldesc = str(live_st.get("desc") or query or emoji)[:180]
                 ltags = str(live_st.get("tags") or "")[:160]
@@ -1601,15 +1615,15 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 if caption.strip():
                     cap_txt_l = caption.strip()[:900]
                     cap_ids_l = await c.sender.send_burst(
-                        c.client, c.chat_id, cap_txt_l, reply_to=c.msg_id, burst_enabled=False, max_burst=1,
-                        thread_id=c.thread_id, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                        c.client, c.chat_id, cap_txt_l, reply_to=c.delivery_reply, burst_enabled=False, max_burst=1,
+                        thread_id=c.delivery_topic, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
                     )
                     cap_mid_l = int(cap_ids_l[0]) if cap_ids_l else 0
                     if cap_mid_l:
                         await c.db.save_message(
                             chat_id=c.chat_id, msg_id=int(cap_mid_l), sender_id=int(getattr(c, "bot_id", 0) or 0),
                             sender_name=str(getattr(c.settings, "bot_name", "Славик") or "Славик"),
-                            sender_username="", reply_to_msg_id=c.msg_id, text=cap_txt_l, is_bot=True, thread_id=c.thread_id,
+                            sender_username="", reply_to_msg_id=c.delivery_reply, text=cap_txt_l, is_bot=True, thread_id=c.delivery_topic,
                         )
                         c.sent_msg_ids_in_turn.append(int(cap_mid_l))
                     c.sent_texts_in_turn.append(cap_txt_l)
@@ -1646,7 +1660,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         inp = InputDocument(id=eff_doc_id, access_hash=int(match["access_hash"]), file_reference=fref)
         sent_sid: Optional[int] = None
         try:
-            sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, inp, reply_to=c.msg_id, action="typing", thread_id=c.thread_id)
+            sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, inp, reply_to=c.delivery_reply, action="typing", thread_id=c.delivery_topic)
         except FileReferenceExpiredError:
             log.info("Sticker %s file_reference expired -> refreshing from pack '%s'", eff_doc_id, match.get("pack_short"))
             try:
@@ -1656,7 +1670,9 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 fresh = None
             if fresh is None:
                 return "Стикер протух и обновить его из пака не вышло — выбери другой."
-            sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, fresh, reply_to=c.msg_id, action="typing", thread_id=c.thread_id)
+            sent_sid = await c.sender.send_file_safe(c.client, c.chat_id, fresh, reply_to=c.delivery_reply, action="typing", thread_id=c.delivery_topic)
+        if not sent_sid:
+            raise RuntimeError("У стикера нет подтверждения отправки")
         await c.db.bump_sticker_use(eff_doc_id)
         record_sent_doc(int(c.chat_id), eff_doc_id, msg_id=int(sent_sid or 0), kind="sticker")
         if sent_sid:
@@ -1683,15 +1699,15 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             # Telegram stickers do not support native captions — send the caption as a follow-up text message (#3345 fix!)
             cap_txt = caption.strip()[:900]
             cap_ids = await c.sender.send_burst(
-                c.client, c.chat_id, cap_txt, reply_to=c.msg_id, burst_enabled=False, max_burst=1,
-                thread_id=c.thread_id, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                c.client, c.chat_id, cap_txt, reply_to=c.delivery_reply, burst_enabled=False, max_burst=1,
+                thread_id=c.delivery_topic, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
             )
             cap_mid = int(cap_ids[0]) if cap_ids else 0
             if cap_mid:
                 await c.db.save_message(
                     chat_id=c.chat_id, msg_id=int(cap_mid), sender_id=int(getattr(c, "bot_id", 0) or 0),
                     sender_name=str(getattr(c.settings, "bot_name", "Славик") or "Славик"),
-                    sender_username="", reply_to_msg_id=c.msg_id, text=cap_txt, is_bot=True, thread_id=c.thread_id,
+                    sender_username="", reply_to_msg_id=c.delivery_reply, text=cap_txt, is_bot=True, thread_id=c.delivery_topic,
                 )
                 c.sent_msg_ids_in_turn.append(int(cap_mid))
             c.sent_texts_in_turn.append(cap_txt)
@@ -1758,6 +1774,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         t0 = time.monotonic()
         args = args if isinstance(args, dict) else {}
         refusal = self.ctx.before_hooks.check(name, args, self.ctx.ledger)
+        if getattr(self.ctx, "destination_error", False) and name != "delivery_target" and not self.is_read_only_call(name, args):
+            refusal = "Адрес не подтверждён. Исправь delivery_target или сбрось адрес через reset."
+        if not refusal and getattr(self.ctx, "updates", None) and not self.is_read_only_call(name, args):
+            update = await self.ctx.updates.poll(self.ctx)
+            if update:
+                refusal = "Действие пока не выполнено. Уточнение автора во время работы — " + update
         if refusal:
             out_r = ToolOutcome(
                 tool=name,
@@ -1776,7 +1798,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
         _act_l = str(args.get("action") or "").strip().lower()
-        is_repeatable_interactive = (name == "click_bot_button") or (name == "chat_game" and _act_l == "dice")
+        is_repeatable_interactive = name in ("click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
         if name == "click_bot_button" and not side_effect_free:
             if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
                 lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."
@@ -1791,6 +1813,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.ledger.record_outcome(out_l)
                 return out_l
             self.ctx.dice_rolls_in_turn = int(getattr(self.ctx, "dice_rolls_in_turn", 0) or 0) + 1
+        if getattr(self.ctx, "target", None) and not side_effect_free:
+            key += f"@{self.ctx.target}"
         cached = None if is_repeatable_interactive else self.ctx.tool_cache.get(key)
         if cached is not None:
             if side_effect_free:

@@ -17,6 +17,8 @@ async def _call_safe_get(*a, **kw):
     return await _tmod.safe_get(*a, **kw)
 
 class WebSuiteMixin:
+    _tavily_until: dict[tuple[str, int], float] = {}
+
     async def _tavily_post(
         self, endpoint: str, payload: dict[str, Any], *, timeout: float = 45.0
     ) -> dict[str, Any]:
@@ -27,6 +29,11 @@ class WebSuiteMixin:
         key = (self.ctx.settings.tavily_api_key or "").strip()
         if not key:
             raise RuntimeError("TAVILY_API_KEY не настроен")
+        import time
+        scope = ep, hash(key)
+        left = self._tavily_until.get(scope, 0) - time.monotonic()
+        if left > 0:
+            raise RuntimeError(f"Tavily {ep} недоступен ещё {int(left)+1} с. Другие методы независимы.")
         clean_payload = {k: v for k, v in (payload or {}).items() if k != "api_key" and v is not None}
         async with httpx.AsyncClient(timeout=float(timeout)) as hc:
             r = await hc.post(
@@ -35,6 +42,9 @@ class WebSuiteMixin:
                 json=clean_payload,
             )
         if r.status_code != 200:
+            if r.status_code in (429, 432):
+                retry = r.headers.get("retry-after", "")
+                self._tavily_until[scope] = time.monotonic() + (int(retry) if retry.isdigit() else 60)
             detail = (r.text or "")[:240]
             try:
                 j = r.json()
@@ -590,13 +600,13 @@ class WebSuiteMixin:
 
         sent_ids: list[int] = []
         sent_as_album = False
-        tid_w = int(self.ctx.thread_id or 0)
+        tid_w = int(self.ctx.delivery_topic or 0)
         if len(stills) == 1:
             bio = io.BytesIO(stills[0][1])
             bio.name = "web_image.jpg"
             sid1 = await self.ctx.sender.send_file_safe(
                 self.ctx.client, self.ctx.chat_id, bio, caption=cap or None,
-                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links, thread_id=tid_w,
+                reply_to=self.ctx.delivery_reply, action="photo", allow_tg_links=links, thread_id=tid_w,
             )
             sent_ids = [int(sid1)] if sid1 else []
         elif stills:
@@ -618,14 +628,14 @@ class WebSuiteMixin:
             if len(files) == 1:
                 sid1 = await self.ctx.sender.send_file_safe(
                     self.ctx.client, self.ctx.chat_id, files[0], caption=cap or None,
-                    reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links, thread_id=tid_w,
+                    reply_to=self.ctx.delivery_reply, action="photo", allow_tg_links=links, thread_id=tid_w,
                 )
                 sent_ids = [int(sid1)] if sid1 else []
             elif files:
                 try:
                     sent_ids = await self.ctx.sender.send_album_safe(
                         self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
-                        reply_to=self.ctx.msg_id, allow_tg_links=links, thread_id=tid_w,
+                        reply_to=self.ctx.delivery_reply, allow_tg_links=links, thread_id=tid_w,
                     )
                     sent_as_album = len(sent_ids) > 1
                 except Exception:
@@ -639,7 +649,7 @@ class WebSuiteMixin:
                             s_f = await self.ctx.sender.send_file_safe(
                                 self.ctx.client, self.ctx.chat_id, b_f,
                                 caption=(cap if not sent_ids else "") or None,
-                                reply_to=self.ctx.msg_id, action="photo", allow_tg_links=links, thread_id=tid_w,
+                                reply_to=self.ctx.delivery_reply, action="photo", allow_tg_links=links, thread_id=tid_w,
                             )
                             if s_f:
                                 sent_ids.append(int(s_f))
@@ -669,7 +679,7 @@ class WebSuiteMixin:
             bio.name = "web_image.gif"
             sid = await self.ctx.sender.send_file_safe(
                 self.ctx.client, self.ctx.chat_id, bio, caption=(caption if n == 0 else "") or None,
-                reply_to=self.ctx.msg_id, action="video", allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
+                reply_to=self.ctx.delivery_reply, thread_id=self.ctx.delivery_topic, action="video", allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
             )
             if sid:
                 out.append(int(sid))
@@ -783,7 +793,7 @@ class WebSuiteMixin:
             self.ctx.chat_id,
             bio,
             caption=cap or None,
-            reply_to=self.ctx.msg_id,
+            reply_to=self.ctx.delivery_reply, thread_id=self.ctx.delivery_topic,
             action="video" if ext == "gif" else "photo",
             allow_tg_links=bool(self.ctx.chat.get("allow_tg_links", 1)),
         )

@@ -848,7 +848,8 @@ class Database:
         # SQLite's built-in lower() is ASCII-only; override with full Unicode lower() for Cyrillic queries.
         await self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
-        await self.conn.executescript(SCHEMA_SQL)
+        from .analysis_jobs import SCHEMA as analysis_schema
+        await self.conn.executescript(SCHEMA_SQL + analysis_schema)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self._apply_migrations()
         await self._sync_vec_fts_rowids()

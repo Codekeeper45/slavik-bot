@@ -381,11 +381,11 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
     return round(best, 4)
 
 
-def mark_other_topic_rows(rows: list[dict[str, Any]], thread_id: int) -> list[dict[str, Any]]:
+def mark_other_topic_rows(rows: list[dict[str, Any]], thread_id: int, *, general: bool = False) -> list[dict[str, Any]]:
     """Forum context borrowed from the whole chat: flag rows written in another topic (copies, the DB rows stay clean).
     Only forum topics carry a thread_id, so plain groups are untouched."""
     cur = int(thread_id or 0)
-    if cur <= 0 or not rows:
+    if not rows or (not cur and (not general or not any(r.get("thread_id") for r in rows))):
         return rows
     out: list[dict[str, Any]] = []
     for r in rows:

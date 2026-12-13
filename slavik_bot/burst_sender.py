@@ -916,6 +916,10 @@ class AntiBanSender:
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
                     raw_chunk, reply_to, quote_lookup=quote_lookup
                 )
+                if q_target and msg_thread_map is not None and q_target != reply_to:
+                    # An inline quote is never permission to switch forum topics.
+                    if msg_thread_map.get(q_target) != int(thread_id or 0):
+                        q_target, q_text, q_offset = None, "", 0
                 chunk = sanitize_stray_foreign_tokens(chunk)
                 if not chunk:
                     continue
@@ -984,7 +988,7 @@ class AntiBanSender:
 
                 # Keep burst chunks 2..N inside the same Telegram Forum Topic!
                 fallback_rt = int(thread_id) if (thread_id and int(thread_id) > 0) else None
-                r_to = q_target if q_target else (reply_to if idx == 0 else fallback_rt)
+                r_to = q_target or (reply_to if idx == 0 else None) or fallback_rt
                 actual_rt = r_to
                 mid: Optional[int] = None
                 try:
@@ -1008,14 +1012,14 @@ class AntiBanSender:
                                     client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
                                 )
                             except RPCError as e2:
-                                if _is_reply_error(e2):
+                                if not thread_id and _is_reply_error(e2):
                                     actual_rt = fallback_rt if fallback_rt != r_to else None
                                     mid = await self._send_one_text(
                                         client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
                                     )
                                 else:
                                     raise
-                        elif r_to and _is_reply_error(e):
+                        elif r_to and not thread_id and _is_reply_error(e):
                             actual_rt = fallback_rt if fallback_rt != r_to else None
                             mid = await self._send_one_text(
                                 client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
@@ -1038,7 +1042,7 @@ class AntiBanSender:
                     sent_ids.append(mid)
                     stored_rt = (
                         None
-                        if (fallback_rt is not None and actual_rt == fallback_rt and idx > 0 and not q_target)
+                        if (fallback_rt is not None and actual_rt == fallback_rt and not q_target)
                         else actual_rt
                     )
                     receipts.append({
@@ -1158,7 +1162,7 @@ class AntiBanSender:
             try:
                 msg = await self._send_with_flood_guard(_factory(eff_rt), chat_id=chat_id)
             except RPCError as e:
-                if eff_rt and _is_reply_error(e):
+                if eff_rt and not thread_id and _is_reply_error(e):
                     next_rt = fallback_rt if fallback_rt != eff_rt else None
                     msg = await self._send_with_flood_guard(_factory(next_rt), chat_id=chat_id)
                 else:
@@ -1256,7 +1260,7 @@ class AntiBanSender:
             try:
                 sent = await self._send_with_flood_guard(_factory(eff_rt), chat_id=chat_id)
             except RPCError as e:
-                if eff_rt and _is_reply_error(e):
+                if eff_rt and not thread_id and _is_reply_error(e):
                     next_rt = fallback_rt if fallback_rt != eff_rt else None
                     sent = await self._send_with_flood_guard(_factory(next_rt), chat_id=chat_id)
                 else:

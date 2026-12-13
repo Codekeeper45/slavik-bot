@@ -572,6 +572,10 @@ async def run_single_shadow_case(
             forum_topics=case.get("forum_topics"),
         )
         shadow_sender = ShadowAntiBanSender(outbox)
+        historical = bool(case.get("historical_replay")) and media_mode == "mock"
+        if historical and case.get("bot_user_id"):
+            shadow_client.me.id = int(case["bot_user_id"])
+        bot._historical_shadow = historical
         bot.client = shadow_client
         bot.me = shadow_client.me
         bot.connected = True
@@ -666,7 +670,7 @@ async def run_single_shadow_case(
                         sender_name=sender_name,
                         sender_username=sender_username,
                         trigger_text=str(prompt_text),
-                        is_dm=False,
+                        is_dm=bool(case.get("is_dm")),
                         reply_to_id=(int(case["reply_to_msg_id"]) if (turn_idx == 0 and case.get("reply_to_msg_id")) else None),
                         is_owner=is_owner,
                         trigger_kind=trig_kind,
@@ -691,6 +695,9 @@ async def run_single_shadow_case(
         run_error = f"case timeout > {case_timeout_sec:.0f}s"
     except Exception as e:
         run_error = f"{type(e).__name__}: {e}"
+        if case.get("historical_replay"):
+            import traceback
+            traceback.print_exc()
     finally:
         if bot is not None:
             # Cancel fire-and-forget System 2 / reflection tasks cleanly BEFORE closing Shadow DB
@@ -719,6 +726,17 @@ async def run_single_shadow_case(
 
     after_snap = capture_db_state_snapshot(case_db_path, chat_id)
     state_diff = compute_db_state_diff(before_snap, after_snap)
+
+    history = {}
+    if case.get("historical_replay"):
+        with sqlite3.connect(case_db_path) as connection:
+            jobs = connection.execute("SELECT id,stage,spec FROM analysis_jobs").fetchall()
+        history = {
+            "records": [{k: t.get(k) for k in ("id", "model", "steps", "final_text", "error",
+                         "suppressed_reason", "flags", "recall", "trigger_kind")} for t in turn_records],
+            "queued": jobs, "execution_error": run_error,
+            "voice_trace": getattr(bot, "_historical_voice", {}),
+        }
 
     # Free per-case DB clone immediately after State Diff so 60-case runs never consume gigabytes on disk
     # (branch's base.db, report.json, examiner_pack.md, shadow_events.jsonl & artifacts stay intact for 24h!)
@@ -820,6 +838,7 @@ async def run_single_shadow_case(
 
     return {
         "case_id": effective_case_id,
+        **history,
         "base_case_id": case["case_id"],
         "tier": case["tier"],
         "tool_group": case.get("tool_group") or "other",

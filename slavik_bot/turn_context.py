@@ -1,0 +1,195 @@
+"""Facts shared by the dialogue, execution and delivery layers of a turn."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from telethon.tl.functions.messages import GetForumTopicsByIDRequest
+
+
+def schema(name, description, props, required=()):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": list(required),
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+DELIVERY = schema(
+    "delivery_target",
+    "Адрес последующих отправок и финала в этом чате до reset. Выбери тему или конкретный реплай "
+    "до генерации. Источник запроса и область поиска сохраняются. General = 1.",
+    {
+        "topic_id": {"type": "integer", "minimum": 1},
+        "reply_to_msg_id": {"type": "integer", "minimum": 1},
+        "reset": {"type": "boolean"},
+    },
+)
+
+
+def topic_of(msg):
+    rt = getattr(msg, "reply_to", None)
+    if not getattr(rt, "forum_topic", False):
+        return 0
+    tid = int(getattr(rt, "reply_to_top_id", 0) or getattr(rt, "reply_to_msg_id", 0) or 0)
+    return 0 if tid == 1 else tid
+
+
+@dataclass(frozen=True)
+class Target:
+    topic: int
+    reply: int | None
+
+
+async def resolve(client, chat_id, topic=None, reply=None):
+    """Resolve against Telegram, including topics beyond the cached first page."""
+    if topic is None and reply is None:
+        raise ValueError("Нужна тема или сообщение")
+    for n in (topic, reply):
+        if n is not None and (type(n) is not int or n <= 0):
+            raise ValueError("Нужен положительный ID")
+    if reply:
+        m = await client.get_messages(chat_id, ids=reply)
+        if not m or getattr(m, "chat_id", None) != chat_id or m.id != reply:
+            raise ValueError("Нет такого сообщения в этом чате")
+        actual = topic_of(m)
+        if topic is not None and actual != (0 if topic == 1 else topic) and reply != topic:
+            raise ValueError(f"У сообщения другая тема ({actual or 1})")
+        topic = topic or actual
+    if topic:
+        result = await client(GetForumTopicsByIDRequest(peer=chat_id, topics=[topic]))
+        found = next((t for t in result.topics if t.id == topic and getattr(t, "title", "")), None)
+        if not found or getattr(found, "closed", False) or getattr(found, "hidden", False):
+            raise ValueError("Тема недоступна или закрыта")
+    return Target(0 if topic == 1 else topic or 0, reply)
+
+
+async def choose(c, args):
+    if c.turn_album is not None:
+        raise ValueError("Адрес альбома уже зафиксирован")
+    if args.get("reset") is True:
+        c.target = None
+    else:
+        target = await resolve(c.client, c.chat_id, args.get("topic_id"), args.get("reply_to_msg_id"))
+        if target.reply and not c.is_owner:
+            row = await c.db.get_message_by_id(c.chat_id, target.reply)
+            if not row:
+                m = await c.client.get_messages(c.chat_id, ids=target.reply)
+                row = {
+                    "sender_id": m.sender_id,
+                    "sender_username": getattr(getattr(m, "sender", None), "username", ""),
+                }
+            if await c.db.is_user_ignored(row["sender_id"], row["sender_username"] or ""):
+                raise PermissionError("Адресат недоступен")
+        c.target = target
+    return json.dumps(
+        {
+            "chat_id": c.chat_id,
+            "topic_id": c.delivery_topic,
+            "reply_to_msg_id": c.delivery_reply,
+            "sent": False,
+        }
+    )
+
+
+@dataclass
+class TurnUpdates:
+    """Observe only linked messages. Never consume a different author's request."""
+
+    cursor: int
+    linked: set[int] = field(default_factory=set)
+    original: str | None = None
+    pending: list[str] = field(default_factory=list)
+    new_ids: list[int] = field(default_factory=list)
+
+    async def poll(self, c):
+        row = await c.db.get_message_by_id(c.chat_id, c.msg_id)
+        if row and row.get("sender_id") == c.sender_id:
+            text = row.get("text") or ""
+            if self.original is not None and text != self.original:
+                self.pending.append(f"Правка #{c.msg_id} — {text}")
+            self.original = text
+        self.linked.update([c.msg_id, *c.sent_msg_ids_in_turn])
+        while True:
+            rows = await c.db.get_messages_since(c.chat_id, self.cursor)
+            for row in rows:
+                self.cursor = row["msg_id"]
+                if (
+                    row.get("sender_id") != c.sender_id
+                    or row.get("is_bot")
+                    or int(row.get("thread_id") or 0) != c.thread_id
+                    or row.get("reply_to_msg_id") not in self.linked
+                    or self.cursor in self.linked
+                ):
+                    continue
+                self.linked.add(self.cursor)
+                self.new_ids.append(self.cursor)
+                self.pending.append(
+                    f"#{self.cursor} → #{row['reply_to_msg_id']} — "
+                    f"{row.get('text') or ''} {row.get('media_desc') or ''}"
+                )
+            if len(rows) < 500:
+                break
+        return "\n".join(self.pending)
+
+    async def consume(self, c):
+        text = await self.poll(c)
+        self.pending.clear()
+        if text:
+            c.trigger_text += "\n" + text
+        return text
+
+
+async def audit_receipts(client, chat_id, ids, target):
+    """Distinguish unknown receipts from a confirmed mismatch. Never retry a send here."""
+    evidence = {"expected_topic": target.topic, "expected_reply": target.reply, "sent_ids": ids, "ok": None}
+    try:
+        messages = await client.get_messages(chat_id, ids=ids)
+        if len(messages) != len(ids) or not all(messages):
+            return evidence
+        actual = [
+            {"id": m.id, "chat": m.chat_id, "topic": topic_of(m), "reply": m.reply_to_msg_id}
+            for m in messages
+        ]
+        valid = all(
+            a["id"] == mid and a["chat"] == chat_id and a["topic"] == target.topic
+            for a, mid in zip(actual, ids)
+        )
+        evidence.update(
+            actual=actual, ok=bool(valid and (not target.reply or actual[0]["reply"] == target.reply))
+        )
+    except Exception as exc:
+        evidence["error"] = type(exc).__name__
+    return evidence
+
+
+def recall_brief(result):
+    """Expose only memory refs visible to Terra. Keep the origin and avoid duplicate promises."""
+    import time
+
+    if not result:
+        return ""
+    visible = set(result.shown_refs or ())
+    lines = []
+    for item in result.open_loops:
+        ref = f"O-{item['id']}"
+        if ref in visible:
+            lines.append(f"[{ref} · исход неизвестен] {item['statement'][:120]}")
+    for item in result.facts_situations:
+        ref = f"M-{item['id']}"
+        if ref not in visible:
+            continue
+        origin = item.get("provenance") or "воспоминание"
+        age = max(0, int((time.time() - item["authored_at"]) / 86400))
+        source = " · другой чат" if item.get("is_federated") else ""
+        lines.append(f"[{ref} · {origin} · {age} д. назад{source}] {item['statement'][:140]}")
+    return "\n".join(lines)[:900]
