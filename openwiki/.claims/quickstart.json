@@ -1,46 +1,54 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:7c457d27b98beedc29b8838182e31721092630921520949f0f6037386d35c05a",
+  "pageVersion": "sha256:cbfefd4ce23bd94283412646a895ac9a54924ae95ffb5744e735098c59e94eb8",
   "claims": [
     {
       "id": "claim_c9d946ab4bbd4b7694eb43c19d773c0b",
-      "statement": "slavik_bot/main.py initializes telemetry, SQLite Database (73 migrations), LLMClient, SlavikUserbot (with SandboxWarmPool, media_outbox, and StreamMoments), FastAPI/Uvicorn _Server (with SIGTERM capture for ordered shutdown), and a 15-minute maintenance_loop inside one asyncio process, governed by the 10-article AGENTS.md Constitution and 6-rule operational reglament including scripts/restart_guard.py.",
+      "statement": "slavik_bot/main.py initializes telemetry, SQLite Database (83 migrations), LLMClient, SlavikUserbot (with SandboxWarmPool, media_outbox, and StreamMoments), FastAPI/Uvicorn _Server (with SIGTERM capture for ordered shutdown), and a 15-minute maintenance_loop inside one asyncio process, governed by the 10-article AGENTS.md Constitution and 6-rule operational reglament including scripts/voice_exam.py and scripts/restart_guard.py.",
       "evidence": [
         {
           "resource": "repo://AGENTS.md#L18-L41",
-          "version": "repo-lines-v1:sha256:736bf0e40fce807f5f10f69d820a2f7a280debfb6ab8a9ad83fc0f78cbd45335:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
+          "version": "repo-lines-v1:sha256:1318fb8f0696277832f8868343b8fc67178526b6eaf1c7e0adeb7d47181c0530:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmOTMyZDYzYTE5M2I2YTQxNjM5YTAzN2FmMTEwMzU4NGI3MjFjMDhiNWU1YTg2MTBlNjZiYzRkOTc1YjEzOTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5MzkxMmNkM2MzM2VkZmQyM2QzNzY0ZTE3YWIyOTc0N2IzNzkzNzQyMzZjNjRhNzZiMGE1ZmZlNDhhZDM4MGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhkYWI2N2QzN2Y2Mjc2MzJkN2E4NTc0NjEzMGYyMTNkZWE3ZWI3NDIxOGE5MGRlZTJkMzdkZTIzM2Q4MGI1OTEifQ"
         },
         {
           "resource": "repo://scripts/build_sandbox.sh#L1-L37",
           "version": "repo-lines-v1:sha256:d49e44ab8b5a03454172a6eb617dabcd2c1f24de9f6d1d8910ddc772863b902e:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkOTVmYzA0YTgwYzk1MmY0OWNlNDE4ODYyN2M1M2IwZmJlOGM0NDA0MWI5NTJkNTkyYWNkMWRlOTk4NjE0NjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlNWFjMWY3ZjQyNzM4YWM4NjAxMmM5MTc2MjJlZTkxNmQ4ZjBkZjE4ZGVlYmQwYWIyNWJmZDI2ZjE2OTlkMDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         },
         {
-          "resource": "repo://slavik_bot/main.py#L27-L140",
-          "version": "repo-lines-v1:sha256:9c1478a929f9b65db1dd839133e11514c8c8118d370e6f0b232327a5ecb5d67d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwZGY5MmNmZWZhYzNkMTMwOWFiNjBhNjY1OTFkMTRlNmMwM2RhNjczZjg2MDE0MTczMGI2MjQxZjQ4OTRlZjFkIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxOGU5OTIzMmNkM2EzMDlmNTBjYmQ2ZjY2MjEyN2VlYWFmY2UxZjczNjI5MmRlZmIxMTNkOTgxYTIwYzdkODUyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1OGIzYTNlMmFkZWE3OTZlOWEzMDcwYjc5YzZmYmVkZjllYjQzZDBmMGZjMjYwZDBlMWI0NTY2MmZiNjIxY2I0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://slavik_bot/db.py#L460-L565",
+          "version": "repo-lines-v1:sha256:23837910749b1bdc74f3de9ba840b74f22a8f48d6dc845b4c01eec4c3894ac99:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJlNjE1ZGI2ZmZlZWEwMDE4OTRkYjdkMzJmZmYyNzY2OGJiM2U4NDAzZmVhMzc3NTVhNGQ0Nzg1MTYzN2E0OWU1IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJiM2NlNjU4MDNkNzg2M2Y5Mjk3NDhiZWZjZjQwYTY5MzIyN2I4YjFiMmUxODM2M2Q0NjY0OTBlNDc3NTExYTRmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJkMmJjZTBmYzZjYTI2Y2Y0MjI3YTJjNTJiZjA3NDQwZDFjNjQ1MTNkODdmNTdkMTgyNDk0MjI4YTNlMDNkOTUyIn0"
+        },
+        {
+          "resource": "repo://slavik_bot/main.py#L27-L145",
+          "version": "repo-lines-v1:sha256:414a14b193535009e4b4711bb66d90a7dbcfb2af25d746c050d680f16cb05cc9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE5LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwZGY5MmNmZWZhYzNkMTMwOWFiNjBhNjY1OTFkMTRlNmMwM2RhNjczZjg2MDE0MTczMGI2MjQxZjQ4OTRlZjFkIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxOGU5OTIzMmNkM2EzMDlmNTBjYmQ2ZjY2MjEyN2VlYWFmY2UxZjczNjI5MmRlZmIxMTNkOTgxYTIwYzdkODUyIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1OGIzYTNlMmFkZWE3OTZlOWEzMDcwYjc5YzZmYmVkZjllYjQzZDBmMGZjMjYwZDBlMWI0NTY2MmZiNjIxY2I0IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
     },
     {
       "id": "claim_f21e796f64cf48f8b862eeab1520fe05",
-      "statement": "Slavik Bot and its FastAPI Control Panel run together on a single self-hosted Linux host with Tailscale web access (WEB_HOST:WEB_PORT), serving both classic /api/* operational endpoints and 8 modular /api/v2/* routers (including providers health & CliProxy quotas) without a frontend build step.",
+      "statement": "Slavik Bot and its FastAPI Control Panel run together on a single self-hosted Linux host with Tailscale web access (WEB_HOST:WEB_PORT), serving both classic /api/* operational endpoints (with 100% parity across all 32 global settings) and 8 modular /api/v2/* routers (including providers health & CliProxy quotas) without a frontend build step.",
       "evidence": [
         {
           "resource": "repo://PRODUCT.md#L11-L35",
           "version": "repo-lines-v1:sha256:e51521754ad01b38923c64fb5bb274d5f26d2b226370058bc0fa9e172576e6b1:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVmYzY0MjA3MWVkNjc2MGE3MGY1ZGZiZWUwZGQyMWNjN2RkYzgzMTgxMGNhZjQ4ZGRiYTFkZmI2NGVlN2ZiMDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYzN2IzNjk4YTgyYmU0YjM2NTQ1NWIxOWMxM2Q3MjMyNjYwOWIzOGU1NzdlNzY4MTg1OTc3NGJlYTZiYWEwMzAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImM1NDNhNTRiMTM5NDIwYzYzY2Y1NzRmYjhiMmNmNjlmNWQxNDAxZDNlYmI5OTExYjAwNGU5YjkxMGY5MGViZmIifQ"
         },
         {
-          "resource": "repo://slavik_bot/config.py#L50-L78",
-          "version": "repo-lines-v1:sha256:d8fe50c9d7054bcec19faa2a8f0a3b54f34c0e45a2e515e0146130c994b4ec12:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE0ZDI5YmUyNGJjZTQ4NTRkMTcxY2NmMWNiMjQ1MzQ1OGY4ZTBmMjgwMjc0YjQyZGMwNTliMjYzY2MxMmY0MDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIwNDNiYTUzNjVjM2ExY2JjYWVkZTFhZmQ5YjAyYWJjNTZhMWNlZWJkOGI3NTFlYjY5MmM0Mzg2MTc1ZTE1NWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjoyLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQ5MTY5YWZhMzUxYTA4MDBjZjVlNTU0ZmMyNGM3ZjgyYjQ4NDk2OTBhN2ViYjlhMTRhYWY5NzlhMmU2MTIzMzkifQ"
+          "resource": "repo://slavik_bot/config.py#L50-L85",
+          "version": "repo-lines-v1:sha256:62adc03760fcecd32c404d3f6def6699d163b79a6725e534da33116bfb2524e4:eyJzZWxlY3RlZExpbmVDb3VudCI6MzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlNGUxMzkzMGQ0NWJhZDM4NmJmZWE2MzkwYmNhYjM0YzUwNTgyMDg2MDcyNGIxYWFhY2U0NzExMmU0M2UwODQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4ZjRiZjE4NzYxNjAyZDNiNTkwYjM3ZDM5OGZhOTk3Nzk3MzBhNzdiNjgxMzhmZGQxNDA3MzQ5MmUzNzY2ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZhMTgyZDkxMjM2YWRkZmJjNTIzNWFhNzg4ODE0ZWYwZTA3ZjE1N2Y3ZWI1NjFkMDUxNDY3YjA4YTVhNGNjNWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         },
         {
-          "resource": "repo://slavik_bot/web_panel.py#L265-L284",
-          "version": "repo-lines-v1:sha256:e78e05968d116be08bb3ec68c0b1f0079dd68fb80e58c1b53b2c9b08bb40b84f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0YTg3YzVjMWJhYzI2YmE5MDk5NjgwZGE1ODM5Njc0ZmQ1NTI1NTlkZDE5MjY3NDYwNDkxNzg1YmYwNWMyNGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU3MDkyM2UwY2U5MzA4NmI0Yjk4OWNmZTJhZDRiMzRjNGRmMWUyMmI5NTg5NWVjOWE1NzQ1Yzc0MWFkNzBkMjkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU0NzljYWRiNWViMjZjZTgxNTg0YTZjYjU4Y2Y2MmFmYzdkNjQ4YzZiODdmMzdlMTkxMTQyNjE2Zjk1ZThmYTUifQ"
+          "resource": "repo://slavik_bot/web_panel.py#L279-L325",
+          "version": "repo-lines-v1:sha256:b9aba0063a4c88f56069024edb0db202674ed05c2afef4202f15b0216e355701:eyJzZWxlY3RlZExpbmVDb3VudCI6NDcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2NzMzZDFhMDA4ZDBlYWI0ODE2MDgxYjAyZThiZmFiMTQzZmExYTI5MzhmNjFjYTk0MzVhNWVmNzkwNjQxYzYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdlM2U3OWFhMjEyYjdjNjg0NGQzYmYxZTgyODIzMGVhYmYwODk2YTFlMjE1M2UzMmM0M2UxNTE5NDAwMmU3NjkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE0ZmJjNTcyM2UzYTJjNDhmYTE4MzM0YmM0YTU0MzgzZDViOGY4YzFiNGQ3ZTU4MzUyZjk0MTA1MThjZjIzMmUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/web_panel.py#L542-L607",
+          "version": "repo-lines-v1:sha256:724112294e16402db063a514d6230f167cb06fa95c90528c1cec9842d6cbcd20:eyJzZWxlY3RlZExpbmVDb3VudCI6NjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhiN2ZmMzhlZGI4NjI3YTQ3ZmU4NmZmZGUzODFkOGVkNGZiZjY4NmY4YmZiMDc0Mjk3MzMxZDUxMGVjNWE5M2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2Y2VhYzg3Njg4YTJkY2RkYjU0NzQxZDIzNTY4MGJkNjk4MzEwOThhMTlhOTY4YzlkYWEzMDEwODllMzhjN2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVjNWI1NDMwNDA0MDA4NzY5MGJjYjIyYTI0YzE3MGUwNWI1NmEwNjA5MzYxYmZkYTcxZGQ0ZjhmYjc1Yzk2ZTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIxMzMwNjZjOWM4N2UwYjAzNGNjZWYzMTc1ZGZkM2IyZGUwN2NhZTRjYzc3YWYxYTcxMDRlNjZiOWU1NWYwMWUifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-08T09:51:05.742Z"
+    "at": "2026-12-14T12:52:29.429Z"
   }
 }

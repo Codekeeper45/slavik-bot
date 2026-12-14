@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Визуальный контур: референсы, арты и безопасность медиа"
-description: "Уровень 3: RefEngine 2.0 с пиксельной проверкой, ArtPipeline с поддержкой до 12 участников на cast sheet и до 16 рефов, изоляцией community-лора от self_*, мульти-арт альбомами TurnAlbum, честным no_refs, Visual QA (Ст. 6 Конституции) и MediaEgressGate."
+description: "Уровень 3: RefEngine 2.0 с пиксельной проверкой, ArtPipeline со style/framing lock и точной геометрией рук в Prompt Master, проверкой хиральности кистей и in-place ремонтом в Visual QA, art_evidence, art_lessons, TurnAlbum и MediaEgressGate."
 tags:
   - art-pipeline
   - turn-album
@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T12:13:33.921Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -31,7 +31,9 @@ sources:
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
-generated: { by: "codex", at: "2026-12-13T12:13:33.921Z" }
+  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
+    resource: repo://tests/test_duet_glm_art_browser_agent.py
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -124,17 +126,19 @@ sequenceDiagram
 
 ## Генерация артов, мульти-арт `TurnAlbum` и Visual QA (`art_pipeline.py`, `album_batch.py`)
 
-### Основные этапы `ArtPipeline._run_job()` (`art_pipeline.py#L1492-L2020`)
-1. **Сбор контекста, до 12 участников на cast sheet, изоляция `community`-лора и Prompt Master:**
-   - При `no_refs=True` (`tool_domains/dispatch.py#L339-L485`) все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`.
-   - В обычном режиме поддерживается до **`MAX_ART_PARTICIPANTS = 12`** участников чата (`batch_helpers.py#L764`): когда аватарок больше, чем свободных слотов модели, лишние собираются на единый подписанный лист `make_avatar_cast_sheet()` (`batch_helpers.py#L785`, устойчивый к битым файлам и точно подрезающий длинные подписи по `draw.textlength`), а `pending_avs` индексируется по номеру слота (без коллизий одинаковых имён). Лимиты вывода и метаданных подняты соответственно (`format_art_refs_caption` до 12 аватарок, `format_art_generation_meta` и `refs_planned` до 16 рефов).
-   - Все запросы лора внутри `ArtPipeline` и `send_fandom_image` используют строго `kind="community"` (и отфильтровывают `self_*` в `list_lore_for_chat`), чтобы личные заметки Славика никогда не утекали в промпты генерации изображений.
-   - Кодирование крупных PNG (>250 КБ) в JPEG (`max_side=1280`) вынесено в `asyncio.to_thread(_vision_part)`, а мультимодальный Prompt Master использует `pm_vision_model`.
-2. **Генерация (Ст. 6 Конституции), групповая полнота Visual QA и поздние in-flight уточнения (`art_pipeline.py#L1435-L1505`, `#L1925-L2020`, `tool_domains/dispatch.py#L351-L425`):**
-   - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне и `visual_qa_check` сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
-   - При замечаниях к результату Славик получает изображение и исходный текст заказа. Он может отправить картинку или один раз запросить исправление.
-   - В `v11.1` `ArtJob` хранит `reply_to_msg_id`, `stage_generation_started`, `pending_clarifications`, `applied_clarifications_count` и `late_edit_applied`. Метод `attach_clarification_to_active_job()` и маршрутизация в `dispatch.py#L351-L425` (ДО списания квоты!) работают в двух фазах: до старта рендера вшивают правку напрямую (`folded=True`), а **после старта рендера** (`stage_generation_started=True`) ставят реальный автоматический проход `clarification_edit` (`queued_late_edit=True`), который `_drain_late_clarifications()` в `_run_job()` исполняет сразу после первого рендера (беря свежий кадр как Reference #1 + сохраняя правку в `prompt` на случай `qa_repair`) и повторно проверяет перед финальной доставкой. При этом новые независимые заказы того же пользователя (даже со словами «фон» или «очки», начинающиеся с `нарисуй`/`сгенерируй`/`создай` без реплая на активный джоб и без перекрытия темы) явно исключаются (`is_fresh_standalone_order`) и никогда не перехватываются как уточнение!
-   - Вердикт `[самопроверка: ...]` пишется в начало `mdesc_saved` (до среза `[:650]`) и отображается в `format_art_generation_meta()` (`batch_helpers.py#L621`).
+### Основные этапы `ArtPipeline._run_job()` (`art_pipeline.py`)
+1. **Сбор контекста, до 12 участников на cast sheet, изоляция `community`-лора и Prompt Master (`run_prompt_master`, `art_pipeline.py#L1364-L1540`):**
+   - При `no_refs=True` все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`.
+   - Поддерживается до **`MAX_ART_PARTICIPANTS = 12`** участников чата (`batch_helpers.py#L765`): лишние аватарки собираются на подписанный лист `make_avatar_cast_sheet()`, лимиты `format_art_refs_caption` и `format_art_generation_meta` расширены до 12 участников / 16 рефов.
+   - **Style / Framing Lock (`art_pipeline.py#L1464-L1471`):** при продолжении серии по референсу или запросе «в стиле рефа» Prompt Master строго сохраняет плотность рендера, освещение, глубину теней, толщину линий и естественную крупность плана референса (не упрощает до плоского мультяшного контура и не отодвигает камеру в далёкий полный рост, если человек этого не просил).
+   - **Точная геометрия рук и контактов (`art_pipeline.py#L1481-L1490`):** для каждой видимой руки указываются `left`/`right`, непрерывная линия рукав → запястье → ладонь/тыльная сторона и сторона большого пальца; при ведении под руку/объятии согласуются расположение героев слева/справа в кадре и порядок перекрытия рук (кто спереди, кто сзади).
+   - Роли приложенных референсов передаются явно через `REFERENCE INDEX` (`EDIT MODE` vs `NEW SCENE`, `art_pipeline.py#L2334-L2345`), а все запросы лора внутри `ArtPipeline` используют строго `kind="community"`.
+2. **Генерация (Ст. 6 Конституции), Visual QA с хиральностью кистей, `in_place` ремонт и поздние уточнения (`art_pipeline.py#L1601-L1710`, `#L2425-L2500`):**
+   - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
+   - **`visual_qa_check()` (`art_pipeline.py#L1665-L1680`):** прослеживает обе руки каждого героя, считает пальцы и отдельно проверяет **хиральность кисти** (правильная сторона большого пальца, отсутствие «левой кисти на правой руке» или вывернутого запястья) как `severity="critical"`.
+   - При замечаниях `ask_slavik_about_art()` (`art_review.py`) получает картинку, исходный заказ и миниатюры рефов; при выборе перерисовки поддерживаются `repair_mode="in_place"` (точечная правка поверх первого кадра в `edit_mode=True` с сохранением композиции/стиля) и полная перерисовка (`redraw`). Пропуск повторной проверки (`qa_skipped`) фиксируется как `verified=None` в `art_evidence.variant()` и не засчитывается как успешная проверка.
+   - Поздние уточнения во время генерации обрабатываются через `attach_clarification_to_active_job()` и `_drain_late_clarifications()` без ложного перехвата новых независимых заказов (`is_fresh_standalone_order`).
+   - Визуальная память концептов (`art_evidence.py`, настройка `art_concepts_enabled`) и опциональные ночные уроки артов (`art_lessons.py`, `/слартопыт` и настройка `art_lessons_enabled` в веб-панели) сохраняют и учитывают опыт удачных/неудачных работ.
 3. **Единый альбом на ход — `TurnAlbum` (`slavik_bot/album_batch.py#L46-L206`):**
    - До 6 вызовов `generate_art` и последующие `send_web_image` в одном ходе резервируют слоты в `TurnAlbum` и уходят одним нативным Telegram-альбомом в порядке вызовов.
    - Переходы состояния слотов `"ready" → "sending"` и проверка `flushed` полностью защищены `self._lock` (исключена гонка double-send между `fulfil()` и `_straggler_timer()`), а сетевая отправка идёт вне блокировки.

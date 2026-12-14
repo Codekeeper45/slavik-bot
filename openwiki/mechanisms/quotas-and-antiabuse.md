@@ -11,7 +11,7 @@ tags:
   - quieter
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T10:36:22.628Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
   - id: openwiki-source-512de4c01c3489ab83e91663
     resource: repo://slavik_bot/quotas.py
