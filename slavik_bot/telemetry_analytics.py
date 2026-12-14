@@ -830,21 +830,11 @@ async def build_review_pack(
     usage = await db.get_model_usage_analytics(chat_id=chat_id, hours=24.0)
     evals = await db.list_eval_runs(limit=3)
 
-    unrev = await db.list_turn_traces(
-        limit=200,
-        chat_id=chat_id,
-        since_id=watermark,
-    )
-    # Chronological order for easier narrative inspection
-    unrev_chrono = list(reversed(unrev))
-
-    cap_anom = max(1, min(40, int(limit_anomalies or 20)))
-    anomalous_sel = await db.list_turn_traces(
-        limit=cap_anom,
-        chat_id=chat_id,
-        only_anomalies=True,
-        since_id=watermark,
-    )
+    from .scenes import page
+    batch = await page(db,chat_id=chat_id or 0,after=watermark,limit=200,pending=not include_all_recent)
+    unrev_chrono = batch["turns"]
+    cap_anom = max(1,min(40,int(limit_anomalies or 20)))
+    anomalous_sel = [t for t in unrev_chrono if t.get("error") or t.get("anomaly_score",0)>=20][:cap_anom]
     anomalous_sel.sort(key=lambda x: (-int(x.get("anomaly_score") or 0), -int(x.get("id") or 0)))
     anom_ids = {int(t["id"]) for t in anomalous_sel}
 
@@ -892,7 +882,7 @@ async def build_review_pack(
     def _compact_turn(t: dict[str, Any]) -> dict[str, Any]:
         tid_s = str(t.get("turn_id") or f"id:{t['id']}")
         steps_clean = []
-        for s in (t.get("steps") or [])[:16]:
+        for s in (t.get("steps") or []):
             if not isinstance(s, dict):
                 continue
             steps_clean.append({
@@ -972,6 +962,7 @@ async def build_review_pack(
         "generated_at": datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M:%S UTC+5"),
         "bot_version": get_bot_version(),
         "chat_id": chat_id,
+        "page": batch,
         "watermark": {
             "prev_trace_id": watermark,
             "from_trace_id": from_tid,

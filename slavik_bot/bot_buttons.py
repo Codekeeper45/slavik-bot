@@ -14,6 +14,8 @@ import logging
 import re
 from typing import Any, Optional, Sequence
 
+from .forum_delivery import send_in_topic
+
 log = logging.getLogger("slavik.bot_buttons")
 
 TOOL_NAME = "click_bot_button"
@@ -395,7 +397,7 @@ async def click_message_button(
             )
             sent_id = int(s_ids[0]) if s_ids else 0
         else:
-            sm = await client.send_message(chat_id, b_txt, reply_to=mid)
+            sm = await send_in_topic(client.send_message, chat_id, b_txt, thread_id=ctx_tid, reply_to=mid)
             sent_id = int(getattr(sm, "id", 0) or 0)
         if sent_id and getattr(ctx, "db", None) is not None:
             try:

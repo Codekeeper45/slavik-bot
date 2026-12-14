@@ -41,7 +41,11 @@ def manifest(conn: sqlite3.Connection, start, end, owner):
                 "completion_tokens",
             )
         }
-        old["steps"] = json.loads(t["steps_json"] or "[]")
+        try:
+            old["steps"] = json.loads(t["steps_json"] or "[]")
+        except ValueError:
+            old["steps"] = []
+            old["steps_incomplete"] = True
         old["sent"] = json.loads(t["sent_msg_ids_json"] or "[]")
         if t["trigger_kind"] == "art_bg":
             pairs.append({"old": old})
@@ -60,7 +64,7 @@ def manifest(conn: sqlite3.Connection, start, end, owner):
             "origin_msg_id": t["trigger_msg_id"],
             "chat_id": t["chat_id"],
             "chat_title": t["title"],
-            "is_dm": t["chat_type"] == "private",
+            "is_dm": t["chat_type"] in ("private","dm"),
             "sender_id": uid,
             "sender_name": t["sender_name"],
             "sender_username": t["sender_username"],
@@ -83,19 +87,14 @@ def manifest(conn: sqlite3.Connection, start, end, owner):
     return pairs
 
 
-def clean_seed(conn: sqlite3.Connection, start, *, no_examples=False):
-    # Imported examples are dated by review time. Check the original source turn instead.
-    if no_examples:
-        conn.execute("DELETE FROM voice_wins")
-    else:
-        conn.execute(
-            """DELETE FROM voice_wins WHERE NOT EXISTS (
-            SELECT 1 FROM turn_traces t WHERE t.turn_id=voice_wins.turn_id
-            AND t.turn_id<>'' AND t.ts<?)""",
-            (start,),
-        )
-
+def clean_seed(conn: sqlite3.Connection, start):
     # Remove mutable state without a historical timestamp and prevent direct answer leakage.
+    # A snapshot can contain jobs and source text from after the trigger.
+    # Older snapshots predate background analysis and have none of these tables.
+    for table in ("voice_turns","voice_wins","task_runs","trace_spans","trace_blobs","trace_sources","context_snapshots",
+                  "scene_evaluations","review_coverage","delivery_receipts","recorder_stats","analysis_rows", "analysis_notes", "analysis_jobs", "analysis_erasure"):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            conn.execute(f"DELETE FROM {table}")
     for table in [
         "turn_traces",
         "decision_log",
@@ -110,7 +109,6 @@ def clean_seed(conn: sqlite3.Connection, start, *, no_examples=False):
         "memory_snapshots",
         "memory_jobs",
         "chat_window_state",
-        "voice_turns",
         "media_safety_cache",
         "agenda_items",
     ]:
@@ -140,6 +138,8 @@ def cut_history(conn: sqlite3.Connection, case):
     conn.execute("PRAGMA journal_mode=OFF")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA synchronous=OFF")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='visual_sightings'").fetchone():
+        conn.execute("DELETE FROM visual_sightings WHERE changed_at>=?", (ts,))
     conn.execute(
         "DELETE FROM messages WHERE ts>=? OR (chat_id=? AND msg_id>=?)", (ts, cid, mid)
     )

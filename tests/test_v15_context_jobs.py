@@ -302,10 +302,9 @@ async def test_topic_only_first_chunk_and_failed_selection(ctx):
     assert (await ex.execute_outcome("delivery_target", {"reset": True})).ok
 
 
-async def test_claude_director_sees_link_and_full_request(ctx):
-    from slavik_bot.tg_client import SlavikUserbot
+async def test_director_sees_link_and_full_request(ctx):
     from slavik_bot.turn_context import recall_brief
-    from slavik_bot.voice_lab import DIRECTOR_MODEL
+    from slavik_bot.style_coach import DEFAULT_STYLE_COACH_MODEL, generate_style_coach_hint
 
     memory = NS(
         shown_refs=["M-11"],
@@ -320,23 +319,16 @@ async def test_claude_director_sees_link_and_full_request(ctx):
         dict(msg_id=1, sender_id=5, sender_name="Петя", text="соседний раздел", _other_topic=True),
         dict(msg_id=2, sender_id=6, sender_name="Лена", text="картина", reply_to_msg_id=1),
     ]
-    await SlavikUserbot._voice_new_turn(
-        ctx,
-        chat=ctx.chat,
-        chat_id=-55,
-        recent=recent,
-        msg_id=3,
-        sender_name="Петя",
-        trigger_text="x" * 700 + " не архивом",
-        trigger_kind="direct",
-        turn_id="test",
-        scene_context=recall_brief(memory),
+    await generate_style_coach_hint(
+        ctx.llm, chat_id=-55, chat_title="Тест", sender_name="Петя",
+        recent_msgs=recent, trigger_text="x" * 700 + " не архивом",
+        extra_context=recall_brief(memory),
     )
     call = ctx.llm.chat_complete.await_args
-    assert call.kwargs["model"] == DIRECTOR_MODEL and not call.kwargs["allow_fallback"]
-    body = call.args[0][-1]["content"]
-    assert all(x in body for x in ("афиша", "не архивом", "#2 → #1", "Лена"))
-    assert "соседний раздел" not in body and "не показывать" not in body
+    assert call.kwargs["model"] == DEFAULT_STYLE_COACH_MODEL and not call.kwargs["allow_fallback"]
+    body = call.kwargs["messages"][-1]["content"]
+    assert all(x in body for x in ("афиша", "не архивом", "#2 ->#1", "Лена", "[другая тема"))
+    assert "не показывать" not in body
 
 
 async def test_forget_removes_derived_data_and_respects_scope(ctx):
@@ -355,20 +347,6 @@ async def test_forget_removes_derived_data_and_respects_scope(ctx):
     new = json.loads(await jobs.command(ctx, dict(action="start", limit=3)))["id"]
     assert new != jid and await jobs.tick(bot)
     assert not await jobs.rows(ctx.db, "SELECT * FROM analysis_rows WHERE sender_id=?", row["sender_id"])
-
-
-async def test_voice_tables_follow_the_connection(tmp_path):
-    from slavik_bot import voice_lab
-
-    for n in range(3):
-        db = Database(tmp_path / f"voice{n}.sqlite")
-        await db.connect()
-        try:
-            await voice_lab.ensure_tables(db)
-            assert db.conn in voice_lab._READY
-            assert await jobs.rows(db, "SELECT * FROM voice_wins") == []
-        finally:
-            await db.close()
 
 
 def test_dream_needs_later_evidence_and_terminal_state():
@@ -405,22 +383,19 @@ async def test_stopped_page_cannot_advance_snapshot(ctx):
     assert not await jobs.rows(ctx.db, "SELECT * FROM analysis_notes")
 
 
-async def test_v15_voice_and_abstention(ctx):
-    from slavik_bot import voice_lab as voices
+async def test_peak_voice_uses_december_character_and_two_director_ideas(ctx):
     from slavik_bot.style_coach import generate_style_coach_hint
     from slavik_bot.persona import build_static_system_prompt, SLAVIK_DEEP_PROMPT
-    await ctx.db.set_setting("voice_profile", "new")
-    active = voices.generation_profile(await voices.voice_profile(ctx.db, ctx.chat_id))
-    assert active == "dec8_plus"
-    assert voices.generation_profile("v14") == "new"
     prompt = build_static_system_prompt({"id": "slavik", "system_prompt": SLAVIK_DEEP_PROMPT},
-                                        {}, [], voice_profile=active)
-    assert voices.PLUS_VOICE in prompt and "длинного тире" in prompt
-    llm = NS(chat_complete=AsyncMock(return_value={"content": "[PASS]"}))
+                                        {}, [])
+    assert prompt.startswith(SLAVIK_DEEP_PROMPT.strip()) and "Твой голос\n" not in prompt
+    llm = NS(chat_complete=AsyncMock(return_value={"content": "Первый заход. Второй заход."}))
     hint = await generate_style_coach_hint(llm, chat_id=-55, chat_title="Тест", sender_name="Вася",
-        trigger_text="Спасибо", recent_msgs=[], plus=True, custom_prompt=voices.plus_coach_prompt())
-    assert hint["abstained"] and hint["ok"] and not hint["hint"] and not hint["error"]
-    assert "2 коротких захода" not in llm.chat_complete.call_args.kwargs["messages"][1]["content"]
+        trigger_text="Спасибо", recent_msgs=[])
+    assert hint["ok"] and hint["hint"].startswith("Первый заход")
+    sys_msg, user_msg = llm.chat_complete.call_args.kwargs["messages"]
+    assert "два разных захода" in user_msg["content"]
+    assert "продолжение игры" in sys_msg["content"]
 
 
 async def test_analysis_blocked_rechecks_and_private_brief(ctx):
@@ -437,7 +412,31 @@ async def test_analysis_blocked_rechecks_and_private_brief(ctx):
 async def test_quote_partial_is_not_a_success(monkeypatch):
     from slavik_bot.tool_domains import primitives as pr
     monkeypatch.setattr(pr, "_fetch_fx_rates", AsyncMock(return_value=({"KZT": 500}, "test")))
-    result = await pr.exec_live_quote(symbols=["USD/KZT","XAU/USD"])
+    # Metal quotes have their own provider since v16. Model a real upstream outage.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req:httpx.Response(503))) as client:
+        result = await pr.exec_live_quote(symbols=["USD/KZT","XAU/USD"],http_client=client)
     assert result["partial"] and not result["ok"]
     assert result["quotes"][0]["source"] == "test"
     assert result["quotes"][1]["requested"] == "XAU/USD" and not result["quotes"][1]["ok"]
+
+async def test_revise_job_while_running(ctx):
+    db=ctx.db
+    start=json.loads(await jobs.command(ctx,dict(action="start",limit=30)))
+    jid=start["id"]
+    stale=(await jobs.rows(db,"SELECT * FROM analysis_jobs WHERE id=?",jid))[0]
+    await db.save_message(ctx.chat_id,28,77,"Автор","",None,"источник")
+    updated=json.loads(await jobs.command(ctx,dict(action="amend",job_id=jid,instructions="добавь сравнение")))
+    assert updated["version"]==2
+    assert not await jobs.checkpoint(db,stale,"map")
+    source=json.loads(await jobs.command(ctx,dict(action="add_source",job_id=jid,message_id=28)))
+    assert source["changes"][-1]["source_id"]==28
+    await jobs.write(db,"UPDATE analysis_jobs SET stage='sending'")
+    with pytest.raises(ValueError):
+        await jobs.command(ctx,dict(action="amend",job_id=jid,instructions="другое"))
+
+
+async def test_unlinked_not_consumed(ctx):
+    u=TurnUpdates(ctx.msg_id)
+    await ctx.db.save_message(ctx.chat_id,ctx.msg_id+1,ctx.sender_id,"Автор","",None,"покажи ещё график")
+    assert "график" in await u.consume(ctx)
+    assert not u.new_ids and not await u.poll(ctx)

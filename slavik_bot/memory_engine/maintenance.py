@@ -45,6 +45,7 @@ async def forget_user(
         # Purge derived analysis too. A summary cannot be safely split back into individual authors.
         from ..analysis_jobs import erase_user_locked
         await erase_user_locked(engine.conn, cid, uid, now)
+        await engine.db.flight.erase_locked(cid)
 
         # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
         alias_terms: set[str] = set()
@@ -139,6 +140,10 @@ async def forget_user(
             except Exception:
                 pass
 
+        await engine.conn.execute(
+            "DELETE FROM visual_sightings WHERE (subject_id=? OR source_user=?) AND (? OR chat_id=?)",
+            (uid, uid, int(all_chats), cid),
+        )
         if all_chats:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
             await engine.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))

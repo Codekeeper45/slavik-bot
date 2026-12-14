@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
-title: "База данных SQLite и управление состоянием (v13)"
-description: "Уровень 4: модель данных slavik.db v13 (db.py, memory_engine/schema.py с расширенной relationship_events, memory_media_links, sent_media_log и unified family='self'), 79 миграций MIGRATIONS (вкл. chats.afterthought_enabled), retention-pin в rotate_chat_auto_gallery, блокировки _vec_lock/_write_lock и history_sync.py."
+title: "База данных SQLite и управление состоянием"
+description: "Уровень 4: модель данных slavik.db (db.py, memory_engine/schema.py, stream_moments.py, art_lessons.py, flight.py), 32 глобальные KV-настройки в settings, миграции MIGRATIONS, vec_index с 30-сек батчингом и гейтом шума, блокировки _vec_lock/_write_lock, data/browser_files и history_sync.py."
 tags:
   - reference
   - database
@@ -12,10 +12,14 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-09T19:10:42.090Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
+  - id: openwiki-source-67bbe13aa75b1f5c45c860fe
+    resource: repo://slavik_bot/art_lessons.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
   - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
     resource: repo://slavik_bot/history_sync.py
   - id: openwiki-source-6737f2fd205ac68413a78e92
@@ -30,7 +34,7 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -87,7 +91,7 @@ erDiagram
 ### 1. Конфигурация, чаты и сообщения (`db.py`)
 | Таблица | Назначение |
 | :--- | :--- |
-| `settings` | Глобальные KV-настройки рантайма (`chat_model`, `aux_model`, `video_model`, `video_director_model`, `tier_specs_json`, `pricing_config_json`, `cliproxy_management_password` — фильтруется из `/api/status` и `/api/settings`, пороги ИИ-Оценщика, шортнеймы стикерпаков). |
+| `settings` | Глобальные KV-настройки рантайма (32 управляемых ключа панели: модели `chat_model`, `aux_model`, `vision_model`, `video_model`, `video_director_model`, `video_director_effort`, `dream_model`, `afterthought_model`, `domain_study_model`, `image_model`, `browser_agent_model`, дуэт `style_coach_enabled`, `style_coach_mode`, `style_coach_model`, `style_consult_model`, `style_post_tool_enabled`, `style_coach_intensity`, `style_coach_prompt`, автономные флаги `visual_qa_enabled`, `art_concepts_enabled`, `art_lessons_enabled`, `self_growth_enabled`, `custom_llm_*`, плюс внутренние `tier_specs_json`, `pricing_config_json`, `cliproxy_management_password` — секреты фильтруются через `SECRET_SETTINGS`). |
 | `chats` | Полная конфигурация каждого чата: режимы ответов (`reply_mode`, `allow_mentions`, `allow_spontaneous`, `allow_context_ai`, `context_reply_threshold`, `context_reply_cooldown_sec`), бюджеты и `strict_hard_limits`, оверрайды моделей/персоны/голоса, права (`allow_nsfw`, `allow_tg_links`, `allow_sandbox`, `sandbox_owner_only`, `dream_enabled` по умолчанию `0`, **`afterthought_enabled`** по умолчанию `0` — тумблер батч-рефлексии «Послевкусие» `v13`). |
 | `messages` | Локальный архив сообщений Telegram (до `max_stored_msgs_per_chat = 25000` на чат, поддержка `thread_id` форумов, `reactions_json` для `get_top_liked_bot_replies()`; индексы по `(chat_id, ts)`, `(chat_id, msg_id)`, `(chat_id, thread_id, ts)`, `(chat_id, sender_id, ts)`, `(chat_id, media_type, ts)`). |
 | `chat_summaries` | Сжатая память чата (`rolling_summary`), `last_summarized_msg_id` и `daily_pulse` / `pulse_date`. |
@@ -108,8 +112,8 @@ erDiagram
 | :--- | :--- |
 | `stickers`, `media_vault` | Каталог сохранённых стикеров (`InputDocument`) и Медиа-сейф чата (`file_path`, `dhash`, `source_kind` manual vs generated, `vision_desc`). |
 | `media_safety_cache` | Персистентный кэш `MediaEgressGate` по `sha256` и 64-битному `dhash` (для статических фото). |
-| `vec_index` + `vec_fts` (FTS5) | Гибридный индекс `HybridVectorMemory`: 768d `float16` BLOB-векторы (`gemini-embedding-2`) по `kind` (`msg`, `memory_item`, `vault`) с синхронным `vec_fts.rowid == vec_index.id` (`_sync_vec_fts_rowids`). |
-| `visual_entities`, `media_ocr_index`, `media_ocr_fts` (FTS5) | Реестр визуальных сущностей RefEngine 2.0 (`community_oc`/`public_canon`/`real_person`) и раздельный поиск по `caption_text` / `ocr_text` / `visual_desc`. |
+| `vec_index` + `vec_fts` (FTS5) | Гибридный индекс `HybridVectorMemory`: 768d `float16` BLOB-векторы (`gemini-embedding-2`) по `kind` (`msg`, `memory_item`, `vault`, `sticker`, `gif`) с синхронным `vec_fts.rowid == vec_index.id`; короткий шум в `msg` пишется в `vec_fts` локально без векторного вызова API (`is_worth_msg_embedding`), остальные записи сбрасываются 30-сек батчами до 48. |
+| `visual_entities`, `visual_sightings`, `art_lessons`, `media_ocr_index`, `media_ocr_fts` (FTS5) | Реестр визуальных сущностей RefEngine 2.0, локальные наблюдения внешности (`visual_sightings`), опциональные ночные уроки артов (`art_lessons` в `art_lessons.py#L28`) и раздельный поиск по `caption_text` / `ocr_text` / `visual_desc`. |
 | `artifact_versions` | Версионирование графиков/файлов из `python_repl` с рецептом кода для точечных правок. |
 | `media_sources`, `media_transcripts` (`stream_moments.py`) | Каталог проиндексированных видео/стримов (`source_key`, `chat_id`, `status`) и 600-секундных STT-срезов с изоляцией по `chat_id` и записью под `db._write_lock`. |
 
@@ -134,6 +138,7 @@ erDiagram
 | `model_usage_log` | Универсальный биллинг каждого вызова LLM/Decision/Embeddings/Art (`cost_usd`, `cost_rub`, `subsystem`, `bot_version`). |
 | `benchmark_snapshots` | Исторические часовые, стартовые и постревью снапшоты `Slavik Index` для графика трендов. |
 | `eval_runs`, `eval_case_results`, `ai_reviews` | Результаты прогонов «Экзамена Славика» и вердикты ИИ-Оценщика (Antigravity) с `from_trace_id..to_trace_id` watermark. |
+| `task_runs`, `trace_spans`, `trace_blobs`, `context_snapshots`, `delivery_receipts`, `review_coverage`, `scene_evaluations`, `trace_sources`, `recorder_stats` (`flight.py`) | Бортовой самописец (`flight.py#L21-L45`): дедуплицированные сжатые снимки артов/контекста, подтверждённые квитанции доставки по темам форума и связь фоновых заданий с породившим ходом. |
 
 ---
 
@@ -177,8 +182,8 @@ erDiagram
 | `messages` | До `max_stored_msgs_per_chat = 25 000` на чат (обрезка при записи) |
 
 ### Вне-БД состояние на диске (`data/`) и в RAM
-- **Диск:** `data/slavik.session` (Telethon), `data/logs/slavik_events.jsonl` + до 10 `.gz` архивов (до 25 МБ каждый), `data/media_vault/` (сохранённые фото/стикеры/арты), `data/outbox/<id>.json` + `done/`/`failed/` (отложенная доставка видео `media_outbox.py`), `data/daily_life/YYYY-MM-DD.json` (повестка дня `LivingEngine`), `data/sandbox/chat_<id>[_owner]/` (рабочие директории Docker, вкл. `*_clips.json` и `mashup_manifest.json` для быстрых ~15с правок мешапов), `data/cache/` (кэш стикерпаков `RefEngine`, а также `data/cache/archive_words/picks.json` и персистентный кэш бракованных спикеров `bad_speakers.json` под `_CACHE_IO_LOCK`).
-- **RAM (сбрасывается при рестарте):** кольцевой буфер телеметрии (`1 500` событий), `_own_msgs` в `AntiBanSender` (`5 000` ID), `_img_safety_cache` (`512` вердиктов), кэш `FishVoiceCatalog` (`256` запросов, TTL 180с), `_user_inflight` и `_chat_locks`, матрицы `LocalStaticDenseIndex` (со stale-while-revalidate через `_dense_built_at` и `_dense_refresh_inflight` на крупных корпусах `≥ 60` записей: пересборка в фоне при `≥ 25` записях или `≥ 10 мин` без GIL-блокировки горячего хода), а также RAM-кэши System 1 в `MemoryEngine` (`_eligible_cache` с инвалидацией по `_corpus_revs`/`_fence_rev` и `_null_cache` — удерживают recall `< 50 мс`).
+- **Диск:** `data/slavik.session` (Telethon), `data/logs/slavik_events.jsonl` + до 10 `.gz` архивов (до 25 МБ каждый), `data/media_vault/` (сохранённые фото/стикеры/арты), `data/browser_files/` (временный actor-scoped пул скриншотов и скачиваний Camofox/`browser_agent`, TTL 30 мин, лимит 250 МБ), `data/outbox/<id>.json` + `done/`/`failed/` (отложенная доставка видео `media_outbox.py`), `data/daily_life/YYYY-MM-DD.json` (повестка дня `LivingEngine`), `data/sandbox/chat_<id>[_owner]/` (рабочие директории Docker, вкл. `*_clips.json` и `mashup_manifest.json`), `data/cache/` (кэш стикерпаков `RefEngine`, `archive_words/picks.json` и `bad_speakers.json`).
+- **RAM (сбрасывается при рестарте):** кольцевой буфер телеметрии (`1 500` событий), `BrowserAgentManager.jobs` (активные и недавние фоновые задачи DeepSeek браузер-субагента, до 40 записей), очередь микро-батча `HybridVectorMemory._pending_embed_batch` и кэш query-векторов (`1 024` ключей, TTL `3 600 с`), `_own_msgs` в `AntiBanSender`, `_img_safety_cache`, кэш `FishVoiceCatalog`, `_user_inflight` и `_chat_locks`, матрицы `LocalStaticDenseIndex` и RAM-кэши System 1 в `MemoryEngine`.
 
 ---
 
@@ -212,7 +217,7 @@ erDiagram
 - 100% runtime-методов записи `Database` и `StreamMoments` сериализуются через `self._write_lock`, а `export_chat_context()` создаёт приватные `.json.gz` бэкапы (`0600`) вне event loop через `asyncio.to_thread()`.
 
 ### Наблюдения и техдолг
-- `slavik_bot/db.py` насчитывает **`5 576` строк**, объединяя DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры, бэкапы и аналитику телеметрии (включая `get_local_messages_range` на `#L1171`).
+- `slavik_bot/db.py` насчитывает **`5 966` строк**, объединяя DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры, бэкапы и аналитику телеметрии.
 
 ### Рекомендации
 - При добавлении нового поля в таблицу `chats` всегда проверять 4 точки синхронизации: `SCHEMA_SQL`, `MIGRATIONS`, `Database.update_chat().allowed` и `ChatUpdateReq` в `web_panel.py`.

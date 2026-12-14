@@ -4,6 +4,7 @@ import tempfile
 
 from ._shared import *  # noqa: F401,F403
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+from ..forum_delivery import send_in_topic
 from ..media_gate import sniff_media_kind
 from ..netguard import assert_public_url
 from ..stream_moments import MAX_DURATION_SEC, NON_OWNER_MAX_DURATION_SEC
@@ -20,7 +21,8 @@ from ..video_studio import (
 
 
 class SandboxBridgeMixin:
-    async def _sandbox_rpc(self, method: str, args: dict[str, Any]) -> Any:
+    async def _sandbox_rpc(self, method: str, args: dict[str, Any], *,
+                           browser_file: tuple[Path, bytes] | None = None) -> Any:
         """Capability bridge. Every call is scoped to THIS chat_id / workspace and goes through the same
         permission flags and quotas as the direct tools (no bypass via python_repl)."""
         c = self.ctx
@@ -294,20 +296,15 @@ class SandboxBridgeMixin:
             art_report: dict[str, Any] = {}
             try:
                 img_bytes, mime = await c.art.generate_sync(
-                    report=art_report,
-                    client=c.client,
-                    chat=c.chat,
-                    user_id=c.sender_id,
-                    user_name=c.sender_name,
-                    raw_request=prompt,
-                    extra_ref_paths=ref_paths,
-                    ref_msg_ids=ref_msg_ids,
-                    ref_media_ids=ref_media_ids,
-                    ref_urls=ref_urls,
-                    ref_notes=str(args.get("ref_notes") or ""),
-                    edit_mode=bool(args.get("edit_mode", False)),
-                    use_prompt_master=bool(args.get("use_prompt_master", True)),
+                    report=art_report, client=c.client, chat=c.chat, user_id=c.sender_id, user_name=c.sender_name,
+                    raw_request=prompt, extra_ref_paths=ref_paths, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
+                    ref_urls=ref_urls, ref_notes=str(args.get("ref_notes") or ""), edit_mode=bool(args.get("edit_mode", False)),
+                    use_prompt_master=bool(args.get("use_prompt_master", True)), aspect_ratio=str(args.get("aspect_ratio") or ""),
                 )
+            except Exception:
+                if hasattr(c.quotas, "refund_art"):
+                    await c.quotas.refund_art(c.chat_id, c.quota_user_id, q)
+                raise
             finally:
                 for p in tmp_refs:
                     p.unlink(missing_ok=True)
@@ -746,7 +743,7 @@ class SandboxBridgeMixin:
                 or bool(args.get("as_circle", False))
             )
         ):
-            fp, raw_v = self._read_ws_file(str(args.get("path") or ""))
+            fp, raw_v = browser_file or self._read_ws_file(str(args.get("path") or ""))
             cap = str(args.get("caption") or "").strip()[:1000] or None
             as_circle = bool(args.get("as_circle", False))
             as_gif = bool(args.get("as_gif", False))
@@ -764,6 +761,8 @@ class SandboxBridgeMixin:
                 priv_fp = Path(td) / _safe_fname(fp.name, "video.mp4")
                 priv_fp.write_bytes(raw_v)
                 qa = await preflight_verify_media(priv_fp)
+                from ..flight import record
+                record("video.preflight",qa,artifact=hashlib.sha256(raw_v).hexdigest(),ok=qa.get("ok"))
                 if not qa.get("ok") and not bool(args.get("skip_preflight", False)):
                     # Warn only on hard-broken videos (zero duration / missing stream)
                     if not (qa.get("info") or {}).get("vcodec") and fp.suffix.lower() in VIDEO_EXTS:
@@ -831,6 +830,8 @@ class SandboxBridgeMixin:
                 _send_kw["attributes"] = [DocumentAttributeVideo(duration=dur_i, w=w_i, h=h_i, supports_streaming=True)]
 
             sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
+            if browser_file and not sent_id:
+                return {"ok": False, "error": "Telegram не вернул ID. Перед повтором проверь историю чата."}
             self._record_media_send()
             c.sent_file_hashes_in_turn.add(f_sha)
             c.sent_media_in_turn = True
@@ -838,7 +839,7 @@ class SandboxBridgeMixin:
             c.replied_to_trigger_in_turn = True
             mtype = "video_note" if as_circle else ("gif" if as_gif else ("document" if is_doc_upload else "video"))
             from .archive_mashup import record_sent_mashup_manifest
-            saved_desc = record_sent_mashup_manifest(
+            saved_desc = f"Видео из браузера ({out_fname})" if browser_file else record_sent_mashup_manifest(
                 fp,
                 sent_id=int(sent_id or 0),
                 out_fname=out_fname,
@@ -849,6 +850,8 @@ class SandboxBridgeMixin:
                 ws_root=self._ws_root(),
                 safe_write_fn=lambda p, b: safe_write_workspace(p, b, root=self._ws_root()),
             )
+            record("video.delivery",dict(sent_id=sent_id,format=mtype,duration=dur_i,width=w_i,height=h_i),
+                   artifact=f_sha,ok=bool(sent_id))
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             return {
                 "ok": True,
@@ -863,7 +866,7 @@ class SandboxBridgeMixin:
             }
 
         if method in ("send_photo", "send_file"):
-            fp, data = self._read_ws_file(str(args.get("path") or ""))
+            fp, data = browser_file or self._read_ws_file(str(args.get("path") or ""))
             cap = str(args.get("caption") or "").strip()[:1000] or None
             is_voice = bool(args.get("voice_note", False))
             if is_voice and not c.chat.get("allow_voice", 1):
@@ -900,7 +903,8 @@ class SandboxBridgeMixin:
                 and bool(args.get("as_gif", False))
                 and ((len(data) >= 8 and data[4:8] == b"ftyp") or fp.suffix.lower() in (".mp4", ".mov", ".m4v"))
             )
-            is_doc_upload = (method == "send_file") and (not is_voice) and (not img_mime) and (not is_gif_video)
+            force_original = bool(browser_file and args.get("as_document"))
+            is_doc_upload = (method == "send_file") and not is_voice and (force_original or not img_mime) and not is_gif_video
             if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
                 return {
                     "ok": False,
@@ -925,6 +929,8 @@ class SandboxBridgeMixin:
                     "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
                     "thread_id": c.delivery_topic,
                 }
+                if force_original:
+                    _send_kw["force_document"] = True
                 if is_gif_video:
                     # In Telethon, nosound_video=True PREVENTS Telegram from treating silent MP4 as a GIF!
                     # Passing nosound_video=False + DocumentAttributeAnimated() delivers a true auto-looping inline GIF.
@@ -967,14 +973,18 @@ class SandboxBridgeMixin:
                         "error": f"В этом чате Telegram запретил отправку данного типа медиа ({type(send_err).__name__}). Ответь текстом.",
                     }
                 raise
+            if browser_file and not sent_id:
+                return {"ok": False, "error": "Telegram не вернул ID. Перед повтором проверь историю чата."}
             self._record_media_send()
             mtype = "voice" if is_voice else ("gif" if is_gif_video else ("photo" if method == "send_photo" else "document"))
-            if img_mime and mtype == "document":
+            if img_mime and mtype == "document" and not force_original:
                 mtype = "photo"
-            saved_desc = f"Создано в python_repl ({bio.name})"
+            from ..flight import record
+            record("file.delivery",dict(sent_id=sent_id,format=mtype,name=bio.name,size=len(data)),artifact=f_sha,ok=bool(sent_id))
+            saved_desc = f"Из браузера ({bio.name})" if browser_file else f"Создано в python_repl ({bio.name})"
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
-            if img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
+            if not browser_file and img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
                 async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = bytes(data), _mime: str = img_mime, _bname: str = bio.name) -> None:
                     try:
                         vis_mdl = c.chat.get("vision_model_override") or await c.db.get_setting(
@@ -1012,7 +1022,7 @@ class SandboxBridgeMixin:
                 c.verified_msg_ids.add(int(sent_id))
                 record_call_effect("sent_media_ids", [int(sent_id)])
                 # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
-                if c.memory_engine is not None:
+                if not browser_file and c.memory_engine is not None:
                     try:
                         ws_path_s = str(args.get("path") or f"/workspace/{fp.name}")[:300]
                         full_recipe = "\n\n# --- cell ---\n".join(c.repl_code_history[-8:])[:24000] if c.repl_code_history else c.last_repl_code
@@ -1392,7 +1402,8 @@ class SandboxBridgeMixin:
             expl = str(args.get("explanation") or "").strip()[:200] or None
             media_poll = InputMediaPoll(poll=poll, correct_answers=correct, solution=expl, solution_entities=([] if expl else None))
             _rt_poll = (c.delivery_reply if c.target else None) or c.delivery_topic or c.delivery_reply
-            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, media_poll, reply_to=_rt_poll))
+            sent_msg = await c.sender.run_action_safe(c.chat_id, lambda: send_in_topic(
+                c.client.send_file, c.chat_id, media_poll, thread_id=c.delivery_topic, reply_to=_rt_poll))
             sent_id = sent_msg.id if sent_msg else None
             if sent_msg is not None and getattr(c, "db", None) is not None and hasattr(c.db, "upsert_chat_poll"):
                 try:
@@ -1457,7 +1468,8 @@ class SandboxBridgeMixin:
             em = resolve_dice_emoji(str(args.get("emoji") or "🎲"))
             self._consume_media_send()
             _rt = c.delivery_reply or (int(c.delivery_topic) if getattr(c, "delivery_topic", 0) else None)
-            sent = await c.sender.run_action_safe(c.chat_id, lambda: c.client.send_file(c.chat_id, InputMediaDice(emoticon=em), reply_to=_rt))
+            sent = await c.sender.run_action_safe(c.chat_id, lambda: send_in_topic(
+                c.client.send_file, c.chat_id, InputMediaDice(emoticon=em), thread_id=c.delivery_topic, reply_to=_rt))
             val = getattr(getattr(sent, "media", None), "value", None)
             sent_id = sent.id if sent else None
             desc = format_dice_desc(em, val)

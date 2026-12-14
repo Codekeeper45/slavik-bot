@@ -238,6 +238,9 @@ async def upsert_evolution_entry(
     if db is None or getattr(db, "conn", None) is None:
         return {"ok": False, "error": "db_unavailable"}
 
+    # Preserve migration, correction and forgetting. Automatic personality edits can be paused independently.
+    if not legacy_ref and hasattr(db, "get_setting") and await db.get_setting("self_growth_enabled", "1") == "0":
+        return {"ok": False, "error": "self_growth_paused", "detail": "Изменения характера отключены"}
     t_clean = str(topic or "").strip()[:80]
     s_clean = str(statement or "").strip()[:280]
     if not s_clean:
@@ -816,6 +819,39 @@ async def change_evolution_entry(
 async def _run_locked(lock: Any, coro_fn: Any) -> Any:
     async with lock:
         return await coro_fn()
+
+
+async def search_self_entries(db: Any, chat_id: int, query: str, *, limit: int = 2) -> list[dict[str, Any]]:
+    """Self-memory the 8 December way: only what fits the conversation, shaped as `О СЕБЕ` lore rows.
+
+    Full-text search over active `memory_items(family='self')` of this chat and the global scope (0).
+    """
+    lim = max(0, min(6, int(limit)))
+    if lim == 0 or db is None or _ro_conn(db) is None or not await _has_memory_items(db):
+        return []
+    from .engine import _build_multi_scope_fts_match
+
+    match = _build_multi_scope_fts_match([int(chat_id), 0], str(query or "")[:400])
+    if not match:
+        return []
+    try:
+        cur = await _ro_conn(db).execute(
+            """SELECT m.* FROM memory_fts_v3 f JOIN memory_items m ON m.id = f.item_id
+               WHERE memory_fts_v3 MATCH ? AND m.scope_chat_id IN (0, ?) AND m.family = 'self' AND m.status = 'active'
+                 AND m.superseded_by_id IS NULL
+               ORDER BY rank LIMIT ?""",
+            (match, int(chat_id), lim),
+        )
+        rows = await cur.fetchall()
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows or ():
+        e = _row_to_evo_dict(r)
+        stmt = str(e.get("statement") or "").replace("\n", " ").strip()
+        if stmt:
+            out.append({"slug": f"self_mem_{int(e.get('id') or 0)}", "title": str(e.get("topic") or "").strip()[:75], "content": stmt})
+    return out
 
 
 def format_self_evolution_block(entries: Sequence[dict[str, Any]], *, max_chars: int = 720) -> str:

@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Память 3.0, граф, «Послевкусие» и визуальная память (v13)"
-description: "Уровень 3: Cognitive Memory 3.0 (System 1/2, Eq.1–Eq.5, граф, федерация, GDPR forget_user) и Personality 2.0 (v13): парный recall отношений, батч-рефлексия «Послевкусие» (afterthought.py), единый слой family='self' в memory_items, добровольная визуальная и стикерная память (memory_media_links, sent_media_log, retention-pin) и расширенный каскад forget_me."
+title: "Память 3.0, граф, «Послевкусие» и визуальная память"
+description: "Уровень 3: Cognitive Memory 3.0 (System 1/2, Eq.1–Eq.5, граф, федерация, GDPR forget_user), оптимизированный гибридный индекс Gemini Embedding 2 (гейт шума is_worth_msg_embedding, 30-сек микро-батчинг до 48, 1-часовой LRU-кэш запросов), «Послевкусие», единый family='self', визуальная память и LivingEngine на бесплатном поиске."
 tags:
   - memory
   - knowledge-graph
@@ -13,14 +13,12 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-09T19:10:42.090Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
-  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
-    resource: repo://slavik_bot/db.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
   - id: openwiki-source-a75c95ae33635ca874d0c631
     resource: repo://slavik_bot/living_engine.py
-  - id: openwiki-source-d7f4de37015be62d8e76a0fe
-    resource: repo://slavik_bot/memory_engine/afterthought.py
   - id: openwiki-source-0da3b63a23357c5368cdd9cd
     resource: repo://slavik_bot/memory_engine/associations.py
   - id: openwiki-source-c8a5b1630779cbcb84e54774
@@ -31,8 +29,6 @@ sources:
     resource: repo://slavik_bot/memory_engine/equations.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
     resource: repo://slavik_bot/memory_engine/evolution.py
-  - id: openwiki-source-67d5741b09683050c50448c6
-    resource: repo://slavik_bot/memory_engine/local_dense.py
   - id: openwiki-source-00df8ed2c7429bfaf2d03e90
     resource: repo://slavik_bot/memory_engine/maintenance.py
   - id: openwiki-source-ba74cd7d3caa2d696eb735db
@@ -45,11 +41,11 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
-  - id: openwiki-source-cc53dd4c12905bfddec161cd
-    resource: repo://slavik_bot/tool_domains/memory_agency.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
+  - id: openwiki-source-b13cb14ebe3585068d04ba8d
+    resource: repo://slavik_bot/visual_identity.py
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -57,6 +53,10 @@ generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
 > **Аналогия:** представь память Славика как два разных отдела в голове человека плюс архивный поиск. **System 1 (`recall_system1`)** — это быстрая интуиция за `<= 50 мс` без единого сетевого запроса: мгновенно подтягивает твёрдые факты, портреты собеседников, незакрытые обещания и стабильную «картину мира» чата. **System 2 (`consolidate_chat_system2`, `MemoryManager`)** — это спокойное осмысление в фоне: чистит дубли, строит связи в графе, «остужает» старые события, обновляет портреты и публикует кэш-стабильный снимок мира. А **Гибридный векторный поиск (`HybridVectorMemory`)** — это глубокий архивариус по всей истории сообщений, памяти и Медиа-сейфа, когда интуиции недостаточно.
 
 ---
+
+## Источники внешности и очистка снимков в v16
+
+В карточках различаются персонажи, подписанные отдельно в одном кадре. Так общая сцена не становится доказательством совпадения персонажей. При удалении источника очищаются связанные снимки. При забывании пользователя очищается подробный контекст соответствующего чата, поскольку имя может встречаться и в чужих репликах. См. [визуальный контур](./visual-refs-art-and-safety.md).
 
 ## Поток данных и уровни памяти (L0 → L3)
 
@@ -155,7 +155,7 @@ flowchart TB
 | Движок | Файл и хранение | Модель и размерность | Где и зачем используется |
 | :--- | :--- | :--- | :--- |
 | **`LocalStaticDenseIndex`** | `slavik_bot/memory_engine/local_dense.py` (RAM-матрица `float32` на чат) | Встроенная детерминированная хеш-проекция русской морфологии + char 3/4-gram (`256d`, `blake2b`, ~0.3 мс) или опциональный `.npz` Model2Vec | Только внутри **System 1** (`ultra` или `enable_local_dense=True`), когда критична задержка `<= 50 мс` и полный отказ от сети. |
-| **`HybridVectorMemory`** | `slavik_bot/vector_memory.py` (`vec_index` + FTS5 `vec_fts` в `slavik.db`) | Облачная **`opencode-go/gemini-embedding-2`** (`768d`, L2-нормализованные `float16` BLOB-ы) | Глубокий семантический поиск (`hybrid_search`): индексирует сырые сообщения (`msg`), канонические записи памяти (`memory_item`) и Медиа-сейф (`vault`). Комбинирует BM25 + косинус (скан до `15 000` векторов в `asyncio.to_thread`) через RRF (`k=60`, вес dense `1.25`) и калиброванный реранкинг `gemini-decision-1`. Строго фильтрует по `chat_id` (и `thread_id`) внутри SQL. |
+| **`HybridVectorMemory`** | `slavik_bot/vector_memory.py` (`vec_index` + FTS5 `vec_fts` в `slavik.db`) | Облачная **`opencode-go/gemini-embedding-2`** (`768d`, L2-нормализованные `float16` BLOB-ы) | Глубокий семантический поиск (`hybrid_search`): индексирует сырые сообщения (`msg`), канонические записи памяти (`memory_item`), Медиа-сейф (`vault`), стикеры и GIF. **Экономика API:** для сырых `msg` действует гейт `is_worth_msg_embedding(text)` (`≥ 28` значимых символов и `≥ 4` нешумовых слов — короткий шум индексируется локально в FTS5 за 0 вызовов API), одиночные записи сливаются через `enqueue_item()` в 30-секундные микро-батчи до `48` элементов, а кэш векторов запросов хранит до `1 024` нормализованных ключей в течение `3 600 с`. Комбинирует BM25 + косинус (скан до `15 000` векторов в `asyncio.to_thread`) через RRF и реранкинг `gemini-decision-1` / `scaledown/classify-1`. |
 
 ---
 
@@ -166,7 +166,7 @@ flowchart TB
 | Контур | Модуль / файлы | Что делает и как защищён |
 | :--- | :--- | :--- |
 | **1. Единая автобиография (`family='self'`)** | `memory_engine/evolution.py#L1-L740`, `memory_engine/dream.py#L786-L815`, `tool_domains/memory_agency.py` | Все добровольные сдвиги взглядов, вкусов, привычек, зацепок и заметок о сообществе (`view`, `habit`, `community_note`, `lesson`, `taste`, `pet_peeve`, `curiosity`) хранятся напрямую в `memory_items(family='self', slot_key='self:<topic>')` со стабильным головным ID (`E-<id> == M-<id>`), реальными `superseded`-версиями истории, `memory_evidence` и индексом `memory_fts_v3`. `dream.py` больше не дублирует `self_note_*` в таблицу `lore`, а на старте `migrate_self_evolution_to_memory_items()` и `migrate_self_notes_to_evolution()` идемпотентно сводят наследие в единый источник истины. |
-| **2. Батч-рефлексия «Послевкусие» (`v13`)** | `memory_engine/afterthought.py#L1-L681`, `proactive_scheduler.py` | Решает проблему «голодания памяти» между ходами: запускается в простое раз в ~12 минут только для чатов с `enabled=1 AND afterthought_enabled=1` (пилот: ChatA и Тостер Скрипт; управляется тумблером в Web Panel), используя настроенный Owner `aux_model` (или опциональный `afterthought_model`). Собирает новые реальные исходы из `chat_feedback` (реплаи людей, эмодзи-реакции, `[SILENT]`) вместе с `turn_traces`, `art_generations`, родительскими запросами асинхронных артов (`reply_to_msg_id`) и `sent_media_log`, верифицирует каждый `msg_id`/`user_id`/`ref` в `verify_afterthought_output()` и записывает принятые парные эпизоды (`author='slavik_afterthought', status='accepted'`), пересматриваемые впечатления, user-bound `open_loops`, личные `visual_memories` и практические уроки. |
+| **2. «Послевкусие» (`afterthought.py`) и idle-циклы (`proactive_scheduler.py`)** | `memory_engine/afterthought.py`, `proactive_scheduler.py#L95-L124`, `art_lessons.py` | В idle-окнах (`_active_turns_count == 0`) планировщик запускает только явно включённые Owner контуры: ночной разбор артов (`nightly_art_review`, гейт `art_lessons_enabled=1`) и пакетное осмысление откликов «Послевкусие» (`run_chat_afterthought`, гейт по чату `afterthought_enabled=1`, модель `afterthought_model` или `aux_model`, не более 1 чата за тик). Авто-эволюция самопамяти во Сне отдельно управляется флагом `self_growth_enabled` (`evolution.py#L242`). |
 | **3. Парные эпизоды отношений (`relationship_events`)** | `memory_engine/relationships.py#L1-L400`, `memory_engine/schema.py#L158-L180` | Расширена колонками `turn_id`, `bot_msg_ids_json`, `refs_json`, `author` (`slavik`/`slavik_afterthought`/`dream`/`code`/`extractor`/`legacy`) и `status` (`accepted`/`candidate`/`archived`). Замороженные до-v13 записи помечены `author='legacy'` и уступают место новым авторским эпизодам. Из `get_relationship_brief()` убраны механические директивы `_REL_STAGE_POSTURE` («подача:...») — только честные наблюдения (`[наблюдение]` / `[впечатление]`) и пометка давности `(давно, пересматриваемо)`. |
 | **4. Добровольная визуальная и стикерная память (`v13`)** | `memory_engine/visual_memory.py#L1-L383`, `tool_domains/memory_agency.py`, `sticker_gif_engine.py`, `db.py#L2517-L2558` | Физические медиа остаются у технических владельцев (`stickers`, `saved_gifs`, `media_vault`, `art_generations`), а личный смысл Славика связывается через узкую таблицу `memory_media_links` (`remember(..., refs=['sticker:id', 'vault:id', 'art:mid', 'msg:mid'])`, `memory_change(..., refs=...)`, `recall(lane='visual')`, `memory_open`). **Приватный инвариант:** любые `msg:`/`vault:`/`art:` ссылки автоматически принуждают `scope_chat_id=chat_id` и `share_scope='local'`. **Retention-pin:** `db.rotate_chat_auto_gallery()` никогда не удаляет `auto_photo`/`auto_sticker`, на которые ссылается активная запись `memory_media_links`. **Любимые стикеры:** `list_favorite_sticker_doc_ids()` даёт органический буст (`+0.55`) в `search_stickers_hybrid()` строго в своём чате/глобале. **Долговечная связь доставок:** `sent_media_log` сохраняет `(chat_id, msg_id) -> media_source:media_key` на диск для всех стикеров, GIF, сейфа и артов, чтобы поздние реакции после рестарта точно обновляли `likes_count` и эпизоды. |
 | **5. Ночной «Сон» (`dream.py`) и ассоциации (`associations.py`)** | `memory_engine/dream.py`, `memory_engine/associations.py` | Ночной сон (`dream_enabled=1`) верифицирует `experiential_shifts`, `discoveries` и `self_notes` напрямую в `memory_items(family='self')`. В `AssociationEngine` сканирование `relationship_events` переведено в режим **pair-first** (сначала до 15 принятых эпизодов именно с текущим `sender_id`, затем общие по чату) с 3-уровневым учётом использования (`cited` / `likely_used` / `lexical_only`) без ложного кулдауна на 1 общее слово. |
@@ -183,10 +183,19 @@ flowchart TB
 4. Немедленно сбрасывает кэш dense-матрицы и перепубликует `memory_snapshots`.
 
 ### Фоновая жизнь (`slavik_bot/living_engine.py`)
-- **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 живые новости по интересам Славика (инди-игры/драмы, ИИ-релизы/мемы, культовое кино/аниме, интернет-абсурд) через Tavily, подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние 5 файлов `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать неформальный фон дня, темы и творческий зуд (`creative_itch`) **без академического официоза и без выдуманных бытовых поломок**. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.
+- **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 свежие новости через бесплатный поиск без ключей (`free_web_search()` в `living_engine.py#L62-L95`), подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние файлы `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать неформальный фон дня и темы. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.
 - **Реакции и удаления:** `classify_reaction()` раскладывает входящие эмодзи на `toxic / positive / funny / neutral` (для `nudge_portrait` и записи лёгких эпизодов в `relationship_events`), а `can_react_to_deletion()` держит 10-минутный кулдаун на подкол об удалённом сообщении.
 
+### Контроль размера контекста (`dyn_ctx` и `context_enrichment.py`)
+Чтобы не раздувать некэшируемый хвост промпта и сохранять высокий KV-cache hit ratio, наложены жёсткие бюджеты на динамические блоки (`persona.py`, `context_enrichment.py`): `enrichment_bundle` ужат до `1 600` символов (до 4 участников в фокусе, аватарки `≤ 90` симв.), `matched_lore`, `rolling_summary`, `daily_pulse`, `vault_items`, `matched_stickers`, `recent_actions` и `search_notebook` имеют верхние лимиты, `recent_bot_turns` дедуплицируется против видимых сообщений, а pre-turn подбор стикеров/GIF работает в режиме **lexical-first** (векторный запрос к `gemini-embedding-2` вызывается только на прямых обращениях при нехватке лексических совпадений).
+
 ---
+
+## Зрительная память участников и героев
+
+Таблица `visual_sightings` хранит наблюдения отдельно от ручных карточек `visual_entities`. Портрет привязан к аккаунту в конкретном чате по представлению автора на своём фото или в ответе на него. Поиск по внешности использует описания и ссылки на источники. Биометрических шаблонов нет. Наблюдения не передаются связанным чатам.
+
+При удалении сообщения или изменении его текста, типа медиа или автора триггер убирает связанную запись. Забывание пользователя очищает привязки. Исторический прогон отсекает более поздние наблюдения. Подробнее см. [обработку изображений](visual-refs-art-and-safety.md).
 
 ## Связи с другими подсистемами и последствия изменений
 

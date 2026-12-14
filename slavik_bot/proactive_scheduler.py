@@ -12,15 +12,14 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Optional
 
 from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError
 
-from .time_parser import TZ_LOCAL, compute_next_recurrence
-from .memory_engine.afterthought import run_chat_afterthought
+from .time_parser import compute_next_recurrence
 from .memory_engine.associations import extract_focus_terms
 from .memory_engine.dream import run_chat_dream
-from .persona import DEFAULT_PERSONAS, SLAVIK_SELF_CORE, build_static_system_prompt
+from .persona import DEFAULT_PERSONAS, build_static_system_prompt, SLAVIK_SELF_CORE
 from .memory import format_history_lines
 from .telemetry import emit_event
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
@@ -93,22 +92,19 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     bot._pending_sleep_chats.discard(_sc)
                 except Exception as se:
                     log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
-            # v14.1: nightly voice review (stage B experience), once a day between 03 and 07 when Owner switched it on
-            if 3 <= datetime.now(TZ_LOCAL).hour < 7 and bot._active_turns_count == 0:
+            # Idle-only quality & learning loops (strictly gated on Owner's switches in DB):
+            # 1) Nightly art review -> live art_lessons (only when art_lessons_enabled=1, once/day)
+            if bot._active_turns_count == 0:
                 try:
-                    from .voice_lab import nightly_voice_review
-                    _vr = await nightly_voice_review(bot.db, bot.llm)
-                    if _vr.get("ok"):
-                        log.info("Nightly voice review: %s", _vr)
-                except Exception as vr_e:
-                    log.warning("Nightly voice review failed: %s", vr_e)
-            # v13: Batched outcome-driven «Послевкусие» every ~12 min per enabled chat when idle (only if new chat_feedback arrived!)
+                    from .art_lessons import nightly_art_review
+                    al_res = await nightly_art_review(bot.db, bot.llm)
+                    if al_res.get("ok") and not al_res.get("skipped") and int(al_res.get("added") or 0) > 0:
+                        log.info("Nightly art review completed: arts=%s added=%s", al_res.get("arts"), al_res.get("added"))
+                except Exception as ale:
+                    log.debug("Nightly art review skipped: %s", ale)
+            # 2) «Послевкусие» (afterthought) strictly for enabled chats with afterthought_enabled=1 (at most 1 chat per idle tick)
             try:
-                _af_last_map = getattr(bot, "_afterthought_last_ts", None)
-                if _af_last_map is None:
-                    _af_last_map = {}
-                    bot._afterthought_last_ts = _af_last_map
-                _now_af = time.monotonic()
+                from .memory_engine.afterthought import run_chat_afterthought
                 all_chats_af = await bot.db.list_chats()
                 for ch_af in all_chats_af:
                     if bot._active_turns_count > 0:
@@ -116,20 +112,15 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     cid_af = int(ch_af["chat_id"])
                     if not int(ch_af.get("enabled") or 0) or not int(ch_af.get("afterthought_enabled") or 0):
                         continue
-                    if (_now_af - float(_af_last_map.get(cid_af, 0.0))) < 720.0:
-                        continue
-                    _af_last_map[cid_af] = _now_af
                     try:
                         af_res = await run_chat_afterthought(bot.db, bot.memory_engine, bot.llm, cid_af)
                         if af_res.get("ok") and not af_res.get("skipped"):
-                            log.info(
-                                "Afterthought completed chat=%s outcomes=%s cost=$%.5f applied=%s",
-                                cid_af, af_res.get("outcomes"), float(af_res.get("cost_usd") or 0.0), af_res.get("applied"),
-                            )
+                            log.info("Idle afterthought completed chat=%s applied=%s", cid_af, af_res.get("applied"))
+                            break
                     except Exception as afe:
-                        log.warning("Afterthought failed chat=%s: %s", cid_af, afe)
+                        log.debug("Idle afterthought failed chat=%s: %s", cid_af, afe)
             except Exception as af_loop_e:
-                log.debug("Afterthought scan skipped: %s", af_loop_e)
+                log.debug("Idle afterthought scan skipped: %s", af_loop_e)
             # Phase 3: Nightly «Сон» strictly for enabled chats with dream_enabled=1 (once/day, idle-only)
             try:
                 all_chats = await bot.db.list_chats()
@@ -269,10 +260,9 @@ async def run_proactive_agenda_turn(
         except Exception:
             pass
     if str(persona.get("id") or "slavik") == "slavik":
-        stable_world = (SLAVIK_SELF_CORE + "\n\n" + stable_world) if stable_world.strip() else SLAVIK_SELF_CORE
-    from .voice_lab import voice_profile as _voice_profile
-    _vp = await _voice_profile(bot.db, int(chat.get("chat_id") or 0)) if str(persona.get("id") or "slavik").startswith("slavik") else "dec8"
-    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers, voice_profile=_vp)
+        core = SLAVIK_SELF_CORE
+        stable_world = (core + "\n\n" + stable_world) if stable_world.strip() else core
+    static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)
     hist_lines = format_history_lines(recent, char_budget=6000, owner_id=int(bot.settings.owner_id or 0))
     ctx_parts: list[str] = []
     if stable_world.strip():

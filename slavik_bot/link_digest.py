@@ -268,19 +268,16 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
     title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:160] if m_title else host
     clean_txt = html_to_text(raw_html)[:26000]
 
-    if len(clean_txt) < 400 and tavily_api_key:
+    if len(clean_txt) < 400:
         try:
-            import httpx
-            async with httpx.AsyncClient(timeout=20.0) as hc:
-                tr = await hc.post(
-                    "https://api.tavily.com/extract",
-                    json={"api_key": tavily_api_key, "urls": [u]},
-                )
-                if tr.status_code == 200:
-                    res0 = (tr.json().get("results") or [{}])[0]
-                    t_body = str(res0.get("raw_content") or "").strip()
-                    if len(t_body) > len(clean_txt):
-                        clean_txt = t_body[:26000]
+            from .free_web_search import free_web_extract
+
+            ext = await free_web_extract([u], max_chars=26000, timeout=18.0)
+            pages = ext.get("pages") or []
+            if pages:
+                t_body = str(pages[0].get("content") or "").strip()
+                if len(t_body) > len(clean_txt):
+                    clean_txt = t_body[:26000]
         except Exception:
             pass
 

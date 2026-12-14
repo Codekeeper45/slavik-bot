@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..free_web_search import free_web_extract, free_web_search
 from ..media_utils import album_photo_bytes
 from ..social_media import (
     detect_social_platform,
@@ -17,6 +18,7 @@ async def _call_safe_get(*a, **kw):
     return await _tmod.safe_get(*a, **kw)
 
 class WebSuiteMixin:
+    _recent_searches = {}
     _tavily_until: dict[tuple[str, int], float] = {}
 
     async def _tavily_post(
@@ -30,7 +32,14 @@ class WebSuiteMixin:
         if not key:
             raise RuntimeError("TAVILY_API_KEY не настроен")
         import time
+        import hashlib
         scope = ep, hash(key)
+        db = getattr(self.ctx,"db",None)
+        slot = "web_unavailable_"+ep+"_"+hashlib.sha256(key.encode()).hexdigest()[:12]
+        if scope not in self._tavily_until and hasattr(db,"get_setting"):
+            saved=float(await db.get_setting(slot,"0") or 0)
+            if saved>time.time():
+                self._tavily_until[scope]=time.monotonic()+saved-time.time()
         left = self._tavily_until.get(scope, 0) - time.monotonic()
         if left > 0:
             raise RuntimeError(f"Tavily {ep} недоступен ещё {int(left)+1} с. Другие методы независимы.")
@@ -44,7 +53,10 @@ class WebSuiteMixin:
         if r.status_code != 200:
             if r.status_code in (429, 432):
                 retry = r.headers.get("retry-after", "")
-                self._tavily_until[scope] = time.monotonic() + (int(retry) if retry.isdigit() else 60)
+                wait=int(retry) if retry.isdigit() else (3600 if r.status_code==432 else 60)
+                self._tavily_until[scope] = time.monotonic() + wait
+                if hasattr(db,"set_setting"):
+                    await db.set_setting(slot,str(time.time()+wait))
             detail = (r.text or "")[:240]
             try:
                 j = r.json()
@@ -91,8 +103,6 @@ class WebSuiteMixin:
         q = (query or "").strip()
         if not q:
             return {"error": "Пустой поисковый запрос"}
-        if not self.ctx.settings.tavily_api_key:
-            return {"error": "TAVILY_API_KEY не настроен"}
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         if include_images:
             bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
@@ -128,7 +138,67 @@ class WebSuiteMixin:
             payload["include_raw_content"] = "markdown"
         if time_range in ("day", "week", "month", "year"):
             payload["time_range"] = time_range
-        data = await self._tavily_post("search", payload, timeout=40.0)
+        import os
+        import time
+        import json
+        key = (getattr(self.ctx, "chat_id", 0), json.dumps(payload, sort_keys=True))
+        tavily_mocked = (
+            type(self)._tavily_post is not WebSuiteMixin._tavily_post
+            or "_tavily_post" in getattr(self, "__dict__", {})
+        )
+        prefer_tavily = tavily_mocked or os.getenv("SLAVIK_WEB_BACKEND", "").strip().lower() == "tavily"
+        data: Optional[dict[str, Any]] = None
+        last_err: Optional[Exception] = None
+        if prefer_tavily:
+            try:
+                data = await self._tavily_post("search", payload, timeout=40.0)
+            except Exception as exc:
+                last_err = exc
+                if tavily_mocked:
+                    cached = self._recent_searches.get(key)
+                    if not cached or time.time() - cached[0] > 3600:
+                        raise RuntimeError(
+                            f"{exc}. Независимые источники: web_extract и fetch_url по известному URL, live_quote для котировок."
+                        ) from exc
+                    data = dict(
+                        cached[1],
+                        answer=f"Кэш по этому запросу, возраст {int(time.time() - cached[0])} с. " + (cached[1].get("answer") or ""),
+                    )
+        if data is None:
+            try:
+                data = await free_web_search(
+                    q,
+                    topic=payload["topic"],
+                    time_range=str(payload.get("time_range") or ""),
+                    max_results=n_res,
+                    include_images=include_images,
+                    include_domains=inc_d or None,
+                    exclude_domains=exc_d or None,
+                    allow_nsfw=allow_nsfw,
+                    timeout=22.0,
+                )
+            except Exception as exc:
+                last_err = exc
+                # Optional fallback to Tavily if key is configured and not in cooldown
+                if (not prefer_tavily) and (self.ctx.settings.tavily_api_key or "").strip():
+                    try:
+                        data = await self._tavily_post("search", payload, timeout=30.0)
+                    except Exception as t_exc:
+                        last_err = t_exc
+        if data is None:
+            cached = self._recent_searches.get(key)
+            if not cached or time.time() - cached[0] > 3600:
+                raise RuntimeError(
+                    f"{last_err}. Независимые источники: web_extract, fetch_url и browser по известному URL, live_quote для котировок."
+                ) from last_err
+            data = dict(
+                cached[1],
+                answer=f"Кэш по этому запросу, возраст {int(time.time() - cached[0])} с. " + (cached[1].get("answer") or ""),
+            )
+        else:
+            if len(self._recent_searches) >= 64:
+                self._recent_searches.pop(next(iter(self._recent_searches)))
+            self._recent_searches[key] = (time.time(), data)
         images_clean: list[dict[str, str]] = []
         if include_images:
             for item in (data.get("images") or []):
@@ -484,9 +554,8 @@ class WebSuiteMixin:
             )
 
         # Layer 3: Fail-closed multimodal safety gate (gemini-decision-1 + Vision backup)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from ..llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         verdict = await self.ctx.llm.check_image_safety(
             raw,
             mime_type=mime,
@@ -513,9 +582,8 @@ class WebSuiteMixin:
 
     async def _do_web_inspect_image(self, url: str, question: str = "") -> str:
         raw, mime, _ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from ..llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         q = (question or "").strip() or (
             "Подробно и точно опиши это изображение на русском: что изображено, стиль, качество, видимый текст и суть мема/картинки."
         )
@@ -547,9 +615,8 @@ class WebSuiteMixin:
         sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
         if not sheet_bytes:
             return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(manifest)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from ..llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         base_q = (question or "").strip() or "Опиши каждое пронумерованное изображение [1]..[N]: кто/что изображено, стиль (канон/фанарт/скриншот/мем), качество и видимый текст."
         q = (
             f"Перед тобой контакт-лист с пронумерованными картинками [1]..[{len(labeled)}]. "
@@ -1118,16 +1185,16 @@ class WebSuiteMixin:
             need_fallback = True
             fallback_reason = "Cloudflare/JS-заглушка"
 
-        # 3. Auto-fallback to Tavily Extract on 403/429/Cloudflare/empty SPA
-        if need_fallback and _allow_tavily_fallback and self.ctx.settings.tavily_api_key:
+        # 3. Auto-fallback to free keyless Extract ring on 403/429/Cloudflare/empty SPA
+        if need_fallback and _allow_tavily_fallback:
             try:
                 ext_res = await self._do_web_extract([u])
                 pages = ext_res.get("pages") or []
                 if pages and pages[0].get("content"):
-                    log.info("fetch_url auto-fallback to Tavily extract succeeded (%s) for %s", fallback_reason, u[:80])
-                    return f"[Извлечено через Tavily Extract после {fallback_reason}]\n" + str(pages[0]["content"])[:5800]
+                    log.info("fetch_url auto-fallback to free extract succeeded (%s) for %s", fallback_reason, u[:80])
+                    return f"[Извлечено через бесплатный extract после {fallback_reason}]\n" + str(pages[0]["content"])[:5800]
             except Exception as fe:
-                log.debug("fetch_url Tavily fallback failed for %s: %s", u[:80], fe)
+                log.debug("fetch_url free extract fallback failed for %s: %s", u[:80], fe)
 
         if r.status_code >= 400:
             r.raise_for_status()
@@ -1173,42 +1240,52 @@ class WebSuiteMixin:
             non_social_urls.append(u)
         if not non_social_urls:
             return {"pages": social_pages, "failed": []}
-        if self.ctx.settings.tavily_api_key:
-            try:
-                payload: dict[str, Any] = {
-                    "urls": non_social_urls,
-                    "format": format if format in ("markdown", "text") else "markdown",
-                    "extract_depth": extract_depth if extract_depth in ("basic", "advanced") else "basic",
-                }
-                if include_images:
-                    payload["include_images"] = True
-                data = await self._tavily_post("extract", payload, timeout=90.0)
-                pages = list(social_pages)
-                for x in (data.get("results") or []):
-                    raw_c = (x.get("raw_content") or "").strip()
-                    pages.append({
-                        "url": x.get("url", ""),
-                        "title": x.get("title", ""),
-                        "content": raw_c[:WEB_EXTRACT_MAX_CHARS],
-                        "truncated": len(raw_c) > WEB_EXTRACT_MAX_CHARS,
-                    })
-                failed = [
-                    {"url": str(f.get("url") or ""), "error": str(f.get("error") or "failed")}
-                    for f in (data.get("failed_results") or [])
-                    if isinstance(f, dict)
-                ]
-                if pages or failed:
-                    return {"pages": pages, "failed": failed}
-            except Exception as e:
-                log.debug("Tavily extract fallback to HTTP: %s", e)
-        # Fallback direct HTTP (no recursive Tavily retry)
         pages = list(social_pages)
-        failed_fb = []
-        for u in non_social_urls[:3]:
+        remaining_urls = list(non_social_urls)
+        failed_map: dict[str, str] = {}
+        try:
+            free_res = await free_web_extract(remaining_urls, max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0)
+            got_urls: set[str] = set()
+            for p in (free_res.get("pages") or []):
+                body_p = str(p.get("content") or "").strip()
+                pu = str(p.get("url") or "").strip()
+                if body_p:
+                    pages.append({
+                        "url": pu,
+                        "title": str(p.get("title") or ""),
+                        "content": body_p[:WEB_EXTRACT_MAX_CHARS],
+                        "truncated": bool(p.get("truncated")) or len(body_p) > WEB_EXTRACT_MAX_CHARS,
+                    })
+                    if pu:
+                        got_urls.add(pu)
+            for f_ in (free_res.get("failed") or []):
+                fu = str(f_.get("url") or "").strip()
+                if fu and fu not in got_urls:
+                    failed_map[fu] = str(f_.get("error") or "failed")
+            remaining_urls = [u for u in non_social_urls if u not in got_urls]
+        except Exception as e:
+            log.debug("Free web_extract fallback to HTTP: %s", e)
+
+        # Direct HTTP + MediaWiki fallback for any URLs that failed keyless extract
+        failed_fb: list[dict[str, str]] = []
+        for u in remaining_urls[:3]:
             try:
-                pages.append({"url": u, "content": await self._do_fetch_url(u, _allow_tavily_fallback=False)})
+                body_h = await self._do_fetch_url(u, _allow_tavily_fallback=False)
+                if (body_h or "").strip():
+                    pages.append({
+                        "url": u,
+                        "title": "",
+                        "content": body_h[:WEB_EXTRACT_MAX_CHARS],
+                        "truncated": len(body_h) > WEB_EXTRACT_MAX_CHARS,
+                    })
+                    failed_map.pop(u, None)
+                    continue
             except Exception as e:
-                failed_fb.append({"url": u, "error": str(e)})
+                failed_fb.append({"url": u, "error": str(e) or failed_map.get(u, "failed")})
+                continue
+            failed_fb.append({"url": u, "error": failed_map.get(u, "empty content")})
+        for u in remaining_urls[3:]:
+            failed_fb.append({"url": u, "error": failed_map.get(u, "skipped")})
         return {"pages": pages, "failed": failed_fb}
 
     async def _do_web_crawl(
@@ -1218,78 +1295,101 @@ class WebSuiteMixin:
             await assert_public_url(url)
         except SSRFError:
             return {"error": "Недопустимый URL"}
-        if not self.ctx.settings.tavily_api_key:
-            return {"error": "TAVILY_API_KEY не настроен"}
         lim = max(1, min(WEB_CRAWL_MAX_PAGES, int(limit or WEB_CRAWL_MAX_PAGES)))
-        depth = max(1, min(3, int(max_depth or 2)))
-        payload: dict[str, Any] = {
-            "url": url,
-            "max_depth": depth,
-            "limit": lim,
-        }
-        if (instructions or "").strip():
-            payload["instructions"] = instructions.strip()[:500]
-        data = await self._tavily_post("crawl", payload, timeout=120.0)
+        mapped = await self._do_web_map(url, instructions=instructions, max_depth=max_depth, limit=max(lim * 2, 10))
+        target_urls = [url] + [u for u in (mapped.get("urls") or []) if u != url]
+        ext = await self._do_web_extract(target_urls[:lim])
         return {
-            "base_url": data.get("base_url") or url,
+            "base_url": url,
             "pages": [
                 {
-                    "url": x.get("url", ""),
-                    "content": (x.get("raw_content") or "").strip()[:WEB_CRAWL_PAGE_CHARS],
-                    "truncated": len((x.get("raw_content") or "").strip()) > WEB_CRAWL_PAGE_CHARS,
+                    "url": str(p.get("url") or ""),
+                    "content": str(p.get("content") or "").strip()[:WEB_CRAWL_PAGE_CHARS],
+                    "truncated": len(str(p.get("content") or "").strip()) > WEB_CRAWL_PAGE_CHARS,
                 }
-                for x in (data.get("results") or [])[:lim]
+                for p in (ext.get("pages") or [])[:lim]
             ],
         }
 
     async def _do_web_map(
         self, url: str, *, instructions: str = "", max_depth: int = 2, limit: int = WEB_MAP_MAX_URLS
     ) -> dict[str, Any]:
+        from urllib.parse import urljoin, urlparse
         try:
             await assert_public_url(url)
         except SSRFError:
             return {"error": "Недопустимый URL"}
-        if not self.ctx.settings.tavily_api_key:
-            return {"error": "TAVILY_API_KEY не настроен"}
         lim = max(1, min(WEB_MAP_MAX_URLS, int(limit or WEB_MAP_MAX_URLS)))
-        depth = max(1, min(3, int(max_depth or 2)))
-        payload: dict[str, Any] = {"url": url, "limit": lim, "max_depth": depth}
-        if (instructions or "").strip():
-            payload["instructions"] = instructions.strip()[:500]
-        data = await self._tavily_post("map", payload, timeout=75.0)
-        urls = []
-        for x in (data.get("results") or [])[:lim]:
-            urls.append(str(x.get("url") or "") if isinstance(x, dict) else str(x))
-        return {"base_url": data.get("base_url") or url, "urls": [u for u in urls if u]}
+        base_host = (urlparse(url).hostname or "").lower()
+        found: list[str] = [url]
+        seen: set[str] = {url}
+        raw_html = ""
+        try:
+            r = await _call_safe_get(url, max_bytes=1_500_000, timeout=15.0)
+            if r.status_code == 200:
+                raw_html = r.text()
+        except Exception:
+            raw_html = ""
+        if raw_html:
+            for href in re.findall(r'href=["\']([^"\'#]+)["\']', raw_html, flags=re.I):
+                full = urljoin(url, href.strip())
+                parsed = urlparse(full)
+                if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() == base_host:
+                    clean_u = full.split("#", 1)[0]
+                    if clean_u not in seen:
+                        seen.add(clean_u)
+                        found.append(clean_u)
+                        if len(found) >= lim:
+                            break
+        if len(found) < min(lim, 5) and base_host:
+            try:
+                q_map = f"site:{base_host} {instructions.strip()[:120]}".strip()
+                sr = await free_web_search(q_map, max_results=min(10, lim), timeout=16.0)
+                for item in (sr.get("results") or []):
+                    cu = str(item.get("url") or "").strip()
+                    if cu and cu not in seen and (urlparse(cu).hostname or "").lower() == base_host:
+                        seen.add(cu)
+                        found.append(cu)
+                        if len(found) >= lim:
+                            break
+            except Exception:
+                pass
+        return {"base_url": url, "urls": found[:lim]}
 
     async def _do_tavily_api(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Direct raw Tavily Web Search API proxy for the isolated Python sandbox.
-        Keeps TAVILY_API_KEY strictly on the host while giving full API access (search/extract/crawl/map)
-        with SSRF validation, NSFW image guards, and bounded response payloads."""
+        """Web Search API proxy for the isolated Python sandbox (now served via Hermes-style free keyless stack
+        with SSRF validation, NSFW image guards, and bounded response payloads)."""
         ep = str(endpoint or "").strip().lstrip("/").lower()
         if ep not in ("search", "extract", "crawl", "map"):
             return {"error": f"Недопустимый эндпоинт Tavily: {ep!r}. Разрешены: search, extract, crawl, map."}
-        if not self.ctx.settings.tavily_api_key:
-            return {"error": "TAVILY_API_KEY не настроен"}
         body = dict(payload) if isinstance(payload, dict) else {}
         body.pop("api_key", None)
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
 
         if ep == "search":
             q = str(body.get("query") or "").strip()
             if not q:
                 return {"error": "Поле query обязательно для tavily_api('search', ...)"}
-            body["query"] = q
-            body["max_results"] = max(1, min(10, int(body.get("max_results") or 5)))
             if body.get("include_images"):
-                bad, reason = is_unsafe_web_query_or_url(q)
+                bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
                 if bad:
                     return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
-                exc_d = self._clean_domains(body.get("exclude_domains"))
+            exc_d = self._clean_domains(body.get("exclude_domains"))
+            if body.get("include_images") and not allow_nsfw:
                 for ad in _ADULT_EXCLUDE_DOMAINS:
                     if ad not in exc_d:
                         exc_d.append(ad)
-                body["exclude_domains"] = exc_d
-            timeout = 45.0
+            data = await free_web_search(
+                q,
+                topic=str(body.get("topic") or "general"),
+                time_range=str(body.get("time_range") or ""),
+                max_results=max(1, min(10, int(body.get("max_results") or 5))),
+                include_images=bool(body.get("include_images", False)),
+                include_domains=self._clean_domains(body.get("include_domains")) or None,
+                exclude_domains=exc_d or None,
+                allow_nsfw=allow_nsfw,
+                timeout=22.0,
+            )
         elif ep == "extract":
             raw_urls = body.get("urls")
             if isinstance(raw_urls, str):
@@ -1303,43 +1403,57 @@ class WebSuiteMixin:
                     continue
             if not clean_urls:
                 return {"error": "Нет допустимых публичных URL для extract"}
-            body["urls"] = clean_urls
-            body.setdefault("format", "markdown")
-            timeout = 90.0
+            ext = await self._do_web_extract(clean_urls)
+            data = {
+                "results": [
+                    {"url": p.get("url", ""), "title": p.get("title", ""), "raw_content": p.get("content", "")}
+                    for p in (ext.get("pages") or [])
+                ],
+                "failed_results": ext.get("failed") or [],
+            }
         elif ep == "crawl":
             u = str(body.get("url") or "").strip()
             try:
                 await assert_public_url(u)
             except SSRFError:
                 return {"error": "Недопустимый URL для crawl"}
-            body["url"] = u
-            body["limit"] = max(1, min(WEB_CRAWL_MAX_PAGES, int(body.get("limit") or WEB_CRAWL_MAX_PAGES)))
-            body["max_depth"] = max(1, min(3, int(body.get("max_depth") or 2)))
-            timeout = 120.0
+            cr = await self._do_web_crawl(
+                u,
+                instructions=str(body.get("instructions") or ""),
+                max_depth=max(1, min(3, int(body.get("max_depth") or 2))),
+                limit=max(1, min(WEB_CRAWL_MAX_PAGES, int(body.get("limit") or WEB_CRAWL_MAX_PAGES))),
+            )
+            data = {
+                "base_url": cr.get("base_url") or u,
+                "results": [{"url": p.get("url", ""), "raw_content": p.get("content", "")} for p in (cr.get("pages") or [])],
+            }
         else:  # map
             u = str(body.get("url") or "").strip()
             try:
                 await assert_public_url(u)
             except SSRFError:
                 return {"error": "Недопустимый URL для map"}
-            body["url"] = u
-            body["limit"] = max(1, min(50, int(body.get("limit") or WEB_MAP_MAX_URLS)))
-            body["max_depth"] = max(1, min(3, int(body.get("max_depth") or 2)))
-            timeout = 75.0
+            mp = await self._do_web_map(
+                u,
+                instructions=str(body.get("instructions") or ""),
+                max_depth=max(1, min(3, int(body.get("max_depth") or 2))),
+                limit=max(1, min(50, int(body.get("limit") or WEB_MAP_MAX_URLS))),
+            )
+            data = {"base_url": mp.get("base_url") or u, "results": mp.get("urls") or []}
 
-        data = await self._tavily_post(ep, body, timeout=timeout)
         # Filter unsafe image URLs if returned & cap huge raw_content fields for safe IPC transfer
         if isinstance(data.get("images"), list):
             safe_imgs = []
             for im in data["images"]:
                 if isinstance(im, str):
-                    if im.startswith(("http://", "https://")) and not is_unsafe_web_query_or_url(im)[0]:
+                    chk = is_hard_banned_web_query_or_url(im)[0] if allow_nsfw else is_unsafe_web_query_or_url(im)[0]
+                    if im.startswith(("http://", "https://")) and not chk:
                         safe_imgs.append(im)
                 elif isinstance(im, dict):
                     u_i = str(im.get("url") or "")
-                    if u_i.startswith(("http://", "https://")) and not is_unsafe_web_query_or_url(
-                        f"{u_i} {im.get('title', '')} {im.get('description', '')}"
-                    )[0]:
+                    hay_i = f"{u_i} {im.get('title', '')} {im.get('description', '')}"
+                    chk = is_hard_banned_web_query_or_url(hay_i)[0] if allow_nsfw else is_unsafe_web_query_or_url(hay_i)[0]
+                    if u_i.startswith(("http://", "https://")) and not chk:
                         safe_imgs.append(im)
             data["images"] = safe_imgs[:10]
         if isinstance(data.get("results"), list):

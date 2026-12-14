@@ -62,7 +62,7 @@ def _make_ctx(db: Database, eng: MemoryEngine, cid: int, msg_id: int = 767686, c
 def test_phonetic_matching_and_anti_collisions() -> None:
     # Real Cyrillic <-> English nickname & honorific variants
     for q in ("МрДилер", "Мр Дилер", "Мистер Дилер", "Мистер Диллер", "МрДилера", "Дилер"):
-        assert name_match_score(q, "MR Dealer", "Mystadealer") >= 0.88, f"Failed for {q}"
+        assert name_match_score(q, "MR Dealer", "member17") >= 0.88, f"Failed for {q}"
     assert name_match_score("Дипсик", "DeepSeek", "deepseek_ai") >= 0.88
     assert name_match_score("Квен", "Qwen", "qwen_bot") >= 0.88
     assert name_match_score("Феникс", "Phoenix", "phoenix_dev") >= 0.80
@@ -92,7 +92,7 @@ def test_people_directory_resolves_old_sender_and_parenthetical_aliases(tmp_path
             # Insert MR Dealer far earlier than last 300 messages!
             await db.save_message(
                 chat_id=cid, msg_id=100, sender_id=8683954357,
-                sender_name="MR Dealer", sender_username="Mystadealer",
+                sender_name="MR Dealer", sender_username="member17",
                 reply_to_msg_id=None, text="Большой рейтинг 76 игр 3 сезона через Fable", is_bot=False,
             )
             for i in range(320):
@@ -113,7 +113,7 @@ def test_people_directory_resolves_old_sender_and_parenthetical_aliases(tmp_path
             res = await resolve_chat_person(db, None, cid, "МрДилер")
             assert res["match"] is not None
             uid, dn, un, sc = res["match"]
-            assert uid == 8683954357 and dn == "MR Dealer" and un == "Mystadealer" and sc >= 0.88
+            assert uid == 8683954357 and dn == "MR Dealer" and un == "member17" and sc >= 0.88
 
             # Parenthetical alias extracted automatically!
             res_nick = await resolve_chat_person(db, None, cid, "Нефтяной Магнат")
@@ -140,7 +140,7 @@ def test_search2_unresolved_sender_min_chars_timeline_and_reply_parents(tmp_path
             eng = MemoryEngine(db)
             await eng.ensure_schema()
             cid = -1001000001504
-            await upsert_person(db, cid, 8683954357, "MR Dealer", "Mystadealer")
+            await upsert_person(db, cid, 8683954357, "MR Dealer", "member17")
 
             # Fake Telethon messages across multiple dates with short + long posts & a reply parent
             class _FakeSender:
@@ -169,7 +169,7 @@ def test_search2_unresolved_sender_min_chars_timeline_and_reply_parents(tmp_path
                 async def get_sender(self):
                     return self.sender
 
-            dealer = _FakeSender(8683954357, "MR Dealer", "Mystadealer")
+            dealer = _FakeSender(8683954357, "MR Dealer", "member17")
             aig = _FakeSender(999111, "Айгерим", "member15")
             long_post_1 = "Рейтинг моделей 3 сезона по 76 играм через Claude Fable: " + ("детальный разбор ходов шерифа и мафии " * 10)
             long_post_2 = "Перепроверка оценок пятью моделями Opus, Fable, Grok, Zai, ChatGPT: " + ("таблица баллов и графики " * 12)
@@ -206,7 +206,7 @@ def test_search2_unresolved_sender_min_chars_timeline_and_reply_parents(tmp_path
                 ex, "chat_search",
                 {"sender": "МрДилер", "min_chars": 200, "timeline": True},
             )
-            assert "MR Dealer" in out and "@Mystadealer" in out
+            assert "MR Dealer" in out and "@member17" in out
             assert "#490774" in out and "#541010" in out
             assert "#490775" not in out  # short "ок" filtered out!
             assert "КАРТА АКТИВНОСТИ ПО ДАТАМ" in out
@@ -246,7 +246,7 @@ def test_search_notebook_sliding_window_and_memory_open_promote(tmp_path: Path) 
                 compact_digest="10 постов с разборами 3 сезона (#490774, #541010)",
                 full_payload="Полный дамп найденных ссылок #490774 и #541010",
                 msg_ids=[490774, 541010],
-                people=["MR Dealer (@Mystadealer)"],
+                people=["MR Dealer (@member17)"],
             )
             assert fid > 0
 
@@ -414,3 +414,24 @@ def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
     assert "РАБОЧАЯ ТЕТРАДЬ ПОИСКА" in dyn and "F-1" in dyn
     assert "МОЙ ЖИВОЙ ОПЫТ И СДВИГИ" in dyn and "E-1" in dyn
     assert "F-1" not in s_sfw and "E-1" not in s_sfw
+
+
+@pytest.mark.asyncio
+async def test_paused_growth_preserves_relevant_self_memory_only(tmp_path):
+    from slavik_bot.memory_engine.evolution import search_self_entries
+
+    db = Database(tmp_path / "peak.db")
+    await db.connect()
+    try:
+        await MemoryEngine(db).ensure_schema()
+        for scope, stmt in ((0, "гитара общая"), (-1, "гитара местная"), (-2, "гитара чужая"), (-1, "пианино")):
+            entry = await upsert_evolution_entry(db, scope_chat_id=scope, topic=stmt, statement=stmt)
+            assert entry["ok"]
+        await db.set_setting("self_growth_enabled", "0")
+        blocked = await upsert_evolution_entry(db, scope_chat_id=-1, topic="гитара", statement="гитара новая")
+        assert blocked["error"] == "self_growth_paused"
+        rows = await search_self_entries(db, -1, "гитара", limit=6)
+        assert {row["content"] for row in rows} == {"гитара общая", "гитара местная"}
+        assert await search_self_entries(db, -1, "") == []
+    finally:
+        await db.close()

@@ -297,6 +297,9 @@ async def test_panel_v88_usage_snapshots_exams_and_antigravity_reviewer_loop(tmp
                 headers=hdrs,
                 json={
                     "chat_id": -10088,
+                    "from_trace_id": pk["page"]["turns"][0]["id"],
+                    "to_trace_id": pk["page"]["turns"][-1]["id"],
+                    "turns_reviewed": len(pk["page"]["turns"]),
                     "overall_score": 68.5,
                     "scores": {
                         "tool_rationality": 55,

@@ -22,6 +22,8 @@ class ArtCall:
     """What Slavik decided about a picture the self-check has remarks on."""
 
     redo: bool = False
+    original: bool = False
+    repair_mode: str = "in_place"  # "in_place" (edit current render) | "redraw" (regenerate from refs)
     fix: str = ""   # what to change when redrawing
     say: str = ""   # his caption, may be empty
 
@@ -62,18 +64,23 @@ async def ask_slavik_about_art(
     remark: str,
     image_part: Optional[dict[str, Any]],
     can_redo: bool,
+    original_part: Optional[dict[str, Any]] = None,
+    ref_parts: Optional[list[tuple[str, dict[str, Any]]]] = None,
     can_say: bool = True,
     redone: bool = False,
     thread_id: int = 0,
     timeout: float = 45.0,
 ) -> ArtCall:
-    """Show Slavik the picture with the self-check remark and take his decision. Any failure means "send as is"."""
+    """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Any failure means "send as is"."""
     from .art_pipeline import _extract_json_obj
+    from .llm import resolve_vision_model
     from .persona import DEFAULT_PERSONAS
 
     try:
         persona = await db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
-        model = chat.get("model_override") or await db.get_setting("chat_model", settings.default_chat_model)
+        model = await resolve_vision_model(db, chat, settings)
+        if not model:
+            model = chat.get("model_override") or await db.get_setting("chat_model", settings.default_chat_model)
         chat_id = int(chat.get("chat_id") or 0)
         tail = await _chat_tail(db, chat_id, thread_id)
         prob, _, fix_hint = (p.strip() for p in str(remark or "").partition("|| FIX:"))
@@ -82,33 +89,51 @@ async def ask_slavik_about_art(
             f"Твоя картинка готова (она ниже), в чат ещё не ушла. Заказ от {author}: «{order[:700]}»",
             f"Проверка сравнила картинку с заказом и нашла (бывает неправа): «{prob[:700]}»",
         ]
+        if fix_hint:
+            lines.append(f"Подсказка правки от проверки: «{fix_hint[:500]}»")
         if redone:
             lines.append("Один раз ты её уже переделывал.")
         if tail:
             lines.append("Последнее в чате:\n" + tail)
         lines.append(
-            "Посмотри сам и реши.\n"
+            "Посмотри сам на картинку (и на референсы ниже, если приложены) и реши.\n"
             + (
                 "• send: отправить. В say можно дать подпись своими словами: честно признать промах, если он бросается в глаза, "
                 "или пошутить. Пустое say: картинка уйдёт без слов."
                 if can_say else "• send: отправить стикер как есть."
             )
             + (
-                "\n• redo: перерисовать, если промах портит картинку (около минуты, только один раз). В fix напиши, что исправить."
+                "\n• redo: переделать, если промах реально портит картинку (около минуты, только один раз). "
+                "Укажи mode: \"in_place\" (поправить локально текущую картинку — руку/лицо/текст/деталь, сохранив удачную сцену) "
+                "или \"redraw\" (перерисовать с нуля с референсов, если композиция, герой или смысл совсем мимо). "
+                "В fix коротко уточни, что исправить."
                 if can_redo else ""
             )
         )
         lines.append(
-            'Ответь одной строкой JSON: ' + ('{"do":"send","say":""}' if can_say else '{"do":"send"}') + (' или {"do":"redo","fix":"…"}' if can_redo else "")
+            'Ответь одной строкой JSON: '
+            + ('{"do":"send","say":""}' if can_say else '{"do":"send"}')
+            + (' или {"do":"redo","mode":"in_place|redraw","fix":"…"}' if can_redo else "")
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
+        if ref_parts:
+            content.append({"type": "text", "text": "Исходные референсы заказа (для сравнения сходства):"})
+            for r_lbl, r_part in ref_parts[:4]:
+                if r_lbl:
+                    content.append({"type": "text", "text": str(r_lbl)[:240]})
+                if r_part:
+                    content.append(r_part)
+        if original_part:
+            content.extend([{"type": "text", "text": "Первый вариант до правки"}, original_part,
+                            {"type": "text", "text": "Далее переделанный. Сравни с заказом. Если первый точнее, добавь в JSON original=true. Подпись к выбранному."}])
         if image_part:
+            content.append({"type": "text", "text": "Текущий результат:"})
             content.append(image_part)
         res = await asyncio.wait_for(
             llm.chat_complete(
                 [{"role": "system", "content": str(persona.get("system_prompt") or "")}, {"role": "user", "content": content}],
-                model=model, temperature=float(persona.get("temperature") or 0.85), reasoning_effort="low",
-                max_tokens=700, session_key=f"art_call_{chat_id}",
+                model=model, temperature=0.35, reasoning_effort="low",
+                max_tokens=1100, session_key=f"art_call_{chat_id}",
             ),
             timeout=timeout,
         )
@@ -116,8 +141,16 @@ async def ask_slavik_about_art(
         if not isinstance(data, dict):
             return ArtCall()
         if can_redo and str(data.get("do") or "").strip().lower() == "redo":
-            return ArtCall(redo=True, fix=re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:600] or fix_hint or prob)
-        return ArtCall(say=clean_caption(data.get("say")) if can_say else "")
+            raw_mode = str(data.get("mode") or "").strip().lower()
+            rmode = "in_place" if raw_mode in ("in_place", "inplace", "edit", "local", "patch") else "redraw"
+            slavik_fix = re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:500]
+            # Preserve English Visual QA repair_hint alongside Slavik's concrete direction (never silently overwrite!)
+            if fix_hint and slavik_fix and slavik_fix.lower() not in fix_hint.lower():
+                merged_fix = f"{fix_hint} | Additional direction: {slavik_fix}"
+            else:
+                merged_fix = fix_hint or slavik_fix or prob
+            return ArtCall(redo=True, repair_mode=rmode, fix=merged_fix[:900])
+        return ArtCall(original=bool(original_part and data.get("original") is True), say=clean_caption(data.get("say")) if can_say else "")
     except Exception as e:
         log.warning("Slavik's word on an art was not received: %s", e)
         return ArtCall()

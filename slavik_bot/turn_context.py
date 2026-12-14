@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 
@@ -103,7 +104,7 @@ async def choose(c, args):
 
 @dataclass
 class TurnUpdates:
-    """Observe only linked messages. Never consume a different author's request."""
+    """Unlinked context is advisory only. Never consume a different author's request."""
 
     cursor: int
     linked: set[int] = field(default_factory=set)
@@ -127,9 +128,13 @@ class TurnUpdates:
                     row.get("sender_id") != c.sender_id
                     or row.get("is_bot")
                     or int(row.get("thread_id") or 0) != c.thread_id
-                    or row.get("reply_to_msg_id") not in self.linked
+                    or (row.get("reply_to_msg_id") and row["reply_to_msg_id"] not in self.linked)
                     or self.cursor in self.linked
                 ):
+                    continue
+                if not row.get("reply_to_msg_id"):
+                    self.pending.append(f"Без привязки, связь с задачей неизвестна #{self.cursor} "
+                                        f"{row.get('text') or ''} {row.get('media_desc') or ''}")
                     continue
                 self.linked.add(self.cursor)
                 self.new_ids.append(self.cursor)
@@ -153,11 +158,11 @@ async def audit_receipts(client, chat_id, ids, target):
     """Distinguish unknown receipts from a confirmed mismatch. Never retry a send here."""
     evidence = {"expected_topic": target.topic, "expected_reply": target.reply, "sent_ids": ids, "ok": None}
     try:
-        messages = await client.get_messages(chat_id, ids=ids)
+        messages = await asyncio.wait_for(client.get_messages(chat_id, ids=ids), timeout=8)
         if len(messages) != len(ids) or not all(messages):
             return evidence
         actual = [
-            {"id": m.id, "chat": m.chat_id, "topic": topic_of(m), "reply": m.reply_to_msg_id}
+            {"id": m.id, "chat": m.chat_id, "topic": topic_of(m), "reply": getattr(m, "reply_to_msg_id", None)}
             for m in messages
         ]
         valid = all(
@@ -172,7 +177,7 @@ async def audit_receipts(client, chat_id, ids, target):
     return evidence
 
 
-def recall_brief(result):
+def recall_brief(result, *, now=None):
     """Expose only memory refs visible to Terra. Keep the origin and avoid duplicate promises."""
     import time
 
@@ -180,16 +185,40 @@ def recall_brief(result):
         return ""
     visible = set(result.shown_refs or ())
     lines = []
-    for item in result.open_loops:
+    for item in result.open_loops[:2]:
         ref = f"O-{item['id']}"
         if ref in visible:
             lines.append(f"[{ref} · исход неизвестен] {item['statement'][:120]}")
-    for item in result.facts_situations:
+    for item in result.facts_situations[:5]:
         ref = f"M-{item['id']}"
         if ref not in visible:
             continue
         origin = item.get("provenance") or "воспоминание"
-        age = max(0, int((time.time() - item["authored_at"]) / 86400))
+        age = max(0, int(((time.time() if now is None else now) - item["authored_at"]) / 86400))
         source = " · другой чат" if item.get("is_federated") else ""
         lines.append(f"[{ref} · {origin} · {age} д. назад{source}] {item['statement'][:140]}")
     return "\n".join(lines)[:900]
+
+
+def speaker_context(recent, sender_id, msg_id, thread_id, reply_to_id=None):
+    """Point both models at the same speaker across interleaved talk, without assuming continuity."""
+    refs = []
+    between = []
+    for row in (recent or [])[-16:]:
+        mid = int(row.get("msg_id") or 0)
+        if (not 0 < mid < msg_id or not sender_id or row.get("is_bot") or row.get("_other_topic")
+                or int(row.get("thread_id") or 0) != int(thread_id or 0)):
+            continue
+        author = int(row.get("sender_id") or 0)
+        if author == sender_id:
+            parent = int(row.get("reply_to_msg_id") or 0)
+            refs.append(f"#{mid}" + (f" (ответ на #{parent})" if parent else ""))
+        elif author and reply_to_id and int(reply_to_id) < mid:
+            between.append(f"#{mid}")
+    lines = []
+    if between:
+        lines.append(f"Сейчас #{msg_id} отвечает на #{reply_to_id}. Между ними от других участников: "
+                     + ", ".join(between[-4:]))
+    if refs:
+        lines.append(f"До #{msg_id} тот же автор в этой теме: " + ", ".join(refs[-3:]))
+    return "\n".join(lines)

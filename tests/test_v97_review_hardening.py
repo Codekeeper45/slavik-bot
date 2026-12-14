@@ -527,44 +527,46 @@ async def test_7_lyrics_scoring_multilingual_and_send_voice_fail_closed(tmp_path
     short_en = "[Chorus]\nLet it be\nWhisper words of wisdom now\nLet it be\nThere will be an answer here"
     assert "Let it be" in _extract_clean_lyrics_excerpt([short_en], song_query="Let it be")
 
-    # 2. Scoring prefers [Chorus] over longer prose bio across Tavily results
-    class _FakeHTTP:
-        async def post(self, url, **kw):
-            return SimpleNamespace(
-                status_code=200,
-                json=lambda: {
-                    "results": [
-                        {
-                            "url": "https://en.wikipedia.org/wiki/Paint_It_Black",
-                            "raw_content": (
-                                "Paint It Black is a famous song recorded by the English rock band the Rolling Stones.\n"
-                                "It was released as a single in May nineteen sixty six across the United Kingdom and America.\n"
-                                "The track features prominent sitar instrumentation played by Brian Jones throughout the recording.\n"
-                                "Critics praised the dark atmosphere and driving rhythm section in numerous retrospective reviews.\n"
-                                "The composition later appeared on the American edition of the Aftermath studio album release."
-                            ),
-                        },
-                        {
-                            "url": "https://songfacts.com/lyrics/paint-it-black",
-                            "raw_content": (
-                                "[Verse 1]\n"
-                                "I see a red door and I want it painted black\n"
-                                "No colors anymore I want them to turn black\n"
-                                "I see the girls walk by dressed in their summer clothes\n"
-                                "I have to turn my head until my darkness goes"
-                            ),
-                        },
-                    ]
+    # 2. Scoring prefers [Chorus]/[Verse] over longer prose bio across free web search results
+    from unittest.mock import patch
+    from slavik_bot import free_web_search as _fws
+
+    async def _fake_free_search(query, **kw):
+        return {
+            "ok": True,
+            "backend": "exa",
+            "results": [
+                {
+                    "url": "https://en.wikipedia.org/wiki/Paint_It_Black",
+                    "content": (
+                        "Paint It Black is a famous song recorded by the English rock band the Rolling Stones.\n"
+                        "It was released as a single in May nineteen sixty six across the United Kingdom and America.\n"
+                        "The track features prominent sitar instrumentation played by Brian Jones throughout the recording.\n"
+                        "Critics praised the dark atmosphere and driving rhythm section in numerous retrospective reviews.\n"
+                        "The composition later appeared on the American edition of the Aftermath studio album release."
+                    ),
                 },
-            )
+                {
+                    "url": "https://songfacts.com/lyrics/paint-it-black",
+                    "content": (
+                        "[Verse 1]\n"
+                        "I see a red door and I want it painted black\n"
+                        "No colors anymore I want them to turn black\n"
+                        "I see the girls walk by dressed in their summer clothes\n"
+                        "I have to turn my head until my darkness goes"
+                    ),
+                },
+            ],
+        }
 
     fake_exec = SimpleNamespace(
         ctx=SimpleNamespace(
-            settings=Settings(tavily_api_key="tv_key"),
-            llm=SimpleNamespace(_http=_FakeHTTP()),
+            settings=Settings(),
+            llm=SimpleNamespace(_http=None),
         )
     )
-    lyr, src_u = await resolve_lyrics_for_voice_detailed(fake_exec, "Rolling Stones Paint It Black")
+    with patch.object(_fws, "free_web_search", side_effect=_fake_free_search):
+        lyr, src_u = await resolve_lyrics_for_voice_detailed(fake_exec, "Rolling Stones Paint It Black")
     assert "I see a red door" in lyr and "songfacts.com" in src_u
 
     # 3. send_voice with short intro + failed lyrics_query MUST fail closed (no bare intro sent!)
@@ -609,7 +611,10 @@ async def test_7_lyrics_scoring_multilingual_and_send_voice_fail_closed(tmp_path
             thread_id=42,
         )
         ex = ToolExecutor(tctx)
-        res_fail = await ex.execute("send_voice", {"text": "Окей, пою!", "lyrics_query": "unknown song xyz"})
+        async def _fake_empty_search(query, **kw):
+            return {"ok": False, "backend": "none", "results": []}
+        with patch.object(_fws, "free_web_search", side_effect=_fake_empty_search):
+            res_fail = await ex.execute("send_voice", {"text": "Окей, пою!", "lyrics_query": "unknown song xyz"})
         assert "НЕ отправлено" in res_fail and len(sent_files) == 0
 
         # Long voice text includes truncation marker, thread_id=42, and actual fallback provider in echo!
@@ -692,7 +697,7 @@ async def test_8_inline_react_ascii_guard_allow_reactions_ledger_style_coach_and
     )
     usr_msg = captured["messages"][1]["content"]
     assert "RealTGName" not in usr_msg and "Owner" in usr_msg
-    assert "[владелец]" not in usr_msg and "[owner]" not in usr_msg.lower()
+    assert "[владелец]" not in usr_msg and "owner" not in usr_msg.lower()
 
     # 4. PromptAssembler KV-cache stability: adding a 2nd generated art does NOT mutate the 1st art's assistant message
     art1_desc = "Сгенерированный арт [рефы: аватар Owner]: " + "А" * 520

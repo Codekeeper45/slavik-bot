@@ -8,6 +8,7 @@ import random
 import re
 import time
 from collections import OrderedDict, deque
+from pathlib import Path
 from typing import Optional
 
 from telethon import TelegramClient
@@ -15,6 +16,7 @@ from telethon.errors import FloodWaitError, RPCError
 from telethon.extensions import html as tl_html
 from telethon.tl.functions.messages import SendMessageRequest
 from telethon.tl.types import InputReplyToMessage
+from .forum_delivery import send_in_topic, topic_root
 from .telemetry import emit_event
 from .typos import maybe_inject_human_typo, sanitize_stray_foreign_tokens
 
@@ -840,7 +842,7 @@ class AntiBanSender:
                 msg_plain, entities = text, None
             reply_hdr = InputReplyToMessage(
                 reply_to_msg_id=int(reply_to),
-                top_msg_id=(int(thread_id) if int(thread_id or 0) > 0 else None),
+                top_msg_id=topic_root(thread_id, reply_to),
                 quote_text=quote_text,
                 quote_offset=quote_offset,
             )
@@ -854,8 +856,8 @@ class AntiBanSender:
             res = await self._send_with_flood_guard(lambda r=req: client(r), chat_id=chat_id)
             return _extract_sent_msg_id(res)
         msg = await self._send_with_flood_guard(
-            lambda c=text, rt=reply_to, pm=parse_mode, lp=link_preview: client.send_message(
-                chat_id, c, reply_to=rt, parse_mode=pm, link_preview=lp
+            lambda c=text, rt=reply_to, pm=parse_mode, lp=link_preview: send_in_topic(
+                client.send_message, chat_id, c, thread_id=thread_id, reply_to=rt, parse_mode=pm, link_preview=lp
             ),
             chat_id=chat_id,
         )
@@ -916,9 +918,9 @@ class AntiBanSender:
                 chunk, q_target, q_text, q_offset = parse_chunk_quote(
                     raw_chunk, reply_to, quote_lookup=quote_lookup
                 )
-                if q_target and msg_thread_map is not None and q_target != reply_to:
+                if q_target and q_target != reply_to and (msg_thread_map is not None or thread_id):
                     # An inline quote is never permission to switch forum topics.
-                    if msg_thread_map.get(q_target) != int(thread_id or 0):
+                    if (msg_thread_map or {}).get(q_target) != int(thread_id or 0):
                         q_target, q_text, q_offset = None, "", 0
                 chunk = sanitize_stray_foreign_tokens(chunk)
                 if not chunk:
@@ -1009,24 +1011,24 @@ class AntiBanSender:
                             # Quote rejected (e.g. edited/deleted target) -> fall back to plain reply or thread/no reply
                             try:
                                 mid = await self._send_one_text(
-                                    client, chat_id, chunk, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                    client, chat_id, chunk, thread_id=thread_id, reply_to=r_to, parse_mode=eff_pm, link_preview=(not disable_preview)
                                 )
                             except RPCError as e2:
                                 if not thread_id and _is_reply_error(e2):
                                     actual_rt = fallback_rt if fallback_rt != r_to else None
                                     mid = await self._send_one_text(
-                                        client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                        client, chat_id, chunk, thread_id=thread_id, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
                                     )
                                 else:
                                     raise
                         elif r_to and not thread_id and _is_reply_error(e):
                             actual_rt = fallback_rt if fallback_rt != r_to else None
                             mid = await self._send_one_text(
-                                client, chat_id, chunk, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
+                                client, chat_id, chunk, thread_id=thread_id, reply_to=actual_rt, parse_mode=eff_pm, link_preview=(not disable_preview)
                             )
                         elif eff_pm and "ENTIT" in str(e).upper():
                             mid = await self._send_one_text(
-                                client, chat_id, plain_chunk, reply_to=r_to, parse_mode=None, link_preview=False
+                                client, chat_id, plain_chunk, thread_id=thread_id, reply_to=r_to, parse_mode=None, link_preview=False
                             )
                         else:
                             raise
@@ -1106,9 +1108,65 @@ class AntiBanSender:
                     s if s.startswith("`") else re.sub(r"\s*\|\|\s*", "\n", s)
                     for s in _segs
                 ).strip()
-            if len(caption) > 1024:
-                caption = caption[:1020] + "…"
-            caption, cap_pm = render_telegram_html(caption, allow_tg_links=allow_tg_links)
+            raw_cap = caption
+            if len(raw_cap) > 1024:
+                raw_cap = raw_cap[:1020] + "…"
+            caption, cap_pm = render_telegram_html(raw_cap, allow_tg_links=allow_tg_links)
+            # Keep post-HTML caption strictly within Telegram's 1024-char limit without slicing mid-tag.
+            if caption and len(caption) > 1024:
+                shrink = max(180, int(len(raw_cap) * 980 / max(1, len(caption))) - 12)
+                caption, cap_pm = render_telegram_html(raw_cap[:shrink].rstrip() + "…", allow_tg_links=allow_tg_links)
+                if len(caption) > 1024:
+                    caption = strip_html_tags(caption)[:1020].rstrip() + "…"
+                    cap_pm = None
+
+        # Sanitize single photo BytesIO uploads so Telegram never rejects oversized/WebP/extreme-aspect photos
+        if (
+            action == "photo"
+            and not force_document
+            and not voice_note
+            and not video_note
+            and not attributes
+            and isinstance(file_obj, io.BytesIO)
+        ):
+            try:
+                from PIL import Image as _PilImg, ImageOps as _PilOps
+
+                cur_pos = file_obj.tell()
+                file_obj.seek(0)
+                raw_ph = file_obj.read()
+                file_obj.seek(cur_pos)
+                orig_name = str(getattr(file_obj, "name", "") or "photo.png")
+                is_webp = (raw_ph[:4] == b"RIFF" and raw_ph[8:12] == b"WEBP") or orig_name.lower().endswith(".webp")
+                with _PilImg.open(io.BytesIO(raw_ph)) as im_ph:
+                    w_ph, h_ph = im_ph.size
+                    too_big_dim = max(w_ph, h_ph) > 2560 or (w_ph + h_ph) > 4800
+                    too_big_bytes = len(raw_ph) > 9_500_000
+                    if is_webp or too_big_dim or too_big_bytes:
+                        im_clean = _PilOps.exif_transpose(im_ph)
+                        if too_big_dim:
+                            im_clean.thumbnail((2560, 2560), _PilImg.Resampling.LANCZOS)
+                        out_b = io.BytesIO()
+                        if im_clean.mode in ("RGBA", "LA") and not too_big_bytes:
+                            im_clean.save(out_b, format="PNG", optimize=True)
+                            out_ext = ".png"
+                        else:
+                            if im_clean.mode in ("RGBA", "LA", "P"):
+                                rgba_p = im_clean.convert("RGBA")
+                                bg_p = _PilImg.new("RGB", rgba_p.size, (255, 255, 255))
+                                bg_p.paste(rgba_p, mask=rgba_p.split()[-1])
+                                rgb_p = bg_p
+                            else:
+                                rgb_p = im_clean.convert("RGB")
+                            rgb_p.save(out_b, format="JPEG", quality=92, optimize=True)
+                            out_ext = ".jpg"
+                        if out_b.tell() <= 9_500_000:
+                            out_b.seek(0)
+                            stem = Path(orig_name).stem or "photo"
+                            out_b.name = f"{stem}{out_ext}"
+                            file_obj = out_b
+            except Exception:
+                pass
 
         def _factory(rt: Optional[int]):
             async def _do():
@@ -1135,7 +1193,7 @@ class AntiBanSender:
                     kw["force_document"] = True
                 if spoiler:
                     kw["spoiler"] = True
-                return await client.send_file(chat_id, file_obj, **kw)
+                return await send_in_topic(client.send_file, chat_id, file_obj, thread_id=thread_id, **kw)
             return _do
 
         if int(chat_id) in self._virtual_dm_inbox:
@@ -1243,8 +1301,8 @@ class AntiBanSender:
                             fo.seek(0)
                         except Exception:
                             pass
-                return await client.send_file(
-                    chat_id, file_objs, caption=caption, reply_to=rt, parse_mode=cap_pm,
+                return await send_in_topic(
+                    client.send_file, chat_id, file_objs, thread_id=thread_id, caption=caption, reply_to=rt, parse_mode=cap_pm,
                 )
             return _do
 

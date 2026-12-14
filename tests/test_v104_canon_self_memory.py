@@ -36,7 +36,7 @@ def test_core_leads_dynamic_block_and_static_prompt_keeps_its_budget():
     st = [{"doc_id": i + 1, "alt_emoji": "😎", "pack_short": "p", "description": "x" * 90} for i in range(12)]
     assert len(build_static_system_prompt(p, {"allow_stickers": 1}, st)) <= 18500
     assert len(SLAVIK_SELF_CORE) < 1400
-    assert len(SELF_LORE) == 16 and all(x["slug"].startswith("self_") for x in SELF_LORE)
+    assert len(SELF_LORE) == 17 and all(x["slug"].startswith("self_") for x in SELF_LORE)
     assert all("—" not in x["content"] for x in SELF_LORE)
 
 

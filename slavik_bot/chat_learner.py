@@ -734,34 +734,28 @@ async def study_chat_domain(
 async def _default_tavily_search(
     query: str,
     *,
-    tavily_api_key: str,
+    tavily_api_key: str = "",
     allow_nsfw: bool = False,
     max_results: int = 4,
-    timeout: float = 12.0,
+    timeout: float = 14.0,
 ) -> list[dict[str, str]]:
-    """Bounded fail-open Tavily search for Active Curiosity external learning."""
-    if not tavily_api_key or not query.strip():
+    """Bounded fail-open Hermes-style free web search for Active Curiosity external learning."""
+    if not query.strip():
+        return []
+    from .llm import is_hard_banned_web_query_or_url, is_unsafe_web_query_or_url
+    bad, _ = is_hard_banned_web_query_or_url(query) if allow_nsfw else is_unsafe_web_query_or_url(query)
+    if bad:
         return []
     try:
-        from .safety import is_hard_banned_web_query_or_url, is_unsafe_web_query_or_url
-        bad, _ = is_hard_banned_web_query_or_url(query) if allow_nsfw else is_unsafe_web_query_or_url(query)
-        if bad:
-            return []
-    except Exception:
-        pass
-    payload = {
-        "api_key": tavily_api_key,
-        "query": query.strip()[:200],
-        "search_depth": "basic",
-        "max_results": max(1, min(5, int(max_results))),
-        "include_answer": True,
-    }
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post("https://api.tavily.com/search", json=payload)
-            if resp.status_code != 200:
-                return []
-            data = resp.json()
+        from .free_web_search import free_web_search
+
+        data = await free_web_search(
+            query.strip()[:200],
+            topic="general",
+            max_results=max(1, min(5, int(max_results))),
+            allow_nsfw=allow_nsfw,
+            timeout=timeout,
+        )
         out: list[dict[str, str]] = []
         ans = str(data.get("answer") or "").strip()
         if ans:
@@ -775,7 +769,7 @@ async def _default_tavily_search(
                 })
         return out
     except Exception as e:
-        log.debug("Curiosity Tavily search failed q=%r: %s", query, e)
+        log.debug("Curiosity free web search failed q=%r: %s", query, e)
         return []
 
 
@@ -802,8 +796,6 @@ async def run_chat_curiosity_pass(
         chat = await db.get_chat(cid) or {"chat_id": cid, "title": str(cid)}
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
         tavily_key = str(getattr(settings, "tavily_api_key", "") or getattr(getattr(llm, "settings", None), "tavily_api_key", "") or "")
-        if web_search_fn is None and not tavily_key:
-            return {"ok": True, "skipped": "no_web_search_provider", "chat_id": cid}
 
         cutoffs = await _load_erasure_cutoffs(memory_engine, cid)
         since_ts = time.time() - 72 * 3600.0

@@ -2,18 +2,11 @@ from __future__ import annotations
 
 from .tool_domains._shared import *  # noqa: F401,F403
 from .tool_domains._shared import (
-    _ADULT_EXCLUDE_DOMAINS,
-    _AUX_BARE_MSG_ID_RE,
-    _AUX_BRACKET_MSG_ID_RE,
-    _AUX_MD_MSG_LINK_RE,
-    _AUX_PAREN_MSG_ID_RE,
-    _NON_IMAGE_PROXY_URL_PARTS,
-    _SAFE_FNAME_RE,
-    _SECRET_HINT_RE,
-    _is_ssrf_blocked,
+    _NON_IMAGE_PROXY_URL_PARTS as _NON_IMAGE_PROXY_URL_PARTS,
+    _is_ssrf_blocked as _is_ssrf_blocked,
     _msg_file_size,
-    _safe_fname,
-    _sanitize_llm_msg_ids,
+    _safe_fname as _safe_fname,
+    _sanitize_llm_msg_ids as _sanitize_llm_msg_ids,
 )
 from .tool_domains.chat_history import ChatHistoryMixin
 from .tool_domains.dispatch import ToolDispatchMixin
@@ -91,6 +84,8 @@ class ToolContext:
     turn_id: str = ""
     trigger_kind: str = "direct"
     is_owner_verified: Optional[bool] = None
+    browser_enabled: bool = False
+    browser_agent: Any = None
     last_tool_ok: bool = True
     last_raw_tool_out: str = ""
     last_repl_code: str = ""
@@ -448,9 +443,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
     async def _assert_media_safe(self, raw: bytes, mime: str = "", label: str = "") -> dict[str, Any]:
         """Unified fail-closed MediaEgressGate (H2 + Claude #1):
         Checks image, animated GIF/WebP, AND MP4/WebM videos via multi-frame sampling + persistent dHash/SHA-256 cache."""
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from .llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         fb_mdls = await self._search_fallback_models()
         if self.ctx.media_gate is not None:
             return await self.ctx.media_gate.assert_safe(
@@ -1740,10 +1734,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return True
         if name == "telegram_poll":
             return act == "list"
+        if name == "browser_agent":
+            return act == "status"
         if name == "voice_settings":
             return act == "search"
         if name == "media_vault":
-            return act == "list"
+            return act in ("list", "looks")
         if name == "sticker_pack":
             return act == "info"
         if name == "reminders":
@@ -1761,11 +1757,6 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         outputs are size-capped and third-party content is wrapped as untrusted data.
         Failed/refused outputs are NEVER cached; mutating calls invalidate cached read results."""
         args = args if isinstance(args, dict) else {}
-        try:
-            key = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
-        except Exception:
-            key = f"{name}:{args!r}"
-        side_effect_free = self.is_read_only_call(name, args)
         display_out, _, _ = await self.execute_detailed(name, args)
         return display_out
 
@@ -1798,7 +1789,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
         _act_l = str(args.get("action") or "").strip().lower()
-        is_repeatable_interactive = name in ("click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
+        is_repeatable_interactive = name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
         if name == "click_bot_button" and not side_effect_free:
             if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
                 lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."
@@ -1873,7 +1864,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
-        elif not side_effect_free and not out.startswith("СТОП —"):
+        elif name != "browser" and not side_effect_free and not out.startswith("СТОП —"):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
         outcome = ToolOutcome(
             tool=name,

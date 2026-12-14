@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import logging
 import re
@@ -39,6 +40,19 @@ FALLBACK_VISION_MODELS = (
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/glm-5.3-flash",
     "opencode-go/qwen4-max",
+)
+
+from .image_utils import (
+    FALLBACK_REF_IMAGE_MODELS,
+    FALLBACK_TEXT_IMAGE_MODELS,
+    _aspect_ratio_to_openai_size,
+    _flatten_pil_to_rgb,
+    _normalize_aspect_ratio,
+    _normalize_ref_image,
+    _sniff_raw_image_mime,
+    _validate_decoded_image,
+    flatten_image_for_vision,
+    resolve_vision_model,
 )
 
 NSFW_BLOCKLIST_PATTERNS = [
@@ -494,12 +508,21 @@ class LLMClient:
         if key.endswith(":free") and status_code == 429:
             dur = 1800.0 if ("free-models-per-day" in low or '"x-ratelimit-remaining":"0"' in low) else 600.0
             reason = "free_429"
+        elif key.endswith(":free") and status_code in (502, 503, 504):
+            dur = 300.0
+            reason = "free_5xx"
         elif status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low):
             dur = 600.0
             reason = "model_not_found"
         elif status_code in (429, 503) and ("usage_limit_reached" in low or "auth_unavailable" in low or "rate_limit" in low):
             dur = 180.0
             reason = "quota_or_rate_limit"
+        elif status_code in (502, 503, 504):
+            dur = 120.0
+            reason = "upstream_5xx"
+        elif status_code == 429:
+            dur = 60.0
+            reason = "http_429"
         if dur > 0.0:
             cds = getattr(self, "_model_cooldowns", None)
             if cds is None:
@@ -1228,6 +1251,7 @@ class LLMClient:
         allow_empty: bool = False,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        from .flight import chat_post
         primary = model or self.settings.default_chat_model
         raw_candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
         candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
@@ -1270,7 +1294,7 @@ class LLMClient:
             if timeout is not None and float(timeout) > 0:
                 rem_budget = min(rem_budget, max(1.5, float(timeout)))
             try:
-                r = await self._http.post(
+                r = await chat_post(self._http.post,
                     f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                 )
                 if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key")):
@@ -1283,7 +1307,7 @@ class LLMClient:
                         payload.pop("reasoning_effort", None)
                         stripped_any = True
                     if stripped_any:
-                        r = await self._http.post(
+                        r = await chat_post(self._http.post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
                 if r.status_code >= 400:
@@ -1324,6 +1348,15 @@ class LLMClient:
                     last_err = e
                     continue
                 if not isinstance(data, dict) or data.get("error"):
+                    err_obj = data.get("error") if isinstance(data, dict) else data
+                    err_code = 0
+                    if isinstance(err_obj, dict):
+                        try:
+                            err_code = int(err_obj.get("code") or 0)
+                        except (TypeError, ValueError):
+                            err_code = 0
+                    if err_code in (404, 429, 502, 503, 504):
+                        self._mark_model_cooldown(mdl_spec, err_code, str(err_obj)[:400])
                     log.warning("Model %s returned error payload: %s", mdl_spec, str(data)[:160])
                     if idx + 1 < len(candidates):
                         emit_event(
@@ -1366,7 +1399,7 @@ class LLMClient:
                     )
                     retry_payload = dict(payload)
                     retry_payload["reasoning_effort"] = "none"
-                    r2 = await self._http.post(
+                    r2 = await chat_post(self._http.post,
                         f"{base_url}/chat/completions", headers=headers, json=retry_payload, timeout=rem_budget
                     )
                     if r2.status_code < 400:
@@ -2286,7 +2319,7 @@ class LLMClient:
                     for idx_f, fr in enumerate(_ImageSeq.Iterator(im)):
                         if idx_f not in pick:
                             continue
-                        rgb = fr.convert("RGB")
+                        rgb = _flatten_pil_to_rgb(fr, bg_rgb=(240, 240, 240))
                         rgb.thumbnail((1024, 1024))
                         buf = _io.BytesIO()
                         rgb.save(buf, format="JPEG", quality=85)
@@ -2294,7 +2327,7 @@ class LLMClient:
                     if frames_out:
                         return frames_out
                 if m_low not in ("image/jpeg", "image/png", "image/webp") or len(image_bytes) > 3_500_000:
-                    rgb = im.convert("RGB")
+                    rgb = _flatten_pil_to_rgb(im, bg_rgb=(240, 240, 240))
                     rgb.thumbnail((1024, 1024))
                     buf = _io.BytesIO()
                     rgb.save(buf, format="JPEG", quality=85)
@@ -3108,186 +3141,326 @@ class LLMClient:
         ref_images: Optional[list[tuple[bytes, str]]] = None,
         model: Optional[str] = None,
         allow_nsfw: bool = False,
+        *,
+        aspect_ratio: str = "",
+        quality: str = "high",
+        input_fidelity: str = "high",
+        edit_mode: bool = False,
+        transparent_bg: bool = False,
     ) -> tuple[bytes, str]:
-        mdl = model or self.settings.default_image_model
+        mdl = (model or self.settings.default_image_model or "gpt-image-2.6").strip()
         # Rely strictly on the image-generation model's own built-in safety filters (no local regex/suffix gate).
         safe_prompt = prompt.strip()
         t0_img = time.monotonic()
+        norm_ar = _normalize_aspect_ratio(aspect_ratio)
+        oa_size = _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode)
+        qual_val = (quality or "high").strip().lower()
+        if qual_val not in ("low", "medium", "high", "auto"):
+            qual_val = "high"
+        fid_val = (input_fidelity or "high").strip().lower()
+        if fid_val not in ("low", "high"):
+            fid_val = "high"
 
-        if ref_images and "gemini" in mdl:
-            content: list[dict[str, Any]] = [{"type": "text", "text": safe_prompt}]
-            for raw_bytes, mime in ref_images[:6]:
-                b64 = base64.b64encode(raw_bytes).decode("ascii")
-                content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-            body = {"model": mdl, "messages": [{"role": "user", "content": content}], "modalities": ["image", "text"]}
-            try:
-                r = await self._http.post(
-                    f"{self.settings.cliproxy_base_url}/chat/completions",
-                    headers=self._cliproxy_headers(),
-                    json=body,
-                    timeout=httpx.Timeout(180.0, connect=15.0),
-                )
-                rj: Optional[dict[str, Any]] = None
+        # Pre-normalize up to 6 reference images (EXIF transpose, clean MIME/ext, bounded size)
+        norm_refs: list[tuple[bytes, str, str]] = []
+        for raw_bytes, mime in (ref_images or [])[:6]:
+            if not raw_bytes:
+                continue
+            norm_refs.append(await asyncio.to_thread(_normalize_ref_image, raw_bytes, mime or "image/jpeg"))
+
+        def _is_retryable_status(code: int) -> bool:
+            return code in (500, 502, 503, 504)
+
+        async def _call_gemini_image(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]]) -> Optional[tuple[bytes, str]]:
+            base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
+            content: list[dict[str, Any]] = [{"type": "text", "text": prm}]
+            for rb, rm, _rext in refs_n[:6]:
+                b64 = base64.b64encode(rb).decode("ascii")
+                content.append({"type": "image_url", "image_url": {"url": f"data:{rm};base64,{b64}"}})
+            body: dict[str, Any] = {
+                "model": wire_mdl,
+                "messages": [{"role": "user", "content": content}],
+                "modalities": ["image", "text"],
+            }
+            if norm_ar and norm_ar != "auto":
+                body["image_config"] = {"aspect_ratio": norm_ar}
+
+            for attempt in range(2):
                 try:
-                    rj = r.json()
-                except Exception:
-                    rj = None
-                if r.is_success and isinstance(rj, dict):
-                    parsed = await self._extract_chat_image(rj)
-                    if parsed:
-                        iu = rj.get("usage") or {}
-                        self._dispatch_usage(
-                            subsystem="art",
-                            model=mdl,
-                            input_tokens=int(iu.get("prompt_tokens") or 0),
-                            output_tokens=int(iu.get("completion_tokens") or 0),
-                            images_count=1,
-                            latency_ms=int((time.monotonic() - t0_img) * 1000),
-                            ok=True,
-                        )
-                        return parsed
-                ref_reason = _detect_image_safety_refusal(
-                    status_code=r.status_code, body_text=(r.text or "")[:600], payload=rj
-                )
-                if ref_reason:
-                    log.warning("Image model %s safety refusal (with %d refs): %s", mdl, min(6, len(ref_images)), ref_reason)
-                    self._dispatch_usage(
-                        subsystem="art",
-                        model=mdl,
-                        latency_ms=int((time.monotonic() - t0_img) * 1000),
-                        ok=False,
-                        error="image_model_safety_refusal",
+                    r = await self._http.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=body,
+                        timeout=httpx.Timeout(180.0, connect=15.0),
                     )
-                    raise ImageModelSafetyRefusal(f"Модель генерации ({mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})")
-                if not r.is_success:
-                    log.warning("Gemini ref image gen HTTP %s on %s: %s", r.status_code, mdl, (r.text or "")[:240])
-            except ImageModelSafetyRefusal:
-                raise
-            except Exception as e:
-                log.warning("Gemini ref image gen failed on %s: %s", mdl, e)
+                    rj: Optional[dict[str, Any]] = None
+                    try:
+                        rj = r.json()
+                    except Exception:
+                        rj = None
+                    ref_reason = _detect_image_safety_refusal(
+                        status_code=r.status_code, body_text=(r.text or "")[:600], payload=rj
+                    )
+                    if ref_reason:
+                        log.warning("Image model %s safety refusal (refs=%d): %s", cand_mdl, len(refs_n), ref_reason)
+                        self._dispatch_usage(
+                            subsystem="art", model=cand_mdl,
+                            latency_ms=int((time.monotonic() - t0_img) * 1000),
+                            ok=False, error="image_model_safety_refusal",
+                        )
+                        raise ImageModelSafetyRefusal(
+                            f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
+                        )
+                    if r.status_code == 400 and "image_config" in body:
+                        body.pop("image_config", None)
+                        continue
+                    if r.is_success and isinstance(rj, dict):
+                        parsed = await self._extract_chat_image(rj)
+                        if parsed:
+                            iu = rj.get("usage") or {}
+                            self._dispatch_usage(
+                                subsystem="art", model=cand_mdl,
+                                input_tokens=int(iu.get("prompt_tokens") or 0),
+                                output_tokens=int(iu.get("completion_tokens") or 0),
+                                images_count=1,
+                                latency_ms=int((time.monotonic() - t0_img) * 1000),
+                                ok=True,
+                            )
+                            return parsed
+                    if r.status_code >= 400:
+                        self._mark_model_cooldown(cand_mdl, r.status_code, (r.text or "")[:400])
+                        log.warning("Gemini image gen HTTP %s on %s: %s", r.status_code, cand_mdl, (r.text or "")[:240])
+                        if attempt == 0 and _is_retryable_status(r.status_code):
+                            await asyncio.sleep(1.2)
+                            continue
+                    break
+                except ImageModelSafetyRefusal:
+                    raise
+                except (httpx.TimeoutException, asyncio.TimeoutError, httpx.TransportError) as e:
+                    log.warning("Gemini image gen transient error on %s (attempt %d): %s", cand_mdl, attempt + 1, e)
+                    if attempt == 0:
+                        await asyncio.sleep(1.2)
+                        continue
+                    break
+                except Exception as e:
+                    log.warning("Gemini image gen failed on %s: %s", cand_mdl, e)
+                    break
+            return None
 
-        if ref_images and "gpt-image" in mdl:
-            try:
-                files = []
-                for idx, (raw_bytes, mime) in enumerate(ref_images[:6]):
-                    ext = "png" if "png" in mime else "jpg"
-                    files.append(("image[]", (f"ref_{idx}.{ext}", raw_bytes, mime)))
-                hdr_auth = {"Authorization": f"Bearer {self.settings.cliproxy_api_key}"} if self.settings.cliproxy_api_key else {}
-                r_ed = await self._http.post(
-                    f"{self.settings.cliproxy_base_url}/images/edits",
-                    headers=hdr_auth,
-                    data={"model": mdl, "prompt": safe_prompt, "n": "1"},
-                    files=files,
-                    timeout=httpx.Timeout(180.0, connect=15.0),
-                )
-                r_ed_j: Optional[dict[str, Any]] = None
+        async def _call_openai_edits(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]]) -> Optional[tuple[bytes, str]]:
+            base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
+            hdr_auth = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+            is_gpt_img = "gpt-image" in cand_mdl.lower()
+            form_data: dict[str, str] = {"model": wire_mdl, "prompt": prm, "n": "1"}
+            if oa_size:
+                form_data["size"] = oa_size
+            if is_gpt_img:
+                form_data["quality"] = qual_val
+                form_data["input_fidelity"] = fid_val
+                if transparent_bg:
+                    form_data["background"] = "transparent"
+                    form_data["output_format"] = "png"
+            stripped_opts = False
+            for attempt in range(2):
+                files = [
+                    ("image[]", (f"ref_{idx}.{rext}", rb, rm))
+                    for idx, (rb, rm, rext) in enumerate(refs_n[:6])
+                ]
                 try:
-                    r_ed_j = r_ed.json()
-                except Exception:
-                    r_ed_j = None
-                if r_ed.is_success and isinstance(r_ed_j, dict):
-                    out = await self._extract_images_api(r_ed_j)
-                    if out:
-                        self._dispatch_usage(
-                            subsystem="art",
-                            model=mdl,
-                            images_count=1,
-                            latency_ms=int((time.monotonic() - t0_img) * 1000),
-                            ok=True,
-                        )
-                        return out
-                ref_reason = _detect_image_safety_refusal(
-                    status_code=r_ed.status_code, body_text=(r_ed.text or "")[:600], payload=r_ed_j
-                )
-                if ref_reason:
-                    log.warning("Image model %s /images/edits safety refusal: %s", mdl, ref_reason)
-                    self._dispatch_usage(
-                        subsystem="art",
-                        model=mdl,
-                        latency_ms=int((time.monotonic() - t0_img) * 1000),
-                        ok=False,
-                        error="image_model_safety_refusal",
+                    r_ed = await self._http.post(
+                        f"{base_url}/images/edits",
+                        headers=hdr_auth,
+                        data=form_data,
+                        files=files,
+                        timeout=httpx.Timeout(180.0, connect=15.0),
                     )
-                    raise ImageModelSafetyRefusal(f"Модель генерации ({mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})")
-                if not r_ed.is_success:
-                    log.warning("/images/edits HTTP %s on %s: %s", r_ed.status_code, mdl, (r_ed.text or "")[:240])
-            except ImageModelSafetyRefusal:
-                raise
-            except Exception as e:
-                log.warning("/images/edits failed on %s, enriching prompt via vision: %s", mdl, e)
+                    r_ed_j: Optional[dict[str, Any]] = None
+                    try:
+                        r_ed_j = r_ed.json()
+                    except Exception:
+                        r_ed_j = None
+                    ref_reason = _detect_image_safety_refusal(
+                        status_code=r_ed.status_code, body_text=(r_ed.text or "")[:600], payload=r_ed_j
+                    )
+                    if ref_reason:
+                        log.warning("Image model %s /images/edits safety refusal: %s", cand_mdl, ref_reason)
+                        self._dispatch_usage(
+                            subsystem="art", model=cand_mdl,
+                            latency_ms=int((time.monotonic() - t0_img) * 1000),
+                            ok=False, error="image_model_safety_refusal",
+                        )
+                        raise ImageModelSafetyRefusal(
+                            f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
+                        )
+                    if r_ed.status_code == 400 and not stripped_opts and len(form_data) > 3:
+                        # Proxy/backend rejected an optional parameter (e.g. input_fidelity/background/quality) -> clean retry!
+                        stripped_opts = True
+                        form_data = {"model": wire_mdl, "prompt": prm, "n": "1"}
+                        log.info("/images/edits HTTP 400 on %s, retrying without optional params", cand_mdl)
+                        continue
+                    if r_ed.is_success and isinstance(r_ed_j, dict):
+                        out = await self._extract_images_api(r_ed_j)
+                        if out:
+                            self._dispatch_usage(
+                                subsystem="art", model=cand_mdl,
+                                images_count=1,
+                                latency_ms=int((time.monotonic() - t0_img) * 1000),
+                                ok=True,
+                            )
+                            return out
+                    if r_ed.status_code >= 400:
+                        self._mark_model_cooldown(cand_mdl, r_ed.status_code, (r_ed.text or "")[:400])
+                        log.warning("/images/edits HTTP %s on %s: %s", r_ed.status_code, cand_mdl, (r_ed.text or "")[:240])
+                        if attempt == 0 and _is_retryable_status(r_ed.status_code):
+                            await asyncio.sleep(1.2)
+                            continue
+                    break
+                except ImageModelSafetyRefusal:
+                    raise
+                except (httpx.TimeoutException, asyncio.TimeoutError, httpx.TransportError) as e:
+                    log.warning("/images/edits transient error on %s (attempt %d): %s", cand_mdl, attempt + 1, e)
+                    if attempt == 0:
+                        await asyncio.sleep(1.2)
+                        continue
+                    break
+                except Exception as e:
+                    log.warning("/images/edits failed on %s: %s", cand_mdl, e)
+                    break
+            return None
 
+        async def _call_openai_generations(cand_mdl: str, prm: str) -> Optional[tuple[bytes, str]]:
+            base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
+            is_gpt_img = "gpt-image" in cand_mdl.lower()
+            payload: dict[str, Any] = {"model": wire_mdl, "prompt": prm, "n": 1}
+            if oa_size and oa_size != "auto":
+                payload["size"] = oa_size
+            elif oa_size == "auto" and is_gpt_img:
+                payload["size"] = "auto"
+            if is_gpt_img:
+                payload["quality"] = qual_val
+                if transparent_bg:
+                    payload["background"] = "transparent"
+                    payload["output_format"] = "png"
+            stripped_opts = False
+            for attempt in range(2):
+                try:
+                    r2 = await self._http.post(
+                        f"{base_url}/images/generations",
+                        headers=headers,
+                        json=payload,
+                        timeout=httpx.Timeout(180.0, connect=15.0),
+                    )
+                    r2_j: Optional[dict[str, Any]] = None
+                    try:
+                        r2_j = r2.json()
+                    except Exception:
+                        r2_j = None
+                    ref_reason = _detect_image_safety_refusal(
+                        status_code=r2.status_code, body_text=(r2.text or "")[:600], payload=r2_j
+                    )
+                    if ref_reason:
+                        log.warning("Image model %s /images/generations safety refusal: %s", cand_mdl, ref_reason)
+                        if cand_mdl == mdl:
+                            self._dispatch_usage(
+                                subsystem="art", model=cand_mdl,
+                                latency_ms=int((time.monotonic() - t0_img) * 1000),
+                                ok=False, error="image_model_safety_refusal",
+                            )
+                            raise ImageModelSafetyRefusal(
+                                f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
+                            )
+                        return None
+                    if r2.status_code == 400 and not stripped_opts and len(payload) > 3:
+                        stripped_opts = True
+                        payload = {"model": wire_mdl, "prompt": prm, "n": 1}
+                        log.info("/images/generations HTTP 400 on %s, retrying without optional params", cand_mdl)
+                        continue
+                    if r2.is_success and isinstance(r2_j, dict):
+                        out = await self._extract_images_api(r2_j)
+                        if out:
+                            self._dispatch_usage(
+                                subsystem="art", model=cand_mdl,
+                                images_count=1,
+                                latency_ms=int((time.monotonic() - t0_img) * 1000),
+                                ok=True,
+                            )
+                            return out
+                    if r2.status_code >= 400:
+                        self._mark_model_cooldown(cand_mdl, r2.status_code, (r2.text or "")[:400])
+                        log.warning("Image gen HTTP %s via %s: %s", r2.status_code, cand_mdl, (r2.text or "")[:240])
+                        if attempt == 0 and _is_retryable_status(r2.status_code):
+                            await asyncio.sleep(1.2)
+                            continue
+                    break
+                except ImageModelSafetyRefusal:
+                    raise
+                except (httpx.TimeoutException, asyncio.TimeoutError, httpx.TransportError) as e:
+                    log.warning("Image gen transient error via %s (attempt %d): %s", cand_mdl, attempt + 1, e)
+                    if attempt == 0:
+                        await asyncio.sleep(1.2)
+                        continue
+                    break
+                except Exception as e:
+                    log.warning("Image gen via %s failed: %s", cand_mdl, e)
+                    break
+            return None
+
+        tried_ref_models: set[str] = set()
+        if norm_refs:
+            raw_ref_cands = [mdl] + [m for m in FALLBACK_REF_IMAGE_MODELS if m != mdl]
+            ref_cands = self._order_candidates_by_cooldown(raw_ref_cands)
+            for cand in ref_cands:
+                low_c = cand.lower()
+                if "gemini" in low_c:
+                    tried_ref_models.add(cand)
+                    res = await _call_gemini_image(cand, safe_prompt, norm_refs)
+                    if res:
+                        return res
+                elif "gpt-image" in low_c:
+                    tried_ref_models.add(cand)
+                    res = await _call_openai_edits(cand, safe_prompt, norm_refs)
+                    if res:
+                        return res
+
+            # NEVER silently destroy an explicit edit by dropping the base image and falling back to text-to-image!
+            if edit_mode:
+                self._dispatch_usage(
+                    subsystem="art", model=mdl,
+                    latency_ms=int((time.monotonic() - t0_img) * 1000),
+                    ok=False, error="edit_models_unavailable",
+                )
+                raise RuntimeError("Не удалось отредактировать картинку: все модели редактирования с рефами сейчас недоступны")
+
+            # Non-edit scene where ALL ref-capable models failed: enrich text prompt cleanly via vision before text-to-image fallback
             ref_descs = []
-            for idx, (raw_bytes, mime) in enumerate(ref_images[:3], 1):
+            for idx, (rb, rm, _rext) in enumerate(norm_refs[:3], 1):
                 try:
                     d = await self.vision_describe(
-                        raw_bytes, mime_type=mime,
-                        prompt="Describe the exact visual appearance of the character/person in this avatar (hair, clothes, accessories, style, colors) in 2 concise English sentences.",
+                        rb, mime_type=rm,
+                        prompt="Describe the exact visual appearance of the subject/character in this reference image (hair, face, clothes, accessories, colors, art style) in 2 concise English sentences.",
+                        allow_nsfw=allow_nsfw,
                     )
                     if d:
-                        ref_descs.append(f"Character {idx} appearance: {d}")
+                        ref_descs.append(f"Reference #{idx} visual appearance: {d}")
                 except Exception:
                     pass
             if ref_descs:
                 safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
 
-        last_safety_reason = ""
-        for imdl in [mdl] + [m for m in ("gpt-image-2.6", "gpt-image-2", "gpt-image-1.5") if m != mdl]:
-            try:
-                r2 = await self._http.post(
-                    f"{self.settings.cliproxy_base_url}/images/generations",
-                    headers=self._cliproxy_headers(),
-                    json={"model": imdl, "prompt": safe_prompt, "n": 1},
-                    timeout=httpx.Timeout(180.0, connect=15.0),
-                )
-                r2_j: Optional[dict[str, Any]] = None
-                try:
-                    r2_j = r2.json()
-                except Exception:
-                    r2_j = None
-                if r2.is_success and isinstance(r2_j, dict):
-                    out = await self._extract_images_api(r2_j)
-                    if out:
-                        self._dispatch_usage(
-                            subsystem="art",
-                            model=imdl,
-                            images_count=1,
-                            latency_ms=int((time.monotonic() - t0_img) * 1000),
-                            ok=True,
-                        )
-                        return out
-                ref_reason = _detect_image_safety_refusal(
-                    status_code=r2.status_code, body_text=(r2.text or "")[:600], payload=r2_j
-                )
-                if ref_reason:
-                    last_safety_reason = ref_reason
-                    log.warning("Image model %s /images/generations safety refusal: %s", imdl, ref_reason)
-                    if imdl == mdl:
-                        self._dispatch_usage(
-                            subsystem="art",
-                            model=imdl,
-                            latency_ms=int((time.monotonic() - t0_img) * 1000),
-                            ok=False,
-                            error="image_model_safety_refusal",
-                        )
-                        raise ImageModelSafetyRefusal(f"Модель генерации ({imdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})")
-                    continue
-                if not r2.is_success:
-                    log.warning("Image gen HTTP %s via %s: %s", r2.status_code, imdl, (r2.text or "")[:240])
-            except ImageModelSafetyRefusal:
-                raise
-            except Exception as e:
-                log.warning("Image gen via %s failed: %s", imdl, e)
-                continue
+        raw_txt_cands = [mdl] + [m for m in FALLBACK_TEXT_IMAGE_MODELS if m != mdl]
+        txt_cands = self._order_candidates_by_cooldown(raw_txt_cands)
+        for imdl in txt_cands:
+            if norm_refs and imdl in tried_ref_models and "gemini" in imdl.lower():
+                continue  # Gemini already tried & failed above
+            if "gemini" in imdl.lower():
+                res = await _call_gemini_image(imdl, safe_prompt, [])
+                if res:
+                    return res
+            else:
+                res = await _call_openai_generations(imdl, safe_prompt)
+                if res:
+                    return res
 
-        if last_safety_reason:
-            self._dispatch_usage(
-                subsystem="art",
-                model=mdl,
-                latency_ms=int((time.monotonic() - t0_img) * 1000),
-                ok=False,
-                error="image_model_safety_refusal",
-            )
-            raise ImageModelSafetyRefusal(f"Модель генерации отклонила запрос своим фильтром безопасности ({last_safety_reason[:120]})")
         self._dispatch_usage(
             subsystem="art",
             model=mdl,
@@ -3300,31 +3473,102 @@ class LLMClient:
     async def _extract_chat_image(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
         from .netguard import safe_get
         msg = ((res.get("choices") or [{}])[0]).get("message") or {}
-        for item in msg.get("images") or []:
-            url = ((item.get("image_url") or {}).get("url") or item.get("url") or "")
-            m = re.fullmatch(r"data:([^;,]+);base64,(.+)", url, flags=re.S)
+
+        async def _decode_url_or_data(url: str) -> Optional[tuple[bytes, str]]:
+            u = str(url or "").strip()
+            if not u:
+                return None
+            m = re.fullmatch(r"data:([^;,]+);base64,(.+)", u, flags=re.S)
             if m:
-                return base64.b64decode(m.group(2)), m.group(1)
-            if url.startswith(("http://", "https://")):
-                ir = await safe_get(url, max_bytes=15_000_000, timeout=60.0)
+                try:
+                    raw = base64.b64decode(re.sub(r"\s+", "", m.group(2)))
+                except Exception:
+                    return None
+                return _validate_decoded_image(raw, m.group(1))
+            if u.startswith(("http://", "https://")):
+                ir = await safe_get(u, max_bytes=16_000_000, timeout=60.0)
                 ir.raise_for_status()
-                return ir.content, ir.content_type or "image/png"
-        text = msg.get("content")
-        if isinstance(text, str):
-            m = re.search(r"data:([^;,\s]+);base64,([A-Za-z0-9+/=]+)", text)
+                if ir.truncated:
+                    log.warning("Rejected truncated generated image download from %s", u[:100])
+                    return None
+                return _validate_decoded_image(ir.content, ir.content_type or "image/png")
+            return None
+
+        for item in msg.get("images") or []:
+            if not isinstance(item, dict):
+                continue
+            url = ((item.get("image_url") or {}).get("url") or item.get("url") or "")
+            parsed = await _decode_url_or_data(url)
+            if parsed:
+                return parsed
+            if item.get("b64_json"):
+                try:
+                    raw = base64.b64decode(re.sub(r"\s+", "", str(item["b64_json"])))
+                    parsed = _validate_decoded_image(raw, "image/png")
+                    if parsed:
+                        return parsed
+                except Exception:
+                    pass
+
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                url = ((part.get("image_url") or {}).get("url") or part.get("url") or "")
+                parsed = await _decode_url_or_data(url)
+                if parsed:
+                    return parsed
+                inline = part.get("inline_data") or part.get("inlineData")
+                if isinstance(inline, dict) and inline.get("data"):
+                    try:
+                        raw = base64.b64decode(re.sub(r"\s+", "", str(inline["data"])))
+                        parsed = _validate_decoded_image(raw, str(inline.get("mime_type") or inline.get("mimeType") or "image/png"))
+                        if parsed:
+                            return parsed
+                    except Exception:
+                        pass
+                pt = part.get("text")
+                if isinstance(pt, str):
+                    m = re.search(r"data:([^;,\s]+);base64,([A-Za-z0-9+/=\s]+)", pt)
+                    if m:
+                        try:
+                            raw = base64.b64decode(re.sub(r"\s+", "", m.group(2)))
+                            parsed = _validate_decoded_image(raw, m.group(1))
+                            if parsed:
+                                return parsed
+                        except Exception:
+                            pass
+        elif isinstance(content, str):
+            m = re.search(r"data:([^;,\s]+);base64,([A-Za-z0-9+/=\s]+)", content)
             if m:
-                return base64.b64decode(m.group(2)), m.group(1)
+                try:
+                    raw = base64.b64decode(re.sub(r"\s+", "", m.group(2)))
+                    parsed = _validate_decoded_image(raw, m.group(1))
+                    if parsed:
+                        return parsed
+                except Exception:
+                    pass
         return None
 
     async def _extract_images_api(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
         from .netguard import safe_get
         d0 = (res.get("data") or [{}])[0]
+        if not isinstance(d0, dict):
+            return None
         if d0.get("b64_json"):
-            return base64.b64decode(d0["b64_json"]), "image/png"
+            try:
+                raw = base64.b64decode(re.sub(r"\s+", "", str(d0["b64_json"])))
+                return _validate_decoded_image(raw, "image/png")
+            except Exception:
+                return None
         if d0.get("url"):
-            ir = await safe_get(str(d0["url"]), max_bytes=15_000_000, timeout=60.0)
+            ir = await safe_get(str(d0["url"]), max_bytes=16_000_000, timeout=60.0)
             ir.raise_for_status()
-            return ir.content, ir.content_type or "image/png"
+            if ir.truncated:
+                log.warning("Rejected truncated generated image download from images API")
+                return None
+            return _validate_decoded_image(ir.content, ir.content_type or "image/png")
         return None
 
     @staticmethod

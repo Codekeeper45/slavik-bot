@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Жизненный цикл хода в Telegram"
-description: "Как Славик v15 собирает контекст, принимает решение об участии, советуется с GLM, выбирает инструменты и проверяет отправку в нужную тему. Восстановление долгих заданий после сбоя."
+description: "Как Славик собирает контекст (оптимизированный dyn_ctx, lexical-first стикеры), запускает дуэт GPT ↔ GLM (вход + пост-туловая режиссура GLM 5.3 Flash и советник GLM 5.4), динамически подключает Camofox browser и автономный DeepSeek browser_agent и проверяет доставку в нужную тему."
 tags:
   - telegram
   - turn-lifecycle
@@ -13,42 +13,72 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T04:50:31.559Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
+  - id: openwiki-source-924637702f9d88f8b246c052
+    resource: repo://deploy/browser/actions.mjs
+  - id: openwiki-source-c19ca4d5b23b9fbd21e2f965
+    resource: repo://deploy/browser/install.sh
+  - id: openwiki-source-5298c1842009cc3c8aa14e21
+    resource: repo://deploy/browser/start.sh
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
+  - id: openwiki-source-5bee1ba0f0dcc9b898593168
+    resource: repo://slavik_bot/forum_delivery.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
+  - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
+    resource: repo://slavik_bot/memory_engine/evolution.py
+  - id: openwiki-source-68c14829009aaec6235aa31c
+    resource: repo://slavik_bot/memory_sources.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-720aef2e1b56d594ea969112
+    resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
+  - id: openwiki-source-aff942a1f1a815aa6626d740
+    resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-c0dfc5d1a2de1905e89ac3fd
+    resource: repo://slavik_bot/tool_domains/browser_files.py
+  - id: openwiki-source-939af4e3cbdae21d096bf165
+    resource: repo://slavik_bot/tool_domains/browser.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-91dfd3ab435dca4d3713e40c
+    resource: repo://slavik_bot/tool_domains/web_dispatch.py
+  - id: openwiki-source-d2fee580b7705edc07a28094
+    resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
-  - id: openwiki-source-67848d5679d2d1c0587f8e97
-    resource: repo://slavik_bot/voice_lab.py
+  - id: openwiki-source-a5db67fc5abfe6cc8e4ada55
+    resource: repo://tests/test_browser.py
+  - id: openwiki-source-299b8dc67fe754676c3813d6
+    resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-13T04:50:31.559Z" }
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
 
+## Наблюдение за ходом в v16
+
+Сообщение получает идентификатор до выбора ответа. После проверки чата в запись попадает контекст запроса. В ходе длительной работы реплика того же автора в той же теме без ссылки видна как возможное уточнение. Её идентификатор не помечается автоматически отвеченным. Славик самостоятельно определяет связь с задачей. [Сцена](./observability-exams-and-ai-reviewer.md) связывает исходный ход и отдельные фоновые операции через task_id.
+
 ## Что изменилось в v15
 
-**Голос.** Настройка `voice_profile=new` выбирает декабрьскую основу с профилем генерации `dec8_plus`. Сохраняется приоритет индивидуальной настройки чата. `dec8` даёт декабрьский эталон, значение `v14` возвращает прежнего режиссёра на следующем ходе. Код команды владельца не менялся.
-
-Из окна диалога GLM видит сообщения Славика среди реплик людей. Дополнительные списки собственных ответов и примеров из `voice_wins` в этот вариант не передаются. Коуч может предложить два разных захода или вернуть `[PASS]`. Terra видит совет при его наличии и сама выбирает ход. Телеметрия `style_coach` различает профиль, успешное воздержание и ошибку вызова.
+**Память о себе.** По тексту обращения Славик ищет до двух активных записей о себе в общей памяти и памяти этого чата. Они дополняют раздел «О себе». Настройка `self_growth_enabled=0` приостанавливает добавление и обновление взглядов через `upsert_evolution_entry` кроме импорта прежних записей. Существующая история доступна для чтения.
 
 **Контекст.** Воспоминания для коуча ограничены источниками, доступными Terra. Уточнения и правки того же автора поступают в рабочий контекст через `TurnUpdates`. Для адресации служит `delivery_target`. Он меняет адрес последующих публикаций в текущем чате, сохраняя исходную тему поиска. В квитанции `ok=null` означает отсутствие подтверждения. Проверка не повторяет отправку.
 
@@ -68,6 +98,42 @@ flowchart LR
 ```
 
 При `blocked` требуется устранить причину и вызвать `resume`. Сбой в `sending` переводит задание в `uncertain`. Перед любым повтором нужно сверить фактические публикации и расход квоты. Остановленная или незавершённая задача остаётся видимой в `status`.
+
+## Внешность в ответах на старые сообщения
+
+Если исходного фото, стикера или картинки-файла ещё нет в базе, при обычном ответе Славик сначала сохраняет исходное сообщение. Так Vision может сразу связать внешность с источником. Когда описание готово, Славик обновляет только поле описания. Повторная запись медиа не запускает очистку истории.
+
+## Дуэт GPT ↔ GLM (`@HuntYourMind+`) в ходе
+
+Обычный ход и инициатива по расписанию используют одно ядро Славика (`SLAVIK_DEEP_PROMPT`). [Настройки дуэта](./llm-models-and-voice.md) действуют независимо от Decision-1. Отдельная разметка сохраняется для кнопок бота и обращений без упоминания.
+
+- **Pre-turn (`tg_client.py#L4572-L4665`):** GLM (`opencode-go/glm-5.3-flash`) получает реплики, частоту повторов, до трёх популярных ответов из чата, связи реплая, локальные визуальные наблюдения и краткие воспоминания с видимыми для Terra ссылками (`shared_recall`). Совет GLM размещается в хвосте запроса (`format_style_coach_tail_block`), не ломая KV-кэш.
+- **Консультация во время хода (`style_consult`):** роутится в `dispatch.py#L52-L120` на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, с учётом по-чатового override и флага 18+ `allow_nsfw`) и помогает строить живые догадки по неполному контексту.
+- **Post-turn режиссура после тулов (`tg_client.py#L5082-L5160`):** если в ходе реально выполнялись инструменты (`tool_names`), включены `style_coach_enabled=1` и `style_post_tool_enabled=1` (режим `full`), и черновик не тривиальный/не код (`not should_skip_post_tool_style`), `GLM 5.3 Flash` видит всю компактную сводку результатов тулов (`turn_tool_evidence`) + черновик GPT и выдаёт живую переформулировку; затем GPT делает 1 кэшированный финальный проход (`tools=None`, с чистым текстовым `{"role": "assistant", "content": draft_text}` без висячих `tool_calls`), проверяя факты и ссылки.
+
+Обёртка `execute` передаёт аргументы в `execute_detailed`. Ключ кэша и тип операции определяются при обработке результата вызова через `execute_outcome`.
+
+## Внешний браузер Camofox и автономный субагент `browser_agent`
+
+При доступности локального сервиса (`browser.available()` и вне исторического прогона) `tg_client.py#L4915-L4917` динамически добавляет к `turn_tools` **оба** инструмента — `browser` и `browser_agent`, не расходуя базовый бюджет `TOOL_SCHEMAS`.
+
+- **`browser` (`slavik_bot/tool_domains/browser.py` + `deploy/browser/actions.mjs`):** быстрые ручные действия в Camofox (`open`, `navigate`, `read`, `find`, `links`, `snapshot`, `click`, `type`, `press`, `hover`, `select`, `scroll`, `scroll_to`, `wait`, `wait_text`, `batch` до 8 шагов, `vision`, `screenshot` с поддержкой `crop`, `media`, `download`, `play`, `tabs`, `close`). При таймауте `snapshot` включается автоматический DOM-фоллбэк (`_dom_fallback`). Ответы страниц всегда оборачиваются в `wrap_untrusted`, а повторные вызовы `browser` и `browser_agent` не блокируются дедупликатором.
+- **`browser_agent` (`slavik_bot/tool_domains/browser_agent.py`):** автономный многошаговый субагент на DeepSeek (`browser_agent_model`, по умолчанию `opencode-go/deepseek-v4.1-flash`). Работает в режиме `mode="sync"` (до 55 с / 12 шагов) или `mode="background"` (до 175 с / 20 шагов, лимит 2 активные задачи на чат, управление через `action="status"` / `"cancel"`), принудительно держит `send=False`, защищает чужие вкладки и автоматически закрывает все открытые собой вкладки в `finally`. По завершении фоновой задачи `BrowserAgentManager._deliver_completion` синтезирует ответ голосом Славика (GPT + пост-туловый GLM 5.3 Flash) и доставляет в исходный `chat_id` / `thread_id` / `reply_to` (при наличии скриншота — отправляет артефакт через `browser_files.deliver`).
+- **Файлы браузера (`browser_files.py`):** скриншоты, медиа и скачивания до 25 МБ хранятся 30 минут по actor-scope (`chat_id`, `thread_id`, `sender_id`) и отправляются по `artifact` через штатную доставку или экспортируются в `/workspace` при `workspace=true`.
+- **Игры и визуальный режим:** `open(visual=true)` пропускает построение дерева доступности; `media` сообщает границы холстов; `play` выполняет последовательность координат, кликов, штрихов и клавиш в `deploy/browser/actions.mjs`.
+- **Установка Camofox:** образ `slavik-browser:1.13.0-4` собирается из `deploy/browser` и поднимается через `sh deploy/browser/install.sh` (ключ в `~/.config/slavik-browser/access`, локальный порт `127.0.0.1:9381`, сетевые ограничения применяются в контейнере до запуска браузера).
+
+## Доставка при удалении сообщения
+
+Для ответа внутри темы Славик передаёт Telegram и номер сообщения, и номер темы через `top_msg_id`. Если собеседник успел удалить сообщение, Telegram может опубликовать ответ в той же теме. В общем разделе и при отправке прямо в корень дополнительное поле отсутствует. При повторной попытке без цитаты тема сохраняется.
+
+После обычного текстового ответа в отдельную тему бот сверяет отправленные сообщения с Telegram. Квитанция хранит целевую тему отдельно от фактической. Если прочитать сообщение не удалось, фактическая тема и результат проверки остаются неизвестными. При расхождении история получает фактическую тему. Повторной публикации при проверке нет.
+
+Если между сообщением и ответом на него вклинились другие участники, обе модели получают номера их реплик отдельно от сообщений текущего автора.
+
+## Факты для реплики
+
+Участие в разговоре и выбор шутки остаются за моделями. Terra и GLM получают ссылки на предыдущие сообщения того же автора в теме, а при наличии совпадений и [локальные визуальные наблюдения](visual-refs-art-and-safety.md). Ассоциации могут связать несколько фактов. Использовать их в каждой реплике не требуется.
 
 ## Сквозная диаграмма одного хода
 
@@ -89,7 +155,7 @@ sequenceDiagram
     BOT->>Q: _user_inflight + check_and_consume('msg')
     BOT->>BOT: _chat_lock(chat_id) + telemetry_scope(turn_id) [pre_turn_db_ms]
     BOT->>MEM: resolve_sliding_window() + lock-free RO recall_system1() [recall_ms]
-    BOT->>BOT: Подготовить совет GLM с учётом памяти и ветки
+    BOT->>BOT: Найти уместные воспоминания о себе и запросить совет GLM
     BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, dyn_ctx)
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=900s (video_director=600s, python_repl=420s)
         BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
@@ -99,7 +165,7 @@ sequenceDiagram
     end
     BOT->>BOT: Grounding retry + [SILENT] (read-only vs mutating) + 4-слойная валидация #msg_id + text_integrity
     BOT->>SEND: send_burst(..., already_typed_ms=gen_ms, HTML + tg://user?id=) [sender_pacing_ms]
-    BOT->>BOT: Сверить квитанции явного адреса
+    BOT->>BOT: Сверить явный адрес и тему ответа
     BOT->>OBS: evaluate_turn_anomalies() + save_turn_trace(phases_json)
     Note over BOT: _idle_sleep_scheduler() запускает Daily Sleep Cycle только при 0 активных ходов ≥90с
 ```

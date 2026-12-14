@@ -293,25 +293,10 @@ async def resolve_lyrics_for_voice_detailed(
         return "", ""
     search_q = f"{q} lyrics текст песни"
     try:
-        t_key = str(getattr(executor.ctx.settings, "tavily_api_key", "") or "").strip()
-        if not t_key:
-            return "", ""
-        http = executor.ctx.llm._http
-        r = await http.post(
-            "https://api.tavily.com/search",
-            json={
-                "api_key": t_key,
-                "query": search_q,
-                "topic": "general",
-                "max_results": 6,
-                "search_depth": "basic",
-                "include_raw_content": "markdown",
-            },
-            timeout=12.0,
-        )
-        if r.status_code != 200:
-            return "", ""
-        results = (r.json() or {}).get("results") or []
+        from ..free_web_search import free_web_extract, free_web_search
+
+        data = await free_web_search(search_q, topic="general", max_results=6, timeout=14.0)
+        results = (data or {}).get("results") or []
         best_excerpt = ""
         best_url = ""
         best_key: tuple[float, int] = (-1e9, 0)
@@ -332,21 +317,16 @@ async def resolve_lyrics_for_voice_detailed(
         if best_excerpt:
             return best_excerpt, best_url
         if urls_to_extract:
-            re_ext = await http.post(
-                "https://api.tavily.com/extract",
-                json={"api_key": t_key, "urls": urls_to_extract[:3], "format": "markdown"},
-                timeout=12.0,
-            )
-            if re_ext.status_code == 200:
-                for it in (re_ext.json() or {}).get("results") or ():
-                    u = str(it.get("url") or "").strip()
-                    ex, sc = _extract_clean_lyrics_scored([str(it.get("raw_content") or "")], song_query=q, max_chars=max_chars)
-                    if ex and (sc, len(ex)) > best_key:
-                        best_key = (sc, len(ex))
-                        best_excerpt = ex
-                        best_url = u
-                if best_excerpt:
-                    return best_excerpt, best_url
+            ext = await free_web_extract(urls_to_extract[:3], max_chars=8000, timeout=14.0)
+            for it in (ext or {}).get("pages") or ():
+                u = str(it.get("url") or "").strip()
+                ex, sc = _extract_clean_lyrics_scored([str(it.get("content") or "")], song_query=q, max_chars=max_chars)
+                if ex and (sc, len(ex)) > best_key:
+                    best_key = (sc, len(ex))
+                    best_excerpt = ex
+                    best_url = u
+            if best_excerpt:
+                return best_excerpt, best_url
     except Exception as e:
         log.debug("resolve_lyrics_for_voice failed for %r: %s", q, e)
     return "", ""
@@ -783,15 +763,17 @@ def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int =
 
 
 def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:
-    """One reference image with several chat members' avatars, each tile captioned with the member's name, so a group
+    """One high-detail reference image with several chat members' avatars, each tile captioned with the member's name, so a group
     scene can carry more people than the generator has image slots."""
+    from PIL import ImageOps as _ImgOps
     decoded: list[tuple[str, Image.Image]] = []
     for label, raw, _mime in items:
         try:
-            with Image.open(io.BytesIO(raw)) as im:
+            with Image.open(io.BytesIO(raw)) as im0:
+                im = _ImgOps.exif_transpose(im0)
                 if im.mode in ("RGBA", "LA", "P"):
                     rgba = im.convert("RGBA")
-                    rgb = Image.new("RGB", rgba.size, (16, 18, 24))
+                    rgb = Image.new("RGB", rgba.size, (32, 36, 44))
                     rgb.paste(rgba, mask=rgba.split()[-1])
                 else:
                     rgb = im.convert("RGB")
@@ -801,16 +783,16 @@ def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 
             continue
     if not decoded:
         buf = io.BytesIO()
-        Image.new("RGB", (tile, tile), (16, 18, 24)).save(buf, format="JPEG", quality=90)
+        Image.new("RGB", (tile, tile), (32, 36, 44)).save(buf, format="JPEG", quality=92)
         return buf.getvalue(), "image/jpeg"
     n = len(decoded)
     cols = min(4, max(2, math.ceil(math.sqrt(n))))
     rows = math.ceil(n / cols)
-    cap_h = 34
-    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (16, 18, 24))
+    cap_h = 40 if tile >= 360 else 34
+    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (24, 27, 34))
     draw = ImageDraw.Draw(sheet)
-    font = _load_bold_font(15)
-    max_cap_px = tile - 14
+    font = _load_bold_font(18 if tile >= 360 else 15)
+    max_cap_px = tile - 16
     for i, (label, rgb) in enumerate(decoded):
         x0, y0 = (i % cols) * tile, (i // cols) * (tile + cap_h)
         sheet.paste(rgb, (x0 + (tile - rgb.width) // 2, y0 + cap_h + (tile - rgb.height) // 2))
@@ -819,9 +801,9 @@ def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 
         # Trim caption so it never bleeds across into the adjacent tile
         while len(txt) > 5 and draw.textlength(txt, font=font) > max_cap_px:
             txt = txt[:-2].rstrip() + "…"
-        draw.text((x0 + 7, y0 + 8), txt, fill=(255, 238, 130), font=font)
+        draw.text((x0 + 8, y0 + 10), txt, fill=(255, 238, 130), font=font)
     buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=90)
+    sheet.save(buf, format="JPEG", quality=92, optimize=True)
     return buf.getvalue(), "image/jpeg"
 
 

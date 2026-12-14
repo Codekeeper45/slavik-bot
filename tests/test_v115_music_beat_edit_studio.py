@@ -658,7 +658,7 @@ async def test_v117_video_director_subagent_gpt62_sol_routing_and_qa_gate():
 
     out = await run_video_director(_FakeExec(), ctx, {"brief": "Сделай многоголосый дубляж TikTok с Геммой и Гемини", "mode": "dub", "deliver": True})
     assert "gpt-6.2-sol" in out
-    assert "QA=OK" in out
+    assert "QA=есть отчёт" in out and "QA=OK" not in out
     assert "ВИДЕО УЖЕ ОТПРАВЛЕНО" in out
     assert len(calls_seen) == 4  # step 2 nudged -> step 3 QA+send -> step 4 final report!
     assert all(c["model"] == "gpt-6.2-sol" and c["effort"] == "medium" for c in calls_seen)

@@ -35,6 +35,13 @@ from ...telemetry_analytics import (
 from ..deps import PanelContext, verify_same_origin
 
 
+class SceneGrade(BaseModel):
+    scores: dict[str,float]
+    evidence: str = Field(min_length=1,max_length=4000)
+    confidence: str = Field(max_length=80)
+    alternative: str = Field(default="",max_length=2000)
+
+
 class PricingUpdateReq(BaseModel):
     usd_to_rub: Optional[float] = None
     models: Optional[dict[str, dict[str, float]]] = None
@@ -61,6 +68,7 @@ class AIReviewSubmitReq(BaseModel):
     chat_id: int = 0
     reviewer: str = "antigravity"
     bot_version: str = ""
+    reviewed_ids: list[int] = Field(default_factory=list)
     from_trace_id: int = 0
     to_trace_id: int = 0
     turns_reviewed: int = 0
@@ -158,6 +166,41 @@ def build_router(pctx: PanelContext) -> APIRouter:
         for t in turns:
             t["feedback"] = fb_by_tid.get(str(t.get("turn_id") or ""), [])
         return {"count": len(turns), "turns": turns}
+
+    from ... import scenes
+
+    @router.get("/scene")
+    async def inspect_scene(ref: str, chat_id: int = 0, before: int = 30, after: int = 15):
+        result = await scenes.scene(pctx.db,ref,chat_id,before,after)
+        if not result:
+            raise HTTPException(404, "Для этого сообщения нет сохранённого хода")
+        return result
+
+    @router.get("/compare")
+    async def compare_versions(chat_id: int = 0, since: float = 0):
+        return await scenes.compare(pctx.db,chat_id,since)
+
+    @router.get("/export")
+    async def export_page(chat_id: int = 0, after: int = 0, through: Optional[int] = None,
+                          limit: int = 100, version: str = "", category: str = "",
+                          since: float = 0, until: float = 0, pending: bool = True):
+        return await scenes.page(pctx.db,chat_id=chat_id,after=after,through=through,limit=limit,
+                                 version=version,category=category,since=since,until=until,pending=pending)
+
+    @router.post("/scene/{tid}/grade")
+    async def grade(tid: str, req: SceneGrade):
+        from ...flight import clean
+        db = pctx.db
+        if not req.scores or any(not 0<=x<=10 for x in req.scores.values()):
+            raise HTTPException(422,"Оценки от 0 до 10")
+        async with db._write_lock:
+            r=await db.conn.execute("""INSERT INTO scene_evaluations(turn_id,ts,scores,evidence,confidence,alternative)
+                SELECT turn_id,?,?,?,?,? FROM turn_traces WHERE turn_id=? AND chat_id<0 LIMIT 1""",
+                (time.time(),json.dumps(req.scores),clean(req.evidence),clean(req.confidence),clean(req.alternative),tid))
+            await db.conn.commit()
+            if not r.rowcount:
+                raise HTTPException(404,"Нужен ход из группы")
+        return {"saved":True}
 
     @router.get("/turn/{turn_ref}")
     async def telemetry_turn_dossier(
@@ -687,18 +730,18 @@ def build_router(pctx: PanelContext) -> APIRouter:
 
     @router.post("/reviews")
     async def telemetry_reviews_submit(req: AIReviewSubmitReq) -> dict[str, Any]:
-        st = await pctx.db.get_ai_reviewer_status(chat_id=req.chat_id or None)
         bench = await compute_benchmark_payload(pctx.db, chat_id=req.chat_id or None, hours=24.0)
-        to_tid = int(req.to_trace_id or st.get("latest_trace_id") or 0)
-        from_tid = int(req.from_trace_id or st.get("watermark_trace_id") or 0)
-        turns_rev = int(req.turns_reviewed or st.get("unreviewed_turns") or 0)
-        anom_rev = int(req.anomalies_reviewed or st.get("unreviewed_anomalies") or 0)
+        to_tid = int(req.to_trace_id or 0)
+        from_tid = int(req.from_trace_id or 0)
+        turns_rev = int(req.turns_reviewed or 0)
+        anom_rev = int(req.anomalies_reviewed or 0)
         auto_idx = req.auto_index_at_review if req.auto_index_at_review is not None else bench.get("overall_index")
 
         rev_id = await pctx.db.save_ai_review(
             chat_id=int(req.chat_id or 0),
             reviewer=req.reviewer or "antigravity",
             bot_version=req.bot_version or get_bot_version(),
+            reviewed_ids=req.reviewed_ids,
             from_trace_id=from_tid,
             to_trace_id=to_tid,
             turns_reviewed=turns_rev,
@@ -815,6 +858,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
         cid = int(tr.get("chat_id") or 0)
         mid = int(tr.get("trigger_msg_id") or 0)
         chat_row = await pctx.db.get_chat(cid) if cid else None
+        if cid > 0:
+            raise HTTPException(403,"Личные сообщения не включаются в кейсы")
         msg_row = await pctx.db.get_message_by_id(cid, mid) if (cid and mid) else None
         steps = [s for s in (tr.get("steps") or []) if isinstance(s, dict) and s.get("tool") not in ("final_answer", "")]
         used_tools = list(dict.fromkeys(str(s["tool"]) for s in steps))

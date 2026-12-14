@@ -1,0 +1,240 @@
+"""Pure image, EXIF, alpha-flattening, MIME-sniffing, and aspect-ratio utilities for Vision & Art generation."""
+from __future__ import annotations
+
+import io
+import logging
+import re
+from typing import Any, Optional
+
+log = logging.getLogger("slavik.image")
+
+# Diverse cross-provider image fallback pools (Codex GPT-Image + Google Gemini + xAI Grok)
+FALLBACK_REF_IMAGE_MODELS = (
+    "gpt-image-2.6",
+    "gemini-3.1-flash-image",
+    "gpt-image-2.5",
+    "gpt-image-2",
+)
+FALLBACK_TEXT_IMAGE_MODELS = (
+    "gpt-image-2.6",
+    "gemini-3.1-flash-image",
+    "grok-imagine-image-2.0",
+    "grok-imagine-image-quality",
+    "gpt-image-2.5",
+)
+
+
+async def resolve_vision_model(
+    db: Any,
+    chat: Optional[dict[str, Any]],
+    settings: Any,
+    *,
+    fallback: str = "",
+) -> str:
+    """Resolve the active Vision model honoring per-chat override -> global vision_model -> aux_model -> default."""
+    ch = chat if isinstance(chat, dict) else {}
+    v_ovr = str(ch.get("vision_model_override") or "").strip()
+    if v_ovr:
+        return v_ovr
+    if db is not None:
+        try:
+            g_vis = str(await db.get_setting("vision_model", "") or "").strip()
+            if g_vis:
+                return g_vis
+        except Exception:
+            pass
+    a_ovr = str(ch.get("aux_model_override") or "").strip()
+    if a_ovr:
+        return a_ovr
+    if db is not None:
+        try:
+            g_aux = str(await db.get_setting("aux_model", "") or "").strip()
+            if g_aux:
+                return g_aux
+        except Exception:
+            pass
+    return (
+        str(fallback or "").strip()
+        or str(getattr(settings, "default_aux_model", "") or "").strip()
+        or str(getattr(settings, "default_chat_model", "") or "").strip()
+    )
+
+
+def _sniff_raw_image_mime(raw: bytes) -> Optional[str]:
+    if not raw or len(raw) < 12:
+        return None
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+def _flatten_pil_to_rgb(im: Any, bg_rgb: tuple[int, int, int] = (240, 240, 240)) -> Any:
+    """Apply EXIF orientation and composite any alpha/palette transparency onto a clean neutral backdrop (never black)."""
+    from PIL import Image as _Img, ImageOps as _ImgOps
+
+    try:
+        im = _ImgOps.exif_transpose(im)
+    except Exception:
+        pass
+    has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+    if has_alpha:
+        rgba = im.convert("RGBA")
+        bg = _Img.new("RGB", rgba.size, bg_rgb)
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return im.convert("RGB")
+
+
+def flatten_image_for_vision(
+    raw: bytes,
+    mime: str = "image/jpeg",
+    *,
+    max_side: int = 1280,
+    quality: int = 86,
+    bg_rgb: tuple[int, int, int] = (240, 240, 240),
+) -> tuple[bytes, str]:
+    """Prepare any image for a Vision LLM: EXIF-transpose, neutral alpha-composite, LANCZOS downscale, bounded JPEG."""
+    out_mime = _sniff_raw_image_mime(raw) or (mime or "image/jpeg")
+    try:
+        from PIL import Image as _Img
+
+        with _Img.open(io.BytesIO(raw)) as im:
+            im.seek(0)
+            exif_orient = 1
+            try:
+                exif_orient = int((im.getexif() or {}).get(274, 1) or 1)
+            except Exception:
+                exif_orient = 1
+            has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+            needs_reencode = (
+                max(im.size) > max_side
+                or exif_orient != 1
+                or has_alpha
+                or out_mime not in ("image/jpeg", "image/png")
+                or (out_mime == "image/png" and len(raw) > 250_000)
+            )
+            if needs_reencode:
+                rgb = _flatten_pil_to_rgb(im, bg_rgb=bg_rgb)
+                if max(rgb.size) > max_side:
+                    rgb.thumbnail((max_side, max_side), _Img.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+                return buf.getvalue(), "image/jpeg"
+    except Exception:
+        pass
+    return raw, out_mime
+
+
+def _normalize_ref_image(
+    raw: bytes,
+    mime: str = "image/jpeg",
+    *,
+    max_side: int = 2048,
+    max_bytes: int = 4_000_000,
+) -> tuple[bytes, str, str]:
+    """Normalize a reference image before sending to /images/edits or Gemini multimodal image gen:
+    EXIF-transpose, eliminate WebP/GIF mislabelling as .jpg, flatten transparent cutouts cleanly onto neutral #F5F5F5
+    when converting to JPEG, and cap dimensions/payload cleanly. Never crashes on stub bytes."""
+    sniffed = _sniff_raw_image_mime(raw) or (mime or "image/jpeg").split(";")[0].strip().lower()
+    if sniffed not in ("image/jpeg", "image/png", "image/webp"):
+        sniffed = "image/jpeg"
+    ext_map = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+    try:
+        from PIL import Image as _Img, ImageOps as _ImgOps
+
+        with _Img.open(io.BytesIO(raw)) as im:
+            im.seek(0)
+            exif_orient = 1
+            try:
+                exif_orient = int((im.getexif() or {}).get(274, 1) or 1)
+            except Exception:
+                exif_orient = 1
+            has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+            if (
+                sniffed in ("image/jpeg", "image/png")
+                and exif_orient == 1
+                and max(im.size) <= max_side
+                and len(raw) <= max_bytes
+            ):
+                return raw, sniffed, ext_map[sniffed]
+            im_t = _ImgOps.exif_transpose(im)
+            if max(im_t.size) > max_side:
+                im_t.thumbnail((max_side, max_side), _Img.Resampling.LANCZOS)
+            if has_alpha:
+                rgba = im_t.convert("RGBA")
+                buf_p = io.BytesIO()
+                rgba.save(buf_p, format="PNG", optimize=True)
+                p_bytes = buf_p.getvalue()
+                if len(p_bytes) <= max_bytes:
+                    return p_bytes, "image/png", "png"
+            rgb = _flatten_pil_to_rgb(im_t, bg_rgb=(245, 245, 245))
+            for q in (93, 86, 78):
+                buf_j = io.BytesIO()
+                rgb.save(buf_j, format="JPEG", quality=q, optimize=True)
+                j_bytes = buf_j.getvalue()
+                if len(j_bytes) <= max_bytes or q == 78:
+                    return j_bytes, "image/jpeg", "jpg"
+    except Exception:
+        pass
+    return raw, sniffed, ext_map.get(sniffed, "jpg")
+
+
+def _validate_decoded_image(raw: bytes, fallback_mime: str = "image/png") -> Optional[tuple[bytes, str]]:
+    """Verify decoded image bytes are non-empty, valid raster image, real MIME, and not a solid blank failure frame."""
+    if not raw or len(raw) < 64:
+        return None
+    sniffed = _sniff_raw_image_mime(raw)
+    try:
+        from PIL import Image as _Img
+
+        with _Img.open(io.BytesIO(raw)) as im:
+            im.load()
+            w, h = im.size
+            if w < 1 or h < 1:
+                return None
+            fmt = (im.format or "").upper()
+            fmt_mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "GIF": "image/gif"}.get(fmt)
+            out_mime = sniffed or fmt_mime or (fallback_mime if fallback_mime.startswith("image/") else "image/png")
+            if w >= 256 and h >= 256:
+                rgb_s = im.convert("RGB")
+                rgb_s.thumbnail((64, 64))
+                extrema = rgb_s.getextrema()
+                if all(lo == hi for lo, hi in extrema):
+                    log.warning("Rejected flat single-color generated image (%dx%d)", w, h)
+                    return None
+            return raw, out_mime
+    except Exception as e:
+        log.warning("Rejected corrupt/unreadable generated image (%d bytes): %s", len(raw), e)
+        return None
+
+
+def _normalize_aspect_ratio(aspect_ratio: str) -> str:
+    ar = re.sub(r"\s+", "", str(aspect_ratio or "")).lower()
+    aliases = {
+        "16:9": "16:9", "landscape": "16:9", "wide": "16:9", "widescreen": "16:9",
+        "3:2": "3:2", "4:3": "4:3",
+        "9:16": "9:16", "portrait": "9:16", "vertical": "9:16", "tall": "9:16",
+        "2:3": "2:3", "3:4": "3:4",
+        "1:1": "1:1", "square": "1:1",
+        "auto": "auto",
+    }
+    return aliases.get(ar, "")
+
+
+def _aspect_ratio_to_openai_size(aspect_ratio: str, *, edit_mode: bool = False) -> str:
+    ar = _normalize_aspect_ratio(aspect_ratio)
+    if ar in ("16:9", "3:2", "4:3"):
+        return "1536x1024"
+    if ar in ("9:16", "2:3", "3:4"):
+        return "1024x1536"
+    if ar == "1:1":
+        return "1024x1024"
+    if edit_mode or ar == "auto":
+        return "auto"
+    return "1024x1024"

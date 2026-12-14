@@ -8,7 +8,6 @@ from slavik_bot.search_notebook import ensure_search_tables
 from slavik_bot.shadow_bench.history import clean_seed, cut_history, manifest
 from slavik_bot.shadow_bench.mocks import ShadowMessage
 from slavik_bot.turn_context import topic_of
-from slavik_bot.voice_lab import ensure_tables
 
 
 @pytest.mark.asyncio
@@ -18,7 +17,6 @@ async def test_replay_uses_original_text_and_no_future_messages(tmp_path):
     await db.connect()
     try:
         await db.upsert_chat(-55, "чат")
-        await ensure_tables(db)
         await ensure_search_tables(db)
         await MemoryEngine(db).ensure_schema()
     finally:
@@ -59,15 +57,16 @@ async def test_replay_uses_original_text_and_no_future_messages(tmp_path):
             "INSERT INTO turn_traces(chat_id,ts,turn_id) VALUES(-55,0,'previous')"
         )
         conn.execute("UPDATE turn_traces SET turn_id='exam' WHERE trigger_msg_id=2")
+        conn.execute("CREATE TABLE voice_wins(ts,turn_id,scene,reply)")
         for turn in ("previous", "exam", "unknown"):
             conn.execute(
                 "INSERT INTO voice_wins(ts,turn_id,scene,reply) VALUES(9,?,'context','example')",
                 (turn,),
             )
+        conn.execute("INSERT INTO analysis_rows(job_id,msg_id,ts,sender_id,text) VALUES(1,3,5,11,'answer')")
         clean_seed(conn, 1)
-        assert [r[0] for r in conn.execute("SELECT turn_id FROM voice_wins")] == [
-            "previous"
-        ]
+        assert conn.execute("SELECT COUNT(*) FROM analysis_rows").fetchone()[0] == 0
+        assert not conn.execute("SELECT turn_id FROM voice_wins").fetchall()
         cut_history(conn, case)
         assert not conn.execute("select * from turn_traces").fetchall()
         for table in ("messages", "vec_index", "vec_fts"):

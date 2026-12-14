@@ -364,7 +364,7 @@ def test_v96_batching_anomaly_and_tools_decomposition():
     assert arch["score"] >= 11.3
 
 
-# 10. Omni-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
+# 10. Lab-Gauntlet v2 Catalog & 100% 50/50 Tool Coverage
 @requires_catalog
 def test_v96_omni_gauntlet_catalog_integrity():
     meta = catalog_summary()
@@ -556,7 +556,7 @@ async def test_v966_oldest_sender_binary_search_and_unresolved_error(tmp_path):
     ex = ToolExecutor(ctx)
 
     async def _fake_resolve(s: str):
-        if "taya" in s.lower() or "евген" in s.lower():
+        if "taya" in s.lower() or "анастас" in s.lower():
             return 100002930, "Евгения Буран", "taya_buran"
         raise ValueError(f"Участник '{s}' не найден")
 
@@ -711,7 +711,7 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
     db = Database(tmp_path / "v968.db")
     await db.connect()
     cid = -1001000001516
-    await db.upsert_chat(cid, title="Сборище", username="sharysteam18", chat_type="supergroup")
+    await db.upsert_chat(cid, title="Сборище", username="chatateam18", chat_type="supergroup")
 
     # 1) Save full art generation metadata & verify untruncated retrieval
     long_req = (
@@ -746,8 +746,8 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
 
     # 2) Reactions on BOTH user messages and Slavik's messages are persisted and rendered with names
     await db.save_message(
-        chat_id=cid, msg_id=22425, sender_id=1000002534, sender_name="Kito-",
-        sender_username="member06", reply_to_msg_id=None, text="Газопоршневая электростанция",
+        chat_id=cid, msg_id=22425, sender_id=8081560475, sender_name="Kito-",
+        sender_username="thegata117", reply_to_msg_id=None, text="Газопоршневая электростанция",
         is_bot=False,
     )
     await db.save_message(
@@ -770,7 +770,7 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
         chat_id=cid,
         msg_id=22426,
         counts={"👀": 1},
-        peers=[{"uid": 1000002551, "name": "Греческий Ноль", "emoji": "👀"}],
+        peers=[{"uid": 8124437062, "name": "Греческий Цифра", "emoji": "👀"}],
         replace_peers=True,
     )
     recent_rx = await db.list_recent_chat_reactions(cid, limit=10)
@@ -807,7 +807,7 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
 
     # 4) Dynamic context block carries self_profile, art metadata, live reactions, and multi-pack stickers
     dyn = build_dynamic_context_block(
-        chat={"chat_id": cid, "title": "Сборище", "username": "sharysteam18", "allow_stickers": 1, "allow_reactions": 1},
+        chat={"chat_id": cid, "title": "Сборище", "username": "chatateam18", "allow_stickers": 1, "allow_reactions": 1},
         owner_id=1000000001,
         owner_username="owner",
         sender_id=1000001066,
@@ -829,7 +829,7 @@ async def test_v968_art_metadata_reactions_stickers_and_self_identity(tmp_path):
     )
     assert "Охаешечки / Датебаешечки" in dyn
     assert "МЕТАДАННЫЕ ТВОИХ СГЕНЕРИРОВАННЫХ АРТОВ" in dyn
-    assert "ЖИВЫЕ РЕАКЦИИ В ЧАТЕ" in dyn and "Греческий Ноль" in dyn
+    assert "ЖИВЫЕ РЕАКЦИИ В ЧАТЕ" in dyn and "Греческий Цифра" in dyn
     assert "ДОСТУПНЫЕ СТИКЕРЫ И GIF АККАУНТА" in dyn
 
     # 5) Prompt assembler keeps long generated art metadata intact in bot turn

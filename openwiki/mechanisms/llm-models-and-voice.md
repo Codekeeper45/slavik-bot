@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "LLM-роутинг, Decision-1, голос Славика и StyleCoach (v13)"
-description: "Уровень 3: маршрутизация LLMClient (OpenCode Go, CliProxy + providers_health.py, OpenRouter), Decision-1 с wall-clock бюджетом и 429-фоллбэком (v13), голосовой слой Славика с сохранённой дерзостью и честным «не помню», StyleCoach в режиме editor (до 260 симв., без готовых фраз, анти-повтор идей), video_director (gpt-6.2-sol), видео-зрение и Fish Audio TTS/STT."
+title: "Маршрутизация моделей и голос Славика"
+description: "Маршруты LLMClient (вкл. произвольный OpenAI-совместимый провайдер custom/*), дуэт GPT ↔ GLM (@HuntYourMind+: GLM 5.3 Flash вход+пост-тул и GLM 5.4 style_consult), Decision-1 / ScaleDown Classify-1, Muse Ember видео-зрение и голосовой контур Fish/Gemini/STT."
 tags:
   - llm
   - decision-1
@@ -14,8 +14,10 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-09T19:10:42.090Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
+  - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
+    resource: repo://slavik_bot/commands.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
   - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
@@ -32,22 +34,32 @@ sources:
     resource: repo://slavik_bot/providers_health.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
+  - id: openwiki-source-6073f7d77755812a5dc07983
+    resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-2634c28d2e6587b408b02aaa
+    resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-91dfd3ab435dca4d3713e40c
+    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
-generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
+  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
+    resource: repo://tests/test_duet_glm_art_browser_agent.py
+  - id: openwiki-source-7b8a0521bbaeb17f4b602b37
+    resource: repo://tests/test_peak8.py
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
-# LLM-шлюз, Decision-1, Vision, StyleCoach и голосовой контур
+# Маршрутизация моделей и голос Славика
 
-> **Аналогия:** `LLMClient` — это диспетчерский узел электростанции. Модулям бота не нужно знать, какой генератор сейчас работает: OpenCode Go в облаке, локальный `CliProxy` на порту `8317`, ротация ключей Google GenAI или облако Fish Audio. Модули вызывают единый интерфейс («ответь в чат», «оцени чанки истории», «распознай голосовое», «озвучь реплику»), а диспетчер держит бюджет времени, переключается на резерв и отчитывается по токенам в телеметрию.
+> **Аналогия:** `LLMClient` — это диспетчерский узел электростанции, а дуэт `GPT ↔ GLM` — связка инженера и режиссёра. Инженер (`GPT-6.1 Terra`) точно работает с инструментами, фактами, ссылками и кодом, но без режиссёра склонен скатываться в сухой язык техподдержки и юридические отписки. Режиссёр (`GLM 5.3 Flash` на входе и после тулов + `GLM 5.4` как советник догадок `style_consult`) даёт ему живой ритм, чутьё и смелость выводов в стиле `@HuntYourMind+`.
 
 ---
 
 ## Зачем нужен единый `LLMClient`
 
-1. **Единая точка маршрутизации и отказоустойчивости:** скрывает различия провайдеров, таймауты, `reasoning_effort` и каскады fallback.
-2. **Общий пул соединений и учёт расходов:** `LLMClient` держит `httpx.AsyncClient` и универсальный коллбэк `_usage_cb` (`set_usage_callback` / `_dispatch_usage`), через который вызовы чата, Decision-1, эмбеддингов, аудио, видео-зрения и генерации картинок попадают в `model_usage_log` (см. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)).
-3. **Защита от капризов провайдеров:** нормализация `tool_calls`, спасение инлайн-вызовов `DSML` / XML-тулов вне блоков кода, а также повтор без `reasoning_effort`, если модель потратила лимит на скрытые рассуждения (`finish_reason == "length"`).
+1. **Единая точка маршрутизации и отказоустойчивости:** скрывает различия провайдеров (`OpenCode Go`, `CliProxy`, `OpenRouter`, произвольный OpenAI-совместимый `custom/*`, `Google GenAI`, `Fish Audio`), таймауты, `reasoning_effort` и каскады fallback.
+2. **Общий пул соединений и учёт расходов:** `LLMClient` держит `httpx.AsyncClient` и универсальный коллбэк `_usage_cb` (`set_usage_callback` / `_dispatch_usage`), записывающий вызовы чата, Decision-1, эмбеддингов, аудио, видео-зрения и артов в `model_usage_log`.
+3. **Защита от капризов провайдеров:** нормализация `tool_calls`, спасение инлайн-вызовов `DSML` / XML-тулов вне блоков кода и повтор без `reasoning_effort`, если модель потратила лимит на скрытые рассуждения (`finish_reason == "length"`).
 
 ---
 
@@ -55,16 +67,17 @@ generated: { by: "antigravity", at: "2026-12-09T19:10:42.090Z" }
 
 ```mermaid
 flowchart LR
-    CALLER["Модули бота (tg_client, tools, memory, art_pipeline, style_coach)"] --> CLIENT["LLMClient (slavik_bot/llm.py)"]
+    CALLER["Модули бота (tg_client, tools, memory, art_pipeline, style_coach, browser_agent)"] --> CLIENT["LLMClient (slavik_bot/llm.py)"]
 
-    CLIENT -->|"prefix opencode-go/*"| OG["OpenCode Go (zen/go/v1)"]
-    CLIENT -->|"prefix openrouter/* (video_describe)"| OR["OpenRouter (stealth/tinsel-alpha, max_tokens=64000)"]
+    CLIENT -->|"prefix opencode-go/*"| OG["OpenCode Go (GLM 5.3 Flash, GLM 5.4, DeepSeek v4.1 Flash)"]
+    CLIENT -->|"prefix openrouter/*"| OR["OpenRouter (meta/muse-ember-1.1:free, scaledown/classify-1, STT word_times)"]
+    CLIENT -->|"prefix custom/*"| CUS["OpenAI-совместимый провайдер (URL + ключ из .env / SQLite)"]
     CLIENT -->|"прочие модели (gpt-*, gemini-*)"| CP["Local CliProxy (127.0.0.1:8317/v1)"]
-    CLIENT -->|"decision_evaluate / score_chat_chunks / image safety"| S1["OpenCode Go SystemOne (/systemone)"]
-    CLIENT -->|"embed_texts (768d)"| EMB["OpenCode Go Embeddings (/openai/v1/embeddings)"]
+    CLIENT -->|"decision_evaluate / score_chat_chunks / image safety"| S1["SystemOne (gemini-decision-1) + ScaleDown Classify-1 (NSFW/fallback)"]
+    CLIENT -->|"embed_texts (768d)"| EMB["OpenCode Go Embeddings (gemini-embedding-2)"]
 
     CLIENT -->|"STT primary (Google keys)"| GG_STT["Google GenAI Direct STT (sem=2, escalating 429 cooldown)"]
-    GG_STT -.->|"fallback (без bad_audio_models и 30м cooldown)"| CP_AUD["CliProxy input_audio (circuit-breaker 30м)"]
+    GG_STT -.->|"fallback (без bad_audio_models)"| CP_AUD["CliProxy input_audio (circuit-breaker 30м)"]
     CP_AUD -.->|"OpenRouter STT fallback"| OR_STT["OpenRouter word_times (fish transcribe-2-pro:free / elevenlabs/scribe-v2)"]
 
     CLIENT -->|"TTS primary (fish + multi-voice)"| FISH["Fish Audio s3-pro-free (48kHz Opus + 20 голосов ТостерСкрипт)"]
@@ -82,82 +95,73 @@ flowchart LR
 
 | Подсистема | Метод / модуль | Модель по умолчанию | Провайдер и эндпоинт | Цепочка отказоустойчивости |
 | :--- | :--- | :--- | :--- | :--- |
-| Основной чат и тул-луп | `LLMClient.chat_complete()` (`llm.py#L905`) | `opencode-go/deepseek-v4.1-flash` (живой override на Kubik: `gpt-6.1-terra`) | OpenCode Go (`OPENCODE_GO_BASE_URL`) или CliProxy (`CLIPROXY_BASE_URL`) | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
-| Вспомогательные задачи и Vision | `chat_complete()` / `vision_describe()` | `opencode-go/deepseek-v4.1-flash` | OpenCode Go / CliProxy / Google GenAI (`gemini-2.5-flash` → `2.5-flash-lite` → `3-flash-preview`, с кэшем `_gemini_dead_km` для 404 «new users» ключей) | Для Vision: `vision_model → default_aux_model → default_chat_model → FALLBACK_VISION_MODELS` |
-| Субагент-режиссёр монтажа (`v11.7–v11.9`) | `run_video_director()` (`video_director.py#L236-L495`) | `gpt-6.2-sol` (`Settings.default_video_director_model` в `config.py#L64`, `effort="medium"`) | Local CliProxy (`video_director_model` live-редактируется в веб-панели) | Автономный цикл до 18 раундов (`DIRECTOR_WALL_BUDGET_SEC=420s`, резерв на запасную сборку `60s`, nudge к рендеру за `100s` до дедлайна, чистый выход при `rem<=30s` после успешного `send_video`) + обязательный QA глазами (сверка табличек говорящего под хвостом облака!) и ушами (`inspect_video` / `verify_mashup`) |
-| Нативное видео-зрение (`v11.4–v11.6`) | `video_describe()` (`llm.py#L1425-L1660`) | `openrouter/stealth/tinsel-alpha` (`$0/$0` в `pricing.py`) | OpenRouter (`OPENROUTER_BASE_URL`, `video_url` base64 MP4/MOV, `max_tokens=64000`) + параллельный STT с таймкодами (`timestamps=True`, `timeout=25s`) | Авто-конвертация WebM/MKV/крупных клипов в компактный MP4 (`<=12 МБ`) через `_prepare_video_for_tinsel()` (аудио-файлы без `vcodec` пропускают видео-подготовку без ошибки `rc=234`); при ошибке OpenRouter — автоматический fallback на 8-кадровый контакт-лист с таймкодами + `vision_describe()` |
-| Режиссёр стиля (`StyleCoach`, `v13`) | `generate_style_coach_hint()` (`style_coach.py#L414`) | `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`), режим по умолчанию `editor` (`DEFAULT_STYLE_COACH_MODE = "editor"`, `max_tokens=240`) | OpenCode Go / CliProxy (fail-open, без pre-written фраз и без пост-тулового эха; режимы `editor` / `full` / `consult_only`) | При сбое/таймауте возвращает `ok=False`, не задерживая основной ход; `should_skip_style_coach_trivial()` выведен с горячего пути по Ст. 2 Конституции |
-| Быстрый классификатор и скоринг чанков (`v13`) | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L651`, `#L836`) | `gemini-decision-1` | OpenCode Go SystemOne с общим wall-clock бюджетом и `asyncio.wait_for` на кандидата + внешним таймаутом `9.2s` в `tg_client.py` | При HTTP `429` на основном кандидате пробует `gpt-6-luna-decision` вместо немедленного `break`; короткий `180s` cooldown ставится только если все кандидаты вернули `429`; в `score_chat_chunks` — LLM JSON-ранжировщик `_score_batch_llm_fallback` |
-| Модерация веб/песочница-медиа (fail-closed) | `check_image_safety()` (`llm.py#L1255`) | `gemini-decision-1` (мультимодальный) | SystemOne (`allow_fallback=False`) + 10-мин cooldown при `429` | При `429` OpenCode Go пропускает `opencode-go/*` → CliProxy Vision (`gpt-6.1-terra` и резервы) → прямой Google GenAI Vision → при полном отказе `safe=False` (`fail_closed`) |
-| Семантические эмбеддинги | `embed_texts()` (`llm.py#L539`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
-| Распознавание речи (STT, `v11.6–v11.9`) | `transcribe_audio()` / `word_times()` / `hear_clip()` (`llm.py#L2078-L2356`) | Прямой Google GenAI (`gemini-2.5-flash → gemini-2.5-flash-lite → gemini-3-flash-preview`) + OpenRouter пословный STT (`fish-audio/transcribe-2-pro:free → elevenlabs/scribe-v2`) | Ротация `GOOGLE_GENAI_API_KEYS` под семафором `Semaphore(2)`, кэш мёртвых пар `_gemini_dead_km` (`400/401/403/404`), эскалируемый 429-кулдаун `_gemini_429_until`/`_gemini_429_strikes` (`120→360→1080→1800с`) с мгновенным обходом при истощении всех ключей + учёт usage через `_dispatch_usage` | Резерв CliProxy `input_audio` (30-мин circuit-breaker на `403/503` + кэш неподдерживающих аудио моделей `_audio_proxy_bad_models` при `400 audio_input_unavailable`) → финальный fallback на OpenRouter `word_times` (вкл. `[MM:SS]`-таймкоды при `timestamps=True` и `elevenlabs/scribe-v2` вторым ухом в `hear_clip`) |
-| Генерация и правка изображений | `generate_image()` (`llm.py#L2357`) | `gpt-image-2.6` | CliProxy (`/chat/completions` для Gemini с рефами, `/images/edits`, `/images/generations`) | По Ст. 6 Конституции действует встроенный фильтр самой модели-генератора (локальные арт-фильтры не добавляются; ошибки модели возвращаются честно) |
-| Синтез речи и многоголосие (TTS, `v11.6–v11.9`) | `synthesize_voice_ogg()` (`llm.py#L2639-L2820`) | `fish` (**`s3-pro-free`**, `config.py#L47`) | Fish Audio (`api.fish.audio/v1/tts`) + авто-резолв **20** верифицированных голосов нейрошоу `TOSTERSCRIPT_FISH_VOICES` + защита неозвученных персонажей `UNVOICED_TOSTER_CHARACTERS` + многоголосая сборка `speakers=[...]` | `Fish s3-pro-free → Fish s2.1-pro-free → GeminiTTSClient → edge-tts` (или `Grok → Gemini → edge-tts`) |
+| Основной чат и оркестрация тулов | `LLMClient.chat_complete()` | `opencode-go/deepseek-v4.1-flash` (в проде на Kubik: `gpt-6.1-terra`) | OpenCode Go / CliProxy / `custom/*` | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
+| Стиль вход + пост-тул | `generate_style_coach_hint()` / `generate_post_tool_style_pass()` (`style_coach.py`) | `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`) | OpenCode Go (режимы `full` / `consult_only`, отдельный флаг `style_post_tool_enabled`) | Строго fail-open: при таймауте/сбое ход продолжается без задержки |
+| Советник догадок (`style_consult`) | `ToolDispatchMixin` (`dispatch.py#L65-L120`) | `opencode-go/glm-5.4` (`reasoning_effort="low"`, `max_tokens=2200`) | OpenCode Go (настройка `style_consult_model`) | Автоматический фоллбэк на `style_coach_model` (`glm-5.3-flash`) |
+| Автономный браузер-субагент | `run_browser_subagent()` (`browser_agent.py`) | `opencode-go/deepseek-v4.1-flash` (`browser_agent_model`) | OpenCode Go поверх Camofox (`127.0.0.1:9381`) | `allow_fallback=True`, авто-закрытие своих вкладок в `finally` |
+| Нативное видео-зрение и OCR | `video_describe()` (`llm.py#L2001`) | `openrouter/meta/muse-ember-1.1:free` (`Settings.default_video_model`) | OpenRouter (`video_model` настраивается в панели) + параллельный STT | При ошибке `:free` → `openrouter/meta/muse-ember` → 8-кадровый контакт-лист + `vision_describe()` |
+| Видео-режиссёр (монтаж) | `run_video_director()` (`video_director.py`) | `gpt-6.2-sol` (`video_director_effort="medium"`) | Local CliProxy (`video_director_model` и `video_director_effort` в панели) | До 18 раундов в рамках бюджета с авто-QA глазами и ушами |
+| Быстрый классификатор / скоринг | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L791`, `#L1071`) | `gemini-decision-1` + `openrouter/scaledown/classify-1` | OpenCode Go SystemOne / OpenRouter Decisions (для NSFW и цензурных фоллбэков) | При `429` пробует `gpt-6-luna-decision` / `scaledown/classify-1`, затем `180s` cooldown |
+| Семантические эмбеддинги | `embed_texts()` (`llm.py#L648`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
+| Распознавание речи (STT) | `word_times()` / `hear_clip()` / `transcribe_audio()` (`llm.py#L2833-L3135`) | Прямой Google GenAI (`Semaphore(2)`, эскалируемый 429-кулдаун) + OpenRouter STT | Google GenAI → CliProxy (`_audio_proxy_bad_models`) → OpenRouter (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`) | Трёхуровневый каскад с биллингом через `_dispatch_usage` |
+| Генерация и правка артов | `generate_image()` (`llm.py#L3138`) | `gpt-image-2.6` | CliProxy (`/images/edits`, `/images/generations`, `/chat/completions`) | По Ст. 6 Конституции действует встроенный фильтр самой модели |
+| Синтез речи (TTS) | `synthesize_voice_ogg()` (`llm.py#L3631`) | `fish` (`s3-pro-free`) | Fish Audio (20 верифицированных голосов ТостерСкрипт + многоголосие) | `Fish s3-pro-free → Fish s2.1-pro-free → GeminiTTSClient → edge-tts` |
 
 ---
 
-## Ключевые механизмы `llm.py` и `style_coach.py`
+## Дуэт GPT ↔ GLM и голос `@HuntYourMind+` (`slavik_bot/style_coach.py`, `persona.py`, `tg_client.py`)
 
-### 1. Разрешение эндпоинта (OpenRouter / OpenCode Go / CliProxy) и KV-кэш
-- `_resolve_endpoint(model_spec, session_key)` (`slavik_bot/llm.py#L539-L556`) направляет модели `openrouter/*` в OpenRouter (`_openrouter_headers()`, `X-Title: slavik-bot`), `opencode-go/*` — в OpenCode Go с детерминированным заголовком `x-opencode-session: ses_slavik_<sha256[:16]>` (`#L518-L528`), а остальные — в локальный `CliProxy`.
-- Вместе со стабильным префиксом `build_static_system_prompt()` это обеспечивает высокий prompt cache hit.
+```mermaid
+flowchart TD
+    IN["Сообщение в чате"] --> PRE["Pre-Turn: GLM 5.3 Flash (reasoning=none, ~1-2с)"]
+    IN --> S1["System 1 Recall + контекст"]
+    PRE --> GPT["GPT-6.1 Terra (SLAVIK_DEEP_PROMPT + тулы)"]
+    S1 --> GPT
+    GPT -->|"Нужна догадка / подтекст"| SC["style_consult → GLM 5.4 (reasoning=low)"]
+    SC --> GPT
+    GPT -->|"Без тулов (step=0)"| OUT["Отправка в Telegram"]
+    GPT -->|"После тулов (есть tool_evidence и черновик)"| POST["Post-Tool: GLM 5.3 Flash (видит все факты + черновик GPT)"]
+    POST --> POL["1 кэшированный полиш GPT (tools=None, чистый текст без tool_calls)"]
+    POL --> OUT
+```
 
-### 1.5. Нативное мультимодальное видео-зрение и слух с таймкодами (`v11.4–v11.6`, `llm.py#L1265-L1660`, `link_digest.py`)
-- Основная модель чата не декодирует видеопотоки, поэтому для понимания видео в динамике подключён OpenRouter `openrouter/stealth/tinsel-alpha` (`Settings.default_video_model` в `config.py`, настраивается через админ-панель `video_model` и тарифицируется `$0/$0` в `pricing.py`).
-- `_prepare_video_for_tinsel()` проверяет наличие видеопотока (`if not vcodec: return b"", "video/mp4", info` — защита `v11.5.2` от `ffmpeg rc=234` на чистых аудиофайлах), контейнер и размер: MP4/MOV `<=12 МБ` идут напрямую без перекодирования, а WebM/MKV, нарезки `[start_sec, end_sec]` и тяжёлые клипы транскодируются в компактный MP4 (H.264, `480p`, `<=12 МБ`).
-- Поскольку `video_url` в `stealth/tinsel-alpha` не декодирует встроенную аудиодорожку, `video_describe()` запускает параллельно `extract_clip_audio_ogg()` + `transcribe_audio(..., timestamps=True)` с жёстким таймаутом `25s` через живой прямой Google GenAI (`gemini-2.5-flash` → `gemini-2.5-flash-lite`) и объединяет оба потока (`visual` + `Речь/аудиодорожка` с таймкодами `[MM:SS]` и спикерами). Это позволяет Славику не только смотреть присланные видео и тренды, но и слышать речь для перевода, дубляжа и самопроверки мешапов.
-- При отсутствии ключа OpenRouter или ошибке API (включая встроенный HTTP 200 `{"error": ...}`) срабатывает автоматический fallback на 8-кадровый контакт-лист с таймкодами (`_build_timestamped_contact_sheet()`) через `vision_describe()`.
-
-### 2. Каскад `chat_complete()` и защита от сбоев
-- Бюджет `CHAT_FALLBACK_BUDGET_SEC = 150.0` (`llm.py#L94`) ограничивает суммарное время перебора резервных моделей; опциональный параметр `timeout: Optional[float] = None` в `chat_complete()` (`llm.py#L905-L920`) пробрасывается напрямую в транспорт `httpx.AsyncClient.post(..., timeout=rem_budget)`.
-- Если модель потратила лимит на рассуждения (`finish_reason == "length"`), `chat_complete()` повторяет запрос один раз на той же модели с `reasoning_effort="none"`.
-- Инлайн-вызовы инструментов (`DSML` / `<tool_call>`) спасаются только вне Markdown-кода.
-
-### 3. SystemOne (`gemini-decision-1`), `DecisionProviderCooldownError` и защита от подвисаний (`v13`)
-- `decision_evaluate()` (`llm.py#L651-L770`) оценивает словарь бинарных/скоринговых вопросов за один запрос с жёстким суммарным wall-clock бюджетом (`deadline_mono`) и `asyncio.wait_for` на каждого кандидата (исключает 16–63-секундные зависания).
-- При получении HTTP `429` на `gemini-decision-1` цикл сначала пробует резервного кандидата `gpt-6-luna-decision`, и только если все кандидаты вернули `429`, включает укороченный `180s` cooldown через `DecisionProviderCooldownError(RuntimeError)` (`llm.py#L101-L102`), отделяя недоступность провайдера (`decision="provider_cooldown"`) от осмысленной тишины (`decision="skip"`).
-- `score_chat_chunks()` (`llm.py#L836-L950`) параллельно оценивает батчи истории и при отказе SystemOne переключается на не-Google LLM JSON-ранжировщик.
-
-### 4. Редактор стиля `StyleCoach` в режиме `editor` и анти-повтор идей (`v13`, `slavik_bot/style_coach.py`)
-- Работает на `opencode-go/glm-5.3-flash` (`DEFAULT_STYLE_COACH_MODEL`) и поддерживает три режима (`VALID_STYLE_COACH_MODES = ("editor", "full", "consult_only")`, по умолчанию **`editor`** — `style_coach.py#L35-L50`).
-- В режиме **`editor`** (`EDITOR_STYLE_COACH_PROMPT`, `max_tokens=240`, до `260` символов) коуч **не пишет готовых реплик-шаблонов** (исключая «ниточки кукловода», когда основная модель копировала заходы коуча), сохраняет острый дерзкий характер Славика в споре и стёбе, и ловит **концептуальный повтор идей/метафор** на 2+ хода вперёд (дополняя zero-LLM детекторы `detect_overused_bot_motifs()` и `detect_speech_cliche_repetition()` в `build_style_coach_context()`, где лимит `relationship_brief` расширен до `700` симв. и убран нажим «давно не было стикера»).
-- В `tg_client.py` с горячего пути убраны безусловное пост-туловое эхо коуча (которое толкало к натужному сарказму на технических ответах) и regex-пропуск `should_skip_style_coach_trivial()` (Статья 2 Конституции). Явный `style_consult` продолжает работать по инициативе самого Славика.
-
-### 5. Политика безопасности изображений и Ст. 6 Конституции
-- **Для генерации артов (`ArtPipeline` / `generate_art`):** согласно Статье 6 Конституции (`AGENTS.md`), локальные текстовые и визуальные NSFW-фильтры сняты — решение принимает встроенный фильтр самой модели генерации.
-- **Для входящих/веб/песочница-медиа (`MediaEgressGate` → `check_image_safety()`):** сохраняется fail-closed классификатор, проверяющий до 4 кадров анимированных GIF/WebP, кэширующий вердикты по SHA-256 с учётом `allow_nsfw` и применяющий красные линии даже в 18+ чатах.
-
----
-
-## Голосовой контур `v11.6–v11.9`: Fish Audio `s3-pro-free`, 20 голосов ТостерСкрипт, защита неозвученных персонажей и отказоустойчивый STT
-
-- **STT (`_transcribe_gemini_direct`, `word_times`, `hear_clip`, `transcribe_audio`, `llm.py#L2078-L2356`):**
-  - Прямой Google GenAI (`gemini-2.5-flash → gemini-2.5-flash-lite → gemini-3-flash-preview`) ограничен семафором `asyncio.Semaphore(2)` (исключает параллельный шторм 429 при пакетной проверке клипов), кэширует мёртвые пары `(model, key_idx)` в `_gemini_dead_km` (`400/401/403/404`), ведёт **эскалируемый 429-кулдаун** (`_gemini_429_until`/`_gemini_429_strikes`: `120 → 360 → 1080 → 1800 с`) с быстрым выходом `<0.01 мс`, если все ключи на кулдауне.
-  - В `transcribe_audio()` модели прокси, вернувшие `400 audio_input_unavailable`, попадают в `_audio_proxy_bad_models` и больше не дёргаются; `403/503` включают 30-минутный circuit-breaker `_audio_proxy_cooldown_until`.
-  - Если и прямой Google STT, и прокси недоступны, `transcribe_audio()` автоматически переключается на **OpenRouter STT (`word_times()`)** (`fish-audio/transcribe-2-pro:free` → `elevenlabs/scribe-v2`, с биллингом в `_dispatch_usage` и разбивкой по `[MM:SS]` при `timestamps=True`). `hear_clip()` при пустом ответе прямого Gemini STT аналогично уходит в OpenRouter (`elevenlabs/scribe-v2` как независимое второе ухо).
-- **Fish Audio `s3-pro-free` (`config.py#L47`, `llm.py#L2639-L2820`):** основная бесплатная модель TTS (нативный 48 kHz `OggS` Opus + перевод русских эмо-тегов `[смеётся]` → `[laugh]`, `[поёт]` → `[singing]`), с автоматическим резервом на `s2.1-pro-free`, затем `GeminiTTSClient` и `edge-tts`.
-- **Верифицированный каст голосов нейрошоу ТостерСкрипт (`slavik_bot/fish_voice.py#L33-L122`):** содержит **20** проверенных на Fish Audio голосов персонажей (`TOSTERSCRIPT_FISH_VOICES`: Тостер, Гемини, Гемма, Клод/Опус, Дипсик, Мистраль, ЧатГПТ, Грок, Кодекс, Чат Твича, ГигаЧат, Перплексити, ЯндексГПТ, Минимакс, Алиса, а также добавленные в `v11.9` от тех же авторов сообщества `Зая`, `Мимо`, `Девстраль`, `Хайку`, `Фэйбл`). `resolve_fish_character_voice()` резолвит имя/падеж в точный hex `voice_id`, а `UNVOICED_TOSTER_CHARACTERS` + `is_unvoiced_toster_character()` (`fish_voice.py#L68-L83`) жёстко блокируют тихую подмену персонажей без верифицированного голоса (`Кими`, `Квен`, `Флэш`, `Пикстраль`, `Солар`, `Астра` и др.) случайным голосом из общего каталога Fish Audio (регрессия `#4708`).
-- **Многоголосая озвучка на Fish Audio `s3-pro-free`:** поддерживается напрямую в `synthesize_voice_ogg(..., speakers=[...])` (разбирает диалог `Спикер: реплика`, синтезирует каждую строку отдельным голосом Fish `s3-pro-free` и плавно склеивает через `ffmpeg` с паузой `0.20с` и выравниванием `dynaudnorm`), а также через студийные хелперы `build_multivoice_track()` и `dub_video()` в `slavik_bot/sandbox_audio_mashup.py` (см. [Инструменты, видео-режиссёр (GPT 6.2 Sol), Docker-песочница и навыки](./tools-sandbox-and-skills.md)).
-
-### 6. Диагностика здоровья провайдеров и лимиты аккаунтов CliProxy (`v12.0`, `slavik_bot/providers_health.py`)
-- Модуль `providers_health.py` (`collect_providers_health()`) собирает живой снимок состояния всех провайдеров (кэш 30 с базовый / 180 с для опроса квот CliProxy) и отдаёт его на главный экран панели через `GET /api/v2/providers/health`:
-  - **CliProxy:** доступность и задержка `/v1/models`, число моделей по владельцам (`xai`, `openai`, `antigravity`), статистика вызовов/ошибок за 1 ч; при наличии `CLIPROXY_MANAGEMENT_PASSWORD` (`config.py#L43` или SQLite-настройка `cliproxy_management_password`, задаваемая через `POST /api/v2/providers/cliproxy-password`) дополнительно читает `/v0/management/auth-files` и при `probe_limits=1` опрашивает read-only остаток квот аккаунтов Antigravity (`fetchAvailableModels` `remainingFraction`), Codex (`wham/usage` `primary_window`/`secondary_window`) и статусы xAI через официальный `/v0/management/api-call`. Все email/токены маскируются (`mask_account_label` / `_sanitize_status_message`), а сам пароль никогда не отдаётся обратно в браузер.
-  - **Google Direct STT:** точное число ключей, разбивка по 3 моделям (`active`, `cooling_429`, `dead`), максимальный остаток 429-кулдауна, `audio_proxy_cooldown_sec` и список `_audio_proxy_bad_models`.
-  - **OpenCode Go / OpenRouter / Fish Audio / Студия:** кулдаун Decision-1, `video_model` и `WORD_TIME_MODELS`, верифицированный каст Fish (`20`) и блок-лист неозвученных (`23`), доступность `Kimo MCP`, размер `toster.db`, число записей в `bad_speakers.json`, версия `yt-dlp` и JS-рантаймы (`deno`, `node`).
+### Как разделена ответственность в дуэте
+1. **Ядро характера (`SLAVIK_DEEP_PROMPT` в `slavik_bot/persona.py#L14-L50`):**
+   - Сохраняет живую, острую и некабинетную манеру (без `!`, `...`, длинных тире ` — `, скобочек `))`, канцелярита и серий извинений) в пределах бюджета `static_sys ≤ 18 500` символов.
+   - В п. 4 (`ЭПИСТЕМИЧЕСКОЕ ЯДРО`) чётко разведены **выдумка проверяемого факта** (запрещено — проверяй) и **живые догадки/выводы по контексту** (поощряются словами `походу / скорее всего / видимо / 1 из 2` и через `style_consult`, без срывов в «источник прямо не подтверждает»).
+   - Контрольные суммы `SLAVIK_DEEP_PROMPT`, `SLAVIK_SELF_CORE` и `format_style_coach_post_tool_echo` закреплены в `tests/test_peak8.py#L20-L51`, при этом пользовательские промпты персон в БД не перезаписываются.
+2. **Pre-Turn режиссура (`generate_style_coach_hint()` в `slavik_bot/style_coach.py`):**
+   - Работает параллельно с подготовкой хода на `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`, `max_tokens=700`) в режиме `style_coach_mode="full"` (или отключается в `consult_only`).
+   - Опирается на `FACT_FOCUS` и `CHAT_RHYTHM` (`style_coach.py#L62-L98`): короткий первый заход без преамбул и переименований («это не X, а Y»), смелые догадки по контексту, продолжение ролевой игры прямо из роли, и полная глубина, когда человек просит объяснить или выполнить поручение.
+3. **Советник догадок `style_consult` (`dispatch.py#L65-L120`):**
+   - Роутится на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, `reasoning_effort="low"`, `max_tokens=2200`, `timeout=22s`) с автоматическим фоллбэком на `style_coach_model`.
+   - Принимает `situation`, `draft` и слот `uncertainty` (что именно неясно в контексте) — помогает GPT читать между строк и строить правдоподобную гипотезу вместо ступора.
+4. **Пост-туловый проход (`generate_post_tool_style_pass()` + `format_post_tool_director_note()`, `style_coach.py#L620-L738`, `tg_client.py#L5082-L5160`):**
+   - Запускается **только** в ходах с реальными инструментами при `style_coach_enabled=1`, `style_post_tool_enabled=1`, `style_coach_mode != "consult_only"` и непустом текстовом черновике (`not should_skip_post_tool_style(draft_text, tool_names)` — пропускает `[SILENT]`, короткие отбивки `<35` симв. и простыни с кодом/JSON).
+   - `GLM 5.3 Flash` видит всю компактную сводку результатов тулов (`turn_tool_evidence`) и черновик GPT, убирает канцелярит и юридические хвосты, сохраняя все факты, числа и ссылки `[текст](url)`.
+   - Затем GPT делает 1 быстрый кэшированный финальный проход (`tools=None`, с чистым текстовым `{"role": "assistant", "content": draft_text}` без висячих `tool_calls`), проверяя точность фактов/ссылок и забирая живую подачу GLM.
+5. **Диагностика владельца `/слречь` (`slavik_bot/commands.py#L1649-L1672`):**
+   - Показывает статус коуча (`включён` / `по запросу` / `выключен`), модель стиля (`style_coach_model` с учётом по-чатового override), статус пост-тулового прохода (`style_post_tool_enabled`), градус (`soft`/`balanced`/`sharp`/`spicy`) и модель советника `style_consult` (`style_consult_model`).
 
 ---
 
-## Персоны, голосовой слой `v13` и трёхслойная сборка промпта (`slavik_bot/persona.py`, `prompt_assembler.py`)
+## Произвольный OpenAI-совместимый провайдер (`custom/*`)
 
-1. **`build_static_system_prompt(persona, chat, stickers)` (`persona.py#L291-L345`):** байт-стабильный системный префикс (6 пресетов `DEFAULT_PERSONAS` с привязкой к голосам Fish Audio, матрица 54 инструментов `AUTONOMOUS_SKILLS_RULES`, правила цитат `QUOTE_STYLE_RULES`, защита `UNTRUSTED_DATA_RULES`, до 12 стикеров). В `v13` в `SLAVIK_DEEP_PROMPT` (`persona.py#L14-L41`) усилена и сохранена живая дерзость («дерзко подколоть, съязвить и нагловато осадить по делу»), жёсткий запрет «никогда не говори не помню» заменён на честное правило (`#L36`: «Не выдумывай факты... а житейскую мелочь можно по-человечески не помнить»), а в `format_relationship_vector()` (`persona.py#L346-L372`) и `personality_engine.py` убраны директивные приказы тона («отвечаешь холодно и жёстко») в пользу фактологических наблюдений (`бывали острые стычки (трение N/10)`). Бюджет `≤ 18 500` соблюдается (`16 986` SFW / `17 322` NSFW).
-2. **`SLAVIK_SELF_CORE` (`persona.py#L180-L185`):** байт-стабильное ядро канона, добавляется в кэшируемый `stable_world_block` только для персоны `slavik`.
-3. **`build_dynamic_context_block(...)` (`persona.py#L390-L735`) и `prompt_assembler.py`:** изменчивый per-turn блок (время `UTC+5`, метаданные чата/собеседника, квоты, память, лор, `[СРЕДА КОНТЕЙНЕРА]`, последние действия, состояние игр, нейтральная витрина доступных стикеров/GIF без медиа-пуша «последние N реплик без стикера»). В `prompt_assembler.py#L212-L214` и `#L270-L286` добавлены: честная маркировка `system_quota_notice` (системные уведомления о лимитах больше не отображаются как собственные слова Славика — Статья 4 Конституции) и точный временной охват видимого окна (`период DD.MM HH:MM–DD.MM HH:MM UTC+5`).
+- `LLMClient.configure_custom_provider(base_url, api_key, models)` (`slavik_bot/llm.py#L477`) подключает любой OpenAI-совместимый эндпоинт (vLLM, Ollama, LM Studio, DeepSeek, OpenRouter и др.) из `.env` (`CUSTOM_LLM_*`) или live-настроек SQLite в веб-панели.
+- Его модели появляются в каталоге панели с префиксом `custom/<имя>`, а ключ (`custom_llm_api_key`) хранится в SQLite и фильтруется из ответов панели через `SECRET_SETTINGS`.
+
+---
+
+## Голосовой контур: Fish Audio `s3-pro-free`, 20 голосов ТостерСкрипт и отказоустойчивый STT
+
+- **STT (`word_times`, `hear_clip`, `transcribe_audio`, `llm.py#L2833-L3135`):** прямой Google GenAI под `Semaphore(2)` с кэшем мёртвых пар `_gemini_dead_km` и эскалируемым 429-кулдауном (`120 → 360 → 1080 → 1800 с`) → резерв CliProxy `input_audio` (кэш `_audio_proxy_bad_models` и 30-мин circuit-breaker) → OpenRouter `word_times` (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`).
+- **Fish Audio `s3-pro-free` (`config.py#L53`, `fish_voice.py#L33-L122`, `llm.py#L3631`):** 48 kHz Opus, 20 верифицированных голосов `TOSTERSCRIPT_FISH_VOICES`, блок-лист `UNVOICED_TOSTER_CHARACTERS` (`is_unvoiced_toster_character()`) против тихой подмены неозвученных персонажей и многоголосая склейка диалогов `speakers=[...]`.
 
 ---
 
 ## Связанные страницы
-- [Инструменты, Docker-песочница, видео-студия, Kimo MCP и навыки](./tools-sandbox-and-skills.md)
-- [Жизненный цикл хода в Telegram, контекст и антибан-доставка](./telegram-turn-lifecycle.md)
-- [Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа](./visual-refs-art-and-safety.md)
-- [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)
-- [Конфигурация, деплой, CLI-утилиты и тестовая база](../reference/config-deployment-and-tests.md)
+- [Глобальная архитектура и карта подсистем Slavik Bot](../architecture/system-map.md)
+- [Жизненный цикл хода в Telegram](./telegram-turn-lifecycle.md)
+- [Веб-панель управления и REST API](../reference/web-panel-and-api.md)
+- [Визуальный контур: референсы, арты и безопасность медиа](./visual-refs-art-and-safety.md)
+- [Конфигурация, деплой и тестовая база](../reference/config-deployment-and-tests.md)

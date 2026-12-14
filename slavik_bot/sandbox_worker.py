@@ -26,9 +26,11 @@ from typing import Any, Optional
 
 try:
     from .sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient, install_font_fallback
+    from .sandbox_project import ProjectCheckMixin
     from .sandbox_audio_mashup import SandboxAudioMashupMixin
 except ImportError:  # standalone container execution: python3 /app/sandbox_worker.py
     from sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient, install_font_fallback  # type: ignore[no-redef]
+    from sandbox_project import ProjectCheckMixin
     from sandbox_audio_mashup import SandboxAudioMashupMixin  # type: ignore[no-redef]
 
 WORKSPACE = Path("/workspace")
@@ -124,7 +126,7 @@ def _rpc_call(method: str, **kwargs: Any) -> Any:
                 return msg.get("result")
 
 
-class SlavikSandboxAPI(SandboxAudioMashupMixin):
+class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
     """Capability-based SDK pre-loaded inside the persistent IPython REPL."""
 
     @staticmethod
@@ -142,6 +144,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
         refs: list[str] | None = None,
         use_prompt_master: bool = True,
         filename: str = "",
+        edit_mode: bool = False,
+        ref_notes: str = "",
+        aspect_ratio: str = "",
     ) -> str:
         """Generate an image via Slavik's art pipeline (Prompt Master + refs + Visual QA). Returns /workspace path."""
         return str(
@@ -151,6 +156,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
                 refs=list(refs or []),
                 use_prompt_master=bool(use_prompt_master),
                 filename=filename,
+                edit_mode=bool(edit_mode),
+                ref_notes=str(ref_notes or ""),
+                aspect_ratio=str(aspect_ratio or ""),
             )
         )
 
@@ -193,7 +201,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
 
     def clean_plot_label(self, text: str, max_len: int = 32) -> str:
         """Clean Telegram display names for matplotlib/DejaVu Sans using exact font glyph cmap + NFKC
-        (turns Math-Bold '𝐕𝐮𝐥𝐜𝐚𝐧' -> 'Vulcan', '𝔯𝔦𝔳𝔢𝔯' -> 'river', strips runes/emojis/Zalgo so ZERO Glyph warnings occur!)."""
+        (turns Math-Bold '𝐕𝐮𝐥𝐜𝐚𝐧' -> 'Vulcan', '𝔯𝔦𝔳𝔢𝔯' -> 'lever', strips runes/emojis/Zalgo so ZERO Glyph warnings occur!)."""
         s = unicodedata.normalize("NFKC", str(text or ""))
         cmap = self._get_dejavu_cmap()
         chars = []
@@ -1609,6 +1617,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin):
         methods = [
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
+            "check_project(path,commands=[['python','-m','pytest','-q']]) проверяет дерево или ZIP, синтаксис Python, импорты и запускает заданные проверки в песочнице. По умолчанию без запуска.",
             "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') [2..10 фото/видео одним сообщением] / send_file(path, caption='', filename='', as_gif=False) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
             "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
             "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
@@ -1742,7 +1751,7 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "send_file", "send_video", "download_media", "search_music", "download_audio", "detect_beats",
+            "check_project", "send_file", "send_video", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",
             "mark_bad_archive_clip", "verify_mashup_speakers", "load_mashup_clips",
             "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "dub_video",

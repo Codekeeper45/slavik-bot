@@ -1,0 +1,419 @@
+"""v16. Passive flight recorder. No model calls, no control over agent decisions."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import hashlib
+import json
+import logging
+import re
+import shutil
+import time
+import uuid
+import zlib
+from collections import deque
+from contextlib import contextmanager
+
+from .telemetry import current_scope, get_bot_version, _redact_str
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_runs(
+ turn_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, conversation_id TEXT NOT NULL, chat_id INTEGER,
+ thread_id INTEGER, msg_id INTEGER, ts REAL, version TEXT, state TEXT, incomplete INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS task_origin ON task_runs(chat_id,msg_id);
+CREATE INDEX IF NOT EXISTS task_trace ON task_runs(task_id);
+CREATE TABLE IF NOT EXISTS trace_spans(
+ id INTEGER PRIMARY KEY, turn_id TEXT, span_id TEXT UNIQUE, parent_span_id TEXT, ts REAL,
+ kind TEXT, ms INTEGER, ok INTEGER, job_id TEXT, artifact_id TEXT);
+CREATE INDEX IF NOT EXISTS spans_by_turn ON trace_spans(turn_id,id);
+CREATE TABLE IF NOT EXISTS trace_blobs(hash TEXT PRIMARY KEY, data BLOB);
+CREATE TABLE IF NOT EXISTS context_snapshots(
+ span_id TEXT, slot INTEGER, hash TEXT, PRIMARY KEY(span_id,slot));
+CREATE INDEX IF NOT EXISTS snapshot_hash ON context_snapshots(hash);
+CREATE TABLE IF NOT EXISTS delivery_receipts(
+ chat_id INTEGER, msg_id INTEGER, turn_id TEXT, thread_id INTEGER, target_thread INTEGER,
+ verified INTEGER, ts REAL, PRIMARY KEY(chat_id,msg_id));
+CREATE INDEX IF NOT EXISTS receipts_turn ON delivery_receipts(turn_id);
+CREATE TABLE IF NOT EXISTS review_coverage(trace_id INTEGER PRIMARY KEY,review_id INTEGER);
+CREATE TABLE IF NOT EXISTS scene_evaluations(
+ id INTEGER PRIMARY KEY, turn_id TEXT, ts REAL, scores TEXT, evidence TEXT, confidence TEXT, alternative TEXT);
+CREATE TABLE IF NOT EXISTS trace_sources(chat_id INTEGER,msg_id INTEGER,turn_id TEXT,
+ PRIMARY KEY(chat_id,msg_id,turn_id));
+CREATE INDEX IF NOT EXISTS sources_turn ON trace_sources(turn_id);
+CREATE TABLE IF NOT EXISTS recorder_stats(key TEXT PRIMARY KEY, value INTEGER);
+"""
+DAY = 86400
+CAP = 1024**3
+RESERVE = 1024**3
+_bound = contextvars.ContextVar("recorder", default=None)
+_parent = contextvars.ContextVar("parent", default="")
+_secret = re.compile(
+    r'(?i)\b(password|passwd|authorization|bearer|cookie|api[_-]?key|token|secret|session[_-]?key)["\s:=]+[^\s,;"}]+'
+)
+_data = re.compile(r"data:[^,\s]{1,100};base64,[a-zA-Z0-9+/=]+")
+log = logging.getLogger(__name__)
+
+
+def clean(value):
+    if isinstance(value, str):
+        value = _data.sub(lambda m: digest(m[0].encode()), value)
+        return _secret.sub("[redacted]", _redact_str(value, len(value)))
+    if isinstance(value, bytes):
+        return digest(value)
+    if isinstance(value, dict):
+        return {
+            str(k): clean(v)
+            for k, v in value.items()
+            if str(k).lower()
+            not in {
+                "reasoning",
+                "reasoning_preview",
+                "reasoning_content",
+                "reasoning_details",
+                "thinking",
+                "signature",
+                "headers",
+                "authorization",
+                "secret",
+                "session",
+                "cookie",
+                "token",
+                "api_key",
+                "password",
+                "prompt_cache_key",
+                "env",
+                "access_token",
+                "session_key",
+                "user",
+                "api_key_hash",
+                "auth",
+                "bearer",
+            }
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [clean(i) for i in value]
+    return value if isinstance(value, (int, float, bool, type(None))) else "[object]"
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def encode(data):
+    raw = json.dumps(clean(data), ensure_ascii=False, separators=(",", ":")).encode()
+    return digest(raw), zlib.compress(raw, 3)
+
+
+def freeze(v):
+    # Callers mutate message lists in-place during subsequent rounds.
+    if isinstance(v, dict):
+        return {k: freeze(i) for k, i in v.items()}
+    if isinstance(v, (list, tuple, set)):
+        return [freeze(i) for i in v]
+    return v
+
+
+@contextmanager
+def bind(db, thread=0, task=""):
+    rec = getattr(db, "flight", None)
+    token = _bound.set((rec, thread, task, time.time(), rec.epoch) if rec else None)
+    try:
+        yield
+    finally:
+        _bound.reset(token)
+
+
+def record(kind, data=None, *, ms=0, ok=None, parent="", job="", artifact="", sources=()):
+    link = _bound.get()
+    scope = current_scope()
+    tid, cid = scope["turn_id"], scope["chat_id"]
+    if not link or not tid or not cid:
+        return ""
+    rec, thread, task, started, epoch = link
+    if rec.epoch != epoch:
+        return ""
+    sid = uuid.uuid4().hex
+    try:
+        rec.put(
+            (
+                tid,
+                task or tid,
+                cid,
+                thread,
+                scope["msg_id"],
+                started,
+                time.time(),
+                sid,
+                parent or _parent.get(),
+                kind,
+                ms,
+                ok,
+                str(job),
+                artifact,
+                freeze(data) if cid < 0 else None,
+                tuple(sources) if cid < 0 else (),
+            )
+        )
+    except Exception:
+        rec.dropped += 1
+    return sid
+
+
+async def chat_post(post, *args, **kwargs):
+    payload = kwargs["json"]
+    sid = record("model.input", payload)
+    started = time.monotonic()
+    response = None
+    visible = {}
+    try:
+        response = await post(*args, **kwargs)
+        if sid and response.status_code == 200:
+            try:
+                obj = response.json()
+                msg = obj["choices"][0]["message"]
+                visible = {
+                    "content": msg.get("content"),
+                    "tool_calls": msg.get("tool_calls"),
+                    "usage": obj.get("usage"),
+                }
+            except Exception:
+                pass
+        return response
+    finally:
+        status = getattr(response, "status_code", 0)
+        record(
+            "model.output",
+            dict(visible, status=status),
+            ms=int(1000 * (time.monotonic() - started)),
+            ok=status == 200,
+            parent=sid,
+        )
+
+
+async def bootstrap(db):
+    con = db.conn
+    await con.executescript(SCHEMA)
+    if not await (await con.execute("SELECT 1 FROM recorder_stats WHERE key='migrated'")).fetchone():
+        # Use exact integer ids only. Do not infer delivery from text or nearby timestamps.
+        await con.executescript("""
+        BEGIN;
+        UPDATE turn_traces SET turn_id='legacy-'||id WHERE turn_id='';
+        INSERT OR IGNORE INTO review_coverage SELECT t.id, r.id FROM turn_traces t JOIN ai_reviews r
+          ON (r.chat_id=0 OR t.chat_id=r.chat_id) AND t.id BETWEEN r.from_trace_id AND r.to_trace_id;
+        INSERT OR IGNORE INTO delivery_receipts
+        SELECT t.chat_id,j.value,t.turn_id,m.thread_id,NULL,NULL,t.ts
+          FROM turn_traces t JOIN json_each(CASE WHEN json_valid(t.sent_msg_ids_json) THEN t.sent_msg_ids_json ELSE '[]' END) j
+          LEFT JOIN messages m ON m.chat_id=t.chat_id AND m.msg_id=j.value
+          WHERE t.turn_id!='' AND j.type='integer' AND j.value>0 ORDER BY t.id;
+        INSERT OR IGNORE INTO delivery_receipts
+        SELECT a.chat_id,a.msg_id,min(t.turn_id),m.thread_id,NULL,NULL,a.created_at
+        FROM art_generations a JOIN messages m USING(chat_id,msg_id)
+        JOIN turn_traces t ON t.chat_id=m.chat_id AND t.trigger_msg_id=m.reply_to_msg_id
+        WHERE t.trigger_kind!='art_bg' AND instr(t.steps_json,a.job_id)>0 AND a.job_id!=''
+        GROUP BY a.chat_id,a.msg_id HAVING count(*)=1;
+        UPDATE chat_feedback SET
+          thread_id=coalesce(nullif(thread_id,0),json_extract(meta_json,'$.thread_id'),0),
+          followup_msg_id=coalesce(nullif(followup_msg_id,0),json_extract(meta_json,'$.reply_msg_id'),
+             json_extract(meta_json,'$.followup_msg_id'),0) WHERE json_valid(meta_json);
+        UPDATE chat_feedback AS f SET turn_id=d.turn_id,thread_id=coalesce(nullif(f.thread_id,0),d.thread_id,0)
+          FROM delivery_receipts d WHERE d.chat_id=f.chat_id AND d.msg_id=f.bot_msg_id AND f.turn_id='';
+        INSERT INTO recorder_stats VALUES('migrated',1);
+        COMMIT;
+        """)
+    db.flight = Recorder(db)
+
+
+class Recorder:
+    def __init__(self, db):
+        self.db = db
+        self.queue = deque()
+        self.writer = None
+        self.dropped = 0
+        self.next_check = 0
+        self.low = False
+        self.epoch = 0
+
+    def put(self, row):
+        if len(self.queue) >= 128:
+            self.dropped += 1
+            return
+        self.queue.append(row)
+        if not self.writer or self.writer.done():
+            self.writer = asyncio.create_task(self.run())
+
+    async def flush(self):
+        if self.writer:
+            await asyncio.shield(self.writer)
+
+    @staticmethod
+    def pack(batch, low):
+        runs, spans, blobs, snaps, sources = [], [], {}, [], []
+        for tid, task, cid, thread, mid, start, ts, sid, parent, kind, ms, ok, job, art, data, ids in batch:
+            runs.append(
+                (
+                    tid,
+                    task,
+                    f"{cid}/{thread}",
+                    cid,
+                    thread,
+                    mid,
+                    start,
+                    get_bot_version(),
+                    kind,
+                    int(low or cid > 0),
+                )
+            )
+            spans.append((tid, sid, parent or tid, ts, kind, ms, ok, job, art))
+            if low or data is None:
+                continue
+            sources.extend((cid, int(i), tid) for i in set(ids) | {mid} if i)
+            parts = [data]
+            if kind == "model.input":
+                messages = data.pop("messages", [])
+                tools = data.pop("tools", [])
+                parts = [data, tools, *messages]
+            for i, part in enumerate(parts):
+                key, compressed = encode(part)
+                blobs[key] = compressed
+                snaps.append((sid, i, key))
+        return runs, spans, blobs, snaps, sources
+
+    async def run(self):
+        con = self.db.conn
+        while self.queue:
+            epoch = self.epoch
+            batch = [self.queue.popleft() for _ in range(min(16, len(self.queue)))]
+            try:
+                if time.time() > self.next_check:
+                    async with self.db._write_lock:
+                        await self.prune_locked()
+                        await con.commit()
+                runs, spans, blobs, snaps, sources = await asyncio.to_thread(self.pack, batch, self.low)
+                async with self.db._write_lock:
+                    if epoch != self.epoch:
+                        continue
+                    await con.execute("SAVEPOINT flight")
+                    try:
+                        await con.executemany(
+                            """INSERT INTO task_runs VALUES(?,?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(turn_id) DO UPDATE SET state=excluded.state,
+                            incomplete=max(incomplete,excluded.incomplete)""",
+                            runs,
+                        )
+                        await con.executemany(
+                            """INSERT INTO trace_spans(turn_id,span_id,parent_span_id,ts,kind,ms,ok,job_id,artifact_id)
+                            VALUES(?,?,?,?,?,?,?,?,?)""",
+                            spans,
+                        )
+                        await con.executemany("INSERT OR IGNORE INTO trace_blobs VALUES(?,?)", blobs.items())
+                        await con.executemany("INSERT INTO context_snapshots VALUES(?,?,?)", snaps)
+                        await con.executemany("INSERT OR IGNORE INTO trace_sources VALUES(?,?,?)", sources)
+                        lost = self.dropped
+                        await con.execute(
+                            """INSERT INTO recorder_stats VALUES('dropped',?)
+                            ON CONFLICT(key) DO UPDATE SET value=value+excluded.value""",
+                            (lost,),
+                        )
+                        await con.execute("RELEASE flight")
+                        self.dropped -= lost
+                    except Exception:
+                        await con.execute("ROLLBACK TO flight")
+                        await con.execute("RELEASE flight")
+                        raise
+            except Exception as exc:
+                self.dropped += len(batch)
+                log.warning("flight batch unavailable (%s)", type(exc).__name__)
+
+    async def prune_locked(self):
+        con = self.db.conn
+        now = time.time()
+        self.next_check = now + 300
+        self.low = shutil.disk_usage(self.db.path.parent).free < RESERVE
+        total = (await (await con.execute("SELECT sum(length(data)) FROM trace_blobs")).fetchone())[0] or 0
+        if self.low or total > CAP:
+            await con.execute("""UPDATE task_runs SET incomplete=1 WHERE turn_id IN
+                (SELECT turn_id FROM task_runs WHERE incomplete=0 ORDER BY ts LIMIT
+                (SELECT 1+count(*)/10 FROM task_runs WHERE incomplete=0))""")
+        await con.execute(
+            """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
+            reasoning_preview='',error=CASE WHEN error!='' THEN 'error' ELSE '' END
+            WHERE ts<? AND (steps_json!='[]' OR trigger_text!='' OR final_text!='' OR reasoning_preview!='')""",
+            (now - 14 * DAY,),
+        )
+        await con.execute(
+            """UPDATE chat_feedback SET preview='',actor_name='',meta_json='{}'
+            WHERE ts<? AND (preview!='' OR actor_name!='' OR meta_json!='{}')""",
+            (now - 14 * DAY,),
+        )
+        await con.execute(
+            """UPDATE decision_log SET input_state='',reason='',meta_json='{}'
+            WHERE ts<? AND (input_state!='' OR reason!='' OR meta_json!='{}')""",
+            (now - 14 * DAY,),
+        )
+        await con.execute("UPDATE task_runs SET incomplete=1 WHERE ts<? AND incomplete=0", (now - 14 * DAY,))
+        await con.execute("""DELETE FROM context_snapshots WHERE span_id IN
+            (SELECT s.span_id FROM trace_spans s JOIN task_runs r USING(turn_id) WHERE r.incomplete=1)""")
+        await con.execute(
+            "DELETE FROM trace_blobs WHERE NOT EXISTS (SELECT 1 FROM context_snapshots c WHERE c.hash=trace_blobs.hash)"
+        )
+        for table in ("task_runs", "trace_spans", "scene_evaluations", "delivery_receipts"):
+            await con.execute(f"DELETE FROM {table} WHERE ts<?", (now - 180 * DAY,))
+        await con.execute(
+            "DELETE FROM trace_sources WHERE turn_id NOT IN (SELECT turn_id FROM task_runs WHERE incomplete=0)"
+        )
+
+    async def erase_locked(self, cid, mids=None):
+        self.epoch += 1
+        self.dropped += len(self.queue)
+        self.queue.clear()
+        con = self.db.conn
+        if mids:
+            await con.executemany(
+                """UPDATE task_runs SET incomplete=1 WHERE turn_id IN
+                (SELECT turn_id FROM trace_sources WHERE chat_id=? AND msg_id=?)""",
+                [(cid, m) for m in mids],
+            )
+        else:
+            # Memory may be embedded in another participant's prompt in this chat.
+            await con.execute("UPDATE task_runs SET incomplete=1 WHERE chat_id=? OR ?=0", (cid, cid))
+        await con.execute(
+            """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
+            reasoning_preview='' WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1 AND (chat_id=? OR ?=0))""",
+            (cid, cid),
+        )
+        await con.execute(
+            "DELETE FROM scene_evaluations WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1)"
+        )
+        await self.prune_locked()
+
+
+async def save_receipts(con, cid, tid, ids, steps):
+    for mid in ids or ():
+        if int(mid) <= 0:
+            continue
+        check = {}
+        for step in steps:
+            proof = step.get("receipt") or (step if step.get("tool") == "delivery_receipt" else {})
+            if isinstance(proof, dict) and mid in (proof.get("sent_ids") or []):
+                check = proof
+        observed = next((a for a in check.get("actual", [])
+                         if a.get("id") == mid and a.get("chat") == cid), {})
+        topic = observed.get("topic")
+        if topic is not None:
+            reply = observed.get("reply")
+            await con.execute(
+                """UPDATE messages SET thread_id=?,reply_to_msg_id=?
+                   WHERE chat_id=? AND msg_id=? AND is_bot=1""",
+                (topic, None if reply == topic else reply, cid, mid),
+            )
+        # A failed readback must not masquerade as the intended destination.
+        await con.execute(
+            """INSERT OR IGNORE INTO delivery_receipts VALUES(?,?,?,
+            CASE WHEN ? THEN ? ELSE (SELECT thread_id FROM messages WHERE chat_id=? AND msg_id=?) END,?,?,?)""",
+            (cid, mid, tid, bool(check), topic, cid, mid, check.get("expected_topic"), check.get("ok"), time.time()),
+        )
+        await con.execute(
+            """UPDATE chat_feedback SET turn_id=? WHERE turn_id='' AND chat_id=? AND bot_msg_id=?""",
+            (tid, cid, mid),
+        )

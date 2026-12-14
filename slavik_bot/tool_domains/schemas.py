@@ -52,22 +52,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "КОГДА: нарисовать/отредактировать арт, мем или стикер (as_sticker=true → 512x512 WebP). До 6 за ход: арты и send_web_image после них — один альбом. "
-                "Передавай рефы (ref_media_ids/ref_msg_ids/ref_urls/participant_names) и ref_notes; для правки ставь edit_mode=true."
+                "КОГДА: арт/мем/стикер (as_sticker→512 WebP), до 6/ход (один альбом). "
+                "Передавай рефы (канон героев — через find_chat_references/web_image_search), ref_notes, aspect_ratio; правка: edit_mode=true."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
+                    "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
-                    "amend_job_id": {"type": "string", "description": "Поправить заказ, который ещё рисуется."},
-                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Кого рисовать по аватарке: назови КАЖДОГО (для группового портрета всех), сам никто не добавится. Себя: «Славик»."},
-                    "include_sender_avatar": {"type": "boolean", "description": "Аватар автора запроса, не твой."},
+                    "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},
+                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Авы участников: укажи КАЖДОГО (себя: «Славик»)."},
+                    "include_sender_avatar": {"type": "boolean", "description": "Ава автора, не твоя."},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
-                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа (не #msg_id)."},
+                    "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "ref_notes": {"type": "string", "description": "Что брать/игнорировать с рефов."},
+                    "ref_notes": {"type": "string", "description": "По рефам: кто на каком и что брать/править."},
                     "no_refs": {"type": "boolean"},
                     "edit_mode": {"type": "boolean"},
                 },
@@ -182,11 +183,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "КОГДА: Медиа-сейф и Фандом-БД: save_chat (#msg_id), save_web (url), list (поиск), send (media_id), fandom (арт персонажа).",
+            "description": "КОГДА: сейф. looks: внешность query или автора. learn_look: персонаж query, либо без query если автор представился в ответе на своё фото. Черты note, message_id фото. forget_look: message_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom"]},
+                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom", "looks", "learn_look", "forget_look"]},
                     "message_id": {"type": "integer"},
                     "url": {"type": "string"},
                     "media_id": {"type": "integer"},
@@ -480,7 +481,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: глазами рассмотреть 1–6 (message_ids/media_ids → 1 контакт-лист VLM) фото, мемов, стикеров, графиков или видео/GIF (3 кадра; для полного видео лучше inspect_video) из чата, сейфа или `/workspace`.",
+            "description": "КОГДА: рассмотреть/сравнить 1–6 фото, стикеров, графиков или видео/GIF (3 кадра) из чата, сейфа или /workspace. message_ids/media_ids → контакт-лист VLM.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -948,7 +949,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "style_consult",
             "description": (
-                "КОГДА: посоветоваться со вторым слоем (GLM) — что смело сделать по размытой просьбе или как подать ответ живо/дерзко. Передай goal и/или facts/draft."
+                "КОГДА: посоветоваться с GLM 5.4 — додумать по контексту/подтексту вместо «подтверждения нет», выбрать смелый ход или живую подачу. Передай goal и facts/draft."
             ),
             "parameters": {
                 "type": "object",
@@ -988,7 +989,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "live_quote",
-            "description": "КОГДА: курсы (USD/KZT, USD/RUB), крипта (BTC/USD, TON/USD), history_days=7, погода (weather_city) или время (timezone).",
+            "description": "КОГДА: курсы USD/KZT, BTC/USD, металлы XPT/XPD/XAU/XAG (унция, грамм), history_days, погода weather_city, время timezone.",
             "parameters": {
                 "type": "object",
                 "properties": {

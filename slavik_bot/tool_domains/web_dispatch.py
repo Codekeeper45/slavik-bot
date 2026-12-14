@@ -7,9 +7,10 @@ import re
 from typing import Any, Optional
 
 from ..pinterest import get_pinterest_client, parse_board_ref
-from ._shared import WEB_CRAWL_MAX_PAGES, wrap_untrusted
+from ._shared import WEB_CRAWL_MAX_PAGES, set_call_ok, wrap_untrusted
 
 WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
+    "browser",
     "web_search",
     "web_image_search",
     "pinterest_search",
@@ -52,6 +53,14 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
     """Handle Section 7 Web Research tools on behalf of `ToolExecutor`."""
     c = executor.ctx
 
+    if name == "browser":
+        from . import browser
+        return wrap_untrusted("публичная страница браузера", await browser.run(c, args, executor=executor))
+
+    if name == "browser_agent":
+        from . import browser_agent
+        return wrap_untrusted("итог браузер-субагента", await browser_agent.execute(c, args, executor=executor))
+
     if name == "web_search":
         inc_img = bool(args.get("include_images", False))
         q_list: list[str] = []
@@ -75,7 +84,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         plat_arg = str(args.get("platform") or "").strip().lower()
         for qs in q_list:
             c.web_search_queries_in_turn.append(qs.lower())
-        datas = list(
+        raw_datas = list(
             await asyncio.gather(
                 *(
                     executor._do_web_search(
@@ -90,9 +99,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         platform=plat_arg,
                     )
                     for qs in q_list
-                )
+                ),
+                return_exceptions=True,
             )
         )
+        datas = [({"error": str(d)} if isinstance(d, BaseException) else d) for d in raw_datas]
         lines = []
         seen_urls_ws: set[str] = set()
         total_hits_ws = 0
@@ -198,7 +209,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         c.web_searches_in_turn += 1
         q_imgs = q_imgs[:5]
         src_arg = str(args.get("source") or "all").strip().lower()
-        img_datas = list(
+        raw_img_datas = list(
             await asyncio.gather(
                 *(
                     executor._do_web_image_search(
@@ -208,9 +219,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         source=src_arg,
                     )
                     for qi in q_imgs
-                )
+                ),
+                return_exceptions=True,
             )
         )
+        img_datas = [({"error": str(d)} if isinstance(d, BaseException) else d) for d in raw_img_datas]
         lines = []
         for qi, data in zip(q_imgs, img_datas):
             if len(q_imgs) > 1:
@@ -364,33 +377,32 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             extract_depth=str(args.get("extract_depth") or "basic"),
         )
         if data.get("error"):
-            return data["error"]
+            set_call_ok(False)
+            return wrap_untrusted("ошибка чтения страницы", str(data["error"]))
         parts: list[str] = []
         for p in (data.get("pages") or []):
             cut = " …(обрезано)" if p.get("truncated") else ""
             parts.append(f"═══ {p['url']} ═══\n{p.get('content') or p.get('error', '')}{cut}")
         for f_ in (data.get("failed") or []):
             parts.append(f"⚠️ Не удалось извлечь: {f_.get('url')} ({f_.get('error', '')})")
-        if parts:
-            try:
-                from ..search_notebook import record_search_finding
-                ok_pages = [p for p in (data.get("pages") or []) if p.get("content")]
-                if ok_pages:
-                    u0 = str(ok_pages[0].get("url") or "")[:90]
-                    raw_c0 = str(ok_pages[0].get("content") or "")
-                    snip0 = _strip_web_boilerplate(raw_c0, max_chars=220)
-                    await record_search_finding(
-                        c.db,
-                        chat_id=c.chat_id,
-                        thread_id=int(c.thread_id or 0),
-                        tool_name="web_extract",
-                        query_summary=u0,
-                        compact_digest=f"статья {u0}: {snip0}"[:360],
-                        full_payload="\n\n".join(parts),
-                    )
-            except Exception:
-                pass
-        return wrap_untrusted("содержимое веб-страниц", "\n\n".join(parts)) if parts else "Не удалось извлечь ни одной страницы."
+        ok_pages = [p for p in (data.get("pages") or []) if (p.get("content") or "").strip()]
+        if not ok_pages:
+            set_call_ok(False)
+            detail = wrap_untrusted("ошибки чтения", "\n".join(parts))
+            return f"Текст страниц не получен. Доступны другие адреса и источники.\n{detail}"
+        try:
+            from ..search_notebook import record_search_finding
+            first = ok_pages[0]
+            u0 = str(first.get("url") or "")[:90]
+            snip0 = _strip_web_boilerplate(str(first["content"]), max_chars=220)
+            await record_search_finding(
+                c.db, chat_id=c.chat_id, thread_id=int(c.thread_id or 0),
+                tool_name="web_extract", query_summary=u0,
+                compact_digest=f"статья {u0}: {snip0}"[:360], full_payload="\n\n".join(parts),
+            )
+        except Exception:
+            pass
+        return wrap_untrusted("содержимое веб-страниц", "\n\n".join(parts))
 
     if name == "web_crawl":
         u_c = str(args.get("url") or "").strip()

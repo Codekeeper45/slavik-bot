@@ -690,10 +690,27 @@
 
           <div class="ax-grid-3" style="margin-top:14px">
             <div class="ax-field"><label class="ax-label" for="setVisionModel">Зрение / Vision (глобал)</label><select id="setVisionModel" class="ax-select"></select></div>
-            <div class="ax-field"><label class="ax-label" for="setDreamModel">Ночной Сон (dream_model)</label><select id="setDreamModel" class="ax-select"></select></div>
-            <div class="ax-field"><label class="ax-label" for="setVideoDirectorModel">Видео-режиссёр (субагент)</label><select id="setVideoDirectorModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setVideoModel">Анализ видео (video_model)</label><select id="setVideoModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setBrowserAgentModel">Браузер-субагент (browser_agent)</label><select id="setBrowserAgentModel" class="ax-select"></select></div>
           </div>
+
           <div class="ax-grid-3" style="margin-top:14px">
+            <div class="ax-field"><label class="ax-label" for="setDreamModel">Ночной Сон (dream_model)</label><select id="setDreamModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setAfterthoughtModel">Фоновое осмысление (afterthought)</label><select id="setAfterthoughtModel" class="ax-select"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setDomainStudyModel">Изучение чатов (domain_study)</label><select id="setDomainStudyModel" class="ax-select"></select></div>
+          </div>
+
+          <div class="ax-grid-3" style="margin-top:14px">
+            <div class="ax-field"><label class="ax-label" for="setVideoDirectorModel">Видео-режиссёр (субагент)</label><select id="setVideoDirectorModel" class="ax-select"></select></div>
+            <div class="ax-field">
+              <label class="ax-label" for="setVideoDirectorEffort">Уровень рассуждений видео-режиссёра</label>
+              <select id="setVideoDirectorEffort" class="ax-select">
+                <option value="none">none (быстро)</option>
+                <option value="low">low (лёгкий)</option>
+                <option value="medium">medium (баланс)</option>
+                <option value="high">high (глубокий)</option>
+              </select>
+            </div>
             <div class="num-row" style="align-self:end">
               <label class="num-row-lbl" for="setHistoryKeepDays">Хранить историю чата<span class="num-row-hint">дней в локальном кэше (1..60)</span></label>
               <span class="num-sq">
@@ -738,41 +755,61 @@
           </div>
           <div id="geminiTtsBadge" style="margin-top:10px;font-size:13px;color:var(--ink-2)"></div>
 
-          <div class="ax-row" style="margin-top:16px">
+          <div class="ax-row" style="margin-top:16px;flex-wrap:wrap;gap:14px 22px">
             <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setVqa"> Visual QA + авто-ремонт артов</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setArtConceptsEnabled"> Визуальная память концептов</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setArtLessonsEnabled"> Ночной опыт артов (art_lessons)</label>
+            <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setSelfGrowthEnabled"> Авто-рост самопамяти во Сне</label>
           </div>
 
-          <div class="ax-grid-2" style="margin-top:14px">
+          <div class="ax-grid-3" style="margin-top:14px">
             <div class="ax-field"><label class="ax-label" for="setAliases">Триггер-имена (через запятую)</label><input id="setAliases" class="ax-input"></div>
             <div class="ax-field"><label class="ax-label" for="setArtStyle">Дефолтный стиль-префикс для артов</label><input id="setArtStyle" class="ax-input" placeholder="напр.: expressive anime illustration, clean lines"></div>
+            <div class="ax-field"><label class="ax-label" for="setTosterArchiveChats">Доп. чаты Архива Тостера (chat_id через запятую)</label><input id="setTosterArchiveChats" class="ax-input mono" placeholder="-100..., -100..."></div>
           </div>
 
           <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--divider)">
-            <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+            <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px">
               <div>
-                <div style="font-weight:700;font-size:15px">Второй скрытый слой — LLM-подсказчик стиля</div>
-                <div style="font-size:12.5px;color:var(--ink-2)">Читает беседу параллельно и незаметно подсказывает основной модели угол атаки, несогласие, дерзость и живые примеры заходов (не ломая KV-кэш). Управляется только здесь.</div>
+                <div style="font-weight:700;font-size:15px">Дуэт GPT ↔ GLM — Режиссура стиля (@HuntYourMind+)</div>
+                <div style="font-size:12.5px;color:var(--ink-2)">Быстрый GLM задаёт подачу до шага 0 и полирует ответ после тулов (на всех собранных фактах), а советник <code>style_consult</code> помогает GPT строить живые догадки по контексту.</div>
               </div>
-              <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStyleCoachEnabled"> Включён</label>
+              <div class="ax-row" style="gap:16px">
+                <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStyleCoachEnabled"> Включён</label>
+                <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStylePostToolEnabled"> Пост-тул GLM</label>
+              </div>
             </div>
             <div class="ax-grid-2" style="margin-top:8px">
               <div class="ax-field">
-                <label class="ax-label" for="setStyleCoachModel">Модель второго слоя</label>
+                <label class="ax-label" for="setStyleCoachModel">Модель стиля (вход + пост-тул)</label>
                 <select id="setStyleCoachModel" class="ax-select"></select>
               </div>
               <div class="ax-field">
-                <label class="ax-label" for="setStyleCoachIntensity">Градус дерзости / токсичности</label>
+                <label class="ax-label" for="setStyleConsultModel">Модель советника догадок (style_consult)</label>
+                <select id="setStyleConsultModel" class="ax-select"></select>
+              </div>
+            </div>
+            <div class="ax-grid-2" style="margin-top:10px">
+              <div class="ax-field">
+                <label class="ax-label" for="setStyleCoachIntensity">Градус дерзости / остроты</label>
                 <select id="setStyleCoachIntensity" class="ax-select">
                   <option value="soft">soft (мягкая ирония без канцелярита)</option>
                   <option value="balanced">balanced (уверенный характер + поддёвки)</option>
                   <option value="sharp">sharp (дерзкий, спорит, острый язык)</option>
-                  <option value="spicy">spicy (макс. дерзость и острая токсичность)</option>
+                  <option value="spicy">spicy (макс. дерзость и 18+ острота)</option>
+                </select>
+              </div>
+              <div class="ax-field">
+                <label class="ax-label" for="setStyleCoachMode">Режим включения GLM</label>
+                <select id="setStyleCoachMode" class="ax-select">
+                  <option value="full">full (авто вход + пост-тул + style_consult)</option>
+                  <option value="consult_only">consult_only (только по вызову style_consult)</option>
                 </select>
               </div>
             </div>
             <div class="ax-field" style="margin-top:10px">
               <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
-                <label class="ax-label" for="setStyleCoachPrompt" style="margin:0">Директива подсказчика (можно переписать под себя)</label>
+                <label class="ax-label" for="setStyleCoachPrompt" style="margin:0">Директива режиссёра стиля (можно переписать под себя)</label>
                 <button type="button" class="ax-btn secondary sm" onclick="resetDefaultStyleCoachPrompt()">Сбросить к дефолту</button>
               </div>
               <textarea id="setStyleCoachPrompt" class="ax-input" rows="4" style="resize:vertical;line-height:1.42"></textarea>
@@ -1355,7 +1392,7 @@ function syncNumFromRange(rngId, numId, chatId) {
 // ---- Categorized Model & Voice Dropdown Builders ----
 const IMAGE_MODEL_RE = /(?:image|imagine-image|flux|imagen|dall-e|seedream|gpt-image)/i;
 const NON_CHAT_MODEL_RE = /(?:image|imagine-video|\btts\b|-tts|auto-review|decision)/i;
-const VISION_MODEL_RE = /(?:gemini|gpt-4o|gpt-5|gpt-6|o3|o4|claude|qwen|grok|kimi|glm-5|deepseek-v4|vision|vl\b)/i;
+const VISION_MODEL_RE = /(?:gemini|gpt-4o|gpt-5|gpt-6|o3|o4|claude|qwen|grok|kimi|glm-5|deepseek-v4|muse-ember|vision|vl\b)/i;
 const CHAT_HOURS_PRESETS = [
   { v: '', lbl: 'Круглосуточно' },
   { v: '09:00-23:00', lbl: '09:00–23:00 (день/вечер)' },
@@ -1808,12 +1845,18 @@ async function loadAll(notify = false) {
     const sq = hlt.sqlite || {};
     const ta = hlt.toster_archive || {};
     const ttsH = hlt.tts_status || st.tts_status || {};
+    const brH = hlt.browser || { available: st.browser_available, agent_model: st.default_browser_agent_model, active_jobs: 0 };
     const taState = !ta.configured ? 'Не настроен' : (ta.available ? 'Подключён' : 'Нет файла БД');
     rStrip.innerHTML = `
       <div class="ax-runtime-tile">
         <span class="ax-runtime-tile-k">SQLite БД / WAL</span>
         <span class="ax-runtime-tile-v">${sq.db_mb ?? 0} MB · WAL ${sq.wal_mb ?? 0} MB</span>
         <span class="ax-runtime-tile-s">ro_conn: ${sq.ro_conn_active ? 'ON' : 'off'} · lock: ${sq.write_lock_locked ? 'BUSY' : 'free'}</span>
+      </div>
+      <div class="ax-runtime-tile">
+        <span class="ax-runtime-tile-k">Браузер / DeepSeek</span>
+        <span class="ax-runtime-tile-v">${brH.available ? 'Camofox ON' : 'Отключён'}</span>
+        <span class="ax-runtime-tile-s">${esc(shortModelLabel(brH.agent_model || st.default_browser_agent_model || 'deepseek-v4.1-flash'))} · фоновых: ${Number(brH.active_jobs || 0)}</span>
       </div>
       <div class="ax-runtime-tile">
         <span class="ax-runtime-tile-k">Активные игры</span>
@@ -1996,25 +2039,41 @@ async function loadAll(notify = false) {
   if (cuKey) { cuKey.value = ''; cuKey.placeholder = cust.key_set ? 'задан (оставь пустым, чтобы не менять)' : 'не задан'; }
   const cuMod = document.getElementById('setCustomLlmModels');
   if (cuMod) cuMod.value = cust.models || '';
-  document.getElementById('setChatModel').innerHTML = modelOptionsHtml(cfg.chat_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
-  document.getElementById('setAuxModel').innerHTML = modelOptionsHtml(cfg.aux_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
+  document.getElementById('setChatModel').innerHTML = modelOptionsHtml(cfg.chat_model || st.default_chat_model || 'gpt-6.1-terra', { kind: 'chat' });
+  document.getElementById('setAuxModel').innerHTML = modelOptionsHtml(cfg.aux_model || st.default_aux_model || 'gpt-6.1-terra', { kind: 'chat' });
   document.getElementById('setImgModel').innerHTML = modelOptionsHtml(cfg.image_model || 'gpt-image-2.6', { kind: 'image' });
   const visEl = document.getElementById('setVisionModel');
   if (visEl) visEl.innerHTML = modelOptionsHtml(cfg.vision_model || '', { kind: 'vision', emptyLabel: '(по умолчанию / aux)' });
+  const vidEl = document.getElementById('setVideoModel');
+  if (vidEl) vidEl.innerHTML = modelOptionsHtml(cfg.video_model || st.default_video_model || 'openrouter/meta/muse-ember-1.1:free', { kind: 'vision' });
+  const baEl = document.getElementById('setBrowserAgentModel');
+  if (baEl) baEl.innerHTML = modelOptionsHtml(cfg.browser_agent_model || st.default_browser_agent_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   const drmEl = document.getElementById('setDreamModel');
   if (drmEl) drmEl.innerHTML = modelOptionsHtml(cfg.dream_model || '', { kind: 'chat', emptyLabel: '(по умолчанию / aux)' });
+  const aftEl = document.getElementById('setAfterthoughtModel');
+  if (aftEl) aftEl.innerHTML = modelOptionsHtml(cfg.afterthought_model || '', { kind: 'chat', emptyLabel: '(по умолчанию / aux)' });
+  const dsEl = document.getElementById('setDomainStudyModel');
+  if (dsEl) dsEl.innerHTML = modelOptionsHtml(cfg.domain_study_model || '', { kind: 'chat', emptyLabel: '(по умолчанию / aux)' });
   const vdEl = document.getElementById('setVideoDirectorModel');
   if (vdEl) vdEl.innerHTML = modelOptionsHtml(cfg.video_director_model || st.default_video_director_model || 'gpt-6.2-sol', { kind: 'chat' });
+  const vdeEl = document.getElementById('setVideoDirectorEffort');
+  if (vdeEl) vdeEl.value = cfg.video_director_effort || st.default_video_director_effort || 'medium';
   const hkdEl = document.getElementById('setHistoryKeepDays');
   if (hkdEl) hkdEl.value = String(cfg.history_keep_days || '7');
   document.getElementById('sbModel').innerHTML = modelOptionsHtml('', { kind: 'chat', emptyLabel: '(по умолчанию)' });
   document.getElementById('setEffort').value = cfg.reasoning_effort || 'auto';
   const scEl = document.getElementById('setStyleCoachModel');
   if (scEl) scEl.innerHTML = modelOptionsHtml(cfg.style_coach_model || st.default_style_coach_model || 'opencode-go/glm-5.3-flash', { kind: 'chat' });
+  const sccEl = document.getElementById('setStyleConsultModel');
+  if (sccEl) sccEl.innerHTML = modelOptionsHtml(cfg.style_consult_model || st.default_style_consult_model || 'opencode-go/glm-5.4', { kind: 'chat' });
   const scEn = document.getElementById('setStyleCoachEnabled');
   if (scEn) scEn.checked = String(cfg.style_coach_enabled || '0') === '1';
+  const scPostEn = document.getElementById('setStylePostToolEnabled');
+  if (scPostEn) scPostEn.checked = String(cfg.style_post_tool_enabled ?? '1') !== '0';
   const scInt = document.getElementById('setStyleCoachIntensity');
   if (scInt) scInt.value = cfg.style_coach_intensity || st.default_style_coach_intensity || 'sharp';
+  const scMode = document.getElementById('setStyleCoachMode');
+  if (scMode) scMode.value = cfg.style_coach_mode || st.default_style_coach_mode || 'full';
   const scPrm = document.getElementById('setStyleCoachPrompt');
   if (scPrm) scPrm.value = (cfg.style_coach_prompt && cfg.style_coach_prompt.trim()) ? cfg.style_coach_prompt : DEFAULT_STYLE_COACH_PROMPT;
   document.getElementById('setTtsProv').value = cfg.tts_provider || 'fish';
@@ -2034,7 +2093,15 @@ async function loadAll(notify = false) {
   }
   document.getElementById('setAliases').value = cfg.trigger_aliases || '';
   document.getElementById('setArtStyle').value = cfg.art_style_prefix || '';
+  const taChatsEl = document.getElementById('setTosterArchiveChats');
+  if (taChatsEl) taChatsEl.value = cfg.toster_archive_chats || '';
   document.getElementById('setVqa').checked = (cfg.visual_qa_enabled || '1') === '1';
+  const acEl = document.getElementById('setArtConceptsEnabled');
+  if (acEl) acEl.checked = String(cfg.art_concepts_enabled ?? '1') !== '0';
+  const alEl = document.getElementById('setArtLessonsEnabled');
+  if (alEl) alEl.checked = String(cfg.art_lessons_enabled || '0') === '1';
+  const sgEl = document.getElementById('setSelfGrowthEnabled');
+  if (sgEl) sgEl.checked = String(cfg.self_growth_enabled ?? '1') !== '0';
   document.getElementById('sbPersona').innerHTML = PERSONAS.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
 
   // Populate Lore Scope dropdown
@@ -2353,7 +2420,7 @@ function renderChats() {
             <label class="sw-row"><span>Реакция на удаления</span><input type="checkbox" role="switch" class="ax-switch" id="cdel_${cid}" ${c.allow_deletion_react ? 'checked' : ''}></label>
             <label class="sw-row" title="Работает в активные часы; инициативы и напоминания учитывают жёсткие лимиты чата"><span>Проактивные пинги <small style="color:var(--ink-3);font-weight:400">(часы)</small></span><input type="checkbox" role="switch" class="ax-switch" id="cpro_${cid}" ${c.allow_proactive ? 'checked' : ''}></label>
             <label class="sw-row"><span>Ночной сон (память)</span><input type="checkbox" role="switch" class="ax-switch" id="cdrm_${cid}" ${c.dream_enabled ? 'checked' : ''}></label>
-            <label class="sw-row" title="Пакетная рефлексия раз в 10–15 мин по реальным исходам и реакциям чата"><span>Послевкусие (v13)</span><input type="checkbox" role="switch" class="ax-switch" id="caft_${cid}" ${c.afterthought_enabled ? 'checked' : ''}></label>
+            <label class="sw-row" hidden style="display:none"><span>Ручная оценка в телеметрии</span><input type="checkbox" role="switch" class="ax-switch" id="caft_${cid}" ${c.afterthought_enabled ? 'checked' : ''}></label>
             <label class="sw-row"><span>Виден другим чатам</span><input type="checkbox" role="switch" class="ax-switch" id="ccross_${cid}" ${c.cross_chat_visible !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>Ссылки t.me</span><input type="checkbox" role="switch" class="ax-switch" id="ctgl_${cid}" ${c.allow_tg_links !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>NSFW</span><input type="checkbox" role="switch" class="ax-switch" id="cnsfw_${cid}" ${c.allow_nsfw ? 'checked' : ''}></label>
@@ -2866,8 +2933,13 @@ async function saveSettings() {
           chat_model: document.getElementById('setChatModel').value,
           aux_model: document.getElementById('setAuxModel').value,
           vision_model: document.getElementById('setVisionModel')?.value || '',
+          video_model: document.getElementById('setVideoModel')?.value || '',
+          browser_agent_model: document.getElementById('setBrowserAgentModel')?.value || 'opencode-go/deepseek-v4.1-flash',
           dream_model: document.getElementById('setDreamModel')?.value || '',
+          afterthought_model: document.getElementById('setAfterthoughtModel')?.value || '',
+          domain_study_model: document.getElementById('setDomainStudyModel')?.value || '',
           video_director_model: document.getElementById('setVideoDirectorModel')?.value || 'gpt-6.2-sol',
+          video_director_effort: document.getElementById('setVideoDirectorEffort')?.value || 'medium',
           image_model: document.getElementById('setImgModel').value,
           history_keep_days: String(document.getElementById('setHistoryKeepDays')?.value || '7'),
           reasoning_effort: document.getElementById('setEffort').value,
@@ -2875,10 +2947,17 @@ async function saveSettings() {
           tts_voice: ttsVoice,
           trigger_aliases: document.getElementById('setAliases').value,
           art_style_prefix: document.getElementById('setArtStyle').value,
+          toster_archive_chats: (document.getElementById('setTosterArchiveChats')?.value || '').trim(),
           visual_qa_enabled: document.getElementById('setVqa').checked ? '1' : '0',
+          art_concepts_enabled: document.getElementById('setArtConceptsEnabled')?.checked ? '1' : '0',
+          art_lessons_enabled: document.getElementById('setArtLessonsEnabled')?.checked ? '1' : '0',
+          self_growth_enabled: document.getElementById('setSelfGrowthEnabled')?.checked ? '1' : '0',
           style_coach_enabled: document.getElementById('setStyleCoachEnabled')?.checked ? '1' : '0',
+          style_post_tool_enabled: document.getElementById('setStylePostToolEnabled')?.checked ? '1' : '0',
           style_coach_model: document.getElementById('setStyleCoachModel')?.value || 'opencode-go/glm-5.3-flash',
+          style_consult_model: document.getElementById('setStyleConsultModel')?.value || 'opencode-go/glm-5.4',
           style_coach_intensity: document.getElementById('setStyleCoachIntensity')?.value || 'sharp',
+          style_coach_mode: document.getElementById('setStyleCoachMode')?.value || 'full',
           style_coach_prompt: (document.getElementById('setStyleCoachPrompt')?.value || '').trim(),
           custom_llm_base_url: (document.getElementById('setCustomLlmUrl')?.value || '').trim(),
           custom_llm_api_key: (document.getElementById('setCustomLlmKey')?.value || '').trim(),
@@ -3412,6 +3491,6 @@ window.addEventListener('hashchange', openTabFromHash);
 openTabFromHash();
 loadAll().catch(() => {});
 </script>
-<script type="module" src="/static/panel/app.js?v=110"></script>
+<script type="module" src="/static/panel/app.js?v=116"></script>
 </body>
 </html>

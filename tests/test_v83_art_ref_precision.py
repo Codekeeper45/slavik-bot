@@ -57,15 +57,15 @@ async def _setup_db_with_refs(tmp_path: Path):
         chat_id=cid,
         source_msg_id=737556,
         media_kind="sticker",
-        title="Стикер (юлия)",
-        tags="стикер, юлия",
+        title="Стикер (валерия)",
+        tags="стикер, валерия",
         note="",
         vision_desc="Девушка в темно-синей форме почтальона с фуражкой и бейджиком Gemma",
         file_path=str(gemma_p),
         mime_type="image/png",
         added_by=111,
         source_kind="auto_sticker",
-        sender_name="юлия",
+        sender_name="валерия",
     )
 
     # 2. Original Mistral photo
@@ -76,14 +76,14 @@ async def _setup_db_with_refs(tmp_path: Path):
         source_msg_id=739369,
         media_kind="photo",
         title="FOLLOW THE DAMN TRAIN MISTRAL",
-        tags="фото, Бородатый Агент",
+        tags="фото, Бородатый Шпион",
         note="",
         vision_desc="Оранжевый персонаж в тёмной кепке с подписью Мистраль",
         file_path=str(mistral_p),
         mime_type="image/png",
         added_by=222,
         source_kind="auto_photo",
-        sender_name="Бородатый Агент",
+        sender_name="Бородатый Шпион",
     )
 
     # 3. 130 newer unrelated filler photos (to prove old canonical Gemma #1 is NOT cut off!)
@@ -201,7 +201,7 @@ async def test_3_find_chat_references_parallel_multi_queries(tmp_path: Path):
             client=None, db=db, llm=SimpleNamespace(), memory=SimpleNamespace(),
             quotas=SimpleNamespace(), sender=SimpleNamespace(), art=art, fish=SimpleNamespace(),
             sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
-            msg_id=743767, sender_id=1000002616, sender_name="Бородатый Агент",
+            msg_id=743767, sender_id=1000002616, sender_name="Бородатый Шпион",
             is_owner_verified=False, trigger_text="нарисуй как Мистраль и Гемма едят бургеры",
         )
         ex = ToolExecutor(ctx)
@@ -244,7 +244,7 @@ async def test_4_generate_art_no_programmatic_self_ref_block_and_respects_edit_m
             quotas=SimpleNamespace(check_and_consume=quota_mock),
             sender=SimpleNamespace(), art=art_stub, fish=SimpleNamespace(),
             sandbox=SimpleNamespace(), settings=settings, chat=chat, chat_id=cid,
-            msg_id=743767, sender_id=1000002616, sender_name="Бородатый Агент",
+            msg_id=743767, sender_id=1000002616, sender_name="Бородатый Шпион",
             reply_to_id=740918,
             is_owner_verified=False, trigger_text="вот реф, добавь его в новую сцену на Марсе",
         )
@@ -325,7 +325,7 @@ async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_
             chat_id=cid,
             reply_to_msg_id=743767,
             user_id=1000002616,
-            user_name="Бородатый Агент",
+            user_name="Бородатый Шпион",
             raw_request="Мистраль и Гемма едят бургеры",
             ref_media_ids=[gemma_vid, mistral_vid],
             ref_notes="Из сейф#1 взять только внешность и форму почтальона Геммы; из сейф#2 только оранжевый образ Мистраля; старый фон отбросить",
@@ -337,7 +337,8 @@ async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_
 
         # Prompt Master MUST receive BOTH actual visual descriptions of attached refs AND ref_notes!
         assert pm_calls
-        pm_content = pm_calls[0][1]["content"]
+        assert "идей кадра" in pm_calls[0][0]["content"]
+        pm_content = pm_calls[1][1]["content"]
         # Prompt Master now sees the ref pixels too: content is [text, label, image, label, image...]
         assert isinstance(pm_content, list)
         assert sum(1 for c in pm_content if c.get("type") == "image_url") == 2
@@ -346,14 +347,13 @@ async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_
         assert "форме почтальона" in pm_user
         assert "УКАЗАНИЯ ПО РЕФЕРЕНСАМ" in pm_user
 
-        # Image generator MUST receive ATTACHED REFERENCE MAP with [depicts: ...], EXPLICIT DIRECTIVES & NEW SCENE anti-copy warning!
+        # Image generator MUST receive clean English scene FIRST followed by concise REFERENCE INDEX (no raw Russian metadata pollution!)
         assert gen_prompts
         final_img_prompt, n_refs = gen_prompts[0]
         assert n_refs == 2
-        assert "NEW SCENE" in final_img_prompt
-        assert "NEVER copy old backgrounds/plots/poses" in final_img_prompt
-        assert "EXPLICIT REFERENCE USAGE DIRECTIVES:" in final_img_prompt
-        assert "[depicts:" in final_img_prompt and "почтальона" in final_img_prompt
+        assert final_img_prompt.startswith("Gemma and Mistral eating huge juicy burgers")
+        assert "REFERENCE INDEX (NEW SCENE" in final_img_prompt
+        assert "[depicts:" not in final_img_prompt
     finally:
         await db.close()
 
@@ -552,7 +552,7 @@ async def test_8_find_chat_visual_refs_appearance_search_and_canon_vs_fanart_jud
         assert len(res) >= 2
         assert res[0]["vault_id"] == gemma_vid, f"Expected real canon #{gemma_vid} at #1, got {res[0]}"
         assert res[0]["canon_verdict"] == "EXACT_MATCH"
-        assert "[✅ КАНОН/ОРИГИНАЛ]" in res[0]["label"]
+        assert "[✅ ВИЗУАЛЬНОЕ СОВПАДЕНИЕ]" in res[0]["label"]
         au_row = next((r for r in res if r.get("vault_id") == au_vid), None)
         assert au_row is not None and au_row.get("canon_verdict") == "FANART_OR_GENDERBEND"
     finally:

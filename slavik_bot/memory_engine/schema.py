@@ -302,6 +302,29 @@ CREATE TABLE IF NOT EXISTS visual_entities (
     UNIQUE(chat_id, slug)
 );
 CREATE INDEX IF NOT EXISTS idx_vis_ent_chat ON visual_entities(chat_id, namespace);
+-- Source-backed observations, never federated. No copy of the original image.
+CREATE TABLE IF NOT EXISTS visual_sightings (
+    chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, slug TEXT NOT NULL,
+    name TEXT NOT NULL, subject_id INTEGER NOT NULL DEFAULT 0,
+    source_user INTEGER NOT NULL, source_kind TEXT NOT NULL, proof_id INTEGER NOT NULL DEFAULT 0,
+    appearance TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL, changed_at REAL NOT NULL,
+    PRIMARY KEY(chat_id,msg_id,slug)
+);
+CREATE INDEX IF NOT EXISTS visual_sightings_subject ON visual_sightings(chat_id,subject_id,changed_at);
+CREATE INDEX IF NOT EXISTS visual_sightings_slug ON visual_sightings(chat_id,slug,changed_at);
+CREATE INDEX IF NOT EXISTS visual_proof ON visual_sightings(chat_id,proof_id);
+CREATE TRIGGER IF NOT EXISTS visual_source_removed AFTER DELETE ON messages BEGIN
+    DELETE FROM visual_sightings WHERE chat_id=OLD.chat_id AND msg_id=OLD.msg_id;
+    DELETE FROM visual_sightings WHERE chat_id=OLD.chat_id AND proof_id=OLD.msg_id;
+END;
+CREATE TRIGGER IF NOT EXISTS visual_source_edited AFTER UPDATE OF text,media_type,sender_id ON messages
+WHEN NEW.text IS NOT OLD.text OR NEW.media_type IS NOT OLD.media_type OR NEW.sender_id IS NOT OLD.sender_id
+BEGIN
+    DELETE FROM visual_sightings WHERE chat_id=OLD.chat_id AND msg_id=OLD.msg_id;
+    DELETE FROM visual_sightings WHERE chat_id=OLD.chat_id AND proof_id=OLD.msg_id;
+END;
+
 
 -- Ref Engine 2.0: Separated media index (caption_text vs ocr_text ON PIXELS vs visual_desc)
 CREATE TABLE IF NOT EXISTS media_ocr_index (

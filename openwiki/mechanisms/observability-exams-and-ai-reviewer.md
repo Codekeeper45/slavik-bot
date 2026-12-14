@@ -14,14 +14,16 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-13T17:51:33.161Z
 sources:
-  - id: openwiki-source-8610a9e6344cc53b9dbe4b92
-    resource: repo://scripts/ai_review_cli.py
+  - id: openwiki-source-927eaccff3bc027aa54a7618
+    resource: repo://scripts/replay_history.py
   - id: openwiki-source-d0259806d7934bf10ae6ea3e
     resource: repo://scripts/run_omni_polygon.py
   - id: openwiki-source-2f38195307cd9aaac1f44bd6
     resource: repo://scripts/run_slavik_exam.py
+  - id: openwiki-source-29f926cdff542b89004d8a23
+    resource: repo://scripts/voice_exam.py
   - id: openwiki-source-483f588e5f424fc9865733e2
     resource: repo://slavik_bot/benchmark_suite.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
@@ -30,6 +32,8 @@ sources:
     resource: repo://slavik_bot/diagnostics.py
   - id: openwiki-source-2eb541d46bb544ba6f513638
     resource: repo://slavik_bot/evolution_scoring.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-14dd0837986d7a4e59cd6960
@@ -38,6 +42,8 @@ sources:
     resource: repo://slavik_bot/panel/routers/telemetry.py
   - id: openwiki-source-bce097d3435748dcfa62518b
     resource: repo://slavik_bot/pricing.py
+  - id: openwiki-source-330d820bd083c517b1d00e1c
+    resource: repo://slavik_bot/scenes.py
   - id: openwiki-source-bed99598145e0a378b9fdab2
     resource: repo://slavik_bot/shadow_bench/artifact_qa.py
   - id: openwiki-source-c67887ae62397db95336ddd0
@@ -54,7 +60,7 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-59dba44789b6244b32f4392a
     resource: repo://slavik_bot/time_parser.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+generated: { by: "codex", at: "2026-12-13T17:50:08.976Z" }
 ---
 
 # Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик
@@ -63,7 +69,35 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 
 ---
 
-## Замкнутый цикл наблюдаемости, Omni-Gauntlet v2 и ИИ-Экзаменатора
+## Слепой экзамен и проверка последовательных диалогов
+
+В изолированной копии с отдельным снимком базы `scripts/replay_history.py` готовит набор через `--init`. Аргументы `--chain --ids` позволяют проиграть несколько выбранных ходов одной темы. Модель продолжает собственные ответы. Промежуточная переписка может отличаться от оригинала. Перед началом восстанавливаются только известные на тот момент реакции.
+
+Поля `peak8_persona`, `peak8_core` и `peak8_coach` помогают проверить тексты запросов. Решение пропустить сообщение учитывается отдельно от качества ответа.
+
+Для локального сравнения служит `scripts/voice_exam.py --results scenes.json --out private.html`. Передай массив сцен с уникальным `id`, текстом `trigger` и двумя или тремя ответами из `A`, `B`, `C`. Страница перемешивает варианты. Выбор хранится в браузере до выгрузки пользователем, настройки рабочего сервера остаются прежними.
+
+## Сцена и ручное ревью в v16
+
+В панели «Телеметрия» можно открыть ссылку Telegram, номер хода с решёткой или turn_id. Слева история чата из базы на момент просмотра, справа сохранённые запросы и видимые ответы моделей. Метка «Вне окна» относится к хвосту диалога. Источник мог попасть в запрос через память или инструмент. Для старого хода без снимков точное содержимое запроса неизвестно.
+
+Очередь записывает сжатые фрагменты с дедупликацией. Подробные снимки группы хранятся до 14 дней, в личных сообщениях новые снимки не содержат переписку. При нехватке диска или превышении порога 1 ГиБ старые подробности сокращаются. Статистика и ручные оценки имеют срок 180 дней. Сроки относятся к телеметрии, у рабочей памяти чата свой жизненный цикл.
+
+ИИ-оценку запускает владелец вручную. Для выгрузки служит команда `python scripts/ai_review_cli.py export --scenes`. Диапазон ограничивают `--after` (не включительно) и `--through` (включительно). При отправке отчёта через submit передают `reviewed_ids` или обе границы и точное число рассмотренных ходов. Отдельная оценка сцены не закрывает остальные ходы. Реакции, время и доставка служат свидетельствами, оценку качества выставляет экзаменатор.
+
+```mermaid
+flowchart LR
+ A[Событие Telegram] --> B[Ход]
+ B --> C[Запрос и видимый результат]
+ B --> D[Квитанция доставки]
+ C --> E[Сцена]
+ D --> E
+ E --> F[Ручное ревью]
+```
+
+См. [жизненный цикл](./telegram-turn-lifecycle.md) и [инструменты](./tools-sandbox-and-skills.md).
+
+## Замкнутый цикл наблюдаемости, Lab-Gauntlet v2 и ИИ-Экзаменатора
 
 ```mermaid
 flowchart TB

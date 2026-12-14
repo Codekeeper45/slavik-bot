@@ -150,7 +150,11 @@ def _build_director_system_prompt(
     fish_model: str,
     deliver: bool,
 ) -> str:
-    playbook = _load_video_studio_playbook()
+    playbook = _load_video_studio_playbook() + (
+        "\nСверь с исходной просьбой, какие фрагменты должны быть оригинальной записью. "
+        "Укажи источник звука и отдельно синтез. Проверь слышимые слова, кадры, стыки и финальный файл. "
+        "При продолжении покажи путь последнего рабочего монтажа и что ещё осталось проверить."
+    )
     cast_note = (
         "ЭТОТ ЧАТ ИЗ ФАНДОМА ТОСТЕРСКРИПТ / НЕЙРОМАФИИ! Для озвучки и дубляжа используй ТОЛЬКО "
         "реальные верифицированные голоса персонажей нейрошоу на Fish Audio (`s3-pro-free`): "
@@ -558,6 +562,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
         for tc, out_str in tc_results:
             tname = str((tc.get("function") or {}).get("name") or "")
+            from .flight import record
+            record("video.step",dict(name=tname,output=out_str,round=rounds_done))
             if tname == "python_repl":
                 did_repl = True
                 tc_args_s = str((tc.get("function") or {}).get("arguments") or "")
@@ -565,7 +571,6 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 if (
                     "[ВИДЕО:" in out_str
                     or "Речь/аудиодорожка:" in out_str
-                    or "verify_mashup" in tc_args_s
                     or '"score":' in out_str
                     or '"bad_indices":' in out_str
                 ):
@@ -576,7 +581,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 if "send_video" in tc_args_s and out_str.strip():
                     last_send_snippet = out_str.strip()[-400:]
             elif tname == "inspect_video":
-                qa_checked_after_repl = True
+                qa_checked_after_repl = bool(out_str.strip())
                 if out_str.strip():
                     last_qa_snippet = out_str.strip()[-900:]
 
@@ -648,7 +653,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     factual_block = ("\n".join(factual_bits) + "\n") if factual_bits else ""
     return (
         f"[VIDEO_DIRECTOR ({director_model}) · {rounds_done} раундов · {len(tools_used)} тулов · {elapsed_sec}с · "
-        f"QA={'OK' if qa_checked_after_repl else 'не подтверждён'}]\n"
+        f"QA={'есть отчёт' if qa_checked_after_repl else 'не подтверждён'}]\n"
         f"Статус доставки: {status_tag}\n"
         + ("В ответе чату без пометок «фан-монтаж», «склейка», «не настоящая цитата», «целиком не говорил» — это мем-формат, "
            "пометки ломают шутку (решение Owner).\n" if (is_mashup or is_toster) else "")

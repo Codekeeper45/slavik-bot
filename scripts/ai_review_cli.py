@@ -44,6 +44,17 @@ async def _main() -> int:
     p_pk.add_argument("--limit-sample", type=int, default=10)
     p_pk.add_argument("--all-recent", action="store_true")
 
+    exp = sub.add_parser("export",help="Все выбранные ходы по одному JSON на строку, без запуска ИИ")
+    exp.add_argument("--chat-id",type=int,default=0)
+    exp.add_argument("--after",type=int,default=0)
+    exp.add_argument("--through",type=int)
+    exp.add_argument("--version",default="")
+    exp.add_argument("--category",default="")
+    exp.add_argument("--since",type=float,default=0)
+    exp.add_argument("--until",type=float,default=0)
+    exp.add_argument("--all",action="store_true")
+    exp.add_argument("--scenes",action="store_true")
+
     p_sub = sub.add_parser("submit", help="Persist structured Antigravity AI review back into slavik.db")
     p_sub.add_argument("--file", required=True, help="Path to JSON payload, or '-' to read from stdin")
 
@@ -58,6 +69,19 @@ async def _main() -> int:
     db = Database(db_path)
     await db.connect()
     try:
+        if args.cmd == "export":
+            from slavik_bot.scenes import page,scene
+            cursor,through=args.after,args.through
+            while True:
+                batch=await page(db,chat_id=args.chat_id,after=cursor,through=through,version=args.version,
+                                 category=args.category,since=args.since,until=args.until,pending=not args.all)
+                for turn in batch["turns"]:
+                    item=await scene(db,"#"+str(turn["id"])) if args.scenes else turn
+                    print(json.dumps(item,ensure_ascii=False))
+                cursor,through=batch["next_after"],batch["through"]
+                if cursor is None:
+                    return 0
+
         if args.cmd == "status":
             st = await db.get_ai_reviewer_status(chat_id=args.chat_id)
             print(json.dumps(st, ensure_ascii=False, indent=2))
@@ -87,10 +111,11 @@ async def _main() -> int:
                 chat_id=cid,
                 reviewer=str(payload.get("reviewer") or "antigravity"),
                 bot_version=str(payload.get("bot_version") or get_bot_version()),
-                from_trace_id=int(payload.get("from_trace_id") or st.get("watermark_trace_id") or 0),
-                to_trace_id=int(payload.get("to_trace_id") or st.get("latest_trace_id") or 0),
-                turns_reviewed=int(payload.get("turns_reviewed") or st.get("unreviewed_turns") or 0),
-                anomalies_reviewed=int(payload.get("anomalies_reviewed") or st.get("unreviewed_anomalies") or 0),
+                reviewed_ids=payload.get("reviewed_ids") or [],
+                from_trace_id=int(payload.get("from_trace_id") or 0),
+                to_trace_id=int(payload.get("to_trace_id") or 0),
+                turns_reviewed=int(payload.get("turns_reviewed") or 0),
+                anomalies_reviewed=int(payload.get("anomalies_reviewed") or 0),
                 overall_score=float(payload["overall_score"]),
                 auto_index_at_review=(
                     float(payload["auto_index_at_review"])

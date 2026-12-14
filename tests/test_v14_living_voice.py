@@ -39,7 +39,7 @@ def test_character_is_the_8_december_text():
     for gone in ("Yes, and", "Острый живой флирт", "пикантн", "Ориентиры твоего живого голоса"):
         assert gone not in SLAVIK_DEEP_PROMPT and gone not in DEFAULT_STYLE_COACH_PROMPT, gone
     for tool in ("[gif: id/запрос]", "click_bot_button", "toster_archive(action='mashup')", "video_director"):
-        assert tool in SLAVIK_DEEP_PROMPT, tool
+        assert tool in build_static_system_prompt(DEFAULT_PERSONAS[0], {}, []), tool
     p = next(x for x in DEFAULT_PERSONAS if x["id"] == "slavik")
     stickers = [{"doc_id": i, "alt_emoji": "🔥", "pack_short": f"p{i}", "description": "x" * 90} for i in range(1, 13)]
     for nsfw in (0, 1):

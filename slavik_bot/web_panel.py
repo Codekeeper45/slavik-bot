@@ -20,10 +20,16 @@ from .quotas import DEFAULT_TIER_SPECS, TIER_SPECS, today_str
 from .style_coach import (
     DEFAULT_CONTEXT_AI_CONDITION,
     DEFAULT_STYLE_COACH_INTENSITY,
+    DEFAULT_STYLE_COACH_MODE,
     DEFAULT_STYLE_COACH_MODEL,
     DEFAULT_STYLE_COACH_PROMPT,
+    DEFAULT_STYLE_CONSULT_MODEL,
     VALID_STYLE_COACH_INTENSITIES,
+    VALID_STYLE_COACH_MODES,
 )
+from .tool_domains import browser as browser_mod
+from .tool_domains.browser_agent import DEFAULT_BROWSER_AGENT_MODEL
+from .video_director import DEFAULT_VIDEO_DIRECTOR_EFFORT
 from .telemetry import get_telemetry
 from .tg_client import SlavikUserbot
 
@@ -346,6 +352,12 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "owner_username": settings.owner_username,
             "stats": st,
             "art_jobs": bot.art.list_jobs(limit=20),
+            "browser_agent_jobs": (
+                bot.browser_agent.list_all_jobs(limit=15)
+                if getattr(bot, "browser_agent", None) is not None and hasattr(bot.browser_agent, "list_all_jobs")
+                else []
+            ),
+            "browser_available": browser_mod.available(),
             "sandbox_sessions": bot.sandbox.list_sessions(),
             "daily_life": (
                 bot.living.get_cached_daily_life()
@@ -354,10 +366,17 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             ),
             "agenda": await db.list_agenda(limit=15),
             "settings": {k: v for k, v in (await db.get_all_settings()).items() if k not in SECRET_SETTINGS},
+            "default_chat_model": getattr(settings, "default_chat_model", "gpt-6.1-terra"),
+            "default_aux_model": getattr(settings, "default_aux_model", "gpt-6.1-terra"),
+            "default_video_model": getattr(settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free"),
+            "default_video_director_effort": DEFAULT_VIDEO_DIRECTOR_EFFORT,
             "default_context_ai_condition": DEFAULT_CONTEXT_AI_CONDITION,
             "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
             "default_style_coach_model": DEFAULT_STYLE_COACH_MODEL,
+            "default_style_consult_model": DEFAULT_STYLE_CONSULT_MODEL,
             "default_style_coach_intensity": DEFAULT_STYLE_COACH_INTENSITY,
+            "default_style_coach_mode": DEFAULT_STYLE_COACH_MODE,
+            "default_browser_agent_model": DEFAULT_BROWSER_AGENT_MODEL,
             "default_video_director_model": getattr(settings, "default_video_director_model", "gpt-6.2-sol"),
             "custom_llm": {
                 "base_url": getattr(llm, "custom_base_url", ""),
@@ -403,6 +422,19 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             },
             "kimo_mcp": {
                 "available": bool(__import__("slavik_bot.kimo_mcp", fromlist=["get_kimo_manager"]).get_kimo_manager().available),
+            },
+            "browser": {
+                "available": browser_mod.available(),
+                "agent_model": await db.get_setting("browser_agent_model", DEFAULT_BROWSER_AGENT_MODEL),
+                "active_jobs": sum(
+                    1
+                    for j in (
+                        bot.browser_agent.list_all_jobs(limit=20)
+                        if getattr(bot, "browser_agent", None) is not None and hasattr(bot.browser_agent, "list_all_jobs")
+                        else []
+                    )
+                    if j.get("status") == "running"
+                ),
             },
             "tts_status": {
                 "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
@@ -510,13 +542,24 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
-            "chat_model", "aux_model", "vision_model", "video_model", "video_director_model", "video_director_effort", "dream_model", "image_model",
+            "chat_model", "aux_model", "vision_model", "video_model", "video_director_model", "video_director_effort",
+            "dream_model", "afterthought_model", "domain_study_model", "image_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
-            "visual_qa_enabled", "history_keep_days", "toster_archive_chats",
-            # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)
-            "style_coach_enabled", "style_coach_model", "style_coach_intensity", "style_coach_prompt",
+            "visual_qa_enabled", "art_lessons_enabled", "art_concepts_enabled", "self_growth_enabled",
+            "history_keep_days", "toster_archive_chats",
+            # Hidden second-layer LLM style-director (GPT ↔ GLM duet) & autonomous browser subagent settings
+            "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model",
+            "style_post_tool_enabled", "style_coach_intensity", "style_coach_prompt", "browser_agent_model",
             # OpenAI-compatible provider: an empty key keeps the stored one, "-" clears it
             "custom_llm_base_url", "custom_llm_api_key", "custom_llm_models",
+        }
+        bool_keys = {
+            "visual_qa_enabled",
+            "art_lessons_enabled",
+            "art_concepts_enabled",
+            "self_growth_enabled",
+            "style_coach_enabled",
+            "style_post_tool_enabled",
         }
         for k, v in req.values.items():
             if k not in allowed:
@@ -526,8 +569,12 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 raise HTTPException(status_code=400, detail=f"Некорректный tts_provider: {sv}")
             if k == "reasoning_effort" and sv and sv.lower() not in ("auto", "none", "minimal", "low", "medium", "high"):
                 raise HTTPException(status_code=400, detail=f"Некорректный reasoning_effort: {sv}")
+            if k == "video_director_effort" and sv and sv.lower() not in ("none", "low", "medium", "high"):
+                raise HTTPException(status_code=400, detail=f"Некорректный video_director_effort: {sv}")
             if k == "style_coach_intensity" and sv and sv.lower() not in VALID_STYLE_COACH_INTENSITIES:
                 raise HTTPException(status_code=400, detail=f"Некорректный style_coach_intensity: {sv}")
+            if k == "style_coach_mode" and sv and sv.lower() not in VALID_STYLE_COACH_MODES:
+                raise HTTPException(status_code=400, detail=f"Некорректный style_coach_mode: {sv}")
             if k == "custom_llm_base_url":
                 v = sv.rstrip("/")
                 if v and not v.lower().startswith(("http://", "https://")):
@@ -543,8 +590,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                     v = str(max(1, min(60, int(float(sv or "7")))))
                 except ValueError:
                     raise HTTPException(status_code=400, detail=f"Некорректный history_keep_days: {sv}")
-            if k == "style_coach_enabled":
-                v = "1" if sv in ("1", "true", "yes", "on") else "0"
+            if k in bool_keys:
+                v = "1" if sv.lower() in ("1", "true", "yes", "on") else "0"
             elif k == "style_coach_prompt":
                 sv_clean = sv.strip()
                 v = "" if sv_clean == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_clean[:4000]

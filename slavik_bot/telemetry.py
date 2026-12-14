@@ -158,6 +158,8 @@ def _sanitize_obj(
                 break
             ks = str(k)
             kl = ks.lower()
+            if kl in ("reasoning_preview","reasoning_content","reasoning_details","thinking","reasoning"):
+                continue
             is_secret_key = (
                 any(sec in kl for sec in ("api_key", "secret", "password", "authorization", "access_token", "auth_token", "bearer_token", "panel_token"))
                 or kl == "token"
@@ -247,6 +249,10 @@ class SlavikTelemetry:
         eff_chat_id = int(chat_id or _CV_CHAT_ID.get() or 0)
         eff_user_id = int(user_id or _CV_USER_ID.get() or 0)
         eff_msg_id = int(msg_id or _CV_MSG_ID.get() or 0)
+        if eff_chat_id > 0:
+            state = None
+            data = {"job_id":data["job_id"]} if event_type in ("art_job_started","art_job_finished") and data else None
+            error = "error" if error else ""
         eff_max_str = max(200, min(5000, int(max_str or 1200)))
 
         rec: dict[str, Any] = {

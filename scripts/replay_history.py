@@ -36,7 +36,7 @@ def write(path, payload):
     tmp.replace(path)
 
 
-def init(settings, day, days, *, no_examples=False):
+def init(settings, day, days):
     from slavik_bot.shadow_bench.history import clean_seed, manifest
 
     start = dt.datetime.fromisoformat(day).replace(tzinfo=TZ).timestamp()
@@ -54,7 +54,7 @@ def init(settings, day, days, *, no_examples=False):
     with (SEED / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         ident = ROOT / "identity.json"
-        stamp = [3, no_examples, SOURCE.stat().st_mtime_ns, day, days, str(ROOT)]
+        stamp = [4, SOURCE.stat().st_mtime_ns, day, days, str(ROOT)]
         if ident.exists() and json.loads(ident.read_text()) != stamp:
             raise RuntimeError("new snapshot or dates require a new run directory")
         write(ident, stamp)
@@ -67,7 +67,7 @@ def init(settings, day, days, *, no_examples=False):
             shutil.copyfile(SOURCE, SEED / "new.db")
             with sqlite3.connect(SEED / "new.db") as db:
                 db.execute("pragma journal_mode=off")
-                clean_seed(db, start, no_examples=no_examples)
+                clean_seed(db, start)
             (SEED / "new.db").replace(SEED / "base.db")
             write(SEED / "stamp.json", stamp)
     print("snapshot", n, "cases", sum("case" in p for p in pairs), flush=True)
@@ -81,7 +81,7 @@ def network(settings, calls, voice=None):
             "gpt-6.1-terra",
             "gpt-6-luna",
         },
-        settings.opencode_go_base_url + "/chat/completions": {"glm-5.3-flash"},
+        settings.opencode_go_base_url + "/chat/completions": {"glm-5.3-flash", "glm-5.4"},
         EMBEDDINGS_BASE_URL + "/embeddings": {"gemini-embedding-2"},
         SYSTEMONE_BASE_URL + "/systemone": {"gemini-decision-1", "gpt-6-luna-decision"},
     }
@@ -104,11 +104,19 @@ def network(settings, calls, voice=None):
         if request.method != "POST" or model not in allowed.get(str(request.url), ()):
             calls.append([model[:60], "blocked"])
             raise PermissionError("route outside replay")
+        if voice is not None and model == "glm-5.3-flash":
+            from slavik_bot.style_coach import DEFAULT_STYLE_COACH_PROMPT
+            msgs = json.loads(request.content)["messages"]
+            if msgs[0]["content"].startswith(DEFAULT_STYLE_COACH_PROMPT):
+                voice["peak8_coach"] = True
+                voice["recent_own"] = "### НЕДАВНИЕ РЕПЛИКИ" in msgs[-1]["content"]
+                voice["liked"] = "### ЧТО ЗАШЛО" in msgs[-1]["content"]
         if voice is not None and model == "gpt-6.1-terra":
             data = json.loads(request.content)
-            if data.get("tools") and "voice_examples_sent" not in voice:
-                messages = json.dumps(data["messages"], ensure_ascii=False)
-                voice["voice_examples_sent"] = "### ТАК У ТЕБЯ УЖЕ ЗАХОДИЛО" in messages
+            if data.get("tools") and "peak8_persona" not in voice:
+                from slavik_bot.persona import SLAVIK_DEEP_PROMPT, SLAVIK_SELF_CORE
+                voice["peak8_persona"] = data["messages"][0]["content"].startswith(SLAVIK_DEEP_PROMPT.strip())
+                voice["peak8_core"] = any(SLAVIK_SELF_CORE in str(m.get("content")) for m in data["messages"])
         item = [model, "network"]
         calls.append(item)
         token = permit.set(True)
@@ -163,6 +171,21 @@ def set_clock(when):
             ):
                 mod.datetime = Date
     clock._replay = True
+
+
+def restore_reactions(db, chat_id, cutoff):
+    counts = {}
+    for mid, emoji, n in db.execute(
+        """SELECT msg_id,emoji,count(*) FROM message_reactions
+        WHERE chat_id=? AND ts>0 AND ts<? AND is_bot_self=0 GROUP BY msg_id,emoji""",
+        (chat_id, cutoff),
+    ):
+        counts.setdefault(mid, {})[emoji] = n
+    db.executemany(
+        "UPDATE messages SET reactions_json=? WHERE chat_id=? AND msg_id=?",
+        [(json.dumps({"counts": values}), chat_id, mid) for mid, values in counts.items()],
+    )
+    db.commit()
 
 
 def chain_case(pairs):
@@ -237,12 +260,8 @@ async def run(settings, args):
                 shutil.copyfile(SEED / "base.db", path)
                 with sqlite3.connect(path) as db:
                     cut_history(db, case)
-                    if args.profile:
-                        case["angle_only"] = args.profile == "angle"
-                        profile = "dec8_plus" if case["angle_only"] else args.profile
-                        db.execute("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES (?,?,?)",
-                                   (f"voice_profile_{case['chat_id']}", {"new":"v14", "dec8_plus":"new"}.get(profile, profile), case["origin_ts"]))
-                        db.commit()
+                    # The current aggregate is unsafe for replay. Only reactions already recorded then can count.
+                    restore_reactions(db, case["chat_id"], case["origin_ts"])
                 db.close()
                 set_clock(case["origin_ts"])
                 branch = types.SimpleNamespace(
@@ -276,9 +295,7 @@ async def run(settings, args):
                 # Success means the run produced a recorded decision. Never infer task quality from this.
                 failed = bool(
                     result["execution_error"]
-                    or (args.profile and result["records"] and (
-                        result["voice_trace"].get("profile") != profile
-                        or result["voice_trace"].get("director_ok") is False))
+                    or result["voice_trace"].get("director_ok") is False
                     or any(r["error"] for r in result["records"])
                     or not (result["records"] or result["gate_decisions"] and not any(result["gate_decisions"]))
                     or not any(s == 200 for _, s in calls)
@@ -312,11 +329,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", required=True)
     ap.add_argument("--init", action="store_true")
-    ap.add_argument("--no-examples", action="store_true")
     ap.add_argument("--start", default="2026-12-10")
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--ids", nargs="+", type=int)
-    ap.add_argument("--profile", choices=("new","dec8","dec8_plus","angle"))
     ap.add_argument("--chain", action="store_true")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
@@ -343,8 +358,6 @@ if __name__ == "__main__":
         web_panel_token="",
         cliproxy_management_password="",
     )
-    if args.profile:
-        OUT = ROOT / args.profile
     OUT.mkdir(exist_ok=True)
     if args.chain:
         if not args.ids:
@@ -354,7 +367,7 @@ if __name__ == "__main__":
     (OUT / "retry").mkdir(exist_ok=True)
     logging.disable(logging.WARNING)
     if args.init:
-        init(settings, args.start, args.days, no_examples=args.no_examples)
+        init(settings, args.start, args.days)
     else:
         args.calls = []
         args.voice = {}

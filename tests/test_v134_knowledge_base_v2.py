@@ -261,7 +261,7 @@ async def test_active_curiosity_learns_external_term_with_honest_provenance(tmp_
     cid = -1001000001467
     now = time.time()
     try:
-        await db.upsert_chat(cid, title="Чат F | Comms")
+        await db.upsert_chat(cid, title="ChatF | Comms")
         await db.update_chat(cid, enabled=1)
         for i, txt in enumerate([
             "Кто пробовал новый компилятор Zig 0.15 под локальный инференс?",

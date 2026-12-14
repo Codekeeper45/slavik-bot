@@ -1,10 +1,12 @@
 ---
 type: "Механизм"
-title: "Инструменты, видео-режиссёр (GPT 6.2 Sol), Docker-песочница и навыки"
-description: "Уровень 3: арсенал из 54 глобальных инструментов + чат-скоуп toster_archive (с умной маршрутизацией и 1-листовым авто-QA спикеров в mashup), конвейер архивных мешапов v12.0 (live_video_clip для TTS, кэш bad_speakers.json, быстрые правки через mashup_manifest.json + load_mashup_clips, RMS+F0 матчинг в word_splice, beat_zoom в build_song_mashup), субагент video_director на GPT 6.2 Sol, внешний Rust Kimo MCP v26.11.1, StreamMoments и SandboxWarmPool."
+title: "Инструменты, браузер-субагент, видео-режиссёр, Docker-песочница и навыки"
+description: "Уровень 3: 54 базовых инструмента + динамические Camofox browser и автономный DeepSeek browser_agent (sync/background), бесплатный веб-поиск без ключей (Exa/Parallel/Keenable/DDGS), видео-режиссёр GPT 6.2 Sol, Kimo MCP, StreamMoments и SandboxWarmPool."
 tags:
   - tools
   - tool-domains
+  - browser-agent
+  - free-web-search
   - video-director
   - primitives
   - chat-info
@@ -17,12 +19,16 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
+  - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
+    resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-f15d02602bb91f630e852bf9
     resource: repo://slavik_bot/archive_clips.py
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
     resource: repo://slavik_bot/clocktower/__init__.py
+  - id: openwiki-source-b74b16f15cd5db7aad79119a
+    resource: repo://slavik_bot/free_web_search.py
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
   - id: openwiki-source-11289b3517743bf323983e9d
@@ -35,6 +41,8 @@ sources:
     resource: repo://slavik_bot/pinterest.py
   - id: openwiki-source-4ad56e07784d2492a9d306df
     resource: repo://slavik_bot/sandbox_audio_mashup.py
+  - id: openwiki-source-842df21d65f0cb917a36cc49
+    resource: repo://slavik_bot/sandbox_project.py
   - id: openwiki-source-8372b41612c87ae7b7b48d22
     resource: repo://slavik_bot/sandbox_repl.py
   - id: openwiki-source-6079c2f5eedcf5ab8eef56ee
@@ -55,8 +63,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/archive_find.py
   - id: openwiki-source-89318d78ddc685cc8a521d01
     resource: repo://slavik_bot/tool_domains/archive_mashup.py
-  - id: openwiki-source-df37e768100836f89312588f
-    resource: repo://slavik_bot/tool_domains/batch_helpers.py
+  - id: openwiki-source-5fa9b8c44980ea511d4da98f
+    resource: repo://slavik_bot/tool_domains/browser_agent.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
     resource: repo://slavik_bot/tool_domains/chat_history_digest.py
   - id: openwiki-source-c685f0d87c0d861ff3e94aec
@@ -77,12 +85,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-da826c48c486675b27848930
     resource: repo://slavik_bot/tool_domains/toster_archive.py
-  - id: openwiki-source-91dfd3ab435dca4d3713e40c
-    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-4d15b67b693d1461968c638a
     resource: repo://slavik_bot/tool_domains/web_suite.py
-  - id: openwiki-source-d2fee580b7705edc07a28094
-    resource: repo://slavik_bot/tools.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
@@ -93,7 +97,11 @@ sources:
     resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-b0a58ea0de3a85502a963947
     resource: repo://slavik_bot/word_splice.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
+    resource: repo://tests/test_duet_glm_art_browser_agent.py
+  - id: openwiki-source-7158a33e244f76e08b2906b5
+    resource: repo://tests/test_free_web_search.py
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -102,16 +110,38 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 
 ---
 
+## Поручения и проверка результата в v16
+
+У `analysis_job` есть amend, add_source и compare. До начала отправки можно изменить инструкцию для отчёта, передать номер сообщения текущего чата или сравнить с готовой работой того же автора. Изменение критерия с reclassify требует новой классификации. Очередь может обрабатывать две страницы одновременно. Переход к отправке выполняется по актуальной версии записи.
+
+В Python-песочнице `check_project` разбирает файлы и ZIP. Проверка синтаксиса и список импортов не подтверждают запуск. Для проверки запуска или тестов передают команды явно. `live_quote` получает котировки XPT, XPD, XAU и XAG с отметкой времени. Состояния инструментов видны в [телеметрии](./observability-exams-and-ai-reviewer.md).
+
+## 0. Бесплатный веб-поиск без ключей и автономный DeepSeek `browser_agent`
+
+1. **Кольцо бесплатного веб-поиска (`slavik_bot/free_web_search.py`, `tool_domains/web_suite.py`):**
+   - Заменило платный Tavily: `free_web_search()` и `free_web_extract()` выполняют ротацию по бесплатным бэкендам без API-ключей (**Exa**, **Parallel**, **Keenable** + изолированный **DDGS**), используя SSRF-защиту `safe_get` / `assert_public_url`.
+   - Работает для `web_search`, `web_extract`, `web_research` и дневных тем `LivingEngine`.
+2. **Camofox `browser` v2 (`slavik_bot/tool_domains/browser.py`, `browser_files.py`, `deploy/browser/actions.mjs`):**
+   - Быстрые DOM-примитивы (`read`, `find`, `links`, `scroll_to`, `wait_text`, `batch` до 8 шагов за 1 вызов, `screenshot` с `crop`, `vision`, `download`, `play`) поверх локального контейнера `slavik-browser:1.13.0-4` (`127.0.0.1:9381`).
+   - При сбое `snapshot` срабатывает `_dom_fallback()`, а при `click` по тексту с `href_only` — автоматическое восстановление навигации.
+3. **Автономный браузер-субагент `browser_agent` (`slavik_bot/tool_domains/browser_agent.py`):**
+   - Подключается динамически рядом с `browser.TOOL_SCHEMA` (0 символов к базовому бюджету `TOOL_SCHEMAS`), модель по умолчанию — **`opencode-go/deepseek-v4.1-flash`** (настраивается через `browser_agent_model` в веб-панели).
+   - Поддерживает `mode="sync"` (до 55 с / 12 шагов) и `mode="background"` (до 175 с / 20 шагов, лимит 2 активные задачи на чат, `action="status"` и `action="cancel"`).
+   - Безопасность и изоляция: внутри субагента `send` принудительно выставляется в `False`, все данные страниц оборачиваются в `wrap_untrusted`, закрытие чужих вкладок вне `opened_tabs` заблокировано, а все открытые субагентом вкладки (`open` и `screenshot(url=...)`) автоматически закрываются в `finally`.
+   - По завершении фоновой задачи `BrowserAgentManager._deliver_completion()` синтезирует живой ответ в голосе Славика (GPT + пост-туловый `GLM 5.3 Flash`) и доставляет результат (включая скриншот-артефакт при `want_screenshot=True`) в исходный `chat_id` / `thread_id` / `reply_to`.
+
 ## 1. Модульная архитектура `ToolExecutor` (`tools.py`, `tool_domains/*`, видео-режиссёр и Kimo MCP)
 
 Все ключевые модули инструментов и студии удерживаются строго ниже порога `2 000` строк:
 
 | Модуль | Строк | Ответственность |
 |---|---:|---|
-| `slavik_bot/tools.py` | 1 750 | Фасад `ToolExecutor`, `ToolContext`, `_do_chat_members`, `_do_react`, `_do_be_quieter`, реэкспорты |
-| `tool_domains/schemas.py` | 1 041 | Байт-стабильные OpenAI-схемы всех **54 глобальных инструментов** (включая `video_director`, `31 088` симв. < лимита `31 100`) |
-| `slavik_bot/video_director.py` | 505 | Выделенный субагент-режиссёр видеомонтажа **`video_director`** на базе **`gpt-6.2-sol`** (`reasoning_effort="medium"`, до 18 раундов, `420s` внутренний бюджет с `60s` резервом и `100s` nudge к рендеру / `600s` внешний бюджет в `tg_client.py`): авто-инъекция `skills/video_studio.md` + 20 верифицированных голосов ТостерСкрипт, проверка таблички говорящего (`inspect_video` + `mark_bad_archive_clip`), быстрые ~15с правки через `load_mashup_clips()`, приоритет реальных имён из архива, запрет дисклеймеров и точный трекинг доставки |
-| `tool_domains/video_inspect.py` | 133 | `VideoInspectMixin`: `_do_inspect_video()` — просмотр видео/кружков/GIF/URL/`/workspace` через `llm.video_describe()` (`stealth/tinsel-alpha` + параллельный STT с таймкодами `[MM:SS]`) |
+| `slavik_bot/tools.py` | 1 886 | Фасад `ToolExecutor`, `ToolContext` (вкл. `browser_agent`), `_do_chat_members`, `_do_react`, `_do_be_quieter`, реэкспорты |
+| `tool_domains/schemas.py` | ~1 050 | Байт-стабильные OpenAI-схемы всех **54 базовых инструментов** (`30 995` симв. < лимита `31 100`; `browser` и `browser_agent` добавляются динамически) |
+| `slavik_bot/video_director.py` | ~520 | Выделенный субагент-режиссёр видеомонтажа **`video_director`** на базе **`gpt-6.2-sol`** (`video_director_effort="medium"`, до 18 раундов, `420s` внутренний / `600s` внешний бюджет): авто-инъекция `skills/video_studio.md` + 20 верифицированных голосов ТостерСкрипт, проверка таблички говорящего (`inspect_video` + `mark_bad_archive_clip`), быстрые ~15с правки через `load_mashup_clips()`, запрет дисклеймеров и точный трекинг доставки |
+| `tool_domains/video_inspect.py` | ~140 | `VideoInspectMixin`: `_do_inspect_video()` — просмотр видео/кружков/GIF/URL/`/workspace` через `llm.video_describe()` (`openrouter/meta/muse-ember-1.1:free` + параллельный STT с таймкодами `[MM:SS]`) |
+| `tool_domains/browser.py` + `browser_agent.py` + `browser_files.py` | ~1 460 | Изолированный Camofox `browser` v2 (`read`/`find`/`links`/`batch`/`crop`/`play`), автономный DeepSeek субагент `browser_agent` (sync + background + автозакрытие вкладок) и actor-scoped пул файлов `browser_files` (до 25 МБ, TTL 30 мин) |
+| `slavik_bot/free_web_search.py` | 667 | Бесплатный веб-поиск и извлечение контента без API-ключей (Exa / Parallel / Keenable / DDGS) с SSRF-защитой |
 | `slavik_bot/video_studio.py` | 1 135 | Хостовый движок видео- и музыкальной студии: `download_external_media()`, `search_music_tracks()` / `download_audio_track()`, `find_youtube_timecode_windows()`, `preflight_verify_media()`, мультиформатный `prepare_telegram_video()`, 4-уровневый `MediaLifecycleManager` |
 | `slavik_bot/kimo_mcp.py` | 463 | Внешний хостовый headless MCP JSON-RPC 2.0 stdio-мост к Rust-видеоредактору **`kimo-mcp v26.11.1`** (`~/.local/bin/kimo-mcp`, 550+ команд, 14 доменов): изоляция путей `/workspace` (`sanitize_kimo_args`), маскирование хостовых путей, `KIMO_SPECTATOR=off`, `KIMO_MEM_MB=1024`, авто-сохранение Engine Eyes PNG, LRU-пул (макс. 2 сессии, TTL 20 мин) |
 | `slavik_bot/sandbox_video_helpers.py` | 1 672 | `SandboxVideoHelpersMixin` + `TavilySandboxClient` (монтируется `:ro`): RPC видео-студии, музыки, Kimo, `fetch_archive_words`, `trim_to_words`, `fetch_synced_lyrics`, `detect_beats()`, динамичный 30fps `make_edit_clip()`, `build_beat_edit()`, динамический поиск шрифтов `matplotlib` с `@lru_cache` |

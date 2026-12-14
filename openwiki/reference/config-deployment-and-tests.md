@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Конфигурация, деплой и тестовая база"
-description: "Уровень 4: переменные окружения Settings (вкл. CLIPROXY_MANAGEMENT_PASSWORD, OPENROUTER_API_KEY, DEFAULT_VIDEO_MODEL/DIRECTOR, FISH_AUDIO_MODEL=s3-pro-free, TOSTER_ARCHIVE_DB/CHATS), карта директорий v12.0 (54 тула + toster_archive, 252 кейса Shadow Bench, 71 тестовый файл, 457+ тестов), Конституция AGENTS.md, Docker-слои, CLI-скрипты (вкл. restart_guard.py и mashup_bench.py) и словарь терминов."
+description: "Уровень 4: переменные окружения Settings (вкл. custom OpenAI-совместимый провайдер, OpenCode Go, OpenRouter meta/muse-ember-1.1:free, CliProxy, Fish Audio s3-pro-free, опциональный Camofox deploy/browser/), карта директорий (100 тестовых файлов, 258 кейсов Shadow Bench), Конституция AGENTS.md, Docker-слои, CLI-скрипты и словарь терминов."
 tags:
   - reference
   - config
@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-08T09:51:05.742Z
+    at: 2026-12-14T12:52:29.429Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -41,6 +41,8 @@ sources:
     resource: repo://slavik_bot/shadow_bench/suite.py
   - id: openwiki-source-df076c588ed1528ddb543772
     resource: repo://tests/test_audit_fixes.py
+  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
+    resource: repo://tests/test_duet_glm_art_browser_agent.py
   - id: openwiki-source-ae35fbdae414f2af7a5fbb0b
     resource: repo://tests/test_v103_review_hardening.py
   - id: openwiki-source-feb0baee38447227b08bba6c
@@ -55,7 +57,7 @@ sources:
     resource: repo://tests/test_v90_root_cause_upgrades.py
   - id: openwiki-source-79178aca217342780a390a85
     resource: repo://tests/test_v93_shadow_bench.py
-generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
+generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
@@ -81,8 +83,9 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 | `OWNER_USERNAME` | `owner_username` | `"owner"` | Юзернейм владельца |
 | `BOT_NAME` | `bot_name` | `"Славик"` | Базовое отображаемое имя |
 | `OPENCODE_GO_BASE_URL` | `opencode_go_base_url` | `"https://opencode.ai/zen/go/v1"` | Базовый URL OpenCode Go |
-| `OPENCODE_GO_API_KEY` | `opencode_go_api_key` | `""` | Ключ OpenCode Go (чат, Decision-1, эмбеддинги; секрет) |
-| `OPENROUTER_BASE_URL` / `OPENROUTER_API_KEY` | `openrouter_base_url`, `openrouter_api_key` | `"https://openrouter.ai/api/v1"` / `""` | OpenRouter для нативного видео-зрения (`stealth/tinsel-alpha`) и пословного STT (`word_times` / `hear_clip`; секрет) |
+| `OPENCODE_GO_API_KEY` | `opencode_go_api_key` | `""` | Ключ OpenCode Go (`glm-5.3-flash`, `glm-5.4`, `deepseek-v4.1-flash`, `gemini-decision-1`, `gemini-embedding-2`; секрет) |
+| `OPENROUTER_BASE_URL` / `OPENROUTER_API_KEY` | `openrouter_base_url`, `openrouter_api_key` | `"https://openrouter.ai/api/v1"` / `""` | OpenRouter для видео-зрения (`meta/muse-ember-1.1:free`), `scaledown/classify-1` и STT (`word_times`; секрет) |
+| `CUSTOM_LLM_BASE_URL` / `CUSTOM_LLM_API_KEY` / `CUSTOM_LLM_MODELS` | `custom_llm_*` | `""` | Произвольный OpenAI-совместимый провайдер (`custom/<имя>`), также редактируется в панели (секрет ключа скрыт через `SECRET_SETTINGS`) |
 | `CLIPROXY_BASE_URL` | `cliproxy_base_url` | `"http://127.0.0.1:8317/v1"` | Локальный CliProxy для GPT/Gemini/Image/Grok |
 | `CLIPROXY_API_KEY` | `cliproxy_api_key` | `""` | Ключ локального CliProxy (секрет) |
 | `CLIPROXY_MANAGEMENT_PASSWORD` | `cliproxy_management_password` | `""` | Опциональный пароль CliProxy Management API для виджета квот аккаунтов (`/api/v2/providers/health`; также можно сохранить в SQLite из панели; секрет) |
@@ -90,16 +93,18 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 | `TOSTER_ARCHIVE_DB` | `toster_archive_db` | `"/home/slavik/projects/toster-archive/data/toster.db"` | Путь к read-only SQLite-базе внешнего сервиса `toster-archive` |
 | `TOSTER_ARCHIVE_CHATS` | `toster_archive_chats` | `"-1001000001504,-1001000001410,-1001000001573"` | Список `chat_id` (плюс ЛС с Owner), где предлагается чат-скоуп инструмент `toster_archive` |
 | `FISH_AUDIO_MODEL` | `fish_audio_model` | `"s3-pro-free"` | Модель синтеза Fish Audio (48 kHz Opus, 20 верифицированных голосов каста ТостерСкрипт) |
-| `DEFAULT_VIDEO_MODEL` / `DEFAULT_VIDEO_DIRECTOR_MODEL` | `default_video_model`, `default_video_director_model` | `"openrouter/stealth/tinsel-alpha"` / `"gpt-6.2-sol"` | Модели видео-зрения и субагента-режиссёра монтажа `video_director` |
+| `DEFAULT_VIDEO_MODEL` / `DEFAULT_VIDEO_DIRECTOR_MODEL` | `default_video_model`, `default_video_director_model` | `"openrouter/meta/muse-ember-1.1:free"` / `"gpt-6.2-sol"` | Модели видео-зрения и субагента-режиссёра монтажа `video_director` |
 | `GOOGLE_GENAI_API_KEYS` / `GOOGLE_GENAI_API_KEY` | `google_genai_api_keys` | `()` | Список ключей Google GenAI через запятую для ротации Gemini TTS/STT (секрет) |
 | `GEMINI_TTS_MODEL` | `gemini_tts_model` | `"gemini-3.8-flash-tts"` | Первичная модель Gemini TTS |
-| `TAVILY_API_KEY` | `tavily_api_key` | `""` | Ключ веб-поиска и новостей Tavily (секрет) |
+| `TAVILY_API_KEY` *(legacy / опционально)* | `tavily_api_key` | `""` | Устаревшая опция; штатный веб-поиск работает без ключей через `free_web_search.py` (Exa / Parallel / Keenable / DDGS) |
+| `SLAVIK_BROWSER_URL` *(в `browser.py`)* | — | `"http://127.0.0.1:9381"` | Адрес изолированного контейнера Camofox (`deploy/browser/install.sh`) для `browser` и `browser_agent` |
 | `WEB_HOST` / `WEB_PORT` | `web_host`, `web_port` | `127.0.0.1` / `8790` | Адрес Tailscale и порт Slavik Control Panel |
 | `WEB_PANEL_TOKEN` | `web_panel_token` | `""` | Мастер-токен входа в веб-панель (секрет) |
 | `SLAVIK_VERSION` *(в `telemetry.py`)* | — | короткий `git rev-parse --short HEAD` | Штамп версии в трейсах, снапшотах и экзаменах |
 
-### Ключевые встроенные константы `Settings` (`config.py:60-78`)
-- **Модели по умолчанию:** чат и aux — `opencode-go/deepseek-v4.1-flash`, STT — `gemini-3.8-flash`, видео-зрение — `openrouter/stealth/tinsel-alpha`, режиссёр монтажа — `gpt-6.2-sol`, арт — `gpt-image-2.6`, TTS — `fish` (`s3-pro-free`, `6ada82e315e648b6a30a2e2210844cbf`, «Дерзкий Парень»), `default_reasoning_effort = "low"`.
+### Ключевые встроенные константы `Settings` (`config.py:65-84`)
+- **Модели по умолчанию:** чат и aux — `opencode-go/deepseek-v4.1-flash` (в проде override на `gpt-6.1-terra`), STT — `gemini-3.8-flash`, видео-зрение — `openrouter/meta/muse-ember-1.1:free`, режиссёр монтажа — `gpt-6.2-sol`, арт — `gpt-image-2.6`, TTS — `fish` (`s3-pro-free`), `default_reasoning_effort = "low"`.
+- **Дефолты дуэта и браузер-субагента (в `style_coach.py` и `browser_agent.py`):** стиль вход/выход `opencode-go/glm-5.3-flash`, советник `style_consult` — `opencode-go/glm-5.4`, браузер-субагент `browser_agent` — `opencode-go/deepseek-v4.1-flash`.
 - **Антибан и буферы:** `global_max_msgs_per_min = 14`, `min_cross_chat_gap_sec = 1.5`, `max_burst_messages = 3`, `live_context_char_budget = 28000`, `max_stored_msgs_per_chat = 25000`.
 - **Локальные пути:** `session_path = data/slavik`, `db_path = data/slavik.db`, `cache_dir = data/cache`.
 
@@ -110,11 +115,12 @@ generated: { by: "antigravity", at: "2026-12-08T09:51:05.742Z" }
 | Директория / файл | Назначение |
 | :--- | :--- |
 | `slavik_bot/` | Основной пакет Python: точка входа (`main.py`), клиент Telegram (`tg_client.py`, `context_enrichment.py`, `history_sync.py`), LLM/голос/стиль (`llm.py`, `providers_health.py`, `style_coach.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`), Память 3.0 (`memory_engine/`, `memory.py`, `vector_memory.py`, `living_engine.py`), 54 инструмента + `toster_archive` и видео-студия (`tools.py`, `tool_domains/*`, `video_director.py`, `video_studio.py`, `archive_clips.py`, `word_splice.py`, `sandbox_audio_mashup.py`, `sandbox_video_helpers.py`, `kimo_mcp.py`, `stream_moments.py`, `sandbox_repl.py`, `sandbox_worker.py`, `skills_forge.py`, `games.py`, `clocktower/*`), визуал (`ref_engine.py`, `art_pipeline.py`, `album_batch.py`, `media_gate.py`, `sticker_pack.py`), квоты и доставка (`quotas.py`, `burst_sender.py`, `media_outbox.py`, `prompt_assembler.py`, `harness.py`), наблюдаемость и полигоны (`telemetry.py`, `pricing.py`, `telemetry_analytics.py`, `evolution_scoring.py`, `benchmark_suite.py`, `omni_polygon.py`, `shadow_bench/*`, `diagnostics.py`), веб-панель (`web_panel.py`, `web_ui.html`, `panel/routers/*`, `static/panel/*`). |
-| `benchmarks/cases/` | Расширяемый JSON-каталог **252 кейсов** Shadow Bench (`tier_a_regressions.json`: 16 + `review_regressions_2026_12.json`: 62 = 78 Tier A, `tier_b_transfer.json`: 10, `tier_c_frontier.json`: 28, `implicit_tools.json`: 43, `toster_archive_exam.json`: 14 + `mashup_exam.json`: 5 = 19 Tier E, `field_trials_golden.json`: 58, `omni_gauntlet_v2.json`: 16 · 100% покрытие всех **54** глобальных тулов + `toster_archive`). |
+| `benchmarks/cases/` | Приватный JSON-каталог **258 кейсов** Shadow Bench (`A:78, B:10, C:28, D:43, E:19, F:58, G:16, K:6` · 100% покрытие всех **54** базовых тулов + `toster_archive`); исключён из публичного GitHub-репозитория, тесты корректно пропускаются через `@requires_catalog` при его отсутствии. |
+| `deploy/browser/` | Dockerfile, `actions.mjs`, `start.sh` и `install.sh` для изолированного контейнера Camofox (`slavik-browser:1.13.0-4`, порт `127.0.0.1:9381`). |
 | `skills/` | Markdown-рецепты (включая `video_studio.md`, `clocktower_snv.md`, `stream_moments.md`, `art_and_references.md`); монтируется в Docker-песочницу как `/skills:ro` и читается напрямую через `read_skill`. |
 | `sandbox_image/` | 3 Dockerfile для многослойного образа `slavik-sandbox:v5` + единый скрипт сборки `scripts/build_sandbox.sh`. |
-| `scripts/` | Активные утилиты оператора (`restart_guard.py`, `mashup_bench.py`, `auth_telegram.py`, `run_slavik_exam.py`, `run_shadow_bench.py`, `run_omni_polygon.py`, `ai_review_cli.py`, `analyze_behavior.py`, `dream_dryrun.py`, `build_sandbox.sh`) + `scripts/archive/`. |
-| `tests/` | **71 тестовый файл `test_*.py`** (`457+` офлайн-тестов), включая `test_v108–v109` (чат-игры/Clocktower/панель), `test_v114–v115` (видео- и музыкальная студия), `test_v118–v119` (архивные мешапы, `media_outbox`, graceful stop) и **`test_v120_upgrades.py`** (живые видеофоны TTS, `mashup_manifest.json` + `load_mashup_clips`, кэш `bad_speakers.json`, RMS+F0 матчинг `word_splice`, `beat_zoom` в `build_song_mashup`, авто-QA спикеров в `archive_mashup`, `/api/v2/providers/health` + маскировка секретов, фикс `restart_guard.py`). |
+| `scripts/` | Активные утилиты оператора (`restart_guard.py`, `voice_exam.py`, `art_exam.py`, `mashup_bench.py`, `auth_telegram.py`, `run_slavik_exam.py`, `run_shadow_bench.py`, `run_omni_polygon.py`, `ai_review_cli.py`, `analyze_behavior.py`, `dream_dryrun.py`, `build_sandbox.sh`) + `scripts/archive/`. |
+| `tests/` | **100 тестовых файлов `test_*.py`** (700+ офлайн-тестов), включая `test_audit_fixes.py`, `test_peak8.py`, `test_browser.py`, `test_free_web_search.py`, `test_dec14_mega_upgrade.py` и **`test_duet_glm_art_browser_agent.py`** (дуэт GPT ↔ GLM, style/hand lock и хиральность кистей, `browser_agent` sync/background/tab guards, гейт/батчинг `gemini-embedding-2` и 100% паритет всех 32 настроек веб-панели). |
 | `PRODUCT.md`, `DESIGN.md` | Спецификация продукта и дизайн-система **Slavik Minimalist Control Surface** (Light Paper / Dark Graphite). |
 | `openwiki/`, `AGENTS.md`, `.openwikiignore` | Живая база знаний OpenWiki и расширенная **Конституция разработки Slavik Bot** (`AGENTS.md#L18-L41`: Славик как свободный обучаемый агент, запрет хардкода/костылей/искусственных ограничений, 4 рычага улучшений, речевая ДНК и 6 регистров, 10 статей + 6 правил операционного регламента + правила OpenWiki). |
 | `data/` *(не в git)* | Runtime-данные: `slavik.db`, сессия Telethon, `data/logs/slavik_events.jsonl*`, `data/media_vault/`, `data/daily_life/`, `data/sandbox/`. |
@@ -155,7 +161,7 @@ flowchart LR
 
 ## Тестовая база и жёсткие архитектурные контракты (`tests/`)
 
-В `tests/` собран **71 файл `test_*.py`** (`457+` тестов), покрывающий эволюцию бота от v2 до v12.0: математику Памяти 3.0 (`test_v55_memory3_math.py`, `test_v60_*`), Панель v2 (`test_v55_panel_v2.py`), RefEngine 2.0 (`test_v55_ref_engine2.py`, `test_v83_art_ref_precision.py`), песочницу (`test_v51_harness_sandbox.py`, `test_v79_*`), Fish Audio (`test_v81_*`), наблюдаемость (`test_v87_*`, `test_v88_*`), P1-харднинг (`test_v89_openwiki_p1_fixes.py`), v9.0–v10.9 (`test_v90_*`, `test_v93_shadow_bench.py`, `test_v103_*`, `test_v107_*`, `test_v108–v109_*`), видео-студию (`test_v114–v115_*`), архивные мешапы (`test_v118–v119_*`) и `test_v120_upgrades.py`.
+В `tests/` собрано **100 файлов `test_*.py`** (700+ тестов), покрывающих все подсистемы бота: Память 3.0, Панель v2, RefEngine 2.0, песочницу, Fish Audio, наблюдаемость, видео-студию, архивные мешапы, Camofox `browser` (`test_browser.py`), бесплатный веб-поиск (`test_free_web_search.py`), арт-пайплайн (`test_dec14_mega_upgrade.py`, `test_v1520_art_director.py`), голос (`test_peak8.py`) и дуэт `GPT ↔ GLM` + `browser_agent` + паритет панели (`test_duet_glm_art_browser_agent.py`).
 
 ### Особые тесты-стражи, о которых важно знать перед правками
 1. **`tests/test_audit_fixes.py::test_h1_static_ast_signatures` (`#L69-L145`):** парсит AST всех модулей `slavik_bot/*.py` и проверяет каждый вызов `self.<method>()` (с учётом MRO миксинов) и межмодульные вызовы по **20 атрибутам** (`db`, `llm`, `sender`, `art`, `quotas`, `memory`, `sandbox`, `living`, `commands`, `fish`, `settings`, `bot`, `media_gate`, `vec_mem`, `games`, `skills_forge`, `sticker_pack`, `diag`, `enrichment`, `stream_moments`).
@@ -186,7 +192,7 @@ flowchart LR
 | **Skills Forge** | Система черновиков `skill_drafts`, превращающая сложные успешные Python-решения в одобряемые владельцем рецепты `skills/*.md`. |
 | **Slavik Index, Runtime Index и Watermark** | Композитный индекс (`overall_index`, с v9.2 — `50/50` сплав рантайма и ИИ-Экзаменатора), чистый рантайм-балл 6 подсистем (`runtime_index`) и отметка `to_trace_id` последнего ревью ИИ-Экзаменатора (Antigravity). |
 | **Полигон AI Lab (`omni_polygon.py`)** | 24-кейсовый живой испытательный стенд (10 Tier A прямых исторических регрессий, 7 Tier B ловушек-аналогов, 7 Tier C новых сложных задач), который прогоняется в тестовом чате AI Lab и оценивается главным ИИ-Экзаменатором без штрафов за сарказм и характер. |
-| **Shadow Branch Benchmark и Матрица регрессий (`shadow_bench/`)** | Герметичная тестовая ветка-клон боевой БД и песочницы (TTL 24ч), позволяющая гонять **229 задач** (74 регрессии, 58 полевых Golden-испытаний, 10 аналогов, 28 новых, 43 косвенных тула по 11 группам, 16 Omni-Gauntlet v2 · 100% покрытие **52/52** тулов) в тихом режиме без следов в реальной памяти и Telegram. |
+| **Shadow Branch Benchmark и Матрица регрессий (`shadow_bench/`)** | Герметичная тестовая ветка-клон боевой БД и песочницы (TTL 24ч), позволяющая гонять **229 задач** (74 регрессии, 58 полевых Golden-испытаний, 10 аналогов, 28 новых, 43 косвенных тула по 11 группам, 16 Lab-Gauntlet v2 · 100% покрытие **52/52** тулов) в тихом режиме без следов в реальной памяти и Telegram. |
 | **StreamMoments (`stream_moments.py`)** | Хостовый индексатор и нарезатор моментов из длинных видео/стримов (`yt-dlp` + `ffmpeg` + 600с STT-срезы) с SSRF-защитой, изоляцией `chat_id` и 1.5 ГБ LRU-кэшем. |
 | **TurnAlbum (`album_batch.py`)** | Координатор, объединяющий до 6 фоновых артов и веб-картинок одного хода в единый нативный Telegram-альбом с защитой от гонки double-send. |
 | **«Скорострел» и `strict_hard_limits`** | Анти-флуд ограничение параллельных запросов от одного участника (`2` / `4` для Owner) и жёсткий режим чата без VIP-множителей с учётом сообщений владельца в бюджете чата. |
@@ -209,7 +215,7 @@ flowchart LR
 - Все секретные значения конфигурируются исключительно через `.env` и не вшиты в `config.py`.
 - `sandbox_image/Dockerfile.v5` запускает контейнер под непривилегированным пользователем `sandbox` (`uid 10001`), а `scripts/build_sandbox.sh` обеспечивает единую воспроизводимую сборку всех 3 слоёв.
 - `scripts/bootstrap_v50_portraits.py` архивирован в `scripts/archive/bootstrap_v50_portraits.py`, а в `AGENTS.md#L18-L41` зафиксированы 10 статей Конституции Славика и 6 правил операционного регламента.
-- В `tests/` собран **71 файл `test_*.py`** (`457+` тестов), включая статический AST-валидатор `test_h1_static_ast_signatures` (20 атрибутов), `test_v78_perf_and_timeouts.py`, `test_v89_openwiki_p1_fixes.py`, `test_v90_root_cause_upgrades.py`, `test_v93_shadow_bench.py`, `test_v103–v119_*` и `test_v120_upgrades.py`.
+- В `tests/` собрано **100 файлов `test_*.py`** (700+ тестов), включая статический AST-валидатор `test_h1_static_ast_signatures`, `test_v78_perf_and_timeouts.py`, `test_v93_shadow_bench.py`, `test_peak8.py`, `test_browser.py`, `test_free_web_search.py`, `test_dec14_mega_upgrade.py` и `test_duet_glm_art_browser_agent.py`.
 
 ### Наблюдения и техдолг
 - `sandbox_image/` сохраняет историческое деление на 3 Dockerfile (`Dockerfile`, `Dockerfile.extend`, `Dockerfile.v5`), но порядок сборки теперь жёстко закреплён в `scripts/build_sandbox.sh`.
