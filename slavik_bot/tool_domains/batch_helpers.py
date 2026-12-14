@@ -293,25 +293,10 @@ async def resolve_lyrics_for_voice_detailed(
         return "", ""
     search_q = f"{q} lyrics текст песни"
     try:
-        t_key = str(getattr(executor.ctx.settings, "tavily_api_key", "") or "").strip()
-        if not t_key:
-            return "", ""
-        http = executor.ctx.llm._http
-        r = await http.post(
-            "https://api.tavily.com/search",
-            json={
-                "api_key": t_key,
-                "query": search_q,
-                "topic": "general",
-                "max_results": 6,
-                "search_depth": "basic",
-                "include_raw_content": "markdown",
-            },
-            timeout=12.0,
-        )
-        if r.status_code != 200:
-            return "", ""
-        results = (r.json() or {}).get("results") or []
+        from ..free_web_search import free_web_extract, free_web_search
+
+        data = await free_web_search(search_q, topic="general", max_results=6, timeout=14.0)
+        results = (data or {}).get("results") or []
         best_excerpt = ""
         best_url = ""
         best_key: tuple[float, int] = (-1e9, 0)
@@ -332,21 +317,16 @@ async def resolve_lyrics_for_voice_detailed(
         if best_excerpt:
             return best_excerpt, best_url
         if urls_to_extract:
-            re_ext = await http.post(
-                "https://api.tavily.com/extract",
-                json={"api_key": t_key, "urls": urls_to_extract[:3], "format": "markdown"},
-                timeout=12.0,
-            )
-            if re_ext.status_code == 200:
-                for it in (re_ext.json() or {}).get("results") or ():
-                    u = str(it.get("url") or "").strip()
-                    ex, sc = _extract_clean_lyrics_scored([str(it.get("raw_content") or "")], song_query=q, max_chars=max_chars)
-                    if ex and (sc, len(ex)) > best_key:
-                        best_key = (sc, len(ex))
-                        best_excerpt = ex
-                        best_url = u
-                if best_excerpt:
-                    return best_excerpt, best_url
+            ext = await free_web_extract(urls_to_extract[:3], max_chars=8000, timeout=14.0)
+            for it in (ext or {}).get("pages") or ():
+                u = str(it.get("url") or "").strip()
+                ex, sc = _extract_clean_lyrics_scored([str(it.get("content") or "")], song_query=q, max_chars=max_chars)
+                if ex and (sc, len(ex)) > best_key:
+                    best_key = (sc, len(ex))
+                    best_excerpt = ex
+                    best_url = u
+            if best_excerpt:
+                return best_excerpt, best_url
     except Exception as e:
         log.debug("resolve_lyrics_for_voice failed for %r: %s", q, e)
     return "", ""

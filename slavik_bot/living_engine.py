@@ -60,31 +60,22 @@ class LivingEngine:
         self._daily_lock = asyncio.Lock()
 
     async def _fetch_daily_real_topics(self, day_str: str) -> list[str]:
-        """Fetch 2-3 real fresh headlines once a day via Tavily so Slavik has grounded real-world topics."""
-        if not self.tavily_api_key:
-            return []
+        """Fetch 2-3 real fresh headlines once a day via free Hermes-style search so Slavik has grounded real-world topics."""
         try:
             day_num = int(day_str.split("-")[-1])
         except Exception:
             day_num = 1
         query = _DAILY_TOPIC_QUERIES[day_num % len(_DAILY_TOPIC_QUERIES)]
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.post(
-                    "https://api.tavily.com/search",
-                    headers={"Authorization": f"Bearer {self.tavily_api_key}"},
-                    json={
-                        "query": query,
-                        "topic": "news",
-                        "time_range": "day",
-                        "search_depth": "basic",
-                        "max_results": 4,
-                        "include_answer": False,
-                    },
-                )
-            if resp.status_code != 200:
-                return []
-            data = resp.json() if resp.content else {}
+            from .free_web_search import free_web_search
+
+            data = await free_web_search(
+                query,
+                topic="news",
+                time_range="day",
+                max_results=4,
+                timeout=12.0,
+            )
             out: list[str] = []
             for item in (data.get("results") or [])[:4]:
                 title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()[:100]

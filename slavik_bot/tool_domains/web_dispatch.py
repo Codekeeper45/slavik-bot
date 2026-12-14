@@ -80,7 +80,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         plat_arg = str(args.get("platform") or "").strip().lower()
         for qs in q_list:
             c.web_search_queries_in_turn.append(qs.lower())
-        datas = list(
+        raw_datas = list(
             await asyncio.gather(
                 *(
                     executor._do_web_search(
@@ -95,9 +95,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         platform=plat_arg,
                     )
                     for qs in q_list
-                )
+                ),
+                return_exceptions=True,
             )
         )
+        datas = [({"error": str(d)} if isinstance(d, BaseException) else d) for d in raw_datas]
         lines = []
         seen_urls_ws: set[str] = set()
         total_hits_ws = 0
@@ -203,7 +205,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         c.web_searches_in_turn += 1
         q_imgs = q_imgs[:5]
         src_arg = str(args.get("source") or "all").strip().lower()
-        img_datas = list(
+        raw_img_datas = list(
             await asyncio.gather(
                 *(
                     executor._do_web_image_search(
@@ -213,9 +215,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         source=src_arg,
                     )
                     for qi in q_imgs
-                )
+                ),
+                return_exceptions=True,
             )
         )
+        img_datas = [({"error": str(d)} if isinstance(d, BaseException) else d) for d in raw_img_datas]
         lines = []
         for qi, data in zip(q_imgs, img_datas):
             if len(q_imgs) > 1:
