@@ -296,20 +296,15 @@ class SandboxBridgeMixin:
             art_report: dict[str, Any] = {}
             try:
                 img_bytes, mime = await c.art.generate_sync(
-                    report=art_report,
-                    client=c.client,
-                    chat=c.chat,
-                    user_id=c.sender_id,
-                    user_name=c.sender_name,
-                    raw_request=prompt,
-                    extra_ref_paths=ref_paths,
-                    ref_msg_ids=ref_msg_ids,
-                    ref_media_ids=ref_media_ids,
-                    ref_urls=ref_urls,
-                    ref_notes=str(args.get("ref_notes") or ""),
-                    edit_mode=bool(args.get("edit_mode", False)),
-                    use_prompt_master=bool(args.get("use_prompt_master", True)),
+                    report=art_report, client=c.client, chat=c.chat, user_id=c.sender_id, user_name=c.sender_name,
+                    raw_request=prompt, extra_ref_paths=ref_paths, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
+                    ref_urls=ref_urls, ref_notes=str(args.get("ref_notes") or ""), edit_mode=bool(args.get("edit_mode", False)),
+                    use_prompt_master=bool(args.get("use_prompt_master", True)), aspect_ratio=str(args.get("aspect_ratio") or ""),
                 )
+            except Exception:
+                if hasattr(c.quotas, "refund_art"):
+                    await c.quotas.refund_art(c.chat_id, c.quota_user_id, q)
+                raise
             finally:
                 for p in tmp_refs:
                     p.unlink(missing_ok=True)

@@ -442,9 +442,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
     async def _assert_media_safe(self, raw: bytes, mime: str = "", label: str = "") -> dict[str, Any]:
         """Unified fail-closed MediaEgressGate (H2 + Claude #1):
         Checks image, animated GIF/WebP, AND MP4/WebM videos via multi-frame sampling + persistent dHash/SHA-256 cache."""
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from .llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         fb_mdls = await self._search_fallback_models()
         if self.ctx.media_gate is not None:
             return await self.ctx.media_gate.assert_safe(

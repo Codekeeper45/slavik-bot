@@ -1572,11 +1572,13 @@ class SlavikUserbot:
                 if msg_doc is None or not getattr(msg_doc, "id", None):
                     return
                 if not chat.get("allow_nsfw", 0):
+                    from .llm import resolve_vision_model
                     _aux_g = chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                     _main_g = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                    _vis_g = await resolve_vision_model(self.db, chat, self.settings, fallback=_aux_g)
                     verdict_g = await self.media_gate.check_bytes(
                         raw, mime_hint=mime or "image/jpeg",
-                        vision_model=(chat.get("vision_model_override") or _aux_g),
+                        vision_model=_vis_g,
                         fallback_models=[m for m in (_aux_g, _main_g) if m],
                         chat_id=chat_id, user_id=sender_id, label="auto_gallery:гифка",
                     )
@@ -1585,7 +1587,8 @@ class SlavikUserbot:
                 gdesc = (existing_desc or "").strip()
                 allow_nsfw_g = bool(chat.get("allow_nsfw", 0))
                 if not gdesc or len(gdesc) < 12:
-                    vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                    from .llm import resolve_vision_model
+                    vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
                     use_muse_g = (not allow_nsfw_g) and (not chat.get("vision_model_override")) and bool(self.settings.openrouter_api_key)
                     try:
                         gdesc = (
@@ -1646,12 +1649,14 @@ class SlavikUserbot:
 
             # Fail-closed NSFW safety gate BEFORE saving into gallery!
             if not chat.get("allow_nsfw", 0):
+                from .llm import resolve_vision_model
                 _aux_g = chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                 _main_g = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+                _vis_g = await resolve_vision_model(self.db, chat, self.settings, fallback=_aux_g)
                 verdict = await self.media_gate.check_bytes(
                     raw,
                     mime_hint=mime or "image/jpeg",
-                    vision_model=(chat.get("vision_model_override") or _aux_g),
+                    vision_model=_vis_g,
                     fallback_models=[m for m in (_aux_g, _main_g) if m],
                     chat_id=chat_id,
                     user_id=sender_id,
@@ -1660,7 +1665,7 @@ class SlavikUserbot:
                 if not verdict.get("safe"):
                     return
 
-            # Compact resize so disk stays lean (~40-120 KB per item)
+            # Crisp reference quality while keeping disk lean (~80-220 KB per item; preserves neutral alpha backdrop)
             def _compress_sync(b: bytes, as_webp: bool) -> tuple[bytes, str, str]:
                 with Image.open(io.BytesIO(b)) as im_raw:
                     im = ImageOps.exif_transpose(im_raw)
@@ -1668,12 +1673,20 @@ class SlavikUserbot:
                         im = im.convert("RGBA")
                         im.thumbnail((512, 512), Image.Resampling.LANCZOS)
                         out = io.BytesIO()
-                        im.save(out, format="WEBP", quality=85, method=4)
+                        im.save(out, format="WEBP", quality=88, method=4)
                         return out.getvalue(), "image/webp", "webp"
-                    im = im.convert("RGB")
-                    im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+                    has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                    if has_alpha:
+                        rgba = im.convert("RGBA")
+                        rgba.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                        bg = Image.new("RGB", rgba.size, (240, 240, 240))
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        im = bg
+                    else:
+                        im = im.convert("RGB")
+                        im.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
                     out = io.BytesIO()
-                    im.save(out, format="JPEG", quality=82, optimize=True)
+                    im.save(out, format="JPEG", quality=90, optimize=True)
                     return out.getvalue(), "image/jpeg", "jpg"
 
             comp_bytes, comp_mime, ext = await asyncio.to_thread(_compress_sync, raw, is_sticker)
@@ -1681,7 +1694,8 @@ class SlavikUserbot:
             desc = (existing_desc or "").strip()
             allow_nsfw = bool(chat.get("allow_nsfw", 0))
             if not desc or len(desc) < 12:
-                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                from .llm import resolve_vision_model
+                vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
                 use_muse_ag = (not allow_nsfw) and (not chat.get("vision_model_override")) and bool(self.settings.openrouter_api_key)
                 v_prompt = (
                     "Кратко (1-2 предложения на русском) опиши стиль, персонажа, эмоции и текст этого стикера для базы референсов чата."
@@ -1822,7 +1836,8 @@ class SlavikUserbot:
             msg = await unwrap_story_media(self.client, msg)
         label, cheap_desc = self._media_label(msg)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
-        vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+        from .llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
         aud_mdl = chat.get("audio_model_override") or self.settings.default_audio_model
         size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
         try:
@@ -4564,8 +4579,23 @@ class SlavikUserbot:
                         _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
                     _cap_bits.append("опрос (`telegram_poll`)")
                     own_replies = peak8_recent_replies(recent_bot_turns, recent)
+                    _domain_brief = ""
+                    try:
+                        _cur_dom = await self.db.ro_conn.execute(
+                            """SELECT statement FROM memory_items
+                               WHERE scope_chat_id = ? AND family = 'culture' AND kind = 'domain'
+                                 AND status = 'active' AND superseded_by_id IS NULL
+                               ORDER BY id DESC LIMIT 1""",
+                            (int(chat_id),),
+                        )
+                        _row_dom = await _cur_dom.fetchone()
+                        if _row_dom:
+                            _domain_brief = str(_row_dom["statement"] or "").strip()
+                    except Exception:
+                        _domain_brief = ""
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
+                        chat_domain_brief=_domain_brief,
                         self_profile=self_prof,
                         self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
                         self_lore=(self_lore_hits if _is_slavik_persona else None),
@@ -4584,13 +4614,13 @@ class SlavikUserbot:
                         matched_stickers=matched_stickers,
                         matched_gifs=matched_gifs,
                         recent_media_note=recent_media_note,
+                        visual_note=visual_note,
                         capabilities_hint=", ".join(_cap_bits),
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
+                        max_chars=4800,
                     )
-                    if visual_note:
-                        _sc_extra_ctx = visual_note + "\n" + _sc_extra_ctx
                     _sc_out = await generate_style_coach_hint(
                         self.llm,
                         chat_id=chat_id,
@@ -5099,7 +5129,19 @@ class SlavikUserbot:
                             )
                         if not item.get("read_only"):
                             item["sent_ids"] = sorted(set(tctx.sent_msg_ids_in_turn) - sent_before)
-                            item["destination"] = {"topic": tctx.delivery_topic, "reply": tctx.delivery_reply}
+                            _fn_dst = str(item.get("fn") or "")
+                            _pa_dst = item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else {}
+                            if _fn_dst == "reply_to_message" and str(_pa_dst.get("msg_id") or "").isdigit():
+                                _exp_rep: Optional[int] = int(_pa_dst["msg_id"])
+                            elif _fn_dst in ("click_bot_button", "chat_update", "telegram_poll", "send_dice"):
+                                # These tools intentionally do not pin to trigger_msg_id (still audit topic & chat!)
+                                _exp_rep = None
+                            elif "reply_to_msg_id" in _pa_dst:
+                                _raw_rt = _pa_dst.get("reply_to_msg_id")
+                                _exp_rep = int(_raw_rt) if str(_raw_rt or "").isdigit() and int(_raw_rt) > 0 else None
+                            else:
+                                _exp_rep = tctx.delivery_reply
+                            item["destination"] = {"topic": tctx.delivery_topic, "reply": _exp_rep}
                         out_val = str(out_val)
                         raw_val = str(raw_val or out_val)
                         if tc_ok and hasattr(self, "meme_tracker"):
@@ -5335,12 +5377,13 @@ class SlavikUserbot:
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
                         # Keep GLM StyleCoach voice fresh right after tool outputs (zero KV-cache mutation!)
-                        if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
-                            out_s += f"\n[{FACT_FOCUS}]"
-                        elif fn == "browser" and item.get("sent_ids"):
+                        if fn == "browser" and item.get("sent_ids"):
                             out_s += "\n[Вложение уже в чате. Если оно само отвечает на просьбу, можно закончить без текста.]"
-                        elif style_coach_echo and (step == 0 or len(out_s) > 1200):
-                            out_s = out_s + style_coach_echo
+                        else:
+                            if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
+                                out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
+                            if style_coach_echo and (step == 0 or len(out_s) > 1200 or fn in ("web_search", "web_extract", "fetch_url", "web_research")):
+                                out_s = out_s + style_coach_echo
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -6267,7 +6310,7 @@ class SlavikUserbot:
                 t = re.sub(r"(?<=[А-Яа-яЁё]{3})[\u0460-\u052f]{1,3}$", "", t).strip()
                 _exotic_cyr = r"[\u0460-\u0491\u0494-\u0499\u049c-\u04a1\u04a4-\u04ad\u04b2-\u04b9\u04bc-\u04d7\u04da-\u04e7\u04ea-\u052f]"
                 t = re.sub(rf"[\s,.:;!?-]+[А-Яа-яЁё]{{0,2}}{_exotic_cyr}[А-Яа-яЁё\u0460-\u052f]{{0,2}}$", "", t).strip()
-            # Known BPE gambling/spam EOS tail artifacts (e.g. 'slotxo', 'pgslot', 'gacor', 'maxwin', 'togel', 'sbobet')
+            # Known BPE gambling/spam & unmistakable lowercase Latin EOS garbage tails (e.g. 'slotxo', 'Пожалуйста aquts')
             if re.search(r"[А-Яа-яЁё]", t):
                 _m_spam = re.search(
                     r"\s+(slotxo|pgslot|joker123|ufabet|sbobet|gacor|maxwin|togel|judol|slot[0-9a-z]{2,6}|toto[0-9]{2,5})\s*$",
@@ -6276,6 +6319,18 @@ class SlavikUserbot:
                 )
                 if _m_spam and _m_spam.group(1).lower() not in _trig_s.lower():
                     t = t[: _m_spam.start()].rstrip()
+                if "```" not in t and not t.rstrip().endswith(("`", "/", ")", "]")):
+                    from .typos import is_bpe_latin_eos_glitch
+                    _m_lat_tail = re.search(r"(?<=[А-Яа-яЁё0-9,.!?»\"])[\s]+([a-z]{4,12})$", t)
+                    if _m_lat_tail:
+                        _ltok = _m_lat_tail.group(1)
+                        if _ltok not in _trig_s.lower() and is_bpe_latin_eos_glitch(_ltok):
+                            t = t[: _m_lat_tail.start()].rstrip()
+                    else:
+                        # Glued lowercase Latin garbage directly onto a Russian word at very end (e.g. 'Пожалуйстаaquts')
+                        _m_glued = re.search(r"(?<=[А-Яа-яЁё]{3})([a-z]{4,10})$", t)
+                        if _m_glued and _m_glued.group(1) not in _trig_s.lower() and is_bpe_latin_eos_glitch(_m_glued.group(1)):
+                            t = t[: _m_glued.start()].rstrip()
             if t != _t_before_eos:
                 emit_event(
                     "eos_sanitize",

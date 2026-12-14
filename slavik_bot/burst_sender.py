@@ -8,6 +8,7 @@ import random
 import re
 import time
 from collections import OrderedDict, deque
+from pathlib import Path
 from typing import Optional
 
 from telethon import TelegramClient
@@ -1107,9 +1108,65 @@ class AntiBanSender:
                     s if s.startswith("`") else re.sub(r"\s*\|\|\s*", "\n", s)
                     for s in _segs
                 ).strip()
-            if len(caption) > 1024:
-                caption = caption[:1020] + "…"
-            caption, cap_pm = render_telegram_html(caption, allow_tg_links=allow_tg_links)
+            raw_cap = caption
+            if len(raw_cap) > 1024:
+                raw_cap = raw_cap[:1020] + "…"
+            caption, cap_pm = render_telegram_html(raw_cap, allow_tg_links=allow_tg_links)
+            # Keep post-HTML caption strictly within Telegram's 1024-char limit without slicing mid-tag.
+            if caption and len(caption) > 1024:
+                shrink = max(180, int(len(raw_cap) * 980 / max(1, len(caption))) - 12)
+                caption, cap_pm = render_telegram_html(raw_cap[:shrink].rstrip() + "…", allow_tg_links=allow_tg_links)
+                if len(caption) > 1024:
+                    caption = strip_html_tags(caption)[:1020].rstrip() + "…"
+                    cap_pm = None
+
+        # Sanitize single photo BytesIO uploads so Telegram never rejects oversized/WebP/extreme-aspect photos
+        if (
+            action == "photo"
+            and not force_document
+            and not voice_note
+            and not video_note
+            and not attributes
+            and isinstance(file_obj, io.BytesIO)
+        ):
+            try:
+                from PIL import Image as _PilImg, ImageOps as _PilOps
+
+                cur_pos = file_obj.tell()
+                file_obj.seek(0)
+                raw_ph = file_obj.read()
+                file_obj.seek(cur_pos)
+                orig_name = str(getattr(file_obj, "name", "") or "photo.png")
+                is_webp = (raw_ph[:4] == b"RIFF" and raw_ph[8:12] == b"WEBP") or orig_name.lower().endswith(".webp")
+                with _PilImg.open(io.BytesIO(raw_ph)) as im_ph:
+                    w_ph, h_ph = im_ph.size
+                    too_big_dim = max(w_ph, h_ph) > 2560 or (w_ph + h_ph) > 4800
+                    too_big_bytes = len(raw_ph) > 9_500_000
+                    if is_webp or too_big_dim or too_big_bytes:
+                        im_clean = _PilOps.exif_transpose(im_ph)
+                        if too_big_dim:
+                            im_clean.thumbnail((2560, 2560), _PilImg.Resampling.LANCZOS)
+                        out_b = io.BytesIO()
+                        if im_clean.mode in ("RGBA", "LA") and not too_big_bytes:
+                            im_clean.save(out_b, format="PNG", optimize=True)
+                            out_ext = ".png"
+                        else:
+                            if im_clean.mode in ("RGBA", "LA", "P"):
+                                rgba_p = im_clean.convert("RGBA")
+                                bg_p = _PilImg.new("RGB", rgba_p.size, (255, 255, 255))
+                                bg_p.paste(rgba_p, mask=rgba_p.split()[-1])
+                                rgb_p = bg_p
+                            else:
+                                rgb_p = im_clean.convert("RGB")
+                            rgb_p.save(out_b, format="JPEG", quality=92, optimize=True)
+                            out_ext = ".jpg"
+                        if out_b.tell() <= 9_500_000:
+                            out_b.seek(0)
+                            stem = Path(orig_name).stem or "photo"
+                            out_b.name = f"{stem}{out_ext}"
+                            file_obj = out_b
+            except Exception:
+                pass
 
         def _factory(rt: Optional[int]):
             async def _do():

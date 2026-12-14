@@ -144,6 +144,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         refs: list[str] | None = None,
         use_prompt_master: bool = True,
         filename: str = "",
+        edit_mode: bool = False,
+        ref_notes: str = "",
+        aspect_ratio: str = "",
     ) -> str:
         """Generate an image via Slavik's art pipeline (Prompt Master + refs + Visual QA). Returns /workspace path."""
         return str(
@@ -153,6 +156,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
                 refs=list(refs or []),
                 use_prompt_master=bool(use_prompt_master),
                 filename=filename,
+                edit_mode=bool(edit_mode),
+                ref_notes=str(ref_notes or ""),
+                aspect_ratio=str(aspect_ratio or ""),
             )
         )
 

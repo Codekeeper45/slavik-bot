@@ -1191,6 +1191,7 @@ class RefEngine:
         query: str,
         on_image_text: str = "",
         media_kind: str = "all",
+        precision: str = "strict",
         explicit_packs: Sequence[str] = (),
         workspace_dir: Optional[Path] = None,
         cache_root: Optional[Path] = None,
@@ -1216,6 +1217,9 @@ class RefEngine:
         on_txt = (on_image_text or "").strip()
         want_stickers = media_kind in ("all", "sticker")
         want_photos = media_kind in ("all", "photo")
+        prec_mode = str(precision or "strict").strip().lower()
+        if prec_mode not in ("strict", "relaxed", "balanced"):
+            prec_mode = "strict"
 
         if cache_root is None:
             db_p = getattr(self.db, "path", None)
@@ -1538,6 +1542,16 @@ class RefEngine:
         )
         exact_matches = list(judged.get("exact_matches") or [])
         rejected = list(judged.get("rejected") or [])
+        if prec_mode == "relaxed" and not exact_matches and rejected:
+            # In relaxed mode, promote close non-trap visual candidates when strict exact match was empty
+            promoted = [
+                r for r in rejected
+                if str(r.get("verdict") or "").upper() not in ("CAPTION_ONLY_TRAP", "REJECT", "UNRELATED")
+            ]
+            if promoted:
+                exact_matches = promoted[:4]
+                promoted_ids = {id(x) for x in exact_matches}
+                rejected = [r for r in rejected if id(r) not in promoted_ids]
         # Deterministic CAPTION_ONLY_TRAP upgrade: if a chat message's Telegram caption matched `on_image_text`
         # but the pixel-only judge found NO matching text on the actual pixels, tag it as CAPTION_ONLY_TRAP!
         if on_txt:

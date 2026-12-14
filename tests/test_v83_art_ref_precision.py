@@ -347,14 +347,13 @@ async def test_5_run_job_passes_ref_descriptions_and_ref_notes_to_prompt_master_
         assert "форме почтальона" in pm_user
         assert "УКАЗАНИЯ ПО РЕФЕРЕНСАМ" in pm_user
 
-        # Image generator MUST receive ATTACHED REFERENCE MAP with [depicts: ...], EXPLICIT DIRECTIVES & NEW SCENE anti-copy warning!
+        # Image generator MUST receive clean English scene FIRST followed by concise REFERENCE INDEX (no raw Russian metadata pollution!)
         assert gen_prompts
         final_img_prompt, n_refs = gen_prompts[0]
         assert n_refs == 2
-        assert "NEW SCENE" in final_img_prompt
-        assert "NEVER copy old backgrounds/plots/poses" in final_img_prompt
-        assert "EXPLICIT REFERENCE USAGE DIRECTIVES:" in final_img_prompt
-        assert "[depicts:" in final_img_prompt and "почтальона" in final_img_prompt
+        assert final_img_prompt.startswith("Gemma and Mistral eating huge juicy burgers")
+        assert "REFERENCE INDEX (NEW SCENE" in final_img_prompt
+        assert "[depicts:" not in final_img_prompt
     finally:
         await db.close()
 

@@ -231,6 +231,7 @@ def build_style_coach_context(
     matched_stickers: Optional[Sequence[dict[str, Any]]] = None,
     matched_gifs: Optional[Sequence[dict[str, Any]]] = None,
     recent_media_note: str = "",
+    visual_note: str = "",
     capabilities_hint: str = "",
     owner_id: int = 0,
     sender_id: int = 0,
@@ -251,6 +252,8 @@ def build_style_coach_context(
         lead.append(f"• Вайб/правила чата: {str(chat_custom_note).strip()[:240]}")
     if chat_domain_brief and str(chat_domain_brief).strip():
         lead.append(f"### ПРОФИЛЬ И СПЕЦИФИКА ЭТОГО ЧАТА\n{str(chat_domain_brief).strip()[:300]}")
+    if visual_note and str(visual_note).strip():
+        media.append(f"### ТЕКУЩАЯ КАРТИНКА / МЕДИА В КОНТЕКСТЕ\n{str(visual_note).strip()[:760]}")
     if self_core and str(self_core).strip():
         core_lines = [ln.strip() for ln in str(self_core).splitlines() if ln.strip() and not ln.strip().startswith("###")]
         if core_lines:
@@ -459,7 +462,7 @@ async def generate_style_coach_hint(
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
     rep_part = f"\nРеплай на: {reply_preview.strip()}" if (reply_preview and reply_preview.strip()) else ""
-    extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:4400]}" if (extra_context and extra_context.strip()) else ""
+    extra_part = f"\n\nКонтекст чата:\n{extra_context.strip()[:5200]}" if (extra_context and extra_context.strip()) else ""
     cur_sender = "Embro" if is_owner else _safe_display_name(sender_name)[:40]
     user_msg = (
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
@@ -479,7 +482,7 @@ async def generate_style_coach_hint(
         return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
     eff_timeout = max(1.5, float(timeout))
     # GLM-5.4 rejects "none". Dropping that field leaves too little output after thinking.
-    strong = mdl == "opencode-go/glm-5.4"
+    strong = mdl.lower().endswith("/glm-5.4") or mdl.lower() == "glm-5.4"
     try:
         res = await asyncio.wait_for(
             llm.chat_complete(

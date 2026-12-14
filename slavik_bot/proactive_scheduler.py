@@ -92,7 +92,35 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     bot._pending_sleep_chats.discard(_sc)
                 except Exception as se:
                     log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
-            # Quality review (voice, art, feedback) is manual only.
+            # Idle-only quality & learning loops (strictly gated on Embro's switches in DB):
+            # 1) Nightly art review -> live art_lessons (only when art_lessons_enabled=1, once/day)
+            if bot._active_turns_count == 0:
+                try:
+                    from .art_lessons import nightly_art_review
+                    al_res = await nightly_art_review(bot.db, bot.llm)
+                    if al_res.get("ok") and not al_res.get("skipped") and int(al_res.get("added") or 0) > 0:
+                        log.info("Nightly art review completed: arts=%s added=%s", al_res.get("arts"), al_res.get("added"))
+                except Exception as ale:
+                    log.debug("Nightly art review skipped: %s", ale)
+            # 2) «Послевкусие» (afterthought) strictly for enabled chats with afterthought_enabled=1 (at most 1 chat per idle tick)
+            try:
+                from .memory_engine.afterthought import run_chat_afterthought
+                all_chats_af = await bot.db.list_chats()
+                for ch_af in all_chats_af:
+                    if bot._active_turns_count > 0:
+                        break
+                    cid_af = int(ch_af["chat_id"])
+                    if not int(ch_af.get("enabled") or 0) or not int(ch_af.get("afterthought_enabled") or 0):
+                        continue
+                    try:
+                        af_res = await run_chat_afterthought(bot.db, bot.memory_engine, bot.llm, cid_af)
+                        if af_res.get("ok") and not af_res.get("skipped"):
+                            log.info("Idle afterthought completed chat=%s applied=%s", cid_af, af_res.get("applied"))
+                            break
+                    except Exception as afe:
+                        log.debug("Idle afterthought failed chat=%s: %s", cid_af, afe)
+            except Exception as af_loop_e:
+                log.debug("Idle afterthought scan skipped: %s", af_loop_e)
             # Phase 3: Nightly «Сон» strictly for enabled chats with dream_enabled=1 (once/day, idle-only)
             try:
                 all_chats = await bot.db.list_chats()

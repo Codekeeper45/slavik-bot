@@ -4,18 +4,16 @@ import asyncio
 import base64
 import io
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import flight
+from .llm import flatten_image_for_vision
 from .telemetry import current_scope
 
 
 def thumbnail(raw):
-    with Image.open(io.BytesIO(raw)) as source:
-        source.thumbnail((480, 480))
-        buf = io.BytesIO()
-        source.convert("RGB").save(buf, format="JPEG", quality=78)
-        return base64.b64encode(buf.getvalue()).decode()
+    data, _ = flatten_image_for_vision(raw, max_side=480, quality=78)
+    return base64.b64encode(data).decode()
 
 
 async def variant(job, raw, kind, **fields):
@@ -29,15 +27,40 @@ async def variant(job, raw, kind, **fields):
 
 
 def crop(raw, box):
-    if not isinstance(box, list) or len(box) != 4 or not all(type(n) is int and 0 <= n <= 1000 for n in box):
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
         return
-    x, y, r, b = box
+    vals: list[float] = []
+    for n in box:
+        if isinstance(n, bool) or not isinstance(n, (int, float)):
+            return
+        fv = float(n)
+        if not (0.0 <= fv <= 1000.0):
+            return
+        vals.append(fv)
+    x, y, r, b = vals
     if r <= x or b <= y:
         return
-    with Image.open(io.BytesIO(raw)) as src:
-        img = src.crop(
-            (x * src.width // 1000, y * src.height // 1000, r * src.width // 1000, b * src.height // 1000)
-        )
+    # Reject tiny crops (<4% of total area) that risk destroying identity/context
+    area_frac = ((r - x) / 1000.0) * ((b - y) / 1000.0)
+    if area_frac < 0.04:
+        return
+    # Add 5% safety margin around the crop so hair/hands/accessories aren't sliced off
+    bw, bh = (r - x), (b - y)
+    pad_x = bw * 0.05
+    pad_y = bh * 0.05
+    x0 = max(0.0, x - pad_x)
+    y0 = max(0.0, y - pad_y)
+    x1 = min(1000.0, r + pad_x)
+    y1 = min(1000.0, b + pad_y)
+    with Image.open(io.BytesIO(raw)) as src0:
+        src = ImageOps.exif_transpose(src0)
+        px0 = int(round(x0 * src.width / 1000.0))
+        py0 = int(round(y0 * src.height / 1000.0))
+        px1 = int(round(x1 * src.width / 1000.0))
+        py1 = int(round(y1 * src.height / 1000.0))
+        if (px1 - px0) < 64 or (py1 - py0) < 64:
+            return
+        img = src.crop((px0, py0, px1, py1))
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue(), "image/png"

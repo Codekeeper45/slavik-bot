@@ -763,15 +763,17 @@ def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int =
 
 
 def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:
-    """One reference image with several chat members' avatars, each tile captioned with the member's name, so a group
+    """One high-detail reference image with several chat members' avatars, each tile captioned with the member's name, so a group
     scene can carry more people than the generator has image slots."""
+    from PIL import ImageOps as _ImgOps
     decoded: list[tuple[str, Image.Image]] = []
     for label, raw, _mime in items:
         try:
-            with Image.open(io.BytesIO(raw)) as im:
+            with Image.open(io.BytesIO(raw)) as im0:
+                im = _ImgOps.exif_transpose(im0)
                 if im.mode in ("RGBA", "LA", "P"):
                     rgba = im.convert("RGBA")
-                    rgb = Image.new("RGB", rgba.size, (16, 18, 24))
+                    rgb = Image.new("RGB", rgba.size, (32, 36, 44))
                     rgb.paste(rgba, mask=rgba.split()[-1])
                 else:
                     rgb = im.convert("RGB")
@@ -781,16 +783,16 @@ def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 
             continue
     if not decoded:
         buf = io.BytesIO()
-        Image.new("RGB", (tile, tile), (16, 18, 24)).save(buf, format="JPEG", quality=90)
+        Image.new("RGB", (tile, tile), (32, 36, 44)).save(buf, format="JPEG", quality=92)
         return buf.getvalue(), "image/jpeg"
     n = len(decoded)
     cols = min(4, max(2, math.ceil(math.sqrt(n))))
     rows = math.ceil(n / cols)
-    cap_h = 34
-    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (16, 18, 24))
+    cap_h = 40 if tile >= 360 else 34
+    sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (24, 27, 34))
     draw = ImageDraw.Draw(sheet)
-    font = _load_bold_font(15)
-    max_cap_px = tile - 14
+    font = _load_bold_font(18 if tile >= 360 else 15)
+    max_cap_px = tile - 16
     for i, (label, rgb) in enumerate(decoded):
         x0, y0 = (i % cols) * tile, (i // cols) * (tile + cap_h)
         sheet.paste(rgb, (x0 + (tile - rgb.width) // 2, y0 + cap_h + (tile - rgb.height) // 2))
@@ -799,9 +801,9 @@ def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 
         # Trim caption so it never bleeds across into the adjacent tile
         while len(txt) > 5 and draw.textlength(txt, font=font) > max_cap_px:
             txt = txt[:-2].rstrip() + "…"
-        draw.text((x0 + 7, y0 + 8), txt, fill=(255, 238, 130), font=font)
+        draw.text((x0 + 8, y0 + 10), txt, fill=(255, 238, 130), font=font)
     buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=90)
+    sheet.save(buf, format="JPEG", quality=92, optimize=True)
     return buf.getvalue(), "image/jpeg"
 
 

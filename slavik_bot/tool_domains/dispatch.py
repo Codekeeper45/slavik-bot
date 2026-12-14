@@ -65,7 +65,11 @@ class ToolDispatchMixin:
                     return "Ошибка: передай goal (вопрос «что сделать» или цель подачи), facts и/или draft."
                 mdl_sc = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
                 mdl_sc = str(c.chat.get("style_coach_model_override") or "").strip() or mdl_sc
-                base_int_sc = str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower() or DEFAULT_STYLE_COACH_INTENSITY
+                base_int_sc = (
+                    str(c.chat.get("style_coach_intensity_override") or "").strip().lower()
+                    or str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower()
+                    or DEFAULT_STYLE_COACH_INTENSITY
+                )
                 _int_levels = ("soft", "balanced", "sharp", "spicy")
                 if base_int_sc not in _int_levels:
                     base_int_sc = DEFAULT_STYLE_COACH_INTENSITY if DEFAULT_STYLE_COACH_INTENSITY in _int_levels else "balanced"
@@ -410,8 +414,8 @@ class ToolDispatchMixin:
                     include_sender_av_arg = bool(args.get("include_sender_avatar", False))
 
                     # Respect the AI's explicit edit_mode boolean (ZERO keyword-regex overrides and ZERO self-art blocking gates!).
-                    # If edit_mode=True and no ref_msg_ids were supplied while replying to visual media, auto-carry that replied image.
-                    if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean:
+                    # If edit_mode=True and NO explicit visual ref was supplied while replying to visual media, auto-carry that replied image.
+                    if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean and not media_ids and not ref_urls:
                         try:
                             r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
                             if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
@@ -763,7 +767,8 @@ class ToolDispatchMixin:
                         need_deep_pixel_scan = bool(on_img_txt or exp_packs or mk_f == "sticker")
                         if need_deep_pixel_scan:
                             ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
-                            v_mdl = c.chat.get("vision_model_override") or await c.db.get_setting("vision_model", c.settings.default_chat_model)
+                            from ..llm import resolve_vision_model
+                            v_mdl = await resolve_vision_model(c.db, c.chat, c.settings)
                             deep_res = await c.ref_engine.deep_visual_search(
                                 client=c.client,
                                 chat_id=c.chat_id,

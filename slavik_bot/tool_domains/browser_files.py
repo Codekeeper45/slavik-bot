@@ -85,6 +85,8 @@ async def deliver(executor, user, args, name=None, raw=None):
     result = dict(artifact=artifact, filename=name, bytes=len(raw), mime=mime or mimetypes.guess_type(name)[0],
                   sha256=hashlib.sha256(raw).hexdigest(), sent=False)
     if args.get("workspace") is True:
+        if not bool(ctx.chat.get("allow_sandbox", 1)) or (bool(ctx.chat.get("sandbox_owner_only", 0)) and not getattr(ctx, "is_owner", False)):
+            raise PermissionError("Экспорт в /workspace (песочница) в этом чате запрещён настройками.")
         ws = executor._ws_root()
         export = "web_" + artifact
         await asyncio.to_thread(safe_write_workspace, ws / export, raw, root=ws)
@@ -94,17 +96,50 @@ async def deliver(executor, user, args, name=None, raw=None):
         result["path"] = "/workspace/" + export
     if args["action"] == "send" or args.get("send") is True:
         as_file = args.get("as_file") is True
-        if mime == "image/png" and len(raw) >= 24:
-            w, h = unpack(">II", raw[16:24])
+        send_name, send_raw, send_mime = name, raw, mime
+        if not as_file and send_mime == "image/webp":
+            # Telegram turns raw .webp into a sticker instead of a photo — transcode cleanly to PNG/JPEG!
+            try:
+                import io as _io
+                from PIL import Image as _PilImg, ImageOps as _PilOps
+
+                def _webp_to_photo(raw_w: bytes) -> tuple[bytes, str, str]:
+                    with _PilImg.open(_io.BytesIO(raw_w)) as im_w:
+                        im_w.seek(0)
+                        im_c = _PilOps.exif_transpose(im_w)
+                        if max(im_c.size) > 2560:
+                            im_c.thumbnail((2560, 2560), _PilImg.Resampling.LANCZOS)
+                        buf_w = _io.BytesIO()
+                        im_c.save(buf_w, format="PNG", optimize=True)
+                        if buf_w.tell() <= 9_500_000:
+                            return buf_w.getvalue(), "image/png", ".png"
+                        buf_j = _io.BytesIO()
+                        if im_c.mode in ("RGBA", "LA", "P"):
+                            rgba_w = im_c.convert("RGBA")
+                            bg_w = _PilImg.new("RGB", rgba_w.size, (255, 255, 255))
+                            bg_w.paste(rgba_w, mask=rgba_w.split()[-1])
+                            rgb_w = bg_w
+                        else:
+                            rgb_w = im_c.convert("RGB")
+                        rgb_w.save(buf_j, format="JPEG", quality=92, optimize=True)
+                        return buf_j.getvalue(), "image/jpeg", ".jpg"
+
+                conv_raw, conv_mime, conv_ext = await asyncio.to_thread(_webp_to_photo, raw)
+                send_raw, send_mime = conv_raw, conv_mime
+                send_name = f"{Path(name).stem[:60]}{conv_ext}"
+            except Exception:
+                pass
+        if send_mime == "image/png" and len(send_raw) >= 24:
+            w, h = unpack(">II", send_raw[16:24])
             as_file = as_file or w+h > 10000 or max(w, h) > 20*min(w, h)
         method = "send_file"
         if not as_file and kind == "video":
             method = "send_video"
-        elif not as_file and mime in ("image/jpeg", "image/png") and len(raw) <= 10_000_000:
+        elif not as_file and send_mime in ("image/jpeg", "image/png") and len(send_raw) <= 10_000_000:
             method = "send_photo"
         sent = await executor._sandbox_rpc(
             method, {"caption": str(args.get("caption") or "")[:900], "as_document": as_file},
-            browser_file=(Path(name), raw),
+            browser_file=(Path(send_name), send_raw),
         )
         mid = sent.get("sent_msg_id")
         if not sent.get("ok") or not mid:

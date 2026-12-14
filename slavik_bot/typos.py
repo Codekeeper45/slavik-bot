@@ -94,6 +94,29 @@ _FOREIGN_REQ_RE = re.compile(
 )
 
 
+_BPE_IMPOSSIBLE_LATIN_RE = re.compile(
+    r"(?:q(?!u[aeiouy])|[bcdfghjklmnpqrstvwxz]{5,}|[qzxj]{2}|[aeiouy]{4,}|qut)",
+    re.I,
+)
+
+
+def is_bpe_latin_eos_glitch(tok: str) -> bool:
+    """Detect unmistakable stray lowercase Latin BPE EOS garbage tokens at the end of Russian replies
+    (e.g. 'aquts', 'xzqw', 'kjqv') while strictly preserving real English words, names, tech terms, and slang."""
+    w = (tok or "").strip()
+    if not w or not w.isascii() or not w.isalpha() or not w.islower():
+        return False
+    if len(w) < 4 or len(w) > 12:
+        return False
+    # Zero vowels in a 4+ letter lowercase Latin tail (excluding common abbreviations like 'http','html','ctrl','sync','myth','rhythm','crypt')
+    vowels = sum(1 for ch in w if ch in "aeiouy")
+    if vowels == 0 and w not in ("http", "https", "html", "ctrl", "grpc", "scss", "tsx", "jsx", "mpeg", "webp", "flac", "opus", "mkv", "pdf", "svg", "sql", "ssh", "vpn", "dns", "tls", "ssl", "cdn", "fps", "gpu", "cpu", "ram", "ssd", "hdd", "usb", "rgb", "cmd", "pwd", "tmp", "usr", "var", "bin", "etc", "dev", "src", "dst", "msg", "str", "int", "chk", "cfg", "pkg", "lib", "app", "bot"):
+        return True
+    if _BPE_IMPOSSIBLE_LATIN_RE.search(w):
+        return True
+    return False
+
+
 def sanitize_stray_foreign_tokens(text: str, *, context_text: str = "") -> str:
     """Strip accidental stray foreign-script garbage tokens (e.g. lone Armenian `դատ` in a Russian reply)
     while strictly preserving code blocks, intentional translations, and scripts present in user context."""

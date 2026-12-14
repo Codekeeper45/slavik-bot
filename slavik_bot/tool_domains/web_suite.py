@@ -554,9 +554,8 @@ class WebSuiteMixin:
             )
 
         # Layer 3: Fail-closed multimodal safety gate (gemini-decision-1 + Vision backup)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from ..llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         verdict = await self.ctx.llm.check_image_safety(
             raw,
             mime_type=mime,
@@ -583,9 +582,8 @@ class WebSuiteMixin:
 
     async def _do_web_inspect_image(self, url: str, question: str = "") -> str:
         raw, mime, _ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from ..llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         q = (question or "").strip() or (
             "Подробно и точно опиши это изображение на русском: что изображено, стиль, качество, видимый текст и суть мема/картинки."
         )
@@ -617,9 +615,8 @@ class WebSuiteMixin:
         sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
         if not sheet_bytes:
             return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(manifest)
-        vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-            "aux_model", self.ctx.settings.default_aux_model
-        )
+        from ..llm import resolve_vision_model
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         base_q = (question or "").strip() or "Опиши каждое пронумерованное изображение [1]..[N]: кто/что изображено, стиль (канон/фанарт/скриншот/мем), качество и видимый текст."
         q = (
             f"Перед тобой контакт-лист с пронумерованными картинками [1]..[{len(labeled)}]. "

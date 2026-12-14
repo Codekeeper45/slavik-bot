@@ -65,9 +65,8 @@ class MediaSocialMixin:
 
             # Vision auto-description for images/stickers/video thumbnails
             try:
-                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-                    "aux_model", self.ctx.settings.default_aux_model
-                )
+                from ..llm import resolve_vision_model
+                vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
                 if kind in ("photo", "sticker") and mime in ("image/jpeg", "image/png", "image/webp"):
                     vision_desc = await self.ctx.llm.vision_describe(
                         dest.read_bytes(), mime_type=mime,

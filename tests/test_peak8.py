@@ -28,7 +28,7 @@ def test_peak8_archive_and_persona_scope():
     )
     assert (
         digest(p.SLAVIK_SELF_CORE)
-        == "a5e9c6c85bb05357ef7616b845f5ade3b29ba5722b616cd5ba4548653cf6c4d8"
+        == "1003b45ba60a04cd9012a942a4676a1bfd7c0b9bf89c1129aa7ffbe281016b7d"
     )
     assert "прямо из роли" in sc.format_style_coach_tail_block("идея")
     assert "ЗАПРЕТИ старый гэг" not in sc.DEFAULT_STYLE_COACH_PROMPT
