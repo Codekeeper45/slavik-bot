@@ -312,3 +312,83 @@ async def test_browser_files_deliver_safe_without_action_and_subagent_executor_f
     )
     res = await browser_files.deliver(fake_exec, "sl-" + "a" * 32, {"send": False}, "shot.png", png_1x1)
     assert res["sent"] is False and res["artifact"].endswith(".png") and res["bytes"] == len(png_1x1)
+
+
+@pytest.mark.asyncio
+async def test_browser_agent_review_guards_external_tabs_and_invalid_max_steps(monkeypatch):
+    from slavik_bot.tool_domains import browser_agent as ba
+
+    closed_tabs: list[str] = []
+
+    async def _fake_run(api, user, ctx, args, executor=None):
+        act = args.get("action")
+        if act == "screenshot" and args.get("url"):
+            return {"tab": "t-shot-9", "url": args["url"], "artifact": "shot_9.png"}
+        if act == "close":
+            closed_tabs.append(str(args.get("tab")))
+            return {"closed": args.get("tab")}
+        return {"ok": True}
+
+    monkeypatch.setattr(ba.browser, "_run", _fake_run)
+    llm_step = {"n": 0}
+
+    async def _fake_llm(messages, **kw):
+        llm_step["n"] += 1
+        if llm_step["n"] == 1:
+            return {
+                "model": kw["model"],
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc1", "type": "function", "function": {"name": "browse", "arguments": json.dumps({"action": "screenshot", "url": "https://example.com/"})}},
+                    {"id": "tc2", "type": "function", "function": {"name": "browse", "arguments": json.dumps({"action": "close", "tab": "t-foreign-manual"})}},
+                ],
+            }
+        return {"model": kw["model"], "content": "Готово", "tool_calls": []}
+
+    ctx = SimpleNamespace(
+        chat_id=-10, thread_id=0, msg_id=1, sender_id=7, sender_name="Embro",
+        browser_enabled=True, db=None,
+        llm=SimpleNamespace(chat_complete=AsyncMock(side_effect=_fake_llm)),
+    )
+    res = await ba.run_browser_subagent(
+        ctx, None, task="скрин", _api_override=object(), _user_override="sl-test"
+    )
+    assert res["ok"] is True
+    # Tab opened by screenshot(url=...) must be tracked and closed in finally,
+    # while foreign tab close attempt must be blocked!
+    assert "t-shot-9" in closed_tabs
+    assert "t-foreign-manual" not in closed_tabs
+
+    # Invalid max_steps string must not raise ValueError
+    monkeypatch.setattr(ba, "run_browser_subagent", AsyncMock(return_value={"ok": True, "status": "done", "summary": "ok"}))
+    raw = await ba.execute(ctx, {"action": "run", "task": "проверь", "max_steps": "not-an-int"})
+    assert json.loads(raw)["ok"] is True
+
+
+def test_web_panel_settings_full_parity_with_ui():
+    import pathlib, re
+
+    root = pathlib.Path(__file__).resolve().parent.parent / "slavik_bot"
+    wp = (root / "web_panel.py").read_text(encoding="utf-8")
+    ui = (root / "web_ui.html").read_text(encoding="utf-8")
+    m_all = re.search(r"allowed\s*=\s*\{(.*?)\}", wp, re.S)
+    assert m_all is not None
+    allowed_keys = sorted(set(re.findall(r'["\']([a-zA-Z0-9_]+)["\']', m_all.group(1))))
+    for key in (
+        "style_consult_model",
+        "style_post_tool_enabled",
+        "style_coach_mode",
+        "browser_agent_model",
+        "video_model",
+        "video_director_effort",
+        "afterthought_model",
+        "domain_study_model",
+        "art_lessons_enabled",
+        "art_concepts_enabled",
+        "self_growth_enabled",
+        "toster_archive_chats",
+    ):
+        assert key in allowed_keys, f"{key} missing from web_panel.py allowed"
+    missing_in_ui = [k for k in allowed_keys if k not in ui]
+    assert not missing_in_ui, f"Settings missing in web_ui.html: {missing_in_ui}"
+    assert "muse-ember" in ui

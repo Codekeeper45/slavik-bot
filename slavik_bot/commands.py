@@ -1650,16 +1650,24 @@ class CommandHandler:
             if not is_owner:
                 await reply_html("Настройки речи доступны только Embro")
                 return True
-            from .style_coach import DEFAULT_STYLE_COACH_MODEL, DEFAULT_STYLE_COACH_INTENSITY, DEFAULT_STYLE_COACH_MODE
+            from .style_coach import (
+                DEFAULT_STYLE_COACH_INTENSITY,
+                DEFAULT_STYLE_COACH_MODE,
+                DEFAULT_STYLE_COACH_MODEL,
+                DEFAULT_STYLE_CONSULT_MODEL,
+            )
             cfg = await self.db.get_chat(chat_id) or {}
             model = str(cfg.get("style_coach_model_override") or "").strip() or await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL)
+            consult_model = await self.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL)
             intensity = str(cfg.get("style_coach_intensity_override") or "").strip() or await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY)
             mode = await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE)
             enabled = await self.db.get_setting("style_coach_enabled", "0")
+            post_on = str(await self.db.get_setting("style_post_tool_enabled", "1") or "1").strip() != "0"
             state = "выключен" if enabled != "1" else "по запросу" if mode == "consult_only" else "включён"
             await reply_html(
-                f"Манера речи · <code>peak8</code> (8 декабря)\n"
-                f"Коуч {state} · <code>{esc_html(model)}</code> · {esc_html(intensity)}"
+                f"Манера речи · <code>HuntYourMind+</code> (дуэт GPT ↔ GLM)\n"
+                f"Стиль {state} · <code>{esc_html(model)}</code> · пост-тул {'вкл' if post_on else 'выкл'} · {esc_html(intensity)}\n"
+                f"Советник (<code>style_consult</code>) · <code>{esc_html(consult_model)}</code>"
             )
             return True
 

@@ -5085,7 +5085,8 @@ class SlavikUserbot:
                         _sc_enabled
                         and _sc_post_enabled
                         and _is_slavik_persona
-                        and not _skip_sc
+                        and trigger_kind != "bot_callback_prompt"
+                        and _sc_mode != "consult_only"
                         and not post_style_done
                         and tool_names
                         and draft_text
@@ -5131,7 +5132,8 @@ class SlavikUserbot:
                                     str(pt_out["hint"]),
                                     intensity=str(pt_out.get("intensity") or _sc_int),
                                 )
-                                messages.append(res.get("raw_message") or {"role": "assistant", "content": draft_text})
+                                # Always append clean text-only assistant message (never raw tool_calls on last_step!)
+                                messages.append({"role": "assistant", "content": draft_text})
                                 messages.append({"role": "user", "content": _pt_note})
                                 res_pol = await self.llm.chat_complete(
                                     messages,
@@ -5476,7 +5478,7 @@ class SlavikUserbot:
                         else:
                             if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
                                 out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
-                            if style_coach_echo and (step == 0 or len(out_s) > 1200 or fn in ("web_search", "web_extract", "fetch_url", "web_research", "browser")):
+                            if style_coach_echo and (step == 0 or len(out_s) > 1200 or fn in ("web_search", "web_extract", "fetch_url", "web_research", "browser", "browser_agent")):
                                 out_s = out_s + style_coach_echo
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.

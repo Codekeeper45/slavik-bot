@@ -268,6 +268,10 @@ async def run_browser_subagent(
             return json.dumps({"error": f"Недопустимое действие {act}. Используй: {', '.join(_SUB_ACTIONS)}"}, ensure_ascii=False)
         # Subagent NEVER sends straight into Telegram; it saves artifacts for Slavik/delivery.
         b_args["send"] = False
+        if act == "close":
+            target_tab = str(b_args.get("tab") or active_tab or "").strip()
+            if target_tab and opened_tabs and target_tab not in opened_tabs:
+                return json.dumps({"error": "Нельзя закрывать чужую вкладку вне сессии субагента."}, ensure_ascii=False)
         if not b_args.get("tab") and active_tab and act not in ("open", "tabs"):
             b_args["tab"] = active_tab
         try:
@@ -276,7 +280,7 @@ async def run_browser_subagent(
                 tid = str(res_obj.get("tab") or "").strip()
                 if tid:
                     active_tab = tid
-                    if act == "open":
+                    if act == "open" or (act == "screenshot" and bool(b_args.get("url"))):
                         opened_tabs.add(tid)
                 if act == "close":
                     closed_t = str(res_obj.get("closed") or "")
@@ -378,7 +382,7 @@ async def run_browser_subagent(
 
         if want_screenshot and not artifacts and active_tab and (deadline - time.monotonic()) > 2.0:
             try:
-                sc_res = await browser._run(api, user_scope, ctx, {"action": "screenshot", "tab": active_tab, "send": False}, executor=executor)
+                sc_res = await browser._run(api, user_scope, ctx, {"action": "screenshot", "tab": active_tab, "send": False}, executor=eff_executor)
                 _extract_artifacts_from_obj(sc_res, artifacts)
             except Exception:
                 pass
@@ -400,7 +404,7 @@ async def run_browser_subagent(
         # Clean up ONLY temporary tabs opened by this subagent run
         for tid in list(opened_tabs):
             try:
-                await browser._run(api, user_scope, ctx, {"action": "close", "tab": tid}, executor=executor)
+                await browser._run(api, user_scope, ctx, {"action": "close", "tab": tid}, executor=eff_executor)
             except Exception:
                 pass
         if close_api and api is not None:
@@ -448,6 +452,10 @@ class BrowserAgentManager:
         rows = [j for j in self.jobs.values() if int(j.chat_id) == int(chat_id)]
         rows.sort(key=lambda j: j.created_at, reverse=True)
         return [j.to_dict() for j in rows[:limit]]
+
+    def list_all_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
+        return [{"chat_id": int(j.chat_id), **j.to_dict()} for j in rows[:limit]]
 
     def get_job(self, chat_id: int, job_id: str) -> Optional[BrowserAgentJob]:
         j = self.jobs.get(str(job_id or "").strip())
@@ -709,7 +717,12 @@ async def execute(ctx: Any, args: dict[str, Any], *, executor: Any = None) -> st
     url = str(args.get("url") or "").strip()
     mode = str(args.get("mode") or "sync").strip().lower()
     want_sc = bool(args.get("want_screenshot", False))
-    max_steps = int(args.get("max_steps") or (MAX_BG_STEPS if mode == "background" else MAX_SYNC_STEPS))
+    default_steps = MAX_BG_STEPS if mode == "background" else MAX_SYNC_STEPS
+    try:
+        raw_ms = args.get("max_steps")
+        max_steps = max(2, min(MAX_BG_STEPS, int(raw_ms) if raw_ms is not None else default_steps))
+    except (TypeError, ValueError):
+        max_steps = default_steps
 
     if mode == "background":
         if mgr is None:
