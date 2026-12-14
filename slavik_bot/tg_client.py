@@ -5382,7 +5382,7 @@ class SlavikUserbot:
                         else:
                             if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
                                 out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
-                            if style_coach_echo and (step == 0 or len(out_s) > 1200 or fn in ("web_search", "web_extract", "fetch_url", "web_research")):
+                            if style_coach_echo and (step == 0 or len(out_s) > 1200 or fn in ("web_search", "web_extract", "fetch_url", "web_research", "browser")):
                                 out_s = out_s + style_coach_echo
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.

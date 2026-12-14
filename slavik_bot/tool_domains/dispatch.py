@@ -503,6 +503,7 @@ class ToolDispatchMixin:
                     ref_notes=ref_notes,
                     edit_mode=eff_edit_mode,
                     no_refs=no_refs_arg,
+                    aspect_ratio=str(args.get("aspect_ratio") or "").strip(),
                     # v15.2: the art director and the self-check read the person's own words, not only the retelling
                     ask={"msg_id": int(c.msg_id or 0), "author": c.sender_name, "text": str(c.trigger_text or "")[:1200],
                          "reply_to": int(c.reply_to_id or 0)},

@@ -6,8 +6,9 @@ import hmac
 import json
 import os
 import re
+from collections import OrderedDict
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -26,19 +27,28 @@ _BATCH_ALLOWED_ACTIONS = frozenset({
     "click", "type", "press", "hover", "select", "scroll", "scroll_to", "wait", "wait_text", "play",
 })
 _NOISY_IMG_RE = re.compile(r"(?:fonts\.gstatic\.com|/favicon\.|1x1|pixel\.gif|spacer\.gif|blank\.gif)", re.I)
+_NOISY_LINK_RE = re.compile(
+    r"(?:^https?://(?:support|accounts|policies|maps|translate)\.google\.com/|"
+    r"^https?://(?:www\.)?google\.com/(?:webhp|preferences|advanced_search|history|intl|goto|setprefs|services|about))",
+    re.I,
+)
+_REF_LINE_RE = re.compile(r'-\s+(?:link|button|menuitem|tab|heading)\s+"([^"]{1,160})"\s*\[?(e\d{1,6})\]?', re.I)
+_URL_LINE_RE = re.compile(r"-\s+/url:\s*(\S+)", re.I)
+# Tiny per-(user,tab) LRU cache of last snapshot's ref -> {text, url} so click(ref) recovers cleanly if Camofox /click 500s
+_REF_CACHE: OrderedDict[tuple[str, str], dict[str, dict[str, str]]] = OrderedDict()
 
 TOOL_SCHEMA = schema(
     "browser",
-    "Живой браузер (Browser-Use v2) для JS-сайтов, поиска, форм, чтения, скачивания и проверки глазами. "
-    "open(url) открывает вкладку. Дальше передавай tab и ref [e12] из snapshot или координаты x,y из find/vision. "
-    "Быстрый DOM без таймаутов: read(offset) читает чистый текст страницы (~30мс); find(query) ищет видимые кнопки/ссылки/поля с rect и center=[x,y]. "
-    "type(ref,text,clear=true,submit=true) очищает поле, вводит текст и жмёт Enter за 1 шаг. "
+    "Живой браузер (Browser-Use v2) для JS-сайтов, форм, кнопок, чтения, скачивания и проверки глазами. "
+    "Для обычного поиска в сети сначала используй web_search (быстрее в 10 раз); browser бери для уже найденных URL, JS-сайтов, форм, кнопок и скриншотов. "
+    "open(url) открывает вкладку. Дальше передавай tab и ref [e12] из snapshot или query/x,y. "
+    "Быстрый DOM без таймаутов: read(offset) читает текст (~30мс); find(query) ищет видимые кнопки/ссылки/поля с center=[x,y]; links(query,limit) отдаёт чистые ссылки страницы (без редиректов Google). "
+    "click принимает ref, query (текст кнопки/ссылки) или x,y. type(ref,text,clear=true,submit=true) очищает поле, вводит текст и жмёт Enter за 1 шаг. "
     "batch(steps=[...]) выполняет до 8 шагов подряд за 1 вызов (click, type, press, scroll_to, wait_text, hover, select, play). "
-    "wait_text(text) ждёт появления текста на SPA; scroll_to(position='top'|'middle'|'bottom' или y) прыгает по странице; hover(x,y) наводит курсор; select(value/label) выбирает <select>. "
-    "vision(question,crop=[x,y,w,h]) смотрит экран (или зум-область crop). screenshot(tab|url,send=true,full_page=true,crop=[x,y,w,h]) делает снимок. "
+    "wait_text(text) ждёт текст на SPA; scroll_to(position='top'|'middle'|'bottom' или y) скроллит; hover(x,y) наводит курсор; select(value/label) выбирает <select>. "
+    "vision(question,crop=[x,y,w,h]) смотрит экран (или зум crop). screenshot(tab|url,send=true,full_page=true,crop=[x,y,w,h]) делает снимок. "
     "media показывает крупные картинки/видео/холсты (без иконок) с index; downloads — скачанные файлы; download(url|index|download_id,send=true,as_file,workspace) качает до 25 МБ; send(artifact) шлёт позже. "
-    "play(events) — мышь/клавиатура/колесо/рисование (click/move/hover/double/draw/wheel/clear/key/text/wait). "
-    "tabs показывает открытые вкладки (до 8). Только публичные сайты, без паролей/личных данных.",
+    "play(events) — мышь/клавиатура/колесо/рисование. tabs показывает вкладки (до 8). Только публичные сайты, без паролей.",
     {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "tab": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"},
@@ -144,12 +154,58 @@ def _payload(action, args):
     return {}
 
 
+def _clean_link_url(raw_url: str) -> str:
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    sp = urlsplit(u)
+    if sp.scheme not in ("http", "https"):
+        return ""
+    host = (sp.hostname or "").lower()
+    if host in ("google.com", "www.google.com") and sp.path == "/url":
+        qs = parse_qs(sp.query)
+        target = (qs.get("q") or qs.get("url") or [""])[0].strip()
+        if target.startswith(("http://", "https://")):
+            u = target
+    if _NOISY_LINK_RE.search(u):
+        return ""
+    return u
+
+
+def _cache_snapshot_refs(user: str, tab: str, snapshot_text: str) -> None:
+    if not snapshot_text:
+        return
+    mapping: dict[str, dict[str, str]] = {}
+    last_ref = ""
+    for ln in snapshot_text.splitlines():
+        m_r = _REF_LINE_RE.search(ln)
+        if m_r:
+            txt, ref_id = m_r.group(1).strip(), m_r.group(2).strip()
+            mapping[ref_id] = {"text": txt, "url": ""}
+            last_ref = ref_id
+            continue
+        if last_ref:
+            m_u = _URL_LINE_RE.search(ln)
+            if m_u:
+                u_val = _clean_link_url(m_u.group(1))
+                if u_val:
+                    mapping[last_ref]["url"] = u_val
+                last_ref = ""
+    if mapping:
+        key = (str(user), str(tab))
+        _REF_CACHE[key] = mapping
+        _REF_CACHE.move_to_end(key)
+        while len(_REF_CACHE) > 64:
+            _REF_CACHE.popitem(last=False)
+
+
 async def _snapshot(api, user, tab, offset):
     data = await _request(api, user, "GET", f"/tabs/{tab}/snapshot", offset=offset)
     url = data.get("url") or ""
     if not check_url_static(url)[0]:
         raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
     raw = data.get("snapshot") or ""
+    _cache_snapshot_refs(user, tab, raw)
     result = {"tab": tab, "url": url, "snapshot": raw[:PAGE]}
     if len(raw) > PAGE:
         result["next_offset"] = offset + len(raw[:PAGE].encode("utf-16-le")) // 2
@@ -254,6 +310,33 @@ async def _run(api, user, ctx, args, executor=None):
         return out_fb
 
     async def _exec_interactive(act_name, act_args):
+        if act_name == "click":
+            if all(isinstance(act_args.get(k), (int, float)) for k in ("x", "y")):
+                return await command("click_match", x=float(act_args["x"]), y=float(act_args["y"]))
+            if not act_args.get("ref") and str(act_args.get("query") or act_args.get("text") or "").strip():
+                q_clk = str(act_args.get("query") or act_args.get("text") or "").strip()
+                res_cm = await command("click_match", query=q_clk)
+                if isinstance(res_cm, dict) and res_cm.get("method") == "href_only" and res_cm.get("href"):
+                    href_c = _clean_link_url(res_cm["href"])
+                    if href_c and check_url_static(href_c)[0]:
+                        await assert_public_url(href_c)
+                        return await _request(api, user, "POST", path + "/navigate", url=href_c)
+                return res_cm
+            pay_c = _payload("click", act_args)
+            try:
+                return await _request(api, user, "POST", path + "/click", **pay_c)
+            except (ValueError, httpx.HTTPStatusError):
+                # Recover cleanly when Camofox /click fails (e.g. 500/422 on Google SERP overlays) using last snapshot ref metadata!
+                cached = (_REF_CACHE.get((str(user), str(tab))) or {}).get(pay_c["ref"])
+                if cached:
+                    c_url = cached.get("url") or ""
+                    if c_url and check_url_static(c_url)[0]:
+                        await assert_public_url(c_url)
+                        return await _request(api, user, "POST", path + "/navigate", url=c_url)
+                    c_txt = cached.get("text") or ""
+                    if c_txt:
+                        return await command("click_match", query=c_txt)
+                raise
         if act_name == "type":
             if act_args.get("clear") is True:
                 ref_c = str(act_args.get("ref") or "").strip("[]@ ")
@@ -389,19 +472,46 @@ async def _run(api, user, ctx, args, executor=None):
         state = await command("play", events=args["events"])
         state.pop("media", None)
         return {"tab": tab, **state}
-    if action in ("links", "images"):
-        fields = {"limit": 25, "offset": offset} if action == "links" else {"limit": 35, "includeData": "false"}
-        data = await _request(api, user, "GET", path + "/" + action, **fields)
+    if action == "links":
+        q_lnk = str(args.get("query") or "").strip()
+        lim_lnk = max(1, min(40, int(args.get("limit") or 25)))
+        try:
+            data = await command("links", query=q_lnk, offset=offset, limit=lim_lnk)
+        except Exception:
+            data = await _request(api, user, "GET", path + "/links", limit=lim_lnk, offset=offset)
         entries = []
-        for item in data.get(action, []):
+        seen_u: set[str] = set()
+        for item in data.get("links", []):
+            raw_link = item.get("url") or item.get("href") or ""
+            link = _clean_link_url(raw_link)
+            if not link or link in seen_u or not check_url_static(link)[0]:
+                continue
+            txt_l = str(item.get("text") or "")[:160]
+            if q_lnk and (q_lnk.lower() not in txt_l.lower() and q_lnk.lower() not in link.lower()):
+                continue
+            seen_u.add(link)
+            entries.append({"url": link, "text": txt_l})
+            if len(entries) >= lim_lnk:
+                break
+        return {
+            "tab": tab, "links": entries,
+            "total": data.get("total", len(entries)),
+            "next_offset": data.get("nextOffset"),
+            "pagination": data.get("pagination"),
+        }
+    if action == "images":
+        fields = {"limit": 35, "includeData": "false"}
+        data = await _request(api, user, "GET", path + "/images", **fields)
+        entries = []
+        for item in data.get("images", []):
             link = item.get("url") or item.get("src") or ""
-            if action == "images" and _NOISY_IMG_RE.search(link):
+            if _NOISY_IMG_RE.search(link):
                 continue
             if check_url_static(link)[0]:
                 entries.append({"url": link, "text": (item.get("text") or item.get("alt") or "")[:140]})
             if len(entries) >= 25:
                 break
-        return {"tab": tab, action: entries, "pagination": data.get("pagination")}
+        return {"tab": tab, "images": entries, "pagination": data.get("pagination")}
     if action in ("screenshot", "vision") or (action == "open" and args.get("send") is True):
         crop_rect = _validate_crop(args.get("crop"))
         screen_kw = {"fullPage": action == "screenshot" and args.get("full_page") is True and not crop_rect}

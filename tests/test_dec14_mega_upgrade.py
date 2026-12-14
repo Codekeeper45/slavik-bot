@@ -413,3 +413,55 @@ async def test_browser_files_sandbox_guard_and_webp_to_photo(browser_exec):
     assert captured["method"] == "send_photo"
     assert captured["name"].endswith(".png")
     assert captured["raw"].startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.asyncio
+async def test_browser_links_unwraps_google_filters_query_and_click_recovers_on_500(browser_exec, monkeypatch):
+    # 1. links(query=...) unwraps google.com/url?q=... and filters out support.google.com & /goto?url=...
+    monkeypatch.setattr(browser, "_request", AsyncMock(side_effect=[
+        {"tabs": [{"tabId": "t1", "url": "https://www.google.com/search?q=urara"}]},
+        {"links": [
+            {"url": "https://support.google.com/websearch/answer/181196", "text": "Accessibility help"},
+            {"url": "https://www.google.com/goto?url=CAESiAEBxCJF17JH", "text": "Haru Urara opaque redirect"},
+            {"url": "https://www.google.com/url?q=https://reddit.com/r/UmaMusume/comments/abc/haru_urara&sa=U", "text": "Haru Urara Cheers Up Trainer"},
+        ], "total": 3},
+    ]))
+    r_links = json.loads(await browser.run(browser_exec.ctx, {"action": "links", "tab": "t1", "query": "Haru Urara", "limit": 20}, executor=browser_exec))
+    assert len(r_links["links"]) == 1
+    assert r_links["links"][0]["url"] == "https://reddit.com/r/UmaMusume/comments/abc/haru_urara"
+
+    # 2. click(ref="e9") recovers via cached snapshot URL when Camofox /click raises 500/422!
+    user_key = browser._scope(browser_exec.ctx, "test-key")
+    browser._cache_snapshot_refs(
+        user_key, "t1",
+        '- link "Haru Urara Comic" [e9]:\n  - /url: https://www.google.com/url?q=https://example.org/comic&sa=U\n',
+    )
+    seq = []
+    async def _fake_click_500(client, user, method, path, **fields):
+        seq.append((method, path, fields))
+        if path == "/tabs":
+            return {"tabs": [{"tabId": "t1", "url": "https://www.google.com/search?q=urara"}]}
+        if path == "/tabs/t1/click":
+            raise ValueError("Браузер отклонил действие (Internal server error)")
+        if path == "/tabs/t1/navigate":
+            return {"ok": True}
+        if path == "/tabs/t1/snapshot":
+            return {"url": "https://example.org/comic", "snapshot": "Comic page loaded"}
+        return {"ok": True}
+
+    monkeypatch.setattr(browser, "_request", _fake_click_500)
+    monkeypatch.setattr(browser, "assert_public_url", AsyncMock())
+    r_clk = json.loads(await browser.run(browser_exec.ctx, {"action": "click", "tab": "t1", "ref": "e9"}, executor=browser_exec))
+    assert r_clk["url"] == "https://example.org/comic"
+    assert any(p == "/tabs/t1/navigate" and f.get("url") == "https://example.org/comic" for _, p, f in seq)
+
+
+def test_order_line_keeps_full_marked_user_script():
+    from slavik_bot.art_pipeline import _order_line
+
+    long_script = "Нарисуй комикс: " + ("подробность сцены и реплика " * 22) + "ФИНАЛЬНЫЙ_ПОВОРОТ"
+    assert len(long_script) > 600
+    line_marked = _order_line({"msg_id": 781134, "sender_name": "Nds", "text": long_script}, mark=True)
+    assert "ФИНАЛЬНЫЙ_ПОВОРОТ" in line_marked
+    line_unmarked = _order_line({"msg_id": 781130, "sender_name": "Other", "text": long_script}, mark=False)
+    assert "ФИНАЛЬНЫЙ_ПОВОРОТ" not in line_unmarked

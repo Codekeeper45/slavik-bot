@@ -168,6 +168,115 @@ async function findElements(page, query = '', limit = 20) {
   }, { q, lim });
 }
 
+async function extractLinks(page, { query = '', offset = 0, limit = 25 } = {}) {
+  const q = String(query || '').trim().toLowerCase().slice(0, 200);
+  const off = Math.max(0, Number.isInteger(offset) ? offset : 0);
+  const lim = Math.max(1, Math.min(40, Number.isInteger(limit) ? limit : 25));
+  return page.evaluate(({ q, off, lim }) => {
+    const unwrapUrl = raw => {
+      try {
+        const u = new URL(raw, location.href);
+        if (!/^https?:$/.test(u.protocol)) return '';
+        const host = u.hostname.toLowerCase();
+        // Unwrap Google /url?q=... or /url?url=... redirects into real target URLs
+        if ((host === 'www.google.com' || host === 'google.com') && u.pathname === '/url') {
+          const target = u.searchParams.get('q') || u.searchParams.get('url') || '';
+          if (/^https?:\/\//.test(target)) return target;
+        }
+        // Filter search-engine chrome, opaque /goto redirects, account/support links
+        if (/(?:^|\.)(?:support|accounts|policies|maps|translate)\.google\.com$/i.test(host)) return '';
+        if ((host === 'www.google.com' || host === 'google.com') &&
+            /^\/(?:webhp|preferences|advanced_search|history|intl|goto|setprefs|services|about)/i.test(u.pathname)) return '';
+        if ((host === 'www.google.com' || host === 'google.com') && u.pathname === '/search' &&
+            (u.searchParams.has('udm') || u.searchParams.has('sca_esv') || u.searchParams.has('tbm'))) return '';
+        return u.href;
+      } catch {
+        return '';
+      }
+    };
+    const seen = new Set();
+    const cleaned = [];
+    for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+      const url = unwrapUrl(a.getAttribute('href') || a.href || '');
+      if (!url || seen.has(url)) continue;
+      const r = a.getBoundingClientRect();
+      if (r.width < 1 && r.height < 1) continue;
+      const rawTxt = String(a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+      const card = a.closest('article,li,[data-hveid],div');
+      const heading = card ? String(card.querySelector('h1,h2,h3')?.innerText || '').replace(/\s+/g, ' ').trim() : '';
+      const txt = rawTxt || heading;
+      if (q) {
+        const hay = `${txt} ${heading} ${url}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      seen.add(url);
+      cleaned.push({ url: url.slice(0, 1200), text: txt.slice(0, 160) });
+    }
+    const slice = cleaned.slice(off, off + lim);
+    return {
+      url: location.href,
+      links: slice,
+      total: cleaned.length,
+      hasMore: off + lim < cleaned.length,
+      nextOffset: off + lim < cleaned.length ? off + lim : null,
+    };
+  }, { q, off, lim });
+}
+
+async function clickMatch(page, { query = '', x, y } = {}) {
+  if (Number.isFinite(x) && Number.isFinite(y)) {
+    await page.mouse.click(x, y);
+    return { ok: true, method: 'xy', x: Math.round(x), y: Math.round(y) };
+  }
+  const q = String(query || '').trim().toLowerCase().slice(0, 200);
+  if (!q) throw Error('click_match requires query or x,y');
+  const hit = await page.evaluate(needle => {
+    const sel = 'a[href],button,[role="button"],[role="link"],h3,input[type="submit"]';
+    const els = Array.from(document.querySelectorAll(sel));
+    let best = null;
+    for (const el of els) {
+      const txt = String(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').replace(/\s+/g, ' ').trim();
+      if (!txt.toLowerCase().includes(needle)) continue;
+      const st = getComputedStyle(el);
+      if (st.visibility === 'hidden' || st.display === 'none') continue;
+      best = el;
+      break;
+    }
+    if (!best) return null;
+    const anchor = best.closest('a[href]');
+    const targetEl = anchor || best;
+    targetEl.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = targetEl.getBoundingClientRect();
+    let href = anchor ? String(anchor.href || '') : '';
+    try {
+      if (href) {
+        const u = new URL(href);
+        if ((u.hostname === 'www.google.com' || u.hostname === 'google.com') && u.pathname === '/url') {
+          href = u.searchParams.get('q') || u.searchParams.get('url') || href;
+        }
+      }
+    } catch {}
+    return {
+      cx: Math.round(r.x + Math.max(2, r.width) / 2),
+      cy: Math.round(r.y + Math.max(2, r.height) / 2),
+      w: Math.round(r.width),
+      h: Math.round(r.height),
+      href: /^https?:\/\//.test(href) ? href : '',
+      text: String(targetEl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+    };
+  }, q);
+  if (!hit) throw Error(`no visible clickable match for "${q.slice(0, 48)}"`);
+  if (hit.w > 0 && hit.h > 0 && hit.cx >= 0 && hit.cy >= 0) {
+    await page.mouse.click(hit.cx, hit.cy);
+    await new Promise(r => setTimeout(r, 350));
+    return { ok: true, method: 'scroll_click', x: hit.cx, y: hit.cy, text: hit.text, href: hit.href || undefined };
+  }
+  if (hit.href) {
+    return { ok: true, method: 'href_only', href: hit.href, text: hit.text };
+  }
+  throw Error('matched element has zero size');
+}
+
 async function scrollToPos(page, { y, position }) {
   return page.evaluate(({ yVal, pos }) => {
     const maxY = Math.max(0, (document.documentElement?.scrollHeight || 0) - innerHeight);
@@ -285,6 +394,8 @@ export function install(app, { sessions, normalizeUserId, findTab, withTabLock, 
         if (op === 'media') return scene(page, Number.isInteger(offset) ? offset : 0, !!includeTiny);
         if (op === 'read') return readPage(page, offset, limit);
         if (op === 'find') return findElements(page, query, limit);
+        if (op === 'links') return extractLinks(page, { query, offset, limit });
+        if (op === 'click_match') return clickMatch(page, { query, x, y });
         if (op === 'hover') {
           if (!Number.isFinite(x) || !Number.isFinite(y)) throw Error('hover requires x,y');
           await page.mouse.move(x, y);

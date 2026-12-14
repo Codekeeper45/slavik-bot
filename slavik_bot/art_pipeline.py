@@ -444,7 +444,9 @@ ORDER_CONTEXT_LINES = 12
 def _order_line(row: dict[str, Any], *, mark: bool = False) -> str:
     """One chat message for the art director: who, what they wrote, what was in the picture."""
     who = "Славик" if row.get("is_bot") else (re.sub(r"\s+", " ", str(row.get("sender_name") or "?")).strip()[:28] or "?")
-    txt = re.sub(r"\s+", " ", str(row.get("text") or "")).strip()[:320]
+    # Never chop the user's own order message mid-script (mark=True keeps up to 1200 chars!)
+    lim = 1200 if mark else 280
+    txt = re.sub(r"\s+", " ", str(row.get("text") or "")).strip()[:lim]
     if row.get("media_type"):
         md = _clean_ref_desc(row.get("media_desc") or "", max_len=180)
         txt = (txt + f" [{row['media_type']}{': ' + md if md else ''}]").strip()
@@ -1554,13 +1556,14 @@ class ArtPipeline:
                 # Vision-preserving fallback BEFORE dropping to text-only!
                 user_contents.append((parts, aux_model))
         user_contents.append((user_msg, aux_model))  # text-only retry if the model or provider rejects images
+        pm_temp = 0.35 if ref_images else 0.5
         for content, call_model in user_contents:
             try:
                 # v15.2: the art director always thinks a moment: the style and the atmosphere are chosen, not defaulted
                 res = await self.llm.chat_complete(
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
                     model=call_model,
-                    temperature=0.5,
+                    temperature=pm_temp,
                     reasoning_effort="low",
                     max_tokens=3600,
                     session_key="prompt_master",
@@ -1855,6 +1858,7 @@ class ArtPipeline:
         ref_notes: str = "",
         edit_mode: bool = False,
         no_refs: bool = False,
+        aspect_ratio: str = "",
         album: Any = None,
         album_slot: int = -1,
         ask: Optional[dict[str, Any]] = None,
@@ -1893,6 +1897,7 @@ class ArtPipeline:
                 ref_notes=str(ref_notes or "").strip()[:500],
                 edit_mode=bool(edit_mode),
                 no_refs=bool(no_refs),
+                aspect_ratio=str(aspect_ratio or "").strip(),
                 album=album if not as_sticker else None,
                 album_slot=int(album_slot),
             )
@@ -1923,6 +1928,7 @@ class ArtPipeline:
                 "ref_notes": str(ref_notes or "").strip()[:500],
                 "edit_mode": bool(edit_mode),
                 "no_refs": bool(no_refs),
+                "aspect_ratio": str(aspect_ratio or "").strip(),
                 "ask": dict(job.ask),
             },
         )
@@ -1970,6 +1976,7 @@ class ArtPipeline:
         ref_notes: str = "",
         edit_mode: bool = False,
         no_refs: bool = False,
+        aspect_ratio: str = "",
         album: Any = None,
         album_slot: int = -1,
     ) -> None:
@@ -2255,9 +2262,10 @@ class ArtPipeline:
             # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
             # spell out exactly what to take from each ref, every text element to render, and a checklist for self-check.
             plan: dict[str, Any]
-            pre_lore = await self.db.search_lore(job.raw_request, limit=4, chat_id=job.chat_id, kind="community")
+            lore_q = f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}".strip()
+            pre_lore = await self.db.search_lore(lore_q, limit=5, chat_id=job.chat_id, kind="community")
             pre_lore_ctx = [
-                f"{lr.get('title', '')}: {str(lr.get('content') or '')[:220]}"
+                f"{lr.get('title', '')}: {str(lr.get('content') or '')[:320]}"
                 for lr in pre_lore if str(lr.get("content") or "").strip()
             ]
             order_ctx = await self.order_context(job.chat_id, job.ask, thread_id=int(thread_id or 0))
@@ -2337,7 +2345,7 @@ class ArtPipeline:
             job.refs_planned = list(ref_sources[:16])
             img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
             job.model = img_model
-            eff_aspect_ratio = "1:1" if as_sticker else str(plan.get("aspect_ratio") or ("auto" if edit_mode else "1:1")).strip()
+            eff_aspect_ratio = "1:1" if as_sticker else str(aspect_ratio or plan.get("aspect_ratio") or ("auto" if edit_mode else "1:1")).strip()
 
             if job.pending_clarifications:
                 _pre_clars = list(job.pending_clarifications)
@@ -2959,6 +2967,7 @@ class ArtPipeline:
                         ref_notes=str(sp.get("ref_notes") or ""),
                         edit_mode=bool(sp.get("edit_mode", False)),
                         no_refs=bool(sp.get("no_refs", False)),
+                        aspect_ratio=str(sp.get("aspect_ratio") or ""),
                         ask=sp.get("ask") if isinstance(sp.get("ask"), dict) else None,
                     )
                 resumed += 1
