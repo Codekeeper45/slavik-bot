@@ -297,3 +297,18 @@ async def test_browser_agent_sync_and_background_lifecycle(monkeypatch):
     assert job.delivered is True and sent_bursts == ["Проверил сайт: цена 42 бакса."]
     st_j = json.loads(await ba.execute(ctx_bg, {"action": "status", "job_id": out_j["job_id"]}))
     assert st_j["status"] == "done" and st_j["delivered"] is True
+
+
+@pytest.mark.asyncio
+async def test_browser_files_deliver_safe_without_action_and_subagent_executor_fallback(tmp_path):
+    from slavik_bot.tool_domains import browser_files
+    # Minimal 1x1 valid PNG
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    fake_exec = SimpleNamespace(
+        ctx=SimpleNamespace(settings=SimpleNamespace(db_path=tmp_path / "slavik.db"), chat={})
+    )
+    res = await browser_files.deliver(fake_exec, "sl-" + "a" * 32, {"send": False}, "shot.png", png_1x1)
+    assert res["sent"] is False and res["artifact"].endswith(".png") and res["bytes"] == len(png_1x1)

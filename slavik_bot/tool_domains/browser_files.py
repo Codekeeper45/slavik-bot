@@ -94,7 +94,7 @@ async def deliver(executor, user, args, name=None, raw=None):
         if not (ws / export).exists():
             raise ValueError("Квота файлов исчерпана")
         result["path"] = "/workspace/" + export
-    if args["action"] == "send" or args.get("send") is True:
+    if args.get("action") == "send" or args.get("send") is True:
         as_file = args.get("as_file") is True
         send_name, send_raw, send_mime = name, raw, mime
         if not as_file and send_mime == "image/webp":

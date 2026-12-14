@@ -14,6 +14,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -257,6 +258,8 @@ async def run_browser_subagent(
     else:
         user_scope = _user_override or "test-browser-subagent"
 
+    eff_executor = executor if executor is not None else SimpleNamespace(ctx=ctx)
+
     async def _call_browse(raw_args: dict[str, Any]) -> str:
         nonlocal active_tab
         b_args = dict(raw_args or {})
@@ -268,7 +271,7 @@ async def run_browser_subagent(
         if not b_args.get("tab") and active_tab and act not in ("open", "tabs"):
             b_args["tab"] = active_tab
         try:
-            res_obj = await browser._run(api, user_scope, ctx, b_args, executor=executor)
+            res_obj = await browser._run(api, user_scope, ctx, b_args, executor=eff_executor)
             if isinstance(res_obj, dict):
                 tid = str(res_obj.get("tab") or "").strip()
                 if tid:
@@ -293,13 +296,13 @@ async def run_browser_subagent(
         init_note = ""
         if clean_url:
             try:
-                open_res = await browser._run(api, user_scope, ctx, {"action": "open", "url": clean_url, "send": False}, executor=executor)
+                open_res = await browser._run(api, user_scope, ctx, {"action": "open", "url": clean_url, "send": False}, executor=eff_executor)
                 if isinstance(open_res, dict) and open_res.get("tab"):
                     active_tab = str(open_res["tab"])
                     opened_tabs.add(active_tab)
                     _extract_urls_from_obj(open_res, visited_urls)
                     read_res = await browser._run(
-                        api, user_scope, ctx, {"action": "read", "tab": active_tab, "offset": 0, "limit": 4500}, executor=executor
+                        api, user_scope, ctx, {"action": "read", "tab": active_tab, "offset": 0, "limit": 4500}, executor=eff_executor
                     )
                     init_payload = json.dumps(read_res, ensure_ascii=False)[:4800]
                     init_note = (
@@ -642,7 +645,7 @@ class BrowserAgentManager:
                         await browser_files.deliver(
                             executor,
                             user_scope,
-                            {"artifact": job.artifacts[0], "send": True, "caption": raw_draft[:950]},
+                            {"action": "send", "artifact": job.artifacts[0], "send": True, "caption": raw_draft[:950]},
                         )
                         job.delivered = True
                         return
