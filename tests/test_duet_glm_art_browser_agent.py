@@ -99,6 +99,9 @@ async def test_post_tool_style_pass_skip_and_execution():
     assert "ЧЕРНОВИК GPT" in kw["messages"][1]["content"]
     note = sc.format_post_tool_director_note(res["hint"])
     assert "ФИНАЛЬНАЯ РЕЖИССУРА ГОЛОСА" in note and res["hint"] in note
+    assert "не сглаживай" in note
+    tail = sc.format_style_coach_tail_block("Оба говно, но чернослив хотя бы честно высох")
+    assert "не сглаживай" in tail and "Совет можешь отбросить" not in tail
 
 
 @pytest.mark.asyncio
