@@ -86,9 +86,12 @@ from .style_coach import (
     build_style_coach_context,
     peak8_recent_replies,
     FACT_FOCUS,
+    format_post_tool_director_note,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
+    generate_post_tool_style_pass,
     generate_style_coach_hint,
+    should_skip_post_tool_style,
     should_skip_style_coach_trivial,
 )
 from .media_gate import MediaEgressGate, compute_dhash
@@ -212,7 +215,7 @@ class SlavikUserbot:
         self.llm = llm
         if hasattr(self.llm, "set_usage_callback"):
             self.llm.set_usage_callback(self._on_llm_usage)
-        self.vec_mem = HybridVectorMemory(db, llm, enable_micro_batch=True)
+        self.vec_mem = HybridVectorMemory(db, llm, enable_micro_batch=True, batch_delay_sec=30.0)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.associations = AssociationEngine()
         from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker
@@ -233,8 +236,10 @@ class SlavikUserbot:
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills", llm=llm)
         self.sticker_pack = SlavikStickerPackManager(db)
         from .stream_moments import StreamMoments
+        from .tool_domains.browser_agent import BrowserAgentManager
 
         self.stream_moments = StreamMoments(settings, db, llm)
+        self.browser_agent = BrowserAgentManager(self)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
         self.art = ArtPipeline(
             settings, db, llm, self.sender,
@@ -1623,7 +1628,7 @@ class SlavikUserbot:
                     except Exception:
                         pass
                     if self.vec_mem is not None:
-                        await self.vec_mem.index_items([{
+                        await self.vec_mem.enqueue_item({
                             "chat_id": int(chat_id),
                             "thread_id": 0,
                             "kind": "gif",
@@ -1631,7 +1636,7 @@ class SlavikUserbot:
                             "ts": now,
                             "author": f"гифка [чат от {sender_name}]"[:64],
                             "text": f"{gdesc} | {caption}".strip()[:600],
-                        }])
+                        })
                 return
 
             dh = compute_dhash(raw)
@@ -1754,7 +1759,7 @@ class SlavikUserbot:
                 except Exception:
                     pass
             if vid:
-                await self.vec_mem.index_items([{
+                await self.vec_mem.enqueue_item({
                     "chat_id": chat_id,
                     "thread_id": 0,
                     "kind": "vault",
@@ -1762,7 +1767,7 @@ class SlavikUserbot:
                     "ts": now,
                     "author": f"галерея #{vid} [{media_label} от {sender_name}]",
                     "text": f"{title} {tags_str} {desc} {caption}".strip(),
-                }])
+                })
                 # Ref Engine 2.0: separate caption_text, local Tesseract + VLM OCR (pixels!) & visual_desc
                 ref_ocr_text = ""
                 try:
@@ -1814,7 +1819,7 @@ class SlavikUserbot:
                             vision_done=1,
                         )
                         if self.vec_mem is not None:
-                            await self.vec_mem.index_items([{
+                            await self.vec_mem.enqueue_item({
                                 "chat_id": int(chat_id),
                                 "thread_id": 0,
                                 "kind": "sticker",
@@ -1822,7 +1827,7 @@ class SlavikUserbot:
                                 "ts": now,
                                 "author": f"стикер {st_emoji} [{pack_short or 'чат'}]"[:64],
                                 "text": f"{st_emoji} | {desc} | {st_ocr} | {st_tags}"[:600],
-                            }])
+                            })
                     except Exception as st_auto_e:
                         log.debug("Chat-native sticker auto-learn skipped: %s", st_auto_e)
                 await self.db.rotate_chat_auto_gallery(chat_id, max_auto=160)
@@ -4125,10 +4130,13 @@ class SlavikUserbot:
                 return st_hits, gf_hits
 
             try:
-                try:
-                    matched_stickers, matched_gifs = await asyncio.wait_for(_find_media(True), timeout=1.5)
-                except asyncio.TimeoutError:
-                    matched_stickers, matched_gifs = await _find_media(False)
+                # Lexical/FTS5 first (0ms, 0 Gemini Embedding calls!); hit vector leg ONLY on direct turns when lexical found <3 stickers!
+                matched_stickers, matched_gifs = await _find_media(False)
+                if trigger_kind == "direct" and len(matched_stickers) < 3 and len(st_q) >= 16:
+                    try:
+                        matched_stickers, matched_gifs = await asyncio.wait_for(_find_media(True), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
             except Exception:
                 matched_stickers, matched_gifs = [], []
             if stickers and len(matched_stickers) < 5:
@@ -4276,8 +4284,8 @@ class SlavikUserbot:
         _search_nb_blk = ""
         try:
             from .search_notebook import format_search_notebook_block, list_recent_findings
-            _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=6)
-            _search_nb_blk = format_search_notebook_block(_recent_finds, max_chars=1350)
+            _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=5)
+            _search_nb_blk = format_search_notebook_block(_recent_finds, max_chars=900)
         except Exception:
             _search_nb_blk = ""
         if _is_slavik_persona:
@@ -4322,6 +4330,7 @@ class SlavikUserbot:
                 else ""
             ),
             search_notebook_block=_search_nb_blk,
+            visible_msg_ids={int(m.get("msg_id") or 0) for m in (recent or ()) if m.get("msg_id")},
         )
 
         reply_block = ""
@@ -4461,7 +4470,20 @@ class SlavikUserbot:
         style_coach_block = ""
         style_coach_echo = ""
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+        _sc_post_enabled = str(await self.db.get_setting("style_post_tool_enabled", "1") or "1").strip() == "1"
+        _sc_mdl = (
+            str(chat.get("style_coach_model_override") or "").strip()
+            or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
+            or DEFAULT_STYLE_COACH_MODEL
+        )
+        _sc_int = (
+            str(chat.get("style_coach_intensity_override") or "").strip()
+            or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
+            or DEFAULT_STYLE_COACH_INTENSITY
+        )
+        _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
         _sc_extra_ctx = ""
+        _skip_sc = False
 
         async def _run_s1_recall():
             return await self.memory_engine.recall_system1(
@@ -4557,17 +4579,6 @@ class SlavikUserbot:
                     dyn_ctx += "\n\nИсточники воспоминаний\n" + origin_note
             if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
-                    _sc_mdl = (
-                        str(chat.get("style_coach_model_override") or "").strip() or
-                        str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
-                        or DEFAULT_STYLE_COACH_MODEL
-                    )
-                    _sc_int = (
-                        str(chat.get("style_coach_intensity_override") or "").strip()
-                        or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
-                        or DEFAULT_STYLE_COACH_INTENSITY
-                    )
-                    _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
                     _cap_bits: list[str] = []
                     if bool(chat.get("allow_stickers", 1)):
                         _cap_bits.append("стикеры и GIF (`send_sticker`)")
@@ -4835,6 +4846,7 @@ class SlavikUserbot:
             skills_forge=self.skills_forge,
             sticker_pack=self.sticker_pack,
             stream_moments=getattr(self, "stream_moments", None),
+            browser_agent=getattr(self, "browser_agent", None),
             owner_alert_fn=self._send_owner_alert,
             on_write_forbidden=lambda exc: self._handle_chat_access_error(chat_id, str(chat.get("title") or chat_id), exc),
             thread_id=thread_id,
@@ -4867,6 +4879,8 @@ class SlavikUserbot:
         seen_tool_sigs: set[str] = set()
         unlinked_broken_cnt = 0
         tool_names: list[str] = []
+        turn_tool_evidence: list[str] = []
+        post_style_done = False
         ok_tool_names: set[str] = set()
         trace_steps: list[dict[str, Any]] = []
         python_runs: list[dict[str, Any]] = []
@@ -4895,11 +4909,11 @@ class SlavikUserbot:
             if not _hidden_tools
             else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
         )
-        from .tool_domains import browser
+        from .tool_domains import browser, browser_agent
         if (not str(trigger_reason or "").startswith("shadow_bench:")
                 and not getattr(self, "_historical_shadow", False) and browser.available()):
             tctx.browser_enabled = True
-            turn_tools = list(turn_tools) + [browser.TOOL_SCHEMA]
+            turn_tools = list(turn_tools) + [browser.TOOL_SCHEMA, browser_agent.TOOL_SCHEMA]
         # Chat-specific capability: the Toster show archive exists for the TosterScript fandom chats
         from .tool_domains import toster_archive as _ta
         _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")
@@ -5065,6 +5079,84 @@ class SlavikUserbot:
                         continue
                     if tctx.updates and not last_step and await tctx.updates.poll(tctx):
                         continue
+                    # Closing Style Pass (GPT ↔ GLM Duet): AFTER all tool calls finish, GLM 5.3 Flash sees
+                    # ALL gathered tool evidence + GPT's draft and guides 1 fast KV-cached final polish pass.
+                    if (
+                        _sc_enabled
+                        and _sc_post_enabled
+                        and _is_slavik_persona
+                        and not _skip_sc
+                        and not post_style_done
+                        and tool_names
+                        and draft_text
+                        and not should_skip_post_tool_style(draft_text, tool_names)
+                        and (time.monotonic() - turn_t0) < (MAX_TURN_WALL_SEC - 14.0)
+                        and hasattr(self.llm, "chat_complete")
+                    ):
+                        post_style_done = True
+                        try:
+                            pt_out = await generate_post_tool_style_pass(
+                                self.llm,
+                                chat_id=chat_id,
+                                chat_title=str(chat.get("title") or chat_id),
+                                sender_name=sender_name,
+                                trigger_text=trigger_text,
+                                recent_msgs=recent,
+                                tool_evidence=turn_tool_evidence,
+                                gpt_draft=draft_text,
+                                model=_sc_mdl,
+                                intensity=_sc_int,
+                                custom_prompt=_sc_prm,
+                                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                                is_owner=eff_is_owner,
+                                owner_id=int(self.settings.owner_id or 0),
+                                timeout=9.0,
+                            )
+                            emit_event(
+                                "style_coach_post_tool",
+                                chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id,
+                                ms=int(pt_out.get("latency_ms") or 0),
+                                ok=bool(pt_out.get("ok")),
+                                echo_info=False,
+                                data={
+                                    "model": pt_out.get("model") or "",
+                                    "intensity": pt_out.get("intensity") or "",
+                                    "tools": tool_names[-8:],
+                                    "error": pt_out.get("error") or "",
+                                    "hint_preview": str(pt_out.get("hint") or "")[:900],
+                                },
+                            )
+                            if pt_out.get("ok") and pt_out.get("hint"):
+                                _pt_note = format_post_tool_director_note(
+                                    str(pt_out["hint"]),
+                                    intensity=str(pt_out.get("intensity") or _sc_int),
+                                )
+                                messages.append(res.get("raw_message") or {"role": "assistant", "content": draft_text})
+                                messages.append({"role": "user", "content": _pt_note})
+                                res_pol = await self.llm.chat_complete(
+                                    messages,
+                                    model=model,
+                                    tools=None,
+                                    temperature=temp,
+                                    reasoning_effort="low",
+                                    max_tokens=3072,
+                                    session_key=f"chat_{chat_id}",
+                                    allow_empty=False,
+                                )
+                                total_pt += int(res_pol.get("prompt_tokens") or 0)
+                                total_cat += int(res_pol.get("cached_tokens") or 0)
+                                total_ct += int(res_pol.get("completion_tokens") or 0)
+                                total_rt += int(res_pol.get("reasoning_tokens") or 0)
+                                total_ms += int(res_pol.get("latency_ms") or 0)
+                                llm_rounds += 1
+                                pol_txt = (res_pol.get("content") or "").strip()
+                                if pol_txt and not self._text_integrity_issue(pol_txt, trigger_text):
+                                    draft_text = pol_txt
+                                    res = res_pol
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as _pt_e:
+                            log.debug("Post-tool style pass skipped: %s", _pt_e)
                     final_text = draft_text
                     trace_steps.append({
                         "step": step + 1, "tool": "final_answer", "ms": res["latency_ms"],
@@ -5319,7 +5411,7 @@ class SlavikUserbot:
                         tool_errors_count += 1
                     tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
                     # Browser refs and page state change even with identical arguments.
-                    is_dup_call = fn != "browser" and tsig in seen_tool_sigs
+                    is_dup_call = fn not in ("browser", "browser_agent") and tsig in seen_tool_sigs
                     if is_dup_call:
                         duplicate_tool_calls += 1
                     else:
@@ -5336,6 +5428,8 @@ class SlavikUserbot:
                                 "out_preview": out_s[:400],
                             })
                     clean_out_tr = re.sub(r"⟦[^⟧]*⟧\s*", "", out_s or "").replace("\n", " ").strip()[:350]
+                    if clean_out_tr and fn not in ("chat_update", "delivery_target"):
+                        turn_tool_evidence.append(f"{fn}: {clean_out_tr[:420]}")
                     trace_steps.append({
                         "step": step + 1,
                         "tool": fn,

@@ -1013,7 +1013,7 @@ def render_enrichment_blocks(
     today_dm = datetime.fromtimestamp(now, TZ_LOCAL).strftime("%d.%m")
     cur_hour = datetime.fromtimestamp(now, TZ_LOCAL).hour
     blocks: list[str] = []
-    budget = 2200
+    budget = 1600
 
     def _add(block: str) -> None:
         nonlocal budget
@@ -1046,7 +1046,7 @@ def render_enrichment_blocks(
         if uid_k not in f_uids:
             f_uids.append(uid_k)
     u_lines: list[str] = []
-    for uid in f_uids[:6]:
+    for uid in f_uids[:4]:
         prof = profiles.get(int(uid)) or {}
         role_r = roles.get(int(uid)) or {}
         bits: list[str] = []
@@ -1059,14 +1059,14 @@ def render_enrichment_blocks(
         elif role_s == "admin":
             bits.append("админ чата")
 
-        av_d = _clean_one_line(prof.get("avatar_desc") or "", 130)
+        av_d = _clean_one_line(prof.get("avatar_desc") or "", 90)
         av_chg = float(prof.get("avatar_changed_at") or 0.0)
         if av_d:
             if av_chg > 0 and (now - av_chg) <= AVATAR_CHANGED_BADGE_SEC:
                 bits.append(f"🆕 сменил аву {_fmt_age_ru(now - av_chg)}: {av_d}")
             else:
                 bits.append(f"ава: {av_d}")
-        bio_s = _clean_one_line(prof.get("bio") or "", 100)
+        bio_s = _clean_one_line(prof.get("bio") or "", 80)
         if bio_s:
             bits.append(f"био: «{bio_s}»")
         bday = str(prof.get("birthday") or "").strip()

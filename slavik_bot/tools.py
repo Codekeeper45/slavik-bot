@@ -85,6 +85,7 @@ class ToolContext:
     trigger_kind: str = "direct"
     is_owner_verified: Optional[bool] = None
     browser_enabled: bool = False
+    browser_agent: Any = None
     last_tool_ok: bool = True
     last_raw_tool_out: str = ""
     last_repl_code: str = ""
@@ -1733,6 +1734,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return True
         if name == "telegram_poll":
             return act == "list"
+        if name == "browser_agent":
+            return act == "status"
         if name == "voice_settings":
             return act == "search"
         if name == "media_vault":

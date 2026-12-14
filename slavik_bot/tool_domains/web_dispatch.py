@@ -57,6 +57,10 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         from . import browser
         return wrap_untrusted("публичная страница браузера", await browser.run(c, args, executor=executor))
 
+    if name == "browser_agent":
+        from . import browser_agent
+        return wrap_untrusted("итог браузер-субагента", await browser_agent.execute(c, args, executor=executor))
+
     if name == "web_search":
         inc_img = bool(args.get("include_images", False))
         q_list: list[str] = []

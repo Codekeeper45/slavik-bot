@@ -48,7 +48,8 @@ TOOL_SCHEMA = schema(
     "wait_text(text) ждёт текст на SPA; scroll_to(position='top'|'middle'|'bottom' или y) скроллит; hover(x,y) наводит курсор; select(value/label) выбирает <select>. "
     "vision(question,crop=[x,y,w,h]) смотрит экран (или зум crop). screenshot(tab|url,send=true,full_page=true,crop=[x,y,w,h]) делает снимок. "
     "media показывает крупные картинки/видео/холсты (без иконок) с index; downloads — скачанные файлы; download(url|index|download_id,send=true,as_file,workspace) качает до 25 МБ; send(artifact) шлёт позже. "
-    "play(events) — мышь/клавиатура/колесо/рисование. tabs показывает вкладки (до 8). Только публичные сайты, без паролей.",
+    "play(events) — мышь/клавиатура/колесо/рисование. tabs показывает вкладки (до 8). Только публичные сайты, без паролей. "
+    "Для сложных многошаговых задач по сайтам (переходы, формы, долгое копание или фоновая проверка) удобнее делегировать автономному субагенту browser_agent.",
     {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "tab": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"},

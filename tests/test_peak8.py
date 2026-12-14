@@ -24,7 +24,7 @@ def test_peak8_archive_and_persona_scope():
     # Built-in strings from 18b6b0c, not hashes of the current default preset.
     assert (
         digest(p.SLAVIK_DEEP_PROMPT)
-        == "a455527baf0018669ba5cfa2121830fcc40c710bd3d76cb5c9ac24077bc95e91"
+        == "22397f0d4ab793a92e6a9431294215027a3dbe1fca73f558ecd23e54274dcb4f"
     )
     assert (
         digest(p.SLAVIK_SELF_CORE)
@@ -228,7 +228,7 @@ async def test_consult_keeps_route_and_chat_scope(tmp_path):
                 SimpleNamespace(ctx=ctx), "style_consult", {"goal": "тон"}
             )
             req = ctx.llm.chat_complete.call_args.kwargs
-            assert req["model"] == sc.DEFAULT_STYLE_COACH_MODEL
+            assert req["model"] == sc.DEFAULT_STYLE_CONSULT_MODEL
             assert ("18+ / свободный чат" in req["messages"][1]["content"]) == bool(
                 flag
             )

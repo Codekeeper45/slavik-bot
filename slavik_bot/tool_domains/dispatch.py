@@ -53,6 +53,7 @@ class ToolDispatchMixin:
                 from ..style_coach import (
                     DEFAULT_STYLE_COACH_INTENSITY,
                     DEFAULT_STYLE_COACH_MODEL,
+                    DEFAULT_STYLE_CONSULT_MODEL,
                     generate_style_coach_hint,
                 )
                 sc_on = str(await c.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
@@ -62,9 +63,12 @@ class ToolDispatchMixin:
                 draft_sc = str(args.get("draft") or "").strip()
                 goal_sc = str(args.get("goal") or args.get("question") or "").strip()
                 if not (facts_sc or draft_sc or goal_sc):
-                    return "Ошибка: передай goal (вопрос «что сделать» или цель подачи), facts и/или draft."
-                mdl_sc = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
-                mdl_sc = str(c.chat.get("style_coach_model_override") or "").strip() or mdl_sc
+                    return "Ошибка: передай goal (вопрос «что сделать» / где нужна догадка / цель подачи), facts и/или draft."
+                mdl_sc = (
+                    str(c.chat.get("style_coach_model_override") or "").strip()
+                    or str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
+                    or DEFAULT_STYLE_CONSULT_MODEL
+                )
                 base_int_sc = (
                     str(c.chat.get("style_coach_intensity_override") or "").strip().lower()
                     or str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower()
@@ -81,9 +85,9 @@ class ToolDispatchMixin:
                 prm_sc = str(await c.db.get_setting("style_coach_prompt", "") or "").strip()
                 recent_sc = await c.db.get_recent_messages(c.chat_id, limit=16, thread_id=(int(c.thread_id) if c.thread_id else None))
                 req_sc = (
-                    (f"Найденные и проверенные факты:\n{facts_sc[:2500]}\n" if facts_sc else "")
+                    (f"Найденные и проверенные факты / улики:\n{facts_sc[:2500]}\n" if facts_sc else "")
                     + (f"Черновик Славика:\n{draft_sc[:800]}\n" if draft_sc else "")
-                    + (f"Чего хочет добиться: {goal_sc[:300]}\n" if goal_sc else "")
+                    + (f"Вопрос / неясность / цель:\n{goal_sc[:450]}\n" if goal_sc else "")
                 )
                 res_sc = await generate_style_coach_hint(
                     c.llm,
@@ -100,15 +104,37 @@ class ToolDispatchMixin:
                     allow_reactions=bool(c.chat.get("allow_reactions", 1)),
                     is_owner=bool(c.is_owner_verified),
                     owner_id=int(c.settings.owner_id or 0),
-                    timeout=15.0,
+                    timeout=22.0,
                     consult_request=req_sc,
                 )
+                # Graceful fail-over to fast style model if GLM 5.4 timed out or returned empty
+                if not res_sc.get("ok") and mdl_sc != DEFAULT_STYLE_COACH_MODEL:
+                    fb_mdl = str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip() or DEFAULT_STYLE_COACH_MODEL
+                    if fb_mdl != mdl_sc:
+                        res_sc = await generate_style_coach_hint(
+                            c.llm,
+                            chat_id=c.chat_id,
+                            chat_title=str(c.chat.get("title") or c.chat_id),
+                            sender_name=c.sender_name,
+                            trigger_text=c.trigger_text,
+                            recent_msgs=recent_sc,
+                            model=fb_mdl,
+                            intensity=int_sc,
+                            custom_prompt=prm_sc,
+                            trigger_kind=c.trigger_kind,
+                            allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
+                            allow_reactions=bool(c.chat.get("allow_reactions", 1)),
+                            is_owner=bool(c.is_owner_verified),
+                            owner_id=int(c.settings.owner_id or 0),
+                            timeout=12.0,
+                            consult_request=req_sc,
+                        )
                 if not res_sc.get("ok"):
                     return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."
                 return (
-                    f"Варианты подачи и совет второго слоя (градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). "
-                    "Это внутренний совет — бери смелое решение и ПРОСТО ДЕЛАЙ сразу в этом ходе (без переспрашивания человека и без «если надо иначе — напиши»), "
-                    "факты используй только проверенные, в чат никогда не упоминай, что советовался.\n"
+                    f"Совет и догадка второго слоя ({res_sc.get('model')}, градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). "
+                    "Это внутренний совет — бери смелое решение/догадку и ПРОСТО ДЕЛАЙ сразу в этом ходе (без переспрашивания и без «подтверждения нет»), "
+                    "цифры/цитаты не выдумывай, в чат никогда не упоминай, что советовался.\n"
                     + str(res_sc.get("hint") or "")
                 )
 

@@ -22,8 +22,10 @@ from .style_coach import (
     DEFAULT_STYLE_COACH_INTENSITY,
     DEFAULT_STYLE_COACH_MODEL,
     DEFAULT_STYLE_COACH_PROMPT,
+    DEFAULT_STYLE_CONSULT_MODEL,
     VALID_STYLE_COACH_INTENSITIES,
 )
+from .tool_domains.browser_agent import DEFAULT_BROWSER_AGENT_MODEL
 from .telemetry import get_telemetry
 from .tg_client import SlavikUserbot
 
@@ -357,7 +359,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "default_context_ai_condition": DEFAULT_CONTEXT_AI_CONDITION,
             "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
             "default_style_coach_model": DEFAULT_STYLE_COACH_MODEL,
+            "default_style_consult_model": DEFAULT_STYLE_CONSULT_MODEL,
             "default_style_coach_intensity": DEFAULT_STYLE_COACH_INTENSITY,
+            "default_browser_agent_model": DEFAULT_BROWSER_AGENT_MODEL,
             "default_video_director_model": getattr(settings, "default_video_director_model", "gpt-6.2-sol"),
             "custom_llm": {
                 "base_url": getattr(llm, "custom_base_url", ""),
@@ -513,8 +517,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "chat_model", "aux_model", "vision_model", "video_model", "video_director_model", "video_director_effort", "dream_model", "image_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
             "visual_qa_enabled", "history_keep_days", "toster_archive_chats",
-            # v9.6.4 Hidden second-layer LLM style-director (strictly global-only settings)
-            "style_coach_enabled", "style_coach_model", "style_coach_intensity", "style_coach_prompt",
+            # Hidden second-layer LLM style-director & autonomous browser subagent settings
+            "style_coach_enabled", "style_coach_model", "style_consult_model", "style_post_tool_enabled",
+            "style_coach_intensity", "style_coach_prompt", "browser_agent_model",
             # OpenAI-compatible provider: an empty key keeps the stored one, "-" clears it
             "custom_llm_base_url", "custom_llm_api_key", "custom_llm_models",
         }

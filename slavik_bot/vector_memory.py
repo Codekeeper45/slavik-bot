@@ -24,6 +24,22 @@ TZ_LOCAL = timezone(timedelta(hours=5))
 
 EMBED_DIM = 768
 MAX_VEC_CANDIDATES_SCAN = 15000
+_QUERY_CACHE_TTL_SEC = 3600.0
+_QUERY_CACHE_MAX = 1024
+_MSG_EMBED_MIN_CHARS = 28
+_MSG_EMBED_MIN_WORDS = 4
+_URL_ONLY_RE = re.compile(r"https?://\S+|@\w+", re.I)
+_LAUGH_NOISE_RE = re.compile(r"^(?:[ахпэ]+х[ахпэ]+|ха+|ах+|лол|кек|ок|окей|да|нет|ну|пон|ага|угу|спс|пасиб|ля|бля+|хз|жиза|база|окак|норм|го|хд|xd)$", re.I)
+
+
+def is_worth_msg_embedding(text: str) -> bool:
+    """Gate raw chat `msg` Gemini embeddings: keep 100% FTS5 locally, skip low-signal short chatter."""
+    cleaned = _URL_ONLY_RE.sub(" ", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) < _MSG_EMBED_MIN_CHARS:
+        return False
+    words = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}", cleaned) if not _LAUGH_NOISE_RE.match(w)]
+    return len(words) >= _MSG_EMBED_MIN_WORDS
 
 
 def _vec_to_blob(vec: list[float], dim: int = EMBED_DIM) -> Optional[bytes]:
@@ -51,14 +67,14 @@ def _safe_fts_query(query: str) -> str:
 class HybridVectorMemory:
     """Unified per-chat hybrid search across chat messages, canonical MemoryEngine items, and media_vault."""
 
-    def __init__(self, db: Database, llm: LLMClient, *, enable_micro_batch: bool = False, batch_delay_sec: float = 2.5):
+    def __init__(self, db: Database, llm: LLMClient, *, enable_micro_batch: bool = False, batch_delay_sec: float = 30.0):
         self.db = db
         self.llm = llm
         self._index_lock = asyncio.Lock()
         self._query_embed_cache: dict[str, tuple[float, np.ndarray]] = {}
         self._query_embed_inflight: dict[str, asyncio.Future] = {}
-        # v13.1 micro-batching buffer: FTS5 writes immediately, embeddings flush in batches up to 32 every ~2.5s
-        # (collapses 4,000+ single-message HTTP calls -> ~200 batched calls, cutting network + SQLite write contention!)
+        # Micro-batching buffer: FTS5 writes immediately, embeddings flush in batches up to 48 every ~30s
+        # (collapses single-item HTTP calls into batched calls, cutting Gemini Embedding 2 RPM by ~90%!)
         self._enable_micro_batch: bool = bool(enable_micro_batch)
         self._batch_delay_sec: float = max(0.05, float(batch_delay_sec))
         self._pending_embed_batch: dict[tuple[int, str, int], dict[str, Any]] = {}
@@ -100,28 +116,38 @@ class HybridVectorMemory:
 
         self._batch_flush_task = loop.create_task(_delayed_flush())
 
+    async def enqueue_item(self, item: dict[str, Any], *, immediate: bool = False) -> None:
+        """Public micro-batched enqueue for single vault/gif/sticker/memory/msg items."""
+        await self._enqueue_single_item(item, immediate=immediate)
+
     async def _enqueue_single_item(self, item: dict[str, Any], *, immediate: bool = False) -> None:
+        kind_s = str(item.get("kind") or "msg")[:20]
+        if kind_s == "msg" and not is_worth_msg_embedding(str(item.get("text") or "")):
+            # Short/noisy chat line: index locally in FTS5 at 0 API cost; skip Gemini Embedding 2 call!
+            await self.index_items([item], compute_embeddings=False)
+            return
         if immediate or not self._enable_micro_batch:
             await self.index_items([item], compute_embeddings=True)
             return
         # 1. Instant local FTS5 indexing (0 HTTP RTT!)
         await self.index_items([item], compute_embeddings=False)
         # 2. Coalesce embedding into micro-batch (deduplicated by (chat_id, kind, ref_id))
-        key = (int(item.get("chat_id") or 0), str(item.get("kind") or "msg")[:20], int(item.get("ref_id") or 0))
+        key = (int(item.get("chat_id") or 0), kind_s, int(item.get("ref_id") or 0))
         self._pending_embed_batch[key] = dict(item)
-        if len(self._pending_embed_batch) >= 32:
+        if len(self._pending_embed_batch) >= 48:
             await self.flush_pending_embeds()
         else:
             self._schedule_micro_batch_flush()
 
     async def _get_query_vector(self, q: str) -> Optional[np.ndarray]:
-        """Cached + in-flight-coalesced normalized float32 query embedding (avoids 4x duplicate HTTP RTT)."""
-        key = q.strip().lower()[:240]
-        if not key:
+        """Cached (1h/1024 LRU) + in-flight-coalesced normalized float32 query embedding."""
+        norm_q = re.sub(r"[^\w\s]", " ", (q or "").lower().replace("ё", "е"))
+        key = re.sub(r"\s+", " ", norm_q).strip()[:240]
+        if len(key) < 4:
             return None
         now = time.monotonic()
         cached = self._query_embed_cache.get(key)
-        if cached is not None and (now - cached[0]) < 120.0:
+        if cached is not None and (now - cached[0]) < _QUERY_CACHE_TTL_SEC:
             return cached[1]
         inflight = self._query_embed_inflight.get(key)
         if inflight is not None:
@@ -140,7 +166,7 @@ class HybridVectorMemory:
                 if np.isfinite(qn) and qn > 1e-8:
                     qv = arr / qn
             if qv is not None:
-                if len(self._query_embed_cache) >= 128:
+                if len(self._query_embed_cache) >= _QUERY_CACHE_MAX:
                     oldest_k = min(self._query_embed_cache.items(), key=lambda x: x[1][0])[0]
                     self._query_embed_cache.pop(oldest_k, None)
                 self._query_embed_cache[key] = (time.monotonic(), qv)
@@ -197,13 +223,18 @@ class HybridVectorMemory:
                 if str(ex["author"] or "") == it["author"] and int(ex["thread_id"] or 0) == it["thread_id"]:
                     skip_upsert.add(idx)
                 continue
+            if it["kind"] == "msg" and not is_worth_msg_embedding(it["text"]):
+                # Still upsert into FTS5 locally, just skip Gemini vector call for short noise lines
+                if ex is not None and str(ex["text"] or "") == it["text"]:
+                    skip_upsert.add(idx)
+                continue
             need_embed_idx.append(idx)
 
         blobs: list[Optional[bytes]] = [None] * len(clean)
         if compute_embeddings and need_embed_idx and self.llm.settings.opencode_go_api_key:
-            # Embed only new/changed items in batches of 32
-            for i in range(0, len(need_embed_idx), 32):
-                sub_idxs = need_embed_idx[i : i + 32]
+            # Embed only new/changed worthwhile items in batches of 48
+            for i in range(0, len(need_embed_idx), 48):
+                sub_idxs = need_embed_idx[i : i + 48]
                 texts = [
                     f"{clean[k]['author']}: {clean[k]['text']}" if clean[k]["author"] else clean[k]["text"]
                     for k in sub_idxs
