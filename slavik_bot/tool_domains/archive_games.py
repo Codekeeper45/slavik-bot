@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import json
 import re
 import sqlite3
@@ -38,7 +39,7 @@ CREATE TABLE IF NOT EXISTS game_nights(game_id INTEGER NOT NULL, video_id TEXT N
  start REAL, killed TEXT, don_check TEXT, sheriff_check TEXT, healed TEXT, PRIMARY KEY(game_id, night));
 CREATE TABLE IF NOT EXISTS game_notes(game_id INTEGER NOT NULL, video_id TEXT NOT NULL, start REAL, what TEXT);
 CREATE TABLE IF NOT EXISTS games_read(video_id TEXT PRIMARY KEY, kind TEXT, games INTEGER, n_utterances INTEGER,
- built_at REAL, model TEXT);
+ built_at REAL, model TEXT, sig TEXT);
 CREATE INDEX IF NOT EXISTS gp_player ON game_players(player, role);
 """
 
@@ -351,6 +352,11 @@ async def read_game(llm: Any, names: str, title: str, lines: list[tuple[float, s
     return best
 
 
+def text_sig(lines: list[tuple[float, str, str]]) -> str:
+    """Who said what: a re-cut that only renames speakers keeps the number of lines but changes who was the don."""
+    return hashlib.sha256("\n".join(f"{who}|{what}" for _, who, what in lines).encode()).hexdigest()[:16]
+
+
 def store(db: sqlite3.Connection, video_id: str, kind: str, games: list[dict[str, Any]],
           lines: list[tuple[float, str, str]], model: str) -> None:
     for tbl in ("game_players", "game_days", "game_nights", "game_notes", "games", "games_read"):
@@ -399,7 +405,8 @@ def store(db: sqlite3.Connection, video_id: str, kind: str, games: list[dict[str
         for x in (r.get("notes") or [])[:8]:
             if x.get("what"):
                 db.execute("INSERT INTO game_notes VALUES(?,?,?,?)", (gid, video_id, _num(x.get("t")), str(x["what"])[:300]))
-    db.execute("INSERT INTO games_read VALUES(?,?,?,?,?,?)", (video_id, kind, len(games), len(lines), time.time(), model))
+    db.execute("INSERT INTO games_read(video_id,kind,games,n_utterances,built_at,model,sig) VALUES(?,?,?,?,?,?,?)",
+               (video_id, kind, len(games), len(lines), time.time(), model, text_sig(lines)))
     db.commit()
 
 
@@ -419,8 +426,13 @@ async def build(llm: Any, archive_path: str, out_path: str, *, first: str = LONG
 
     db = sqlite3.connect(out_path)
     db.executescript(DDL)
-    have = dict(db.execute("SELECT video_id,n_utterances FROM games_read"))
-    todo = [(v, t) for v, t in vids if (v in videos if videos else have.get(v) != len(text[v]))]
+    if "sig" not in {r[1] for r in db.execute("PRAGMA table_info(games_read)")}:   # an index read before 15.12
+        db.execute("ALTER TABLE games_read ADD COLUMN sig TEXT")
+    have = {v: sig or text_sig(text.get(v, [])) if n == len(text.get(v, [])) else ""
+            for v, n, sig in db.execute("SELECT video_id,n_utterances,sig FROM games_read")}
+    db.executemany("UPDATE games_read SET sig=? WHERE video_id=? AND sig IS NULL", [(x, v) for v, x in have.items() if x])
+    db.commit()
+    todo = [(v, t) for v, t in vids if (v in videos if videos else have.get(v) != text_sig(text[v]))]
     sem, failed = asyncio.Semaphore(max(1, parallel)), []
 
     async def one(v: str, title: str) -> None:

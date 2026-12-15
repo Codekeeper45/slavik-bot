@@ -167,3 +167,26 @@ async def test_the_whole_phrase_comes_before_older_lines_that_miss_a_word(tmp_pa
     c.close()
     r = await ta.exec_toster_archive(_ctx(tmp_path, None), {"action": "find", "query": "я его едва знаю"})
     assert [(x["text"], x.get("partial", False)) for x in r["rows"]] == [("Да я его едва знаю", False), ("Я его не знаю", True)]
+
+
+def test_index_reads_again_a_video_whose_speakers_were_renamed(tmp_path, monkeypatch):
+    # 15.12: the archive names speakers anew; the number of lines stays, the don may be another character
+    ctx, read = _ctx(tmp_path, _LLM()), []
+
+    async def find_games(llm, model, names, title, lines):
+        read.append(title)
+        return "другое", []
+    monkeypatch.setattr(ag, "find_games", find_games)
+    out, arch = str(tmp_path / "g.db"), ctx.settings.toster_archive_db
+    with sqlite3.connect(arch) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS characters(name TEXT, bubbles INTEGER)")
+    go = lambda: asyncio.run(ag.build(ctx.llm, arch, out, log=lambda s: None))["read"]
+    first = go()
+    assert first > 0 and go() == 0
+    with sqlite3.connect(out) as db:   # an index made before the fingerprint existed is adopted, not read again
+        db.execute("ALTER TABLE games_read DROP COLUMN sig")
+    assert go() == 0
+    with sqlite3.connect(arch) as db:
+        vid = db.execute("SELECT u.video_id FROM utterances u JOIN videos v USING(video_id) WHERE v.stage='done' LIMIT 1").fetchone()[0]
+        db.execute("UPDATE utterances SET speaker='Долк' WHERE id=(SELECT min(id) FROM utterances WHERE video_id=?)", (vid,))
+    assert go() == 1 and len(read) == first + 1
