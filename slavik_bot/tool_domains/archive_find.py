@@ -266,7 +266,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             occ = len(pos) if len(groups) == 1 else 1
             forms = sorted({toks[p] for p in pos})
             hits.append({"r": r, "pos": pos, "partial": partial, "occ": occ, "forms": forms})
-        hits.sort(key=lambda h: (str(vids[h["r"]["video_id"]].get("upload_date") or ""), float(h["r"]["start"])))
+        hits.sort(key=lambda h: (h["partial"], str(vids[h["r"]["video_id"]].get("upload_date") or ""), float(h["r"]["start"])))
         by_speaker: Counter = Counter()
         occ_speaker: Counter = Counter()
         by_video: Counter = Counter()

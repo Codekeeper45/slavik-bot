@@ -154,3 +154,16 @@ def test_rules_of_the_game_catch_a_wrong_reading():
     assert any("донов 0" in x for x in ag.check({**ok, "roles": ok["roles"][1:]}))
     assert any("своего" in x for x in ag.check({**ok, "nights": [{"killed": ["Б"]}]}))
     assert any("не выбыли: Б" in x for x in ag.check({**ok, "days": [{"out": ["А"]}]}))
+
+
+async def test_the_whole_phrase_comes_before_older_lines_that_miss_a_word(tmp_path):
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    c = sqlite3.connect(db)
+    for i, v, t in ((11, "AAAAAAAAAAA", "Я его не знаю"), (12, "BBBBBBBBBBB", "Да я его едва знаю")):
+        c.execute("INSERT INTO utterances VALUES (?,?,?,?,?,?,?,?)", (i, v, 70.0 + i, 75.0 + i, "Клод", "bubble", 0.9, t))
+        c.execute("INSERT INTO utterances_fts(text, speaker, video_id, utt_id) VALUES (?,?,?,?)", (t, "Клод", v, i))
+    c.commit()
+    c.close()
+    r = await ta.exec_toster_archive(_ctx(tmp_path, None), {"action": "find", "query": "я его едва знаю"})
+    assert [(x["text"], x.get("partial", False)) for x in r["rows"]] == [("Да я его едва знаю", False), ("Я его не знаю", True)]
