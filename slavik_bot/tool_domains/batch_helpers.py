@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import math
 import re
@@ -640,6 +641,41 @@ def format_art_generation_compact(gen: dict[str, Any]) -> str:
     refs_s = ", ".join(ref_parts[:4]) + (f" (+{len(ref_parts) - 4})" if len(ref_parts) > 4 else "") if ref_parts else "с нуля"
     req_s = re.sub(r"\s+", " ", str(gen.get("raw_request") or "")).strip()[:85]
     return f"• Арт #{mid} ({kind}) | рефы: [{refs_s}] | «{req_s}» (детали: chat_inspect_image(#{mid}))"
+
+
+ART_REF_RULE = (
+    "Просят новую сцену, продолжение или «ещё»: в рефы бери оригиналы героев, а не свой прошлый арт, с него переезжают поза, ракурс и фон. "
+    "Наряд, место и манеру из прошлых кадров опиши словами в prompt, а позу, план и ракурс придумай другие. "
+    "Свой арт нужен рефом для правки (edit_mode=true), если человек просит именно это оформление или оригинала у героя нет."
+)
+
+
+def format_art_originals(gens: Any) -> str:
+    """Ready-to-pass sources behind Slavik's own pictures (full URLs, so a canon reference can be used again)."""
+    merged: dict[int, dict[str, Any]] = {}
+    for gen in gens or []:
+        for grp in (gen or {}).get("originals") or []:
+            row = merged.setdefault(int(grp.get("art") or 0), {"grp": grp, "for": []})
+            row["for"].append(int(gen.get("msg_id") or 0))
+    lines: list[str] = []
+    for row in list(merged.values())[-5:]:
+        args: dict[str, list[Any]] = {}
+        for ref in row["grp"]["refs"]:
+            key, val = {
+                "chat_msg": ("ref_msg_ids", ref.get("msg_id")),
+                "vault": ("ref_media_ids", ref.get("media_id")),
+                "web_url": ("ref_urls", ref.get("url")),
+                "avatar": ("participant_names", ref.get("name")),
+            }.get(str(ref.get("kind") or ""), ("", None))
+            if key and val and val not in args.setdefault(key, []):
+                args[key].append(val)
+        if not args:
+            continue
+        call = ", ".join(f"{k}={json.dumps(v[:6], ensure_ascii=False)}" for k, v in args.items())
+        notes = re.sub(r"\s+", " ", row["grp"]["notes"]).strip()[:170]
+        who = ", ".join(f"#{m}" for m in dict.fromkeys(row["for"]))
+        lines.append(f"• для {who}: {call}" + (f" («{notes}»)" if notes else ""))
+    return "ОРИГИНАЛЫ, с которых всё рисовалось:\n" + "\n".join(lines) if lines else ""
 
 
 def format_reactions_inline(reactions_data: Any, *, owner_id: int = 0) -> str:

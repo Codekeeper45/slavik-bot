@@ -256,13 +256,20 @@ async def build_reply_thread_and_artifact_block(
             except Exception:
                 pass
             refs_s = ", ".join(refs_bits) if refs_bits else "нет/не записаны"
+            originals = ""
+            try:
+                from .tool_domains.batch_helpers import format_art_originals
+                originals = format_art_originals(await db.attach_art_originals(chat_id, [art_gen]))
+            except Exception:
+                pass
             artifact_block = (
                 f"\n\n### ИСТОРИЯ ТВОЕГО АРТЕФАКТА (#{art_mid} — это ТВОЯ работа, НЕ чужой рисунок)\n"
                 f"• Исходный запрос: «{raw_req or '—'}» | Режим: {edit_tag} | Модель: {mdl or '—'}\n"
                 f"• Использованные референсы: {refs_s}"
                 + (f" | ref_notes: {ref_notes}" if ref_notes else "")
                 + f"\n• Самопроверка QA: {qa_v}\n"
-                "• Если собеседник недоволен результатом или указал дефект — не жди отдельной команды: проверь полную цепочку через "
+                + (f"{originals}\n" if originals else "")
+                + "• Если собеседник недоволен результатом или указал дефект — не жди отдельной команды: проверь полную цепочку через "
                 f"`recall(lane='artifact_history', msg_id={art_mid})`, сверь исходник и результат глазами (`chat_inspect_image`), "
                 "и сразу сам исправь дефект, сохранив удачные части."
             )

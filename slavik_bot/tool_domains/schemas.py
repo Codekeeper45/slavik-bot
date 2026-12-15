@@ -53,7 +53,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "generate_art",
             "description": (
                 "КОГДА: арт/мем/стикер (as_sticker→512 WebP), до 6/ход (один альбом). "
-                "Передавай рефы (канон героев — через find_chat_references/web_image_search), ref_notes, aspect_ratio; правка: edit_mode=true."
+                "Рефы для новой сцены: оригиналы героев (find_chat_references/web_image_search), не свои прошлые арты. Правка: edit_mode=true."
             ),
             "parameters": {
                 "type": "object",

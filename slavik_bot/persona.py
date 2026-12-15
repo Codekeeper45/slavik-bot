@@ -719,7 +719,9 @@ def build_dynamic_context_block(
         )
     if recent_art_generations:
         import time as _t_art
-        from .tool_domains.batch_helpers import format_art_generation_compact, format_art_generation_meta
+        from .tool_domains.batch_helpers import (
+            ART_REF_RULE, format_art_generation_compact, format_art_generation_meta, format_art_originals,
+        )
         _now_art = _t_art.time()
         _rep_mid = int(reply_to_msg_id or 0)
         ag_lines: list[str] = []
@@ -742,7 +744,7 @@ def build_dynamic_context_block(
         if ag_lines:
             parts.append(
                 "\n### МЕТАДАННЫЕ ТВОИХ СГЕНЕРИРОВАННЫХ АРТОВ В ЭТОМ ЧАТЕ\n"
-                + "\n".join(ag_lines)
+                + "\n".join(filter(None, (*ag_lines, format_art_originals(recent_art_generations[-3:]), ART_REF_RULE)))
             )
     if recent_reactions:
         from .tool_domains.batch_helpers import format_reactions_inline

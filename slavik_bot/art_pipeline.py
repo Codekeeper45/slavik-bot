@@ -625,7 +625,7 @@ class ArtPipeline:
             if src_mid > 0:
                 seen_msg_ids.add(src_mid)
             src_tag = (
-                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки/продолжения, не исходный канон)"
+                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки; в новую сцену бери оригинал)"
                 if is_self_gen
                 else f"ОРИГИНАЛ {mk} | от: {v.get('sender_name') or '?'}"
             )
@@ -668,7 +668,7 @@ class ArtPipeline:
                 return
             seen_msg_ids.add(mid)
             src_tag = (
-                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки/продолжения)"
+                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки; в новую сцену бери оригинал)"
                 if is_self_gen
                 else f"ОРИГИНАЛ {mt} | от: {m.get('sender_name') or '?'} (@{m.get('sender_username') or ''})"
             )
@@ -1421,6 +1421,7 @@ class ArtPipeline:
                 "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ: изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и сами картинки — ты видишь, что реально нарисовано на каждом рефе. "
                 "С рефов бери узнаваемое лицо, причёску, костюм и дизайн нужных персонажей (или то, что сказано в указаниях по рефам); "
                 "старый сюжет, фон, позу, реквизит и лишних героев с рефа не переноси, кадр новый. "
+                "Если это продолжение истории, смени позу, план и ракурс против прошлого кадра, наряды и место сохрани по смыслу. "
                 "В prompt назови, с какого рефа какого персонажа брать; что сцена новая, хватит одной короткой фразы в конце.\n"
             )
         )
@@ -2075,11 +2076,13 @@ class ArtPipeline:
             ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
 
             # 1. Explicit agent-selected visual refs FIRST (NEVER evicted by auto-avatars out of the 6-image cap!)
-            def _slot_directive(slot_num: int) -> str:
+            def _slot_directive(slot_num: int, own_art: bool = False) -> str:
                 if edit_mode and slot_num == 1:
                     return "BASE IMAGE TO EDIT — visibly apply the requested edits cleanly, redrawing affected regions/backgrounds as needed while keeping the rest consistent."
                 if edit_mode:
                     return "ADDITIONAL REFERENCE — extract only the requested character/object/style detail to insert/apply into Image #1."
+                if own_art:
+                    return "EARLIER RENDER — take only identity, outfit or style as the scene asks. Draw a new pose, camera angle, framing and layout."
                 if ref_notes_clean:
                     return "REFERENCE IMAGE — follow the scene instructions for what to preserve from this image."
                 return "CHARACTER/STYLE REFERENCE — preserve recognizable face, hair, outfit and design in a fresh scene."
@@ -2115,7 +2118,7 @@ class ArtPipeline:
                             else:
                                 md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=360)
                                 desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
-                            dir_s = _slot_directive(slot_n)
+                            dir_s = _slot_directive(slot_n, own_art=bool(art_gen_m))
                             ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}{desc_part}) — {dir_s}")
                             gen_ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}): {dir_s}")
                 except Exception as e:
@@ -2144,7 +2147,7 @@ class ArtPipeline:
                             "title": v_title[:35],
                         })
                         desc_part = "" if (edit_mode and slot_n == 1) else (f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]")
-                        dir_s = _slot_directive(slot_n)
+                        dir_s = _slot_directive(slot_n, own_art=is_bot_generated_media_item(item, bot_name=self.settings.bot_name))
                         ref_labels.append(f"Reference image #{slot_n} (vault #{int(mv_id)}{desc_part}) — {dir_s}")
                         gen_ref_labels.append(f"Reference image #{slot_n} (vault #{int(mv_id)}): {dir_s}")
 

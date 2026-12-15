@@ -5137,6 +5137,49 @@ class Database:
         rows.reverse()
         return rows
 
+    async def attach_art_originals(self, chat_id: int, gens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Trace each generated picture back to the sources that were not drawn by Slavik himself.
+
+        A chain of follow-ups (art -> art -> art) keeps only its nearest parent in `refs`, so the original is
+        several hops away. `gen["originals"]` = [{"art", "notes", "refs"}], nearest picture first.
+        """
+        cid = int(chat_id)
+        for gen in gens or []:
+            groups: list[dict[str, Any]] = []
+            seen = {int(gen.get("msg_id") or 0)}
+            queue = [gen]
+            while queue and len(seen) <= 12:
+                cur = queue.pop(0)
+                found: list[dict[str, Any]] = []
+                for ref in cur.get("refs") or []:
+                    if not isinstance(ref, dict):
+                        continue
+                    kind = str(ref.get("kind") or "")
+                    parent = 0
+                    if kind == "chat_msg":
+                        parent = int(ref.get("msg_id") or 0)
+                        if parent and not await self.get_art_generation(cid, parent):
+                            if not is_bot_generated_message(await self.get_message_by_id(cid, parent)):
+                                found.append(ref)
+                            continue
+                    elif kind == "vault":
+                        item = await self.get_media_item_for_chat(int(ref.get("media_id") or 0), cid)
+                        if item and not is_bot_generated_media_item(item):
+                            found.append(ref)
+                            continue
+                        parent = int((item or {}).get("source_msg_id") or 0)
+                    elif kind in ("web_url", "avatar"):
+                        found.append(ref)
+                    if parent and parent not in seen:
+                        seen.add(parent)
+                        older = await self.get_art_generation(cid, parent)
+                        if older:
+                            queue.append(older)
+                if found:
+                    groups.append({"art": int(cur.get("msg_id") or 0), "notes": str(cur.get("ref_notes") or ""), "refs": found})
+            gen["originals"] = groups
+        return gens
+
     async def resolve_known_user_name(self, chat_id: int, user_id: int) -> str:
         """Fast 0-RPC lookup of a participant's display name from local SQLite messages."""
         uid = int(user_id or 0)

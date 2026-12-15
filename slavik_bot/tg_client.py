@@ -4090,6 +4090,11 @@ class SlavikUserbot:
                 chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
             ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         )
+        if recent_art_gens and hasattr(self.db, "attach_art_originals"):
+            try:
+                await self.db.attach_art_originals(chat_id, recent_art_gens)
+            except Exception as exc:
+                log.debug("art originals unavailable: %s", exc)
         matched_stickers: list[dict[str, Any]] = []
         matched_gifs: list[dict[str, Any]] = []
         sticker_packs_summary = ""

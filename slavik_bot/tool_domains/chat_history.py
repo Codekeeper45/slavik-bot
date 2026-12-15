@@ -1303,8 +1303,10 @@ class ChatHistoryMixin:
             try:
                 ag = await self.ctx.db.get_art_generation(self.ctx.chat_id, mid_inspected)
                 if ag:
-                    from .batch_helpers import format_art_generation_meta
+                    from .batch_helpers import format_art_generation_meta, format_art_originals
                     art_gen_hdr = "[Метаданные генерации этого арта Славика]\n" + format_art_generation_meta(ag, max_req=700, max_prompt=800)
+                    await self.ctx.db.attach_art_originals(self.ctx.chat_id, [ag])
+                    art_gen_hdr = "\n".join(filter(None, (art_gen_hdr, format_art_originals([ag]))))
             except Exception:
                 pass
         hdr_combined = "\n".join(x for x in (art_gen_hdr, meta_hdr) if x)
