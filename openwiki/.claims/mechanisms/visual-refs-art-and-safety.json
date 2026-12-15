@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:778f7024f0f798f0c44b940fbae96e6e7291f0bb4ae4518a12298d34086a1d04",
+  "pageVersion": "sha256:dffb5c325985b6b38e75db2355f7b632fb6afc5d4ec6fedcb8d0e57afc332e95",
   "claims": [
     {
       "id": "claim_823a38c5ccc2400995bd17c965a49b09",
@@ -185,10 +185,24 @@
           "version": "repo-lines-v1:sha256:e484f15e384794b1d2507fb49e33f4d670bc0b609f3b58544e0c3c71b5b2e8c6:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMzNTY0ZmE5Yjc1YzBiMDIwOWVmNDgxOGJlMGI2YjIwMzI0Yjg2Y2E2ZWUzZDIzZGJiMThiODI5ODY2OWRiNzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI4NDg3NDBmMmNmMWQzYzliZmUyMDVjOTc3NzlkMDgxYjQzYTNhMWYxYzIxODc0NWE0ODU0ZjNjMjA2ZjRjNWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE0ZDRjZjhkZmE5OTI4M2Q2ZjI2YTIwMTc3MzZjM2MzYTczZDZhZWNkODgwN2UzYmU4MzU1OTcyMjQyNTAzYjUifQ"
         }
       ]
+    },
+    {
+      "id": "claim_7a85097105264a699e30b85f73902965",
+      "statement": "При единственном совпадении подписи с фрагментом сообщения по тексту, кроме формы кавычек и пробелов, программа восстанавливает оригинальную запись.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/art_evidence.py#L139-L155",
+          "version": "repo-lines-v1:sha256:a70c458339f1992d5851412ebefe76e602d8f10b2ca93b780fd14c816e25c555:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRiNzljZGYyMmMyMzg0ZmVkYWJiZGIwYzFiZTg1OGRlM2ZjZWZiMjU5ODllZDdjOTE0ZjU2OWI4YTU1N2NjNGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNhMjkzZWU5OTFlZTk5YTg1NzJjNjkxYjAxOTViZDNlNzQ2NGUyNjk2ZmU3ZGQxNDFhNWI2OWZjZmYwZTI1NDkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjcwYTlkZmFkNTRiNzMzMWI2YmM1OWEwYzc1ODJmMWFlYjg1MjFmOWY0ZWM4MzgyNDhiNDk5NzlmNzFkZWY5YzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/dispatch.py#L434-L441",
+          "version": "repo-lines-v1:sha256:b6a51aa5c11e9dace49449f2365cbf1e6638d8b0b4b2a1e417254f20b3794a6c:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjc4MmNmYzY1ZmViYTEzMGY2YTk1N2MxZmRmZmZmODcyZjE0MGVlMjA0NTIzZWVmZWMwYmYyNTMyZjE5Y2MzOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYzVjMWQxOTljOTc1YmU4NzIyNGUzMGExZWZhZDdjN2YzODc0Mjg5YzJjZGMwMDcxNGI3ZGU5MWMzOTY4MmU1ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOWZmMzU5YTY1NTE4OWQxZjZlMzJkMWI1MTdlM2I2NzEwZTY5YzZmNGI0YmRkZTA0MDExZjdlMmM2ZmQxZjI4YSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDFlMjBiYTE1YzZlZTQzZWJkZDJmMGY1ODc2OTFmMDhhNDI0MTMxYmUwYzM4YzJmMmU1YjY3Y2MwYmRlZjU5MyJ9"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-15T06:24:12.906Z"
+    "at": "2026-12-15T06:29:53.867Z"
   }
 }

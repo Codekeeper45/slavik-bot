@@ -30,6 +30,24 @@ SOURCE = ROOT / "snapshot.db"
 TZ = dt.timezone(dt.timedelta(hours=5))
 
 
+def mark_replay_evidence(result):
+    """A historical recording can be usable for review despite a blocked tool."""
+    checks = result.get("auto_checks") or {}
+    if "technical_checks" in result:
+        return
+    result["technical_checks"] = dict(checks)
+    result["requirements_verified"] = None
+    result["artifact_verified"] = None
+    artifact = result.get("artifact_qa") or {}
+    if artifact.get("checked"):
+        result["artifact_verified"] = bool(artifact.get("all_ok"))
+    if checks.get("passed") and (result.get("tool_errors_count")
+                                  or set(checks.get("passed_rules", [])) <= {"no_hard_error"}):
+        result["passed"] = result["score"] = None
+        result["auto_checks"] = dict(checks, passed=None, score=None,
+                                     warnings=[*checks.get("warnings", []), "manual_review_required"])
+
+
 def write(path, payload):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str))
@@ -289,6 +307,7 @@ async def run(settings, args):
                 )
                 if args.chain:
                     result["chain_ids"] = args.ids
+                mark_replay_evidence(result)
                 result["routes"] = list(calls)
                 result.update(args.voice)
                 result["topics"] = case["forum_topics"]

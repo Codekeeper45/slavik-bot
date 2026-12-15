@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-15T06:24:12.906Z
+    at: 2026-12-15T06:29:53.867Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -21,6 +21,8 @@ sources:
     resource: repo://deploy/browser/install.sh
   - id: openwiki-source-5298c1842009cc3c8aa14e21
     resource: repo://deploy/browser/start.sh
+  - id: openwiki-source-f8b29e48a94c1298bd0aa689
+    resource: repo://scripts/restart_guard.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
@@ -37,6 +39,8 @@ sources:
     resource: repo://slavik_bot/memory_engine/evolution.py
   - id: openwiki-source-68c14829009aaec6235aa31c
     resource: repo://slavik_bot/memory_sources.py
+  - id: openwiki-source-3c63c6b5722604aabe07fb0d
+    resource: repo://slavik_bot/memory.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
   - id: openwiki-source-bce097d3435748dcfa62518b
@@ -71,7 +75,7 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
+generated: { by: "codex", at: "2026-12-15T06:29:53.867Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -79,6 +83,8 @@ generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
 
 ## Разбор результата в v28
+
+Перед обновлением запусти `scripts/restart_guard.py`. Во время сжатия истории он учитывает события начала и завершения сводки для каждого чата, в том числе при отмене задачи.
 
 В панели открой сцену по ссылке на сообщение или номеру хода. Сначала сравни исходное поручение и поправки с тем, что увидели обе модели. У `analysis_job` есть версия, текущая стадия, число собранных и разобранных сообщений, время ожидания и последние поправки. Чтобы сравнить выводы с сообщением другого участника, вызови `add_source` с `message_id` и `instructions`. Для готового отчёта этого автора используй `compare`. Повтор идентичной правки из того же сообщения сохраняет версию.
 

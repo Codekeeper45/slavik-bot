@@ -673,9 +673,11 @@ class MemoryManager:
             return False
         self._compress_inflight.add(chat_id)
         try:
+            emit_event("summary_started", chat_id=chat_id, echo_info=False)
             return await self._compress_history(chat_id)
         finally:
             self._compress_inflight.discard(chat_id)
+            emit_event("summary_finished", chat_id=chat_id, echo_info=False)
 
     async def _save_self_note(self, chat_id: int, it: dict[str, Any], fold_by_id: dict[int, dict[str, Any]]) -> str:
         """Slavik's own statement about himself -> `self_note_*` lore (global only from public SFW Slavik groups;

@@ -136,3 +136,36 @@ def test_progress_is_separate_and_queued_is_not_lost():
     info = scenes.task_summary(spans, [receipt], 1)
     assert info["queued_without_receipt"] and not info["signals"]
     assert info["first_non_progress_ms"] is None and info["first_receipt_ms"] == 1000
+
+
+def test_caption_preserves_source_typography_without_guessing():
+    from slavik_bot.art_evidence import literal_caption
+    source = 'надпись:\nврач сел и сказал:"ложите сюда свою голову."'
+    selected = 'врач сел и сказал: «ложите сюда свою голову.»'
+    assert literal_caption(source, selected) == source.splitlines()[1]
+    assert literal_caption(source, 'Положите голову') == 'Положите голову'
+    assert literal_caption('А «Б»\nА "Б"', 'А“Б”') == 'А“Б”'
+
+
+def test_restart_guard_waits_for_summary_and_browser():
+    import json
+    from scripts.restart_guard import scan
+
+    def event(kind):
+        return json.dumps(dict(ts=10, event=kind, chat_id=-5, data={"job_id": "abc"}))
+    rows = [event("summary_started"), event("browser_job_started")]
+    assert len(scan(rows, 1)) == 2
+    rows.append(event("summary_finished"))
+    assert len(scan(rows, 1)) == 1
+    assert not scan(rows + [event("browser_job_finished")], 1)
+
+
+def test_replay_completion_is_not_a_grade():
+    from scripts.replay_history import mark_replay_evidence
+
+    result = {"passed": True, "score": 100, "tool_errors_count": 2,
+              "auto_checks": {"passed": True, "score": 100, "passed_rules": ["no_hard_error"]},
+              "artifact_qa": {"checked": 0, "all_ok": True}}
+    mark_replay_evidence(result)
+    assert result["technical_checks"]["passed"] is True
+    assert result["passed"] is result["score"] is result["artifact_verified"] is None

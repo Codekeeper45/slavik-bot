@@ -134,3 +134,22 @@ def caption_strip(raw, caption):
     with Image.open(io.BytesIO(buf.getvalue())) as check:
         check.verify()
     return buf.getvalue()
+
+
+def literal_caption(request: str, selected: str) -> str:
+    """Recover the unique source span if the model changed only quote style or spacing."""
+    if not selected or not request or selected in request:
+        return selected
+    import re
+
+    # Preserve every letter, case, digit and punctuation mark from the source.
+    quotes = '"«»“”„‟'
+    tokens = [c for c in selected if not c.isspace()]
+    if not tokens or len(selected) > 180:
+        return selected
+    pattern = r"\s*".join("[" + quotes + "]" if c in quotes else re.escape(c) for c in tokens)
+    matches = re.finditer(pattern, request)
+    first = next(matches, None)
+    if first and next(matches, None) is None:
+        return first.group()
+    return selected

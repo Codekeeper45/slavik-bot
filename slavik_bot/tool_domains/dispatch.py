@@ -433,7 +433,8 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Ошибка: не указано описание картинки."
-                exact = str(args.get("exact_caption") or "")
+                from ..art_evidence import literal_caption
+                exact = literal_caption(c.trigger_text, str(args.get("exact_caption") or ""))
                 if exact and (len(exact) > 180 or not exact.strip() or args.get("as_sticker")):
                     return "Ошибка: подпись до 180 знаков доступна у обычных изображений."
                 # A correction of a picture that is still being drawn, when Slavik says so (he sees the running orders).
