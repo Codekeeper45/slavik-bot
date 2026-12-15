@@ -390,6 +390,65 @@ class Recorder:
                or any(w in plain(data) for w in words)]
         await con.executemany("DELETE FROM research_steps WHERE id=?", hit)
 
+    async def _erase_traces_for_mids(self, cid, mids):
+        """Scrub only turn_traces triggered by, delivered as, or quoting a deleted message."""
+        con = self.db.conn
+        gone = {int(m) for m in mids if int(m) > 0}
+        if not gone:
+            return
+
+        def plain(text):
+            return " ".join(re.sub(r'\\+[nrt"]', " ", text or "").replace('"', " ").split()).casefold()
+
+        words = []
+        for mid in gone:
+            row = await (await con.execute("SELECT text FROM messages WHERE chat_id=? AND msg_id=?", (cid, mid))).fetchone()
+            text = plain(row[0])[:60] if row else ""
+            if len(text) >= 12:
+                words.append(text)
+
+        gone_list = sorted(gone)
+        cand_rows = {}
+        for i in range(0, len(gone_list), 400):
+            chunk = gone_list[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            cur = await con.execute(
+                f"""SELECT id, trigger_msg_id, sent_msg_ids_json, trigger_text, final_text, steps_json
+                   FROM turn_traces
+                   WHERE (chat_id=? AND trigger_msg_id IN ({ph}))
+                      OR turn_id IN (SELECT turn_id FROM trace_sources WHERE chat_id=? AND msg_id IN ({ph}))""",
+                [cid, *chunk, cid, *chunk],
+            )
+            for r in await cur.fetchall():
+                cand_rows[int(r[0])] = r
+
+        hit = []
+        for row_id, trig_mid, sent_raw, trig_txt, fin_txt, steps_raw in cand_rows.values():
+            if not (trig_txt or fin_txt or (steps_raw and steps_raw != "[]")):
+                continue
+            sent_ids = set()
+            try:
+                sent_ids = {int(x) for x in json.loads(sent_raw or "[]") if str(x).lstrip("-").isdigit()}
+            except Exception:
+                pass
+            if int(trig_mid or 0) in gone or (sent_ids & gone):
+                hit.append((row_id,))
+                continue
+            blob = f"{trig_txt or ''} {fin_txt or ''} {steps_raw or ''}"
+            if any(f"#{m}" in blob for m in gone):
+                hit.append((row_id,))
+                continue
+            if words:
+                blob_plain = plain(blob)
+                if any(w in blob_plain for w in words):
+                    hit.append((row_id,))
+        if hit:
+            await con.executemany(
+                """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
+                reasoning_preview='' WHERE id=?""",
+                hit,
+            )
+
     async def erase_locked(self, cid, mids=None):
         self.epoch += 1
         self.dropped += len(self.queue)
@@ -397,6 +456,7 @@ class Recorder:
         con = self.db.conn
         if mids:
             await self._erase_research(cid, mids)
+            await self._erase_traces_for_mids(cid, mids)
             await con.executemany(
                 """UPDATE task_runs SET incomplete=1 WHERE turn_id IN
                 (SELECT turn_id FROM trace_sources WHERE chat_id=? AND msg_id=?)""",
@@ -406,11 +466,11 @@ class Recorder:
             await con.execute("DELETE FROM research_steps WHERE chat_id=? OR ?=0", (cid, cid))
             # Memory may be embedded in another participant's prompt in this chat.
             await con.execute("UPDATE task_runs SET incomplete=1 WHERE chat_id=? OR ?=0", (cid, cid))
-        await con.execute(
-            """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
-            reasoning_preview='' WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1 AND (chat_id=? OR ?=0))""",
-            (cid, cid),
-        )
+            await con.execute(
+                """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
+                reasoning_preview='' WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1 AND (chat_id=? OR ?=0))""",
+                (cid, cid),
+            )
         await con.execute(
             "DELETE FROM scene_evaluations WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1)"
         )

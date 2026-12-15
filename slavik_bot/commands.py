@@ -1662,12 +1662,12 @@ class CommandHandler:
             intensity = str(cfg.get("style_coach_intensity_override") or "").strip() or await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY)
             mode = await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE)
             enabled = await self.db.get_setting("style_coach_enabled", "0")
-            post_on = str(await self.db.get_setting("style_post_tool_enabled", "1") or "1").strip() != "0"
+            post_on = str(await self.db.get_setting("style_post_tool_enabled", "0") or "0").strip() == "1"
             state = "выключен" if enabled != "1" else "по запросу" if mode == "consult_only" else "включён"
+            consult_state = f" · советник <code>{esc_html(consult_model)}</code>" if mode == "consult_only" else ""
             await reply_html(
-                f"Манера речи · <code>HuntYourMind+</code> (дуэт GPT ↔ GLM)\n"
-                f"Стиль {state} · <code>{esc_html(model)}</code> · правка после тулов {'вкл' if post_on else 'выкл'} · {esc_html(intensity)}\n"
-                f"Советник (<code>style_consult</code>) · <code>{esc_html(consult_model)}</code>"
+                f"Манера речи · <code>scene20 / 7–8 дек</code> (режиссура GLM)\n"
+                f"Стиль {state} · <code>{esc_html(model)}</code> · правка после тулов {'вкл' if post_on else 'выкл'} · {esc_html(intensity)}{consult_state}"
             )
             return True
 

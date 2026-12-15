@@ -101,7 +101,7 @@ async def test_post_tool_style_pass_skip_and_execution():
         recent_msgs=[], gpt_draft="Хочу проверить, что исходный текст сохранится", tool_evidence=[])
     assert suggestion["decision"] == "rewrite" and suggestion["draft"].startswith("Хочу")
     tail = sc.format_style_coach_tail_block("Оба говно, но чернослив хотя бы честно высох")
-    assert "не сглаживай" in tail and "Совет можешь отбросить" not in tail
+    assert "формулируй САМ" in tail and "спокойно отбрось" in tail and "Если всё понятно с пары слов" in tail
 
 
 @pytest.mark.asyncio

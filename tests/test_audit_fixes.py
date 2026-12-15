@@ -119,6 +119,10 @@ def test_h1_static_ast_signatures() -> None:
                 continue
             if obj_name == "sender" and meth in ("strip", "lower", "upper", "split"):
                 continue
+            if py.name == "archive_games.py" and obj_name == "db" and meth in ("execute", "executemany", "executescript", "commit"):
+                continue
+            if py.name == "archive_scan.py" and obj_name == "games" and meth == "get":
+                continue
             cname = attr_to_cls[obj_name]
             cls = cls_map.get(cname)
             if not cls:

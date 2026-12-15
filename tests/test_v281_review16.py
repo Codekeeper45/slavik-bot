@@ -67,6 +67,7 @@ async def test_closing_pass_in_a_whole_turn(tmp_path, monkeypatch, polished, del
     db, settings, chat = await _init_db(tmp_path, allow_progress_updates=1)
     try:
         await db.set_setting("style_coach_enabled", "1")
+        await db.set_setting("style_post_tool_enabled", "1")
         calls, sent = [], []
 
         async def chat_complete(messages, **kw):

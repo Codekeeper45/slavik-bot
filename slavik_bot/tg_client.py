@@ -4442,9 +4442,6 @@ class SlavikUserbot:
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         if repeat_note:
             skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
-        if _is_slavik_persona:
-            from .style_coach import CURIOSITY
-            skill_block += "\n" + CURIOSITY
         visual_note = ""
         try:
             visual_note = await visual_identity.focus(self.db, chat_id, sender_id, trigger_text)
@@ -4914,7 +4911,7 @@ class SlavikUserbot:
         if not sandbox_allowed:
             _hidden_tools.add("python_repl")
             _hidden_tools.add("video_director")
-        if not _sc_enabled:
+        if not _sc_enabled or _sc_mode != "consult_only":
             _hidden_tools.add("style_consult")
         turn_tools = (
             TOOL_SCHEMAS
@@ -5097,7 +5094,7 @@ class SlavikUserbot:
                         and trigger_kind != "bot_callback_prompt"
                         and (time.monotonic() - turn_t0) < (MAX_TURN_WALL_SEC - 14.0)
                         and not should_skip_post_tool_style(draft_text, tool_names)
-                        and str(await self.db.get_setting("style_post_tool_enabled", "1") or "1").strip() == "1"
+                        and str(await self.db.get_setting("style_post_tool_enabled", "0") or "0").strip() == "1"
                     ):
                         _pt0 = time.monotonic()
                         _pt: dict[str, Any] = {"decision": "keep", "draft": draft_text}

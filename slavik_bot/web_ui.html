@@ -771,8 +771,8 @@
           <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--divider)">
             <div class="ax-row" style="justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px">
               <div>
-                <div style="font-weight:700;font-size:15px">Дуэт GPT ↔ GLM — Режиссура стиля (@HuntYourMind+)</div>
-                <div style="font-size:12.5px;color:var(--ink-2)">Быстрый GLM задаёт подачу до шага 0 и правит подачу после тулов, а советник <code>style_consult</code> помогает GPT строить живые догадки по контексту.</div>
+                <div style="font-weight:700;font-size:15px">Режиссура стиля (второй слой GLM · эталон 7–8 дек)</div>
+                <div style="font-size:12.5px;color:var(--ink-2)">Быстрый GLM задаёт адаптивный тон до шага 0 (6 человеческих регистров), а GPT остаётся хозяином смысла и действий. Пост-тул редактура и советник <code>style_consult</code> — опциональны.</div>
               </div>
               <div class="ax-row" style="gap:16px">
                 <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStyleCoachEnabled"> Включён</label>
@@ -802,7 +802,7 @@
               <div class="ax-field">
                 <label class="ax-label" for="setStyleCoachMode">Режим включения GLM</label>
                 <select id="setStyleCoachMode" class="ax-select">
-                  <option value="full">full (авто вход + пост-тул + style_consult)</option>
+                  <option value="full">full (авто режиссура до шага 0, без style_consult)</option>
                   <option value="consult_only">consult_only (только по вызову style_consult)</option>
                 </select>
               </div>
@@ -2069,7 +2069,7 @@ async function loadAll(notify = false) {
   const scEn = document.getElementById('setStyleCoachEnabled');
   if (scEn) scEn.checked = String(cfg.style_coach_enabled || '0') === '1';
   const scPostEn = document.getElementById('setStylePostToolEnabled');
-  if (scPostEn) scPostEn.checked = String(cfg.style_post_tool_enabled ?? '1') !== '0';
+  if (scPostEn) scPostEn.checked = String(cfg.style_post_tool_enabled ?? '0') === '1';
   const scInt = document.getElementById('setStyleCoachIntensity');
   if (scInt) scInt.value = cfg.style_coach_intensity || st.default_style_coach_intensity || 'sharp';
   const scMode = document.getElementById('setStyleCoachMode');
