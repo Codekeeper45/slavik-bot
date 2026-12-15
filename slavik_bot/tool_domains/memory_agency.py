@@ -743,18 +743,31 @@ async def handle_memory_tool(
             else "federated"
         )
         eff_share = "local" if force_local_by_media else str(args.get("share_scope") or default_share).strip().lower()
+        source_author = c.sender_id
+        if src_mid_arg and src_mid_arg != c.msg_id:
+            source = await c.db.get_message_by_id(c.chat_id, src_mid_arg)
+            if not source:
+                return "Ошибка: источник в этом чате недоступен"
+            source_author = int(source.get("sender_id") or 0)
+            if source_author != c.sender_id:
+                eff_prov = "peer_report"
+        reported = source_author != c.sender_id or kind in ("joke", "opinion", "hypothesis")
+        if reported:
+            eff_share = "local"
         res_r = await c.memory_engine.upsert_memory_item(
             chat_id=target_cid,
             family=fam,
             kind=kind,
             subject_user_id=sub_uid,
-            speaker_user_id=c.sender_id,
+            speaker_user_id=source_author,
             slot_key=str(args.get("slot_key") or "").strip(),
             statement=stmt,
             title=str(args.get("title") or "").strip(),
             associative_cues=cues,
             provenance=eff_prov,
-            authority_tier=int(AuthorityTier.ADMIN_POLICY if c.is_owner else (AuthorityTier.EXPLICIT_SELF_CONFIRMATION if sub_uid == c.sender_id else AuthorityTier.PEER_ASSERTION)),
+            authority_tier=int(AuthorityTier.PEER_ASSERTION if reported else
+                               AuthorityTier.ADMIN_POLICY if c.is_owner else
+                               AuthorityTier.EXPLICIT_SELF_CONFIRMATION if sub_uid == c.sender_id else AuthorityTier.PEER_ASSERTION),
             source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),
             share_scope=eff_share,
         )

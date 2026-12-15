@@ -3317,13 +3317,16 @@ class MemoryEngine:
                 avail = "available"
                 if mid > 0:
                     c_ms = await self.conn.execute(
-                        "SELECT text FROM messages WHERE chat_id = ? AND msg_id = ?",
+                        "SELECT text,sender_id,ts,thread_id,reply_to_msg_id FROM messages WHERE chat_id = ? AND msg_id = ?",
                         (item_cid or cid, mid),
                     )
                     mrow = await c_ms.fetchone()
                     if not mrow:
                         avail = "source_expired"
-                sources.append({**dict(er), "availability": avail})
+                source = {**dict(er), "availability": avail}
+                if v == "sources" and item_cid == cid and mid > 0 and mrow:
+                    source["message"] = {**dict(mrow), "text": str(mrow["text"] or "")[:1600]}
+                sources.append(source)
             out["sources"] = sources
             try:
                 from .visual_memory import get_media_links_for_items

@@ -49,6 +49,10 @@ def scan(lines: list[str], since: float) -> list[str]:
         elif ev == "tool_exec" and d.get("tool") == "generate_art":
             for jid in re.findall(r"#([0-9a-f]{8}) запущено", str(d.get("out_preview") or "")):
                 arts[jid] = where
+        elif ev == "browser_job_started":
+            turns["browser-" + d["job_id"]] = where
+        elif ev == "browser_job_finished":
+            turns.pop("browser-" + d["job_id"], None)
         elif ev == "art_job_started":
             arts[str(d.get("job_id") or "")]=where
         elif ev in ("art_job_result","art_job_finished"):

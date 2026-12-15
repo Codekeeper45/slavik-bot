@@ -10,7 +10,7 @@ from ..pinterest import get_pinterest_client, parse_board_ref
 from ._shared import WEB_CRAWL_MAX_PAGES, set_call_ok, wrap_untrusted
 
 WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
-    "browser",
+    "browser", "browser_agent",
     "web_search",
     "web_image_search",
     "pinterest_search",
@@ -59,7 +59,19 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
 
     if name == "browser_agent":
         from . import browser_agent
-        return wrap_untrusted("итог браузер-субагента", await browser_agent.execute(c, args, executor=executor))
+        from ..harness import record_call_effect
+        raw = await browser_agent.execute(c, args, executor=executor)
+        result = json.loads(raw)
+        if result.get("status") == "partial":
+            record_call_effect("status", "partial")
+            set_call_ok(False)
+        elif result.get("ok") is False or result.get("error"):
+            set_call_ok(False)
+        elif result.get("mode") == "background" and args.get("action", "run") == "run":
+            record_call_effect("status", "queued")
+        if result.get("job_id"):
+            record_call_effect("browser_job", result["job_id"])
+        return wrap_untrusted("итог браузер-субагента", raw)
 
     if name == "web_search":
         inc_img = bool(args.get("include_images", False))

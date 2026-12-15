@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from . import flight
 from .telemetry import current_turn_id, telemetry_scope
@@ -21,7 +21,7 @@ JOB = schema(
     "delivery_target после обработки, даже при лимите. limit — последние N записей до запроса, "
     "since/until — интервал ISO с часовым поясом [от,до), topic_id — область выборки (по умолчанию весь чат). "
     "amend меняет инструкции отчёта, reclassify=true пересчитывает оценки по новому критерию. "
-    "add_source добавляет источник message_id из чата, compare добавляет итог завершённого compare_job_id для сравнения. "
+    "Для сравнения с репликой или чужим отчётом из чата вызови add_source с message_id и instructions о сравнении. Вопрос о ходе разбора — status. compare добавляет итог завершённого compare_job_id для сравнения. "
     "Для правки нужен job_id. status, results (рейтинг с offset), cancel, resume, sql (SELECT по chat_messages снимка, включая score и label).",
     {
         "action": {
@@ -121,7 +121,8 @@ async def pending_brief(db, cid, actor):
         return ""
     jobs = await rows(
         db,
-        """SELECT j.id,j.stage,j.spec,
+        """SELECT j.id,j.stage,j.spec,j.wake,j.error,
+        (SELECT count(label) FROM analysis_rows WHERE job_id=j.id) AS processed,
         (SELECT count(*) FROM analysis_rows WHERE job_id=j.id) AS collected
         FROM analysis_jobs j WHERE chat_id=? AND actor=? AND stage NOT IN ('done','cancelled')
         ORDER BY updated DESC LIMIT 5""",
@@ -132,9 +133,12 @@ async def pending_brief(db, cid, actor):
     for job in jobs:
         spec = json.loads(job["spec"])
         lines.append(
-            f"#{job['id']} {job['stage']}, собрано {job['collected']}, "
+            f"#{job['id']} v{spec.get('version',1)} {job['stage']}, собрано {job['collected']}, обработано {job['processed']}, "
             f"запрошено {spec['limit'] or 'за период'}, тема результата {spec['destination'] or 1}, "
-            f"текст запроса {dump(spec['task'][:180])}"
+            f"текст запроса {dump(spec['task'][:180])}, критерии {dump(spec.get('instructions','')[:180])}, "
+            f"поправки {dump(spec.get('changes', [])[-3:])[:650]}"
+            + (f", повтор через {int(job['wake'] - time.time())} с" if job['wake'] > time.time() else "")
+            + (f", сбой {dump(job['error'][:100])}" if job['error'] else "")
         )
     return "\n".join(lines)
 
@@ -231,6 +235,9 @@ async def command(c, args):
             change["compare"] = other[0]["id"]
         elif not note:
             raise ValueError("Нужны новые инструкции")
+        change["reclassify"] = args.get("reclassify") is True
+        if change in spec.get("changes", []):
+            return await command(c, dict(action="status", job_id=jid))
         spec["version"] = spec.get("version", 1) + 1
         spec.setdefault("changes", []).append(change)
         remap = args.get("reclassify") is True
@@ -546,6 +553,8 @@ async def reduce_notes(bot, job, spec):
         spec,
         "Ответь пользователю на русском живым языком Славика до 3200 символов, обычным текстом без "
         "управляющих тегов. Покажи результат с конкретными примерами, отделяя свои версии. "
+        "Сверь ответ с исходной задачей и всеми amendments. Для сравнения укажи конкретные совпадения, "
+        "различия и примеры с номерами сообщений. Различай выводы по выборке и утверждения других авторов. "
         "top — первые 30 по adjusted = среднее × rated/(rated+30), учитываются только оценённые "
         "реплики, без ботов. Для рейтинга поясни метод. Охват будет добавлен автоматически.",
         payload,
@@ -555,6 +564,10 @@ async def reduce_notes(bot, job, spec):
     coverage = f"Разбор №{jid} · обработано {totals['processed']}"
     if spec["limit"]:
         coverage += f" из запрошенных {spec['limit']}"
+    if totals.get("first_ts") is not None:
+        tz = timezone(timedelta(hours=5))
+        dates = [datetime.fromtimestamp(totals[k], tz).strftime("%d.%m.%y %H:%M") for k in ("first_ts", "last_ts")]
+        coverage += f" · {dates[0]}…{dates[1]} (UTC+5)"
     await checkpoint(db, job, "deliver", result=answer + "\n\n" + coverage)
 
 

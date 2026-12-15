@@ -1788,6 +1788,7 @@ class ArtPipeline:
         user_id: int = 0,
         target_job_id: str = "",
         reply_to_msg_id: int = 0,
+        exact_caption: Optional[str] = None,
         max_age_sec: float = 150.0,
     ) -> Optional[dict[str, Any]]:
         """Attach a mid-generation user clarification to a specific active in-flight ArtJob (#2112).
@@ -1820,6 +1821,8 @@ class ArtPipeline:
             job = next((j for j in reversed(cands) if int(j.user_id) == int(user_id)), None)
         if job is None:
             job = cands[-1]
+        if exact_caption is not None:
+            job.ask["exact_caption"] = exact_caption
         if clar not in job.pending_clarifications:
             job.pending_clarifications.append(clar)
         age_sec = max(0, int(now - float(job.created_at or now)))
@@ -1880,7 +1883,7 @@ class ArtPipeline:
             raw_request=raw_request,
             refs_planned=list(refs_planned or [])[:16],
             reply_to_msg_id=int(reply_to_msg_id or 0),
-            ask={k: v for k, v in dict(ask or {}).items() if k in ("msg_id", "author", "text", "reply_to")},
+            ask={k: v for k, v in dict(ask or {}).items() if k in ("msg_id", "author", "text", "reply_to", "exact_caption")},
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -2278,6 +2281,10 @@ class ArtPipeline:
                 for lr in pre_lore if str(lr.get("content") or "").strip()
             ]
             order_ctx = await self.order_context(job.chat_id, job.ask, thread_id=int(thread_id or 0))
+            if job.ask.get("exact_caption"):
+                order_ctx += "\nОтдельную дословную подпись снизу добавит программа. В сцену её не рисуй."
+            if edit_mode:
+                order_ctx += "\nПроверь кому принадлежит деталь, её положение в кадре и что должно остаться без изменений."
             if use_prompt_master:
                 art_canon, recent_styles, art_lessons_now = await self.art_director_context(
                     job.chat_id, allow_nsfw=allow_nsfw,
@@ -2494,8 +2501,14 @@ class ArtPipeline:
 
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
             await _drain_late_clarifications()
-            flight.record("art.selected",dict(qa=job.qa_verdict),job=job.job_id,artifact=flight.digest(img_bytes))
-            job.status = "delivering"  # from here on the order can no longer be amended
+            job.status = "delivering"
+            caption = job.ask.get("exact_caption")
+            if caption:
+                img_bytes = await asyncio.to_thread(art_evidence.caption_strip, img_bytes, caption)
+                mime = "image/png"
+                await art_evidence.variant(job, img_bytes, "captioned", exact_caption=caption)
+            flight.record("art.selected",dict(qa=job.qa_verdict, caption=caption, ref_notes=ref_notes_clean),job=job.job_id,artifact=flight.digest(img_bytes))
+
 
             if as_sticker and chat.get("allow_stickers", 1):
                 st_webp = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)

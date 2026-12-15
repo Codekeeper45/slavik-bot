@@ -21,7 +21,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from ._shared import wrap_untrusted
-from ..telemetry import emit_event, telemetry_scope
+from ..telemetry import current_turn_id, emit_event, telemetry_scope
+from .. import flight
 from ..turn_context import schema
 from . import browser, browser_files
 
@@ -96,7 +97,7 @@ _SUB_TOOL_SCHEMA = [
                     "full_page": {"type": "boolean"},
                     "clear": {"type": "boolean"},
                     "submit": {"type": "boolean"},
-                    "steps": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object"}},
+                    "steps": browser.BATCH_SCHEMA,
                 },
                 "required": ["action"],
             },
@@ -139,6 +140,8 @@ class BrowserAgentJob:
     artifacts: list[str] = field(default_factory=list)
     error: str = ""
     delivered: bool = False
+    source_topic: int = 0
+    screenshot: str = ""
     _asyncio_task: Optional[asyncio.Task] = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -238,6 +241,7 @@ async def run_browser_subagent(
     deadline = t0 + max(10.0, float(wall_sec or SYNC_WALL_SEC))
     visited_urls: list[str] = []
     artifacts: list[str] = []
+    screenshots: list[str] = []
     opened_tabs: set[str] = set()
     active_tab: str = ""
     steps_used = 0
@@ -270,7 +274,7 @@ async def run_browser_subagent(
         b_args["send"] = False
         if act == "close":
             target_tab = str(b_args.get("tab") or active_tab or "").strip()
-            if target_tab and opened_tabs and target_tab not in opened_tabs:
+            if not target_tab or target_tab not in opened_tabs:
                 return json.dumps({"error": "Нельзя закрывать чужую вкладку вне сессии субагента."}, ensure_ascii=False)
         if not b_args.get("tab") and active_tab and act not in ("open", "tabs"):
             b_args["tab"] = active_tab
@@ -289,6 +293,10 @@ async def run_browser_subagent(
                         active_tab = next(iter(opened_tabs), "")
                 _extract_urls_from_obj(res_obj, visited_urls)
                 _extract_artifacts_from_obj(res_obj, artifacts)
+                if act == "screenshot":
+                    _extract_artifacts_from_obj(res_obj, screenshots)
+                flight.record("browser.step", dict(action=act, status=res_obj.get("status"),
+                              tab=tid, artifact=res_obj.get("artifact")), ok=res_obj.get("ok", True))
             out_txt = json.dumps(res_obj, ensure_ascii=False)
             if len(out_txt) > 7000:
                 out_txt = out_txt[:6950] + "...[обрезано]"
@@ -362,7 +370,11 @@ async def run_browser_subagent(
                 break
 
             messages.append(res.get("raw_message") or {"role": "assistant", "content": res.get("content") or "", "tool_calls": tcalls})
-            for tc in tcalls[:3]:
+            for idx, tc in enumerate(tcalls):
+                if idx >= 3 or steps_used >= cap_steps or time.monotonic() >= deadline:
+                    messages.append({"role":"tool", "tool_call_id":tc["id"],
+                                     "content":"Шаг пропущен, исчерпан лимит пакета или задачи"})
+                    continue
                 fn = (tc.get("function") or {}).get("name", "")
                 raw_a = (tc.get("function") or {}).get("arguments", "{}")
                 try:
@@ -380,10 +392,10 @@ async def run_browser_subagent(
                     out_s = await _call_browse(parsed)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
 
-        if want_screenshot and not artifacts and active_tab and (deadline - time.monotonic()) > 2.0:
+        if want_screenshot and not screenshots and active_tab and (deadline - time.monotonic()) > 2.0:
             try:
                 sc_res = await browser._run(api, user_scope, ctx, {"action": "screenshot", "tab": active_tab, "send": False}, executor=eff_executor)
-                _extract_artifacts_from_obj(sc_res, artifacts)
+                _extract_artifacts_from_obj(sc_res, screenshots)
             except Exception:
                 pass
 
@@ -413,6 +425,9 @@ async def run_browser_subagent(
             except Exception:
                 pass
 
+    if want_screenshot and not screenshots and status == "done":
+        status = "partial"
+    artifacts = list(dict.fromkeys([*reversed(screenshots), *artifacts]))
     elapsed_s = round(time.monotonic() - t0, 1)
     result = {
         "ok": status == "done",
@@ -420,6 +435,7 @@ async def run_browser_subagent(
         "summary": summary[:3200],
         "urls": visited_urls[:10],
         "artifacts": artifacts[:4],
+        "screenshot": screenshots[-1] if screenshots else None,
         "steps_used": steps_used,
         "elapsed_s": elapsed_s,
         "model": used_model,
@@ -448,6 +464,10 @@ class BrowserAgentManager:
         self.bot = bot
         self.jobs: dict[str, BrowserAgentJob] = {}
 
+    def scoped(self, ctx):
+        return [j for j in self.jobs.values() if j.chat_id == ctx.chat_id
+                and j.sender_id == ctx.sender_id and j.source_topic == (ctx.thread_id or 0)]
+
     def list_jobs(self, chat_id: int, limit: int = 8) -> list[dict[str, Any]]:
         rows = [j for j in self.jobs.values() if int(j.chat_id) == int(chat_id)]
         rows.sort(key=lambda j: j.created_at, reverse=True)
@@ -465,7 +485,7 @@ class BrowserAgentManager:
 
     def cancel_job(self, chat_id: int, job_id: str) -> bool:
         j = self.get_job(chat_id, job_id)
-        if j is None or j.status != "running":
+        if j is None or j.status not in ("running", "preparing"):
             return False
         j.status = "cancelled"
         j.finished_at = time.time()
@@ -488,15 +508,27 @@ class BrowserAgentManager:
             return {
                 "ok": False,
                 "error": f"В этом чате уже запущено {len(active_here)} фоновых браузер-задачи. Дождись их или отмени старую через action='cancel'.",
-                "active_jobs": [j.to_dict() for j in active_here],
+                "active_jobs": [j.to_dict() for j in self.scoped(ctx) if j.status == "running"],
             }
         jid = uuid.uuid4().hex[:8]
-        reply_anchor = int(getattr(ctx, "delivery_reply", 0) or getattr(ctx, "msg_id", 0) or 0)
-        topic_anchor = int(getattr(ctx, "delivery_topic", 0) or getattr(ctx, "thread_id", 0) or 0)
+        origin = current_turn_id()
+        reply_anchor = int(getattr(ctx, "delivery_reply", ctx.msg_id) or 0)
+        topic_anchor = int(getattr(ctx, "delivery_topic", ctx.thread_id) or 0)
+        # A later delivery_target change must not move an already queued screenshot.
+        if executor is not None:
+            from copy import copy
+            from ..turn_context import Target
+            ctx = copy(ctx)
+            ctx.target = Target(topic_anchor, reply_anchor or None)
+            ctx.sent_msg_ids_in_turn = []
+            ctx.turn_album = None
+            executor = copy(executor)
+            executor.ctx = ctx
         job = BrowserAgentJob(
             job_id=jid,
             chat_id=int(ctx.chat_id),
             thread_id=topic_anchor,
+            source_topic=int(ctx.thread_id or 0),
             reply_to_msg_id=reply_anchor,
             sender_id=int(ctx.sender_id or 0),
             sender_name=str(ctx.sender_name or ""),
@@ -512,7 +544,7 @@ class BrowserAgentManager:
                     self.jobs.pop(old.job_id, None)
 
         async def _runner() -> None:
-            with telemetry_scope(
+            with flight.bind(getattr(ctx, "db", None), topic_anchor, origin), telemetry_scope(
                 turn_id=f"browser-bg-{jid}",
                 chat_id=job.chat_id,
                 user_id=job.sender_id,
@@ -533,6 +565,7 @@ class BrowserAgentManager:
                     job.summary = str(res.get("summary") or "")
                     job.urls = list(res.get("urls") or [])
                     job.artifacts = list(res.get("artifacts") or [])
+                    job.screenshot = res.get("screenshot") or ""
                     job.steps_used = int(res.get("steps_used") or job.steps_used)
                     job.error = str(res.get("error") or "")
                 except asyncio.CancelledError:
@@ -545,9 +578,20 @@ class BrowserAgentManager:
                 finally:
                     job.finished_at = time.time()
                 if job.status != "cancelled":
-                    await self._deliver_completion(ctx, executor, job)
+                    status = job.status
+                    job.status = "preparing"
+                    try:
+                        await self._deliver_completion(ctx, executor, job)
+                    finally:
+                        if job.status != "cancelled":
+                            job.status = status
+                        flight.record("browser.result", dict(status=job.status, summary=job.summary,
+                                      delivered=job.delivered), job=jid, ok=job.delivered)
 
+        emit_event("browser_job_started", data={"job_id": jid}, echo_info=False)
         job._asyncio_task = asyncio.create_task(_runner())
+        job._asyncio_task.add_done_callback(lambda _: emit_event(
+            "browser_job_finished", data={"job_id": jid, "delivered": job.delivered}, echo_info=False))
         return {
             "ok": True,
             "job_id": jid,
@@ -568,53 +612,12 @@ class BrowserAgentManager:
             return
         try:
             chat = await bot.db.get_chat(job.chat_id) or dict(getattr(ctx, "chat", None) or {})
-            recent = await bot.db.get_recent_messages(
-                job.chat_id, limit=10, thread_id=(job.thread_id if job.thread_id else None)
-            )
             urls_txt = "\n".join(f"- {u}" for u in job.urls[:6]) if job.urls else "(нет)"
             evidence = [f"browser_agent({job.status}, {job.steps_used} шагов): {job.summary[:1600]}\nСсылки:\n{urls_txt}"]
             # 1. Draft concise Slavik reply grounded strictly in DeepSeek's report
             chat_mdl = chat.get("model_override") or await bot.db.get_setting("chat_model", bot.settings.default_chat_model)
             raw_draft = job.summary.strip()
             try:
-                from ..style_coach import (
-                    DEFAULT_STYLE_COACH_INTENSITY,
-                    DEFAULT_STYLE_COACH_MODEL,
-                    format_post_tool_director_note,
-                    generate_post_tool_style_pass,
-                )
-
-                sc_on = str(await bot.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
-                sc_note = ""
-                if sc_on:
-                    sc_mdl = (
-                        str(chat.get("style_coach_model_override") or "").strip()
-                        or str(await bot.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
-                        or DEFAULT_STYLE_COACH_MODEL
-                    )
-                    sc_int = (
-                        str(chat.get("style_coach_intensity_override") or "").strip()
-                        or str(await bot.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
-                        or DEFAULT_STYLE_COACH_INTENSITY
-                    )
-                    pt = await generate_post_tool_style_pass(
-                        bot.llm,
-                        chat_id=job.chat_id,
-                        chat_title=str(chat.get("title") or job.chat_id),
-                        sender_name=job.sender_name,
-                        trigger_text=job.task,
-                        recent_msgs=recent,
-                        tool_evidence=evidence,
-                        gpt_draft=raw_draft,
-                        model=sc_mdl,
-                        intensity=sc_int,
-                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                        is_owner=(int(job.sender_id or 0) == int(bot.settings.owner_id or 0)),
-                        owner_id=int(bot.settings.owner_id or 0),
-                        timeout=9.0,
-                    )
-                    if pt.get("ok") and pt.get("hint"):
-                        sc_note = "\n\n" + format_post_tool_director_note(str(pt["hint"]), intensity=sc_int)
                 synth = await bot.llm.chat_complete(
                     [
                         {
@@ -627,7 +630,7 @@ class BrowserAgentManager:
                         },
                         {
                             "role": "user",
-                            "content": f"Просьба от {job.sender_name}: {job.task}\n\nРезультат проверки:\n{evidence[0]}{sc_note}",
+                            "content": f"Просьба от {job.sender_name}: {job.task}\n\nРезультат проверки:\n{evidence[0]}",
                         },
                     ],
                     model=chat_mdl,
@@ -639,23 +642,28 @@ class BrowserAgentManager:
                     allow_empty=False,
                 )
                 txt = str(synth.get("content") or "").strip()
-                if txt:
+                if txt and "[SILENT]" not in txt.upper():
                     raw_draft = txt
             except Exception as se:
                 log.debug("Browser background synthesis fallback: %s", se)
 
             # Optional artifact delivery (screenshot) if requested and captured
-            if job.want_screenshot and job.artifacts and executor is not None:
+            if job.status == "cancelled" or (hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(job.chat_id)):
+                return
+            job.status = "delivering"
+            if job.want_screenshot and job.screenshot and executor is not None:
                 try:
                     prefix, _, key = browser.ACCESS.read_text().strip().partition("=")
                     if prefix == "CAMOFOX_ACCESS_KEY" and key:
                         user_scope = browser._scope(ctx, key)
-                        await browser_files.deliver(
+                        sent = await browser_files.deliver(
                             executor,
                             user_scope,
-                            {"action": "send", "artifact": job.artifacts[0], "send": True, "caption": raw_draft[:950]},
+                            {"action": "send", "artifact": job.screenshot, "send": True, "caption": raw_draft[:950]},
                         )
-                        job.delivered = True
+                        job.delivered = bool(sent.get("sent_msg_id"))
+                        if job.delivered:
+                            await self._receipts(job, [sent["sent_msg_id"]])
                         return
                 except Exception as ae:
                     log.debug("Background screenshot send skipped, sending text: %s", ae)
@@ -671,6 +679,9 @@ class BrowserAgentManager:
                 return_receipts=True,
                 allow_tg_links=bool(chat.get("allow_tg_links", 1)),
             )
+            ids = [rc["msg_id"] for rc in receipts or () if rc.get("msg_id")]
+            job.delivered = bool(ids)
+            await self._receipts(job, ids)
             for rc in receipts or ():
                 if rc.get("msg_id") and hasattr(bot, "_save_bot_message"):
                     await bot._save_bot_message(
@@ -680,9 +691,24 @@ class BrowserAgentManager:
                         rc.get("reply_to"),
                         thread_id=job.thread_id,
                     )
-            job.delivered = bool(receipts)
         except Exception as e:
             log.warning("Browser background delivery failed job=%s: %s", job.job_id, e)
+
+    async def _receipts(self, job, ids):
+        from ..turn_context import Target, audit_receipts
+        db = self.bot.db
+        if not ids or not getattr(db, "conn", None):
+            return
+        try:
+            evidence = await audit_receipts(self.bot.client, job.chat_id, ids,
+                                            Target(job.thread_id, job.reply_to_msg_id or None))
+            flight.record("browser.delivery", evidence, job=job.job_id, ok=evidence["ok"])
+            async with db._write_lock:
+                await flight.save_receipts(db.conn, job.chat_id, current_turn_id(), ids,
+                                           [{"receipt": evidence}])
+                await db.conn.commit()
+        except Exception:
+            log.exception("Browser receipt failed job=%s", job.job_id)
 
 
 async def execute(ctx: Any, args: dict[str, Any], *, executor: Any = None) -> str:
@@ -695,17 +721,17 @@ async def execute(ctx: Any, args: dict[str, Any], *, executor: Any = None) -> st
             return json.dumps({"jobs": [], "note": "Фоновый менеджер браузера не активен."}, ensure_ascii=False)
         jid = str(args.get("job_id") or "").strip()
         if jid:
-            j = mgr.get_job(ctx.chat_id, jid)
+            j = next((x for x in mgr.scoped(ctx) if x.job_id == jid), None)
             if j is None:
                 return json.dumps({"error": f"Задача {jid} в этом чате не найдена."}, ensure_ascii=False)
             return json.dumps(j.to_dict(), ensure_ascii=False)
-        return json.dumps({"jobs": mgr.list_jobs(ctx.chat_id)}, ensure_ascii=False)
+        return json.dumps({"jobs": [j.to_dict() for j in mgr.scoped(ctx)]}, ensure_ascii=False)
 
     if action == "cancel":
         jid = str(args.get("job_id") or "").strip()
         if not jid or mgr is None:
             return json.dumps({"ok": False, "error": "Укажи job_id активной фоновой задачи."}, ensure_ascii=False)
-        ok_c = mgr.cancel_job(ctx.chat_id, jid)
+        ok_c = any(j.job_id == jid for j in mgr.scoped(ctx)) and mgr.cancel_job(ctx.chat_id, jid)
         return json.dumps({"ok": ok_c, "job_id": jid, "status": "cancelled" if ok_c else "not_running"}, ensure_ascii=False)
 
     if action != "run":

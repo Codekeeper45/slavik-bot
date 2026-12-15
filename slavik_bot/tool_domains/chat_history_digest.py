@@ -65,6 +65,9 @@ async def run_chat_digest(
             )
             return f"За период «{label}»{scope_s} в локальном кэше (до 250 последних) и Telegram сообщений не найдено."
 
+    raw_count = len(rows)
+    rows = sorted({r["msg_id"]: r for r in rows}.values(), key=lambda r: r["msg_id"])
+    duplicates = raw_count - len(rows)
     formatted_items: list[tuple[dict[str, Any], str]] = []
     for r in rows:
         tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
@@ -105,9 +108,10 @@ async def run_chat_digest(
         if eff_tids
         else "область=весь чат"
     )
+    scope_desc += f", пересечений={duplicates}, без содержимого={len(rows)-len(formatted)}"
     if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
         cov_line = (
-            f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={fetched_n} (100%); "
+            f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={len(formatted)}; "
             f"период={first_tm} (#{rows[0]['msg_id']}) … {last_tm} (#{rows[-1]['msg_id']}); {scope_desc}"
             + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if fetched_n >= int(limit or 120) else "")
             + "]"
@@ -167,6 +171,8 @@ async def run_chat_digest(
     )
     n_ch = len(use_chunks)
 
+    failed_chunks = set()
+
     async def _summarize_chunk(idx_c: int, ch_txt: str) -> str:
         focus_clause = f" Особый фокус на теме: «{focus.strip()}»." if focus.strip() else ""
         chunk_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", ch_txt)}
@@ -201,13 +207,22 @@ async def run_chat_digest(
                 return f"--- Часть {idx_c}/{n_ch} ---\n" + body
         except Exception as e:
             log.warning("Digest chunk %d/%d failed: %s", idx_c, n_ch, e)
+        failed_chunks.add(idx_c - 1)
         lines_ch = ch_txt.splitlines()
         snippet = "\n".join(lines_ch[:15] + (["..."] + lines_ch[-15:] if len(lines_ch) > 30 else lines_ch[15:]))
         return f"--- Часть {idx_c}/{n_ch} (фрагмент) ---\n" + snippet
 
     partials = list(await asyncio.gather(*(_summarize_chunk(i, ch) for i, ch in enumerate(use_chunks, 1))))
 
+    if failed_chunks:
+        processed_ids = {r["msg_id"] for idx, (group, _) in enumerate(use_entries)
+                         if idx not in failed_chunks for r in group}
+        processed_rows = [r for r in fetched_unique_rows if r["msg_id"] in processed_ids]
+        uncovered_rows = [r for r in fetched_unique_rows if r["msg_id"] not in processed_ids]
+        processed_n = len(processed_ids)
     if uncovered_rows:
+        from ..harness import record_call_effect
+        record_call_effect("status", "partial")
         proc_first = processed_rows[0] if processed_rows else rows[0]
         proc_last = processed_rows[-1] if processed_rows else rows[-1]
         first_uncov = uncovered_rows[0]
@@ -624,6 +639,7 @@ async def run_chat_ant_search(
     prompt = (
         f"Перед тобой отобранные фрагменты реального Telegram-чата за «{label}».\n"
         f"Задача: найди и точно выпиши ВСЕ релевантные сообщения по запросу: «{query}».\n"
+        "Объедини результаты по событиям и авторам. Различай участников эпизода и тех, кто его пересказывает. "
         "Для каждого пункта укажи: [#msg_id YYYY-MM-DD HH:MM], точного автора и точную суть/цитату (до 12 пунктов, строго по фактам из текста). "
         "Используй ТОЛЬКО реальные #msg_id из фрагментов ниже — НИКОГДА не выдумывай номера сообщений! "
         "Если в фрагментах реально нет ответа на запрос — честно напиши «Ничего не найдено».\n\n"

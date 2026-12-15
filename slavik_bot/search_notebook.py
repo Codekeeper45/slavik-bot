@@ -976,6 +976,9 @@ async def record_search_finding(
             fid = await _ins()
     except Exception as e:
         log.debug("record_search_finding skipped chat=%s: %s", cid, e)
+    if fid:
+        from .harness import record_call_effect
+        record_call_effect("finding", f"F-{fid}")
     return fid
 
 
@@ -1126,3 +1129,91 @@ async def list_findings_for_dream(db: Any, chat_id: int, *, since_ts: float, lim
         return [dict(r) for r in await cur.fetchall()]
     except Exception:
         return []
+
+
+# Short-lived, per-author continuation of the shared search notebook.
+RESEARCH_TOOLS = frozenset({
+    "chat_search", "chat_read_context", "chat_ant_search", "get_chat_digest", "chat_read_history",
+    "web_search", "web_extract", "web_crawl", "web_research", "fetch_url", "toster_archive", "browser_agent",
+})
+
+
+def _research_scope(ctx):
+    if ctx.chat_id >= 0 or ctx.is_dm or not ctx.sender_id:
+        raise ValueError("История исследований доступна только автору в группе")
+    return ctx.chat_id, int(ctx.thread_id or 0), ctx.sender_id
+
+
+async def research_history(ctx, ref="", offset=0, query=""):
+    import json
+    import time
+
+    scope = _research_scope(ctx)
+    params = (*scope, time.time() - 48 * 3600)
+    sql = "FROM research_steps WHERE chat_id=? AND topic=? AND actor=? AND ts>?"
+    if ref:
+        rid = int(ref.removeprefix("R-"))
+        sql = "SELECT msg_id, turn, ts, data " + sql + " AND rid=? ORDER BY id LIMIT 13 OFFSET ?"
+        params += (rid, max(0, offset))
+    else:
+        sql = ("SELECT rid, max(id), count(*) AS steps, data " + sql +
+               " AND instr(lower(data),lower(?))>0 GROUP BY rid ORDER BY max(id) DESC LIMIT 8")
+        params += (query[:120],)
+    async with ctx.db.ro_conn.execute(sql, params) as cur:
+        items = [dict(r) for r in await cur.fetchall()]
+    if not ref:
+        return [{"ref": f"R-{r['rid']}", "matches": r["steps"], "last": json.loads(r["data"])["goal"]}
+                for r in items]
+    return {"ref": ref, "next_offset": offset + 12 if len(items) > 12 else None,
+            "steps": [dict(r, data=json.loads(r["data"])) for r in items[:12]]}
+
+
+async def research_step(ctx, name, args, raw, status, *, ref="", finding=None):
+    import json
+    import re
+    import time
+    from .flight import clean, record
+    from .telemetry import current_turn_id
+
+    cid, topic, actor = _research_scope(ctx)
+    rid = int(ref.removeprefix("R-")) if ref else (ctx.research_id or ctx.msg_id)
+    scope = cid, topic, actor, rid
+    now = time.time()
+    sources = list(dict.fromkeys(re.findall(r'https?://[^\s"<>\]]+|F-\d+|#\d+|"(?:msg_id|message_id)"\s*:\s*\d+', raw)))
+    sources = [s[:300] for s in sources[:80]]
+    entry = clean(dict(finding=finding, goal=(ctx.trigger_text or "")[:380], tool=name, status=status,
+                       request={k: str(args[k])[:500] for k in (
+                           "query", "queries", "url", "urls", "action", "message_id", "task", "statement",
+                           "before_id", "offset", "video", "focus") if k in args},
+                       sources=sources, evidence=raw[:400]))
+    async with ctx.db._write_lock:
+        async with ctx.db.conn.execute(
+            """SELECT data FROM research_steps WHERE chat_id=? AND topic=? AND actor=? AND rid=? AND ts>?""",
+            (*scope, now - 48 * 3600),
+        ) as cur:
+            history = await cur.fetchall()
+        if ref and not history:
+            raise ValueError("Это исследование недоступно")
+        seen = {s for row in history for s in json.loads(row[0])["sources"]}
+        entry["new"] = sum(s not in seen for s in entry["sources"])
+        await ctx.db.conn.execute(
+            """INSERT INTO research_steps(chat_id,topic,actor,rid,msg_id,turn,ts,data)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (*scope, ctx.msg_id, current_turn_id() or "", now, json.dumps(entry, ensure_ascii=False)),
+        )
+        await ctx.db.conn.commit()
+    ctx.research_id = rid
+    record("research.step", {"ref": f"R-{rid}", **entry})
+    return f"R-{rid} · новых ссылок и ID {entry['new']} из {len(sources)}"
+
+
+async def research_command(ctx, name, args):
+    import json
+    from .tool_domains._shared import wrap_untrusted
+
+    if name == "remember":
+        if not str(args.get("statement") or "").strip():
+            raise ValueError("Укажи заметку для исследования")
+        return await research_step(ctx, name, args, "", "completed", ref=args["research_ref"])
+    data = await research_history(ctx, args.get("ref", ""), int(args.get("offset") or 0), args.get("query", ""))
+    return wrap_untrusted("исследования автора", json.dumps(data, ensure_ascii=False))

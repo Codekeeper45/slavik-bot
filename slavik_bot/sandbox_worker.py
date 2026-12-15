@@ -505,6 +505,49 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             return None
         return None
 
+    @staticmethod
+    def _check_artifact(path):
+        """Decode submitted media inside the worker with no network access."""
+        import subprocess
+
+        p = (WORKSPACE / str(path)).resolve()
+        ext = p.suffix.lower()
+        if ext not in (".svg", ".mp4", ".mov", ".mkv", ".webm"):
+            return {}
+        if not p.is_relative_to(WORKSPACE.resolve()) or not p.is_file():
+            raise ValueError("Проверь путь к файлу в рабочей папке")
+
+        def run(*cmd):
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
+            if proc.returncode:
+                raise ValueError("Файл не отправлен. Проверь рендер или кодек. " +
+                                 proc.stderr.decode(errors="replace")[:260])
+            return proc.stdout
+
+        if ext == ".svg":
+            from PIL import Image
+            raw = run("rsvg-convert", "-w", "768", "-h", "768", "-a", str(p))
+            with Image.open(io.BytesIO(raw)) as img:
+                img.load()
+                if not img.convert("RGBA").getbbox():
+                    raise ValueError("SVG полностью прозрачен. Проверь viewBox, координаты и заливку.")
+                return {"rendered": list(img.size)}
+        meta = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                              "-show_entries", "stream=codec_name,width,height:format=duration",
+                              "-of", "json", str(p)))
+        duration = float(meta.get("format", {}).get("duration") or 0)
+        if not meta.get("streams") or duration <= 0:
+            raise ValueError("У видео нет видеодорожки или длительности. Пересобери файл.")
+        frames = []
+        for moment in (0, duration * .5, duration * .9):
+            frame = run("ffmpeg", "-v", "error", "-ss", str(moment), "-i", str(p), "-frames:v", "1",
+                        "-vf", "scale=160:-2", "-f", "image2pipe", "-vcodec", "png", "-")
+            if frame:
+                frames.append(round(moment, 2))
+        if not frames:
+            raise ValueError("Кадры не читаются. Проверь кодек и длительность.")
+        return {"seconds": duration, "frames_decoded": frames, "video": meta["streams"][0]}
+
     def send_photo(self, path: str, caption: str = "") -> dict[str, Any]:
         """Send an image from /workspace to the current chat (runs quick local visual preflight)."""
         warn = self._preflight_image_check(path)
@@ -525,7 +568,8 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
     ) -> dict[str, Any]:
         """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat.
         Pass as_gif=True for a silent H.264 MP4 (-an -pix_fmt yuv420p) to display it as a native looping Telegram GIF."""
-        return _rpc_call(
+        checked = self._check_artifact(path)
+        result = _rpc_call(
             "send_file",
             path=str(path),
             caption=str(caption),
@@ -535,6 +579,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             title=str(title or ""),
             performer=str(performer or ""),
         )
+        if checked and isinstance(result, dict):
+            result["preflight"] = checked
+        return result
 
     def send_voice(
         self,
@@ -686,6 +733,8 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
 
     def send_album(self, paths: list[str], caption: str = "") -> dict[str, Any]:
         """Send 2..10 images and/or short videos from /workspace as ONE Telegram album (one message)."""
+        for path in paths or []:
+            self._check_artifact(path)
         return _rpc_call("send_album", paths=[str(x) for x in (paths or [])], caption=str(caption or ""))
 
     def send_dice(self, emoji: str = "🎲") -> dict[str, Any]:

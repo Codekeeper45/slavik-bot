@@ -383,7 +383,7 @@ async def test_stopped_page_cannot_advance_snapshot(ctx):
     assert not await jobs.rows(ctx.db, "SELECT * FROM analysis_notes")
 
 
-async def test_peak_voice_uses_december_character_and_two_director_ideas(ctx):
+async def test_peak_voice_preserves_december_character_and_optional_second_idea(ctx):
     from slavik_bot.style_coach import generate_style_coach_hint
     from slavik_bot.persona import build_static_system_prompt, SLAVIK_DEEP_PROMPT
     prompt = build_static_system_prompt({"id": "slavik", "system_prompt": SLAVIK_DEEP_PROMPT},
@@ -394,7 +394,7 @@ async def test_peak_voice_uses_december_character_and_two_director_ideas(ctx):
         trigger_text="Спасибо", recent_msgs=[])
     assert hint["ok"] and hint["hint"].startswith("Первый заход")
     sys_msg, user_msg = llm.chat_complete.call_args.kwargs["messages"]
-    assert "два разных захода" in user_msg["content"]
+    assert "Если есть совсем другой ход" in user_msg["content"]
     assert "продолжение игры" in sys_msg["content"]
 
 

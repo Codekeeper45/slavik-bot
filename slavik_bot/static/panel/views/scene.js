@@ -69,7 +69,17 @@ export function inspector(host,chatId=0,initial=""){
         button("Скачать JSON",()=>download("scene-"+s.turn_id,s)),
         scale<10?button("Больше контекста",()=>load(Math.min(10,scale*2))):null),
         row(...s.tasks.filter(t=>t.turn_id!==s.turn_id).map(t=>button(t.turn_id+" · "+t.state,()=>{input.value=t.turn_id;load()}))),
-        mobile,grid,json("Задачи и доставка",{tasks:s.tasks,delivery:s.delivery,outcome:s.outcome,elapsed_ms:s.elapsed_ms,recorder:s.recorder}),
+        mobile,grid,
+        ...(s.review?[
+          row(text("До первой квитанции, мс · "+(s.review.first_receipt_ms??"нет")),
+              text("Без промежуточных сообщений · "+(s.review.first_non_progress_ms??"нет"))),
+          el("p",{text:s.review.stages.map(x=>x.kind+(x.status?" ("+x.status+")":"")).join(" → ")}),
+          json("Поручение, поправки и сигналы для ревью", {requirements:s.review.requirements,
+            signals:s.review.signals,queued_without_receipt:s.review.queued_without_receipt}),
+          json("Черновик, редактура и решение Terra",{edits:s.review.edits,final:s.review.final}),
+          json("Этапы и время",s.review.stages),json("Модели по всей задаче",s.usage_by_model)
+        ]:[]),
+        json("Задачи и доставка",{tasks:s.tasks,delivery:s.delivery,outcome:s.outcome,elapsed_ms:s.elapsed_ms,recorder:s.recorder}),
         json("Исходники арта и правки",{art:s.art,edits:s.edits}),
         json("Реакции и ответы",s.feedback||[]),json("Токены и расчёт затрат",s.usage),
         json("Оценки",s.grades||[]));

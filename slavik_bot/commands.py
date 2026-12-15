@@ -1666,7 +1666,7 @@ class CommandHandler:
             state = "выключен" if enabled != "1" else "по запросу" if mode == "consult_only" else "включён"
             await reply_html(
                 f"Манера речи · <code>HuntYourMind+</code> (дуэт GPT ↔ GLM)\n"
-                f"Стиль {state} · <code>{esc_html(model)}</code> · пост-тул {'вкл' if post_on else 'выкл'} · {esc_html(intensity)}\n"
+                f"Стиль {state} · <code>{esc_html(model)}</code> · редактура по запросу {'вкл' if post_on else 'выкл'} · {esc_html(intensity)}\n"
                 f"Советник (<code>style_consult</code>) · <code>{esc_html(consult_model)}</code>"
             )
             return True

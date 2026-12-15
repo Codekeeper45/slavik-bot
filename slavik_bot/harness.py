@@ -67,6 +67,17 @@ class ToolOutcome:
     read_only: bool = False
     side_effects: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def status(self) -> str:
+        effects = self.side_effects
+        if effects.get("status"):
+            return effects["status"]
+        if not self.ok:
+            return "partial" if effects.get("receipt_ids") else "failed"
+        if effects.get("receipt_ids") or effects.get("sent_media_ids") or effects.get("sent_text_ids"):
+            return "delivered"
+        return "completed"
+
 
 @dataclass
 class TurnLedger:

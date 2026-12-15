@@ -19,7 +19,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-15T06:24:12.906Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -49,6 +49,8 @@ sources:
     resource: repo://slavik_bot/sandbox_video_helpers.py
   - id: openwiki-source-fd23a0d85dfac9153b640bcc
     resource: repo://slavik_bot/sandbox_worker.py
+  - id: openwiki-source-9f18f5d7b03eda47b7a18054
+    resource: repo://slavik_bot/search_notebook.py
   - id: openwiki-source-e54de1a7d31f9d6882136a03
     resource: repo://slavik_bot/skills_forge.py
   - id: openwiki-source-052e91fb0488a4c65d787eb6
@@ -85,6 +87,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/schemas.py
   - id: openwiki-source-da826c48c486675b27848930
     resource: repo://slavik_bot/tool_domains/toster_archive.py
+  - id: openwiki-source-91dfd3ab435dca4d3713e40c
+    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-4d15b67b693d1461968c638a
     resource: repo://slavik_bot/tool_domains/web_suite.py
   - id: openwiki-source-d0f29927376f194a06f778a4
@@ -101,14 +105,24 @@ sources:
     resource: repo://tests/test_duet_glm_art_browser_agent.py
   - id: openwiki-source-7158a33e244f76e08b2906b5
     resource: repo://tests/test_free_web_search.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
 
-> **Аналогия:** инструменты Славика разложены по 14 компактным доменным секциям `slavik_bot/tool_domains/*` вокруг фасада `ToolExecutor`. Быстрые операции (чтение скиллов, парсинг документов, SQL-срезы по чату, котировки, опросы, списки участников `chat_info`, батч-осмотр картинок) идут напрямую на хосте без Docker; рядом дежурит прогретый `SandboxWarmPool`, для тяжёлого монтажа вызывается выделенный субагент-режиссёр **`video_director`** на базе **`gpt-6.2-sol`**, а для многослойной моушн-графики к хосту внешне подключён headless Rust-редактор **Kimo MCP (`kimo-mcp v26.11.1`)**, не утяжеляющий образ контейнера `slavik-sandbox:v5`.
+Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 
 ---
+
+## Продолжение работы в v28
+
+В группе `recall(lane="research")` показывает исследования автора в той же теме за 48 часов. `memory_open(ref="R-…", offset=0)` возвращает историю с продолжением, исходными запросами и ссылками на находки. `remember(research_ref="R-…", statement=…)` сохраняет причину отказа от кандидата или следующий шаг и выбирает это исследование для дальнейших поисков в ходе. Новизна измеряется по извлечённым ссылкам и идентификаторам. Полноту вывода проверяй по первоисточникам.
+
+В архиве Тостера `events(queries, offset)` объединяет соседние совпадения в окна субтитров. Проверяй участников, время и речь вокруг совпадения, продолжай по `next_offset`. Число окон само по себе не отвечает на вопрос о количестве событий.
+
+Оба браузерных инструмента проходят через веб-диспетчер. В `batch` передавай `steps` с действием на каждом шаге. После частичного успеха проверь `completed_steps` и состояние страницы. Фоновые задания разделены по автору, чату и исходной теме. Они учитываются при проверке перед рестартом. Подробнее см. [ход и доставка](./telegram-turn-lifecycle.md).
+
+В песочнице `send_file` проверяет рендер SVG, длительность и кадры распространённых видеоформатов. Ошибка проверки возвращается до отправки. Для художественной проверки см. [визуальный контур](./visual-refs-art-and-safety.md).
 
 ## Поручения и проверка результата в v16
 
@@ -128,7 +142,7 @@ generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
    - Подключается динамически рядом с `browser.TOOL_SCHEMA` (0 символов к базовому бюджету `TOOL_SCHEMAS`), модель по умолчанию — **`opencode-go/deepseek-v4.1-flash`** (настраивается через `browser_agent_model` в веб-панели).
    - Поддерживает `mode="sync"` (до 55 с / 12 шагов) и `mode="background"` (до 175 с / 20 шагов, лимит 2 активные задачи на чат, `action="status"` и `action="cancel"`).
    - Безопасность и изоляция: внутри субагента `send` принудительно выставляется в `False`, все данные страниц оборачиваются в `wrap_untrusted`, закрытие чужих вкладок вне `opened_tabs` заблокировано, а все открытые субагентом вкладки (`open` и `screenshot(url=...)`) автоматически закрываются в `finally`.
-   - По завершении фоновой задачи `BrowserAgentManager._deliver_completion()` синтезирует живой ответ в голосе Славика (GPT + пост-туловый `GLM 5.3 Flash`) и доставляет результат (включая скриншот-артефакт при `want_screenshot=True`) в исходный `chat_id` / `thread_id` / `reply_to`.
+   - По завершении фоновой задачи `BrowserAgentManager._deliver_completion()` синтезирует живой ответ в голосе Славика (Terra) и доставляет результат (включая скриншот-артефакт при `want_screenshot=True`) в исходный `chat_id` / `thread_id` / `reply_to`.
 
 ## 1. Модульная архитектура `ToolExecutor` (`tools.py`, `tool_domains/*`, видео-режиссёр и Kimo MCP)
 

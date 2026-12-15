@@ -24,7 +24,9 @@ class ToolDispatchMixin:
                 if parsed.get("ok") is False:
                     set_call_ok(False)
                 if parsed.get("id"):
-                    record_call_effect("analysis_job", {"id": parsed["id"], "stage": parsed["stage"]})
+                    record_call_effect("analysis_job", {k: parsed.get(k) for k in ("id", "stage", "version")})
+                    if args.get("action") in ("start", "resume") and parsed["stage"] in ("collect","map","reduce","deliver"):
+                        record_call_effect("status", "queued")
                 return wrap_untrusted("analysis_job", report)
             # 0. DIRECT COMPACTED HANDLE READER + CONSOLIDATED TOOL ROUTER (100% backward-compatible with legacy names!)
             # ---- v9.6 ORTHOGONAL FUNDAMENTAL PRIMITIVES ----
@@ -84,6 +86,23 @@ class ToolDispatchMixin:
                     int_sc = _int_levels[min(_int_levels.index(intensity_arg), _int_levels.index(base_int_sc))]
                 prm_sc = str(await c.db.get_setting("style_coach_prompt", "") or "").strip()
                 recent_sc = await c.db.get_recent_messages(c.chat_id, limit=16, thread_id=(int(c.thread_id) if c.thread_id else None))
+                if args.get("mode") == "edit":
+                    from ..style_coach import edit_draft
+                    from .. import flight
+                    enabled = str(await c.db.get_setting("style_post_tool_enabled", "1")) == "1"
+                    if not enabled or not draft_sc:
+                        return json.dumps({"decision": "keep", "draft": draft_sc}, ensure_ascii=False)
+                    model = c.chat.get("style_coach_model_override") or await c.db.get_setting(
+                        "style_coach_model", DEFAULT_STYLE_COACH_MODEL)
+                    edit = await edit_draft(
+                        c.llm, chat_id=c.chat_id, chat_title=str(c.chat.get("title") or c.chat_id),
+                        sender_name=c.sender_name, trigger_text=c.trigger_text, recent_msgs=recent_sc,
+                        model=model, intensity=int_sc, custom_prompt=prm_sc,
+                        allow_nsfw=bool(c.chat.get("allow_nsfw")), is_owner=bool(c.is_owner_verified),
+                        owner_id=int(c.settings.owner_id or 0), gpt_draft=draft_sc, tool_evidence=[facts_sc])
+                    flight.record("style.edit", dict(original=draft_sc, **edit))
+                    return wrap_untrusted("Предложение редактора. Действие и проверка фактов за тобой",
+                                          json.dumps(edit, ensure_ascii=False))
                 req_sc = (
                     (f"Найденные и проверенные факты / улики:\n{facts_sc[:2500]}\n" if facts_sc else "")
                     + (f"Черновик Славика:\n{draft_sc[:800]}\n" if draft_sc else "")
@@ -177,6 +196,10 @@ class ToolDispatchMixin:
             if name == "toster_archive":
                 from .toster_archive import exec_toster_archive
                 res_ta = await exec_toster_archive(c, args)
+                if not res_ta.get("ok"):
+                    set_call_ok(False)
+                elif res_ta.get("next_offset") is not None or (res_ta.get("coverage") or {}).get("truncated"):
+                    record_call_effect("status", "partial")
                 return wrap_untrusted("архив шоу Тостера (субтитры YouTube)", json.dumps(res_ta, ensure_ascii=False, default=str))
 
             if name == "live_quote":
@@ -189,7 +212,11 @@ class ToolDispatchMixin:
                     timezone_name=str(args.get("timezone") or ""),
                     http_client=http_c,
                 )
-                set_call_ok(bool(res_q.get("ok")))
+                quote_items = res_q.get("quotes") or []
+                if any(not q.get("ok") for q in quote_items) and any(q.get("ok") for q in quote_items):
+                    record_call_effect("status", "partial")
+                    res_q["status"] = "partial"
+                set_call_ok(bool(res_q.get("ok")) and (not quote_items or any(q.get("ok") for q in quote_items)))
                 return json.dumps(res_q, ensure_ascii=False, default=str)
 
             if name == "telegram_poll":
@@ -229,7 +256,7 @@ class ToolDispatchMixin:
                 if off >= len(full_val):
                     return f"[{rk}: конец, всего {len(full_val)} символов]"
                 chunk = full_val[off : off + lim]
-                hdr = f"[{rk}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
+                hdr = f"[{rk} {c.ledger.res_handles.get(rk, '')}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
                 more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}) или query='...')" if (off + lim) < len(full_val) else ""
                 return hdr + chunk + more
 
@@ -394,6 +421,8 @@ class ToolDispatchMixin:
             # 2. GENERATE ART (with chat msg refs & media_vault refs!)
             if name == "generate_art":
                 if not c.chat.get("allow_art", 1):
+                    set_call_ok(False)
+                    record_call_effect("status", "unavailable")
                     return "Генерация картинок отключена в этом чате."
                 from ..album_batch import MAX_ART_JOBS_PER_TURN
                 if c.art_jobs_spawned_in_turn >= MAX_ART_JOBS_PER_TURN:
@@ -403,11 +432,15 @@ class ToolDispatchMixin:
                     )
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
-                    return "Не указано описание картинки."
+                    return "Ошибка: не указано описание картинки."
+                exact = str(args.get("exact_caption") or "")
+                if exact and (len(exact) > 180 or not exact.strip() or args.get("as_sticker")):
+                    return "Ошибка: подпись до 180 знаков доступна у обычных изображений."
                 # A correction of a picture that is still being drawn, when Slavik says so (he sees the running orders).
                 amend_id = str(args.get("amend_job_id") or "").strip().lstrip("#")
                 if amend_id:
-                    res_am = c.art.attach_clarification_to_active_job(c.chat_id, prompt, target_job_id=amend_id)
+                    res_am = c.art.attach_clarification_to_active_job(c.chat_id, prompt, target_job_id=amend_id,
+                        **({"exact_caption": exact} if "exact_caption" in args else {}))
                     if not res_am:
                         return (
                             f"Ошибка: заказ #{amend_id} сейчас не рисуется (уже готов, уходит в чат или такого нет), поправить на ходу нельзя. "
@@ -532,7 +565,7 @@ class ToolDispatchMixin:
                     aspect_ratio=str(args.get("aspect_ratio") or "").strip(),
                     # v15.2: the art director and the self-check read the person's own words, not only the retelling
                     ask={"msg_id": int(c.msg_id or 0), "author": c.sender_name, "text": str(c.trigger_text or "")[:1200],
-                         "reply_to": int(c.reply_to_id or 0)},
+                         "reply_to": int(c.reply_to_id or 0), **({"exact_caption": exact} if exact else {})},
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
                     job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
@@ -551,6 +584,8 @@ class ToolDispatchMixin:
                     "send_web_image этого хода."
                     if c.art_jobs_spawned_in_turn > 1 else ""
                 )
+                record_call_effect("status", "queued")
+                record_call_effect("art_job", job.job_id)
                 if c.progress_sent_in_turn and not unresolved_names:
                     return (
                         f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{prm_echo}.{batch_note} "
@@ -1014,6 +1049,8 @@ class ToolDispatchMixin:
                     text=str(args.get("text") or ""),
                     quote_text=str(args.get("quote_text") or ""),
                 )
+                if res.get("replied_to_msg_id"):
+                    record_call_effect("reply_parent", res["replied_to_msg_id"])
                 return json.dumps(res, ensure_ascii=False)
 
             if name == "chat_update":
@@ -1058,6 +1095,10 @@ class ToolDispatchMixin:
                     rc if isinstance(rc, dict) else {"msg_id": int(rc), "text": p_txt, "reply_to": c.delivery_reply}
                     for rc in (receipts_p or [])
                 ]
+                if not any(rc.get("msg_id") for rc in norm_p):
+                    set_call_ok(False)
+                    record_call_effect("status", "uncertain")
+                    return "Нет квитанции промежуточной реплики. Проверь чат перед повтором."
                 for rc in norm_p:
                     if rc.get("msg_id"):
                         await self._record_bot_media(
@@ -1735,6 +1776,12 @@ class ToolDispatchMixin:
                 lines = [f"{i}. {r['display_name'] or r['user_id']} — {r['points']} очк. (побед: {r['wins']})" for i, r in enumerate(lb, 1)]
                 return "Топ игроков этого чата:\n" + "\n".join(lines)
 
+            if (name == "recall" and args.get("lane") == "research"
+                    or name == "memory_open" and str(args.get("ref") or "").startswith("R-")
+                    or name == "remember" and args.get("research_ref")):
+                from ..search_notebook import research_command
+                return await research_command(c, name, args)
+
             if name in ("recall", "memory_open", "remember", "memory_change", "forget_me"):
                 from .memory_agency import handle_memory_tool
                 _m_out = await handle_memory_tool(self, name, args, wrap_untrusted=wrap_untrusted)
@@ -1859,6 +1906,8 @@ class ToolDispatchMixin:
                 if web_out is not None:
                     return web_out
 
+            set_call_ok(False)
+            record_call_effect("status", "unavailable")
             return f"Неизвестный инструмент: {name}"
         except Exception as e:
             if type(e).__name__ in ("ChatWriteForbiddenError", "ChannelPrivateError", "UserBannedInChannelError"):

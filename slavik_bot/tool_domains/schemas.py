@@ -59,6 +59,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
+                    "exact_caption": {"type":"string", "maxLength":180, "description":"Дословная подпись на отдельной полосе под артом. Скопируй с оригинала, в prompt её не повторяй. Для текста внутри сцены используй prompt."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
@@ -68,7 +69,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "ref_notes": {"type": "string", "description": "По рефам: кто на каком и что брать/править."},
+                    "ref_notes": {"type": "string", "description": "По рефам: оригинал, последняя версия, что сохранить, область правки и чья это деталь, её положение на кадре. Кто на каком и что брать/править."},
                     "no_refs": {"type": "boolean"},
                     "edit_mode": {"type": "boolean"},
                 },
@@ -599,13 +600,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "КОГДА: вспомнить факты, ситуации, портреты, лор, обещания, свои шаги (lane='my_trace'), историю арта (lane='artifact_history') или визуал/стикеры (lane='visual').",
+            "description": "КОГДА: lane=research покажет исследования этого автора в теме за 48 ч. Также вспомнить факты, ситуации, портреты, лор, обещания, свои шаги (lane='my_trace'), историю арта (lane='artifact_history') или визуал/стикеры (lane='visual').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "msg_id": {"type": "integer"},
-                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "visual", "my_trace", "artifact_history"]},
+                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "visual", "my_trace", "artifact_history", "research"]},
                     "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
                 },
             },
@@ -615,11 +616,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_open",
-            "description": "КОГДА: раскрыть записи памяти (#id), находки рабочей тетради (F-id) или сдвиги опыта (E-id); refs до 6 за вызов.",
+            "description": "КОГДА: История исследования по ref=R-id с offset. Можно раскрыть записи памяти (#id), находки рабочей тетради (F-id) или сдвиги опыта (E-id); refs до 6 за вызов.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ref": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0},
                     "refs": {"type": "array", "items": {"type": "string"}},
                     "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"], "default": "summary"},
                 },
@@ -631,13 +633,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: тихо запомнить факт/портрет (family='portrait'+target_user), знание/термин/ассортимент темы чата (family='domain'+title+cues), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). Без отчёта.",
+            "description": "КОГДА: research_ref=R-id продолжает исследование и записывает statement (признаки, отвергнутые версии, причины и следующий шаг) только в него. Или тихо запомнить факт/портрет (family='portrait'+target_user), знание/термин/ассортимент темы чата (family='domain'+title+cues), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). Без отчёта.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "statement": {"type": "string"},
+                    "research_ref": {"type": "string", "pattern": "^R-[0-9]+$"},
                     "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait", "self_evolution", "domain"], "default": "atomic"},
-                    "kind": {"type": "string", "default": "fact"},
+                    "kind": {"type": "string", "default": "fact", "description": "fact для события, opinion для мнения, joke для шутки, hypothesis для версии. Укажи source_msg_id. Исправление через memory_change supersede."},
                     "target_user": {"type": "string"},
                     "scope": {"type": "string", "enum": ["chat", "global"], "default": "chat"},
                     "slot_key": {"type": "string"},
@@ -949,11 +952,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "style_consult",
             "description": (
-                "КОГДА: посоветоваться с GLM 5.4 — додумать по контексту/подтексту вместо «подтверждения нет», выбрать смелый ход или живую подачу. Передай goal и facts/draft."
+                "mode=edit по желанию после инструментов: передай draft и факты, GLM Flash вернёт keep или rewrite. Решение и отправка за тобой. mode=advice: посоветоваться с GLM 5.4 — додумать по контексту/подтексту вместо «подтверждения нет», выбрать смелый ход или живую подачу. Передай goal и facts/draft."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "mode": {"type": "string", "enum": ["advice","edit"]},
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
                     "goal": {"type": "string", "description": "что сделать / цель подачи"},

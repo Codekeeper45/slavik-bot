@@ -86,12 +86,9 @@ from .style_coach import (
     build_style_coach_context,
     peak8_recent_replies,
     FACT_FOCUS,
-    format_post_tool_director_note,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
-    generate_post_tool_style_pass,
     generate_style_coach_hint,
-    should_skip_post_tool_style,
     should_skip_style_coach_trivial,
 )
 from .media_gate import MediaEgressGate, compute_dhash
@@ -2544,6 +2541,7 @@ class SlavikUserbot:
                     "should_reply": {
                         "type": "noul",
                         "instructions": (
+                            "Учти собственный интерес Славика: есть ли полезная находка, опыт, связь с незакрытой историей или повод подыграть? "
                             "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте живой повод свободному участнику Славику "
                             "вклиниться в беседу прямо сейчас — либо потому что своему человеку плохо / на него наехали / угрожают и Славик может встать рядом по-свойски, "
                             "либо чтобы усилить момент новой мыслью, фактом, подыгрыванием, историей, острой/чёрной шуткой, воспоминанием или стикером/мемом? "
@@ -4435,6 +4433,9 @@ class SlavikUserbot:
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         if repeat_note:
             skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
+        if _is_slavik_persona:
+            from .style_coach import CURIOSITY
+            skill_block += "\n" + CURIOSITY
         visual_note = ""
         try:
             visual_note = await visual_identity.focus(self.db, chat_id, sender_id, trigger_text)
@@ -4457,6 +4458,7 @@ class SlavikUserbot:
             from .analysis_jobs import pending_brief
             pending = await pending_brief(self.db, chat_id, sender_id)
             if pending:
+                coach_trigger += "\nТекущие задания автора (данные): " + pending
                 skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
             initial_row = await self.db.get_message_by_id(chat_id, msg_id)
             prior = await self._series_followups(chat_id, sender_id, msg_id, thread_id)
@@ -4470,7 +4472,6 @@ class SlavikUserbot:
         style_coach_block = ""
         style_coach_echo = ""
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
-        _sc_post_enabled = str(await self.db.get_setting("style_post_tool_enabled", "1") or "1").strip() == "1"
         _sc_mdl = (
             str(chat.get("style_coach_model_override") or "").strip()
             or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
@@ -4590,6 +4591,10 @@ class SlavikUserbot:
                         _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
                     _cap_bits.append("опрос (`telegram_poll`)")
                     own_replies = peak8_recent_replies(recent_bot_turns, recent)
+                    visible = {str(row.get("text") or "").strip() for row in recent if row.get("is_bot")}
+                    own_replies = [t for t in own_replies if t not in visible]
+                    visible.update(own_replies)
+                    golden_replies = [r for r in golden_replies or () if str(r.get("text") or "").strip() not in visible]
                     _domain_brief = ""
                     try:
                         _cur_dom = await self.db.ro_conn.execute(
@@ -4879,8 +4884,6 @@ class SlavikUserbot:
         seen_tool_sigs: set[str] = set()
         unlinked_broken_cnt = 0
         tool_names: list[str] = []
-        turn_tool_evidence: list[str] = []
-        post_style_done = False
         ok_tool_names: set[str] = set()
         trace_steps: list[dict[str, Any]] = []
         python_runs: list[dict[str, Any]] = []
@@ -5079,86 +5082,12 @@ class SlavikUserbot:
                         continue
                     if tctx.updates and not last_step and await tctx.updates.poll(tctx):
                         continue
-                    # Closing Style Pass (GPT ↔ GLM Duet): AFTER all tool calls finish, GLM 5.3 Flash sees
-                    # ALL gathered tool evidence + GPT's draft and guides 1 fast KV-cached final polish pass.
-                    if (
-                        _sc_enabled
-                        and _sc_post_enabled
-                        and _is_slavik_persona
-                        and trigger_kind != "bot_callback_prompt"
-                        and _sc_mode != "consult_only"
-                        and not post_style_done
-                        and tool_names
-                        and draft_text
-                        and not should_skip_post_tool_style(draft_text, tool_names)
-                        and (time.monotonic() - turn_t0) < (MAX_TURN_WALL_SEC - 14.0)
-                        and hasattr(self.llm, "chat_complete")
-                    ):
-                        post_style_done = True
-                        try:
-                            pt_out = await generate_post_tool_style_pass(
-                                self.llm,
-                                chat_id=chat_id,
-                                chat_title=str(chat.get("title") or chat_id),
-                                sender_name=sender_name,
-                                trigger_text=trigger_text,
-                                recent_msgs=recent,
-                                tool_evidence=turn_tool_evidence,
-                                gpt_draft=draft_text,
-                                model=_sc_mdl,
-                                intensity=_sc_int,
-                                custom_prompt=_sc_prm,
-                                allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                                is_owner=eff_is_owner,
-                                owner_id=int(self.settings.owner_id or 0),
-                                timeout=9.0,
-                            )
-                            emit_event(
-                                "style_coach_post_tool",
-                                chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id,
-                                ms=int(pt_out.get("latency_ms") or 0),
-                                ok=bool(pt_out.get("ok")),
-                                echo_info=False,
-                                data={
-                                    "model": pt_out.get("model") or "",
-                                    "intensity": pt_out.get("intensity") or "",
-                                    "tools": tool_names[-8:],
-                                    "error": pt_out.get("error") or "",
-                                    "hint_preview": str(pt_out.get("hint") or "")[:900],
-                                },
-                            )
-                            if pt_out.get("ok") and pt_out.get("hint"):
-                                _pt_note = format_post_tool_director_note(
-                                    str(pt_out["hint"]),
-                                    intensity=str(pt_out.get("intensity") or _sc_int),
-                                )
-                                # Always append clean text-only assistant message (never raw tool_calls on last_step!)
-                                messages.append({"role": "assistant", "content": draft_text})
-                                messages.append({"role": "user", "content": _pt_note})
-                                res_pol = await self.llm.chat_complete(
-                                    messages,
-                                    model=model,
-                                    tools=None,
-                                    temperature=temp,
-                                    reasoning_effort="low",
-                                    max_tokens=3072,
-                                    session_key=f"chat_{chat_id}",
-                                    allow_empty=False,
-                                )
-                                total_pt += int(res_pol.get("prompt_tokens") or 0)
-                                total_cat += int(res_pol.get("cached_tokens") or 0)
-                                total_ct += int(res_pol.get("completion_tokens") or 0)
-                                total_rt += int(res_pol.get("reasoning_tokens") or 0)
-                                total_ms += int(res_pol.get("latency_ms") or 0)
-                                llm_rounds += 1
-                                pol_txt = (res_pol.get("content") or "").strip()
-                                if pol_txt and not self._text_integrity_issue(pol_txt, trigger_text):
-                                    draft_text = pol_txt
-                                    res = res_pol
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as _pt_e:
-                            log.debug("Post-tool style pass skipped: %s", _pt_e)
+                    # Terra's answer is final. A style_consult(edit) suggestion is just tool data.
+                    flight.record("answer.choice", dict(
+                        silent=draft_text.strip() == "[SILENT]", length=len(draft_text),
+                        queued=any(o.status == "queued" for o in tctx.ledger.outcomes),
+                        progress=bool(tctx.progress_sent_in_turn),
+                        sent_ids=list(tctx.sent_msg_ids_in_turn)))
                     final_text = draft_text
                     trace_steps.append({
                         "step": step + 1, "tool": "final_answer", "ms": res["latency_ms"],
@@ -5210,23 +5139,28 @@ class SlavikUserbot:
                     rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
                     _tc_to = max(8.0, min(base_to, rem_wall + 12.0))
                     raw_val = ""
+                    finding = None
                     tc_ok = False
                     try:
                         if sem is not None:
                             async with sem:
-                                out_val, raw_val, tc_ok = await asyncio.wait_for(
-                                    executor.execute_detailed(item["fn"], item["parsed_args"]), timeout=_tc_to
+                                outcome = await asyncio.wait_for(
+                                    executor.execute_outcome(item["fn"], item["parsed_args"], call_id=item["tc"]["id"]), timeout=_tc_to
                                 )
                         else:
-                            out_val, raw_val, tc_ok = await asyncio.wait_for(
-                                executor.execute_detailed(item["fn"], item["parsed_args"]), timeout=_tc_to
+                            outcome = await asyncio.wait_for(
+                                executor.execute_outcome(item["fn"], item["parsed_args"], call_id=item["tc"]["id"]), timeout=_tc_to
                             )
+                        out_val, raw_val, tc_ok = outcome.display_out, outcome.raw_out, outcome.ok
+                        item["status"] = outcome.status
+                        finding = outcome.side_effects.get("finding")
                         if not item.get("read_only"):
                             item["sent_ids"] = sorted(set(tctx.sent_msg_ids_in_turn) - sent_before)
                             _fn_dst = str(item.get("fn") or "")
                             _pa_dst = item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else {}
-                            if _fn_dst == "reply_to_message" and str(_pa_dst.get("msg_id") or "").isdigit():
-                                _exp_rep: Optional[int] = int(_pa_dst["msg_id"])
+                            if _fn_dst == "reply_to_message":
+                                _exp_rep = outcome.side_effects.get("reply_parent") or _pa_dst.get("message_id")
+                                _exp_rep = int(_exp_rep) if str(_exp_rep).isdigit() else None
                             elif _fn_dst in ("click_bot_button", "chat_update", "telegram_poll", "send_dice"):
                                 # These tools intentionally do not pin to trigger_msg_id (still audit topic & chat!)
                                 _exp_rep = None
@@ -5246,6 +5180,7 @@ class SlavikUserbot:
                                 if _sent_mid_v > 0:
                                     self.meme_tracker.record_use(chat_id, f"vault:{_sent_mid_v}")
                     except asyncio.TimeoutError:
+                        item["status"] = "failed" if item.get("read_only") else "uncertain"
                         out_val = f"Ошибка инструмента {item['fn']}: превышен таймаут выполнения ({int(_tc_to)}с)."
                         if item["fn"] == "python_repl":
                             _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
@@ -5263,7 +5198,16 @@ class SlavikUserbot:
                         raw_val = out_val
                         tc_ok = False
                     dur_ms = int((time.monotonic() - tc_t0) * 1000)
-                    flight.record("tool." + item["fn"], dict(step=step+1, args=item["parsed_args"],
+                    status = item.get("status", "failed")
+                    from .search_notebook import RESEARCH_TOOLS, research_step
+                    if chat_id < 0 and live_direct and item["fn"] in RESEARCH_TOOLS and not getattr(self, "_historical_shadow", False):
+                        try:
+                            info = await research_step(tctx, item["fn"], item["parsed_args"], raw_val, status, finding=finding)
+                            out_val += "\n[" + info + "]"
+                        except Exception as err:
+                            log.debug("Research unavailable: %s", type(err).__name__)
+                    flight.record("tool." + item["fn"], dict(step=step+1, args=item["parsed_args"], status=status,
+                                    sent_ids=item.get("sent_ids", []), destination=item.get("destination"),
                                     raw=raw_val, visible=out_val, parallel=parallel_batch), ms=dur_ms, ok=tc_ok)
                     emit_event(
                         "tool_exec",
@@ -5430,8 +5374,6 @@ class SlavikUserbot:
                                 "out_preview": out_s[:400],
                             })
                     clean_out_tr = re.sub(r"⟦[^⟧]*⟧\s*", "", out_s or "").replace("\n", " ").strip()[:350]
-                    if clean_out_tr and fn not in ("chat_update", "delivery_target"):
-                        turn_tool_evidence.append(f"{fn}: {clean_out_tr[:420]}")
                     trace_steps.append({
                         "step": step + 1,
                         "tool": fn,
@@ -5440,6 +5382,7 @@ class SlavikUserbot:
                         "out": clean_out_tr,
                         "ms": dur_ms,
                         "ok": tc_ok,
+                        "status": item.get("status", "failed"),
                         "dup": is_dup_call,
                         "parallel_batch": item.get("parallel_batch", 1),
                         "sent_ids": item.get("sent_ids", []),
@@ -5454,6 +5397,8 @@ class SlavikUserbot:
                         res_counter += 1
                         rk = f"res#{res_counter}"
                         tctx.tool_results[rk] = store_full
+                        tctx.ledger.res_handles[rk] = fn
+                        flight.record("tool_result", dict(handle=rk, tool=fn, length=len(store_full)))
                         tool_msg_handles[msg_idx] = rk
                     if idx_res == len(executed_results) - 1:
                         _elapsed_turn = time.monotonic() - turn_t0
@@ -5473,13 +5418,16 @@ class SlavikUserbot:
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
                         # Keep GLM StyleCoach voice fresh right after tool outputs (zero KV-cache mutation!)
-                        if fn == "browser" and item.get("sent_ids"):
-                            out_s += "\n[Вложение уже в чате. Если оно само отвечает на просьбу, можно закончить без текста.]"
+                        if item.get("sent_ids") and fn != "chat_update":
+                            out_s += "\n[В чат уже доставлены сообщения " + str(item["sent_ids"]) + ". Если просьба выполнена, можно закончить без текста.]"
+                        elif item.get("status") == "queued":
+                            out_s += "\n[Фоновая задача принята. Результат придёт отдельно.]"
                         else:
                             if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
                                 out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
-                            if style_coach_echo and (step == 0 or len(out_s) > 1200 or fn in ("web_search", "web_extract", "fetch_url", "web_research", "browser", "browser_agent")):
+                            if style_coach_echo and step == 0 and fn != "style_consult":
                                 out_s = out_s + style_coach_echo
+                                style_coach_echo = ""
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -5980,6 +5928,7 @@ class SlavikUserbot:
                         log.warning("Reply after a missing sticker was not sent chat=%s: %s", chat_id, _fb_e)
 
         # v6.0 Verified-Use Feedback & Phase 4 Association Cooldown (strictly AFTER delivery!)
+        verified_ids: dict[int, str] = {}
         if sent_receipts or tctx.sent_media_in_turn or tctx.replied_in_turn:
             if hasattr(self, "associations") and not str(trigger_reason or "").startswith("shadow_bench:"):
                 try:
@@ -5995,7 +5944,6 @@ class SlavikUserbot:
                     )
                 except Exception:
                     pass
-            verified_ids: dict[int, str] = {}
             for rref in getattr(tctx.ledger, "read_refs", ()) or ():
                 rref_s = str(rref or "").strip()
                 # Strictly isolate ID spaces: NEVER map E-<id> (self_evolution) or F-<id> (search_findings) into memory_items IDs!
@@ -6053,7 +6001,7 @@ class SlavikUserbot:
                 tool_errors_count += 1
         flight.record("ledger",dict(read=tctx.ledger.read_refs,shown=tctx.ledger.prompt_shown_refs,
                written=tctx.ledger.written_refs,reactions=tctx.ledger.reactions_sent,
-               effects=[dict(tool=o.tool,call_id=o.call_id,ok=o.ok,effects=o.side_effects) for o in tctx.ledger.outcomes]))
+               effects=[dict(tool=o.tool,call_id=o.call_id,ok=o.ok,status=o.status,effects=o.side_effects) for o in tctx.ledger.outcomes]))
         all_sent_ids = list(
             dict.fromkeys(
                 [int(x) for x in (getattr(tctx, "sent_msg_ids_in_turn", None) or ()) if int(x) > 0]
@@ -6154,6 +6102,14 @@ class SlavikUserbot:
             sent_media_or_voice=bool(tctx.sent_media_in_turn or tctx.sent_voice_in_turn),
             error=err_txt,
         )
+        flight.record("answer.result", dict(
+            final=effective_final_preview, sent_ids=all_sent_ids, suppressed=suppressed_reason,
+            target=dict(topic=tctx.delivery_topic, reply=tctx.delivery_reply),
+            duplicates=duplicate_tool_calls, anomalies=turn_efficiency.get("anomalies"),
+            receipts=[st.get("receipt") or st for st in trace_steps
+                      if st.get("receipt") or st.get("tool") == "delivery_receipt"],
+            used=verified_ids,
+        ), ms=total_wall_ms, ok=not err_txt)
         emit_event(
             "turn_end",
             chat_id=chat_id,

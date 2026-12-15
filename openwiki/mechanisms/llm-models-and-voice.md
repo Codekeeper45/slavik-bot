@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Маршрутизация моделей и голос Славика"
-description: "Маршруты LLMClient (вкл. произвольный OpenAI-совместимый провайдер custom/*), дуэт GPT ↔ GLM (@HuntYourMind+: GLM 5.3 Flash вход+пост-тул и GLM 5.4 style_consult), Decision-1 / ScaleDown Classify-1, Muse Ember видео-зрение и голосовой контур Fish/Gemini/STT."
+description: "Маршруты LLMClient (вкл. произвольный OpenAI-совместимый провайдер custom/*), дуэт GPT ↔ GLM (@HuntYourMind+: GLM 5.3 Flash на входе и по запросу и GLM 5.4 style_consult), Decision-1 / ScaleDown Classify-1, Muse Ember видео-зрение и голосовой контур Fish/Gemini/STT."
 tags:
   - llm
   - decision-1
@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-15T06:24:12.906Z
 sources:
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
@@ -42,16 +42,14 @@ sources:
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
-  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
-    resource: repo://tests/test_duet_glm_art_browser_agent.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
 
-> **Аналогия:** `LLMClient` — это диспетчерский узел электростанции, а дуэт `GPT ↔ GLM` — связка инженера и режиссёра. Инженер (`GPT-6.1 Terra`) точно работает с инструментами, фактами, ссылками и кодом, но без режиссёра склонен скатываться в сухой язык техподдержки и юридические отписки. Режиссёр (`GLM 5.3 Flash` на входе и после тулов + `GLM 5.4` как советник догадок `style_consult`) даёт ему живой ритм, чутьё и смелость выводов в стиле `@HuntYourMind+`.
+Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 
 ---
 
@@ -96,7 +94,7 @@ flowchart LR
 | Подсистема | Метод / модуль | Модель по умолчанию | Провайдер и эндпоинт | Цепочка отказоустойчивости |
 | :--- | :--- | :--- | :--- | :--- |
 | Основной чат и оркестрация тулов | `LLMClient.chat_complete()` | `opencode-go/deepseek-v4.1-flash` (в проде на Kubik: `gpt-6.1-terra`) | OpenCode Go / CliProxy / `custom/*` | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
-| Стиль вход + пост-тул | `generate_style_coach_hint()` / `generate_post_tool_style_pass()` (`style_coach.py`) | `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`) | OpenCode Go (режимы `full` / `consult_only`, отдельный флаг `style_post_tool_enabled`) | Строго fail-open: при таймауте/сбое ход продолжается без задержки |
+| Стиль на входе и по запросу | `generate_style_coach_hint()` / `generate_post_tool_style_pass()` (`style_coach.py`) | `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`) | OpenCode Go (режимы `full` / `consult_only`, отдельный флаг `style_post_tool_enabled`) | Строго fail-open: при таймауте/сбое ход продолжается без задержки |
 | Советник догадок (`style_consult`) | `ToolDispatchMixin` (`dispatch.py#L65-L120`) | `opencode-go/glm-5.4` (`reasoning_effort="low"`, `max_tokens=2200`) | OpenCode Go (настройка `style_consult_model`) | Автоматический фоллбэк на `style_coach_model` (`glm-5.3-flash`) |
 | Автономный браузер-субагент | `run_browser_subagent()` (`browser_agent.py`) | `opencode-go/deepseek-v4.1-flash` (`browser_agent_model`) | OpenCode Go поверх Camofox (`127.0.0.1:9381`) | `allow_fallback=True`, авто-закрытие своих вкладок в `finally` |
 | Нативное видео-зрение и OCR | `video_describe()` (`llm.py#L2001`) | `openrouter/meta/muse-ember-1.1:free` (`Settings.default_video_model`) | OpenRouter (`video_model` настраивается в панели) + параллельный STT | При ошибке `:free` → `openrouter/meta/muse-ember` → 8-кадровый контакт-лист + `vision_describe()` |
@@ -119,10 +117,9 @@ flowchart TD
     S1 --> GPT
     GPT -->|"Нужна догадка / подтекст"| SC["style_consult → GLM 5.4 (reasoning=low)"]
     SC --> GPT
-    GPT -->|"Без тулов (step=0)"| OUT["Отправка в Telegram"]
-    GPT -->|"После тулов (есть tool_evidence и черновик)"| POST["Post-Tool: GLM 5.3 Flash (видит все факты + черновик GPT)"]
-    POST --> POL["1 кэшированный полиш GPT (tools=None, чистый текст без tool_calls)"]
-    POL --> OUT
+    GPT -->|"Решение"| OUT["Текст, действие, ожидание или молчание"]
+    GPT -->|"style_consult с mode edit"| POST["Редактура GLM 5.3 Flash"]
+    POST -->|"Исходник и предложение"| GPT
 ```
 
 ### Как разделена ответственность в дуэте
@@ -136,12 +133,9 @@ flowchart TD
 3. **Советник догадок `style_consult` (`dispatch.py#L65-L120`):**
    - Роутится на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, `reasoning_effort="low"`, `max_tokens=2200`, `timeout=22s`) с автоматическим фоллбэком на `style_coach_model`.
    - Принимает `situation`, `draft` и слот `uncertainty` (что именно неясно в контексте) — помогает GPT читать между строк и строить правдоподобную гипотезу вместо ступора.
-4. **Пост-туловый проход (`generate_post_tool_style_pass()` + `format_post_tool_director_note()`, `style_coach.py#L620-L738`, `tg_client.py#L5082-L5160`):**
-   - Запускается **только** в ходах с реальными инструментами при `style_coach_enabled=1`, `style_post_tool_enabled=1`, `style_coach_mode != "consult_only"` и непустом текстовом черновике (`not should_skip_post_tool_style(draft_text, tool_names)` — пропускает `[SILENT]`, короткие отбивки `<35` симв. и простыни с кодом/JSON).
-   - `GLM 5.3 Flash` видит всю компактную сводку результатов тулов (`turn_tool_evidence`) и черновик GPT, убирает канцелярит и юридические хвосты, сохраняя все факты, числа и ссылки `[текст](url)`.
-   - Затем GPT делает 1 быстрый кэшированный финальный проход (`tools=None`, с чистым текстовым `{"role": "assistant", "content": draft_text}` без висячих `tool_calls`), проверяя точность фактов/ссылок и забирая живую подачу GLM.
+4. **Редактура по запросу Terra.** Через `style_consult(mode="edit", draft=…, facts=…)` модель получает исходник и решение `keep` или `rewrite` с вариантом GLM Flash. Команды действий и молчания от редактора отбрасываются. При сбое остаётся исходник. При выключенной редактуре `style_post_tool_enabled=0` дополнительного обращения к Flash нет. Сравнить предложение с ответом можно в [журнале хода](./telegram-turn-lifecycle.md).
 5. **Диагностика владельца `/слречь` (`slavik_bot/commands.py#L1649-L1672`):**
-   - Показывает статус коуча (`включён` / `по запросу` / `выключен`), модель стиля (`style_coach_model` с учётом по-чатового override), статус пост-тулового прохода (`style_post_tool_enabled`), градус (`soft`/`balanced`/`sharp`/`spicy`) и модель советника `style_consult` (`style_consult_model`).
+   - Показывает статус коуча (`включён` / `по запросу` / `выключен`), модель стиля (`style_coach_model` с учётом по-чатового override), доступность редактуры (`style_post_tool_enabled`), градус (`soft`/`balanced`/`sharp`/`spicy`) и модель советника `style_consult` (`style_consult_model`).
 
 ---
 

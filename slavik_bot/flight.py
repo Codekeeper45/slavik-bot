@@ -18,6 +18,10 @@ from contextlib import contextmanager
 from .telemetry import current_scope, get_bot_version, _redact_str
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS research_steps(
+ id INTEGER PRIMARY KEY,chat_id INTEGER,topic INTEGER,actor INTEGER,rid INTEGER,msg_id INTEGER,
+ turn TEXT,ts REAL,data TEXT);
+CREATE INDEX IF NOT EXISTS research_scope ON research_steps(chat_id,topic,actor,rid,ts);
 CREATE TABLE IF NOT EXISTS task_runs(
  turn_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, conversation_id TEXT NOT NULL, chat_id INTEGER,
  thread_id INTEGER, msg_id INTEGER, ts REAL, version TEXT, state TEXT, incomplete INTEGER DEFAULT 0);
@@ -328,6 +332,7 @@ class Recorder:
     async def prune_locked(self):
         con = self.db.conn
         now = time.time()
+        await con.execute("DELETE FROM research_steps WHERE ts<?", (now - 2 * DAY,))
         self.next_check = now + 300
         self.low = shutil.disk_usage(self.db.path.parent).free < RESERVE
         total = (await (await con.execute("SELECT sum(length(data)) FROM trace_blobs")).fetchone())[0] or 0
@@ -368,6 +373,8 @@ class Recorder:
         self.dropped += len(self.queue)
         self.queue.clear()
         con = self.db.conn
+        # The source may occur in snippets several steps after it was read.
+        await con.execute("DELETE FROM research_steps WHERE chat_id=?", (cid,))
         if mids:
             await con.executemany(
                 """UPDATE task_runs SET incomplete=1 WHERE turn_id IN

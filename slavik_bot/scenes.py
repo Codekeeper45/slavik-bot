@@ -84,6 +84,54 @@ def unpack(spans):
     return result
 
 
+def task_summary(spans, delivery, started):
+    """Separate observable actions from conclusions that need a human review."""
+    steps, signals, progress, drafts, requirements = [], [], set(), [], []
+    queued = reacted = False
+    result = None
+    for s in spans:
+        kind = s["kind"]
+        d = s["data"] if isinstance(s.get("data"), dict) else {}
+        if kind.startswith("tool."):
+            action = (d.get("args") or {}).get("action")
+            state = d.get("status")
+            queued |= state == "queued"
+            if kind == "tool.chat_update":
+                progress.update(d.get("sent_ids") or [])
+            if kind == "tool.analysis_job" and action in ("amend", "add_source", "compare"):
+                requirements.append({"change": d["args"], "status": state, "verified": None})
+                if s["ok"] == 0:
+                    signals.append("amendment_failed")
+        elif kind == "style.edit":
+            drafts.append(d)
+        elif kind == "ledger":
+            reacted |= bool(d.get("reactions"))
+        elif kind == "answer.result":
+            result = d
+        elif kind == "art.selected" and d.get("qa"):
+            requirements.append({"visual_qa": d["qa"], "verified": None})
+        elif kind == "started" and d.get("trigger"):
+            requirements.append({"request": d["trigger"], "verified": None})
+        if kind.startswith(("tool.", "art.", "analysis.", "answer.", "voice.")) or kind in (
+                "started", "context", "style.edit", "ledger", "research.step", "model.output"):
+            steps.append(dict(at_ms=round(1000*(s["ts"]-started)), kind=kind,
+                              status=d.get("status"), ok=s["ok"], ms=s["ms"], job=s["job_id"]))
+    delivered = [r for r in delivery if r["msg_id"] not in progress]
+    if any(r["verified"] == 0 for r in delivery):
+        signals.append("destination_mismatch")
+    if result and not delivered and not queued and not reacted:
+        if result.get("final") and not result.get("suppressed"):
+            signals.append("no_receipt")
+        if drafts:
+            signals.append("draft_without_delivery")
+    def delay(rows):
+        return max(0, round(1000*(min(r["ts"] for r in rows)-started))) if rows else None
+
+    return dict(stages=steps, signals=signals, requirements=requirements, edits=drafts, final=result,
+                first_receipt_ms=delay(delivery), first_non_progress_ms=delay(delivered),
+                queued_without_receipt=queued and not delivered, reacted=reacted)
+
+
 async def scene(db, ref, chat_id=0, before=30, after=15):
     ref = ref.strip()
     match = re.fullmatch(r"(?:https?://)?t\.me/(c/\d+|[\w]+)/(?:\d+/)?(\d+)(?:\?.*)?", ref)
@@ -194,6 +242,14 @@ async def scene(db, ref, chat_id=0, before=30, after=15):
         tid,
     )
     data["spans"] = await asyncio.to_thread(unpack, raw)
+    data["review"] = task_summary(data["spans"], data["delivery"],
+                                  data["tasks"][0]["ts"] if data["tasks"] else ts)
+    data["usage_by_model"] = await rows(
+        db, """SELECT subsystem,model,count(*) calls,sum(input_tokens) inputs,sum(output_tokens) outputs,
+               sum(cached_tokens) cached,sum(latency_ms) ms,sum(cost_usd) usd,sum(cost_rub) rub
+               FROM model_usage_log WHERE chat_id=? AND (turn_id=? OR turn_id IN
+               (SELECT turn_id FROM task_runs WHERE task_id=? AND chat_id=?)) GROUP BY subsystem,model""",
+        cid, tid, task, cid)
     if any(s["artifact_id"] for s in data["spans"]):
         data["outcome"]["artifact_created"] = True
     if turn:

@@ -91,3 +91,46 @@ async def concepts(db, llm, chat, order):
         return str(out.get("content") or "")[:1600]
     except Exception:
         return ""
+
+
+def caption_strip(raw, caption):
+    """Render literal text outside the artwork. Reject missing glyphs and clipped text."""
+    from PIL import ImageDraw, ImageFont
+
+    if not caption.strip() or len(caption) > 180 or any(ord(c) < 32 and c != "\n" for c in caption):
+        raise ValueError("Подпись должна содержать от 1 до 180 печатных знаков")
+    with Image.open(io.BytesIO(raw)) as src:
+        img = ImageOps.exif_transpose(src).convert("RGB")
+    width, height = img.size
+    for size in range(max(14, min(96, width // 16)), 11, -2):
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+        missing = bytes(font.getmask("\U0010ffff"))
+        if any(bytes(font.getmask(c)) == missing for c in set(caption) if not c.isspace()):
+            raise ValueError("Шрифт не поддерживает символ в подписи")
+        lines = []
+        for paragraph in caption.split("\n"):
+            line = ""
+            for word in paragraph.split(" "):
+                candidate = (line + " " + word) if line else word
+                if line and font.getlength(candidate) > width * .93:
+                    lines.append(line)
+                    line = word
+                else:
+                    line = candidate
+            lines.append(line)
+        text = "\n".join(lines)
+        left, top, right, bottom = ImageDraw.Draw(img).multiline_textbbox((0, 0), text, font, align="center")
+        if right - left <= width * .95 and bottom - top <= height * .45:
+            break
+    else:
+        raise ValueError("Подпись не помещается в читаемом размере")
+    pad = max(6, size // 3)
+    out = Image.new("RGB", (width, height + bottom - top + 2 * pad), "#101010")
+    out.paste(img)
+    ImageDraw.Draw(out).multiline_text(((width-right-left)//2, height+pad-top), text,
+                                       fill="white", font=font, align="center")
+    buf = io.BytesIO()
+    out.save(buf, "PNG")
+    with Image.open(io.BytesIO(buf.getvalue())) as check:
+        check.verify()
+    return buf.getvalue()

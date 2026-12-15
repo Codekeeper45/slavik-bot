@@ -76,6 +76,20 @@ TOOL_SCHEMA = schema(
     }, ("action",),
 )
 
+# Same nested contract for Terra and the browser delegate. Only interaction steps are legal.
+_props = TOOL_SCHEMA["function"]["parameters"]["properties"]
+BATCH_SCHEMA = _props["steps"]
+BATCH_SCHEMA["items"] = {
+    "type": "object", "required": ["action"],
+    "properties": {
+        "action": {"type": "string", "enum": sorted(_BATCH_ALLOWED_ACTIONS)},
+        **{k: v for k, v in _props.items() if k in {
+            "text", "key", "ref", "query", "x", "y", "value", "label", "direction",
+            "position", "timeout", "events", "clear", "submit", "amount", "ms",
+        }},
+    },
+}
+
 ACCESS = Path.home() / ".config/slavik-browser/access"
 BASE = os.getenv("SLAVIK_BROWSER_URL", "http://127.0.0.1:9381").rstrip("/")
 PAGE = 8000
@@ -425,7 +439,12 @@ async def _run(api, user, ctx, args, executor=None):
         done_steps = []
         for idx_s, st in enumerate(steps, 1):
             sa = st["action"]
-            res_s = await _exec_interactive(sa, st)
+            try:
+                res_s = await _exec_interactive(sa, st)
+            except (ValueError, httpx.HTTPError, TimeoutError) as exc:
+                return {"ok": False, "tab": tab, "completed_steps": done_steps,
+                        "failed_step": idx_s, "status": "uncertain", "error": type(exc).__name__,
+                        "note": "Проверь состояние вкладки перед продолжением. Не повторяй весь пакет."}
             done_steps.append({"step": idx_s, "action": sa, "ok": True, **({"found": res_s.get("found")} if sa == "wait_text" and isinstance(res_s, dict) else {})})
             if sa == "wait_text" and isinstance(res_s, dict) and not res_s.get("found"):
                 break
@@ -436,7 +455,9 @@ async def _run(api, user, ctx, args, executor=None):
             state_after = await _dom_fallback()
         except Exception:
             state_after = {"tab": tab}
-        return {"tab": tab, "completed_steps": done_steps, **state_after}
+        complete = len(done_steps) == len(steps) and done_steps[-1].get("found") is not False
+        return {"tab": tab, "completed_steps": done_steps, **state_after,
+                "ok": complete, "status": "completed" if complete else "partial"}
 
     if action == "downloads":
         return {"tab": tab, "downloads": await _downloads(api, user, path)}
@@ -575,4 +596,8 @@ async def run(ctx, args, *, executor=None):
         except httpx.HTTPError as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
             raise ValueError(f"Браузер ({status}). Действие не подтверждено. Перед повтором проверь tabs и snapshot/read.") from None
+    if result.get("status") in ("partial", "uncertain"):
+        from ..harness import set_call_ok, record_call_effect
+        set_call_ok(False)
+        record_call_effect("status", result["status"])
     return json.dumps(result, ensure_ascii=False)

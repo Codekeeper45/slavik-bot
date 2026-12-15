@@ -35,6 +35,8 @@ TOOL_SCHEMA: dict[str, Any] = {
             "КОГДА: вопросы про шоу ТостерСкрипт (Мафия с нейросетями, таверна, сказки и др.): кто что сказал, в каком "
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
+            "events: найди эпизоды по нескольким queries (фразы или префиксы), сверяй соседние реплики и продолжай с next_offset. "
+            "Число совпадений слов не равно числу событий. "
             "find: ВСЕ места, где слово/фраза прозвучали (+speaker): ищет и искажённые субтитрами написания "
             "(формы, опечатки, похожее звучание, склейки), отдаёт полный счёт по персонажам и видео, все формы с числом "
             "(ложные вычти), строки страницами (offset) и by_meaning — пересказы по смыслу; для «найди все», «сколько раз» "
@@ -51,7 +53,8 @@ TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
+                "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                "action": {"type": "string", "enum": ["events", "find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
                 "offset": {"type": "integer", "description": "для find: с какой строки показывать дальше"},
                 "exact_only": {"type": "boolean", "description": "для find: только точные формы, без опечаток"},
                 "lines": {"type": "array", "items": {"type": "object", "properties": {
@@ -671,6 +674,50 @@ class TosterArchive:
                                 "order": order},
                     "coverage": self._coverage(vids), "matched": len(ids), "videos": out}
 
+    def events(self, queries, *, video="", date_from="", date_to="", speaker="", offset=0, limit=5):
+        terms = []
+        for phrase in queries[:8]:
+            words = _TOKEN_RE.findall(_norm(str(phrase)))[:8]
+            if words:
+                terms.append('"' + ' '.join(words) + '"*')
+        if not terms:
+            return {"error": "Укажи queries с формулировками события"}
+        offset, limit = max(0, offset), max(1, min(10, limit))
+        with self._lock, closing(self._conn()) as conn:
+            conn.execute("BEGIN")
+            vids = self._videos(conn)
+            scope = set(self._filter_videos(vids, video, date_from, date_to))
+            hits = conn.execute("""
+                SELECT u.video_id,u.start,u.end,u.speaker,u.id FROM utterances_fts f
+                JOIN utterances u ON u.id=f.utt_id WHERE utterances_fts MATCH ?
+                ORDER BY u.video_id,u.start,u.id LIMIT 50001""", (" OR ".join(terms),)).fetchall()
+            windows = []
+            for row in hits[:50000]:
+                vid = row["video_id"]
+                if vid not in scope or (speaker and not self._speaker_match(speaker, row["speaker"])):
+                    continue
+                start, end = max(0, row["start"] - 15), row["end"] + 15
+                if (windows and windows[-1]["video"] == vid and windows[-1]["end"] >= start
+                        and end - windows[-1]["start"] <= 120):
+                    windows[-1]["end"] = max(windows[-1]["end"], end)
+                    windows[-1]["hits"].append(row["id"])
+                else:
+                    windows.append(dict(video=vid, start=start, end=end, hits=[row["id"]],
+                                        title=vids[vid]["title"], url=_link(vid, row["start"])))
+            page = windows[offset:offset + limit]
+            for w in page:
+                lines = conn.execute("""SELECT id,start,speaker,text FROM utterances WHERE video_id=?
+                    AND start BETWEEN ? AND ? ORDER BY start,id LIMIT 33""",
+                    (w["video"], w["start"], w["end"])).fetchall()
+                w["context_clipped"] = len(lines) > 32
+                w["lines"] = [dict(r) for r in lines[:32]]
+                w["speakers"] = sorted({r["speaker"] for r in lines[:32] if r["speaker"]})
+            return dict(coverage=dict(self._coverage(vids), selected_videos=len(scope),
+                        indexed_lines=sum(vids[v]["n_utterances"] or 0 for v in scope),
+                        examined_matches=min(50000, len(hits)), truncated=len(hits) > 50000),
+                        candidates=len(windows), events=page,
+                        next_offset=offset+limit if len(windows) > offset+limit else None)
+
     def read(self, *, video: str, t: Any = 0, window: float = 150.0) -> dict[str, Any]:
         with self._lock, closing(self._conn()) as conn:
             vids = self._videos(conn)
@@ -1183,6 +1230,12 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     action = str(args.get("action") or "search").strip().lower()
     order = str(args.get("order") or "").strip().lower()
     try:
+        if action == "events":
+            out = await asyncio.to_thread(arch.events, args.get("queries") or [args.get("query") or ""],
+                video=str(args.get("video") or ""), speaker=str(args.get("speaker") or ""),
+                date_from=str(args.get("date_from") or ""), date_to=str(args.get("date_to") or ""),
+                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 5))
+            return {"ok": not bool(out.get("error")), **out}
         if action == "videos":
             return {"ok": True, **await asyncio.to_thread(
                 arch.videos, video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),

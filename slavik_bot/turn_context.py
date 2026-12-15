@@ -109,6 +109,7 @@ class TurnUpdates:
     cursor: int
     linked: set[int] = field(default_factory=set)
     original: str | None = None
+    advisory: list[str] = field(default_factory=list)
     pending: list[str] = field(default_factory=list)
     new_ids: list[int] = field(default_factory=list)
 
@@ -133,7 +134,7 @@ class TurnUpdates:
                 ):
                     continue
                 if not row.get("reply_to_msg_id"):
-                    self.pending.append(f"Без привязки, связь с задачей неизвестна #{self.cursor} "
+                    self.advisory.append(f"Без привязки, связь с задачей неизвестна #{self.cursor} "
                                         f"{row.get('text') or ''} {row.get('media_desc') or ''}")
                     continue
                 self.linked.add(self.cursor)
@@ -148,6 +149,8 @@ class TurnUpdates:
 
     async def consume(self, c):
         text = await self.poll(c)
+        text = "\n".join(filter(None, [text, *self.advisory]))
+        self.advisory.clear()
         self.pending.clear()
         if text:
             c.trigger_text += "\n" + text
@@ -189,11 +192,18 @@ def recall_brief(result, *, now=None):
         ref = f"O-{item['id']}"
         if ref in visible:
             lines.append(f"[{ref} · исход неизвестен] {item['statement'][:120]}")
+    seen = {r.get("statement", "").strip().casefold() for r in result.open_loops[:2] if f"O-{r['id']}" in visible}
     for item in result.facts_situations[:5]:
         ref = f"M-{item['id']}"
         if ref not in visible:
             continue
+        key = item["statement"].strip().casefold()
+        if key in seen or item.get("superseded_by_id"):
+            continue
+        seen.add(key)
         origin = item.get("provenance") or "воспоминание"
+        if item.get("kind"):
+            origin += " · " + item["kind"]
         age = max(0, int(((time.time() if now is None else now) - item["authored_at"]) / 86400))
         source = " · другой чат" if item.get("is_federated") else ""
         lines.append(f"[{ref} · {origin} · {age} д. назад{source}] {item['statement'][:140]}")
@@ -216,6 +226,11 @@ def speaker_context(recent, sender_id, msg_id, thread_id, reply_to_id=None):
         elif author and reply_to_id and int(reply_to_id) < mid:
             between.append(f"#{mid}")
     lines = []
+    if reply_to_id:
+        parent_row = next((r for r in recent or () if r.get("msg_id") == reply_to_id), {})
+        who = parent_row.get("sender_id")
+        lines.append(f"#{msg_id} автор {sender_id}, тема {thread_id or 1}, ответ на #{reply_to_id}"
+                     + (f" (автор {who})" if who else ""))
     if between:
         lines.append(f"Сейчас #{msg_id} отвечает на #{reply_to_id}. Между ними от других участников: "
                      + ", ".join(between[-4:]))

@@ -16,6 +16,19 @@ from .tool_domains.schemas import TOOL_SCHEMAS  # noqa: F401
 from .tool_domains.video_inspect import VideoInspectMixin
 from .tool_domains.web_suite import WebSuiteMixin
 
+def _failed_envelope(out):
+    # Inspect only a complete top-level tool envelope. Quotes in documents are data.
+    if out.startswith("⟦НЕДОВЕРЕННЫЕ ДАННЫЕ:") and out.endswith("\n⟦КОНЕЦ ДАННЫХ⟧"):
+        out = out.partition("\n")[2].rpartition("\n")[0]
+    if not out.lstrip().startswith("{"):
+        return False
+    import json
+    try:
+        return json.loads(out).get("ok") is False
+    except ValueError:
+        return False
+
+
 @dataclass
 class ToolContext:
     client: TelegramClient
@@ -34,6 +47,7 @@ class ToolContext:
     sender_id: int
     sender_name: str
     sender_username: str = ""
+    research_id: int = 0
     is_dm: bool = False
     sent_media_in_turn: bool = False
     sent_media_caption_in_turn: bool = False
@@ -1251,6 +1265,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
     ) -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
+            set_call_ok(False)
+            record_call_effect("status", "unavailable")
             return "Голосовые сообщения отключены в этом чате."
         txt = normalize_owner_name((text or "").strip())
         speakable_txt = re.sub(r"\[[^\]]*\]", " ", txt).strip()
@@ -1352,6 +1368,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 accent=accent,
                 speakers=speakers,
             )
+        from . import flight
+        actual_voice = tts_meta.get("voice") or voice
+        conflict = bool(voice and actual_voice != voice and not speakers)
+        flight.record("voice.synthesis", dict(request=c.trigger_text, text=txt, requested=voice,
+                      actual=actual_voice, style=eff_style, pace=pace, accent=accent, scene=scene,
+                      fallback=tts_meta.get("fallback"), audio_verified=None), ok=bool(ogg) and not conflict)
+        if not ogg or conflict:
+            raise ValueError(f"Синтез не отправлен. Запрошен {voice}, получен {actual_voice}, байт {len(ogg or b'')}")
         self._consume_media_send()
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
@@ -1767,6 +1791,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         refusal = self.ctx.before_hooks.check(name, args, self.ctx.ledger)
         if getattr(self.ctx, "destination_error", False) and name != "delivery_target" and not self.is_read_only_call(name, args):
             refusal = "Адрес не подтверждён. Исправь delivery_target или сбрось адрес через reset."
+        update = ""
         if not refusal and getattr(self.ctx, "updates", None) and not self.is_read_only_call(name, args):
             update = await self.ctx.updates.poll(self.ctx)
             if update:
@@ -1777,6 +1802,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 call_id=call_id,
                 ok=False,
                 display_out=refusal,
+                side_effects={"status": "interrupted" if update else "unavailable"},
                 raw_out=refusal,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
@@ -1789,7 +1815,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
         _act_l = str(args.get("action") or "").strip().lower()
-        is_repeatable_interactive = name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
+        is_repeatable_interactive = (name == "browser_agent" and _act_l == "status") or name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
         if name == "click_bot_button" and not side_effect_free:
             if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
                 lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."
@@ -1824,12 +1850,19 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             self.ctx.ledger.record_outcome(out_d)
             return out_d
 
+        sent_before = set(self.ctx.sent_msg_ids_in_turn) if not side_effect_free else set()
         scratch, scratch_tok = begin_call_scratch()
         try:
             out = await self._execute_inner(name, args)
             raw_out = (scratch.raw_out or out)[:250000]
             inner_ok = bool(scratch.ok)
             effects = dict(scratch.side_effects)
+            if not side_effect_free:
+                sent = sorted(set(self.ctx.sent_msg_ids_in_turn) - sent_before)
+                if sent:
+                    effects["receipt_ids"] = sent
+                    if name == "chat_update":
+                        effects["progress"] = True
         finally:
             end_call_scratch(scratch_tok)
 
@@ -1846,7 +1879,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             or out.startswith("Удалять можно только")
             or out.startswith("Не нашёл своих сообщений")
             or out.startswith(("Не удалось загрузить сообщение", "Кнопка ", "У сообщения #", "В последних сообщениях чата не найдено"))
-            or '"ok": false' in out[:320].lower()
+            or (name != "live_quote" and _failed_envelope(raw_out))
         )
         # Keep legacy ctx fields updated for sequential callers while parallel callers read ToolOutcome
         self.ctx.last_tool_ok = not is_failed
@@ -1864,7 +1897,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
-        elif name != "browser" and not side_effect_free and not out.startswith("СТОП —"):
+        elif (name != "browser" and not side_effect_free and not out.startswith("СТОП —")
+              and effects.get("status") not in ("partial", "uncertain") and not effects.get("receipt_ids")):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
         outcome = ToolOutcome(
             tool=name,

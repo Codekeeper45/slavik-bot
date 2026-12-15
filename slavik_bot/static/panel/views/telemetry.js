@@ -24,7 +24,7 @@ import {
 import { renderExamsTab } from "./telemetry_exams.js?v=109";
 import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=109";
 
-import { inspector } from "./scene.js?v=16";
+import { inspector } from "./scene.js?v=28";
 const HOURS_OPTIONS = [
   { h: 6, label: "6ч" },
   { h: 24, label: "24ч" },

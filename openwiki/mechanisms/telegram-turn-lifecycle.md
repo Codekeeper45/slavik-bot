@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Жизненный цикл хода в Telegram"
-description: "Как Славик собирает контекст (оптимизированный dyn_ctx, lexical-first стикеры), запускает дуэт GPT ↔ GLM (вход + пост-туловая режиссура GLM 5.3 Flash и советник GLM 5.4), динамически подключает Camofox browser и автономный DeepSeek browser_agent и проверяет доставку в нужную тему."
+description: "Как Славик собирает контекст (оптимизированный dyn_ctx, lexical-first стикеры), запускает дуэт GPT ↔ GLM (вход + редактура по запросу GLM 5.3 Flash и советник GLM 5.4), динамически подключает Camofox browser и автономный DeepSeek browser_agent и проверяет доставку в нужную тему."
 tags:
   - telegram
   - turn-lifecycle
@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-15T06:24:12.906Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -39,10 +39,16 @@ sources:
     resource: repo://slavik_bot/memory_sources.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-bce097d3435748dcfa62518b
+    resource: repo://slavik_bot/pricing.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
+  - id: openwiki-source-330d820bd083c517b1d00e1c
+    resource: repo://slavik_bot/scenes.py
+  - id: openwiki-source-4b77d081b02565af33617f42
+    resource: repo://slavik_bot/static/panel/views/scene.js
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
@@ -65,12 +71,20 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
+
+## Разбор результата в v28
+
+В панели открой сцену по ссылке на сообщение или номеру хода. Сначала сравни исходное поручение и поправки с тем, что увидели обе модели. У `analysis_job` есть версия, текущая стадия, число собранных и разобранных сообщений, время ожидания и последние поправки. Чтобы сравнить выводы с сообщением другого участника, вызови `add_source` с `message_id` и `instructions`. Для готового отчёта этого автора используй `compare`. Повтор идентичной правки из того же сообщения сохраняет версию.
+
+Квитанцию `chat_update` смотри отдельно от остальных сообщений. Время до первой квитанции включает запись в журнал. Успешный вызов инструмента, постановка задания в очередь и доставка имеют разные статусы. Сверяй тему и родительское сообщение по результату чтения Telegram. При отсутствии данных проверка остаётся открытой. Расход токенов, ошибки и сигналы для оценки выполнения разделены. Полноту и юмор оценивает экзаменатор вручную.
+
+[Инструменты и тетрадь](./tools-sandbox-and-skills.md) · [Редактура](./llm-models-and-voice.md)
 
 ## Наблюдение за ходом в v16
 
@@ -109,7 +123,7 @@ flowchart LR
 
 - **Pre-turn (`tg_client.py#L4572-L4665`):** GLM (`opencode-go/glm-5.3-flash`) получает реплики, частоту повторов, до трёх популярных ответов из чата, связи реплая, локальные визуальные наблюдения и краткие воспоминания с видимыми для Terra ссылками (`shared_recall`). Совет GLM размещается в хвосте запроса (`format_style_coach_tail_block`), не ломая KV-кэш.
 - **Консультация во время хода (`style_consult`):** роутится в `dispatch.py#L52-L120` на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, с учётом по-чатового override и флага 18+ `allow_nsfw`) и помогает строить живые догадки по неполному контексту.
-- **Post-turn режиссура после тулов (`tg_client.py#L5082-L5160`):** если в ходе реально выполнялись инструменты (`tool_names`), включены `style_coach_enabled=1` и `style_post_tool_enabled=1` (режим `full`), и черновик не тривиальный/не код (`not should_skip_post_tool_style`), `GLM 5.3 Flash` видит всю компактную сводку результатов тулов (`turn_tool_evidence`) + черновик GPT и выдаёт живую переформулировку; затем GPT делает 1 кэшированный финальный проход (`tools=None`, с чистым текстовым `{"role": "assistant", "content": draft_text}` без висячих `tool_calls`), проверяя факты и ссылки.
+- **Финальное решение.** Terra при необходимости вызывает `style_consult(mode="edit")` с черновиком и фактами. Окончательный ответ остаётся в основном цикле Terra.
 
 Обёртка `execute` передаёт аргументы в `execute_detailed`. Ключ кэша и тип операции определяются при обработке результата вызова через `execute_outcome`.
 
@@ -118,7 +132,7 @@ flowchart LR
 При доступности локального сервиса (`browser.available()` и вне исторического прогона) `tg_client.py#L4915-L4917` динамически добавляет к `turn_tools` **оба** инструмента — `browser` и `browser_agent`, не расходуя базовый бюджет `TOOL_SCHEMAS`.
 
 - **`browser` (`slavik_bot/tool_domains/browser.py` + `deploy/browser/actions.mjs`):** быстрые ручные действия в Camofox (`open`, `navigate`, `read`, `find`, `links`, `snapshot`, `click`, `type`, `press`, `hover`, `select`, `scroll`, `scroll_to`, `wait`, `wait_text`, `batch` до 8 шагов, `vision`, `screenshot` с поддержкой `crop`, `media`, `download`, `play`, `tabs`, `close`). При таймауте `snapshot` включается автоматический DOM-фоллбэк (`_dom_fallback`). Ответы страниц всегда оборачиваются в `wrap_untrusted`, а повторные вызовы `browser` и `browser_agent` не блокируются дедупликатором.
-- **`browser_agent` (`slavik_bot/tool_domains/browser_agent.py`):** автономный многошаговый субагент на DeepSeek (`browser_agent_model`, по умолчанию `opencode-go/deepseek-v4.1-flash`). Работает в режиме `mode="sync"` (до 55 с / 12 шагов) или `mode="background"` (до 175 с / 20 шагов, лимит 2 активные задачи на чат, управление через `action="status"` / `"cancel"`), принудительно держит `send=False`, защищает чужие вкладки и автоматически закрывает все открытые собой вкладки в `finally`. По завершении фоновой задачи `BrowserAgentManager._deliver_completion` синтезирует ответ голосом Славика (GPT + пост-туловый GLM 5.3 Flash) и доставляет в исходный `chat_id` / `thread_id` / `reply_to` (при наличии скриншота — отправляет артефакт через `browser_files.deliver`).
+- **`browser_agent` (`slavik_bot/tool_domains/browser_agent.py`):** автономный многошаговый субагент на DeepSeek (`browser_agent_model`, по умолчанию `opencode-go/deepseek-v4.1-flash`). Работает в режиме `mode="sync"` (до 55 с / 12 шагов) или `mode="background"` (до 175 с / 20 шагов, лимит 2 активные задачи на чат, управление через `action="status"` / `"cancel"`), принудительно держит `send=False`, защищает чужие вкладки и автоматически закрывает все открытые собой вкладки в `finally`. По завершении фоновой задачи `BrowserAgentManager._deliver_completion` синтезирует ответ голосом Славика (Terra) и доставляет в исходный `chat_id` / `thread_id` / `reply_to` (при наличии скриншота — отправляет артефакт через `browser_files.deliver`).
 - **Файлы браузера (`browser_files.py`):** скриншоты, медиа и скачивания до 25 МБ хранятся 30 минут по actor-scope (`chat_id`, `thread_id`, `sender_id`) и отправляются по `artifact` через штатную доставку или экспортируются в `/workspace` при `workspace=true`.
 - **Игры и визуальный режим:** `open(visual=true)` пропускает построение дерева доступности; `media` сообщает границы холстов; `play` выполняет последовательность координат, кликов, штрихов и клавиш в `deploy/browser/actions.mjs`.
 - **Установка Camofox:** образ `slavik-browser:1.13.0-4` собирается из `deploy/browser` и поднимается через `sh deploy/browser/install.sh` (ключ в `~/.config/slavik-browser/access`, локальный порт `127.0.0.1:9381`, сетевые ограничения применяются в контейнере до запуска браузера).

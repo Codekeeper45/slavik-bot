@@ -348,7 +348,14 @@ def evaluate_turn_anomalies(
         score += 15
 
     anomaly_score = min(100, score)
+    categories = {"technical": [], "resources": [], "execution_review": []}
+    for flag in flags:
+        group = ("technical" if flag in {"error", "tool_error", "broken_link"} else
+                 "execution_review" if flag in {"heavy_tools_short_reply", "wasted_autonomy", "grounding_retry"}
+                 else "resources")
+        categories[group].append(flag)
     efficiency = {
+        "anomalies": categories,
         "total_tokens": tot_tok,
         "effective_tokens": eff_tok,
         "batching_efficiency_pct": batching_eff_pct,
