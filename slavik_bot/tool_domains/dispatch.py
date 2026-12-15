@@ -86,23 +86,6 @@ class ToolDispatchMixin:
                     int_sc = _int_levels[min(_int_levels.index(intensity_arg), _int_levels.index(base_int_sc))]
                 prm_sc = str(await c.db.get_setting("style_coach_prompt", "") or "").strip()
                 recent_sc = await c.db.get_recent_messages(c.chat_id, limit=16, thread_id=(int(c.thread_id) if c.thread_id else None))
-                if args.get("mode") == "edit":
-                    from ..style_coach import edit_draft
-                    from .. import flight
-                    enabled = str(await c.db.get_setting("style_post_tool_enabled", "1")) == "1"
-                    if not enabled or not draft_sc:
-                        return json.dumps({"decision": "keep", "draft": draft_sc}, ensure_ascii=False)
-                    model = c.chat.get("style_coach_model_override") or await c.db.get_setting(
-                        "style_coach_model", DEFAULT_STYLE_COACH_MODEL)
-                    edit = await edit_draft(
-                        c.llm, chat_id=c.chat_id, chat_title=str(c.chat.get("title") or c.chat_id),
-                        sender_name=c.sender_name, trigger_text=c.trigger_text, recent_msgs=recent_sc,
-                        model=model, intensity=int_sc, custom_prompt=prm_sc,
-                        allow_nsfw=bool(c.chat.get("allow_nsfw")), is_owner=bool(c.is_owner_verified),
-                        owner_id=int(c.settings.owner_id or 0), gpt_draft=draft_sc, tool_evidence=[facts_sc])
-                    flight.record("style.edit", dict(original=draft_sc, **edit))
-                    return wrap_untrusted("Предложение редактора. Действие и проверка фактов за тобой",
-                                          json.dumps(edit, ensure_ascii=False))
                 req_sc = (
                     (f"Найденные и проверенные факты / улики:\n{facts_sc[:2500]}\n" if facts_sc else "")
                     + (f"Черновик Славика:\n{draft_sc[:800]}\n" if draft_sc else "")
@@ -433,10 +416,14 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Ошибка: не указано описание картинки."
-                from ..art_evidence import literal_caption
+                from ..art_evidence import literal_caption, unsupported_signs
                 exact = literal_caption(c.trigger_text, str(args.get("exact_caption") or ""))
                 if exact and (len(exact) > 180 or not exact.strip() or args.get("as_sticker")):
                     return "Ошибка: подпись до 180 знаков доступна у обычных изображений."
+                bad_signs = unsupported_signs(exact) if exact else []
+                if bad_signs:
+                    return (f"Ошибка: шрифт подписи не умеет {' '.join(bad_signs[:8])}. Рисование не начато. "
+                            "Убери эти знаки из exact_caption или опиши всю надпись в prompt, тогда её нарисует сама модель.")
                 # A correction of a picture that is still being drawn, when Slavik says so (he sees the running orders).
                 amend_id = str(args.get("amend_job_id") or "").strip().lstrip("#")
                 if amend_id:

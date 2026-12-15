@@ -86,9 +86,13 @@ from .style_coach import (
     build_style_coach_context,
     peak8_recent_replies,
     FACT_FOCUS,
+    edit_draft,
+    format_post_tool_director_note,
     format_style_coach_post_tool_echo,
     format_style_coach_tail_block,
     generate_style_coach_hint,
+    polish_keeps_answer,
+    should_skip_post_tool_style,
     should_skip_style_coach_trivial,
 )
 from .media_gate import MediaEgressGate, compute_dhash
@@ -5082,7 +5086,53 @@ class SlavikUserbot:
                         continue
                     if tctx.updates and not last_step and await tctx.updates.poll(tctx):
                         continue
-                    # Terra's answer is final. A style_consult(edit) suggestion is just tool data.
+                    # GLM sees everything the tools found and directs the wording; Terra writes it once more.
+                    if (
+                        _sc_enabled and _is_slavik_persona and _sc_mode != "consult_only" and draft_text
+                        and trigger_kind != "bot_callback_prompt"
+                        and (time.monotonic() - turn_t0) < (MAX_TURN_WALL_SEC - 14.0)
+                        and not should_skip_post_tool_style(draft_text, tool_names)
+                        and str(await self.db.get_setting("style_post_tool_enabled", "1") or "1").strip() == "1"
+                    ):
+                        _pt0 = time.monotonic()
+                        _pt: dict[str, Any] = {"decision": "keep", "draft": draft_text}
+                        try:
+                            _pt = await edit_draft(
+                                self.llm, chat_id=chat_id, chat_title=str(chat.get("title") or chat_id),
+                                sender_name=sender_name, trigger_text=trigger_text, recent_msgs=recent,
+                                tool_evidence=[f"{s['tool']}: {s['out']}" for s in trace_steps
+                                               if s.get("out") and s.get("tool") not in ("chat_update", "delivery_target")],
+                                gpt_draft=draft_text, model=_sc_mdl, intensity=_sc_int, custom_prompt=_sc_prm,
+                                allow_nsfw=bool(chat.get("allow_nsfw", 0)), is_owner=eff_is_owner,
+                                owner_id=int(self.settings.owner_id or 0), timeout=9.0,
+                            )
+                            if _pt["decision"] == "rewrite":
+                                res_pol = await self.llm.chat_complete(
+                                    [*messages, {"role": "assistant", "content": draft_text},
+                                     {"role": "user", "content": format_post_tool_director_note(_pt["suggestion"], intensity=_sc_int)}],
+                                    model=model, tools=None, temperature=temp, reasoning_effort="low",
+                                    max_tokens=3072, session_key=f"chat_{chat_id}", allow_empty=False,
+                                )
+                                total_pt += int(res_pol.get("prompt_tokens") or 0)
+                                total_cat += int(res_pol.get("cached_tokens") or 0)
+                                total_ct += int(res_pol.get("completion_tokens") or 0)
+                                total_rt += int(res_pol.get("reasoning_tokens") or 0)
+                                total_ms += int(res_pol.get("latency_ms") or 0)
+                                llm_rounds += 1
+                                pol_txt = (res_pol.get("content") or "").strip()
+                                _pt["accepted"] = bool(polish_keeps_answer(draft_text, pol_txt)
+                                                       and not self._text_integrity_issue(pol_txt, trigger_text))
+                                if _pt["accepted"]:
+                                    draft_text, res = pol_txt, res_pol
+                        except Exception as _pt_e:
+                            log.debug("Closing style pass skipped: %s", _pt_e)
+                        flight.record("style.edit", dict(original=_pt["draft"], **_pt))
+                        emit_event(
+                            "style_coach_post_tool", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id,
+                            ms=int((time.monotonic() - _pt0) * 1000), echo_info=False,
+                            data={"decision": _pt["decision"], "accepted": _pt.get("accepted"), "tools": tool_names[-8:],
+                                  "hint_preview": str(_pt.get("suggestion") or "")[:900]},
+                        )
                     flight.record("answer.choice", dict(
                         silent=draft_text.strip() == "[SILENT]", length=len(draft_text),
                         queued=any(o.status == "queued" for o in tctx.ledger.outcomes),

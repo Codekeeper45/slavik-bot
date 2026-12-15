@@ -59,7 +59,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "exact_caption": {"type":"string", "maxLength":180, "description":"Дословная подпись на отдельной полосе под артом. Скопируй с оригинала, в prompt её не повторяй. Для текста внутри сцены используй prompt."},
+                    "exact_caption": {"type":"string", "maxLength":180, "description":"Дословная подпись полосой под артом (без эмодзи)."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
@@ -69,7 +69,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "ref_notes": {"type": "string", "description": "По рефам: оригинал, последняя версия, что сохранить, область правки и чья это деталь, её положение на кадре. Кто на каком и что брать/править."},
+                    "ref_notes": {"type": "string", "description": "По рефам: кто на каком, что брать, что и где править, что сохранить."},
                     "no_refs": {"type": "boolean"},
                     "edit_mode": {"type": "boolean"},
                 },
@@ -115,10 +115,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "appearance": {"type": "string"},
                     "verify_canon": {"type": "boolean"},
                     "on_image_text": {"type": "string"},
-                    "precision": {"type": "string", "enum": ["strict", "creative"], "default": "strict"},
-                    "ref_type": {"type": "string", "enum": ["any", "canon", "fanart"], "default": "any"},
+                    "precision": {"type": "string", "enum": ["strict", "creative"]},
+                    "ref_type": {"type": "string", "enum": ["any", "canon", "fanart"]},
                     "sender": {"type": "string"},
-                    "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"], "default": "all"},
+                    "media_kind": {"type": "string", "enum": ["all", "sticker", "photo"]},
                     "pack_names": {"type": "array", "items": {"type": "string"}},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
                     "prefer_canon": {"type": "boolean"},
@@ -211,7 +211,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["sticker", "gif"], "default": "sticker"},
+                    "kind": {"type": "string", "enum": ["sticker", "gif"]},
                     "doc_id": {"type": "integer"},
                     "query": {"type": "string"},
                     "emoji": {"type": "string"},
@@ -249,7 +249,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
-                    "output_format": {"type": "string", "enum": ["gif", "video_sticker"], "default": "gif"},
+                    "output_format": {"type": "string", "enum": ["gif", "video_sticker"]},
                     "subtitle_text": {"type": "string", "default": "auto"},
                     "top_text": {"type": "string"},
                     "start_sec": {"type": "number", "default": 0},
@@ -381,7 +381,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["info", "members", "admins", "user", "my_chats"], "default": "info"},
+                    "action": {"type": "string", "enum": ["info", "members", "admins", "user", "my_chats"]},
                     "chat_query": {"type": "string", "description": "Название, @nick или chat_id другой группы (пусто = текущий чат)."},
                     "query": {"type": "string", "description": "Поиск по имени/@nick (members/my_chats) или цель для user."},
                     "limit": {"type": "integer", "default": 100},
@@ -397,7 +397,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["oldest", "latest", "range", "message"], "default": "oldest"},
+                    "mode": {"type": "string", "enum": ["oldest", "latest", "range", "message"]},
                     "limit": {"type": "integer", "default": 30},
                     "order": {"type": "string", "enum": ["oldest", "newest"]},
                     "message_id": {"type": "integer"},
@@ -470,7 +470,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "message_id": {"type": "integer"},
                     "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 #msg_id батчем."},
-                    "mode": {"type": "string", "enum": ["window", "thread"], "default": "window"},
+                    "mode": {"type": "string", "enum": ["window", "thread"]},
                     "before": {"type": "integer", "default": 8},
                     "after": {"type": "integer", "default": 8},
                 },
@@ -600,7 +600,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "КОГДА: lane=research покажет исследования этого автора в теме за 48 ч. Также вспомнить факты, ситуации, портреты, лор, обещания, свои шаги (lane='my_trace'), историю арта (lane='artifact_history') или визуал/стикеры (lane='visual').",
+            "description": "КОГДА: вспомнить факты, ситуации, портреты, лор, обещания, свои шаги (lane='my_trace'), историю арта ('artifact_history'), визуал/стикеры ('visual') или поиски для автора за 48 ч ('research').",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -616,14 +616,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_open",
-            "description": "КОГДА: История исследования по ref=R-id с offset. Можно раскрыть записи памяти (#id), находки рабочей тетради (F-id) или сдвиги опыта (E-id); refs до 6 за вызов.",
+            "description": "КОГДА: раскрыть записи памяти (#id), находки рабочей тетради (F-id), сдвиги опыта (E-id), refs до 6, или ход исследования (ref=R-id, offset).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ref": {"type": "string"},
-                    "offset": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer"},
                     "refs": {"type": "array", "items": {"type": "string"}},
-                    "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"], "default": "summary"},
+                    "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"]},
                 },
                 "required": [],
             },
@@ -633,16 +633,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: research_ref=R-id продолжает исследование и записывает statement (признаки, отвергнутые версии, причины и следующий шаг) только в него. Или тихо запомнить факт/портрет (family='portrait'+target_user), знание/термин/ассортимент темы чата (family='domain'+title+cues), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). Без отчёта.",
+            "description": "КОГДА: тихо запомнить факт/портрет (family='portrait'+target_user), знание/термин/ассортимент темы чата (family='domain'+title+cues), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). research_ref=R-id: заметка только в исследование. Без отчёта.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "statement": {"type": "string"},
-                    "research_ref": {"type": "string", "pattern": "^R-[0-9]+$"},
-                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait", "self_evolution", "domain"], "default": "atomic"},
-                    "kind": {"type": "string", "default": "fact", "description": "fact для события, opinion для мнения, joke для шутки, hypothesis для версии. Укажи source_msg_id. Исправление через memory_change supersede."},
+                    "research_ref": {"type": "string"},
+                    "family": {"type": "string", "enum": ["atomic", "situation", "culture", "experience", "portrait", "self_evolution", "domain"]},
+                    "kind": {"type": "string", "description": "fact, opinion, joke или hypothesis."},
                     "target_user": {"type": "string"},
-                    "scope": {"type": "string", "enum": ["chat", "global"], "default": "chat"},
+                    "scope": {"type": "string", "enum": ["chat", "global"]},
                     "slot_key": {"type": "string"},
                     "title": {"type": "string"},
                     "cues": {"type": "array", "items": {"type": "string"}},
@@ -722,7 +722,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": "КОГДА: участник просит «забудь меня / удали всё обо мне» — немедленно стирает факты о нём (scope='chat' или 'all' в ЛС).",
             "parameters": {
                 "type": "object",
-                "properties": {"scope": {"type": "string", "enum": ["chat", "all"], "default": "chat"}},
+                "properties": {"scope": {"type": "string", "enum": ["chat", "all"]}},
             },
         },
     },
@@ -952,12 +952,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "style_consult",
             "description": (
-                "mode=edit по желанию после инструментов: передай draft и факты, GLM Flash вернёт keep или rewrite. Решение и отправка за тобой. mode=advice: посоветоваться с GLM 5.4 — додумать по контексту/подтексту вместо «подтверждения нет», выбрать смелый ход или живую подачу. Передай goal и facts/draft."
+                "КОГДА: посоветоваться с GLM 5.4 — додумать по контексту/подтексту вместо «подтверждения нет», выбрать смелый ход или живую подачу. Передай goal и facts/draft."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["advice","edit"]},
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
                     "goal": {"type": "string", "description": "что сделать / цель подачи"},
@@ -1014,7 +1013,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["create", "vote", "retract", "list"], "default": "create"},
+                    "action": {"type": "string", "enum": ["create", "vote", "retract", "list"]},
                     "message_id": {"type": "integer"},
                     "vote_options": {"type": "array", "items": {"type": ["integer", "string"]}},
                     "question": {"type": "string"},
@@ -1042,7 +1041,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "brief": {"type": "string", "description": "ТЗ: стиль, персонажи, трек/песня, ссылки."},
-                    "mode": {"type": "string", "enum": ["auto", "beat_edit", "mashup", "dub", "kimo_motion", "remix"], "default": "auto"},
+                    "mode": {"type": "string", "enum": ["auto", "beat_edit", "mashup", "dub", "kimo_motion", "remix"]},
                     "source_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "source_urls": {"type": "array", "items": {"type": "string"}},
                     "deliver": {"type": "boolean", "default": True},

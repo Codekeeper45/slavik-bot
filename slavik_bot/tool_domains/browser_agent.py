@@ -642,8 +642,8 @@ class BrowserAgentManager:
                     allow_empty=False,
                 )
                 txt = str(synth.get("content") or "").strip()
-                if txt and "[SILENT]" not in txt.upper():
-                    raw_draft = txt
+                if txt:
+                    raw_draft = "" if re.fullmatch(r"\W*SILENT\W*", txt, re.I) else txt
             except Exception as se:
                 log.debug("Browser background synthesis fallback: %s", se)
 
@@ -668,6 +668,8 @@ class BrowserAgentManager:
                 except Exception as ae:
                     log.debug("Background screenshot send skipped, sending text: %s", ae)
 
+            if not raw_draft:
+                return
             receipts = await bot.sender.send_burst(
                 bot.client,
                 job.chat_id,

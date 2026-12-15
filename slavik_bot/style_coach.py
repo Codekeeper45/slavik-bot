@@ -737,6 +737,31 @@ async def generate_post_tool_style_pass(
         }
 
 
+def format_post_tool_director_note(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:
+    """Closing style direction for Terra's last wording pass (no tools)."""
+    return (
+        f"[ФИНАЛЬНАЯ РЕЖИССУРА ГОЛОСА ПОСЛЕ ТУЛОВ (градус={intensity}, НЕ ЦИТИРУЙ И НЕ УПОМИНАЙ В ЧАТЕ):\n"
+        f"{hint.strip()}\n"
+        "Возьми за основу подачу, ритм и остроту режиссуры выше, не сглаживай её обратно в сухой отчёт или аккуратный ассистентский тон. "
+        "Убери отчёты о поиске и юридические отписки "
+        "(«подтверждения нет», «источник прямо не говорит», «хотя неизвестно, поэтому ли», «я поторопился»). "
+        "Если вывод логичен из собранного контекста, подай его живо как уверенную или естественную догадку («походу / скорее всего»). "
+        "Решение ответить уже принято. Сохрани все точные факты, цифры, ссылки `[текст](url)`, `#msg_id` и теги "
+        "(`[react: ...]`, `[sticker: ...]`, `||`) из своего черновика. "
+        "Выдай сразу готовый финальный ответ в чат без пояснений.]"
+    )
+
+
+_FIXED_PARTS_RE = re.compile(r"https?://[^\s)\]>]+|#\d+|\[\s*(?:react|sticker|gif)\b[^\]]*\]", re.I)
+
+
+def polish_keeps_answer(draft: str, polished: str) -> bool:
+    """A wording pass cannot cancel the answer or change its links, message IDs and action tags."""
+    if not polished.strip() or re.search(r"\[\s*silent\s*\]", polished, re.I):
+        return False
+    return set(_FIXED_PARTS_RE.findall(draft)) == set(_FIXED_PARTS_RE.findall(polished))
+
+
 async def edit_draft(llm, **kwargs):
     """Return a suggestion to the deciding model. No authority to dispatch or suppress."""
     original = kwargs["gpt_draft"]

@@ -746,9 +746,8 @@ async def handle_memory_tool(
         source_author = c.sender_id
         if src_mid_arg and src_mid_arg != c.msg_id:
             source = await c.db.get_message_by_id(c.chat_id, src_mid_arg)
-            if not source:
-                return "Ошибка: источник в этом чате недоступен"
-            source_author = int(source.get("sender_id") or 0)
+            # Older messages come from Telegram search and are absent here: keep the link, author unknown.
+            source_author = int((source or {}).get("sender_id") or 0)
             if source_author != c.sender_id:
                 eff_prov = "peer_report"
         reported = source_author != c.sender_id or kind in ("joke", "opinion", "hypothesis")

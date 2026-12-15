@@ -368,20 +368,42 @@ class Recorder:
             "DELETE FROM trace_sources WHERE turn_id NOT IN (SELECT turn_id FROM task_runs WHERE incomplete=0)"
         )
 
+    async def _erase_research(self, cid, mids):
+        """Forget only the steps that quote a deleted message, by its ID or its own words."""
+        con = self.db.conn
+        rows = await (await con.execute("SELECT id,msg_id,data FROM research_steps WHERE chat_id=?", (cid,))).fetchall()
+        if not rows:
+            return
+
+        def plain(text):
+            return " ".join(re.sub(r'\\+[nrt"]', " ", text or "").replace('"', " ").split()).casefold()
+
+        gone = {int(m) for m in mids}
+        words = []
+        for mid in gone:
+            row = await (await con.execute("SELECT text FROM messages WHERE chat_id=? AND msg_id=?", (cid, mid))).fetchone()
+            text = plain(row[0])[:60] if row else ""
+            if len(text) >= 12:
+                words.append(text)
+        hit = [(sid,) for sid, mid, data in rows
+               if mid in gone or gone & {int(n) for n in re.findall(r"\d{1,12}", data)}
+               or any(w in plain(data) for w in words)]
+        await con.executemany("DELETE FROM research_steps WHERE id=?", hit)
+
     async def erase_locked(self, cid, mids=None):
         self.epoch += 1
         self.dropped += len(self.queue)
         self.queue.clear()
         con = self.db.conn
-        # The source may occur in snippets several steps after it was read.
-        await con.execute("DELETE FROM research_steps WHERE chat_id=?", (cid,))
         if mids:
+            await self._erase_research(cid, mids)
             await con.executemany(
                 """UPDATE task_runs SET incomplete=1 WHERE turn_id IN
                 (SELECT turn_id FROM trace_sources WHERE chat_id=? AND msg_id=?)""",
                 [(cid, m) for m in mids],
             )
         else:
+            await con.execute("DELETE FROM research_steps WHERE chat_id=? OR ?=0", (cid, cid))
             # Memory may be embedded in another participant's prompt in this chat.
             await con.execute("UPDATE task_runs SET incomplete=1 WHERE chat_id=? OR ?=0", (cid, cid))
         await con.execute(

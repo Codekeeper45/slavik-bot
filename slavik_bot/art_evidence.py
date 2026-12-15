@@ -93,6 +93,15 @@ async def concepts(db, llm, chat, order):
         return ""
 
 
+def unsupported_signs(caption):
+    """Characters the caption font cannot draw, such as most colour emoji."""
+    from PIL import ImageFont
+
+    font = ImageFont.truetype("DejaVuSans-Bold.ttf", 24)
+    missing = bytes(font.getmask("\U0010ffff"))
+    return [c for c in dict.fromkeys(caption) if not c.isspace() and bytes(font.getmask(c)) == missing]
+
+
 def caption_strip(raw, caption):
     """Render literal text outside the artwork. Reject missing glyphs and clipped text."""
     from PIL import ImageDraw, ImageFont
@@ -102,11 +111,10 @@ def caption_strip(raw, caption):
     with Image.open(io.BytesIO(raw)) as src:
         img = ImageOps.exif_transpose(src).convert("RGB")
     width, height = img.size
+    if unsupported_signs(caption):
+        raise ValueError("Шрифт не поддерживает символ в подписи")
     for size in range(max(14, min(96, width // 16)), 11, -2):
         font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
-        missing = bytes(font.getmask("\U0010ffff"))
-        if any(bytes(font.getmask(c)) == missing for c in set(caption) if not c.isspace()):
-            raise ValueError("Шрифт не поддерживает символ в подписи")
         lines = []
         for paragraph in caption.split("\n"):
             line = ""

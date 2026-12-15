@@ -115,6 +115,15 @@ async def _init_db(tmp_path: Path, *, allow_progress_updates: int = 1) -> tuple[
 
 
 @pytest.mark.asyncio
+def _as_outcome(fake):
+    from slavik_bot.harness import ToolOutcome
+
+    async def run(self_ex, name, args, call_id=""):
+        shown, raw, ok = await fake(self_ex, name, args)
+        return ToolOutcome(tool=name, args=args, call_id=call_id, ok=ok, display_out=shown, raw_out=raw)
+    return run
+
+
 async def test_1_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_path: Path, monkeypatch):
     db, settings, chat = await _init_db(tmp_path, allow_progress_updates=1)
     try:
@@ -160,7 +169,7 @@ async def test_1_chat_update_runs_first_and_preserves_tool_call_id_order(tmp_pat
             exec_order.append(f"end:{name}")
             return "42", "42", True
 
-        monkeypatch.setattr(ToolExecutor, "execute_detailed", _fake_execute_detailed)
+        monkeypatch.setattr(ToolExecutor, "execute_outcome", _as_outcome(_fake_execute_detailed))
 
         sent_bursts: list[str] = []
 
@@ -238,7 +247,7 @@ async def test_2_priority_chat_update_preserves_parallel_readonly_batch(tmp_path
             active_searches -= 1
             return f"res:{args['query']}", f"res:{args['query']}", True
 
-        monkeypatch.setattr(ToolExecutor, "execute_detailed", _fake_execute_detailed)
+        monkeypatch.setattr(ToolExecutor, "execute_outcome", _as_outcome(_fake_execute_detailed))
 
         sent_bursts: list[str] = []
 
@@ -309,7 +318,7 @@ async def test_3_no_unsolicited_watchdog_when_ai_does_not_call_chat_update(
             await asyncio.sleep(0.06)
             return "ok", "ok", True
 
-        monkeypatch.setattr(ToolExecutor, "execute_detailed", _fake_execute_detailed)
+        monkeypatch.setattr(ToolExecutor, "execute_outcome", _as_outcome(_fake_execute_detailed))
 
         sent_texts: list[str] = []
 

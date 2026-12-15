@@ -2504,9 +2504,15 @@ class ArtPipeline:
             job.status = "delivering"
             caption = job.ask.get("exact_caption")
             if caption:
-                img_bytes = await asyncio.to_thread(art_evidence.caption_strip, img_bytes, caption)
-                mime = "image/png"
-                await art_evidence.variant(job, img_bytes, "captioned", exact_caption=caption)
+                try:
+                    img_bytes = await asyncio.to_thread(art_evidence.caption_strip, img_bytes, caption)
+                    mime = "image/png"
+                    await art_evidence.variant(job, img_bytes, "captioned", exact_caption=caption)
+                except (ValueError, OSError) as cap_err:
+                    # The picture is ready and paid for: the requested words go as the message text instead.
+                    log.warning("Art job %s caption strip failed: %s", job.job_id, cap_err)
+                    slavik_words = "\n\n".join(filter(None, [caption, slavik_words]))
+                    job.qa_verdict = f"{job.qa_verdict} Подпись ушла текстом под артом: {cap_err}".strip()
             flight.record("art.selected",dict(qa=job.qa_verdict, caption=caption, ref_notes=ref_notes_clean),job=job.job_id,artifact=flight.digest(img_bytes))
 
 

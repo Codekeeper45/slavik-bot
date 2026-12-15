@@ -1374,8 +1374,9 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         flight.record("voice.synthesis", dict(request=c.trigger_text, text=txt, requested=voice,
                       actual=actual_voice, style=eff_style, pace=pace, accent=accent, scene=scene,
                       fallback=tts_meta.get("fallback"), audio_verified=None), ok=bool(ogg) and not conflict)
-        if not ogg or conflict:
-            raise ValueError(f"Синтез не отправлен. Запрошен {voice}, получен {actual_voice}, байт {len(ogg or b'')}")
+        if not ogg or (conflict and explicit_v):
+            raise ValueError(f"Синтез не отправлен. Запрошен {voice}, получен {actual_voice}, байт {len(ogg or b'')}. "
+                             "Без voice_id ответит доступный запасной голос.")
         self._consume_media_send()
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"
