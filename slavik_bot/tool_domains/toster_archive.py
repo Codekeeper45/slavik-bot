@@ -25,6 +25,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from .archive_games import attach
+
 TOOL_NAME = "toster_archive"
 
 TOOL_SCHEMA: dict[str, Any] = {
@@ -35,13 +37,19 @@ TOOL_SCHEMA: dict[str, Any] = {
             "КОГДА: вопросы про шоу ТостерСкрипт (Мафия с нейросетями, таверна, сказки и др.): кто что сказал, в каком "
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
+            "games: справка по всем партиям мафии: кто дон, мафия, шериф, кто победил, ничьи и число выставленных за день (speaker — игрок, role, winner, tie, nominated_min, video, даты), "
+            "со ссылками и процентом побед; с неё начинай вопросы о ролях, победах, «лучший игрок», «список игр»; "
+            "scan: АБСОЛЮТНЫЙ поиск: каждое видео целиком читается ради одного вопроса (query — вопрос полным предложением, queries — "
+            "другие формулировки; сузить video/датами). Минуты, бесплатно. Бери, когда нужно ВСЁ или search/find не дали ответа; "
+            "если в ответе status — вызови ещё раз с теми же query и queries; "
             "events: найди эпизоды по нескольким queries (фразы или префиксы), сверяй соседние реплики и продолжай с next_offset. "
             "Число совпадений слов не равно числу событий. "
             "find: ВСЕ места, где слово/фраза прозвучали (+speaker): ищет и искажённые субтитрами написания "
             "(формы, опечатки, похожее звучание, склейки), отдаёт полный счёт по персонажам и видео, все формы с числом "
             "(ложные вычти), строки страницами (offset) и by_meaning — пересказы по смыслу; для «найди все», «сколько раз» "
             "бери find, не search/sql; "
-            "search: гибридный поиск (по смыслу + по словам; +speaker, video, date_from/date_to, order), all_words_by_speaker — все говорящие со всеми словами запроса; "
+            "search: быстрые лучшие места по смыслу и словам с переоценкой (query и/или до 6 формулировок в queries; +speaker, video, "
+            "date_from/date_to, order); это верхушка, а не все случаи; all_words_by_speaker — все говорящие со всеми словами запроса; "
             "videos: список видео; read: стенограмма с секунды t; words: точные таймкоды слов у speaker для нарезки; "
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
             "sql: аналитический SELECT по базе, только чтение; "
@@ -53,9 +61,14 @@ TOOL_SCHEMA: dict[str, Any] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
-                "action": {"type": "string", "enum": ["events", "find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
-                "offset": {"type": "integer", "description": "для find: с какой строки показывать дальше"},
+                "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8,
+                            "description": "разные формулировки одного вопроса: search, find, scan, events"},
+                "role": {"type": "string", "enum": ["дон", "мафия", "шериф", "доктор", "маньяк", "мирный"], "description": "для games"},
+                "tie": {"type": "boolean", "description": "для games: только партии с ничьей в голосовании"},
+                "nominated_min": {"type": "integer", "description": "для games: в один день выставили не меньше N игроков"},
+                "winner": {"type": "string", "enum": ["мафия", "мирные", "маньяк", "ничья", "неизвестно"], "description": "для games"},
+                "action": {"type": "string", "enum": ["games", "scan", "events", "find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
+                "offset": {"type": "integer", "description": "для find, games, scan, events: откуда показывать дальше"},
                 "exact_only": {"type": "boolean", "description": "для find: только точные формы, без опечаток"},
                 "lines": {"type": "array", "items": {"type": "object", "properties": {
                     "speaker": {"type": "string"}, "text": {"type": "string"}}},
@@ -82,6 +95,8 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 RRF_K = 60.0
+SEARCH_POOL = 40         # candidates of one wording that go to the decision model
+SEARCH_SHOW = 12
 SQL_MAX_ROWS = 200
 SQL_MAX_CELL = 600
 SQL_MAX_CHARS = 14000
@@ -216,6 +231,14 @@ SCHEMA_GUIDE = """\
 • characters(name, status, first_video, videos, bubbles) — учёт персонажей: videos — в скольких видео говорил,
   bubbles — облаков, first_video — id самого раннего видео. first_seen — время пересчёта учёта, НЕ дата шоу.
 • words(video_id, idx, start, end, text) — отдельные слова субтитров (1,5 млн строк, фильтруй по video_id).
+• СПРАВКА ПО ПАРТИЯМ (в одном видео бывает несколько партий; готовые ответы даёт action=games):
+  games(game_id, video_id, n, start, end, setting, winner 'мафия|мирные|маньяк|ничья|неизвестно', win_t, players_n, days_n,
+  ties_n — дней с ничьей в голосовании, check_note — что не сошлось);
+  game_players(game_id, video_id, player, role 'дон|мафия|шериф|доктор|маньяк|мирный', side, won 0/1, basis, sure 0/1, start, quote,
+  out_how 'голосование|ночь', out_day, out_t); game_days(game_id, video_id, day, start, nominated — кого выставили, nominated_n,
+  voted_out, tie 0/1); game_nights(game_id, video_id, night, start, killed, don_check, sheriff_check, healed);
+  game_notes(game_id, video_id, start, what) — яркие и нелепые события партий; games_read(video_id, kind, games) — что прочитано.
+  Составлено моделью по субтитрам: sure=0 и check_note проверяй через read.
 • Служебные (для анализа не нужны): voice_turns, voice_edges, voice_done, names, roster_frames, budget, meta.
 
 ПЕРСОНАЖИ. Нейросети: Гемини, Гемма, Флэш, Клод Опус, Хайку, Фэйбл, ЧатГПТ, Кодекс, Астра, ЯндексГПТ, Алиса, Мистраль,
@@ -226,6 +249,8 @@ SCHEMA_GUIDE = """\
 Списка в базе нет — нет и персонажа; точный список: SELECT name, videos, bubbles FROM characters.
 
 КАК ОТВЕЧАТЬ:
+• роли, победы, список игр, статистика игроков — action=games, сложные срезы — sql по таблицам games*.
+• «найди все случаи», сложный вопрос по смыслу, search ничего не дал — action=scan: он читает весь архив.
 • «кто что сказал / где было / найди момент» — action=search (гибрид смысла и слов), потом read для контекста.
 • «кто говорил такую фразу / кто так себя называл» — ответ «все, кто», а не первый найденный: проверь все совпадения
   sql-запросом по utterances_fts MATCH '"фраза"' (GROUP BY speaker) и назови каждого со ссылкой на момент.
@@ -241,6 +266,11 @@ SCHEMA_GUIDE = """\
   к строке добавится link). Для подсчётов дай ссылку хотя бы на пару характерных моментов и назови период и охват.
 
 ПРИМЕРЫ SQL:
+-- партии, где в один день выставили пятерых и больше
+SELECT d.video_id, d.start, g.n, d.day, d.nominated FROM game_days d JOIN games g USING(game_id) WHERE d.nominated_n >= 5;
+-- напарники по мафии и их победы
+SELECT a.player, b.player, COUNT(*) AS games, SUM(a.won) AS wins FROM game_players a JOIN game_players b ON a.game_id=b.game_id
+ AND a.player < b.player WHERE a.side='мафия' AND b.side='мафия' GROUP BY 1,2 ORDER BY games DESC;
 -- кто из персонажей говорит больше всего (реплики и минуты)
 SELECT speaker, COUNT(*) AS lines, ROUND(SUM(end-start)/60.0,1) AS minutes FROM utterances
  WHERE speaker NOT IN ('Тостер','Письмо доната','Неизвестный') GROUP BY speaker ORDER BY lines DESC LIMIT 15;
@@ -313,6 +343,7 @@ class TosterArchive:
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        attach(conn, self.path)      # games, game_players, … beside the archive tables when the index is built
         return conn
 
     # ---- shared pieces ----
@@ -424,7 +455,7 @@ class TosterArchive:
     # ---- actions ----
     def search(self, query: str, qvec: Optional[list[float]], *, speaker: str = "", video: str = "",
                date_from: str = "", date_to: str = "", order: str = "relevance", limit: int = 6) -> dict[str, Any]:
-        limit = max(1, min(12, int(limit or 6)))
+        limit = max(1, min(SEARCH_POOL, int(limit or 6)))
         with self._lock, closing(self._conn()) as conn:
             # Single read snapshot prevents TOCTOU KeyError while background worker writes new passages
             conn.execute("BEGIN DEFERRED")
@@ -620,6 +651,7 @@ class TosterArchive:
                                                                 -h[0]))[0]
                             at = max(at, best_t - 1.0)
                     item: dict[str, Any] = {
+                        "id": pid,
                         "video_id": str(p["video_id"]),
                         "video": v.get("title", ""),
                         "date": _date_h(str(v.get("upload_date") or "")),
@@ -1214,6 +1246,23 @@ def _safe_int(v: Any, default: int) -> int:
         return default
 
 
+def _queries(args: dict[str, Any]) -> list[str]:
+    """Wordings from `query` and `queries` together: 15.12 four calls in a row passed only `queries`, the search took the
+    empty `query` and answered «ничего не нашлось»."""
+    raw = args.get("queries")
+    more = raw if isinstance(raw, (list, tuple)) else [raw]
+    return list(dict.fromkeys(t for t in (str(x or "").strip() for x in (args.get("query"), *more)) if t))[:8]
+
+
+async def _vectors(ctx: Any, texts: list[str]) -> list[list[float]]:
+    if not texts or ctx.llm is None:
+        return []
+    try:
+        return list(await ctx.llm.embed_texts(texts) or [])
+    except Exception:  # noqa: BLE001 - the words still answer; the caller says that meaning was off
+        return []
+
+
 async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     settings = ctx.settings
     extra_chats = ""
@@ -1230,6 +1279,26 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     action = str(args.get("action") or "search").strip().lower()
     order = str(args.get("order") or "").strip().lower()
     try:
+        if action == "games":
+            from .archive_games import query_games
+            out = await asyncio.to_thread(
+                query_games, arch, player=str(args.get("speaker") or "").strip(), role=str(args.get("role") or ""),
+                winner=str(args.get("winner") or ""), tie=bool(args.get("tie")), nominated_min=_safe_int(args.get("nominated_min"), 0),
+                video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
+                date_to=str(args.get("date_to") or ""), offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 25))
+            return {"ok": not bool(out.get("error")), **out}
+        if action == "scan":
+            from .archive_scan import run as _scan
+            qs = _queries(args)
+            if not qs:
+                return {"ok": False, "error": "scan: в query нужен вопрос полным предложением"}
+            if ctx.llm is None:
+                return {"ok": False, "error": "scan: модель чтения недоступна"}
+            task = qs[0] + (f" (персонаж: {args['speaker']})" if args.get("speaker") else "")
+            out = await _scan(arch, ctx.llm, task, queries=qs[1:], video=str(args.get("video") or ""),
+                              date_from=str(args.get("date_from") or ""), date_to=str(args.get("date_to") or ""),
+                              offset=_safe_int(args.get("offset"), 0), root=str(Path(settings.cache_dir) / "archive_scans"))
+            return {"ok": not bool(out.get("error")), **out}
         if action == "events":
             out = await asyncio.to_thread(arch.events, args.get("queries") or [args.get("query") or ""],
                 video=str(args.get("video") or ""), speaker=str(args.get("speaker") or ""),
@@ -1261,38 +1330,63 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "внутри python_repl вызывай fetch_archive_words(...) + build_sentence_mashup(...) напрямую"}
         if action == "find":
             from .archive_find import find as _find
-            fq = str(args.get("query") or "").strip()[:200]
-            fvec: Optional[list[float]] = None
-            if fq and ctx.llm is not None and bool(args.get("meaning", True)):
-                try:
-                    fv = await ctx.llm.embed_texts([fq])
-                    fvec = fv[0] if fv else None
-                except Exception:  # noqa: BLE001 - meaning is a bonus; the word layer is the answer
-                    fvec = None
-            out = await asyncio.to_thread(
-                _find, arch, fq, fvec, speaker=str(args.get("speaker") or "").strip(),
+            qs = [q[:200] for q in _queries(args)] or [""]
+            fvecs = await _vectors(ctx, qs) if bool(args.get("meaning", True)) else []
+            found = [await asyncio.to_thread(
+                _find, arch, q, fvecs[i] if i < len(fvecs) else None, speaker=str(args.get("speaker") or "").strip(),
                 video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), exact_only=bool(args.get("exact_only", False)),
-                offset=_safe_int(args.get("offset"), 0), show=_safe_int(args.get("limit"), 40),
-                link_fn=_link, clock_fn=_clock, date_fn=_date_h)
-            return {"ok": not bool(out.get("error")), **out}
-        query = str(args.get("query") or "").strip()[:300]
-        qvec: Optional[list[float]] = None
-        sem_note = ""
-        if query and ctx.llm is not None:
-            try:
-                vecs = await ctx.llm.embed_texts([query])
-                qvec = vecs[0] if vecs else None
-            except Exception as e:  # noqa: BLE001
-                sem_note = f"поиск по смыслу недоступен ({type(e).__name__}), искал только по словам"
-            if qvec is None and not sem_note:
-                sem_note = "поиск по смыслу недоступен (эмбеддинги не ответили), искал только по словам"
-        res = await asyncio.to_thread(
-            arch.search, query, qvec, speaker=str(args.get("speaker") or "").strip(),
-            video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
-            date_to=str(args.get("date_to") or ""), order=order or "relevance", limit=_safe_int(args.get("limit"), 6))
-        if sem_note:
-            res["note"] = f"{res['note']}; {sem_note}" if res.get("note") else sem_note
+                offset=_safe_int(args.get("offset"), 0), show=max(5, _safe_int(args.get("limit"), 40) // len(qs)),
+                link_fn=_link, clock_fn=_clock, date_fn=_date_h) for i, q in enumerate(qs)]
+            if len(found) == 1:
+                return {"ok": not bool(found[0].get("error")), **found[0]}
+            return {"ok": any(not f.get("error") for f in found), "by_query": [{"query": q, **f} for q, f in zip(qs, found)]}
+        qs = [q[:300] for q in _queries(args)]
+        who = str(args.get("speaker") or "").strip()
+        if not qs and not who:
+            return {"ok": False, "error": "search: нужен query (или queries), либо хотя бы speaker"}
+        vecs = await _vectors(ctx, qs)
+        show = max(1, min(SEARCH_SHOW, _safe_int(args.get("limit"), 6)))
+        chrono = order in ("oldest", "newest")
+        pool = show if chrono or not qs else SEARCH_POOL
+        parts = [await asyncio.to_thread(
+            arch.search, q, vecs[i] if i < len(vecs) else None, speaker=who, video=str(args.get("video") or ""),
+            date_from=str(args.get("date_from") or ""), date_to=str(args.get("date_to") or ""),
+            order=order or "relevance", limit=pool) for i, q in enumerate(qs or [""])]
+        res = parts[0]
+        if len(parts) > 1:
+            res["applied"]["query"] = qs
+            res["all_words_by_speaker"] = [{"query": q, **x} for q, p in zip(qs, parts) for x in p.get("all_words_by_speaker") or []][:16]
+        rrf: dict[int, float] = {}
+        items: dict[int, dict[str, Any]] = {}
+        for part in parts:
+            for rank, x in enumerate(part["results"]):
+                rrf[x["id"]] = rrf.get(x["id"], 0.0) + 1.0 / (RRF_K + rank)
+                items.setdefault(x["id"], x)
+        if chrono:
+            ranked = sorted(items.values(), key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]), reverse=order == "newest")
+        else:
+            ranked = sorted(items.values(), key=lambda x: -rrf[x["id"]])[:SEARCH_POOL]
+            if qs and ctx.llm is not None and len(ranked) > show:
+                from .archive_games import games_by_video
+                from .archive_scan import rerank
+
+                def _games() -> dict[str, Any]:
+                    with closing(arch._conn()) as conn:
+                        return games_by_video(conn)
+
+                score = await rerank(ctx.llm, "; ".join(qs), ranked, await asyncio.to_thread(_games))
+                if score:
+                    ranked.sort(key=lambda x: -(score.get(x["id"], 0.0) + rrf[x["id"]]))
+                    res["matched_by"] = [*res.get("matched_by", []), "reranked"]
+                    for x in ranked:
+                        x["relevance"] = round(score.get(x["id"], 0.0), 2)
+        res["results"] = [{k: v for k, v in x.items() if k != "id"} for x in ranked[:show]]
+        if res["results"]:
+            res.pop("hint", None)
+        if qs and not vecs:
+            note = "поиск по смыслу недоступен (эмбеддинги не ответили), искал только по словам"
+            res["note"] = f"{res['note']}; {note}" if res.get("note") else note
         return {"ok": True, **res}
     except sqlite3.Error as e:
         return {"ok": False, "error": f"ошибка чтения архива: {type(e).__name__}: {str(e)[:160]}"}

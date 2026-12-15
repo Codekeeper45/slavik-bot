@@ -108,6 +108,8 @@ def _detect_image_safety_refusal(
 CHAT_FALLBACK_BUDGET_SEC = 150.0
 SYSTEMONE_BASE_URL = "https://opencode.ai/inference/go/systemone/v1"
 EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+LONG_READ_BASE_URL = EMBEDDINGS_BASE_URL
+LONG_READ_MODEL = "subq-savant-1.4-free"
 # Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
 _OPENCODE_429_UNTIL: float = 0.0
 
@@ -1067,6 +1069,31 @@ class LLMClient:
                 last_err = e
                 log.warning("Search fallback scorer %s failed: %s", cand, e)
         raise last_err or RuntimeError("Все альтернативные модели поиска (включая основную) отказали")
+
+    async def long_read(self, system: str, body: str, *, effort: str = "low", max_tokens: int = 16000,
+                        session_key: str = "long_read", timeout: float = 600.0) -> str:
+        """One whole long document (a stream of several hours) read by SubQ Savant, 4M tokens of context, free on Go.
+
+        Measured 15.12.2026: one video at a time it finds everything; the whole archive in one request it answers
+        confidently and wrongly, so callers keep one document per call."""
+        t0 = time.monotonic()
+        r = await self._http.post(
+            f"{LONG_READ_BASE_URL}/responses", headers=self._opencode_headers(session_key), timeout=timeout,
+            json={"model": LONG_READ_MODEL, "instructions": system, "input": body, "reasoning": {"effort": effort},
+                  "max_output_tokens": int(max_tokens)})
+        if r.status_code != 200:
+            raise RuntimeError(f"{LONG_READ_MODEL} HTTP {r.status_code}: {r.text[:240]}")
+        data = r.json()
+        use = data.get("usage") or {}
+        self._dispatch_usage(
+            subsystem="long_read", model=f"opencode-go/{LONG_READ_MODEL}", input_tokens=int(use.get("input_tokens") or 0),
+            cached_tokens=int((use.get("input_tokens_details") or {}).get("cached_tokens") or 0),
+            output_tokens=int(use.get("output_tokens") or 0), latency_ms=int((time.monotonic() - t0) * 1000))
+        text = "".join(str(c.get("text") or "") for o in data.get("output") or [] if o.get("type") == "message"
+                       for c in o.get("content") or [])
+        if data.get("status") != "completed" or not text.strip():
+            raise RuntimeError(f"{LONG_READ_MODEL}: ответ не закончен ({data.get('status')})")
+        return text
 
     async def score_chat_chunks(
         self,

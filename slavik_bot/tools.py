@@ -1816,7 +1816,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
         _act_l = str(args.get("action") or "").strip().lower()
-        is_repeatable_interactive = (name == "browser_agent" and _act_l == "status") or name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
+        is_repeatable_interactive = (name == "browser_agent" and _act_l == "status") or (name == "toster_archive" and _act_l == "scan") or name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
         if name == "click_bot_button" and not side_effect_free:
             if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
                 lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."

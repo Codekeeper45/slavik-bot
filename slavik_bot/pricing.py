@@ -20,6 +20,7 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "opencode-go/qwen4-max": {"in": 0.40, "cached_in": 0.10, "out": 1.60},
     "opencode-go/mimo-v2.6-flash": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
     # SystemOne Decision & Embeddings
+    "opencode-go/subq-savant-1.4-free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "opencode-go/gemini-decision-1": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
     "gemini-decision-1": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
     "opencode-go/gpt-6-luna-decision": {"in": 0.10, "cached_in": 0.025, "out": 0.40},

@@ -206,10 +206,15 @@ class SandboxVideoHelpersMixin:
         limit: int = 6,
         offset: int = 0,
         exact_only: bool = False,
-        meaning: bool = False,
+        meaning: bool = True,
+        queries: Optional[list[str]] = None,
+        role: str = "",
+        winner: str = "",
+        tie: bool = False,
+        nominated_min: int = 0,
     ) -> dict[str, Any]:
-        """Query the TosterScript fandom archive (@TosterScriptTwo, 162 videos, 57k speaker-labeled utterances)
-        from python_repl. Returns exact video_id, start_sec, end_sec, link for direct download_media slicing."""
+        """Query the TosterScript fandom archive (@TosterScriptTwo: speaker-labeled lines of every stream, index of games)
+        from python_repl. Actions as in the toster_archive tool, `games` and `scan` included. Returns exact video_id, start_sec, end_sec, link for direct download_media slicing."""
         return self._rpc_invoke(
             "toster_archive_query",
             action=str(action or "search"),
@@ -226,6 +231,11 @@ class SandboxVideoHelpersMixin:
             offset=int(offset or 0),
             exact_only=bool(exact_only),
             meaning=bool(meaning),
+            queries=[str(q) for q in (queries or [])],
+            role=str(role or ""),
+            winner=str(winner or ""),
+            tie=bool(tie),
+            nominated_min=int(nominated_min or 0),
         )
 
     def video_to_meme(
