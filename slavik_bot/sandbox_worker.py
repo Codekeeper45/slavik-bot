@@ -1621,22 +1621,60 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             out.append({"name": fp.stem, "title": first})
         return out
 
-    def read_skill(self, name: str) -> str:
-        """Read a skill playbook from /skills (by stem, filename, or keyword match)."""
+    def read_skill(
+        self,
+        name: Any = "",
+        *,
+        names: Optional[list[str]] = None,
+        include_api_help: Optional[list[str]] = None,
+    ) -> str:
+        """Read one or more skill playbooks from /skills (supports `name='...'`, `names=[...]`, and `include_api_help=[...]`)."""
         if not SKILLS_DIR.is_dir():
             return "Папка /skills не смонтирована."
-        q = (name or "").strip().lower().removesuffix(".md")
-        if not q:
+        req_names: list[str] = []
+        if isinstance(name, (list, tuple, set)):
+            for n_item in name:
+                ns = str(n_item or "").strip()
+                if ns and ns not in req_names:
+                    req_names.append(ns)
+        elif name and str(name).strip():
+            req_names.append(str(name).strip())
+        for n_item in (names or ()):
+            ns = str(n_item or "").strip()
+            if ns and ns not in req_names:
+                req_names.append(ns)
+        help_topics = [str(t or "").strip() for t in (include_api_help or ()) if str(t or "").strip()]
+
+        if not req_names and not help_topics:
             return "\n".join(f"- {s['name']}: {s['title']}" for s in self.list_skills())
-        exact = SKILLS_DIR / f"{q}.md"
-        if exact.is_file():
-            return exact.read_text(encoding="utf-8")
-        for fp in sorted(SKILLS_DIR.glob("*.md")):
-            txt = fp.read_text(encoding="utf-8")
-            if q in fp.stem.lower() or q in txt[:220].lower():
-                return txt
+
+        sections: list[str] = []
+        all_fps = sorted(SKILLS_DIR.glob("*.md"))
         avail = ", ".join(s["name"] for s in self.list_skills())
-        return f"Скилл '{name}' не найден. Доступны: {avail}"
+        for raw_q in req_names[:5]:
+            q = raw_q.strip().lower().removesuffix(".md")
+            exact = SKILLS_DIR / f"{q}.md"
+            if exact.is_file():
+                txt = exact.read_text(encoding="utf-8")
+                sections.append(txt if len(req_names) == 1 and not help_topics else f"═══ SKILL: {exact.stem} ═══\n{txt}")
+                continue
+            found_txt: Optional[tuple[str, str]] = None
+            for fp in all_fps:
+                txt = fp.read_text(encoding="utf-8")
+                if q in fp.stem.lower() or q in txt[:260].lower():
+                    found_txt = (fp.stem, txt)
+                    break
+            if found_txt is not None:
+                sections.append(
+                    found_txt[1]
+                    if len(req_names) == 1 and not help_topics
+                    else f"═══ SKILL: {found_txt[0]} ═══\n{found_txt[1]}"
+                )
+            else:
+                sections.append(f"Скилл '{raw_q}' не найден. Доступны: {avail}")
+        for h_topic in help_topics[:5]:
+            sections.append(f"═══ SANDBOX API: {h_topic} ═══\n{self.help_api(h_topic)}")
+        return "\n\n".join(sections)
 
     # Video & Audio Studio SDK methods live in SandboxVideoHelpersMixin (sandbox_video_helpers.py).
 

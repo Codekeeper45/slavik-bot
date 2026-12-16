@@ -25,8 +25,8 @@ log = logging.getLogger("slavik.llm")
 
 FALLBACK_CHAT_MODELS = (
     "gpt-6.1-terra",
+    "gpt-5.6-terra",
     "gpt-6.2-sol",
-    "gpt-5.6-sol",
     "gpt-6-luna",
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/glm-5.3-flash",
@@ -35,6 +35,7 @@ FALLBACK_CHAT_MODELS = (
 
 FALLBACK_VISION_MODELS = (
     "gpt-6.1-terra",
+    "gpt-5.6-terra",
     "gpt-6-luna",
     "gpt-6.2-sol",
     "opencode-go/deepseek-v4.1-flash",

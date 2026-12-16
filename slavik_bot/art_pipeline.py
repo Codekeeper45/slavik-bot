@@ -2770,7 +2770,7 @@ class ArtPipeline:
                 model=job.model, summary=job.raw_request[:120], error=str(e),
             )
             try:
-                err_txt_u = f"Не вышло с картинкой, сорян ({_user_facing_error(e)})" + (" Лимит за неё вернул." if job.refunded else "")
+                err_txt_u = f"Картинка не сгенерировалась ({_user_facing_error(e)})." + (" Лимит за неё вернул." if job.refunded else "")
                 err_ids = await self.sender.send_burst(
                     client, job.chat_id, err_txt_u,
                     reply_to=reply_to_msg_id, burst_enabled=False, max_burst=1,

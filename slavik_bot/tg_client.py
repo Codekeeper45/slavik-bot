@@ -1424,7 +1424,7 @@ class SlavikUserbot:
             return False
         return True
 
-    _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+    _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\U00020000-\U000dffff\ufffd]")
     _GLUED_LATIN_RE = re.compile(r"[а-яё]{2,}[a-z]{4,}")
     _NON_RU_CYR_RE = re.compile(r"[үөһӊҥ]")
     _INTENTIONAL_SCRIPT_HINT_RE = re.compile(
@@ -4300,6 +4300,7 @@ class SlavikUserbot:
             matches = await search_self_entries(self.db, chat_id, trigger_text)
             existing = {item.get("content") for item in self_lore_hits or ()}
             self_lore_hits = list(self_lore_hits or ()) + [m for m in matches if m["content"] not in existing]
+        model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
             owner_id=self.settings.owner_id,
@@ -4338,6 +4339,7 @@ class SlavikUserbot:
             ),
             search_notebook_block=_search_nb_blk,
             visible_msg_ids={int(m.get("msg_id") or 0) for m in (recent or ()) if m.get("msg_id")},
+            active_model=str(model or ""),
         )
 
         reply_block = ""
@@ -4762,7 +4764,6 @@ class SlavikUserbot:
                        data={"msg_ids": series_ids, "reply_to": reply_anchor})
         base_messages = list(messages)
 
-        model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
         temp = float(persona.get("temperature") or 0.85)
 
@@ -6399,10 +6400,16 @@ class SlavikUserbot:
         # 4. Strip spurious EOS BPE garbage token leaks (CJK/Hangul, rare non-Russian Cyrillic like 'рҭ',
         # Thai/Arabic/Devanagari tails, and known BPE gambling spam tokens like 'slotxo' at end of Russian replies)
         _trig_s = trigger_text or ""
+        # Strip completely unassigned astral Unicode BPE token glitches (Planes 3-13 U+323B0..U+DFFFF & U+FFFD;
+        # emojis live in Plane 1 U+1F000..U+1FFFF and are untouched) and trailing EOS tombstone '∎' (\u220e).
+        if not re.search(r"[\U000323b0-\U000dffff\ufffd]", _trig_s):
+            t = re.sub(r"[\U000323b0-\U000dffff\ufffd]+", "", t).strip()
+        if "\u220e" not in _trig_s and t.endswith("\u220e"):
+            t = re.sub(r"\s*\u220e+$", "", t).strip()
         if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) >= 8:
-            if not re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]", _trig_s):
+            if not re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\U00020000-\U000323af]", _trig_s):
                 t = re.sub(
-                    r"(?:[\s,.:;!?-]+[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af]{2,}[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\s]*)+$",
+                    r"(?:[\s,.:;!?-]+(?:[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af]{2,}|[\U00020000-\U000323af]+)[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\U00020000-\U000323af\s]*)+$",
                     "",
                     t,
                 ).strip()

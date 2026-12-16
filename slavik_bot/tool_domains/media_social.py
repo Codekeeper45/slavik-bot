@@ -230,8 +230,14 @@ class MediaSocialMixin:
                 if row_cur and row_cur.get("reply_to_msg_id"):
                     target_id = int(row_cur["reply_to_msg_id"])
 
-        # Fallback: find latest message by target_user (including 'админ' / anonymous chat admin / linked channel!)
+        # Fallback: find latest message by target_user strictly inside the current forum topic first!
+        other_topic_hit: Optional[tuple[int, int]] = None
         if not target_id and (target_user or "").strip():
+            def _norm_topic(tid_v: Any) -> int:
+                v = int(tid_v or 0)
+                return 0 if v == 1 else v
+
+            eff_topic = _norm_topic(c.delivery_topic)
             tu = target_user.strip()
             tu_low = tu.lower()
             is_admin_req = bool(
@@ -240,7 +246,11 @@ class MediaSocialMixin:
                     tu_low,
                 )
             )
-            recent = await c.db.get_recent_messages(c.chat_id, limit=160)
+            all_recent = await c.db.get_recent_messages(
+                c.chat_id, limit=240, thread_id=(eff_topic if eff_topic > 0 else None)
+            )
+            recent = [m for m in all_recent if _norm_topic(m.get("thread_id")) == eff_topic]
+            other_recent = [m for m in all_recent if _norm_topic(m.get("thread_id")) != eff_topic]
             if is_admin_req:
                 admin_ids: set[int] = set()
                 try:
@@ -251,33 +261,51 @@ class MediaSocialMixin:
                             admin_ids.add(uid_a)
                 except Exception:
                     pass
-                # Prefer non-requester admin / anonymous admin (sender_id <= 0) / channel post in recent DB!
+
+                def _matches_admin_row(row_m: dict[str, Any], *, exclude_requester: bool) -> bool:
+                    if row_m.get("is_bot"):
+                        return False
+                    sid_m = int(row_m.get("sender_id") or 0)
+                    sn_m = str(row_m.get("sender_name") or "").lower()
+                    if sid_m <= 0 or "админ" in sn_m or "канал" in sn_m:
+                        return True
+                    if sid_m in admin_ids and (not exclude_requester or sid_m != c.sender_id):
+                        return True
+                    return False
+
+                # Prefer non-requester admin / anonymous admin (sender_id <= 0) / channel post in current topic!
                 for m_r in reversed(recent):
-                    if m_r.get("is_bot"):
-                        continue
-                    sid_r = int(m_r.get("sender_id") or 0)
-                    sn_low = str(m_r.get("sender_name") or "").lower()
-                    if sid_r <= 0 or "админ" in sn_low or "канал" in sn_low or (sid_r in admin_ids and sid_r != c.sender_id):
+                    if _matches_admin_row(m_r, exclude_requester=True):
                         target_id = int(m_r["msg_id"])
                         break
                 if not target_id and admin_ids:
                     for m_r in reversed(recent):
-                        if not m_r.get("is_bot") and int(m_r.get("sender_id") or 0) in admin_ids:
+                        if _matches_admin_row(m_r, exclude_requester=False):
                             target_id = int(m_r["msg_id"])
                             break
                 if not target_id and c.client:
                     try:
-                        live_rows, _ = await self._fetch_tg_history(period="recent", limit=80, parallel=False)
+                        live_rows, _ = await self._fetch_tg_history(
+                            period="recent",
+                            limit=80,
+                            parallel=False,
+                            topic_ids=([eff_topic] if eff_topic > 0 else None),
+                        )
                         for lr in reversed(live_rows):
-                            if lr.get("is_bot"):
+                            if _norm_topic(lr.get("thread_id")) != eff_topic:
+                                if other_topic_hit is None and _matches_admin_row(lr, exclude_requester=True):
+                                    other_topic_hit = (int(lr["msg_id"]), _norm_topic(lr.get("thread_id")))
                                 continue
-                            sid_l = int(lr.get("sender_id") or 0)
-                            sn_l = str(lr.get("sender_name") or "").lower()
-                            if sid_l <= 0 or "админ" in sn_l or "канал" in sn_l or (sid_l in admin_ids and sid_l != c.sender_id):
+                            if _matches_admin_row(lr, exclude_requester=True):
                                 target_id = int(lr["msg_id"])
                                 break
                     except Exception:
                         pass
+                if not target_id and other_topic_hit is None:
+                    for m_o in reversed(other_recent):
+                        if _matches_admin_row(m_o, exclude_requester=False):
+                            other_topic_hit = (int(m_o["msg_id"]), _norm_topic(m_o.get("thread_id")))
+                            break
             else:
                 for m_r in reversed(recent):
                     if m_r.get("is_bot"):
@@ -286,9 +314,24 @@ class MediaSocialMixin:
                         target_id = int(m_r["msg_id"])
                         break
                 if not target_id:
-                    hits = await self._do_chat_search(sender=tu, limit=5)
-                    if hits:
-                        target_id = int(hits[-1]["msg_id"])
+                    hits = await self._do_chat_search(
+                        sender=tu,
+                        limit=8,
+                        topic_ids=([eff_topic] if eff_topic > 0 else None),
+                    )
+                    for h_r in reversed(hits or []):
+                        if _norm_topic(h_r.get("thread_id")) == eff_topic:
+                            target_id = int(h_r["msg_id"])
+                            break
+                        if other_topic_hit is None:
+                            other_topic_hit = (int(h_r["msg_id"]), _norm_topic(h_r.get("thread_id")))
+                if not target_id and other_topic_hit is None:
+                    for m_o in reversed(other_recent):
+                        if not m_o.get("is_bot") and name_match_score(
+                            tu, m_o.get("sender_name") or "", m_o.get("sender_username") or ""
+                        ) >= 0.72:
+                            other_topic_hit = (int(m_o["msg_id"]), _norm_topic(m_o.get("thread_id")))
+                            break
 
         # Hard guard: NEVER reply to Slavik's OWN message!
         if target_id and await _is_bot_msg(target_id):
@@ -344,9 +387,20 @@ class MediaSocialMixin:
                 }
 
         if not target_id:
+            if other_topic_hit is not None:
+                o_mid, o_tid = other_topic_hit
+                return {
+                    "ok": False,
+                    "error": (
+                        f"В текущем разделе чата нет недавних сообщений от «{target_user}» "
+                        f"(последнее найдено в другой теме #{o_tid or 1}: #{o_mid}). "
+                        f"Не прыгай молча в чужой топик: ответь в текущем разделе обычным текстом, "
+                        f"либо явно передай message_id={o_mid} / переключи раздел через delivery_target, если просили написать именно туда."
+                    ),
+                }
             return {
                 "ok": False,
-                "error": "Не удалось определить целевой #msg_id для реплая. Найди нужное сообщение через chat_read_history или chat_search (или передай target_user='админ').",
+                "error": "Не удалось определить целевой #msg_id для реплая в текущем разделе. Найди нужное сообщение через chat_read_history или chat_search (или передай target_user='админ').",
             }
 
         # Hard guard: NEVER use reply_to_message just to answer the current trigger message (final_answer already replies to it!)
