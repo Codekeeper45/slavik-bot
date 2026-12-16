@@ -43,11 +43,25 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-3-pro-image-preview": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
     "gemini-2.5-flash-image": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
     "gpt-image-1": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
+    # OpenCode Go native multimodal video+image+PDF understanding (Muse Ember 1.1, successor to muse-spark-1.3-contributor)
+    "opencode-go/muse-ember-1.1": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
+    "opencode-go/muse-spark-1.3-contributor": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     # OpenRouter native multimodal video+audio+OCR understanding (Meta Muse Ember 1.1)
     "openrouter/meta/muse-ember-1.1:free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "meta/muse-ember-1.1:free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
+    "openrouter/meta/muse-ember-1.1": {"in": 0.07, "cached_in": 0.002, "out": 0.35},
+    "meta/muse-ember-1.1": {"in": 0.07, "cached_in": 0.002, "out": 0.35},
     "openrouter/meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
     "meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
+    # OpenRouter Google Lyria music generation & editing (flat per-song/edit request pricing)
+    "openrouter/google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.10},
+    "google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.10},
+    "openrouter/google/lyria-3.5": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.08},
+    "google/lyria-3.5": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.08},
+    "openrouter/google/lyria-3-pro-preview": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.08},
+    "google/lyria-3-pro-preview": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.08},
+    "openrouter/google/lyria-3-clip-preview": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.04},
+    "google/lyria-3-clip-preview": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.04},
     # OpenRouter ScaleDown Classify-1 (uncensored Decisions API for NSFW chats & censorship fallback)
     "openrouter/scaledown/classify-1": {"in": 0.04, "cached_in": 0.04, "out": 0.0},
     "scaledown/classify-1": {"in": 0.04, "cached_in": 0.04, "out": 0.0},
@@ -86,7 +100,7 @@ def merge_pricing_config(raw_override: Optional[str | dict[str, Any]] = None) ->
                 if not isinstance(mv, dict):
                     continue
                 clean_entry: dict[str, float] = {}
-                for fk in ("in", "cached_in", "out", "per_image"):
+                for fk in ("in", "cached_in", "out", "per_image", "per_request"):
                     if fk in mv and mv[fk] is not None:
                         try:
                             clean_entry[fk] = max(0.0, float(mv[fk]))
@@ -163,6 +177,7 @@ def estimate_usage_cost(
         + (cat / 1_000_000.0) * float(rate.get("cached_in", rate.get("in", 0.30) * 0.25))
         + (out_tot / 1_000_000.0) * float(rate.get("out", 1.20))
         + img_n * float(rate.get("per_image", 0.035))
+        + float(rate.get("per_request", 0.0))
     )
     cost_usd = round(cost_usd, 6)
     cost_rub = round(cost_usd * usd_to_rub, 4)

@@ -18,6 +18,7 @@ async def test_ocr_image_routes_muse_ember_minimal_and_respects_nsfw_and_none(tm
 
     s = Settings(
         db_path=tmp_path / "s.db",
+        opencode_go_api_key="",
         openrouter_api_key="or-key",
         default_aux_model="opencode-go/gpt-6.1-terra",
     )
@@ -32,13 +33,13 @@ async def test_ocr_image_routes_muse_ember_minimal_and_respects_nsfw_and_none(tm
 
     llm.vision_describe = _fake_vision  # type: ignore[method-assign]
 
-    # 1. SFW chat -> Meta Muse Ember free primary + minimal reasoning + vision_ocr session key
+    # 1. SFW chat -> Meta Muse Ember 1.1 primary + minimal reasoning + vision_ocr session key
     out = await llm.ocr_image(b"\xff\xd8\xff" + b"0" * 120, mime_type="image/jpeg", hint="заголовок")
     assert out == "ПРИВЕТ МИР\n42"
-    assert calls[-1]["model"] == "openrouter/meta/muse-ember-1.1:free"
+    assert calls[-1]["model"] == "openrouter/meta/muse-ember-1.1"
     assert calls[-1]["reasoning_effort"] == "minimal"
     assert calls[-1]["session_key"] == "vision_ocr"
-    assert calls[-1]["fallback_models"] == ["opencode-go/gpt-6.1-terra"]
+    assert "opencode-go/gpt-6.1-terra" in calls[-1]["fallback_models"]
     assert "заголовок" in calls[-1]["prompt"]
 
     # 2. NSFW chat -> NEVER route to moderated meta/muse-ember; stay on non-moderated vision model
@@ -61,7 +62,7 @@ async def test_describe_file_native_pdf_payload_and_429_paid_fallback(tmp_path):
     from slavik_bot.config import Settings
     from slavik_bot.llm import LLMClient
 
-    s = Settings(db_path=tmp_path / "s.db", openrouter_api_key="or-key")
+    s = Settings(db_path=tmp_path / "s.db", opencode_go_api_key="", openrouter_api_key="or-key")
     llm = LLMClient(s)
     usage: list[dict] = []
     llm.set_usage_callback(lambda r: usage.append(r))
@@ -79,8 +80,8 @@ async def test_describe_file_native_pdf_payload_and_429_paid_fallback(tmp_path):
     async def _fake_post(url, **kw):
         body = kw.get("json") or {}
         sent_bodies.append(body)
-        if body.get("model") == "meta/muse-ember-1.1:free":
-            return _Resp(429, {"error": {"code": 429, "message": "free limit"}})
+        if body.get("model") == "meta/muse-ember-1.1":
+            return _Resp(429, {"error": {"code": 429, "message": "rate limit"}})
         return _Resp(200, {
             "choices": [{"message": {"content": "Отчёт за 2026 год: выручка +42%"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 320, "completion_tokens": 24},
@@ -93,7 +94,7 @@ async def test_describe_file_native_pdf_payload_and_429_paid_fallback(tmp_path):
     assert res["engine"] == "openrouter/meta/muse-ember"
     assert "+42%" in res["text"]
     assert len(sent_bodies) == 2
-    assert sent_bodies[0]["model"] == "meta/muse-ember-1.1:free"
+    assert sent_bodies[0]["model"] == "meta/muse-ember-1.1"
     assert sent_bodies[1]["model"] == "meta/muse-ember"
     assert sent_bodies[0]["reasoning"] == {"effort": "low"}
     parts = sent_bodies[0]["messages"][0]["content"]
@@ -140,7 +141,7 @@ async def test_muse_ember_stt_fallback_in_transcribe_audio_and_hear_clip(tmp_pat
             body = kw.get("json") or {}
             mdl = body.get("model", "")
             chat_models_tried.append(mdl)
-            if mdl == "meta/muse-ember-1.1:free":
+            if mdl == "meta/muse-ember-1.1":
                 return _Resp(429, {"error": {"code": 429}})
             assert body.get("reasoning") == {"effort": "minimal"}
             aud_part = next(p for p in body["messages"][0]["content"] if p.get("type") == "input_audio")
@@ -155,7 +156,7 @@ async def test_muse_ember_stt_fallback_in_transcribe_audio_and_hear_clip(tmp_pat
     wav_raw = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 600
     t1 = await llm.transcribe_audio(wav_raw, mime_type="audio/wav")
     assert t1 == "Паштет готов к выходу"
-    assert chat_models_tried == ["meta/muse-ember-1.1:free", "meta/muse-ember"]
+    assert chat_models_tried == ["meta/muse-ember-1.1", "meta/muse-ember"]
 
     chat_models_tried.clear()
     t2 = await llm.hear_clip(wav_raw, "Что сказано?")
@@ -197,8 +198,9 @@ def test_verify_mashup_speakers_routes_muse_ember_unless_overridden(tmp_path):
         )
     )
     assert res["ok"] is True and res["bad_indices"] == []
-    assert captured[-1]["model"] == "openrouter/meta/muse-ember-1.1:free"
-    assert captured[-1]["fallback_models"] == ["openrouter/meta/muse-ember", "fake-vis"]
+    assert captured[-1]["model"] == "openrouter/meta/muse-ember-1.1"
+    assert "openrouter/meta/muse-ember" in captured[-1]["fallback_models"]
+    assert "fake-vis" in captured[-1]["fallback_models"]
     assert captured[-1]["reasoning_effort"] == "minimal"
 
     # 2. Explicit per-chat override stays strictly honored

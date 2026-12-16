@@ -351,7 +351,7 @@ def test_muse_ember_video_describe_fused_audio_and_429_paid_fallback():
                 "usage": {"prompt_tokens": 1800, "completion_tokens": 40},
             })
 
-    st = Settings(openrouter_api_key="or-key", default_video_model="openrouter/meta/muse-ember-1.1:free")
+    st = Settings(opencode_go_api_key="", openrouter_api_key="or-key", default_video_model="openrouter/meta/muse-ember-1.1:free")
     client = LLMClient.__new__(LLMClient)
     client.settings = st
     client._http = _FakeHTTP()
@@ -365,8 +365,8 @@ def test_muse_ember_video_describe_fused_audio_and_429_paid_fallback():
 
     out = asyncio.run(client.video_describe(b"x" * 1024, include_audio=False))
     assert out["ok"] is True
-    assert out["engine"] == "openrouter/meta/muse-ember"
-    assert [p["model"] for p in seen_payloads] == ["meta/muse-ember-1.1:free", "meta/muse-ember"]
+    assert out["engine"] == "openrouter/meta/muse-ember-1.1"
+    assert [p["model"] for p in seen_payloads] == ["meta/muse-ember-1.1:free", "meta/muse-ember-1.1"]
     assert all(p.get("reasoning") == {"effort": "low"} for p in seen_payloads)
     assert all(p.get("max_tokens") == 8192 for p in seen_payloads)
 

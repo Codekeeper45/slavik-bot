@@ -655,9 +655,10 @@ async def sync_all_account_stickers_and_gifs(
             await db.get_setting("vision_model", "")
             or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
         )
-        use_ember = bool(getattr(settings, "openrouter_api_key", ""))
-        vis_mdl = "openrouter/meta/muse-ember-1.1:free" if use_ember else base_vis_mdl
-        vis_fb = ["openrouter/meta/muse-ember", base_vis_mdl] if use_ember else None
+        from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model
+        pref_muse = preferred_muse_vision_model(settings)
+        vis_mdl = pref_muse or base_vis_mdl
+        vis_fb = preferred_muse_vision_fallbacks(settings, base_vis_mdl) if pref_muse else None
         all_st_rows = await db.list_stickers(approved_only=True)
         blind_st = [r for r in all_st_rows if is_blind_sticker_desc(r) and int(r["doc_id"]) in doc_objects]
         batches_budget = int(max_vision_batches) if int(max_vision_batches) > 0 else 10_000

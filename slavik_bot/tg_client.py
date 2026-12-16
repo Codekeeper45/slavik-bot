@@ -237,9 +237,11 @@ class SlavikUserbot:
         self.skills_forge = SkillsForge(db, Path(__file__).resolve().parent.parent / "skills", llm=llm)
         self.sticker_pack = SlavikStickerPackManager(db)
         from .stream_moments import StreamMoments
+        from .music_studio import MusicStudio
         from .tool_domains.browser_agent import BrowserAgentManager
 
         self.stream_moments = StreamMoments(settings, db, llm)
+        self.music = MusicStudio(settings, db, llm)
         self.browser_agent = BrowserAgentManager(self)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
         self.art = ArtPipeline(
@@ -1593,18 +1595,18 @@ class SlavikUserbot:
                 gdesc = (existing_desc or "").strip()
                 allow_nsfw_g = bool(chat.get("allow_nsfw", 0))
                 if not gdesc or len(gdesc) < 12:
-                    from .llm import resolve_vision_model
+                    from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model, resolve_vision_model
                     vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
-                    use_muse_g = (not allow_nsfw_g) and (not chat.get("vision_model_override")) and bool(self.settings.openrouter_api_key)
+                    pref_muse_g = "" if (allow_nsfw_g or chat.get("vision_model_override")) else preferred_muse_vision_model(self.settings)
                     try:
                         gdesc = (
                             await self.llm.vision_describe(
                                 raw, mime_type=mime or "image/jpeg",
                                 prompt="Кратко (8-14 слов на русском) опиши эту GIF-анимацию: кто/что, эмоция, текст на картинке и для какой реакции в чате подходит.",
-                                model=("openrouter/meta/muse-ember-1.1:free" if use_muse_g else vis_mdl),
-                                fallback_models=(["openrouter/meta/muse-ember", vis_mdl] if use_muse_g else None),
+                                model=(pref_muse_g or vis_mdl),
+                                fallback_models=(preferred_muse_vision_fallbacks(self.settings, vis_mdl) if pref_muse_g else None),
                                 allow_nsfw=allow_nsfw_g,
-                                reasoning_effort=("minimal" if use_muse_g else "none"),
+                                reasoning_effort=("minimal" if pref_muse_g else "none"),
                             ) or ""
                         ).strip()
                     except Exception:
@@ -1700,9 +1702,9 @@ class SlavikUserbot:
             desc = (existing_desc or "").strip()
             allow_nsfw = bool(chat.get("allow_nsfw", 0))
             if not desc or len(desc) < 12:
-                from .llm import resolve_vision_model
+                from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model, resolve_vision_model
                 vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
-                use_muse_ag = (not allow_nsfw) and (not chat.get("vision_model_override")) and bool(self.settings.openrouter_api_key)
+                pref_muse_ag = "" if (allow_nsfw or chat.get("vision_model_override")) else preferred_muse_vision_model(self.settings)
                 v_prompt = (
                     "Кратко (1-2 предложения на русском) опиши стиль, персонажа, эмоции и текст этого стикера для базы референсов чата."
                     if is_sticker else
@@ -1714,10 +1716,10 @@ class SlavikUserbot:
                             comp_bytes,
                             mime_type=comp_mime,
                             prompt=v_prompt,
-                            model=("openrouter/meta/muse-ember-1.1:free" if use_muse_ag else vis_mdl),
-                            fallback_models=(["openrouter/meta/muse-ember", vis_mdl] if use_muse_ag else None),
+                            model=(pref_muse_ag or vis_mdl),
+                            fallback_models=(preferred_muse_vision_fallbacks(self.settings, vis_mdl) if pref_muse_ag else None),
                             allow_nsfw=allow_nsfw,
-                            reasoning_effort=("minimal" if use_muse_ag else "none"),
+                            reasoning_effort=("minimal" if pref_muse_ag else "none"),
                         ) or ""
                     ).strip()
                 except Exception:
@@ -4067,7 +4069,7 @@ class SlavikUserbot:
             except Exception:
                 return await self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text)
 
-        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
+        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_music_tracks, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
             _search_community_lore(),
             self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
             self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(),
@@ -4076,6 +4078,7 @@ class SlavikUserbot:
             (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)),
             self.db.list_turn_traces(limit=25, chat_id=chat_id),
             self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(),
+            self.db.list_recent_music_tracks(chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(),
             self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(),
             self.enrichment.fetch_turn_enrichment(
                 client=self.client,
@@ -4325,6 +4328,7 @@ class SlavikUserbot:
             sandbox_status=sbx_status,
             self_profile=self_prof,
             recent_art_generations=recent_art_gens,
+            recent_music_tracks=recent_music_tracks,
             recent_reactions=recent_react_rows,
             matched_stickers=matched_stickers,
             matched_gifs=matched_gifs,
@@ -4858,6 +4862,7 @@ class SlavikUserbot:
             skills_forge=self.skills_forge,
             sticker_pack=self.sticker_pack,
             stream_moments=getattr(self, "stream_moments", None),
+            music=getattr(self, "music", None),
             browser_agent=getattr(self, "browser_agent", None),
             owner_alert_fn=self._send_owner_alert,
             on_write_forbidden=lambda exc: self._handle_chat_access_error(chat_id, str(chat.get("title") or chat_id), exc),
@@ -4929,6 +4934,9 @@ class SlavikUserbot:
         _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")
         if _ta.offered(self.settings, chat_id, extra_chats=_ta_extra_turn):
             turn_tools = list(turn_tools) + [_ta.TOOL_SCHEMA]
+        from . import music_studio as _ms
+        if _ms.offered(self.settings, chat):
+            turn_tools = list(turn_tools) + [_ms.TOOL_SCHEMA]
         # Stable group-chat capability: include click_bot_button consistently in all group chats so
         # turn_tools NEVER flips mid-conversation (preserves 100% KV-cache prefix while keeping TOOL_SCHEMAS == 54!)
         from . import bot_buttons as _bb

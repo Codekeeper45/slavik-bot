@@ -576,6 +576,29 @@ CREATE TABLE IF NOT EXISTS art_generations (
 );
 CREATE INDEX IF NOT EXISTS idx_art_generations_chat_ts ON art_generations(chat_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS music_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    parent_track_id INTEGER NOT NULL DEFAULT 0,
+    turn_number INTEGER NOT NULL DEFAULT 1,
+    model TEXT NOT NULL DEFAULT 'openrouter/google/lyria-4',
+    mode TEXT NOT NULL DEFAULT 'generate',
+    title TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    song_plan TEXT NOT NULL DEFAULT '',
+    audio_path TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT 'audio/mpeg',
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    ref_summary TEXT NOT NULL DEFAULT '',
+    messages_json TEXT NOT NULL DEFAULT '[]',
+    cost_usd REAL NOT NULL DEFAULT 0.1,
+    created_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_music_tracks_chat_ts ON music_tracks(chat_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_music_tracks_chat_msg ON music_tracks(chat_id, msg_id);
+
 CREATE TABLE IF NOT EXISTS message_reactions (
     chat_id INTEGER NOT NULL,
     msg_id INTEGER NOT NULL,
@@ -755,6 +778,11 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("stickers", "likes_count", "INTEGER NOT NULL DEFAULT 0"),
     # v15.2: the art director's plan (what the person wanted, the idea, the chosen style, the person's own words)
     ("art_generations", "plan_json", "TEXT NOT NULL DEFAULT '{}'"),
+    # v29.5: Lyria 4 music studio chat controls & quotas
+    ("chats", "allow_music", "INTEGER NOT NULL DEFAULT 1"),
+    ("chats", "daily_music_limit", "INTEGER NOT NULL DEFAULT 3"),
+    ("chats", "user_daily_music_limit", "INTEGER NOT NULL DEFAULT 1"),
+    ("chats", "music_model_override", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -1016,9 +1044,10 @@ class Database:
             "dynamic_active_users_threshold", "dynamic_chat_budget_pct",
             "model_override", "aux_model_override", "vision_model_override",
             "audio_model_override", "supervisor_model_override",
-            "image_model_override", "voice_override",
+            "image_model_override", "music_model_override", "voice_override",
             "style_coach_model_override", "style_coach_intensity_override",
-            "persona_id", "persona_facets", "allow_art", "allow_voice", "allow_stickers",
+            "persona_id", "persona_facets", "allow_art", "allow_voice", "allow_music", "allow_stickers",
+            "daily_music_limit", "user_daily_music_limit",
             "allow_user_save_stickers", "allow_reactions", "allow_spontaneous",
             "allow_nsfw", "spontaneous_chance", "cross_chat_visible",
             "active_hours", "custom_note",
@@ -5136,6 +5165,111 @@ class Database:
         rows = [self._hydrate_art_gen(r) for r in await cur.fetchall()]
         rows.reverse()
         return rows
+
+    # ---- v29.5: Google Lyria 4 Music Studio Tracks & Multi-Turn Chains ----
+    @staticmethod
+    def _hydrate_music_track(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            msgs = json.loads(d.get("messages_json") or "[]")
+            d["messages"] = msgs if isinstance(msgs, list) else []
+        except Exception:
+            d["messages"] = []
+        return d
+
+    async def save_music_track(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int = 0,
+        user_id: int = 0,
+        parent_track_id: int = 0,
+        turn_number: int = 1,
+        model: str = "openrouter/google/lyria-4",
+        mode: str = "generate",
+        title: str = "",
+        prompt: str = "",
+        song_plan: str = "",
+        audio_path: str = "",
+        mime_type: str = "audio/mpeg",
+        duration_sec: float = 0.0,
+        ref_summary: str = "",
+        messages: Optional[Sequence[dict[str, Any]]] = None,
+        cost_usd: float = 0.1,
+    ) -> int:
+        msgs_json = json.dumps(list(messages or ()), ensure_ascii=False, default=str)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """INSERT INTO music_tracks
+                   (chat_id, msg_id, user_id, parent_track_id, turn_number, model, mode,
+                    title, prompt, song_plan, audio_path, mime_type, duration_sec,
+                    ref_summary, messages_json, cost_usd, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    int(chat_id),
+                    int(msg_id or 0),
+                    int(user_id or 0),
+                    int(parent_track_id or 0),
+                    max(1, int(turn_number or 1)),
+                    str(model or "openrouter/google/lyria-4")[:80],
+                    str(mode or "generate")[:48],
+                    str(title or "")[:140],
+                    str(prompt or "")[:1600],
+                    str(song_plan or "")[:8000],
+                    str(audio_path or "")[:500],
+                    str(mime_type or "audio/mpeg")[:48],
+                    round(float(duration_sec or 0.0), 2),
+                    str(ref_summary or "")[:240],
+                    msgs_json,
+                    round(float(cost_usd or 0.0), 6),
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def get_music_track(
+        self, chat_id: int, *, track_id: int = 0, msg_id: int = 0
+    ) -> Optional[dict[str, Any]]:
+        if track_id and int(track_id) > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM music_tracks WHERE chat_id = ? AND id = ?",
+                (int(chat_id), int(track_id)),
+            )
+        elif msg_id and int(msg_id) > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM music_tracks WHERE chat_id = ? AND msg_id = ? ORDER BY id DESC LIMIT 1",
+                (int(chat_id), int(msg_id)),
+            )
+        else:
+            return None
+        row = await cur.fetchone()
+        return self._hydrate_music_track(row) if row else None
+
+    async def list_recent_music_tracks(self, chat_id: int, limit: int = 6) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM music_tracks WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (int(chat_id), max(1, min(30, int(limit or 6)))),
+        )
+        rows = [self._hydrate_music_track(r) for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
+
+    async def count_music_tracks_since(
+        self, chat_id: int, since_ts: float, *, user_id: int = 0
+    ) -> int:
+        if user_id and int(user_id) > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT COUNT(*) FROM music_tracks WHERE chat_id = ? AND user_id = ? AND created_at >= ?",
+                (int(chat_id), int(user_id), float(since_ts)),
+            )
+        else:
+            cur = await self.ro_conn.execute(
+                "SELECT COUNT(*) FROM music_tracks WHERE chat_id = ? AND created_at >= ?",
+                (int(chat_id), float(since_ts)),
+            )
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
 
     async def attach_art_originals(self, chat_id: int, gens: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Trace each generated picture back to the sources that were not drawn by Slavik himself.

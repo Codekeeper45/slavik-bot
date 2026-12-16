@@ -88,8 +88,8 @@ class VideoInspectMixin:
             return f"Не удалось прочитать байты видео ({source_label})."
 
         vid_mdl = (
-            await self.ctx.db.get_setting("video_model", getattr(self.ctx.settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free"))
-            if self.ctx.db else getattr(self.ctx.settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free")
+            await self.ctx.db.get_setting("video_model", getattr(self.ctx.settings, "default_video_model", "opencode-go/muse-ember-1.1"))
+            if self.ctx.db else getattr(self.ctx.settings, "default_video_model", "opencode-go/muse-ember-1.1")
         )
         vis_mdl = self.ctx.chat.get("vision_model_override") or (
             await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)

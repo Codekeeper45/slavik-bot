@@ -701,6 +701,7 @@
           </div>
 
           <div class="ax-grid-3" style="margin-top:14px">
+            <div class="ax-field"><label class="ax-label" for="setMusicModel">Генератор песен (Lyria 4)</label><select id="setMusicModel" class="ax-select"></select></div>
             <div class="ax-field"><label class="ax-label" for="setVideoDirectorModel">Видео-режиссёр (субагент)</label><select id="setVideoDirectorModel" class="ax-select"></select></div>
             <div class="ax-field">
               <label class="ax-label" for="setVideoDirectorEffort">Уровень рассуждений видео-режиссёра</label>
@@ -711,6 +712,9 @@
                 <option value="high">high (глубокий)</option>
               </select>
             </div>
+          </div>
+
+          <div class="ax-grid-3" style="margin-top:14px">
             <div class="num-row" style="align-self:end">
               <label class="num-row-lbl" for="setHistoryKeepDays">Хранить историю чата<span class="num-row-hint">дней в локальном кэше (1..60)</span></label>
               <span class="num-sq">
@@ -1392,7 +1396,12 @@ function syncNumFromRange(rngId, numId, chatId) {
 // ---- Categorized Model & Voice Dropdown Builders ----
 const IMAGE_MODEL_RE = /(?:image|imagine-image|flux|imagen|dall-e|seedream|gpt-image)/i;
 const NON_CHAT_MODEL_RE = /(?:image|imagine-video|\btts\b|-tts|auto-review|decision)/i;
-const VISION_MODEL_RE = /(?:gemini|gpt-4o|gpt-5|gpt-6|o3|o4|claude|qwen|grok|kimi|glm-5|deepseek-v4|muse-ember|vision|vl\b)/i;
+const VISION_MODEL_RE = /(?:gemini|gpt-4o|gpt-5|gpt-6|o3|o4|claude|qwen|grok|kimi|glm-5|deepseek-v4|muse-ember|muse-spark|vision|vl\b)/i;
+const MUSIC_MODELS = [
+  'openrouter/google/lyria-4',
+  'openrouter/google/lyria-3.5',
+  'openrouter/google/lyria-3-clip-preview',
+];
 const CHAT_HOURS_PRESETS = [
   { v: '', lbl: 'Круглосуточно' },
   { v: '09:00-23:00', lbl: '09:00–23:00 (день/вечер)' },
@@ -1458,6 +1467,8 @@ function modelOptionsHtml(cur = '', { kind = 'chat', emptyLabel = '' } = {}) {
   if (kind === 'image') {
     const imgs = MODELS.filter(m => IMAGE_MODEL_RE.test(m));
     pushGroup('Генераторы изображений', imgs);
+  } else if (kind === 'music') {
+    pushGroup('Музыкальная студия (OpenRouter Lyria)', MUSIC_MODELS);
   } else if (kind === 'vision') {
     const chatAll = MODELS.filter(m => !NON_CHAT_MODEL_RE.test(m));
     const visPref = chatAll.filter(m => VISION_MODEL_RE.test(m));
@@ -2045,7 +2056,9 @@ async function loadAll(notify = false) {
   const visEl = document.getElementById('setVisionModel');
   if (visEl) visEl.innerHTML = modelOptionsHtml(cfg.vision_model || '', { kind: 'vision', emptyLabel: '(по умолчанию / aux)' });
   const vidEl = document.getElementById('setVideoModel');
-  if (vidEl) vidEl.innerHTML = modelOptionsHtml(cfg.video_model || st.default_video_model || 'openrouter/meta/muse-ember-1.1:free', { kind: 'vision' });
+  if (vidEl) vidEl.innerHTML = modelOptionsHtml(cfg.video_model || st.default_video_model || 'opencode-go/muse-ember-1.1', { kind: 'vision' });
+  const musEl = document.getElementById('setMusicModel');
+  if (musEl) musEl.innerHTML = modelOptionsHtml(cfg.music_model || st.default_music_model || 'openrouter/google/lyria-4', { kind: 'music' });
   const baEl = document.getElementById('setBrowserAgentModel');
   if (baEl) baEl.innerHTML = modelOptionsHtml(cfg.browser_agent_model || st.default_browser_agent_model || 'opencode-go/deepseek-v4.1-flash', { kind: 'chat' });
   const drmEl = document.getElementById('setDreamModel');
@@ -2334,6 +2347,8 @@ function renderChats() {
               ${numRowHtml(`cda_${cid}`, 'Артов чата', c.daily_art_limit ?? 10, { min: 0, max: 1000, step: 1 })}
               ${numRowHtml(`cudm_${cid}`, 'Юзер / день', c.user_daily_msg_limit ?? 10, { min: 0, max: 1000, step: 1 })}
               ${numRowHtml(`cuda_${cid}`, 'Артов юзера', c.user_daily_art_limit ?? 2, { min: 0, max: 200, step: 1 })}
+              ${numRowHtml(`cdmus_${cid}`, 'Песен чата', c.daily_music_limit ?? 3, { min: 0, max: 200, step: 1 })}
+              ${numRowHtml(`cudmus_${cid}`, 'Песен юзера', c.user_daily_music_limit ?? 1, { min: 0, max: 50, step: 1 })}
               <div class="chat-inline-field">
                 <label for="cmbo_${cid}">Пузырей макс.</label>
                 <select id="cmbo_${cid}" class="ax-select sm">${burstOptionsHtml(c.max_burst_override ?? 0)}</select>
@@ -2411,6 +2426,7 @@ function renderChats() {
           <div class="chat-switch-grid">
             <label class="sw-row"><span>Генерация артов</span><input type="checkbox" role="switch" class="ax-switch" id="cart_${cid}" ${c.allow_art ? 'checked' : ''}></label>
             <label class="sw-row"><span>Голосовые</span><input type="checkbox" role="switch" class="ax-switch" id="cvoc_${cid}" ${c.allow_voice ? 'checked' : ''}></label>
+            <label class="sw-row"><span>Песни (Lyria 4)</span><input type="checkbox" role="switch" class="ax-switch" id="cmus_${cid}" ${c.allow_music !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>Стикеры</span><input type="checkbox" role="switch" class="ax-switch" id="cstk_${cid}" ${c.allow_stickers ? 'checked' : ''}></label>
             <label class="sw-row"><span>Реакции (эмодзи)</span><input type="checkbox" role="switch" class="ax-switch" id="creact_${cid}" ${c.allow_reactions !== 0 ? 'checked' : ''}></label>
             <label class="sw-row"><span>Юзеры сохр. стикеры</span><input type="checkbox" role="switch" class="ax-switch" id="csav_${cid}" ${c.allow_user_save_stickers ? 'checked' : ''}></label>
@@ -2772,6 +2788,8 @@ async function saveChat(id) {
         daily_art_limit: +document.getElementById('cda_' + id).value,
         user_daily_msg_limit: +document.getElementById('cudm_' + id).value,
         user_daily_art_limit: +document.getElementById('cuda_' + id).value,
+        daily_music_limit: +(document.getElementById('cdmus_' + id)?.value ?? 3),
+        user_daily_music_limit: +(document.getElementById('cudmus_' + id)?.value ?? 1),
         max_burst_override: +document.getElementById('cmbo_' + id).value,
         art_cooldown_sec: +document.getElementById('cacd_' + id).value,
         dynamic_active_users_threshold: +document.getElementById('cdthr_' + id).value,
@@ -2802,6 +2820,7 @@ async function saveChat(id) {
         dynamic_limits_enabled: document.getElementById('cdyn_' + id).checked ? 1 : 0,
         allow_art: document.getElementById('cart_' + id).checked ? 1 : 0,
         allow_voice: document.getElementById('cvoc_' + id).checked ? 1 : 0,
+        allow_music: document.getElementById('cmus_' + id)?.checked ? 1 : 0,
         allow_stickers: document.getElementById('cstk_' + id).checked ? 1 : 0,
         allow_reactions: document.getElementById('creact_' + id).checked ? 1 : 0,
         allow_user_save_stickers: document.getElementById('csav_' + id).checked ? 1 : 0,
@@ -2941,6 +2960,7 @@ async function saveSettings() {
           video_director_model: document.getElementById('setVideoDirectorModel')?.value || 'gpt-6.2-sol',
           video_director_effort: document.getElementById('setVideoDirectorEffort')?.value || 'medium',
           image_model: document.getElementById('setImgModel').value,
+          music_model: document.getElementById('setMusicModel')?.value || 'openrouter/google/lyria-4',
           history_keep_days: String(document.getElementById('setHistoryKeepDays')?.value || '7'),
           reasoning_effort: document.getElementById('setEffort').value,
           tts_provider: ttsProv,

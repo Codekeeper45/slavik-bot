@@ -91,6 +91,7 @@ class ToolContext:
     skills_forge: Any = None
     sticker_pack: Any = None
     stream_moments: Any = None
+    music: Any = None
     thread_id: int = 0
     reply_to_id: Optional[int] = None
     trigger_text: str = ""
@@ -1137,7 +1138,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             ch = await c.db.get_chat(c.chat_id) or {}
             glob = {
                 k: await c.db.get_setting(k, "")
-                for k in ("chat_model", "aux_model", "image_model", "reasoning_effort", "visual_qa_enabled", "web_refs_enabled", "trigger_aliases")
+                for k in ("chat_model", "aux_model", "image_model", "music_model", "video_model", "reasoning_effort", "visual_qa_enabled", "web_refs_enabled", "trigger_aliases")
             }
             ign = await c.db.list_ignored_users()
             return {"ok": True, "chat": ch, "global": glob, "ignored": ign}
@@ -1145,9 +1146,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if act == "update_chat":
             allowed_chat = {
                 "enabled", "allow_spontaneous", "human_typos", "allow_deletion_react",
-                "allow_proactive", "dream_enabled", "afterthought_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice",
+                "allow_proactive", "dream_enabled", "afterthought_enabled", "allow_sandbox", "sandbox_owner_only", "allow_art", "allow_voice", "allow_music",
                 "allow_stickers", "allow_reactions", "allow_user_save_stickers", "allow_nsfw", "allow_tg_links",
                 "user_daily_msg_limit", "user_daily_art_limit", "daily_msg_limit", "daily_art_limit",
+                "daily_music_limit", "user_daily_music_limit", "music_model_override",
                 "art_cooldown_sec", "dynamic_limits_enabled", "persona_id", "persona_facets", "model_override", "voice_override",
                 "active_hours", "custom_note", "limit_stub_text",
             }
@@ -1160,7 +1162,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
         if act == "update_global":
             allowed_global = {
-                "reasoning_effort", "chat_model", "aux_model", "image_model",
+                "reasoning_effort", "chat_model", "aux_model", "image_model", "music_model", "video_model",
                 "visual_qa_enabled", "web_refs_enabled", "trigger_aliases",
             }
             patch = {k: str(v) for k, v in (settings_patch or {}).items() if k in allowed_global}
@@ -1746,6 +1748,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         act = str(a.get("action") or "").strip().lower()
         if name == "toster_archive" and act == "mashup":
             return False      # renders and sends a video: never cached, never run as a parallel read
+        if name == "generate_music":
+            return act in ("list_tracks", "get_track")
         if name in (
             "get_tool_result", "check_my_quota", "count_mentions", "chat_topics", "chat_info", "find_chat_references", "chat_read_history", "chat_search", "chat_read_context",
             "chat_analytics", "recall", "memory_open",

@@ -67,6 +67,10 @@ class ChatUpdateReq(BaseModel):
     persona_facets: Optional[str] = None
     allow_art: Optional[int] = None
     allow_voice: Optional[int] = None
+    allow_music: Optional[int] = None
+    daily_music_limit: Optional[int] = None
+    user_daily_music_limit: Optional[int] = None
+    music_model_override: Optional[str] = None
     allow_stickers: Optional[int] = None
     allow_user_save_stickers: Optional[int] = None
     allow_reactions: Optional[int] = None
@@ -368,7 +372,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "settings": {k: v for k, v in (await db.get_all_settings()).items() if k not in SECRET_SETTINGS},
             "default_chat_model": getattr(settings, "default_chat_model", "gpt-6.1-terra"),
             "default_aux_model": getattr(settings, "default_aux_model", "gpt-6.1-terra"),
-            "default_video_model": getattr(settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free"),
+            "default_video_model": getattr(settings, "default_video_model", "opencode-go/muse-ember-1.1"),
+            "default_music_model": getattr(settings, "default_music_model", "openrouter/google/lyria-4"),
             "default_video_director_effort": DEFAULT_VIDEO_DIRECTOR_EFFORT,
             "default_context_ai_condition": DEFAULT_CONTEXT_AI_CONDITION,
             "default_style_coach_prompt": DEFAULT_STYLE_COACH_PROMPT,
@@ -416,9 +421,14 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 "db_extra_chats": str(await db.get_setting("toster_archive_chats", "") or ""),
             },
             "video_vision": {
+                "opencode_go_configured": bool(getattr(settings, "opencode_go_api_key", "")),
                 "openrouter_configured": bool(getattr(settings, "openrouter_api_key", "")),
-                "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "openrouter/meta/muse-ember-1.1:free")),
+                "video_model": await db.get_setting("video_model", getattr(settings, "default_video_model", "opencode-go/muse-ember-1.1")),
                 "video_director_model": await db.get_setting("video_director_model", getattr(settings, "default_video_director_model", "gpt-6.2-sol")),
+            },
+            "music_studio": {
+                "available": bool(getattr(settings, "openrouter_api_key", "")),
+                "music_model": await db.get_setting("music_model", getattr(settings, "default_music_model", "openrouter/google/lyria-4")),
             },
             "kimo_mcp": {
                 "available": bool(__import__("slavik_bot.kimo_mcp", fromlist=["get_kimo_manager"]).get_kimo_manager().available),
@@ -543,7 +553,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
             "chat_model", "aux_model", "vision_model", "video_model", "video_director_model", "video_director_effort",
-            "dream_model", "afterthought_model", "domain_study_model", "image_model",
+            "dream_model", "afterthought_model", "domain_study_model", "image_model", "music_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
             "visual_qa_enabled", "art_lessons_enabled", "art_concepts_enabled", "self_growth_enabled",
             "history_keep_days", "toster_archive_chats",

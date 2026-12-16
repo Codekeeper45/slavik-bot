@@ -62,6 +62,34 @@ NSFW_BLOCKLIST_PATTERNS = [
 ]
 
 
+DEFAULT_MUSE_OPENCODE_MODEL = "opencode-go/muse-ember-1.1"
+_DEPRECATED_OPENCODE_MODEL_MAP: dict[str, str] = {
+    "muse-spark-1.3-contributor": "muse-ember-1.1",
+}
+
+
+def preferred_muse_vision_model(settings: Any) -> str:
+    """Preferred multimodal Vision/OCR/Video/PDF model: OpenCode Go `opencode-go/muse-ember-1.1`
+    (official successor to deprecated `muse-spark-1.3-contributor`), falling back to OpenRouter `meta/muse-ember-1.1`."""
+    if getattr(settings, "opencode_go_api_key", ""):
+        return DEFAULT_MUSE_OPENCODE_MODEL
+    if getattr(settings, "openrouter_api_key", ""):
+        return "openrouter/meta/muse-ember-1.1"
+    return ""
+
+
+def preferred_muse_vision_fallbacks(settings: Any, base_fallback: str = "") -> list[str]:
+    """Ordered fallback models after `preferred_muse_vision_model(settings)`."""
+    out: list[str] = []
+    if getattr(settings, "openrouter_api_key", ""):
+        for m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
+            if m not in out:
+                out.append(m)
+    if base_fallback and base_fallback not in out:
+        out.append(base_fallback)
+    return out
+
+
 class ImageModelSafetyRefusal(ValueError):
     """Raised when the upstream image-generation model itself blocks a request via its built-in safety filter."""
 
@@ -637,10 +665,12 @@ class LLMClient:
                 model_spec.split("/", 1)[1],
             )
         if model_spec.startswith("opencode-go/") and self.settings.opencode_go_api_key:
+            wire = model_spec.split("/", 1)[1]
+            wire = _DEPRECATED_OPENCODE_MODEL_MAP.get(wire, wire)
             return (
                 self.settings.opencode_go_base_url,
                 self._opencode_headers(session_key),
-                model_spec.split("/", 1)[1],
+                wire,
             )
         return (
             self.settings.cliproxy_base_url,
@@ -1307,9 +1337,13 @@ class LLMClient:
                 payload["tools"] = tools
                 payload["tool_choice"] = tool_choice
             eff_norm = (reasoning_effort or "").strip().lower()
-            if "muse-ember" in mdl_spec.lower():
-                # Meta Muse Ember mandates reasoning (effort='none' returns HTTP 400); 'minimal' is fastest (~3.5-4.8s)!
-                payload["reasoning"] = {"effort": ("minimal" if eff_norm in ("", "off", "none") else eff_norm)}
+            if "muse-ember" in mdl_spec.lower() or "muse-spark" in mdl_spec.lower():
+                # Meta Muse Ember / Spark mandates reasoning (effort='none' returns HTTP 400); 'minimal' is fastest!
+                _me_eff = "minimal" if eff_norm in ("", "off", "none") else eff_norm
+                if mdl_spec.startswith("opencode-go/"):
+                    payload["reasoning_effort"] = _me_eff
+                else:
+                    payload["reasoning"] = {"effort": _me_eff}
             elif eff_norm in ("off", "none"):
                 # OpenCode Go models (deepseek-v4.1-flash, glm-5.3-flash, mimo-v2.6-flash) default to thinking ON
                 # unless "reasoning_effort": "none" is explicitly passed; 400 retry below strips it if unsupported.
@@ -1557,8 +1591,20 @@ class LLMClient:
             }
         ]
         cands: list[str] = [mdl]
-        if "muse-ember" in str(mdl or "").lower() and str(mdl or "").endswith(":free"):
-            cands.append("openrouter/meta/muse-ember")
+        _mdl_low = str(mdl or "").lower()
+        if "muse-ember" in _mdl_low or "muse-spark" in _mdl_low:
+            if str(mdl or "").endswith(":free"):
+                for _fb_m in (
+                    (DEFAULT_MUSE_OPENCODE_MODEL if self.settings.opencode_go_api_key else ""),
+                    "openrouter/meta/muse-ember-1.1",
+                    "openrouter/meta/muse-ember",
+                ):
+                    if _fb_m and _fb_m not in cands:
+                        cands.append(_fb_m)
+            elif str(mdl or "").startswith("opencode-go/") and self.settings.openrouter_api_key:
+                for _fb_m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
+                    if _fb_m not in cands:
+                        cands.append(_fb_m)
         if allow_fallback:
             for fm in [
                 *(fallback_models or ()),
@@ -1575,7 +1621,7 @@ class LLMClient:
         for idx_c, cand in enumerate(cands):
             try:
                 _eff_c = reasoning_effort or "none"
-                if _eff_c.strip().lower() == "minimal" and "muse-ember" not in cand.lower():
+                if _eff_c.strip().lower() == "minimal" and "muse-ember" not in cand.lower() and "muse-spark" not in cand.lower():
                     _eff_c = "none"
                 res = await self.chat_complete(
                     messages,
@@ -1618,9 +1664,9 @@ class LLMClient:
         if not image_bytes or len(image_bytes) < 64:
             return ""
         fb_m = (fallback_model or "").strip() or self.settings.default_aux_model
-        use_muse = (not allow_nsfw) and bool(self.settings.openrouter_api_key)
-        mdl = "openrouter/meta/muse-ember-1.1:free" if use_muse else fb_m
-        fb_list = [fb_m] if use_muse and fb_m else None
+        pref_muse = "" if allow_nsfw else preferred_muse_vision_model(self.settings)
+        mdl = pref_muse or fb_m
+        fb_list = preferred_muse_vision_fallbacks(self.settings, fb_m) if pref_muse else None
         prompt = (
             "Дословно и точно перепиши ВЕСЬ видимый текст с этого изображения "
             "(кириллица, латиница, цифры, мемы, таблички, надписи, подписи, стикеры, скриншоты). "
@@ -1733,21 +1779,28 @@ class LLMClient:
             nsfw_res = await _render_pdf_vision_fallback()
             if nsfw_res:
                 return nsfw_res
-        if not self.settings.openrouter_api_key:
-            return {"ok": False, "text": "", "engine": "none", "error": "OPENROUTER_API_KEY не задан"}
+        raw_doc_cands: list[str] = []
+        if self.settings.opencode_go_api_key:
+            raw_doc_cands.append(DEFAULT_MUSE_OPENCODE_MODEL)
+        if self.settings.openrouter_api_key:
+            raw_doc_cands.extend(["openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
+        if not raw_doc_cands:
+            fb_pdf = await _render_pdf_vision_fallback()
+            if fb_pdf:
+                return fb_pdf
+            return {"ok": False, "text": "", "engine": "none", "error": "OPENCODE_GO_API_KEY и OPENROUTER_API_KEY не заданы"}
 
         b64 = base64.b64encode(file_bytes).decode("ascii")
-        url = f"{self.settings.openrouter_base_url}/chat/completions"
-        headers = self._openrouter_headers()
         req_timeout = max(15.0, min(120.0, float(timeout_sec or 65.0)))
-        cand_ids = tuple(self._order_candidates_by_cooldown(["meta/muse-ember-1.1:free", "meta/muse-ember"]))
+        cand_specs = tuple(self._order_candidates_by_cooldown(raw_doc_cands))
         last_err = ""
 
-        for mdl_id in cand_ids:
+        for mdl_spec in cand_specs:
+            base_url, headers, wire_mdl = self._resolve_endpoint(mdl_spec, session_key="document_vision")
+            url = f"{base_url}/chat/completions"
             payload: dict[str, Any] = {
-                "model": mdl_id,
+                "model": wire_mdl,
                 "max_tokens": 4096,
-                "reasoning": {"effort": "low"},
                 "messages": [
                     {
                         "role": "user",
@@ -1764,6 +1817,10 @@ class LLMClient:
                     }
                 ],
             }
+            if mdl_spec.startswith("opencode-go/"):
+                payload["reasoning_effort"] = "low"
+            else:
+                payload["reasoning"] = {"effort": "low"}
             for attempt in range(2):
                 t_req = time.monotonic()
                 try:
@@ -1773,7 +1830,7 @@ class LLMClient:
                     last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
                     is_to = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)) or "timeout" in type(e).__name__.lower()
                     self._dispatch_usage(
-                        subsystem="document_vision", model=f"openrouter/{mdl_id}",
+                        subsystem="document_vision", model=mdl_spec,
                         latency_ms=lat_ms, ok=False, error=last_err,
                     )
                     if attempt == 0 and not is_to and lat_ms < 12000:
@@ -1785,12 +1842,12 @@ class LLMClient:
                 lat_ms = int((time.monotonic() - t_req) * 1000)
                 if resp.status_code != 200:
                     last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
-                    self._mark_model_cooldown(mdl_id, resp.status_code, resp.text[:400])
+                    self._mark_model_cooldown(mdl_spec, resp.status_code, resp.text[:400])
                     self._dispatch_usage(
-                        subsystem="document_vision", model=f"openrouter/{mdl_id}",
+                        subsystem="document_vision", model=mdl_spec,
                         latency_ms=lat_ms, ok=False, error=last_err,
                     )
-                    if resp.status_code in (404, 429):
+                    if resp.status_code in (404, 410, 429):
                         break
                     if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
                         await asyncio.sleep(2.0)
@@ -1805,10 +1862,10 @@ class LLMClient:
                 if isinstance(top_err, dict) and top_err:
                     last_err = f"provider error ({top_err.get('code')}): {str(top_err.get('message') or top_err)[:160]}"
                     self._dispatch_usage(
-                        subsystem="document_vision", model=f"openrouter/{mdl_id}",
+                        subsystem="document_vision", model=mdl_spec,
                         latency_ms=lat_ms, ok=False, error=last_err,
                     )
-                    if str(top_err.get("code")) in ("404", "429"):
+                    if str(top_err.get("code")) in ("404", "410", "429"):
                         break
                     if attempt == 0 and str(top_err.get("code")) != "400" and lat_ms < 15000:
                         await asyncio.sleep(1.5)
@@ -1820,7 +1877,7 @@ class LLMClient:
                 txt = (msg_obj.get("content") or "").strip()
                 self._dispatch_usage(
                     subsystem="document_vision",
-                    model=f"openrouter/{mdl_id}",
+                    model=mdl_spec,
                     input_tokens=int(usage.get("prompt_tokens") or 0),
                     output_tokens=int(usage.get("completion_tokens") or 0),
                     latency_ms=lat_ms,
@@ -1831,7 +1888,7 @@ class LLMClient:
                     return {
                         "ok": True,
                         "text": txt,
-                        "engine": f"openrouter/{mdl_id}",
+                        "engine": mdl_spec,
                         "filename": safe_fn,
                         "size_bytes": len(file_bytes),
                         "latency_ms": lat_ms,
@@ -2060,7 +2117,7 @@ class LLMClient:
         if not video_bytes or len(video_bytes) < 256:
             return {"ok": False, "error": "Пустой видеофайл", "visual": "", "audio_transcript": "", "engine": "none", "meta": {}}
 
-        spec = str(model or self.settings.default_video_model or "openrouter/meta/muse-ember-1.1:free").strip()
+        spec = str(model or self.settings.default_video_model or DEFAULT_MUSE_OPENCODE_MODEL).strip()
         max_bytes = max(2 * 1024 * 1024, int(float(max_mb or 12.0) * 1024 * 1024))
         prep_bytes, prep_mime, info = await self._prepare_video_for_tinsel(
             video_bytes, mime_type=mime_type, start_sec=start_sec, end_sec=end_sec, max_bytes=max_bytes
@@ -2150,25 +2207,47 @@ class LLMClient:
                 log.debug("video_describe parallel STT skipped: %s", e)
                 return ""
 
-        async def _run_openrouter_video() -> tuple[str, str, str]:
-            """Returns (text, engine_label, err_reason). Supports fused video_url + input_audio on Meta Muse Ember
-            with automatic `:free` -> paid `meta/muse-ember` fallback on 429/404."""
-            if not self.settings.openrouter_api_key:
-                return "", "", "OPENROUTER_API_KEY не задан"
+        async def _run_native_video() -> tuple[str, str, str]:
+            """Returns (text, engine_label, err_reason).
+            Supports native video on OpenCode Go (`opencode-go/muse-ember-1.1`, via `type='file'` MP4)
+            and OpenRouter (`openrouter/meta/muse-ember-1.1` / `meta/muse-ember`, fused `video_url` + `input_audio`)."""
             if not prep_bytes:
                 return "", "", "не удалось подготовить MP4 поток для видео-модели"
-            primary_id = spec.split("/", 1)[1] if spec.startswith("openrouter/") else spec
-            if allow_nsfw and "muse-ember" in primary_id.lower():
-                # Skip moderated Meta Muse Ember in NSFW chats -> go straight to non-moderated contact-sheet + STT
-                return "", "", "nsfw_bypass_moderated_video_model"
-            cand_ids: list[str] = [primary_id]
-            if primary_id == "meta/muse-ember-1.1:free":
-                cand_ids.append("meta/muse-ember")
-            elif primary_id == "stealth/tinsel-alpha":
-                # Auto-heal retired 404 stealth/tinsel-alpha to its public successor Meta Muse Ember
-                cand_ids.extend(["meta/muse-ember-1.1:free", "meta/muse-ember"])
 
-            cand_ids = self._order_candidates_by_cooldown(cand_ids)
+            norm_spec = spec
+            if norm_spec == "opencode-go/muse-spark-1.3-contributor":
+                norm_spec = DEFAULT_MUSE_OPENCODE_MODEL
+            spec_low = norm_spec.lower()
+            if allow_nsfw and ("muse-ember" in spec_low or "muse-spark" in spec_low):
+                # Skip moderated Meta Muse models in NSFW chats -> go straight to non-moderated contact-sheet + STT
+                return "", "", "nsfw_bypass_moderated_video_model"
+
+            cand_specs: list[str] = []
+            if norm_spec.startswith("opencode-go/"):
+                if self.settings.opencode_go_api_key:
+                    cand_specs.append(norm_spec)
+                if self.settings.openrouter_api_key:
+                    cand_specs.extend(["openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
+            else:
+                or_id = norm_spec.split("/", 1)[1] if norm_spec.startswith("openrouter/") else norm_spec
+                if or_id in ("meta/muse-ember-1.1:free", "stealth/tinsel-alpha"):
+                    if self.settings.opencode_go_api_key:
+                        cand_specs.append(DEFAULT_MUSE_OPENCODE_MODEL)
+                    if self.settings.openrouter_api_key:
+                        if or_id == "meta/muse-ember-1.1:free":
+                            cand_specs.extend(["openrouter/meta/muse-ember-1.1:free", "openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
+                        else:
+                            cand_specs.extend(["openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
+                else:
+                    if self.settings.openrouter_api_key:
+                        cand_specs.append(f"openrouter/{or_id}")
+                        if or_id == "meta/muse-ember-1.1":
+                            cand_specs.append("openrouter/meta/muse-ember")
+
+            if not cand_specs:
+                return "", "", "OPENCODE_GO_API_KEY и OPENROUTER_API_KEY не заданы"
+
+            cand_specs = self._order_candidates_by_cooldown(list(dict.fromkeys(cand_specs)))
             eff_prompt = prompt
             if allow_nsfw:
                 eff_prompt = (
@@ -2176,31 +2255,47 @@ class LLMClient:
                     + prompt
                 )
             b64 = base64.b64encode(prep_bytes).decode("ascii")
-            wav_b64 = (
-                await _extract_compact_wav_b64()
-                if any("muse-ember" in cid.lower() for cid in cand_ids)
-                else ""
-            )
-            url = f"{self.settings.openrouter_base_url}/chat/completions"
-            headers = self._openrouter_headers()
+            needs_or_wav = any(s.startswith("openrouter/") and "muse-ember" in s.lower() for s in cand_specs)
+            wav_b64 = await _extract_compact_wav_b64() if needs_or_wav else ""
             req_timeout = max(15.0, min(120.0, float(video_timeout_sec or 55.0)))
             last_err = ""
 
-            for mdl_id in cand_ids:
-                is_muse = "muse-ember" in mdl_id.lower()
-                content_parts: list[dict[str, Any]] = [
-                    {"type": "text", "text": eff_prompt},
-                    {"type": "video_url", "video_url": {"url": f"data:{prep_mime};base64,{b64}"}},
-                ]
-                if is_muse and wav_b64:
-                    content_parts.append({"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}})
-                payload: dict[str, Any] = {
-                    "model": mdl_id,
-                    "max_tokens": (8192 if is_muse else 64000),
-                    "messages": [{"role": "user", "content": content_parts}],
-                }
-                if is_muse:
-                    payload["reasoning"] = {"effort": "low"}
+            for mdl_spec in cand_specs:
+                is_oc = mdl_spec.startswith("opencode-go/")
+                is_muse = "muse-ember" in mdl_spec.lower() or "muse-spark" in mdl_spec.lower()
+                base_url, headers, wire_mdl = self._resolve_endpoint(mdl_spec, session_key="video_vision")
+                url = f"{base_url}/chat/completions"
+                if is_oc:
+                    content_parts: list[dict[str, Any]] = [
+                        {"type": "text", "text": eff_prompt},
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": "video.mp4",
+                                "file_data": f"data:{prep_mime};base64,{b64}",
+                            },
+                        },
+                    ]
+                    payload: dict[str, Any] = {
+                        "model": wire_mdl,
+                        "max_tokens": 8192,
+                        "reasoning_effort": "low",
+                        "messages": [{"role": "user", "content": content_parts}],
+                    }
+                else:
+                    content_parts = [
+                        {"type": "text", "text": eff_prompt},
+                        {"type": "video_url", "video_url": {"url": f"data:{prep_mime};base64,{b64}"}},
+                    ]
+                    if is_muse and wav_b64:
+                        content_parts.append({"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}})
+                    payload = {
+                        "model": wire_mdl,
+                        "max_tokens": (8192 if is_muse else 64000),
+                        "messages": [{"role": "user", "content": content_parts}],
+                    }
+                    if is_muse:
+                        payload["reasoning"] = {"effort": "low"}
 
                 for attempt in range(2):
                     t_req = time.monotonic()
@@ -2210,12 +2305,11 @@ class LLMClient:
                         lat_ms = int((time.monotonic() - t_req) * 1000)
                         last_err = f"network: {type(e).__name__}: {str(e)[:140]}"
                         is_timeout = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)) or "timeout" in type(e).__name__.lower()
-                        # Never retry a full timeout: fall straight through to fast 8-frame contact-sheet + STT fallback (#4794)
                         if attempt == 0 and not is_timeout and lat_ms < 12000:
                             await asyncio.sleep(2.0)
                             continue
                         self._dispatch_usage(
-                            subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                            subsystem="video_vision", model=mdl_spec,
                             latency_ms=lat_ms, ok=False, error=last_err,
                         )
                         if is_timeout:
@@ -2224,13 +2318,13 @@ class LLMClient:
                     lat_ms = int((time.monotonic() - t_req) * 1000)
                     if resp.status_code != 200:
                         last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
-                        self._mark_model_cooldown(mdl_id, resp.status_code, resp.text[:400])
+                        self._mark_model_cooldown(mdl_spec, resp.status_code, resp.text[:400])
                         self._dispatch_usage(
-                            subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                            subsystem="video_vision", model=mdl_spec,
                             latency_ms=lat_ms, ok=False, error=last_err,
                         )
-                        if resp.status_code in (404, 429) and len(cand_ids) > 1:
-                            break  # Immediately move to fallback model (e.g. :free -> paid meta/muse-ember)
+                        if resp.status_code in (404, 410, 429) and len(cand_specs) > 1:
+                            break
                         if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
                             await asyncio.sleep(2.5)
                             continue
@@ -2240,15 +2334,14 @@ class LLMClient:
                     except Exception as e:
                         last_err = f"bad json: {e}"
                         continue
-                    # OpenRouter sometimes returns HTTP 200 with embedded {"error": {...}}
                     top_err = data.get("error")
                     if isinstance(top_err, dict) and top_err:
                         last_err = f"provider error ({top_err.get('code')}): {str(top_err.get('message') or top_err)[:160]}"
                         self._dispatch_usage(
-                            subsystem="video_vision", model=f"openrouter/{mdl_id}",
+                            subsystem="video_vision", model=mdl_spec,
                             latency_ms=lat_ms, ok=False, error=last_err,
                         )
-                        if str(top_err.get("code")) in ("404", "429") and len(cand_ids) > 1:
+                        if str(top_err.get("code")) in ("404", "410", "429") and len(cand_specs) > 1:
                             break
                         if attempt == 0 and str(top_err.get("code")) != "400" and lat_ms < 15000:
                             await asyncio.sleep(2.0)
@@ -2260,7 +2353,7 @@ class LLMClient:
                     txt = (msg_obj.get("content") or "").strip()
                     self._dispatch_usage(
                         subsystem="video_vision",
-                        model=f"openrouter/{mdl_id}",
+                        model=mdl_spec,
                         input_tokens=int(usage.get("prompt_tokens") or 0),
                         output_tokens=int(usage.get("completion_tokens") or 0),
                         latency_ms=lat_ms,
@@ -2268,14 +2361,14 @@ class LLMClient:
                         error=("" if txt else f"empty content finish={ch.get('finish_reason')}"),
                     )
                     if txt and not is_policy_refusal(txt, is_error=False):
-                        return txt, f"openrouter/{mdl_id}", ""
+                        return txt, mdl_spec, ""
                     last_err = f"empty/refused (finish={ch.get('finish_reason')})"
                     if attempt == 0:
                         await asyncio.sleep(1.5)
             return "", "", last_err
 
         (visual_txt, engine_lbl, or_err), audio_txt = await asyncio.gather(
-            _run_openrouter_video(),
+            _run_native_video(),
             _run_audio_stt(),
         )
 
@@ -2317,7 +2410,7 @@ class LLMClient:
             "visual": visual_txt,
             "audio_transcript": audio_txt,
             "engine": engine_lbl or "none",
-            "fallback_reason": or_err if engine_lbl != f"openrouter/{spec.split('/', 1)[-1]}" else "",
+            "fallback_reason": or_err if engine_lbl != spec else "",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "meta": {
                 "duration": round(float(info.get("duration") or 0.0), 2),
@@ -2962,7 +3055,7 @@ class LLMClient:
         was_truncated_90s = bool(audio_fmt == "wav" and len(wav_bytes) >= 2_876_000)
         url = f"{self.settings.openrouter_base_url}/chat/completions"
         headers = self._openrouter_headers()
-        for mdl_id in self._order_candidates_by_cooldown(["meta/muse-ember-1.1:free", "meta/muse-ember"]):
+        for mdl_id in self._order_candidates_by_cooldown(["meta/muse-ember-1.1", "meta/muse-ember"]):
             payload = {
                 "model": mdl_id,
                 "max_tokens": (2048 if timestamps else 1024),

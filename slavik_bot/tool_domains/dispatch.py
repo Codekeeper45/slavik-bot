@@ -51,6 +51,11 @@ class ToolDispatchMixin:
                 from ..video_director import run_video_director
                 return await run_video_director(self, c, args)
 
+            if name == "generate_music":
+                from ..music_studio import MusicStudio
+                ms = getattr(c, "music", None) or MusicStudio(c.settings, c.db, c.llm)
+                return await ms.execute_tool(self, args)
+
             if name == "style_consult":
                 from ..style_coach import (
                     DEFAULT_STYLE_COACH_INTENSITY,
