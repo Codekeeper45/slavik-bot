@@ -367,7 +367,7 @@ AUTONOMOUS_SKILLS_RULES = """
 2. **ТОЧНЫЙ ВЫБОР ТУЛА (ДЕТАЛИ В СХЕМАХ И `read_skill`):**
    - Плейбуки и SDK (<1мс без Docker): `read_skill(names=[...], include_api_help=[...])` — читай перед графиком, гифкой, HTML5-игрой, OCR, DOCX, артом.
    - Курсы/крипта/погода/время → `live_quote`; стата чата → `chat_analytics` / `chat_sql`; файлы PDF/DOCX/XLSX/ZIP/логи → `inspect_attachment`.
-   - Медиа и чат: `[sticker: id/запрос]`, `[gif: id/запрос]`, `send_sticker`, `media_vault`, `click_bot_button`, `telegram_poll`, `chat_game`, `generate_art`, `send_voice` (ГС/озвучка; быстрый напев `[singing] ...`), **`generate_music`** (студия **Google Lyria 4**: полноценные 48 кГц песни 45с–5мин, MP3/WAV, рефы инструментала, многоходовое редактирование стемов/текста/inpaint/extend/cover — читай `read_skill('lyria_music_studio')`); mp3-трек файлом → `download_audio(...)` → `convert_media(..., "mp3")` → `send_file(...)` в `python_repl`.
+   - Медиа и чат: `[sticker: id/запрос]`, `[gif: id/запрос]`, `send_sticker`, `media_vault`, `click_bot_button`, `telegram_poll`, `chat_game`, `generate_art`, `send_voice` (ГС/озвучка; быстрый напев `[singing] ...`), **`generate_music`** (студия **Google Lyria 4**: 48 кГц песни 45с–5мин, MP3/WAV, рефы инструментала, правка стемов/текста/inpaint/extend/cover — читай `read_skill(names=['songwriting_and_genres', 'lyria_music_studio'])`); mp3-трек файлом → `download_audio(...)` → `convert_media(..., "mp3")` → `send_file(...)` в `python_repl`.
    - Монтаж: фраза/диалог Тостера → `toster_archive(action='mashup')`; эдиты под музыку, песни, Kimo, дубляж → `video_director`.
 
 3. **АНТИСЛОП И ДОЛГИЕ ЗАДАЧИ:**

@@ -490,16 +490,21 @@ class CommandHandler:
 
     @staticmethod
     def _parse_limit_op(args: list[str]) -> tuple[str, int]:
-        """Parse flexible owner limit edits: '+2', '+ 2', '- 3', '=30', 'арт + 2', 'сброс', 'reset'."""
+        """Parse flexible owner limit edits: '+2', '+ 2', '- 3', '=30', 'арт + 2', 'песня + 1', 'сброс', 'reset'."""
         toks = [t.strip() for t in (args or []) if t.strip()]
         if not toks:
             return ("view", 0)
         low0 = toks[0].lower()
         if low0 in ("сброс", "reset", "обнулить", "clear", "0"):
             return ("reset", 0)
-        is_art = False
+        kind = "msg"
         if low0 in ("арт", "арты", "art", "картинки", "картинка"):
-            is_art = True
+            kind = "art"
+            toks = toks[1:]
+            if not toks:
+                return ("invalid", 0)
+        elif low0 in ("песня", "песни", "песен", "музыка", "музыку", "music", "song", "songs", "трек", "треки", "лирия", "lyria"):
+            kind = "music"
             toks = toks[1:]
             if not toks:
                 return ("invalid", 0)
@@ -509,11 +514,11 @@ class CommandHandler:
         if joined.startswith("="):
             num_s = joined[1:]
             if num_s.isdigit():
-                return ("set_art" if is_art else "set_msg", int(num_s))
+                return (f"set_{kind}", int(num_s))
             return ("invalid", 0)
         try:
             val = int(joined)
-            return ("add_art" if is_art else "add_msg", val)
+            return (f"add_{kind}", val)
         except ValueError:
             return ("invalid", 0)
 
@@ -577,7 +582,7 @@ class CommandHandler:
             await _reply("Менять чужие лимиты может только Embro")
             return True
         if op == "invalid":
-            await _reply("Примеры: <code>/сллимит + 2</code>, <code>/сллимит - 2</code>, <code>/сллимит =30</code>, <code>/сллимит арт + 2</code>, <code>/сллимит сброс</code>")
+            await _reply("Примеры: <code>/сллимит + 2</code>, <code>/сллимит =30</code>, <code>/сллимит арт + 2</code>, <code>/сллимит песня + 1</code>, <code>/сллимит сброс</code>")
             return True
 
         if op == "reset":
@@ -595,7 +600,12 @@ class CommandHandler:
             st = await self.quotas.format_user_status(chat_id, target_id)
             await _reply(f"Изменил лимит картинок на <b>{val:+d}</b>:\n{st}")
             return True
-        if op in ("set_msg", "set_art"):
+        if op == "add_music":
+            await self.db.adjust_user_bonus(chat_id, target_id, delta_music=val)
+            st = await self.quotas.format_user_status(chat_id, target_id)
+            await _reply(f"Изменил лимит песен Lyria на <b>{val:+d}</b>:\n{st}")
+            return True
+        if op in ("set_msg", "set_art", "set_music"):
             chat = await self.db.get_chat(chat_id) or {}
             tier, cur_bm, cur_ba, exp = await self.quotas.get_effective_tier(chat_id, target_id)
             eff_tier = tier if tier in TIER_SPECS else "free"
@@ -605,11 +615,17 @@ class CommandHandler:
                 await self.db.set_subscription(chat_id, target_id, eff_tier, exp, val - base_m, cur_ba)
                 st = await self.quotas.format_user_status(chat_id, target_id)
                 await _reply(f"Задал дневной лимит сообщений <b>{val}</b>:\n{st}")
-            else:
+            elif op == "set_art":
                 base_a = int(chat.get("user_daily_art_limit") or 2) * spec["art_mult"]
                 await self.db.set_subscription(chat_id, target_id, eff_tier, exp, cur_bm, val - base_a)
                 st = await self.quotas.format_user_status(chat_id, target_id)
                 await _reply(f"Задал дневной лимит картинок <b>{val}</b>:\n{st}")
+            else:
+                raw_mu = chat.get("user_daily_music_limit")
+                base_mu = (1 if raw_mu is None else max(0, int(raw_mu))) * max(1, int(spec.get("music_mult", 1)))
+                await self.db.set_subscription(chat_id, target_id, eff_tier, exp, cur_bm, cur_ba, bonus_music=val - base_mu)
+                st = await self.quotas.format_user_status(chat_id, target_id)
+                await _reply(f"Задал дневной лимит песен Lyria <b>{val}</b>:\n{st}")
             return True
         return True
 
@@ -1583,17 +1599,29 @@ class CommandHandler:
             chat = await self.db.get_chat(chat_id) or {}
             base_m = int(chat.get("user_daily_msg_limit") or 10)
             base_a = int(chat.get("user_daily_art_limit") or 2)
+            raw_mu = chat.get("user_daily_music_limit")
+            base_mu = 1 if raw_mu is None else max(0, int(raw_mu))
             lines = [
-                f"<b>Тарифы этого чата (база FREE: {base_m} сообщ., {base_a} арт.):</b>",
+                f"<b>Тарифы этого чата (база FREE: {base_m} сообщ., {base_a} арт., {base_mu} песн. Lyria):</b>",
                 "• <b>PLUS</b> — x3 сообщ., x2 арты · <b>PRO</b> — x6 / x4",
-                "• <b>PRO10</b> — x12 / x8 · <b>MAX</b> — x20 / x15",
+                "• <b>PRO10</b> — x12 / x8 · <b>MAX</b> — x20 / x15 (песни Lyria — отдельный лимит, по умолчанию x1 всем)",
             ]
-            active = [s for s in subs if s["tier"] != "free" or s["bonus_msg"] != 0 or s["bonus_art"] != 0]
+            active = [
+                s for s in subs
+                if s["tier"] != "free" or s["bonus_msg"] != 0 or s["bonus_art"] != 0 or int(s.get("bonus_music") or 0) != 0
+            ]
             if active:
                 lines.append("\n<b>Подписчики:</b>")
                 for s in active[:25]:
                     who = s["display_name"] or (f"@{s['username']}" if s["username"] else str(s["user_id"]))
-                    b = f" (бонус {s['bonus_msg']:+d})" if s["bonus_msg"] else ""
+                    b_parts = []
+                    if s["bonus_msg"]:
+                        b_parts.append(f"сообщ {s['bonus_msg']:+d}")
+                    if s["bonus_art"]:
+                        b_parts.append(f"арт {s['bonus_art']:+d}")
+                    if int(s.get("bonus_music") or 0):
+                        b_parts.append(f"песни {int(s['bonus_music']):+d}")
+                    b = f" ({', '.join(b_parts)})" if b_parts else ""
                     lines.append(f"• {esc_html(who)}: <b>{esc_html(str(s['tier']).upper())}</b>{b}")
             else:
                 lines.append("\nПока все участники на тарифе <b>FREE</b>")

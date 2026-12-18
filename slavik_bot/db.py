@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     expires_at REAL,
     bonus_msg INTEGER NOT NULL DEFAULT 0,
     bonus_art INTEGER NOT NULL DEFAULT 0,
+    bonus_music INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(chat_id, user_id)
 );
@@ -175,8 +176,10 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     user_id INTEGER NOT NULL,
     msg_used INTEGER NOT NULL DEFAULT 0,
     art_used INTEGER NOT NULL DEFAULT 0,
+    music_used INTEGER NOT NULL DEFAULT 0,
     warned_msg INTEGER NOT NULL DEFAULT 0,
     warned_art INTEGER NOT NULL DEFAULT 0,
+    warned_music INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(day, chat_id, user_id)
 );
 
@@ -194,8 +197,10 @@ CREATE TABLE IF NOT EXISTS chat_budget_daily (
     chat_id INTEGER NOT NULL,
     msg_used INTEGER NOT NULL DEFAULT 0,
     art_used INTEGER NOT NULL DEFAULT 0,
+    music_used INTEGER NOT NULL DEFAULT 0,
     extra_msg INTEGER NOT NULL DEFAULT 0,
     extra_art INTEGER NOT NULL DEFAULT 0,
+    extra_music INTEGER NOT NULL DEFAULT 0,
     last_art_ts REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(day, chat_id)
 );
@@ -778,11 +783,16 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("stickers", "likes_count", "INTEGER NOT NULL DEFAULT 0"),
     # v15.2: the art director's plan (what the person wanted, the idea, the chosen style, the person's own words)
     ("art_generations", "plan_json", "TEXT NOT NULL DEFAULT '{}'"),
-    # v29.5: Lyria 4 music studio chat controls & quotas
+    # v29.5–v29.6: Lyria 4 music studio chat controls & fully independent song quotas (1 song/user default)
     ("chats", "allow_music", "INTEGER NOT NULL DEFAULT 1"),
-    ("chats", "daily_music_limit", "INTEGER NOT NULL DEFAULT 3"),
+    ("chats", "daily_music_limit", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "user_daily_music_limit", "INTEGER NOT NULL DEFAULT 1"),
     ("chats", "music_model_override", "TEXT NOT NULL DEFAULT ''"),
+    ("subscriptions", "bonus_music", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_daily", "music_used", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_daily", "warned_music", "INTEGER NOT NULL DEFAULT 0"),
+    ("chat_budget_daily", "music_used", "INTEGER NOT NULL DEFAULT 0"),
+    ("chat_budget_daily", "extra_music", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -1726,37 +1736,44 @@ class Database:
         expires_at: Optional[float] = None,
         bonus_msg: Optional[int] = None,
         bonus_art: Optional[int] = None,
+        bonus_music: Optional[int] = None,
     ) -> None:
         async with self._write_lock:
             cur = await self.get_subscription(chat_id, user_id)
             bm = (cur["bonus_msg"] if cur else 0) if bonus_msg is None else bonus_msg
             ba = (cur["bonus_art"] if cur else 0) if bonus_art is None else bonus_art
+            bmu = (int(cur.get("bonus_music") or 0) if cur else 0) if bonus_music is None else int(bonus_music)
             await self.conn.execute(
                 """
-                INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, updated_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, bonus_music, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, user_id) DO UPDATE SET
                     tier=excluded.tier, expires_at=excluded.expires_at,
-                    bonus_msg=excluded.bonus_msg, bonus_art=excluded.bonus_art, updated_at=excluded.updated_at
+                    bonus_msg=excluded.bonus_msg, bonus_art=excluded.bonus_art,
+                    bonus_music=excluded.bonus_music, updated_at=excluded.updated_at
                 """,
-                (chat_id, user_id, tier, expires_at, bm, ba, time.time()),
+                (chat_id, user_id, tier, expires_at, bm, ba, bmu, time.time()),
             )
             await self.conn.commit()
 
-    async def adjust_user_bonus(self, chat_id: int, user_id: int, delta_msg: int = 0, delta_art: int = 0) -> dict[str, Any]:
+    async def adjust_user_bonus(
+        self, chat_id: int, user_id: int, delta_msg: int = 0, delta_art: int = 0, delta_music: int = 0
+    ) -> dict[str, Any]:
         dm = int(delta_msg or 0)
         da = int(delta_art or 0)
+        dmu = int(delta_music or 0)
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, updated_at)
-                VALUES(?, ?, 'free', NULL, ?, ?, ?)
+                INSERT INTO subscriptions(chat_id, user_id, tier, expires_at, bonus_msg, bonus_art, bonus_music, updated_at)
+                VALUES(?, ?, 'free', NULL, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, user_id) DO UPDATE SET
                     bonus_msg = subscriptions.bonus_msg + excluded.bonus_msg,
                     bonus_art = subscriptions.bonus_art + excluded.bonus_art,
+                    bonus_music = subscriptions.bonus_music + excluded.bonus_music,
                     updated_at = excluded.updated_at
                 """,
-                (chat_id, user_id, dm, da, time.time()),
+                (chat_id, user_id, dm, da, dmu, time.time()),
             )
             await self.conn.commit()
         return await self.get_subscription(chat_id, user_id)
@@ -1779,14 +1796,14 @@ class Database:
                 await self.conn.execute("DELETE FROM usage_daily WHERE day = ? AND chat_id = ?", (day, int(chat_id)))
                 await self.conn.execute("DELETE FROM usage_window WHERE chat_id = ?", (int(chat_id),))
                 await self.conn.execute(
-                    "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ? AND chat_id = ?",
+                    "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, music_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ? AND chat_id = ?",
                     (day, int(chat_id)),
                 )
             else:
                 await self.conn.execute("DELETE FROM usage_daily WHERE day = ?", (day,))
                 await self.conn.execute("DELETE FROM usage_window")
                 await self.conn.execute(
-                    "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ?",
+                    "UPDATE chat_budget_daily SET msg_used = 0, art_used = 0, music_used = 0, last_art_ts = 0, warned_chat = 0 WHERE day = ?",
                     (day,),
                 )
             await self.conn.commit()
@@ -1831,8 +1848,15 @@ class Database:
         )
         row = await cur.fetchone()
         if row:
-            return dict(row)
-        return {"day": day, "chat_id": chat_id, "user_id": user_id, "msg_used": 0, "art_used": 0, "warned_msg": 0, "warned_art": 0}
+            d = dict(row)
+            d.setdefault("music_used", 0)
+            d.setdefault("warned_music", 0)
+            return d
+        return {
+            "day": day, "chat_id": chat_id, "user_id": user_id,
+            "msg_used": 0, "art_used": 0, "music_used": 0,
+            "warned_msg": 0, "warned_art": 0, "warned_music": 0,
+        }
 
     async def get_chat_budget_daily(self, day: str, chat_id: int) -> dict[str, Any]:
         cur = await self.conn.execute(
@@ -1840,53 +1864,63 @@ class Database:
         )
         row = await cur.fetchone()
         if row:
-            return dict(row)
+            d = dict(row)
+            d.setdefault("music_used", 0)
+            d.setdefault("extra_music", 0)
+            return d
         return {
-            "day": day, "chat_id": chat_id, "msg_used": 0, "art_used": 0,
-            "extra_msg": 0, "extra_art": 0, "last_art_ts": 0.0, "warned_chat": 0,
+            "day": day, "chat_id": chat_id, "msg_used": 0, "art_used": 0, "music_used": 0,
+            "extra_msg": 0, "extra_art": 0, "extra_music": 0, "last_art_ts": 0.0, "warned_chat": 0,
         }
 
     async def mark_chat_budget_warned(self, day: str, chat_id: int) -> None:
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, warned_chat)
-                VALUES(?, ?, 0, 0, 1)
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, music_used, warned_chat)
+                VALUES(?, ?, 0, 0, 0, 1)
                 ON CONFLICT(day, chat_id) DO UPDATE SET warned_chat = 1
                 """,
                 (day, int(chat_id)),
             )
             await self.conn.commit()
 
-    async def add_chat_budget_used(self, day: str, chat_id: int, delta_msg: int = 0, delta_art: int = 0) -> None:
+    async def add_chat_budget_used(
+        self, day: str, chat_id: int, delta_msg: int = 0, delta_art: int = 0, delta_music: int = 0
+    ) -> None:
         dm = max(0, int(delta_msg or 0))
         da = max(0, int(delta_art or 0))
-        if not dm and not da:
+        dmu = max(0, int(delta_music or 0))
+        if not dm and not da and not dmu:
             return
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used)
-                VALUES(?, ?, ?, ?)
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, music_used)
+                VALUES(?, ?, ?, ?, ?)
                 ON CONFLICT(day, chat_id) DO UPDATE SET
                     msg_used = chat_budget_daily.msg_used + excluded.msg_used,
-                    art_used = chat_budget_daily.art_used + excluded.art_used
+                    art_used = chat_budget_daily.art_used + excluded.art_used,
+                    music_used = chat_budget_daily.music_used + excluded.music_used
                 """,
-                (day, int(chat_id), dm, da),
+                (day, int(chat_id), dm, da, dmu),
             )
             await self.conn.commit()
 
-    async def add_chat_budget(self, day: str, chat_id: int, extra_msg: int = 0, extra_art: int = 0) -> None:
+    async def add_chat_budget(
+        self, day: str, chat_id: int, extra_msg: int = 0, extra_art: int = 0, extra_music: int = 0
+    ) -> None:
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, extra_msg, extra_art)
-                VALUES(?, ?, 0, 0, ?, ?)
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, music_used, extra_msg, extra_art, extra_music)
+                VALUES(?, ?, 0, 0, 0, ?, ?, ?)
                 ON CONFLICT(day, chat_id) DO UPDATE SET
                     extra_msg = chat_budget_daily.extra_msg + excluded.extra_msg,
-                    extra_art = chat_budget_daily.extra_art + excluded.extra_art
+                    extra_art = chat_budget_daily.extra_art + excluded.extra_art,
+                    extra_music = chat_budget_daily.extra_music + excluded.extra_music
                 """,
-                (day, chat_id, extra_msg, extra_art),
+                (day, chat_id, extra_msg, extra_art, extra_music),
             )
             await self.conn.commit()
 
@@ -1931,31 +1965,59 @@ class Database:
             await self.conn.commit()
         return changed
 
+    async def refund_music_usage(self, day: str, chat_id: int, user_id: int, *, scope: str = "user") -> bool:
+        """Undo one Lyria music charge when generation fails so the user never loses their daily song."""
+        if scope not in ("user", "chat"):
+            return False
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "UPDATE chat_budget_daily SET music_used = music_used - 1 WHERE day = ? AND chat_id = ? AND music_used > 0",
+                (day, int(chat_id)),
+            )
+            changed = int(cur.rowcount or 0) > 0
+            if scope == "user":
+                cur_u = await self.conn.execute(
+                    "UPDATE usage_daily SET music_used = music_used - 1 WHERE day = ? AND chat_id = ? AND user_id = ? AND music_used > 0",
+                    (day, int(chat_id), int(user_id)),
+                )
+                changed = changed or int(cur_u.rowcount or 0) > 0
+                await self.conn.execute(
+                    """DELETE FROM usage_window WHERE id = (
+                           SELECT id FROM usage_window WHERE chat_id = ? AND user_id = ? AND kind = 'music'
+                           ORDER BY ts DESC LIMIT 1)""",
+                    (int(chat_id), int(user_id)),
+                )
+            await self.conn.commit()
+        return changed
+
     async def increment_usage(self, day: str, chat_id: int, user_id: int, kind: str, now_ts: float) -> None:
         m_inc = 1 if kind == "msg" else 0
         a_inc = 1 if kind == "art" else 0
+        mu_inc = 1 if kind == "music" else 0
         last_art = now_ts if kind == "art" else 0.0
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO usage_daily(day, chat_id, user_id, msg_used, art_used)
-                VALUES(?, ?, ?, ?, ?)
+                INSERT INTO usage_daily(day, chat_id, user_id, msg_used, art_used, music_used)
+                VALUES(?, ?, ?, ?, ?, ?)
                 ON CONFLICT(day, chat_id, user_id) DO UPDATE SET
                     msg_used = usage_daily.msg_used + excluded.msg_used,
-                    art_used = usage_daily.art_used + excluded.art_used
+                    art_used = usage_daily.art_used + excluded.art_used,
+                    music_used = usage_daily.music_used + excluded.music_used
                 """,
-                (day, chat_id, user_id, m_inc, a_inc),
+                (day, chat_id, user_id, m_inc, a_inc, mu_inc),
             )
             await self.conn.execute(
                 """
-                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, last_art_ts)
-                VALUES(?, ?, ?, ?, ?)
+                INSERT INTO chat_budget_daily(day, chat_id, msg_used, art_used, music_used, last_art_ts)
+                VALUES(?, ?, ?, ?, ?, ?)
                 ON CONFLICT(day, chat_id) DO UPDATE SET
                     msg_used = chat_budget_daily.msg_used + excluded.msg_used,
                     art_used = chat_budget_daily.art_used + excluded.art_used,
+                    music_used = chat_budget_daily.music_used + excluded.music_used,
                     last_art_ts = CASE WHEN excluded.last_art_ts > 0 THEN excluded.last_art_ts ELSE chat_budget_daily.last_art_ts END
                 """,
-                (day, chat_id, m_inc, a_inc, last_art),
+                (day, chat_id, m_inc, a_inc, mu_inc, last_art),
             )
             await self.conn.execute(
                 "INSERT INTO usage_window(chat_id, user_id, ts, kind) VALUES(?, ?, ?, ?)",
@@ -1965,7 +2027,7 @@ class Database:
             await self.conn.commit()
 
     async def clear_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
-        col = "warned_msg" if kind == "msg" else "warned_art"
+        col = "warned_msg" if kind == "msg" else ("warned_music" if kind == "music" else "warned_art")
         async with self._write_lock:
             await self.conn.execute(
                 f"UPDATE usage_daily SET {col} = 0 WHERE day = ? AND chat_id = ? AND user_id = ?",
@@ -1974,7 +2036,7 @@ class Database:
             await self.conn.commit()
 
     async def mark_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
-        col = "warned_msg" if kind == "msg" else "warned_art"
+        col = "warned_msg" if kind == "msg" else ("warned_music" if kind == "music" else "warned_art")
         async with self._write_lock:
             await self.conn.execute(
                 f"""
@@ -1988,16 +2050,17 @@ class Database:
     async def get_top_daily_users(self, day: str, chat_id: int, limit: int = 30) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
             """
-            SELECT u.user_id, u.msg_used, u.art_used, u.warned_msg,
+            SELECT u.user_id, u.msg_used, u.art_used, u.music_used, u.warned_msg,
                    COALESCE(s.tier, 'free') as tier,
                    COALESCE(s.bonus_msg, 0) as bonus_msg,
                    COALESCE(s.bonus_art, 0) as bonus_art,
+                   COALESCE(s.bonus_music, 0) as bonus_music,
                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.ts DESC LIMIT 1), '') as _sn,
                    COALESCE((SELECT m.sender_username FROM messages m WHERE m.chat_id = u.chat_id AND m.sender_id = u.user_id ORDER BY m.ts DESC LIMIT 1), '') as username
             FROM usage_daily u
             LEFT JOIN subscriptions s ON s.chat_id = u.chat_id AND s.user_id = u.user_id
             WHERE u.day = ? AND u.chat_id = ?
-            ORDER BY u.msg_used DESC, u.art_used DESC LIMIT ?
+            ORDER BY u.msg_used DESC, u.art_used DESC, u.music_used DESC LIMIT ?
             """,
             (day, chat_id, limit),
         )

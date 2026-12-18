@@ -139,6 +139,7 @@ class SubUpdateReq(BaseModel):
     days: int = 0
     bonus_msg: int = 0
     bonus_art: int = 0
+    bonus_music: int = 0
 
 
 class IgnoreAddReq(BaseModel):
@@ -717,6 +718,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             await db.reset_user_daily_usage(day, chat_id, req.user_id)
         elif req.action == "add":
             await db.adjust_user_bonus(chat_id, req.user_id, delta_msg=req.value)
+        elif req.action == "add_music":
+            await db.adjust_user_bonus(chat_id, req.user_id, delta_music=req.value)
         elif req.action == "set":
             chat = await db.get_chat(chat_id) or {}
             tier, _, cur_bonus_art, exp = await bot.quotas.get_effective_tier(chat_id, req.user_id)
@@ -792,7 +795,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         if req.tier not in TIER_SPECS:
             raise HTTPException(status_code=400, detail="Неизвестный тариф")
         exp = (time.time() + min(req.days, 3650) * 86400) if req.days > 0 else None
-        await db.set_subscription(req.chat_id, req.user_id, req.tier, exp, req.bonus_msg, req.bonus_art)
+        await db.set_subscription(
+            req.chat_id, req.user_id, req.tier, exp, req.bonus_msg, req.bonus_art, req.bonus_music
+        )
         return {"ok": True}
 
     # ---- Ignored Users (Blacklist) ----

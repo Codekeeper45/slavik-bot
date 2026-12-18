@@ -915,6 +915,16 @@
                   </span>
                 </span>
               </div>
+              <div class="num-row">
+                <label class="num-row-lbl" for="subBMU">Бонус песен Lyria</label>
+                <span class="num-sq">
+                  <input id="subBMU" class="num-sq-inp tabular" type="number" value="0" oninput="fitNum(this)">
+                  <span class="num-sq-arrows">
+                    <button type="button" class="num-sq-btn" aria-label="Увеличить" onclick="stepNum('subBMU',1,-50,200)"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 7.5 6 4l3.5 3.5"/></svg></button>
+                    <button type="button" class="num-sq-btn" aria-label="Уменьшить" onclick="stepNum('subBMU',-1,-50,200)"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></button>
+                  </span>
+                </span>
+              </div>
             </div>
           </div>
           <div style="margin-top:16px">
@@ -1732,7 +1742,7 @@ function renderTiersEditor() {
     }).join('');
   }
   grid.innerHTML = TIER_KEYS.map(k => {
-    const t = TIERS[k] || { msg_mult: 1, min_5h_msg: 4, art_mult: 1, window_5h_pct: 60, label: k.toUpperCase() };
+    const t = TIERS[k] || { msg_mult: 1, min_5h_msg: 4, art_mult: 1, music_mult: 1, window_5h_pct: 60, label: k.toUpperCase() };
     const upd = `updateTierPreview(${jsArg(k)})`;
     return `
       <div class="tier-cube" data-tier="${k}">
@@ -1744,6 +1754,7 @@ function renderTiersEditor() {
         ${numRowHtml(`t5h_${k}`, 'Мин. за 5ч', t.min_5h_msg ?? 4, { min: 1, max: 500, step: 1, onInput: upd })}
         ${numRowHtml(`twp_${k}`, 'Доля 5ч', t.window_5h_pct ?? 60, { min: 10, max: 100, step: 5, unit: '%', onInput: upd })}
         ${numRowHtml(`tam_${k}`, 'Арты / д', t.art_mult ?? 1, { min: 1, max: 100, step: 1, unit: '×', onInput: upd })}
+        ${numRowHtml(`tmum_${k}`, 'Песни / д', t.music_mult ?? 1, { min: 1, max: 100, step: 1, unit: '×', onInput: upd })}
         <div class="tier-preview" id="tprev_${k}"></div>
       </div>`;
   }).join('');
@@ -1758,10 +1769,12 @@ function updateTierPreview(k) {
   const m5 = Math.max(1, Number(document.getElementById('t5h_' + k)?.value || 4));
   const wp = Math.max(10, Math.min(100, Number(document.getElementById('twp_' + k)?.value || 60)));
   const am = Math.max(1, Number(document.getElementById('tam_' + k)?.value || 1));
+  const mum = Math.max(1, Number(document.getElementById('tmum_' + k)?.value || 1));
   const daily = 10 * mm;
   const w5h = Math.min(daily, Math.max(m5, Math.floor((daily * wp) / 100)));
   const arts = 2 * am;
-  el.innerHTML = `База 10/2: <span style="white-space:nowrap">${daily}&nbsp;сообщ/д</span> · <span style="white-space:nowrap">${w5h}&nbsp;за 5ч</span> · <span style="white-space:nowrap">${arts}&nbsp;арт</span>`;
+  const songs = 1 * mum;
+  el.innerHTML = `База 10/2/1: <span style="white-space:nowrap">${daily}&nbsp;сообщ</span> · <span style="white-space:nowrap">${w5h}&nbsp;за 5ч</span> · <span style="white-space:nowrap">${arts}&nbsp;арт</span> · <span style="white-space:nowrap">${songs}&nbsp;песн</span>`;
 }
 
 async function saveTiers() {
@@ -1774,6 +1787,7 @@ async function saveTiers() {
         min_5h_msg: Number(document.getElementById('t5h_' + k)?.value || 4),
         window_5h_pct: Number(document.getElementById('twp_' + k)?.value || 60),
         art_mult: Number(document.getElementById('tam_' + k)?.value || 1),
+        music_mult: Number(document.getElementById('tmum_' + k)?.value || 1),
       };
     }
     const r = await api('/api/tiers', { method: 'PUT', body: JSON.stringify({ tiers }) });
@@ -2156,7 +2170,7 @@ async function loadAll(notify = false) {
     <td data-label="Чат" class="tabular mono">${s.chat_id}</td>
     <td data-label="Пользователь"><strong>${esc(s.display_name || s.username || s.user_id)}</strong> <span class="mono" style="color:var(--ink-3)">${s.user_id}</span></td>
     <td data-label="Тариф"><span class="ax-badge blue">${esc((TIERS[s.tier]?.label) || s.tier.toUpperCase())}</span></td>
-    <td data-label="Бонусы" class="tabular">сообщ: ${s.bonus_msg}, арты: ${s.bonus_art}</td>
+    <td data-label="Бонусы" class="tabular">сообщ: ${s.bonus_msg}, арты: ${s.bonus_art}, песни: ${s.bonus_music ?? 0}</td>
   </tr>`).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--ink-2);padding:24px">Пока все участники на тарифе FREE.</td></tr>';
 
   // Fandom Lore list
@@ -2291,7 +2305,7 @@ function renderChats() {
 
     const actRows = (act.users || []).map(u => `<tr>
       <td data-label="Участник"><strong>${esc(u.name)}</strong><div style="font-size:12px;color:var(--ink-3)">${u.user_id} · ${esc(u.tier.toUpperCase())}</div></td>
-      <td data-label="Исп." class="tabular">${u.msg_used} / ${u.total_available}</td>
+      <td data-label="Исп." class="tabular">${u.msg_used} / ${u.total_available}<div style="font-size:12px;color:var(--ink-3)">арты ${u.art_used ?? 0}/${u.art_available ?? 2} · песни ${u.music_used ?? 0}/${u.music_available ?? 1}</div></td>
       <td data-label="Ост." class="tabular"><span class="ax-badge ${u.remaining > 0 ? 'green' : 'red'}">${u.remaining}</span></td>
       <td data-label="Квота">
         <div class="ax-row" style="flex-wrap:nowrap;gap:6px">
@@ -2321,7 +2335,7 @@ function renderChats() {
           </div>
           <div class="chat-folder-meta">
             <span class="mono">${cid}</span>
-            <span>${act.chat_budget.msg_used}/${c.daily_msg_limit || '∞'} сообщ · ${act.chat_budget.art_used}/${c.daily_art_limit || '∞'} арт</span>
+            <span>${act.chat_budget.msg_used}/${c.daily_msg_limit || '∞'} сообщ · ${act.chat_budget.art_used}/${c.daily_art_limit || '∞'} арт · ${act.chat_budget.music_used ?? 0}/${c.daily_music_limit || '∞'} песн</span>
             <span id="cmeta_mode_${cid}">${esc(modeLabel)}</span>
           </div>
         </div>
@@ -2347,8 +2361,8 @@ function renderChats() {
               ${numRowHtml(`cda_${cid}`, 'Артов чата', c.daily_art_limit ?? 10, { min: 0, max: 1000, step: 1 })}
               ${numRowHtml(`cudm_${cid}`, 'Юзер / день', c.user_daily_msg_limit ?? 10, { min: 0, max: 1000, step: 1 })}
               ${numRowHtml(`cuda_${cid}`, 'Артов юзера', c.user_daily_art_limit ?? 2, { min: 0, max: 200, step: 1 })}
-              ${numRowHtml(`cdmus_${cid}`, 'Песен чата', c.daily_music_limit ?? 3, { min: 0, max: 200, step: 1 })}
-              ${numRowHtml(`cudmus_${cid}`, 'Песен юзера', c.user_daily_music_limit ?? 1, { min: 0, max: 50, step: 1 })}
+              ${numRowHtml(`cdmus_${cid}`, 'Песен чата', c.daily_music_limit ?? 0, { min: 0, max: 200, step: 1, hint: '0 = без потолка' })}
+              ${numRowHtml(`cudmus_${cid}`, 'Песен юзера', c.user_daily_music_limit ?? 1, { min: 0, max: 50, step: 1, hint: 'отд. от артов' })}
               <div class="chat-inline-field">
                 <label for="cmbo_${cid}">Пузырей макс.</label>
                 <select id="cmbo_${cid}" class="ax-select sm">${burstOptionsHtml(c.max_burst_override ?? 0)}</select>
@@ -2788,7 +2802,7 @@ async function saveChat(id) {
         daily_art_limit: +document.getElementById('cda_' + id).value,
         user_daily_msg_limit: +document.getElementById('cudm_' + id).value,
         user_daily_art_limit: +document.getElementById('cuda_' + id).value,
-        daily_music_limit: +(document.getElementById('cdmus_' + id)?.value ?? 3),
+        daily_music_limit: +(document.getElementById('cdmus_' + id)?.value ?? 0),
         user_daily_music_limit: +(document.getElementById('cudmus_' + id)?.value ?? 1),
         max_burst_override: +document.getElementById('cmbo_' + id).value,
         art_cooldown_sec: +document.getElementById('cacd_' + id).value,
@@ -3046,6 +3060,7 @@ async function saveSub() {
         days: +document.getElementById('subDays').value,
         bonus_msg: +document.getElementById('subBM').value,
         bonus_art: +document.getElementById('subBA').value,
+        bonus_music: +(document.getElementById('subBMU')?.value ?? 0),
       }),
     });
     toast('Подписка сохранена', 'success');

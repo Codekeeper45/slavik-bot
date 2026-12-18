@@ -83,7 +83,9 @@ TOOL_SCHEMA: dict[str, Any] = {
             "3) `direct_arrange` — аранжировка/ремикс/добавление вокала строго по таймлайну загруженного инструментала (без вокала в исходнике, 3с–5мин); "
             "4) `edit` — многоходовое редактирование прошлого трека Lyria по `track_id`/`edit_msg_id`/`'last'` "
             "(inpaint по таймкоду, extend/prepend/insert, single-stem isolate/remove/add/swap 1 стем за вызов, cover/смена жанра, правка/перевод текста); "
-            "5) `list_tracks`/`get_track` — список и тексты прошлых треков чата. Перед сложной песней/правкой стемов можно прочесть `read_skill('lyria_music_studio')`."
+            "5) `list_tracks`/`get_track` — список и тексты прошлых треков чата. "
+            "Перед созданием песни рекомендуется прочесть `read_skill(names=['songwriting_and_genres', 'lyria_music_studio'])` — "
+            "там матрица жанров, приёмы анти-слоп лирики и техника промптинга Lyria 4 (у участников отдельный лимит — 1 песня/день, делай сразу качественно)."
         ),
         "parameters": {
             "type": "object",
@@ -672,37 +674,44 @@ class MusicStudio:
                 raise ValueError(f"Аудио-референс слишком короткий ({out_dur:.1f}с) — Lyria 4 требует минимум 3 секунды.")
             return dst, "mp3", out_dur, ref_label
 
-    async def _check_music_quota(self, executor: Any) -> tuple[bool, str]:
+    async def _acquire_music_quota(self, executor: Any) -> tuple[bool, str, Optional[Any]]:
+        """Atomically check and reserve 1 Lyria 4 song slot via QuotaManager (fully decoupled from art/msg quotas).
+        Always call `_refund_music_quota` if generation/validation fails so the user never loses their 1 song."""
         c = executor.ctx
         if not int(c.chat.get("allow_music", 1)):
-            return False, "Генерация музыки Lyria 4 отключена в настройках этого чата."
+            return False, "Генерация музыки Lyria 4 отключена в настройках этого чата.", None
+        if c.quotas is not None and hasattr(c.quotas, "check_and_consume"):
+            from .quotas import format_quota_denial_reason
+            q_dec = await c.quotas.check_and_consume(
+                c.chat_id, c.quota_user_id, kind="music", is_dm=bool(c.is_dm)
+            )
+            if not q_dec.allowed:
+                return False, format_quota_denial_reason(q_dec), q_dec
+            return True, "", q_dec
+        # Fallback when QuotaManager is omitted (isolated unit tests)
         if c.is_owner and not int(c.chat.get("limit_owner", 0)):
-            return True, ""
-        # Local calendar day start (UTC+5)
+            return True, "", None
         now_loc = datetime.now(TZ_LOCAL)
         day_start = now_loc.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        chat_lim = int(c.chat.get("daily_music_limit") or 3)
-        user_base_lim = int(c.chat.get("user_daily_music_limit") or 1)
-        mult = 1
-        if c.quotas is not None and hasattr(c.quotas, "get_effective_tier"):
-            try:
-                from .quotas import TIER_SPECS
-                tier, _, _, _ = await c.quotas.get_effective_tier(c.chat_id, c.quota_user_id)
-                if tier == "owner":
-                    return True, ""
-                mult = int((TIER_SPECS.get(tier) or {}).get("art_mult") or 1)
-            except Exception:
-                mult = 1
-        eff_user_lim = max(1, user_base_lim * mult)
+        chat_lim = int(c.chat.get("daily_music_limit") or 0)
+        raw_user_lim = c.chat.get("user_daily_music_limit")
+        user_lim = 1 if raw_user_lim is None else max(0, int(raw_user_lim))
         if chat_lim > 0:
             chat_used = await c.db.count_music_tracks_since(c.chat_id, day_start)
             if chat_used >= chat_lim:
-                return False, f"Дневной лимит песен Lyria 4 для этого чата исчерпан ({chat_used}/{chat_lim})."
-        if eff_user_lim > 0:
-            user_used = await c.db.count_music_tracks_since(c.chat_id, day_start, user_id=c.quota_user_id)
-            if user_used >= eff_user_lim:
-                return False, f"Личный дневной лимит песен Lyria 4 исчерпан ({user_used}/{eff_user_lim})."
-        return True, ""
+                return False, f"Дневной лимит песен Lyria 4 для этого чата исчерпан ({chat_used}/{chat_lim}).", None
+        user_used = await c.db.count_music_tracks_since(c.chat_id, day_start, user_id=c.quota_user_id)
+        if user_used >= user_lim:
+            return False, f"Личный дневной лимит песен Lyria 4 исчерпан ({user_used}/{user_lim}).", None
+        return True, "", None
+
+    @staticmethod
+    async def _refund_music_quota(c: Any, q_dec: Optional[Any]) -> None:
+        if q_dec is not None and c.quotas is not None and hasattr(c.quotas, "refund_music"):
+            try:
+                await c.quotas.refund_music(c.chat_id, c.quota_user_id, q_dec)
+            except Exception:
+                pass
 
     async def execute_tool(self, executor: Any, args: dict[str, Any]) -> str:
         c = executor.ctx
@@ -753,7 +762,7 @@ class MusicStudio:
             )
 
         # ---- Generative / editing actions ----
-        allowed, deny_msg = await self._check_music_quota(executor)
+        allowed, deny_msg, q_dec = await self._acquire_music_quota(executor)
         if not allowed:
             set_call_ok(False)
             record_call_effect("status", "quota_denied")
@@ -787,6 +796,7 @@ class MusicStudio:
         caption = str(args.get("caption") or "").strip()
 
         if action == "generate" and not (raw_prompt or lyrics):
+            await self._refund_music_quota(c, q_dec)
             set_call_ok(False)
             return "Ошибка: укажи `prompt` (описание стиля/темы трека) и/или `lyrics` (текст песни)."
 
@@ -823,6 +833,7 @@ class MusicStudio:
                 c, raw_tid=args.get("track_id"), edit_msg_id=int(args.get("edit_msg_id") or 0)
             )
             if not parent:
+                await self._refund_music_quota(c, q_dec)
                 set_call_ok(False)
                 return (
                     "Не найден прошлый трек Lyria 4 для редактирования. Укажи `track_id`, `edit_msg_id` "
@@ -833,6 +844,7 @@ class MusicStudio:
             ref_summary = f"edit #{parent_track_id} ({edit_kind or 'general'})"
             prev_saved = list(parent.get("messages") or [])
             if not prev_saved:
+                await self._refund_music_quota(c, q_dec)
                 set_call_ok(False)
                 return f"У трека #{parent_track_id} не сохранена история цепочки для многоходового редактирования."
             persist_messages = copy.deepcopy(prev_saved) + [{"role": "user", "content": final_prompt}]
@@ -847,6 +859,7 @@ class MusicStudio:
                     ref_track_id=int(args.get("ref_track_id") or 0),
                 )
             except Exception as re_err:
+                await self._refund_music_quota(c, q_dec)
                 set_call_ok(False)
                 return f"Ошибка подготовки аудио-референса: {re_err}"
             ref_summary = f"{action}: {ref_lbl} ({ref_dur:.1f}с, {ref_fmt})"
@@ -884,6 +897,7 @@ class MusicStudio:
                 seed=(int(seed) if seed is not None else None),
             )
         except Exception as e:
+            await self._refund_music_quota(c, q_dec)
             set_call_ok(False)
             record_call_effect("status", "provider_error")
             await c.db.log_audit(
@@ -1059,6 +1073,7 @@ class MusicStudio:
                 "latency_ms": gen["latency_ms"],
                 "cost_usd": gen["cost_usd"],
                 "editable_next_turn": bool(reasoning_details),
+                "remaining_music_today": (int(q_dec.remaining_music) if q_dec is not None else None),
                 "ref_summary": ref_summary,
                 "workspace_path": ws_exported,
                 "song_plan_and_lyrics": song_plan[:2600],
