@@ -188,7 +188,9 @@ async def chat_post(post, *args, **kwargs):
         status = getattr(response, "status_code", 0)
         record(
             "model.output",
-            dict(visible, status=status),
+            dict(visible, status=status, model=payload.get("model"),
+                 failure=next((key for key in ("usage_limit_reached", "auth_unavailable", "rate_limit")
+                               if status >= 400 and key in response.text[:3000]), None)),
             ms=int(1000 * (time.monotonic() - started)),
             ok=status == 200,
             parent=sid,

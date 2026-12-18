@@ -220,8 +220,8 @@ class SandboxBridgeMixin:
                         if getattr(a_p, "file_name", None):
                             fname_p = str(a_p.file_name)
                             break
-                dl_p = await c.client.download_media(m_p, file=bytes)
-                raw_p = bytes(dl_p) if dl_p else b""
+                from ..media_cache import download_media_cached
+                raw_p = await download_media_cached(c.client, m_p, chat_id=int(c.chat_id), msg_id=mid_p, timeout=30.0)
                 c.verified_msg_ids.add(mid_p)
             elif tgt_p:
                 fp_p, raw_p = self._read_ws_file(str(tgt_p), max_bytes=15 * 1024 * 1024)

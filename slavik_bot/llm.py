@@ -23,6 +23,42 @@ from .telemetry import current_scope, emit_event
 
 log = logging.getLogger("slavik.llm")
 
+TERRA = "gpt-6.1-terra"
+FLASH = "opencode-go/glm-5.3-flash"
+
+
+class DialogueUnavailable(RuntimeError):
+    """No model accepted the next step. The caller owns any existing effects."""
+
+
+def dialogue_messages(messages, route):
+    """Inject/update actual route in the volatile tail WITHOUT mutating messages[0] (preserves KV-cache prefix!)."""
+    if not messages:
+        return messages
+    line = f"Твоя активная модель в этом ходе: {route}. Соблюдай правила раскрытия модели."
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+    # Update existing dynamic context line if present in any non-prefix message
+    for idx in range(len(out) - 1, 0, -1):
+        m = out[idx]
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, str) and "Твоя активная модель в этом ходе:" in c:
+            out[idx]["content"] = re.sub(
+                r"^-?\s*Твоя активная модель в этом ходе:.*$",
+                f"- {line}",
+                c,
+                count=1,
+                flags=re.M,
+            )
+            return out
+    # Otherwise insert right before the last user message (or append) so messages[0] stays byte-identical
+    note = {"role": "system", "content": line}
+    if len(out) >= 2:
+        out.insert(-1, note)
+    else:
+        out.append(note)
+    return out
+
+
 FALLBACK_CHAT_MODELS = (
     "gpt-6.1-terra",
     "gpt-5.6-terra",
@@ -220,7 +256,7 @@ _POLICY_REFUSAL_ERR_RE = re.compile(
     re.I,
 )
 _POLICY_REFUSAL_TXT_RE = re.compile(
-    r"^(?:sorry|i\s+(?:cannot|can't|am\s+unable\s+to)|as\s+an\s+ai|извини(?:те)?,?\s+(?:но\s+)?я\s+не\s+могу|я\s+не\s+могу\s+(?:помочь|обработать|описать|выполнить))",
+    r"^(?:sorry|i\s+(?:cannot|can't|am\s+unable\s+to)|as\s+an\s+ai|извини(?:те)?,?\s+(?:но\s+)?я\s+не\s+могу|я\s+не\s+могу\s+(?:помочь|обработать|описать|выполнить)|抱歉.{0,20}无法处理|我无法处理这个请求)",
     re.I,
 )
 
@@ -501,6 +537,7 @@ class LLMClient:
         self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
         self._stt_key_idx = 0
         self._audio_proxy_cooldown_until: float = 0.0
+        self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._usage_cb: Optional[Any] = None
         self.configure_custom_provider()
@@ -547,6 +584,15 @@ class LLMClient:
             reason = "model_not_found"
         elif status_code in (429, 503) and ("usage_limit_reached" in low or "auth_unavailable" in low or "rate_limit" in low):
             dur = 180.0
+            if key == TERRA and "usage_limit_reached" in low:
+                self._quota_checks = min(4, getattr(self, "_quota_checks", 0) + 1)
+                dur = min(900, 120 * 2 ** (self._quota_checks - 1))
+                # The proxy sometimes embeds a JSON provider error inside its message.
+                resets = re.findall(r'resets?_at[^0-9]{1,12}([0-9]{10})(?![0-9])', low)
+                delays = re.findall(r'(?:resets_in_seconds|retry_after)[^0-9]{1,12}([0-9]+)', low)
+                waits = [int(x)-time.time() for x in resets] + [int(x) for x in delays]
+                if positive := [x for x in waits if x > 0]:
+                    dur = min(positive)
             reason = "quota_or_rate_limit"
         elif status_code in (502, 503, 504):
             dur = 120.0
@@ -1311,12 +1357,23 @@ class LLMClient:
     ) -> dict[str, Any]:
         from .flight import chat_post
         primary = model or self.settings.default_chat_model
-        raw_candidates = [primary] + ([m for m in FALLBACK_CHAT_MODELS if m != primary] if allow_fallback else [])
+        dialogue = session_key.startswith(("chat_", "agenda_", "browser_bg_out_"))
+        pool = FALLBACK_CHAT_MODELS
+        if dialogue and primary in (TERRA, FLASH):
+            pool = (FLASH, "opencode-go/deepseek-v4.1-flash")
+        elif not dialogue:
+            pool = tuple(m for m in pool if m != TERRA)
+        raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
         candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
         last_err: Optional[Exception] = None
         started = time.monotonic()
 
+        from .flight import record
         for idx, mdl_spec in enumerate(candidates):
+            if dialogue:
+                record("route.attempt", {"requested": primary, "selected": mdl_spec,
+                       "retry_after_s": round(self._cooldown_remaining(TERRA)),
+                       "previous_failure": type(last_err).__name__ if last_err else None})
             # Never let a fallback cascade hold a chat lock for many minutes
             if idx > 0 and time.monotonic() - started > CHAT_FALLBACK_BUDGET_SEC:
                 log.warning("LLM fallback budget exhausted after %d candidates", idx)
@@ -1324,7 +1381,7 @@ class LLMClient:
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
             payload: dict[str, Any] = {
                 "model": wire_model,
-                "messages": messages,
+                "messages": dialogue_messages(messages, mdl_spec) if dialogue else messages,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
@@ -1351,6 +1408,7 @@ class LLMClient:
             elif eff_norm:
                 payload["reasoning_effort"] = eff_norm
 
+            previous_error = last_err
             t0 = time.monotonic()
             rem_budget = max(10.0, CHAT_FALLBACK_BUDGET_SEC - (t0 - started)) if idx > 0 else 120.0
             if timeout is not None and float(timeout) > 0:
@@ -1375,7 +1433,7 @@ class LLMClient:
                 if r.status_code >= 400:
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
-                    self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:400])
+                    self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:3000])
                     log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
                     if idx + 1 < len(candidates):
                         emit_event(
@@ -1502,6 +1560,12 @@ class LLMClient:
                             )
                         last_err = RuntimeError(f"empty answer from {mdl_spec}")
                         continue
+                if mdl_spec == TERRA:
+                    self._quota_checks = 0
+                    self._model_cooldowns.pop(TERRA, None)
+                if dialogue:
+                    record("route.result", {"requested": primary, "selected": mdl_spec,
+                           "reported": data.get("model"), "retry_after_s": round(self._cooldown_remaining(TERRA))})
                 usage = data.get("usage") or {}
                 _ct_opt = extract_cached_tokens_opt(usage)
                 _pt_v = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
@@ -1549,14 +1613,14 @@ class LLMClient:
                     )
                 last_err = e
                 continue
+            finally:
+                if last_err is not None and last_err is not previous_error:
+                    self._dispatch_usage(subsystem=infer_subsystem_from_session(session_key, default="main_llm"),
+                        model=mdl_spec, latency_ms=int((time.monotonic()-t0)*1000),
+                        ok=False, error=str(last_err or type(last_err).__name__)[:240])
 
-        self._dispatch_usage(
-            subsystem=infer_subsystem_from_session(session_key, default="main_llm"),
-            model=primary,
-            latency_ms=int((time.monotonic() - started) * 1000),
-            ok=False,
-            error=str(last_err or "all_models_unavailable")[:240],
-        )
+        if dialogue and allow_fallback:
+            raise DialogueUnavailable(str(last_err or "routes unavailable")) from last_err
         raise last_err or RuntimeError("Все модели сейчас недоступны")
 
     async def vision_describe(

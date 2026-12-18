@@ -684,14 +684,20 @@ class TosterArchive:
                     pass
 
     def videos(self, *, video: str = "", date_from: str = "", date_to: str = "", order: str = "newest",
-               limit: int = 30) -> dict[str, Any]:
-        limit = max(1, min(60, int(limit or 30)))
+               offset: int = 0, limit: int = 30) -> dict[str, Any]:
+        limit = max(1, min(100, int(limit or 30)))
+        offset = max(0, int(offset or 0))
         with self._lock, closing(self._conn()) as conn:
             vids = self._videos(conn)
             ids = self._filter_videos(vids, video, date_from, date_to)
-            ids.sort(key=lambda i: str(vids[i]["upload_date"] or ""), reverse=(order != "oldest"))
+            ord_low = str(order or "newest").strip().lower()
+            if ord_low in ("alpha", "title", "az", "alphabetical"):
+                ids.sort(key=lambda i: str(vids[i]["title"] or "").casefold())
+            else:
+                ids.sort(key=lambda i: str(vids[i]["upload_date"] or ""), reverse=(ord_low != "oldest"))
+            page_ids = ids[offset:offset + limit]
             out = []
-            for i in ids[:limit]:
+            for i in page_ids:
                 v = vids[i]
                 try:
                     roster = json.loads(v["roster_json"] or "[]")
@@ -702,9 +708,12 @@ class TosterArchive:
                     "duration": _clock(float(v["duration_sec"] or 0)), "in_archive": v["stage"] == "done",
                     "players": ", ".join(str(x) for x in roster[:16]), "link": _link(i, 0),
                 })
+            has_more = (offset + len(out)) < len(ids)
             return {"applied": {"action": "videos", "video": video, "date_from": date_from, "date_to": date_to,
-                                "order": order},
-                    "coverage": self._coverage(vids), "matched": len(ids), "videos": out}
+                                "order": order, "offset": offset, "limit": limit},
+                    "coverage": self._coverage(vids), "matched": len(ids), "offset": offset,
+                    "has_more": has_more, "next_offset": (offset + len(out)) if has_more else None,
+                    "videos": out}
 
     def events(self, queries, *, video="", date_from="", date_to="", speaker="", offset=0, limit=5):
         terms = []
@@ -1308,7 +1317,8 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         if action == "videos":
             return {"ok": True, **await asyncio.to_thread(
                 arch.videos, video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
-                date_to=str(args.get("date_to") or ""), order=order or "newest", limit=_safe_int(args.get("limit"), 30))}
+                date_to=str(args.get("date_to") or ""), order=order or "newest",
+                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 30))}
         if action == "read":
             out = await asyncio.to_thread(arch.read, video=str(args.get("video") or ""), t=args.get("t") or 0)
             return {"ok": not bool(out.get("error")), **out}

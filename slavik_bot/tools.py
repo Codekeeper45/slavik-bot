@@ -1772,7 +1772,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if name == "sticker_pack":
             return act == "info"
         if name == "reminders":
-            return act == "list"
+            return act in ("list", "list_events")
         if name == "chat_game":
             return act in ("status", "leaderboard")
         if name == "click_bot_button":

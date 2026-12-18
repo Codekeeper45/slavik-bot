@@ -1072,10 +1072,50 @@ class SlavikUserbot:
                     await self.enrichment.handle_service_action(self.client, event)
                 except Exception as sa_e:
                     log.debug("service action enrichment skipped: %s", sa_e)
-                uids = [int(u.id) for u in (await event.get_users() or [])]
+                users_list = list(await event.get_users() or [])
+                uids = [int(u.id) for u in users_list]
+                cid = int(event.chat_id)
+                # Real event subscriptions for other participants (join / rejoin / leave)
+                if self.me.id not in uids and users_list:
+                    is_join = bool(getattr(event, "user_added", False) or getattr(event, "user_joined", False))
+                    is_leave = bool(getattr(event, "user_left", False) or getattr(event, "user_kicked", False))
+                    if is_join or is_leave:
+                        subs = await self.db.list_event_subscriptions(cid, status="active")
+                        if subs:
+                            ev_msg_id = int(getattr(getattr(event, "action_message", None), "id", 0) or getattr(event, "id", 0) or 0)
+                            for u_obj in users_list:
+                                uid_other = int(getattr(u_obj, "id", 0) or 0)
+                                if not uid_other or uid_other == self.me.id or getattr(u_obj, "bot", False):
+                                    continue
+                                has_hist = await self.db.has_user_history_in_chat(cid, uid_other)
+                                kind_ev = ("member_rejoin" if has_hist else "member_join") if is_join else "member_leave"
+                                uname_o = str(getattr(u_obj, "username", "") or "").strip()
+                                dname_o = " ".join(p for p in (getattr(u_obj, "first_name", ""), getattr(u_obj, "last_name", "")) if p).strip() or uname_o or f"id={uid_other}"
+                                for sub in subs:
+                                    sev = str(sub.get("event_type") or "member_join")
+                                    if sev != kind_ev and not (sev == "member_join" and kind_ev == "member_join"):
+                                        continue
+                                    if not await self.db.record_event_subscription_run(int(sub["id"]), cid, uid_other, ev_msg_id):
+                                        continue
+                                    about_ev = (
+                                        f"[СОБЫТИЕ {kind_ev}] Участник: {dname_o}"
+                                        + (f" (@{uname_o})" if uname_o else "")
+                                        + f" (id={uid_other}, впервые_в_истории={'нет' if has_hist else 'да'}"
+                                        + (f", msg_id=#{ev_msg_id}" if ev_msg_id else "")
+                                        + f"). Поручение подписки #{sub['id']}: {sub['instruction']}"
+                                    )
+                                    await self.db.create_agenda_item(
+                                        cid,
+                                        f"@{uname_o}" if uname_o else dname_o,
+                                        about_ev[:480],
+                                        time.time(),
+                                        created_by=int(sub.get("created_by") or 0),
+                                        thread_id=int(sub.get("thread_id") or 0),
+                                        source_event_id=ev_msg_id,
+                                    )
+                    return
                 if self.me.id not in uids:
                     return
-                cid = int(event.chat_id)
                 if event.user_kicked or event.user_left:
                     chat_row = await self.db.get_chat(cid) or {}
                     title = str(chat_row.get("title") or cid)

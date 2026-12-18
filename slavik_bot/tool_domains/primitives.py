@@ -383,9 +383,10 @@ async def exec_inspect_attachment(
             f"📎 Файл `{fname or 'document'}` в #{mid} слишком большой ({fsize / 1_048_576:.1f} МБ, лимит хоста 15 МБ). "
             "При необходимости обработай его потоково в python_repl."
         )
-    raw = await ctx.client.download_media(m, file=bytes)
+    from ..media_cache import download_media_cached
+    raw = await download_media_cached(ctx.client, m, chat_id=int(ctx.chat_id), msg_id=mid, timeout=30.0)
     if not raw:
-        return f"Не удалось скачать вложение из сообщения #{mid}."
+        return f"Не удалось скачать вложение из сообщения #{mid} (таймаут или обрыв загрузки)."
     if isinstance(raw, (bytearray, memoryview)):
         raw = bytes(raw)
     ctx.verified_msg_ids.add(mid)

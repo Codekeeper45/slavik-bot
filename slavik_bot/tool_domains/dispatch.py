@@ -285,9 +285,16 @@ class ToolDispatchMixin:
                     return "Неизвестное action для sticker_pack (используй 'info' или 'add')."
             elif name == "reminders":
                 act = str(args.get("action") or "").strip().lower()
-                _rem_map = {"schedule": "schedule_followup", "list": "list_reminders", "cancel": "cancel_reminder"}
+                _rem_map = {
+                    "schedule": "schedule_followup",
+                    "list": "list_reminders",
+                    "cancel": "cancel_reminder",
+                    "subscribe_event": "subscribe_event",
+                    "list_events": "list_events",
+                    "cancel_event": "cancel_event",
+                }
                 if act not in _rem_map:
-                    return "Неизвестное action для reminders (schedule|list|cancel)."
+                    return "Неизвестное action для reminders (schedule|list|cancel|subscribe_event|list_events|cancel_event)."
                 name = _rem_map[act]
             elif name == "chat_game":
                 act = str(args.get("action") or "").strip().lower()
@@ -1492,6 +1499,42 @@ class ToolDispatchMixin:
                     except Exception:
                         pass
                 return f"Напоминание #{rid} отменено." if ok else f"Активное напоминание #{rid} в этом чате не найдено."
+
+            if name == "subscribe_event":
+                if not (getattr(c, "is_owner", False) or getattr(c, "is_chat_admin", False) or getattr(c, "is_dm", False)):
+                    return "Подписку на события чата могут создавать только Embro или администраторы этого чата."
+                ev_type = str(args.get("event_type") or "member_join").strip().lower()
+                if ev_type not in ("member_join", "member_rejoin", "member_leave"):
+                    ev_type = "member_join"
+                instr = str(args.get("about") or "").strip()[:480]
+                if not instr:
+                    return "Укажи в `about` точное поручение, что делать при событии."
+                media_ref = str(args.get("target_user") or "").strip()[:200]
+                sid = await c.db.create_event_subscription(
+                    c.chat_id,
+                    ev_type,
+                    instr,
+                    media_ref=media_ref,
+                    created_by=int(c.sender_id or 0),
+                    thread_id=int(getattr(c, "thread_id", 0) or 0),
+                )
+                return f"Подписка #{sid} активна ({ev_type}): {instr}"
+
+            if name == "list_events":
+                subs = await c.db.list_event_subscriptions(c.chat_id, status="active")
+                if not subs:
+                    return "В этом чате нет активных подписок на события."
+                return "\n".join(
+                    f"• #{s['id']} | {s['event_type']} | срабатываний: {s.get('fire_count', 0)} | {s['instruction']}"
+                    for s in subs
+                )
+
+            if name == "cancel_event":
+                if not (getattr(c, "is_owner", False) or getattr(c, "is_chat_admin", False) or getattr(c, "is_dm", False)):
+                    return "Отменять подписку на события могут только Embro или администраторы этого чата."
+                rid = int(args.get("reminder_id") or 0)
+                ok = await c.db.cancel_event_subscription(rid, chat_id=c.chat_id)
+                return f"Подписка #{rid} отменена." if ok else f"Активная подписка #{rid} в этом чате не найдена."
 
             if name == "hybrid_search":
                 if c.vec_mem is None:

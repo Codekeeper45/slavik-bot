@@ -289,6 +289,31 @@ CREATE TABLE IF NOT EXISTS agenda_items (
 );
 CREATE INDEX IF NOT EXISTS idx_agenda_due ON agenda_items(status, ping_at);
 
+CREATE TABLE IF NOT EXISTS event_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL DEFAULT 'member_join',
+    instruction TEXT NOT NULL,
+    media_ref TEXT NOT NULL DEFAULT '',
+    created_by INTEGER NOT NULL DEFAULT 0,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at REAL NOT NULL DEFAULT 0,
+    last_fired_at REAL NOT NULL DEFAULT 0,
+    fire_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_evsub_chat ON event_subscriptions(chat_id, status, event_type);
+
+CREATE TABLE IF NOT EXISTS event_subscription_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    target_user_id INTEGER NOT NULL DEFAULT 0,
+    event_msg_id INTEGER NOT NULL DEFAULT 0,
+    fired_at REAL NOT NULL DEFAULT 0,
+    UNIQUE(sub_id, chat_id, target_user_id, event_msg_id)
+);
+
 CREATE TABLE IF NOT EXISTS lore (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     slug TEXT UNIQUE NOT NULL,
@@ -3257,6 +3282,77 @@ class Database:
         )
         row = await cur.fetchone()
         return int(row["c"]) if row else 0
+
+    # ---- Event Subscriptions (real ChatAction triggers) ----
+    async def create_event_subscription(
+        self,
+        chat_id: int,
+        event_type: str,
+        instruction: str,
+        *,
+        media_ref: str = "",
+        created_by: int = 0,
+        thread_id: int = 0,
+    ) -> int:
+        now = time.time()
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "INSERT INTO event_subscriptions(chat_id, event_type, instruction, media_ref, created_by, thread_id, status, created_at) "
+                "VALUES(?,?,?,?,?,?, 'active', ?)",
+                (int(chat_id), str(event_type or "member_join")[:40], str(instruction)[:500],
+                 str(media_ref or "")[:240], int(created_by or 0), int(thread_id or 0), now),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def list_event_subscriptions(self, chat_id: int, *, status: str = "active") -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM event_subscriptions WHERE chat_id = ? AND status = ? ORDER BY id ASC",
+            (int(chat_id), str(status or "active")),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def cancel_event_subscription(self, sub_id: int, *, chat_id: int = 0) -> bool:
+        async with self._write_lock:
+            if chat_id:
+                cur = await self.conn.execute(
+                    "UPDATE event_subscriptions SET status = 'cancelled' WHERE id = ? AND chat_id = ? AND status = 'active'",
+                    (int(sub_id), int(chat_id)),
+                )
+            else:
+                cur = await self.conn.execute(
+                    "UPDATE event_subscriptions SET status = 'cancelled' WHERE id = ? AND status = 'active'",
+                    (int(sub_id),),
+                )
+            await self.conn.commit()
+            return int(cur.rowcount or 0) > 0
+
+    async def record_event_subscription_run(
+        self, sub_id: int, chat_id: int, target_user_id: int, event_msg_id: int
+    ) -> bool:
+        """Atomically record an execution key; returns False if already fired (restart-safe idempotency)."""
+        now = time.time()
+        async with self._write_lock:
+            try:
+                await self.conn.execute(
+                    "INSERT INTO event_subscription_runs(sub_id, chat_id, target_user_id, event_msg_id, fired_at) VALUES(?,?,?,?,?)",
+                    (int(sub_id), int(chat_id), int(target_user_id or 0), int(event_msg_id or 0), now),
+                )
+                await self.conn.execute(
+                    "UPDATE event_subscriptions SET last_fired_at = ?, fire_count = fire_count + 1 WHERE id = ?",
+                    (now, int(sub_id)),
+                )
+                await self.conn.commit()
+                return True
+            except Exception:
+                return False
+
+    async def has_user_history_in_chat(self, chat_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "SELECT 1 FROM messages WHERE chat_id = ? AND sender_id = ? LIMIT 1",
+            (int(chat_id), int(user_id)),
+        )
+        return (await cur.fetchone()) is not None
 
     # ---- Personas ----
     async def upsert_persona(

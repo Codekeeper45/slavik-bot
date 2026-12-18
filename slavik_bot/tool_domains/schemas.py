@@ -677,16 +677,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminders",
-            "description": "КОГДА: напоминания UTC+5: schedule («через X / завтра в HH:MM»), list, cancel.",
+            "description": "КОГДА: напоминания UTC+5 и подписки на события чата (вход новичка): schedule, list, cancel, subscribe_event, list_events, cancel_event.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["schedule", "list", "cancel"]},
+                    "action": {"type": "string", "enum": ["schedule", "list", "cancel", "subscribe_event", "list_events", "cancel_event"]},
                     "about": {"type": "string"},
                     "when": {"type": "string"},
                     "delay_minutes": {"type": "integer"},
                     "target_user": {"type": "string"},
                     "reminder_id": {"type": "integer"},
+                    "event_type": {"type": "string", "enum": ["member_join", "member_rejoin", "member_leave"]},
                 },
                 "required": ["action"],
             },

@@ -65,7 +65,7 @@ class DiagnosticsMonitor:
                 await alert_fn(f"✅ {w} снова отвечает за Славика (вместо неё писала {known}).")
                 return "restored"
             self._substitute_streak[w] = self._substitute_streak.get(w, 0) + 1
-            if known or self._substitute_streak[w] < 2:
+            if known == u or self._substitute_streak[w] < 2:
                 return ""
             await self.db.set_setting(key, u)
             await alert_fn(f"⚠️ {w} сейчас недоступна, за Славика пишет {u}. Сообщу, когда вернётся.")
