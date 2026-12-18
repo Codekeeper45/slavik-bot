@@ -502,18 +502,29 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         return fp, safe_read_workspace(fp, root=allowed_root, max_bytes=max_bytes)
 
     async def _download_msg_media(self, msg, max_bytes: int = MAX_FILE_BYTES, thumb: bool = False) -> bytes:
+        from .media_cache import download_media_cached
         from .media_utils import unwrap_story_media
 
         msg = await unwrap_story_media(self.ctx.client, msg)
         size = _msg_file_size(msg)
         if not thumb and size and size > max_bytes:
             raise ValueError(f"Медиа слишком большое ({size // 1_000_000} МБ, лимит {max_bytes // 1_000_000} МБ)")
+        cid = int(getattr(self.ctx, "chat_id", 0) or getattr(msg, "chat_id", 0) or 0)
+        mid = int(getattr(msg, "id", 0) or 0)
         if thumb:
-            raw, _ = await download_best_visual(self.ctx.client, msg, max_bytes=min(max_bytes, 16_000_000))
+            try:
+                raw, _ = await asyncio.wait_for(
+                    download_best_visual(self.ctx.client, msg, max_bytes=min(max_bytes, 16_000_000)),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"Таймаут скачивания превью из Telegram (>30с, #{mid})")
         else:
-            raw = await self.ctx.client.download_media(msg, file=bytes)
+            raw = await download_media_cached(
+                self.ctx.client, msg, chat_id=cid, msg_id=mid, timeout=35.0
+            )
         if not raw:
-            raise RuntimeError("Не удалось скачать медиа из Telegram")
+            raise RuntimeError(f"Не удалось скачать медиа из Telegram (таймаут или обрыв загрузки, #{mid})")
         if len(raw) > max_bytes:
             raise ValueError("Медиа слишком большое")
         return raw
@@ -1318,6 +1329,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 # Smart auto-lookup in Fish Audio catalog when a character/voice name is passed directly
                 try:
                     auto_hits = await c.fish.search(query=explicit_v, language="ru", limit=3)
+                    if not auto_hits:
+                        auto_hits = await c.fish.search(query=explicit_v, language="", limit=3)
                 except Exception:
                     auto_hits = []
                 if auto_hits:

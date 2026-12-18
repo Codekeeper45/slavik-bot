@@ -390,6 +390,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 "models": ", ".join(getattr(llm, "custom_models", []) or []),
             },
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
+            "route_health": llm.get_route_health() if hasattr(llm, "get_route_health") else {},
             "vector_stats": await db.get_vector_stats(),
             "tts_status": {
                 "fish_available": bool(getattr(getattr(bot, "fish", None), "available", False)),
@@ -408,6 +409,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         ta_avail = bool(ta_path and Path(ta_path).is_file())
         return {
             "health": bot.diag.get_health_snapshot() if getattr(bot, "diag", None) else {"status": "ok"},
+            "route_health": llm.get_route_health() if hasattr(llm, "get_route_health") else {},
             "vector_stats": await db.get_vector_stats(),
             "sqlite": {
                 "db_mb": round(db_p.stat().st_size / (1024 * 1024), 2) if db_p.is_file() else 0.0,

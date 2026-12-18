@@ -4617,9 +4617,16 @@ class SlavikUserbot:
                 (_trig_row_m and (_trig_row_m.get("media_type") or _trig_row_m.get("media_desc")))
                 or _tgt_has_media
             )
+            _eff_primary_now = str(model or "").strip()
+            if hasattr(self.llm, "effective_dialogue_route"):
+                try:
+                    _eff_primary_now = self.llm.effective_dialogue_route(_eff_primary_now)
+                except Exception:
+                    pass
             _skip_sc = (
                 (trigger_kind == "bot_callback_prompt")
                 or (_sc_mode == "consult_only")
+                or (_eff_primary_now.strip().lower() == _sc_mdl.strip().lower())
                 or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
             )
             from .turn_context import recall_brief

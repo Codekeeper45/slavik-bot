@@ -696,6 +696,11 @@ class TosterArchive:
             else:
                 ids.sort(key=lambda i: str(vids[i]["upload_date"] or ""), reverse=(ord_low != "oldest"))
             page_ids = ids[offset:offset + limit]
+            try:
+                from .archive_games import games_by_video
+                _gbv = games_by_video(conn)
+            except Exception:
+                _gbv = {}
             out = []
             for i in page_ids:
                 v = vids[i]
@@ -703,11 +708,14 @@ class TosterArchive:
                     roster = json.loads(v["roster_json"] or "[]")
                 except Exception:
                     roster = []
-                out.append({
+                row_v: dict[str, Any] = {
                     "id": i, "title": v["title"], "date": _date_h(str(v["upload_date"] or "")),
                     "duration": _clock(float(v["duration_sec"] or 0)), "in_archive": v["stage"] == "done",
                     "players": ", ".join(str(x) for x in roster[:16]), "link": _link(i, 0),
-                })
+                }
+                if _gbv:
+                    row_v["games_count"] = len(_gbv.get(i, []))
+                out.append(row_v)
             has_more = (offset + len(out)) < len(ids)
             return {"applied": {"action": "videos", "video": video, "date_from": date_from, "date_to": date_to,
                                 "order": order, "offset": offset, "limit": limit},
@@ -1294,7 +1302,8 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 query_games, arch, player=str(args.get("speaker") or "").strip(), role=str(args.get("role") or ""),
                 winner=str(args.get("winner") or ""), tie=bool(args.get("tie")), nominated_min=_safe_int(args.get("nominated_min"), 0),
                 video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
-                date_to=str(args.get("date_to") or ""), offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 25))
+                date_to=str(args.get("date_to") or ""), order=order or "newest",
+                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 25))
             return {"ok": not bool(out.get("error")), **out}
         if action == "scan":
             from .archive_scan import run as _scan

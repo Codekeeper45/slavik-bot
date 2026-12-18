@@ -458,7 +458,7 @@ async def generate_style_coach_hint(
     )
     from .prompt_assembler import _safe_display_name
 
-    ctx_lines = _compact_recent_dialogue(recent_msgs, max_items=16, owner_id=owner_id)
+    ctx_lines = _compact_recent_dialogue(recent_msgs, max_items=28, owner_id=owner_id)
     nsfw_tag = "18+ / свободный чат (допустим жёстче юмор/мат по делу)" if allow_nsfw else "обычный чат (остро и дерзко, но без перебора жести)"
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
@@ -469,7 +469,8 @@ async def generate_style_coach_hint(
         f"Дата: {now_str} | Чат: {chat_title or chat_id} | Режим: {nsfw_tag} | Триггер: {trigger_kind}{rx_off_note}"
         f"{extra_part}\n\n"
         f"Последние реплики:\n{ctx_lines}{rep_part}\n\n"
-        f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()}\n\n"
+        f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()}\n"
+        f"ВАЖНО ПРО АВТОРОВ: сейчас тебе пишет именно {cur_sender}. НЕ путай его с другими участниками из «Последние реплики» — не приписывай {cur_sender} чужие слова, покупки или мемы!\n\n"
         + (
             f"Славик сам советуется с тобой (догадка по контексту, подтекст, смелый ход или живая подача).\n{consult_request.strip()[:3500]}\n\n"
             "Задача советника (GLM 5.4): GPT часто буксует там, где нет прямой цитаты в источнике, и срывается в «подтверждения нет». "
@@ -507,6 +508,17 @@ async def generate_style_coach_hint(
             timeout=eff_timeout + 0.5,
         )
         hint = str((res or {}).get("content") or "").strip()
+        if re.fullmatch(r"[\s`\"']*\[?(?:SKIP(?:_COACH)?|KEEP|NO_COACH)\]?[\s`\"'.!]*", hint, re.I):
+            lat_ms = int((time.monotonic() - t0) * 1000)
+            return {
+                "ok": True,
+                "hint": "",
+                "skipped": True,
+                "model": str((res or {}).get("model") or mdl),
+                "intensity": lvl,
+                "latency_ms": lat_ms,
+                "error": "",
+            }
         if len(hint) > 1200:
             hint = hint[:1197].rstrip() + "..."
         lat_ms = int((time.monotonic() - t0) * 1000)

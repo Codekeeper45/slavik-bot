@@ -548,10 +548,10 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             raise ValueError("Кадры не читаются. Проверь кодек и длительность.")
         return {"seconds": duration, "frames_decoded": frames, "video": meta["streams"][0]}
 
-    def send_photo(self, path: str, caption: str = "") -> dict[str, Any]:
+    def send_photo(self, path: str, caption: str = "", reply_to: int = 0) -> dict[str, Any]:
         """Send an image from /workspace to the current chat (runs quick local visual preflight)."""
         warn = self._preflight_image_check(path)
-        res = _rpc_call("send_photo", path=str(path), caption=str(caption))
+        res = _rpc_call("send_photo", path=str(path), caption=str(caption), reply_to=int(reply_to or 0))
         if warn and isinstance(res, dict):
             res["preflight_warning"] = warn
         return res
@@ -565,6 +565,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         as_gif: bool = False,
         title: str = "",
         performer: str = "",
+        reply_to: int = 0,
     ) -> dict[str, Any]:
         """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat.
         Pass as_gif=True for a silent H.264 MP4 (-an -pix_fmt yuv420p) to display it as a native looping Telegram GIF."""
@@ -578,6 +579,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             as_gif=bool(as_gif),
             title=str(title or ""),
             performer=str(performer or ""),
+            reply_to=int(reply_to or 0),
         )
         if checked and isinstance(result, dict):
             result["preflight"] = checked
@@ -1266,6 +1268,137 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         Image.fromarray(res_rgb).save(dest, format="PNG")
         return str(dest)
 
+    def compose_layers(
+        self,
+        layers: list[dict[str, Any]],
+        out_path: str = "",
+        canvas_size: Optional[tuple[int, int]] = None,
+        bg_color: tuple[int, int, int, int] = (255, 255, 255, 255),
+    ) -> dict[str, Any]:
+        """Non-destructive multi-layer image composer (never modifies source files!).
+        Each layer dict: {path, x=0, y=0, width=None, height=None, flip_h=False, flip_v=False,
+        grayscale=False, remove_white_bg=False, white_thresh=240, opacity=1.0}."""
+        from PIL import Image, ImageOps
+        import numpy as np
+
+        if not layers:
+            raise ValueError("layers must be a non-empty list")
+        opened: list[tuple[Any, dict[str, Any]]] = []
+        max_w, max_h = 0, 0
+        for spec in layers:
+            p = Path(str(spec["path"]))
+            if not p.is_absolute():
+                p = WORKSPACE / p
+            if not p.is_file():
+                raise FileNotFoundError(f"Layer file not found: {p}")
+            with Image.open(p) as raw_im:
+                im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+            if spec.get("grayscale"):
+                gray = ImageOps.grayscale(im.convert("RGB"))
+                alpha = im.getchannel("A")
+                im = Image.merge("RGBA", (gray, gray, gray, alpha))
+            if spec.get("flip_h"):
+                im = ImageOps.mirror(im)
+            if spec.get("flip_v"):
+                im = ImageOps.flip(im)
+            if spec.get("remove_white_bg"):
+                arr = np.array(im)
+                thr = int(spec.get("white_thresh") or 240)
+                mask = (arr[:, :, 0] >= thr) & (arr[:, :, 1] >= thr) & (arr[:, :, 2] >= thr)
+                arr[mask, 3] = 0
+                im = Image.fromarray(arr, mode="RGBA")
+            w_req = spec.get("width")
+            h_req = spec.get("height")
+            if w_req or h_req:
+                ow, oh = im.size
+                nw = int(w_req) if w_req else max(1, int(round(ow * (int(h_req) / max(1, oh)))))
+                nh = int(h_req) if h_req else max(1, int(round(oh * (int(w_req) / max(1, ow)))))
+                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            op = float(spec.get("opacity", 1.0))
+            if 0.0 <= op < 1.0:
+                a = im.getchannel("A").point(lambda px: int(px * op))
+                im.putalpha(a)
+            x0, y0 = int(spec.get("x") or 0), int(spec.get("y") or 0)
+            max_w = max(max_w, x0 + im.width)
+            max_h = max(max_h, y0 + im.height)
+            opened.append((im, spec))
+        cw, ch = (int(canvas_size[0]), int(canvas_size[1])) if canvas_size else (max(1, max_w), max(1, max_h))
+        canvas = Image.new("RGBA", (cw, ch), tuple(bg_color))
+        for im, spec in opened:
+            canvas.alpha_composite(im, (int(spec.get("x") or 0), int(spec.get("y") or 0)))
+        dest = Path(out_path) if out_path else (WORKSPACE / f"comp_{uuid.uuid4().hex[:6]}.png")
+        if not dest.is_absolute():
+            dest = WORKSPACE / dest
+        if dest.suffix.lower() in (".jpg", ".jpeg"):
+            canvas.convert("RGB").save(dest, format="JPEG", quality=94)
+        else:
+            canvas.save(dest, format="PNG")
+        return {"ok": True, "path": str(dest), "width": cw, "height": ch, "layers": len(opened)}
+
+    def save_obj_mesh(
+        self,
+        vertices: list[tuple[float, float, float]],
+        faces: list[tuple[int, ...]],
+        out_path: str = "model.obj",
+        name: str = "mesh",
+    ) -> dict[str, Any]:
+        """Write and verify a real 3D Wavefront .obj mesh (1-indexed faces auto-validated)."""
+        if not vertices or not faces:
+            raise ValueError("vertices and faces must both be non-empty")
+        dest = Path(out_path)
+        if not dest.is_absolute():
+            dest = WORKSPACE / dest
+        if dest.suffix.lower() != ".obj":
+            dest = dest.with_suffix(".obj")
+        n_v = len(vertices)
+        lines = [f"# Slavik 3D OBJ ({name})", f"o {re.sub(r'[^A-Za-z0-9_]+', '_', name or 'mesh')}"]
+        for v in vertices:
+            lines.append(f"v {float(v[0]):.6f} {float(v[1]):.6f} {float(v[2]):.6f}")
+        for f in faces:
+            idxs = [int(i) for i in f]
+            if len(idxs) < 3 or any(i < 1 or i > n_v for i in idxs):
+                raise ValueError(f"Invalid 1-based face index in {idxs} (vertices={n_v})")
+            lines.append("f " + " ".join(str(i) for i in idxs))
+        dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return self.verify_mesh_obj(str(dest))
+
+    def verify_mesh_obj(self, path: str) -> dict[str, Any]:
+        """Verify an .obj 3D mesh file has valid vertices, valid face indices, and non-zero bounding box."""
+        p = Path(path)
+        if not p.is_absolute():
+            p = WORKSPACE / p
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}"}
+        verts: list[tuple[float, float, float]] = []
+        faces = 0
+        bad_faces = 0
+        for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if s.startswith("v "):
+                parts = s.split()[1:4]
+                if len(parts) == 3:
+                    verts.append((float(parts[0]), float(parts[1]), float(parts[2])))
+            elif s.startswith("f "):
+                toks = s.split()[1:]
+                idxs = [int(t.split("/")[0]) for t in toks if t]
+                if len(idxs) < 3 or any(i == 0 or abs(i) > len(verts) for i in idxs):
+                    bad_faces += 1
+                else:
+                    faces += 1
+        if not verts or not faces or bad_faces:
+            return {"ok": False, "path": str(p), "vertices": len(verts), "faces": faces, "bad_faces": bad_faces}
+        xs, ys, zs = [v[0] for v in verts], [v[1] for v in verts], [v[2] for v in verts]
+        bbox = [round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4), round(max(zs) - min(zs), 4)]
+        return {
+            "ok": any(d > 0 for d in bbox),
+            "artifact_kind": "3d_mesh_obj",
+            "path": str(p),
+            "vertices": len(verts),
+            "faces": faces,
+            "bbox_size": bbox,
+            "size_bytes": p.stat().st_size,
+        }
+
     def make_contact_sheet(
         self,
         paths: list[str],
@@ -1849,7 +1982,8 @@ def main() -> None:
             "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
             "make_video_sticker", "convert_media",
             "inspect_image", "vision", "ocr_vlm", "inspect_pdf", "click_bot_button", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
-            "draw_grid", "find_fonts", "inpaint_region", "make_contact_sheet", "list_chat_sticker_packs",
+            "draw_grid", "find_fonts", "inpaint_region", "compose_layers", "save_obj_mesh", "verify_mesh_obj",
+            "make_contact_sheet", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
             "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",
         )

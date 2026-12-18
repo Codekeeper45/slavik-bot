@@ -93,6 +93,29 @@ class TurnLedger:
     res_handles: dict[str, str] = field(default_factory=dict)
     prefix_hash: str = ""
     dynamic_hash: str = ""
+    requested_model: str = ""
+    actual_models: list[str] = field(default_factory=list)
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+    first_useful_ms: int = 0
+
+    def record_artifact(
+        self,
+        *,
+        kind: str,
+        msg_id: int = 0,
+        path: str = "",
+        voice_id: str = "",
+        recipient_msg_id: int = 0,
+        note: str = "",
+    ) -> None:
+        self.artifacts.append({
+            "kind": str(kind or "unknown")[:40],
+            "msg_id": int(msg_id or 0),
+            "path": str(path or "")[:200],
+            "voice_id": str(voice_id or "")[:80],
+            "recipient_msg_id": int(recipient_msg_id or 0),
+            "note": str(note or "")[:160],
+        })
 
     def record_outcome(self, outcome: ToolOutcome) -> None:
         self.outcomes.append(outcome)

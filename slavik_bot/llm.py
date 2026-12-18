@@ -614,6 +614,29 @@ class LLMClient:
             return ready
         return sorted(candidates, key=lambda c: self._cooldown_remaining(c))
 
+    def effective_dialogue_route(self, primary: str = "") -> str:
+        """Predict which dialogue model will actually run right now given active cooldowns."""
+        prim = (primary or self.settings.default_chat_model or TERRA).strip()
+        pool = (FLASH, "opencode-go/deepseek-v4.1-flash") if prim in (TERRA, FLASH) else FALLBACK_CHAT_MODELS
+        cands = [prim] + [m for m in pool if m != prim]
+        ordered = self._order_candidates_by_cooldown(cands)
+        return ordered[0] if ordered else prim
+
+    def get_route_health(self) -> dict[str, Any]:
+        """Expose live cooldowns and predicted active dialogue route for Web Panel /api/status & /api/health."""
+        now = time.monotonic()
+        cooldowns: dict[str, dict[str, Any]] = {}
+        for mdl, (until, reason) in list((getattr(self, "_model_cooldowns", None) or {}).items()):
+            rem = max(0.0, float(until) - now)
+            if rem > 0.0:
+                cooldowns[str(mdl)] = {"retry_after_s": round(rem, 1), "reason": str(reason)}
+        return {
+            "default_chat_model": self.settings.default_chat_model,
+            "effective_dialogue_route": self.effective_dialogue_route(self.settings.default_chat_model),
+            "terra_quota_checks": int(getattr(self, "_quota_checks", 0) or 0),
+            "cooldowns": cooldowns,
+        }
+
     def set_usage_callback(self, cb: Optional[Any]) -> None:
         """Attach an async/sync callback receiving per-API-call token & latency records."""
         self._usage_cb = cb

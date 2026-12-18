@@ -106,7 +106,7 @@ def games_by_video(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
 
 
 def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = "", tie: bool = False, nominated_min: int = 0, video: str = "", date_from: str = "",
-                date_to: str = "", offset: int = 0, limit: int = 25) -> dict[str, Any]:
+                date_to: str = "", order: str = "newest", offset: int = 0, limit: int = 25) -> dict[str, Any]:
     """Games by player, role and winner with evidence links, and win statistics over the whole selection."""
     from .toster_archive import _clock, _date_h, _link
     role, winner = role.strip().lower(), winner.strip().lower()
@@ -138,7 +138,13 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
         if ((player or role) and not who) or ((tie or nominated_min) and g["game_id"] not in days):
             continue
         sel.append((g, who))
-    sel.sort(key=lambda t: (str(vids[t[0]["video_id"]]["upload_date"] or ""), t[0]["video_id"], t[0]["n"]))
+    ord_low = str(order or "newest").strip().lower()
+    if ord_low in ("alpha", "title", "az", "alphabetical"):
+        sel.sort(key=lambda t: (str(vids[t[0]["video_id"]]["title"] or "").casefold(), t[0]["n"]))
+    elif ord_low == "oldest":
+        sel.sort(key=lambda t: (str(vids[t[0]["video_id"]]["upload_date"] or ""), t[0]["video_id"], t[0]["n"]))
+    else:
+        sel.sort(key=lambda t: (str(vids[t[0]["video_id"]]["upload_date"] or ""), t[0]["video_id"], t[0]["n"]), reverse=True)
     table: dict[str, dict[str, int]] = {}
     for g, who in sel:
         for x in (who if player or role else by_game.get(g["game_id"], [])):
@@ -173,8 +179,10 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     missing = [vids[x]["title"] for x in done if x in allowed and x not in read]
     ans: dict[str, Any] = {
         "coverage": {"games_total": len(games), "videos_indexed": len(read & set(done)), "videos_in_archive": len(done),
+                     "unique_videos_matched": len({g["video_id"] for g, _ in sel}),
                      **({"not_indexed": missing[:12]} if missing else {})},
-        "found": len(sel), "shown": f"{offset + 1}–{offset + len(out)} из {len(sel)}" if out else "0",
+        "found": len(sel), "has_more": (offset + len(out)) < len(sel),
+        "shown": f"{offset + 1}–{offset + len(out)} из {len(sel)}" if out else "0",
         "stats": stats[:40] if not (player and len(stats) > 6) else stats[:6], "games": out,
         "note": "роли прочитаны моделью по субтитрам; sure=false или doubt — сверь по link, прежде чем утверждать"
                 + ("; ничьи и выставления собраны не все, для «найди все» добавь scan" if tie or nominated_min else "")}

@@ -50,10 +50,13 @@ class MediaSocialMixin:
             await self._check_vault_quota(f_sz)
             ext = _safe_fname(ext, "bin")[:8]
             dest = self.vault_dir / f"mv_{self.ctx.chat_id}_{src_msg_id}_{uid_hex}.{ext}"
-            saved_p = await self.ctx.client.download_media(msg, file=str(dest))
-            if not saved_p or not Path(saved_p).is_file():
-                raise RuntimeError("Не удалось скачать медиа из Telegram")
-            dest = Path(saved_p)
+            from ..media_cache import download_media_cached
+            raw_mv = await download_media_cached(
+                self.ctx.client, msg, chat_id=int(self.ctx.chat_id), msg_id=src_msg_id, timeout=35.0
+            )
+            if not raw_mv:
+                raise RuntimeError(f"Не удалось скачать медиа из Telegram (таймаут или обрыв, #{src_msg_id})")
+            dest.write_bytes(raw_mv)
             if dest.stat().st_size > MAX_FILE_BYTES:
                 dest.unlink(missing_ok=True)
                 raise ValueError("Файл больше 25 МБ — слишком тяжёлый для сейфа")

@@ -806,9 +806,15 @@ class SandboxBridgeMixin:
             h_i = int(prep.get("height") or 360)
             thumb_b = prep.get("thumb") or None
 
+            _req_rt_v = int(args.get("reply_to") or 0)
+            if _req_rt_v > 0 and getattr(c, "db", None) is not None:
+                _rt_row_v = await c.db.get_message_by_id(c.chat_id, _req_rt_v)
+                if _rt_row_v and bool(_rt_row_v.get("is_bot")):
+                    return {"ok": False, "error": f"Нельзя отправлять видео реплаем на своё сообщение #{_req_rt_v}. Укажи #msg_id нужного участника."}
+            _eff_rt_v = (_req_rt_v if _req_rt_v > 0 else (c.delivery_reply or None))
             _send_kw: dict[str, Any] = {
                 "caption": (None if as_circle else cap),
-                "reply_to": (c.delivery_reply or None),
+                "reply_to": _eff_rt_v,
                 "action": ("record-round" if as_circle else ("document" if is_doc_upload else "video")),
                 "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),
                 "thread_id": c.delivery_topic,
@@ -920,10 +926,16 @@ class SandboxBridgeMixin:
             custom_fn = str(args.get("filename") or "").strip()
             bio.name = _safe_fname(custom_fn or fp.name, "file.bin")
             act = "record-audio" if is_voice else ("video" if is_gif_video else ("photo" if method == "send_photo" else "document"))
+            _req_rt_f = int(args.get("reply_to") or 0)
+            if _req_rt_f > 0 and getattr(c, "db", None) is not None:
+                _rt_row_f = await c.db.get_message_by_id(c.chat_id, _req_rt_f)
+                if _rt_row_f and bool(_rt_row_f.get("is_bot")):
+                    return {"ok": False, "error": f"Нельзя отправлять файл реплаем на своё сообщение #{_req_rt_f}. Укажи #msg_id нужного участника."}
+            _eff_rt_f = (_req_rt_f if _req_rt_f > 0 else (c.delivery_reply or None))
             try:
                 _send_kw: dict[str, Any] = {
                     "caption": cap,
-                    "reply_to": (c.delivery_reply or None),
+                    "reply_to": _eff_rt_f,
                     "voice_note": is_voice,
                     "action": act,
                     "allow_tg_links": bool(c.chat.get("allow_tg_links", 1)),

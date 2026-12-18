@@ -108,7 +108,15 @@ async def run_chat_digest(
         if eff_tids
         else "область=весь чат"
     )
+    gap_count = 0
+    for idx_r in range(1, len(fetched_unique_rows)):
+        ts_prev = float(fetched_unique_rows[idx_r - 1].get("ts") or 0)
+        ts_cur = float(fetched_unique_rows[idx_r].get("ts") or 0)
+        if ts_prev > 0 and ts_cur > 0 and (ts_cur - ts_prev) > 6 * 3600:
+            gap_count += 1
     scope_desc += f", пересечений={duplicates}, без содержимого={len(rows)-len(formatted)}"
+    if gap_count:
+        scope_desc += f", пауз>6ч={gap_count}"
     if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
         cov_line = (
             f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={len(formatted)}; "
