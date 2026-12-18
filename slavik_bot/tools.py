@@ -1412,6 +1412,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_tag}{style_tag}{src_tag}): {desc_txt}")
         c.sent_media_in_turn = True
         c.sent_voice_in_turn = True
+        if getattr(c, "ledger", None) is not None and hasattr(c.ledger, "record_artifact"):
+            c.ledger.record_artifact(
+                kind="voice_ogg",
+                msg_id=int(sent_id or 0),
+                voice_id=str(eff_voice_id or ""),
+                recipient_msg_id=int(c.delivery_reply or 0),
+                note=prov_tag,
+            )
         echo_bits = [f"msg_id=#{sent_id or 0}", f"движок={prov_tag}", f"голос={eff_voice_disp} ({eff_voice_id})"]
         if eff_style:
             echo_bits.append(f"style={eff_style[:50]}")

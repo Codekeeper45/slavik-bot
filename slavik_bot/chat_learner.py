@@ -872,9 +872,46 @@ async def run_chat_curiosity_pass(
             if len(verified_cands) >= max(1, min(3, int(max_queries or 2))):
                 break
 
+        # v31: Solution Harvester + Deep Problem Scout (non-obvious verified workarounds, 0 Terra quota!)
+        sol_harvest = {"added": 0, "outdated": 0, "confirmed": 0}
+        sol_scout: dict[str, Any] = {"ok": True, "saved": 0}
+        safe_rows = [r for r in rows if int(r.get("msg_id") or 0) in valid_mids]
+        if safe_rows:
+            try:
+                from .solution_kb import harvest_chat_solutions, scout_unsolved_problems
+                sol_harvest = await harvest_chat_solutions(
+                    db, llm, chat_id=cid, recent_msgs=safe_rows[-40:], aux_model=model
+                )
+
+                async def _scout_ws(q: str) -> str:
+                    hits = (
+                        await web_search_fn(q)
+                        if web_search_fn is not None
+                        else await _default_tavily_search(q, tavily_api_key=tavily_key, allow_nsfw=allow_nsfw, max_results=4)
+                    )
+                    return "\n".join(
+                        f"- {h.get('title','')} ({h.get('url','')}): {h.get('snippet','')}"
+                        for h in (hits or [])[:5]
+                        if h.get("snippet")
+                    )
+
+                sol_scout = await scout_unsolved_problems(
+                    db, llm, chat_id=cid, recent_msgs=safe_rows[-35:], web_search_fn=_scout_ws, aux_model=model
+                )
+            except Exception as _sol_e:
+                log.debug("Solution harvest/scout skipped chat=%s: %s", cid, _sol_e)
+
         if not verified_cands:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            return {"ok": True, "skipped": "no_unknown_terms", "chat_id": cid, "elapsed_ms": elapsed_ms, "learned": []}
+            return {
+                "ok": True,
+                "skipped": "no_unknown_terms",
+                "chat_id": cid,
+                "elapsed_ms": elapsed_ms,
+                "learned": [],
+                "solutions_harvested": sol_harvest,
+                "solutions_scouted": sol_scout,
+            }
 
         today_ru = datetime.now(TZ_LOCAL).strftime("%d.%m.%Y")
         learned: list[dict[str, Any]] = []

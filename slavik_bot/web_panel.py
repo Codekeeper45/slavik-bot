@@ -399,6 +399,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 "gemini_keys": len(llm.gemini_tts.keys),
                 "gemini_models": list(llm.gemini_tts.models),
             },
+            "solution_cards_count": len(await db.list_solution_cards(include_outdated=True, limit=200)) if hasattr(db, "list_solution_cards") else 0,
         }
 
     @app.get("/api/health", dependencies=[Depends(require_auth)])
@@ -456,7 +457,16 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 "gemini_keys": len(llm.gemini_tts.keys),
                 "gemini_models": list(llm.gemini_tts.models),
             },
+            "solution_cards_count": len(await db.list_solution_cards(include_outdated=True, limit=200)) if hasattr(db, "list_solution_cards") else 0,
         }
+
+    @app.get("/api/v2/solution_cards", dependencies=[Depends(require_auth)])
+    async def list_solution_cards_api(chat_id: Optional[int] = None, query: str = "", include_outdated: bool = True, limit: int = 50):
+        if query.strip():
+            items = await db.search_solution_cards(query.strip(), chat_id=chat_id, limit=min(50, max(1, limit)), include_outdated=include_outdated)
+        else:
+            items = await db.list_solution_cards(chat_id=chat_id, include_outdated=include_outdated, limit=min(200, max(1, limit)))
+        return {"ok": True, "count": len(items), "items": items}
 
     @app.get("/api/traces", dependencies=[Depends(require_auth)])
     async def list_traces(limit: int = 40, chat_id: Optional[int] = None):

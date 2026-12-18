@@ -1333,7 +1333,65 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             canvas.convert("RGB").save(dest, format="JPEG", quality=94)
         else:
             canvas.save(dest, format="PNG")
-        return {"ok": True, "path": str(dest), "width": cw, "height": ch, "layers": len(opened)}
+        metrics = self.visual_metrics(str(dest))
+        return {"ok": True, "path": str(dest), "width": cw, "height": ch, "layers": len(opened), "metrics": metrics}
+
+    def visual_metrics(self, path: str) -> dict[str, Any]:
+        """Fast (<20ms) objective visual check of a generated/composited image (no VLM call!)."""
+        from PIL import Image
+        import numpy as np
+
+        p = Path(path)
+        if not p.is_absolute():
+            p = WORKSPACE / p
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}"}
+        with Image.open(p) as raw_im:
+            rgba = raw_im.convert("RGBA")
+        arr = np.array(rgba)
+        h, w = arr.shape[:2]
+        alpha = arr[:, :, 3]
+        alpha_cov = round(float((alpha > 10).mean() * 100.0), 2)
+        non_white = (alpha > 10) & ((arr[:, :, 0] < 245) | (arr[:, :, 1] < 245) | (arr[:, :, 2] < 245))
+        non_white_pct = round(float(non_white.mean() * 100.0), 2)
+        ys, xs = np.where(non_white)
+        if len(xs) > 0:
+            bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+            clipped = [
+                edge for edge, cond in (
+                    ("left", bbox[0] == 0), ("top", bbox[1] == 0),
+                    ("right", bbox[2] >= w - 1), ("bottom", bbox[3] >= h - 1),
+                ) if cond
+            ]
+        else:
+            bbox = []
+            clipped = []
+        return {
+            "ok": True,
+            "width": w,
+            "height": h,
+            "non_white_pct": non_white_pct,
+            "alpha_coverage_pct": alpha_cov,
+            "content_bbox": bbox,
+            "clipped_edges": clipped,
+        }
+
+    def workspace_manifest(self) -> dict[str, Any]:
+        """Compact inventory of /workspace separating downloaded originals vs generated outputs."""
+        originals: list[dict[str, Any]] = []
+        outputs: list[dict[str, Any]] = []
+        if not WORKSPACE.is_dir():
+            return {"originals": [], "outputs": []}
+        for fp in sorted(WORKSPACE.iterdir(), key=lambda p: p.stat().st_mtime if p.is_file() else 0):
+            if not fp.is_file() or fp.name.startswith("."):
+                continue
+            entry = {"name": fp.name, "size_kb": round(fp.stat().st_size / 1024.0, 1)}
+            low = fp.name.lower()
+            if low.startswith(("m", "dl_", "orig_", "src_", "ref_")) and not low.startswith("model"):
+                originals.append(entry)
+            else:
+                outputs.append(entry)
+        return {"originals": originals[:20], "outputs": outputs[:20]}
 
     def save_obj_mesh(
         self,
@@ -1982,7 +2040,8 @@ def main() -> None:
             "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
             "make_video_sticker", "convert_media",
             "inspect_image", "vision", "ocr_vlm", "inspect_pdf", "click_bot_button", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
-            "draw_grid", "find_fonts", "inpaint_region", "compose_layers", "save_obj_mesh", "verify_mesh_obj",
+            "draw_grid", "find_fonts", "inpaint_region", "compose_layers", "visual_metrics", "workspace_manifest",
+            "save_obj_mesh", "verify_mesh_obj",
             "make_contact_sheet", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
             "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",

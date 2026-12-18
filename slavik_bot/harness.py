@@ -117,6 +117,24 @@ class TurnLedger:
             "note": str(note or "")[:160],
         })
 
+    def format_delivery_receipts(self) -> str:
+        """Compact ground-truth summary of actually delivered artifacts and recipients in this turn."""
+        if not self.artifacts:
+            return ""
+        bits: list[str] = []
+        for a in self.artifacts[-8:]:
+            parts = [f"kind={a['kind']}"]
+            if a.get("msg_id"):
+                parts.append(f"msg=#{a['msg_id']}")
+            if a.get("recipient_msg_id"):
+                parts.append(f"reply_to=#{a['recipient_msg_id']}")
+            if a.get("voice_id"):
+                parts.append(f"voice={a['voice_id'][:24]}")
+            if a.get("path"):
+                parts.append(f"file={a['path'][:48]}")
+            bits.append("[" + ", ".join(parts) + "]")
+        return "Фактически доставлено в этом ходе: " + "; ".join(bits)
+
     def record_outcome(self, outcome: ToolOutcome) -> None:
         self.outcomes.append(outcome)
         eff = outcome.side_effects or {}

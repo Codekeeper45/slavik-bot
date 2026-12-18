@@ -844,6 +844,13 @@ class SandboxBridgeMixin:
             c.replied_in_turn = True
             c.replied_to_trigger_in_turn = True
             mtype = "video_note" if as_circle else ("gif" if as_gif else ("document" if is_doc_upload else "video"))
+            if getattr(c, "ledger", None) is not None and hasattr(c.ledger, "record_artifact"):
+                c.ledger.record_artifact(
+                    kind=mtype,
+                    msg_id=int(sent_id or 0),
+                    path=out_fname,
+                    recipient_msg_id=int(_eff_rt_v or 0),
+                )
             from .archive_mashup import record_sent_mashup_manifest
             saved_desc = f"Видео из браузера ({out_fname})" if browser_file else record_sent_mashup_manifest(
                 fp,
@@ -966,6 +973,18 @@ class SandboxBridgeMixin:
                     ]
                     _send_kw["action"] = "record-audio"
                 sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
+                if getattr(c, "ledger", None) is not None and hasattr(c.ledger, "record_artifact"):
+                    _ext_a = fp.suffix.lower()
+                    _akind = (
+                        "3d_mesh_obj" if _ext_a in (".obj", ".stl", ".glb", ".gltf")
+                        else ("voice_ogg" if is_voice else ("gif" if is_gif_video else ("image_png" if method == "send_photo" else f"file_{_ext_a.lstrip('.') or 'bin'}")))
+                    )
+                    c.ledger.record_artifact(
+                        kind=_akind,
+                        msg_id=int(sent_id or 0),
+                        path=bio.name,
+                        recipient_msg_id=int(_eff_rt_f or 0),
+                    )
             except Exception as send_err:
                 err_sig = f"{type(send_err).__name__}: {send_err}".lower()
                 if any(k in err_sig for k in ("chatsenddocsforbidden", "chat_send_docs_forbidden", "send_docs", "send documents")):

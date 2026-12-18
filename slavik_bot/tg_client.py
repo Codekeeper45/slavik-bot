@@ -559,6 +559,11 @@ class SlavikUserbot:
                 self._spawn_bg(sync_lore_vector_index(self.db, self.vec_mem), name="sync_lore_vec")
         except Exception as _kb_e:
             log.warning("sync_stock_culture_lore skipped: %s", _kb_e)
+        try:
+            from .solution_kb import sync_stock_solution_cards
+            await sync_stock_solution_cards(self.db)
+        except Exception as _sk_e:
+            log.warning("sync_stock_solution_cards skipped: %s", _sk_e)
 
         defaults = {
             "chat_model": self.settings.default_chat_model,
@@ -4558,11 +4563,30 @@ class SlavikUserbot:
                 if s1_res is not None:
                     stable_world_block = s1_res.stable_world_block or ""
                     if s1_res.rendered_dynamic_block:
-                        dyn_ctx = dyn_ctx + "\n\n" + s1_res.rendered_dynamic_block
+                        from .context_threads import dedup_dynamic_blocks
+                        _dedup_s1 = dedup_dynamic_blocks(dyn_ctx, s1_res.rendered_dynamic_block)
+                        if _dedup_s1:
+                            dyn_ctx = dyn_ctx + "\n\n" + _dedup_s1
             except asyncio.CancelledError:
                 raise
             except Exception as _s1_e:
                 log.debug("Memory3 System 1 recall skipped: %s", _s1_e)
+            # v31: Practical Solution Cards (verified non-obvious workarounds + outdated warnings)
+            _sol_block = ""
+            try:
+                if hasattr(self.db, "search_solution_cards"):
+                    from .solution_kb import format_solution_cards_block
+                    _sol_q = f"{trigger_text or ''} {' '.join(tail_hist_lines[-3:])}"
+                    _sol_hits = await self.db.search_solution_cards(_sol_q, chat_id=chat_id, limit=3, include_outdated=True)
+                    _sol_block = format_solution_cards_block(_sol_hits, max_chars=950)
+                    if _sol_block:
+                        dyn_ctx = (
+                            dyn_ctx
+                            + "\n\n### ПРАКТИЧЕСКИЕ РЕЦЕПТЫ И ВОРКАРАУНДЫ (проверено в чате/доках — используй к месту)\n"
+                            + _sol_block
+                        )
+            except Exception as _sol_e:
+                log.debug("Solution cards lookup skipped: %s", _sol_e)
             # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
             if _is_slavik_persona:
                 stable_world_block = (

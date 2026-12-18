@@ -219,6 +219,18 @@ class WebSuiteMixin:
                 if bad_i:
                     continue
                 images_clean.append({"url": u, "title": t[:140], "description": desc[:260]})
+        def _classify_source_tier(url_s: str) -> str:
+            ul = str(url_s or "").lower()
+            if "github.com/" in ul and ("/issues/" in ul or "/pull/" in ul or "/discussions/" in ul or "/releases" in ul):
+                return "github_issue_or_release"
+            if any(h in ul for h in ("docs.", "developer.", "developers.", "readthedocs.", "platform.openai.com", "ai.google.dev", "core.telegram.org", "python.org/doc")):
+                return "official_docs"
+            if any(h in ul for h in ("reddit.com/", "news.ycombinator.com", "stackoverflow.com/", "stackexchange.com/", "habr.com/", "telegra.ph/")):
+                return "community_or_guide"
+            if any(h in ul for h in ("wikipedia.org/", "fandom.com/", "arxiv.org/", "huggingface.co/")):
+                return "reference_or_paper"
+            return "web_article"
+
         results_clean: list[dict[str, Any]] = []
         social_cand_urls: list[str] = []
         for item in (data.get("results") or [])[:WEB_SEARCH_MAX_RESULTS]:
@@ -226,6 +238,7 @@ class WebSuiteMixin:
             row: dict[str, Any] = {
                 "title": item.get("title", ""),
                 "url": u_item,
+                "source_tier": _classify_source_tier(u_item),
                 "published_date": item.get("published_date", ""),
                 "score": round(float(item.get("score") or 0.0), 4),
                 "snippet": (item.get("content") or "")[:WEB_SEARCH_SNIPPET_CHARS],

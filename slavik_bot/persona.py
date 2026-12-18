@@ -654,8 +654,8 @@ def build_dynamic_context_block(
             )
     if (matched_stickers or matched_gifs or sticker_packs_summary) and bool(chat.get("allow_stickers", 1)):
         ms_lines: list[str] = []
-        if sticker_packs_summary:
-            ms_lines.append(f"• Все паки аккаунта: {sticker_packs_summary[:280]}")
+        if sticker_packs_summary and not matched_stickers:
+            ms_lines.append(f"• Все паки аккаунта: {sticker_packs_summary[:240]}")
         for ms in (matched_stickers or [])[:5]:
             ms_desc = str(ms.get("description") or ms.get("mood_tags") or ms.get("pack_title") or "")[:56]
             ocr_bit = f" [текст: «{str(ms.get('ocr_text') or '')[:24]}»]" if ms.get("ocr_text") else ""
@@ -699,8 +699,14 @@ def build_dynamic_context_block(
             rp = j.get("refs_planned") or []
             rp_s = f" | рефы: {', '.join(str(x) for x in rp[:16])}" if rp else " | без рефов"
             who = re.sub(r"\s+", " ", str(j.get("user_name") or "")).strip()[:40]
+            j_uid = int(j.get("user_id") or 0)
+            owner_tag = (
+                f"[ЗАКАЗ ТЕКУЩЕГО СОБЕСЕДНИКА {safe_sender}]"
+                if (sender_id and j_uid and j_uid == int(sender_id))
+                else f"[ЧУЖОЙ ЗАКАЗ ({who or 'другой участник'}) — НЕ блокирует просьбу {safe_sender}]"
+            )
             aj_lines.append(
-                f"• Заказ #{j.get('job_id', '?')}{f' от {who}' if who else ''}: «{str(j.get('raw_request') or '')[:140]}» "
+                f"• {owner_tag} Заказ #{j.get('job_id', '?')}: «{str(j.get('raw_request') or '')[:140]}» "
                 f"({j.get('age_sec', 0)} с{', уходит в чат' if j.get('status') == 'delivering' else ''}{rp_s})"
             )
         parts.append(
