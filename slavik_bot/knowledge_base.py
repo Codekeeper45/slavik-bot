@@ -313,10 +313,13 @@ async def upsert_learned_domain_lore(
             h = hashlib.sha1(f"{scope}:{tkey}".encode("utf-8")).hexdigest()[:10]
             slug = f"{AUTO_DOMAIN_LORE_PREFIX}{abs(cid)}_{h}" if scope != "global" else f"{AUTO_DOMAIN_LORE_PREFIX}global_{h}"
 
-    # Attach honest provenance if msg_ids were supplied and not already present in text
+    # Attach honest provenance ONLY for chat-local scope; NEVER leak #msg_id/@handles/t.me into global shared KB!
     valid_mids = [int(m) for m in (src_msg_ids or ()) if str(m).lstrip("#").isdigit() and int(m) > 0][:3]
     final_content = clean_content
-    if valid_mids and not any(f"#{m}" in final_content for m in valid_mids):
+    if scope == "global":
+        from .solution_kb import sanitize_global_knowledge_text
+        final_content = sanitize_global_knowledge_text(final_content)[:820]
+    elif valid_mids and not any(f"#{m}" in final_content for m in valid_mids):
         refs_s = ", ".join(f"#{m}" for m in valid_mids)
         final_content = f"{clean_content} (из чата: {refs_s})"[:820]
 

@@ -78,8 +78,9 @@ def test_solution_harvester_and_deep_scout(tmp_path):
                             "content": json.dumps({
                                 "new_cards": [{
                                     "slug_hint": "vless_mtu_fix",
-                                    "problem_signature": "VLESS висит на мобильном операторе при открытии API",
-                                    "non_obvious_fix": "Поставить MTU 1280 и включить uTLS chrome вместо firefox",
+                                    "is_universal": True,
+                                    "problem_signature": "VLESS висит на мобильном операторе при открытии API (у @Alex #4421)",
+                                    "non_obvious_fix": "Поставить MTU 1280 и включить uTLS chrome вместо firefox https://t.me/secret_chat/4421",
                                     "why_it_works": "Снимает фрагментацию пакетов на ТСПУ",
                                     "gotchas": "Снижает пиковую скорость на 5%",
                                     "tags": "vless, mtu, utls, тспу",
@@ -126,12 +127,20 @@ def test_solution_harvester_and_deep_scout(tmp_path):
             sres = await solution_kb.scout_unsolved_problems(
                 db, FakeHarvLLM(), chat_id=cid, recent_msgs=msgs, web_search_fn=fake_ws
             )
-            assert sres["ok"] is True and sres["saved"] == 1
+            assert sres["ok"] is True and sres["saved"] == 1 and sres["scope"] == "global"
 
-            found_mtu = await db.search_solution_cards("vless mtu utls", chat_id=cid)
-            assert any("1280" in f["non_obvious_fix"] for f in found_mtu)
-            found_dc = await db.search_solution_cards("telethon dc download_media", chat_id=cid)
-            assert any(f["source_kind"] == "web_deep" for f in found_dc)
+            # Universal knowledge learned in chat -100333 MUST transfer cleanly to OTHER chat -100999
+            # with ZERO leakage of @Alex, #4421, or t.me/secret_chat!
+            other_cid = -100999
+            found_mtu = await db.search_solution_cards("vless mtu utls", chat_id=other_cid)
+            assert any("1280" in f["non_obvious_fix"] and f["scope"] == "global" for f in found_mtu)
+            blk_mtu = solution_kb.format_solution_cards_block(found_mtu)
+            assert "@Alex" not in blk_mtu
+            assert "#4421" not in blk_mtu
+            assert "t.me/" not in blk_mtu
+
+            found_dc = await db.search_solution_cards("telethon dc download_media", chat_id=other_cid)
+            assert any(f["source_kind"] == "web_deep" and f["scope"] == "global" for f in found_dc)
         finally:
             await db.close()
 
