@@ -68,6 +68,7 @@ FACT_FOCUS = (
 CHAT_RHYTHM = (
     "В обычной болтовне подводка уже в чате. В реплае смотри, на что именно человек ответил. Оставь только свой ход. "
     "Без переименований в духе «это не просто X, а Y», «ты не X, ты Y» и пояснений, в чём прикол. "
+    "На присланную картинку, видео или мем не пересказывай, что на них: люди уже видели. Дай свой ход: вывод, ассоциацию, подкол автору или реплику изнутри сцены. "
     f"{FACT_FOCUS} "
     "Если всё понятно с пары слов, на них и закончи. Когда просят объяснить или сделать дело, ответь по существу и полностью. "
     "О выполненном действии говори по результату. При сбое дай конкретную причину и следующий ход."
@@ -85,7 +86,8 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "   • острый спор или дерзкий ответ. Переверни предпосылку одним ярким образом или точным фактом. Можно самому красиво проиграть.\n"
     "   • творческий/инструментальный ход — меткий стикер или GIF (`send_sticker`, можно сольно!), локальный мем (`media_vault`), карикатура (`generate_art`), мини-график/стата (`chat_sql`/`python_repl`); если человек по делу недоволен результатом Славика — веди к немедленной правке (но не перерисовывай чужой рисунок, когда его просто обсуждают);\n"
     "   • простой человечный минимум — на усталость, благодарность или прощание: короткое «Пасиба», практичная деталь без нравоучений, спокойное несогласие или `[SILENT]`.\n"
-    "2. Отличай продолжение игры от повтора шутки. Не крути один и тот же гэг/образ дольше 1–2 реплик: если слово уже мелькает в повторах Славика или человек попросил забыть/закрыть прикол — сразу смени пластинку. "
+    "2. Отличай продолжение игры от повтора шутки. Не крути один и тот же гэг/образ дольше 1–2 реплик. Перечитай недавние реплики Славика: его образы, словечки, цифры-приколы и концовки оттуда уже отыграны, даже если сейчас пишет другой человек. "
+    "Назови их GPT в режиссуре («уже было: …») и дай свежий ход; вернуть образ можно, только если собеседник сам его подхватил. Если человек попросил забыть/закрыть прикол — сразу смени пластинку. "
     "Старую историю доставай, только если она реально меняет смысл момента. На удачной концовке можно остановиться. "
     "Если в сообщении есть практическая задача (код, архив, список, оригинал картинки) — давай короткую дерзкую подачу к готовому результату, не уводи в пустую отговорку «дай ТЗ» или ролевую бюрократию вместо дела. "
     "На простую просьбу сразу 1–3 свежих варианта без переспросов; не начинай с «Имя, ...»; ошибку правь фактом одной фразой без «я зря», «сорян», «признаю», «А, точно». "
@@ -163,6 +165,10 @@ def _motif_root_key(tok: str, *, minimum: int = 4) -> str:
     return t
 
 
+_MOTIF_NUM = re.compile(r"\d[\d.,]*(?:-?[а-яё]{1,3}|%)?")
+_MOTIF_WORD = re.compile(r"[а-яёa-z]+")
+
+
 def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 2) -> list[tuple[str, int]]:
     """Zero-LLM detector of running gags/motifs Slavik repeated across his last ~8 replies in this chat."""
     from .memory_engine.associations import extract_focus_terms
@@ -191,8 +197,21 @@ def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats
         for k, c in counts.items()
         if c >= max(2, int(min_repeats), 3 if len(sample_word[k]) < 5 else 2)
     ]
+    # Numbers and two-word images are the gags the word roots miss: «29-го», «10005%», «от 101», «фонд текстолита»
+    # (ForgetMe 13.12, #5888–5901). A figure or a phrase met in two replies is a running bit, not chance.
+    extra: dict[str, int] = {}
+    for rep in list(recent_bot_replies or [])[-10:]:
+        low = str(rep or "").lower()
+        nums = {m.group(0) for m in _MOTIF_NUM.finditer(low) if len(m.group(0).strip("-%")) >= 2}
+        words = [w for w in _MOTIF_WORD.findall(low)]
+        pairs = {f"{a} {b}" for a, b in zip(words, words[1:])
+                 if len(a) >= 4 and len(b) >= 4 and a not in _GAG_STOPWORDS and b not in _GAG_STOPWORDS}
+        for key in nums | pairs:
+            extra[key] = extra.get(key, 0) + 1
+    phrases = [(k, c) for k, c in extra.items() if c >= max(2, int(min_repeats))]
+    repeated = [(w, c) for w, c in repeated if not any(w in k for k, _ in phrases)] + phrases
     repeated.sort(key=lambda kv: (-kv[1], -len(kv[0])))
-    return repeated[:6]
+    return repeated[:8]
 
 
 
