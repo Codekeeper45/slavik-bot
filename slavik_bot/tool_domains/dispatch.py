@@ -85,6 +85,13 @@ class ToolDispatchMixin:
                     or str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
                     or DEFAULT_STYLE_CONSULT_MODEL
                 )
+                if args.get("mode") == "theory":
+                    from .hypotheses import consult_theories
+                    fallback = await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL)
+                    return await consult_theories(
+                        c.llm, (mdl_sc, str(fallback or DEFAULT_STYLE_COACH_MODEL).strip()),
+                        goal=goal_sc, facts=facts_sc, draft=draft_sc,
+                    )
                 base_int_sc = (
                     str(c.chat.get("style_coach_intensity_override") or "").strip().lower()
                     or str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower()

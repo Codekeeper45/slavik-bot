@@ -37,6 +37,8 @@ TOOL_SCHEMA: dict[str, Any] = {
             "КОГДА: вопросы про шоу ТостерСкрипт (Мафия с нейросетями, таверна, сказки и др.): кто что сказал, в каком "
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
+            "compare: ищи закономерности и исключения среди персонажей. Сводка по ВСЕМ игрокам, пары и число совместных игр за мафию, роли, победы, первые реплики. "
+            "players — сравниваемая группа, включая все варианты исключения. Остальные игроки тоже видны для проверки. Период по date_from/date_to или video. Источники по страницам. "
             "games: справка по всем партиям мафии: кто дон, мафия, шериф, кто победил, ничьи и число выставленных за день (speaker — игрок, role, winner, tie, nominated_min, video, даты), "
             "со ссылками и процентом побед; для долей ролей используй role_table (все участия, пропуски, диапазон), чёрные = дон + мафия + маньяк, если автор так задал; с неё начинай вопросы о ролях, победах, «лучший игрок», «список игр»; "
             "scan: каждая стенограмма целиком читается ради одного вопроса (query — вопрос полным предложением, queries — "
@@ -68,12 +70,13 @@ TOOL_SCHEMA: dict[str, Any] = {
             "properties": {
                 "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8,
                             "description": "разные формулировки одного вопроса: search, find, scan, events"},
+                "players": {"type": "array", "items": {"type": "string"}, "description": "compare: точные имена группы, без объединения разных персонажей"},
                 "role": {"type": "string", "enum": ["дон", "мафия", "шериф", "доктор", "маньяк", "мирный"], "description": "для games"},
                 "tie": {"type": "boolean", "description": "для games: только партии с ничьей в голосовании"},
                 "nominated_min": {"type": "integer", "description": "для games: в один день выставили не меньше N игроков"},
                 "winner": {"type": "string", "enum": ["мафия", "мирные", "маньяк", "ничья", "неизвестно"], "description": "для games"},
-                "action": {"type": "string", "enum": ["games", "scan", "pending", "related", "events", "find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
-                "offset": {"type": "integer", "description": "для search, find, games, scan, events: откуда показывать дальше"},
+                "action": {"type": "string", "enum": ["compare", "games", "scan", "pending", "related", "events", "find", "search", "videos", "read", "schema", "sql", "words", "mashup"]},
+                "offset": {"type": "integer", "description": "для search, find, compare, games, scan, events: откуда показывать дальше"},
                 "individual": {"type":"boolean","description":"search: каждое попадание отдельно без склейки соседних 45 секунд"},
                 "exact_only": {"type": "boolean", "description": "для find: только точные формы, без опечаток"},
                 "lines": {"type": "array", "items": {"type": "object", "properties": {
@@ -1641,6 +1644,12 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                    date_to=str(args.get("date_to") or ""), offset=_safe_int(args.get("offset"),0),
                    limit=_safe_int(args.get("limit"),25))
             return {"ok": "error" not in out, **out}
+        if action == "compare":
+            from .archive_compare import compare
+            out = await asyncio.to_thread(compare, arch, **_search_kw(args), players=args.get("players"),
+                                           offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 25))
+            ignored = [k for k, v in args.items() if k not in out.get("applied", {}) and v and k != "action"]
+            return {"ok": "error" not in out, **({"ignored": ignored} if ignored else {}), **out}
         if action == "games":
             from .archive_games import query_games
             filters = dict(

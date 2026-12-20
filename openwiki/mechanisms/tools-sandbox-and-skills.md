@@ -19,7 +19,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T06:45:59.597Z
+    at: 2026-12-20T07:17:29.931Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -61,6 +61,8 @@ sources:
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-8c544461a81ca9bd1807198a
     resource: repo://slavik_bot/tool_domains/analytics.py
+  - id: openwiki-source-b1e02c88ce3f9431c2fc51c5
+    resource: repo://slavik_bot/tool_domains/archive_compare.py
   - id: openwiki-source-25bffe99442b7ee89d637565
     resource: repo://slavik_bot/tool_domains/archive_find.py
   - id: openwiki-source-28113640c0eaab9d2758cb47
@@ -107,13 +109,15 @@ sources:
     resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-b0a58ea0de3a85502a963947
     resource: repo://slavik_bot/word_splice.py
+  - id: openwiki-source-2b3f6a44327d47401dd93be0
+    resource: repo://tests/test_archive_compare_and_theories.py
   - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
     resource: repo://tests/test_duet_glm_art_browser_agent.py
   - id: openwiki-source-7158a33e244f76e08b2906b5
     resource: repo://tests/test_free_web_search.py
   - id: openwiki-source-e06f20449499f205205ba5c4
     resource: repo://tests/test_v314_recall.py
-generated: { by: "codex", at: "2026-12-20T06:45:59.597Z" }
+generated: { by: "codex", at: "2026-12-20T07:17:29.931Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -291,6 +295,8 @@ flowchart LR
     P --> A[Визуальная разметка и векторы]
     P --> Q[pending]
     A --> R[Архив только для чтения]
+    R --> M[compare по партиям]
+    M --> T
     R --> S[find и related]
     R --> V[scan по видео]
     V --> H[Проверка цитат и продолжение]
@@ -300,3 +306,7 @@ flowchart LR
 ```
 
 Слитное написание нескольких слов в субтитрах попадает в подсказки `glued` отдельно от точных совпадений. Поиск по заголовку учитывает русское название и сохранённые названия этого же видео на других языках. При наличии `word_counts` схема описывает частоты по готовым выпускам. Модель может суммировать вхождения или посмотреть отдельные строки оригинала. В `find` фраза может продолжаться через несколько смежных строк одного говорящего. Для проверки доступны номера строк. В `find` точное число вхождений отделено от наводок словаря. `related` ищет по сохранённому вектору фрагмента с заданным таймкодом. `scan` хранит прогресс по выпускам, проверяет цитаты по строкам и возвращает продолжение для длинной выдачи. Охват чтения не измеряет качество выводов модели. Результат инструмента поступает в [ход Telegram](./telegram-turn-lifecycle.md).
+
+### Сравнение игроков
+
+Для чтения игрового индекса есть `toster_archive(action="compare")`. Модель задаёт видео или период публикации. В сводке остаются все игроки выборки, в том числе за пределами списка `players`. Имена сравниваются буквально. Для каждого игрока доступны участия, роли, исходы, напарники по мафии и число первых подписанных реплик. Поле `first_line` отражает субтитры в пределах партии и не гарантирует верного определения открывающего круг. Отдельно показаны неуверенные записи и игры без начальной реплики. Источники читаются страницами с `next_offset`. Итоги охватывают всю выборку. Номера сезонов и смысл совпадений интерпретирует Славик. Для свежих и незнакомых фактов служит `web_search`. Славик сначала сверяет факты по источникам, затем может предложить гипотезы для оставшихся пробелов. Для независимой версии можно вызвать [советника](./llm-models-and-voice.md).

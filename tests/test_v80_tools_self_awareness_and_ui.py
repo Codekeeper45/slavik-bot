@@ -81,7 +81,8 @@ def test_1_all_44_tool_schemas_rewritten_and_within_budget():
     assert "Fish Audio" in by_name["voice_settings"]
     assert "НИКОГДА не вызывай перед финальным ответом" in by_name["chat_update"]
     assert "mode='oldest'" in by_name["chat_read_history"] and "sender" in by_name["chat_read_history"]
-    assert "НИКОГДА не гадай" in by_name["web_search"]
+    assert "проверь" in by_name["web_search"] and "факты" in by_name["web_search"]
+    assert "Гипотезы только для пробелов после проверки" in by_name["web_search"] and "НИКОГДА не гадай" not in by_name["web_search"]
     assert "3 кадра" in by_name["chat_inspect_image"] and "/workspace" in by_name["chat_inspect_image"]
     assert "clean_plot_label" in by_name["python_repl"] and "glob('/**'" in by_name["python_repl"]
 

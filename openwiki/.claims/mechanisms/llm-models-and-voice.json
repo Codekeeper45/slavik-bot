@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:21e914ab15ceec282dd033af47df28735269ca0a29dd778f1b089afb38ac7f19",
+  "pageVersion": "sha256:3580f4fb42cc8a4b472b284c5326284310895802b5e9c62e658c4d1b10b874bf",
   "claims": [
     {
       "id": "claim_e86a91e2be32414caf3d6afe4bcd00e7",
@@ -289,10 +289,42 @@
           "version": "repo-lines-v1:sha256:a4e63ab3dfb92f1a9e8b796602a1be93cbbfada18b67f1c91d1b95293ecebe5b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkzNTcyODljNDg4MzE5N2U1YmVjMGQ0Y2JlNzc2YTg3NWUwZjI0MzQzMmQ2ZGZiNzIxOTU1MWU2ZDU1ZWI3NmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk0M2U4YzJkNTEzOWNkYWRhYTRhNDFiNmJhMWMwZWZjZTAxOWJjOWVlNGM1Mjc1MWU0MjQ4ODEyMDdhN2IzNWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdlMzc5ZjAzY2VkZjJlODc4ZDVjYzJiYTlkMjkyYjQ1Y2JiZjIwYjQ0MmZlYWU1ZWY1OTI2MDkzMGZiZGUyZDMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImM1ODBmN2M3MGM1ZDZmMzRhM2E4ZWQyNDAzMzMxZDk1ZmQ4MzE0OTdmMDc3ZjQwNWQ0YWRjYTE2Y2VjN2UyOTEifQ"
         }
       ]
+    },
+    {
+      "id": "claim_ab9a799d186a473aa629456ade31eedb",
+      "statement": "Режим theory включается по выбору модели. Советник получает только переданные поля и выдаёт проверяемые гипотезы в отдельной сессии.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tool_domains/dispatch.py#L68-L94",
+          "version": "repo-lines-v1:sha256:411984559e19e949aa4410e24675fec597af2f1f95ad09b31d8e0afe6841a316:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjllMzVmODhlZTM1MWZkMzgwMTZhNDQxZWYxMDA0ZDAwZGMyOGRkMzk3MGJlNjM3ZDViOGMyYTc4NzUzMmNhMGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVkY2VlNjczZjZjOWMyODg1ZWYzODVhNzRhYzYxYjlkMWI4YTMwNzg3MDg2ZTE2NGYyZGE2NDU2MWUzOWFiYTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI4NmQwYTE3NWU4MWU5ZWNiMWU1MzZhNzVhZTQxZDIwZjg5NDRkMmYyOWI3MGEzNTNiZjM5YWJiYmMyODc5ZGQifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/hypotheses.py#L10-L40",
+          "version": "repo-lines-v1:sha256:bd3e1da5dd19393cae8854329928f0b80a534219d8ac2b51d4fcf64b453c45b9:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM1NjJlNzYwM2EzZGQxMDJlZDU5MjhjMzY3Mjc0MTQ0MzE3ZTk1MjU3NTgzZTk0MTc4ZjYxYzYzOTZhNzNmYjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFkMjU5MDhlZGIwMDI0MGM4ODkyYjRkNmYzMTQ4NDIxYWU1NzY1ZGRmNjkzNWZmMTRhNmIyMTY3MmMwZjc3NjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImExN2YzZmRiMWJmNTJkNzg5YmFhYThjYjVhYTg0N2Y0ZWQzYzFjZTMxYWMyYTY2ZDc1OTE4OGI4YTYyZDA4NjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://tests/test_archive_compare_and_theories.py#L56-L82",
+          "version": "repo-lines-v1:sha256:9062584c548c2b2fbbc8337e88d82a61c6e581619d42c0a7712c926f5104b5cb:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNiNTc2Nzk0ZDIzYjhkNTA2N2E2OGQ1NzNiMDM4MzkzN2UxMWM5Mjg2YTdkZWFmMjMzZWI0MDA0ZjQwNzBlNDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ3ODljNTVkMjE0M2QyMDk3MjVjY2E1ZGZiMjAyOWFmNWNmYmVlMjQwYTMwNzFiZGFkNDQzODYzNTlkNjg5ZTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_93472e00ec404b8196afbc07f6e576e2",
+      "statement": "Советник анализирует основания для вывода до выбора гипотезы. Вывод модели требует сверки с источниками.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tool_domains/hypotheses.py#L10-L20",
+          "version": "repo-lines-v1:sha256:63854fc87475dbeb4430c0826a4bbe4082756a4ec96edd23312dffce18b9917e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM1NjJlNzYwM2EzZGQxMDJlZDU5MjhjMzY3Mjc0MTQ0MzE3ZTk1MjU3NTgzZTk0MTc4ZjYxYzYzOTZhNzNmYjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA3NTRiMjI1NTI0MzRjNjFjODRlOGFlNjE1YTE5NWM3OWZiMjg1ODRiY2E0OTY0MzU1ODYzNTdiNTNmZjU3ZmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImExN2YzZmRiMWJmNTJkNzg5YmFhYThjYjVhYTg0N2Y0ZWQzYzFjZTMxYWMyYTY2ZDc1OTE4OGI4YTYyZDA4NjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc2MTI2NTU1MGJiY2U2OWZiMjQ1MjMwNTc2ZDFlOTA4MzlmMGZlZWFhN2NiYTEyYzI5MWI1NzI5YzZiYTZhMzQifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/hypotheses.py#L34-L40",
+          "version": "repo-lines-v1:sha256:7a71c8842e85d891aa579bb012605612045c0e1fe839d467abed6ac1799a5518:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjZhZDA1MmM0NGI5NTNmMGQ4MzI4NmEyZGRkZWMyMTg1ZTdmMTg5ZGIwZTRmNTAyYzZmMDZmMzQ3NTg0NTRhNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYWQyNTkwOGVkYjAwMjQwYzg4OTJiNGQ2ZjMxNDg0MjFhZTU3NjVkZGY2OTM1ZmYxNGE2YjIxNjcyYzBmNzc2MCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMWNjYjI1YTZhNGY4ODdhMTFhMDE0YWU4NjlhMTdiNjc4MWEyMWRjZjkyMzNiYjk2OWM0YzM2YmUxZmRjNDBlYyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-20T06:54:02.432Z"
+    "at": "2026-12-20T07:17:29.931Z"
   }
 }

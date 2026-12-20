@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T06:54:02.432Z
+    at: 2026-12-20T07:17:29.931Z
 sources:
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
@@ -38,11 +38,15 @@ sources:
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-54414e005d339c899aa4935f
+    resource: repo://slavik_bot/tool_domains/hypotheses.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
+  - id: openwiki-source-2b3f6a44327d47401dd93be0
+    resource: repo://tests/test_archive_compare_and_theories.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-20T06:54:02.432Z" }
+generated: { by: "codex", at: "2026-12-20T07:17:29.931Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -113,10 +117,10 @@ flowchart TD
     IN --> S1["System 1 Recall + контекст"]
     PRE --> GPT["GPT-6.1 Terra (SLAVIK_DEEP_PROMPT + тулы)"]
     S1 --> GPT
-    GPT -->|"Нужна догадка / подтекст"| SC["style_consult → GLM 5.4 (reasoning=low)"]
+    GPT -->|"style_consult, режим style или theory"| SC["style_consult → GLM 5.4 (reasoning=low)"]
     SC --> GPT
     GPT -->|"Решение"| OUT["Текст, действие, ожидание или молчание"]
-    GPT -->|"style_consult с mode edit"| POST["Редактура GLM 5.3 Flash"]
+    GPT -->|"После инструментов"| POST["Редактура GLM 5.3 Flash"]
     POST -->|"Исходник и предложение"| GPT
 ```
 
@@ -130,7 +134,7 @@ flowchart TD
    - Опирается на `FACT_FOCUS` и `CHAT_RHYTHM` (`style_coach.py#L62-L98`): короткий первый заход без преамбул и переименований («это не X, а Y»), смелые догадки по контексту, продолжение ролевой игры прямо из роли, и полная глубина, когда человек просит объяснить или выполнить поручение.
 3. **Советник догадок `style_consult` (`dispatch.py#L65-L120`):**
    - Роутится на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, `reasoning_effort="low"`, `max_tokens=2200`, `timeout=22s`) с автоматическим фоллбэком на `style_coach_model`.
-   - Принимает `situation`, `draft` и слот `uncertainty` (что именно неясно в контексте) — помогает GPT читать между строк и строить правдоподобную гипотезу вместо ступора.
+   - В режиме `style` коуч получает диалог и помогает с подтекстом и подачей. Для `mode="theory"` Славик передаёт только задачу `goal`, наблюдения `facts` и при желании черновик `draft`. Советник сначала проверяет, что следует из наблюдений. Для оставшихся пробелов предлагает версии и способы проверки в отдельной сессии без инструментов. Его мнение само по себе не подтверждает факт. История чата автоматически не добавляется. Модель сама выбирает вызов и проверяет вывод. Сокращение полей помечается. Оба режима учитывают включение коуча и выбор модели.
 4. **Редактура после инструментов.** Предложение коуча может вернуться основной модели для повторной формулировки. Система проверяет сохранность ответа. Для отдельного совета Terra может вызвать `style_consult` с goal, facts или draft.
 5. **Диагностика владельца `/слречь` (`slavik_bot/commands.py#L1649-L1672`):**
    - Показывает статус коуча (`включён` / `по запросу` / `выключен`), модель стиля (`style_coach_model` с учётом по-чатового override), доступность редактуры (`style_post_tool_enabled`), градус (`soft`/`balanced`/`sharp`/`spicy`) и модель советника `style_consult` (`style_consult_model`).

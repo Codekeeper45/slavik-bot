@@ -393,7 +393,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_history",
-            "description": "КОГДА: хронология чата напрямую от #1: первое сообщение (mode='oldest', sender=...), последние N (mode='latest'), срез дат/ID (mode='range'), 1 сообщ. (mode='message').",
+            "description": "КОГДА: Telegram от #1. mode='oldest' с sender, latest последние, range даты/ID, message одно.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -417,7 +417,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_search",
-            "description": "КОГДА: поиск по всей истории чата до #1 (queries до 5, deep, sender, даты, min_chars длиннопосты, timeline карта по дням, topic_ids).",
+            "description": "КОГДА: поиск до #1 в Telegram. До 5 коротких queries, deep, sender, даты, min_chars, timeline по дням, topic_ids.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -749,7 +749,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: любой свежий/незнакомый факт — НИКОГДА не гадай (новости, соцсети platform='youtube'|'x'|'instagram'|'tiktok'|'reddit'|'github'; queries=[...] до 4). Курсы/погода → live_quote.",
+            "description": "КОГДА: сначала проверь факты по источникам. Гипотезы только для пробелов после проверки. До 4 queries, соцсети по platform. Курсы/погода → live_quote.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -820,7 +820,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: найти канон-рефы Wiki (prefer_canon=true), картинки в вебе или фото в X/Instagram/TikTok (source='x'|'instagram'|'tiktok'). Поддерживает queries=[...] (до 5).",
+            "description": "КОГДА: канон и Wiki (prefer_canon=true), веб-картинки и фото соцсетей по source.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -952,15 +952,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": (
-                "КОГДА: посоветоваться с GLM 5.4 — додумать по контексту/подтексту вместо «подтверждения нет», выбрать смелый ход или живую подачу. Передай goal и facts/draft."
-            ),
+            "description": "КОГДА: GLM 5.4. theory — если после проверки остались вопросы, передай goal и facts для гипотез без истории. style — подтекст и подача.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "mode": {"type": "string", "enum": ["style", "theory"]},
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
-                    "goal": {"type": "string", "description": "что сделать / цель подачи"},
+                    "goal": {"type": "string"},
                     "intensity": {"type": "string", "enum": ["soft", "balanced", "sharp", "spicy"]},
                 },
             },
