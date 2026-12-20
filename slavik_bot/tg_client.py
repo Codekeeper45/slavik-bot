@@ -5044,7 +5044,7 @@ class SlavikUserbot:
         turn_t0 = time.monotonic()
         tctx.turn_t0 = turn_t0
         tctx.max_turn_wall_sec = MAX_TURN_WALL_SEC
-        last_effort_chosen = str(effort or "low")
+        last_effort_chosen = str(effort or "medium")
         sandbox_boot_ms_total = 0
         sender_pacing_ms = 0
         _hidden_tools: set[str] = set()
