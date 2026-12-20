@@ -1180,11 +1180,16 @@ async def research_step(ctx, name, args, raw, status, *, ref="", finding=None):
     scope = cid, topic, actor, rid
     now = time.time()
     sources = list(dict.fromkeys(re.findall(r'https?://[^\s"<>\]]+|F-\d+|#\d+|"(?:msg_id|message_id)"\s*:\s*\d+', raw)))
+    source_count = len(sources)
     sources = [s[:300] for s in sources[:80]]
     entry = clean(dict(finding=finding, goal=(ctx.trigger_text or "")[:380], tool=name, status=status,
                        request={k: str(args[k])[:500] for k in (
                            "query", "queries", "url", "urls", "action", "message_id", "task", "statement",
-                           "before_id", "offset", "video", "focus") if k in args},
+                           "before_id", "min_id", "offset", "video", "focus", "topic_ids", "date_from",
+                           "date_to", "limit", "sender", "period", "deep", "exact", "media_filter",
+                           "players", "mode", "message_ids", "before", "after") if k in args},
+                       source_count=source_count, sources_clipped=source_count > len(sources),
+                       result_chars=len(raw), excerpt_clipped=len(raw) > 400,
                        sources=sources, evidence=raw[:400]))
     async with ctx.db._write_lock:
         async with ctx.db.conn.execute(

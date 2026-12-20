@@ -1,6 +1,7 @@
 """Chat-local visual memory. One observation per source and subject, no image copies."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -13,6 +14,7 @@ PROMPT = """
 После обычного описания с новой строки добавь VISUAL_MEMORY= и компактный JSON-массив (или []).
 Для узнаваемых именованных персонажей по одному объекту:
 {"name":"точное имя без номера","kind":"label","look":"лицо, форма, особенности, цвета, одежда именно на этом кадре","where":"положение героя","evidence":"дословная метка на картинке"}.
+Для рисованных и игровых персонажей добавь box=[лево,верх,право,низ] в координатах 0..1000, плотно вокруг одного героя без соседей. Для людей box не давай.
 label только если это именная плашка персонажа или подписанный портрет. Табличка на предмете, бренды, логотипы и надписи на фоне не имена. Не переноси на героя название ящика или здания. Для игрового кадра пройди ряд слева направо, соотнеси КАЖДУЮ читаемую плашку под участником
 с его лицом. Включи всех, даже когда имена содержат несколько слов. Игровые имена в виде
 названия чата или сервиса тоже возможны. Реплика в облачке, табличка на ящике и название локации не плашки.
@@ -46,9 +48,18 @@ def character_key(name):
     return "seen_" + hashlib.sha256(norm.encode()).hexdigest()[:20]
 
 
-async def record(db, cid, mid, items, *, caption, allow_self=False, actor=None, owner=False, proof_id=0):
+async def record(db, cid, mid, items, *, caption, allow_self=False, actor=None, owner=False, proof_id=0, image=None, require_fragment=False):
     """Verify the actual Telegram source again under the write lock after Vision returns."""
     if not items or not cid or not mid:
+        return []
+    fragments = {}
+    if image:
+        from .visual_fragments import fingerprints
+        boxes = [v.get("box") if isinstance(v, dict) and v.get("kind") != "self" else None
+                 for v in items[:10]]
+        if any(boxes):
+            fragments = await asyncio.to_thread(fingerprints, image, boxes)
+    if require_fragment and not fragments:
         return []
     async with db._write_lock:
         row = await (await db.conn.execute(
@@ -71,7 +82,7 @@ async def record(db, cid, mid, items, *, caption, allow_self=False, actor=None, 
                     or sender != actor or proof["reply_to_msg_id"] != mid or proof_id <= mid):
                 return []
         saved = []
-        for item in items[:10]:
+        for idx, item in enumerate(items[:10]):
             if not isinstance(item, dict):
                 continue
             name = clean(item.get("name"), 80)
@@ -113,6 +124,12 @@ async def record(db, cid, mid, items, *, caption, allow_self=False, actor=None, 
                 (cid, mid, slug, name, subject, sender, kind, look, position, quote, time.time(), proof_id),
             )
             if cur.rowcount:
+                await db.conn.execute("DELETE FROM visual_fragments WHERE chat_id=? AND msg_id=? AND slug=?",
+                                      (cid, mid, slug))
+                if not subject and idx in fragments:
+                    await db.conn.execute(
+                        "INSERT INTO visual_fragments(chat_id,msg_id,slug,box,descriptor) VALUES(?,?,?,?,?)",
+                        (cid, mid, slug, *fragments[idx]))
                 saved.append({"slug": slug, "name": name, "message_id": mid, "source": kind})
         await db.conn.commit()
     if saved:
@@ -132,7 +149,7 @@ async def describe(bot, msg, chat, image, *, prompt, **kwargs):
     text, items = split_result(raw)
     if items:
         try:
-            await record(bot.db, cid, mid, items, caption=caption,
+            await record(bot.db, cid, mid, items, caption=caption, image=image,
                          allow_self=not getattr(msg, "fwd_from", None) and not getattr(msg, "via_bot_id", None))
         except Exception:
             log.exception("visual_memory skipped chat=%s msg=%s", cid, mid)
@@ -225,6 +242,9 @@ async def command(c, args):
         return {"ok": True, "sources": rows, "chat_id": c.chat_id}
     if mid < 1:
         return {"ok": False, "error": "Нужен message_id фото или стикера в этом чате"}
+    if act == "similar":
+        from .visual_fragments import load_source, similar
+        return await similar(c, mid, await load_source(c, mid), args.get("box"), args.get("limit") or 6)
     if act == "forget_look":
         n = await forget(c.db, c.chat_id, mid=mid, actor=c.sender_id, owner=admin,
                          slug=character_key(query) if query else "")
@@ -238,11 +258,20 @@ async def command(c, args):
             "error": "Представиться можно только ответом на своё фото в этом чате"})}
     if not row or not query:
         return {"ok": False, "error": "Нужны имя персонажа и исходное сообщение"}
-    items = await record(c.db, c.chat_id, mid, [{"name": query, "look": args.get("note"),
+    image = None
+    if args.get("box") is not None:
+        from .visual_fragments import load_source
+        if not admin and row["sender_id"] != c.sender_id:
+            return {"ok": False, "error": "Нужен автор исходного фото"}
+        image = await load_source(c, mid)
+        if not image:
+            return {"ok": False, "error": "Проверь фото и границы фрагмента"}
+    items = await record(c.db, c.chat_id, mid, [{"name": query, "box": args.get("box"), "look": args.get("note"),
                          "kind": "correction", "evidence": f"уточнение к #{mid}"}],
-                         caption=row.get("text"), actor=c.sender_id, owner=admin)
+                         caption=row.get("text"), actor=c.sender_id, owner=admin, image=image,
+                         require_fragment=args.get("box") is not None)
     return {"ok": bool(items), "saved": items, **({} if items else {
-        "error": "Нужны фото или стикер от автора запроса, имя персонажа и описание внешности"})}
+        "error": "Нужны фото или стикер от автора запроса, имя персонажа, описание и корректная рамка, если задана"})}
 
 
 async def focus(db, cid, sender, text):

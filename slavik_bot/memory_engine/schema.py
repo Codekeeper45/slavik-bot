@@ -311,6 +311,14 @@ CREATE TABLE IF NOT EXISTS visual_sightings (
     evidence TEXT NOT NULL, changed_at REAL NOT NULL,
     PRIMARY KEY(chat_id,msg_id,slug)
 );
+CREATE TABLE IF NOT EXISTS visual_fragments (
+    chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, slug TEXT NOT NULL,
+    box TEXT NOT NULL, descriptor BLOB NOT NULL,
+    PRIMARY KEY(chat_id,msg_id,slug)
+);
+CREATE TRIGGER IF NOT EXISTS visual_fragment_removed AFTER DELETE ON visual_sightings BEGIN
+    DELETE FROM visual_fragments WHERE chat_id=OLD.chat_id AND msg_id=OLD.msg_id AND slug=OLD.slug;
+END;
 CREATE INDEX IF NOT EXISTS visual_sightings_subject ON visual_sightings(chat_id,subject_id,changed_at);
 CREATE INDEX IF NOT EXISTS visual_sightings_slug ON visual_sightings(chat_id,slug,changed_at);
 CREATE INDEX IF NOT EXISTS visual_proof ON visual_sightings(chat_id,proof_id);

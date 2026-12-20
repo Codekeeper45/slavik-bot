@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T07:17:29.931Z
+    at: 2026-12-20T07:42:31.587Z
 sources:
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
@@ -46,7 +46,7 @@ sources:
     resource: repo://tests/test_archive_compare_and_theories.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-20T07:17:29.931Z" }
+generated: { by: "codex", at: "2026-12-20T07:42:31.587Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -129,6 +129,7 @@ flowchart TD
    - Сохраняет живую, острую и некабинетную манеру (без `!`, `...`, длинных тире ` — `, скобочек `))`, канцелярита и серий извинений) в пределах бюджета `static_sys ≤ 18 500` символов.
    - В п. 4 Славик сопоставляет версии с фактами и ищет противоречия перед ответом. Он может высказать догадку с конкретной зацепкой или спросить `style_consult`. Выбор принадлежит модели.
    - Контрольные суммы `SLAVIK_DEEP_PROMPT`, `SLAVIK_SELF_CORE` и `format_style_coach_post_tool_echo` закреплены в `tests/test_peak8.py#L20-L56`, при этом пользовательские промпты персон в БД не перезаписываются.
+   - В общей инструкции `AUTONOMOUS_SKILLS_RULES` есть подсказки по [связям реплик](./memory-3-and-graph.md), сравнению групп и проверке исключений. Модель сама выбирает источники и формулирует ставку по итогам проверки.
 2. **Pre-Turn режиссура (`generate_style_coach_hint()` в `slavik_bot/style_coach.py`):**
    - Работает параллельно с подготовкой хода на `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`, `max_tokens=700`) в режиме `style_coach_mode="full"` (или отключается в `consult_only`).
    - Опирается на `FACT_FOCUS` и `CHAT_RHYTHM` (`style_coach.py#L62-L98`): короткий первый заход без преамбул и переименований («это не X, а Y»), смелые догадки по контексту, продолжение ролевой игры прямо из роли, и полная глубина, когда человек просит объяснить или выполнить поручение.

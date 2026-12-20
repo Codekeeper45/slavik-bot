@@ -18,12 +18,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж (`ffmpeg`, `read_skill('video_studio')`), стримы (`stream_moments`), OCR, код. "
                 "Docker (1ГБ, 2CPU, /workspace 250МБ, без сети и `glob('/**')`). "
                 "Отправка: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`/`edit_my_message`. "
-                "SDK: `download_media`, `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `help_api`."
+                "SDK: `download_media`, `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, compare_records, help_api."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Python-код (объединяй шаги; кэшируй в /workspace)."},
+                    "code": {"type": "string", "description": "Python, кэш /workspace."},
                 },
                 "required": ["code"],
             },
@@ -156,7 +156,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         },
                     },
                 },
-                "required": [],
             },
         },
     },
@@ -184,11 +183,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "КОГДА: сейф. looks: внешность query или автора. learn_look: персонаж query, либо без query если автор представился в ответе на своё фото. Черты note, message_id фото. forget_look: message_id.",
+            "description": "КОГДА: сейф. looks: внешность query или автора. learn_look: персонаж query, либо без query если автор представился в ответе на своё фото. Черты note, message_id фото. forget_look: message_id. similar: похожие фрагменты по message_id. box=[x1,y1,x2,y2] 0..1000.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom", "looks", "learn_look", "forget_look"]},
+                    "action": {"type": "string", "enum": ["save_chat", "save_web", "list", "send", "fandom", "looks", "learn_look", "forget_look", "similar"]},
                     "message_id": {"type": "integer"},
                     "url": {"type": "string"},
                     "media_id": {"type": "integer"},
@@ -196,6 +195,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "title": {"type": "string"},
                     "tags": {"type": "string"},
                     "note": {"type": "string"},
+                    "box": {"type": "array", "items": {"type": "integer"}},
                     "caption": {"type": "string"},
                     "limit": {"type": "integer", "default": 15},
                 },
@@ -219,7 +219,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "live_search": {"type": "boolean"},
                     "caption": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -259,7 +258,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "circle_mask": {"type": "boolean"},
                     "caption": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -474,7 +472,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "before": {"type": "integer", "default": 8},
                     "after": {"type": "integer", "default": 8},
                 },
-                "required": [],
             },
         },
     },
@@ -493,7 +490,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "file_path": {"type": "string"},
                     "question": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -513,7 +509,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "end_sec": {"type": "number"},
                     "question": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -600,13 +595,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "КОГДА: вспомнить факты, ситуации, портреты, лор, обещания, свои шаги (lane='my_trace'), историю арта ('artifact_history'), визуал/стикеры ('visual') или поиски для автора за 48 ч ('research').",
+            "description": "КОГДА: реплики темы, кто что сказал, связи и ответы → lane='connections', query='слово|фрагмент|@ник', msg_id до. all: сохранённые факты, портреты, лор, обещания. my_trace свои шаги, artifact_history арт, visual, research поиски за 48 ч.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "msg_id": {"type": "integer"},
-                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "visual", "my_trace", "artifact_history", "research"]},
+                    "lane": {"type": "string", "enum": ["all", "facts", "situations", "portraits", "open_loops", "lessons", "lore", "visual", "my_trace", "artifact_history", "research", "connections"]},
                     "mode": {"type": "string", "enum": ["lite", "pro", "ultra"]},
                 },
             },
@@ -625,7 +620,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "refs": {"type": "array", "items": {"type": "string"}},
                     "view": {"type": "string", "enum": ["summary", "sources", "versions", "related"]},
                 },
-                "required": [],
             },
         },
     },
@@ -731,7 +725,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "propose_skill",
-            "description": "КОГДА: сохранить удачный сложный скрипт из python_repl как черновик скилла на одобрение Embro.",
+            "description": "КОГДА: на одобрение Embro. code_recipe: Python или общий метод без личных данных и ответов (method=true).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -739,6 +733,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "title": {"type": "string"},
                     "description": {"type": "string"},
                     "code_recipe": {"type": "string"},
+                    "method": {"type": "boolean"},
                 },
                 "required": ["slug", "title", "code_recipe"],
             },
@@ -764,7 +759,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "exclude_domains": {"type": "array", "items": {"type": "string"}},
                     "include_images": {"type": "boolean"},
                 },
-                "required": [],
             },
         },
     },
@@ -830,7 +824,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prefer_canon": {"type": "boolean"},
                     "max_results": {"type": "integer"},
                 },
-                "required": [],
             },
         },
     },
@@ -863,7 +856,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "urls": {"type": "array", "items": {"type": "string"}, "description": "До 6 URL контакт-листом."},
                     "question": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -882,7 +874,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "title": {"type": "string"},
                     "tags": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -912,7 +903,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "url": {"type": "string"},
                     "urls": {"type": "array", "items": {"type": "string"}, "description": "До 5 URL параллельно."},
                 },
-                "required": [],
             },
         },
     },
@@ -921,7 +911,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "КОГДА: без Docker прочитать `skills/*.md` (`video_studio`, `art_and_references`, `chat_games_and_polls`, `stream_moments` и др.) и SDK (`include_api_help`).",
+            "description": "КОГДА: скиллы, включая deep_research_and_context (дедукция, проверка версий), video_studio, art_and_references. SDK: include_api_help.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -929,7 +919,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "names": {"type": "array", "items": {"type": "string"}},
                     "include_api_help": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": [],
             },
         },
     },
@@ -944,7 +933,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "message_id": {"type": "integer"},
                     "max_chars": {"type": "integer", "default": 6000},
                 },
-                "required": [],
             },
         },
     },
@@ -1001,7 +989,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "weather_city": {"type": "string"},
                     "timezone": {"type": "string"},
                 },
-                "required": [],
             },
         },
     },
@@ -1024,7 +1011,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "is_anonymous": {"type": "boolean", "default": True},
                     "multiple_answers": {"type": "boolean"},
                 },
-                "required": [],
             },
         },
     },

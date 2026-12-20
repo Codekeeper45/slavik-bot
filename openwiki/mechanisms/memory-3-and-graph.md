@@ -13,8 +13,10 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-20T07:42:31.587Z
 sources:
+  - id: openwiki-source-c4418c33efdff77b9b82a62d
+    resource: repo://slavik_bot/connections.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-a75c95ae33635ca874d0c631
@@ -41,11 +43,15 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
+  - id: openwiki-source-9f18f5d7b03eda47b7a18054
+    resource: repo://slavik_bot/search_notebook.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+  - id: openwiki-source-542c033c61e265f6faa761ac
+    resource: repo://tests/test_universal_investigation.py
+generated: { by: "codex", at: "2026-12-20T07:42:31.587Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -223,3 +229,17 @@ flowchart TB
 ### Рекомендации
 - Не менять модель эмбеддингов в `HybridVectorMemory` без полной очистки/переиндексации `vec_index`: векторы разных моделей несовместимы в одном пространстве.
 - При отладке странных воспоминаний сначала проверять вкладку Recall Lab в Web Panel v2 (вызывает `recall_system1(dry_run=True)` с подробным `trace` причин допуска и отклонения по Eq. 1).
+
+### Связи внутри темы и охват исследования
+
+`recall` с `lane=connections` принимает до шести фрагментов через вертикальную черту. Поиск охватывает локальные сообщения текущего чата и темы. В результатах видны крайние упоминания, общие авторы, ответы и совместные упоминания. Поле `sample` содержит примеры с идентификаторами, временем и цитатами. Счётчики действуют в пределах страницы из 5000 сообщений. Для продолжения надо передать `next_msg_id` как `msg_id`. Решение о связи событий принимает модель. Счётчик `literal_by_term` учитывает вхождения подстрок, `by_term` также включает близкие формы русских слов. В `similar_forms` видно, какое написание встретилось в источнике.
+
+```mermaid
+flowchart LR
+    A[Текущая тема] --> B[Доступные сообщения]
+    B --> C[Совпадения и ответы]
+    C --> D[Выборка источников]
+    C --> E[Курсор к ранней истории]
+```
+
+В истории исследований группы сохраняются параметры охвата, размер ответа инструмента и признаки сокращения выдержки и списка источников. Это помогает отличить предел выдачи от конца поиска. Доступ ограничен автором, темой, группой и сроком хранения.

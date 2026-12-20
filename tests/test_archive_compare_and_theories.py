@@ -80,3 +80,18 @@ async def test_theory_is_optional_isolated_and_honors_settings(tmp_path):
         assert json.loads(calls[0]["messages"][1]["content"])["clipped"] == ["facts"]
     finally:
         await db.close()
+
+
+async def test_unknown_outcome_returns_other_evidence_without_imputation(tmp_path):
+    ctx = _ctx(tmp_path, None)
+    _index(tmp_path)
+    with sqlite3.connect(tmp_path / "toster_games.db") as conn:
+        conn.execute("UPDATE game_players SET role='', side='', won=NULL, sure=0 WHERE player='Кими'")
+    result = await ta.exec_toster_archive(ctx, dict(action="games", speaker="Кими"))
+    game = result["games"][0]
+    assert result["stats"][0]["outcome_unknown"] == 1
+    assert result["stats"][0]["win_pct"] is None
+    assert game["found"][0]["won"] is None and not game["found"][0]["role"]
+    assert game["winner_link"].endswith("?t=303")
+    assert any(r["player"] == "Клод" and r["basis"] == "ночь" and r["quote"]
+               and r["link"].endswith("?t=298") for r in game["role_evidence"])

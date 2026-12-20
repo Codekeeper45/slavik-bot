@@ -169,7 +169,8 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
             if x["role"]:
                 t[x["role"]] = t.get(x["role"], 0) + 1
                 t[f"{x['role']}_wins"] = t.get(f"{x['role']}_wins", 0) + int(x["won"] or 0)
-    stats = [{"player": k, "games": t["games"], "wins": t["wins"], "win_pct": round(100 * t["wins"] / t["known"]) if t["known"] else None,
+    stats = [{"player": k, "games": t["games"], "wins": t["wins"], "outcome_unknown": t["games"] - t["known"],
+              "win_pct": round(100 * t["wins"] / t["known"]) if t["known"] else None,
               "by_role": {r: f"{t[r]} (побед {t[r + '_wins']})" for r in ROLES if t.get(r)}}
              for k, t in sorted(table.items(), key=lambda kv: -kv[1]["games"])]
     out = []
@@ -180,8 +181,17 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
                                 "cast": casts.get(g["game_id"], "")}
         if player or role:
             item["found"] = [{"player": x["player"], "role": x["role"], "link": _link(g["video_id"], (x["start"] or g["start"] or 0) - 2),
-                              "quote": x["quote"], "sure": bool(x["sure"]),
+                              "quote": x["quote"], "basis": x["basis"], "sure": bool(x["sure"]), "won": x["won"],
                               **({"out": f"{x['out_how']}, {x['out_day']}-й круг"} if x["out_how"] else {})} for x in who]
+            if any(not x["role"] or x["won"] is None or not x["sure"] for x in who):
+                # Expose other assignments for cross-checking. Never infer a missing result here.
+                item["role_evidence"] = [
+                    {"player": p["player"], "role": p["role"], "basis": p["basis"], "sure": bool(p["sure"]),
+                     "quote": p["quote"], "link": _link(g["video_id"], p["start"] - 2)}
+                    for p in by_game[g["game_id"]] if p["quote"] and p["start"] is not None
+                ]
+                if g["win_t"] is not None:
+                    item["winner_link"] = _link(g["video_id"], g["win_t"] - 2)
         if g["game_id"] in days:
             item["days"] = [{"day": d["day"], "nominated": d["nominated"], "voted_out": d["voted_out"], "tie": bool(d["tie"]),
                              "link": _link(g["video_id"], d["start"] or g["start"] or 0)} for d in days[g["game_id"]]]
@@ -202,7 +212,7 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
                         "black_pct_range":[round(100*n/counts["played"],2) for n in
                                            (counts["black"],counts["black"]+counts["unknown"])]}
                        for name,counts in sorted(population.items())],
-        "note": "роли прочитаны моделью по субтитрам; sure=false или doubt — сверь по link, прежде чем утверждать"
+        "note": "Роли извлечены из субтитров. won=null — исход игрока не записан. Для сверки есть role_evidence, basis и ссылки. Игроки могут блефовать, сверяй заявления со словами ведущего и ночными действиями."
                 + ("; ничьи и выставления собраны не все, для «найди все» добавь scan" if tie or nominated_min else "")}
     if offset + len(out) < len(sel):
         ans["next_offset"] = offset + len(out)

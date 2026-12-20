@@ -274,11 +274,11 @@ class ToolDispatchMixin:
                     return "Неизвестное action для voice_settings (используй 'search' или 'select')."
             elif name == "media_vault":
                 act = str(args.get("action") or "").strip().lower()
-                if act in ("learn_look", "forget_look", "looks"):
+                if act in ("learn_look", "forget_look", "looks", "similar"):
                     from ..visual_identity import command
                     result = await command(c, dict(args, action=act))
                     set_call_ok(result["ok"])
-                    if act != "looks":
+                    if act in ("learn_look", "forget_look"):
                         record_call_effect("media_vault", {"action": act, "ok": result["ok"]})
                     return wrap_untrusted("визуальная память", json.dumps(result, ensure_ascii=False))
                 _mv_map = {
@@ -1831,6 +1831,11 @@ class ToolDispatchMixin:
                 lines = [f"{i}. {r['display_name'] or r['user_id']} — {r['points']} очк. (побед: {r['wins']})" for i, r in enumerate(lb, 1)]
                 return "Топ игроков этого чата:\n" + "\n".join(lines)
 
+            if name == "recall" and args.get("lane") == "connections":
+                from ..connections import connections
+                data = await connections(c, args.get("query"), args.get("msg_id"))
+                return wrap_untrusted("связи в теме", json.dumps(data, ensure_ascii=False))
+
             if (name == "recall" and args.get("lane") == "research"
                     or name == "memory_open" and str(args.get("ref") or "").startswith("R-")
                     or name == "remember" and args.get("research_ref")):
@@ -1934,6 +1939,7 @@ class ToolDispatchMixin:
                     title=str(args.get("title") or ""),
                     description=str(args.get("description") or ""),
                     code_recipe=str(args.get("code_recipe") or ""),
+                    method=args.get("method") is True,
                     source_chat_id=c.chat_id,
                     proposed_by=c.sender_id,
                 )

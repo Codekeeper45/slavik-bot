@@ -86,6 +86,7 @@ class SkillsForge:
         title: str,
         description: str,
         code_recipe: str,
+        method: bool = False,
         when_to_use: Optional[list[str]] = None,
         source_chat_id: int = 0,
         proposed_by: int = 0,
@@ -95,22 +96,25 @@ class SkillsForge:
         clean_desc = (description or "").strip()[:300]
         clean_code = (code_recipe or "").strip()[:8000]
         if not clean_code:
-            raise ValueError("Нужен непустой код-рецепт для черновика скилла")
+            raise ValueError("Нужен рецепт или метод для черновика скилла")
 
         triggers = [re.sub(r"[\r\n]+", " ", str(x)).strip()[:120] for x in (when_to_use or []) if str(x).strip()][:5]
         when_block = ""
         if triggers:
             when_block = "\n## Когда использовать\n" + "\n".join(f"- {t}" for t in triggers) + "\n"
 
-        md = (
-            f"# Скилл: {clean_title}\n"
-            f"{clean_desc or 'Проверенный рецепт для python_repl песочницы.'}\n"
-            f"{when_block}\n"
-            "## Рецепт\n"
-            "```python\n"
-            f"{clean_code}\n"
-            "```\n"
-        )
+        if method:
+            md = f"# Метод: {clean_title}\n{clean_desc}\n{when_block}\n## Применение\n{clean_code}\n"
+        else:
+            md = (
+                f"# Скилл: {clean_title}\n"
+                f"{clean_desc or 'Проверенный рецепт для python_repl песочницы.'}\n"
+                f"{when_block}\n"
+                "## Рецепт\n"
+                "```python\n"
+                f"{clean_code}\n"
+                "```\n"
+            )
         draft_id = await self.db.create_skill_draft(
             slug=clean_slug,
             title=clean_title,

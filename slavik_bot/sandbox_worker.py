@@ -744,6 +744,62 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         return _rpc_call("send_dice", emoji=str(emoji or "🎲"))
 
     # --- Full Read-Only Chat Inspection (strictly scoped to THIS chat_id!) ---
+    def compare_records(self, rows, *, entity, feature, value=None, period=None, source=None,
+                        focus=None, universe=None, features=None):
+        """Compare dict rows by entity, feature and optional period (column names).
+        value column: True/False, category or None=unknown. Without value, rows mean presence.
+        source column: IDs or URLs. focus selects a subgroup; universe includes unobserved entities.
+        features adds expected features. Returns all observations, disagreements, outsiders,
+        explicit negatives and missing cells separately. Period labels are independent.
+        """
+        from collections import defaultdict
+        records = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
+        people = dict.fromkeys(universe or ())
+        targets = dict.fromkeys(focus or ())
+        people.update(targets)
+        columns = dict.fromkeys(features or ())
+        skipped = 0
+        n = 0
+        for row in rows:
+            n += 1
+            person, trait = row[entity], row[feature]
+            when = row[period] if period else None
+            if person is None or trait is None or (period and when is None):
+                skipped += 1
+                continue
+            people[person] = columns[trait] = None
+            v = row[value] if value else True
+            ref = row[source] if source else None
+            cell = records[when][trait][person]
+            item = cell.setdefault((type(v), v), dict(value=v, count=0, sources={}))
+            item["count"] += 1
+            if ref is not None:
+                item["sources"][ref] = None
+
+        def group(cells, members):
+            out = dict(yes=[], no=[], unknown=[], missing=[], conflicts=[], categories=[])
+            for who in members:
+                if who not in cells:
+                    out["missing"].append(who)
+                    continue
+                vs = [v for _, v in cells[who] if v is not None]
+                key = ("conflicts" if len(vs) > 1 else "unknown" if not vs else
+                       "yes" if vs[0] is True else "no" if vs[0] is False else "categories")
+                out[key].append(who)
+            return out
+
+        selected = targets if focus is not None else people
+        others = [p for p in people if p not in selected]
+        result = []
+        for label, traits in (records.items() if records else [(None, {})]):
+            for trait in columns:
+                cells = traits.get(trait, {})
+                evidence = [dict(entity=p, **{**item, "sources": list(item["sources"])})
+                            for p, vals in cells.items() for item in vals.values()]
+                result.append(dict(period=label, feature=trait, focus=group(cells, selected),
+                                   outside=group(cells, others), observations=evidence))
+        return dict(rows=n, skipped=skipped, entities=len(people), comparisons=result)
+
     def chat_sql(self, sql: str, params: Optional[list[Any]] = None, limit: int = 200) -> dict[str, Any]:
         """Run a fast, read-only SQL SELECT query over this chat's local history view `chat_messages` (~10ms over 300k msgs!).
         Columns: msg_id, ts, date_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, thread_id."""
@@ -1912,6 +1968,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / tavily.* / web_digest_link(url)",
             "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='')",
             "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",
+            "compare_records(rows, entity=..., feature=...) -> сравнение групп по периодам с источниками, пробелами и противоречиями",
             "chat_sql(sql, params=None, limit=200) -> мгновенный SELECT по всей локальной истории chat_messages (~10мс вместо chat_recent!) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7) -> живые курсы с UTC-меткой!",
             "chat_topics() / chat_oldest() / chat_recent(limit=200) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
             "=== Видео-студия FFmpeg, музыка под бит, скачивание, зрение видео, озвучка и арты в /workspace (read_skill('video_studio')) ===",
@@ -2027,7 +2084,7 @@ def main() -> None:
         k: ns[k]
         for k in (
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
-            "chat_sql", "live_quote",
+            "chat_sql", "compare_records", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
             "check_project", "send_file", "send_video", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",

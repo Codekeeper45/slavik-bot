@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-15T06:29:53.867Z
+    at: 2026-12-20T07:42:31.587Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -25,17 +25,23 @@ sources:
     resource: repo://slavik_bot/media_gate.py
   - id: openwiki-source-c03cb24f0b2abc71c7fdd229
     resource: repo://slavik_bot/media_utils.py
+  - id: openwiki-source-5663e8e12a27a81f1d3e77c6
+    resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-fa414a7570aa2169b5f8beba
     resource: repo://slavik_bot/ref_engine.py
   - id: openwiki-source-df37e768100836f89312588f
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-a6578e239e73e6aef47a2645
+    resource: repo://slavik_bot/visual_fragments.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
   - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
     resource: repo://tests/test_duet_glm_art_browser_agent.py
-generated: { by: "codex", at: "2026-12-15T06:29:53.867Z" }
+  - id: openwiki-source-542c033c61e265f6faa761ac
+    resource: repo://tests/test_universal_investigation.py
+generated: { by: "codex", at: "2026-12-20T07:42:31.587Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -206,3 +212,18 @@ sequenceDiagram
 
 ### Рекомендации
 - Регулярно следить в телеметрии за счётчиком `caption_traps_caught` в `ref_deep_search` и событиями `art_safety_block`: они показывают, сколько ложных референсов отбил RefEngine 2.0 и как отрабатывает пиксельный фильтр в обоих режимах.
+
+### Поиск похожих фрагментов
+
+Для рисованного или игрового персонажа Vision может вернуть рамку `box` в координатах от 0 до 1000. При сохранении подтверждённой подписи вместе с наблюдением записываются сетка цветов и гистограмма. Удаление наблюдения удаляет признаки. Автопортреты с `kind=self` в индекс фрагментов не входят.
+
+```mermaid
+flowchart LR
+    A[Подписанный персонаж] --> B[Рамка и цвета]
+    B --> C[Индекс чата]
+    D[Фрагмент запроса] --> E[Сравнение]
+    C --> E
+    E --> F[Кандидаты и ссылки на оригиналы]
+```
+
+В `media_vault` действие `similar` сравнивает фото по `message_id` или выделенную рамку с последними 4000 доступными фрагментами других сообщений этого чата. Расстояние характеризует цвет и композицию. Для проверки личности персонажа модель может сравнить оригиналы. Старые текстовые наблюдения доступны через `looks`. Автор или владелец может уточнить персонажа и добавить рамку через `learn_look`. Ошибочная рамка при таком исправлении оставляет прежнее наблюдение на месте.
