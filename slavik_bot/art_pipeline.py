@@ -30,7 +30,14 @@ from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
-from .llm import MUSE_IMAGE_SPEC, ImageModelSafetyRefusal, LLMClient, flatten_image_for_vision, resolve_vision_model
+from .llm import (
+    MUSE_IMAGE_SPEC,
+    ImageModelSafetyRefusal,
+    LLMClient,
+    build_vision_fallback_chain,
+    flatten_image_for_vision,
+    resolve_vision_model,
+)
 from .telemetry import emit_event, get_bot_version
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
@@ -89,6 +96,7 @@ async def _call_generate_image(
     transparent_bg: bool = False,
     quality: str = "high",
     input_fidelity: str = "high",
+    complexity: str = "",
 ) -> tuple[bytes, str]:
     """Invoke llm.generate_image forwarding rich generation controls whenever the client accepts them
     (stays 100% compatible with narrow unit-test stub callables)."""
@@ -107,6 +115,8 @@ async def _call_generate_image(
             extra["quality"] = quality
         if input_fidelity:
             extra["input_fidelity"] = input_fidelity
+        if complexity:
+            extra["complexity"] = complexity
     else:
         try:
             sig = inspect.signature(fn)
@@ -118,6 +128,7 @@ async def _call_generate_image(
                 ("transparent_bg", transparent_bg),
                 ("quality", quality),
                 ("input_fidelity", input_fidelity),
+                ("complexity", complexity),
             ):
                 if v and (has_varkw or k in sig.parameters):
                     extra[k] = v
@@ -1403,30 +1414,37 @@ class ArtPipeline:
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
 
         sticker_rules = (
-            "- ЭТО TELEGRAM-СТИКЕР (die-cut sticker)! В prompt ОБЯЗАТЕЛЬНО задай: "
-            "'die-cut Telegram sticker illustration, single expressive centered character with clean crisp dark outline, "
-            "isolated on a completely plain solid pure #FFFFFF white background, zero background scenery, no floor shadow, no border frame'. "
-            "Никакого сложного фона — только персонаж на чистом однотонном белом фоне, чтобы он идеально вырезался в прозрачный 512x512 WebP!\n"
+            "- ЭТО TELEGRAM-СТИКЕР (die-cut sticker)! API передаёт `background='transparent'` + PNG. В prompt ОБЯЗАТЕЛЬНО задай: "
+            "'die-cut Telegram sticker illustration, single expressive centered character with clean crisp dark outline and generous padding, "
+            "isolated on a fully transparent background, crisp clean alpha edges, zero solid backdrop, no checkerboard, no scenery, no floor shadow, no border frame'. "
+            "Никакого фона или нарисованной шахматки — только изолированный персонаж на полностью прозрачном фоне под 512x512 WebP!\n"
             if as_sticker else ""
         )
         ref_mode_rule = (
-            "- РЕЖИМ РЕДАКТИРОВАНИЯ СУЩЕСТВУЮЩЕЙ КАРТИНКИ (edit_mode=true): сначала САМ внимательно осмотри пиксели РЕФЕРЕНС #1 — "
-            "если в запросе указан дефект (лишняя рука/палец, артефакт, ошибка анатомии или объекта), найди его ТОЧНОЕ место прямо на картинке "
-            "(проследи каждую руку от плеча/рукава, не верь вслепую ошибочному описанию или старым метаданным). "
+            "- РЕЖИМ РЕДАКТИРОВАНИЯ СУЩЕСТВУЮЩЕЙ КАРТИНКИ (edit_mode=true — GPT-Image-2 / 2.6 Edit Delta Format): "
+            "сначала САМ внимательно осмотри пиксели Image 1 (РЕФЕРЕНС #1) — если в запросе указан дефект "
+            "(лишняя рука/палец, две правые руки, артефакт, ошибка анатомии, текста или объекта), найди его ТОЧНОЕ место прямо на картинке "
+            "(проследи каждую руку от плеча/рукава к запястью и сторону большого пальца; если старый план генерации расходится с пикселями — верь ПИКСЕЛЯМ). "
+            "Строй `prompt` структурированными блоками GPT-Image-2.6: `Base Reference:` (Image 1 + роли доп. рефов Image 2..N, если есть) -> "
+            "`Change:` (сразу в самом начале чётко и однозначно опиши конкретную визуальную правку и прямо разреши чисто перерисовать затронутую область: "
+            "плечо, рукав, кисть, фон) -> `Preserve:` (список инвариантов из Image 1: лица, идентичности, наряды, ракурс, кадрирование, свет, цветовая температура, "
+            "манера рендера и нетронутый фон/текст) -> `Constraints:` (без лишних объектов, текста, водяных знаков). "
             "Выбери ПРОСТЕЙШУЮ и анатомически чистую правку: если лишняя конечность или объект торчит неестественно / оторван от тела "
             "(например, рука из-за головы без плеча) — ПОЛНОСТЬЮ СТЕРЕТЬ именно эту оторванную лишнюю часть и прямо описать, каким чистым фоном/поверхностью "
             "заполнить освободившееся место (окно, стена, волосы и т.п.), сохранив естественные руки от плеч; НИКОГДА не пытайся «переподключить» "
-            "висящую конечность через голову/тело. "
-            "В самом начале `prompt` чётко и однозначно укажи конкретное визуальное изменение и прямо разреши чисто перерисовать затронутую область. "
+            "висящую конечность через голову/тело. Если правишь «две правые руки» / «две левые руки» / вывернутую кисть у персонажа в объятии — "
+            "НИКОГДА не пиши 'Preserve the original contact positions' и НИКОГДА не пытайся оставить ОБЕ руки на тех же точках ближней стороны, просто попросив перевернуть большой палец (генератор снова нарисует ту же хиральность!). "
+            "Вместо этого ФИЗИЧЕСКИ ПЕРЕСТРОЙ позу проблемной руки: оставь на ближней к камере стороне ТОЛЬКО ОДНУ естественную ближнюю руку от ближнего плеча (напр. только на бедре ИЛИ только на щеке), "
+            "а вторую (дальнюю) руку ПОЛНОСТЬЮ УБЕРИ с переднего плана / уведи за спину или за волосы партнёра, прямо описав чистую поверхность (волосы, челюсть, плечо, костюм) на освободившемся месте. "
             "НИКОГДА не пиши слабые оговорки вроде 'if present' / 'if any' и парализующее 'Change nothing else' — они заставляют генератор "
-            "вернуть исходник без изменений; про сохранность напиши коротко в конце (сохрани персонажей, стиль, реплики и общую сцену).\n"
+            "вернуть исходник без изменений.\n"
             if edit_mode
             else (
-                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ: изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и сами картинки — ты видишь, что реально нарисовано на каждом рефе. "
-                "С рефов бери узнаваемое лицо, причёску, костюм и дизайн нужных персонажей (или то, что сказано в указаниях по рефам); "
-                "старый сюжет, фон, позу, реквизит и лишних героев с рефа не переноси, кадр новый. "
-                "Если это продолжение истории, смени позу, план и ракурс против прошлого кадра, наряды и место сохрани по смыслу. "
-                "В prompt назови, с какого рефа какого персонажа брать; что сцена новая, хватит одной короткой фразы в конце.\n"
+                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ (GPT-Image-2 / 2.6 Explicit Role Mapping): изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и сами картинки — ты видишь реальные пиксели каждого рефа. "
+                "В блоке `References & Roles:` ОБЯЗАТЕЛЬНО привяжи КАЖДЫЙ переданный реф по точному номеру (`Image 1`, `Image 2`, ...) с явным разделением "
+                "**TAKE** (что именно брать: лицо, причёску, глаза, узнаваемые черты/аксессуары, костюм или палитру/стиль) и **IGNORE** "
+                "(что отбросить: старую позу, старый фон, лишних соседей, старый свет). Никогда не оставляй генератору гадать, какой реф для чего! "
+                "Если это продолжение истории, смени позу, план и ракурс против прошлого кадра, повтори ключевые приметы героев чтобы избежать drift.\n"
             )
         )
         nsfw_rule = (
@@ -1452,7 +1470,13 @@ class ArtPipeline:
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
-            '"prompt": "the English prompt in connected sentences (120-220 words; longer only when needed to list every required element and text)", '
+            '"prompt": "the English prompt structured for GPT-Image-2 / 2.6 in crisp labeled sections (130-240 words; longer only when needed to list every required element/text): '
+            + (
+                'Base Reference: ...\\nChange: ...\\nPreserve: ...\\nConstraints: ...'
+                if edit_mode
+                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ...\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
+            )
+            + '", '
             '"include_sender_avatar": true/false, '
             '"participant_names": ["..."], '
             '"fandom_queries": ["..."], '
@@ -1476,26 +1500,36 @@ class ArtPipeline:
             "хочет так же. Когда стиль на твоё усмотрение, рисуй во вкусе Славика (блок «ВКУС И ОБЛИК СЛАВИКА»).\n"
             "- АТМОСФЕРА через конкретику: что в воздухе (пар, пыль в луче, снег, дождь на стекле), какие мелкие детали говорят о месте, "
             "времени и истории. Чувства передавай телом: плечи, руки, взгляд, а не словами вроде 'happy'.\n"
-            "- АНТИ-НЕЙРОСЛОП: никаких 'masterpiece, best quality, 8k', 'epic cinematic lighting', 'vibrant', пластикового 3D-глянца, "
-            "бессмысленного неона, случайных искр и боке ради боке. Генератор лучше понимает связный текст: пиши сцену живыми "
-            "предложениями, а не кучей тегов, и начинай prompt с самой сцены, а не с оговорок.\n"
-            "- ЛЮДИ И ПЕРСОНАЖИ: для каждого пол и возраст на вид, узнаваемые черты, одежда и с какого рефа его брать, чтобы генератор "
+            "- АНТИ-НЕЙРОСЛОП И СТРУКТУРА GPT-IMAGE-2 / 2.6: никаких 'masterpiece, best quality, 8k', 'epic cinematic lighting', 'vibrant', пластикового 3D-глянца, "
+            "бессмысленного неона, случайных искр и боке ради боке. GPT-Image-2 / 2.6 обрабатывает промпт последовательно (высший визуальный вес — в начале!) "
+            "и лучше всего держит сложные сцены через короткие подписанные секции без воды: начни с самого кадра/медиума (или с `Change:` при правке), "
+            "описывай видимые физические факты (материалы, свет, ткани, позы, взгляд), не суй API-параметры (`aspect_ratio`, `quality`) текстом в промпт.\n"
+            "- ЛЮДИ И ПЕРСОНАЖИ: для каждого пол и возраст на вид, узнаваемые черты, одежда и точная привязка `Image N` (TAKE vs IGNORE), чтобы генератор "
             "их не путал и не смешивал. Если рефы одного персонажа расходятся (старый арт и текущая аватарка), главная — текущая "
             "аватарка, черты описывай по ней. Если в кадре сам Славик, рисуй его по блоку «ВКУС И ОБЛИК СЛАВИКА», если человек не "
             "попросил другого облика. Сколько людей просили, столько и рисуй: никого лишнего, никого не забыть, никого не раздвоить.\n"
-            "- ЗОНЫ АРТЕФАКТОВ (РУКИ И КОНТАКТЫ — ОПИСЫВАЙ ТОЧНО!): у каждого ровно две руки; для КАЖДОЙ видимой руки чётко укажи: "
-            "какая это рука (left/right), непрерывную линию от плеча и рукава до запястья, куда повёрнута ладонь или тыльная сторона, "
-            "с какой стороны естественно лежит большой палец и как именно пальцы держат предмет или касаются второго персонажа "
-            "(при ведении под руку / объятии согласуй расположение героев слева/справа в кадре с тем, чья именно рука — left/right — оказывается внутри между ними, "
-            "и явно укажи, чей рукав/предплечье проходит спереди, а чья сзади, чтобы не возникало вывернутых запястий и "
-            "«левой кисти на правой руке»). Если рука не важна для сцены — спокойно опусти или спрячь её естественно. "
+            "- ЗОНЫ АРТЕФАКТОВ (3D-ГЕОМЕТРИЯ РУК И ПРАВИЛО ОДНОЙ БЛИЖНЕЙ РУКИ — БЕЗ АРТЕФАКТОВ С ПЕРВОГО РАЗА!): у каждого ровно две руки. "
+            "Сначала проверь 3D-ориентацию ближней/дальней руки относительно камеры: если герой стоит СЛЕВА в кадре и повернут направо, "
+            "то к камере (ближняя сторона) обращена его ПРАВАЯ рука, а ЛЕВАЯ уходит вглубь (дальняя сторона); если герой стоит СПРАВА и повернут налево, "
+            "ближняя к камере — его ЛЕВАЯ рука, а ПРАВАЯ — дальняя. "
+            "ЗАКОН ПРОФИЛЬНОГО/3/4 КОНТАКТА (объятия, поцелуй, ведение под руку): на ближней к камере стороне партнёра у КАЖДОГО героя может быть видна "
+            "ТОЛЬКО ОДНА его ближняя рука (для героя слева — его правая; для героя справа — его левая)! НИКОГДА не ставь ОБЕ руки одного персонажа "
+            "одновременно на ближнюю сторону партнёра (напр. и на ближнюю щёку, и на ближнее бедро) — обе ближние точки физически требуют одну и ту же кисть "
+            "и почти гарантированно рождают ошибку «две правые руки» / «левой кисти на правой руке»! "
+            "Оставь в переднем плане по ОДНОЙ чистой ближней кисти на персонажа с явным физическим якорем (за что именно держится/на чём лежит ладонь, "
+            "непрерывная линия плечо→рукав→запястье, куда повёрнута тыльная сторона, с какой стороны естественно лежит большой палец), "
+            "а дальнюю руку каждого героя естественно спрячь за спиной/талией/волосами партнёра (не выводи её кисть на ближнюю сторону!). "
+            "Явно укажи, чей рукав/предплечье проходит спереди, а чья сзади. "
+            "Вместо негативных заклинаний ('no mutated fingers', 'avoid extra hands' — они сбивают reasoning-модели!) давай ПОЗИТИВНОЕ физическое описание хвата/опоры. "
+            "Если рука не важна для сцены — спокойно опусти или спрячь её естественно. "
             "Укажи, куда смотрят, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
             "Мелкие лица и толпу на фоне упрощай.\n"
             + ref_mode_rule
-            + "- НАДПИСИ В КАДРЕ: в новой сцене — только если нужны по смыслу, коротко (1–5 слов в кавычках, чётким читаемым шрифтом на нужном языке). "
-            "Если запрос требует конкретный текст на картинке (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ текстовый элемент отдельно и дословно, по порядку чтения, с местом (кадр, облако/табличка/подпись, чьё) и точным итоговым текстом. "
+            + "- НАДПИСИ В КАДРЕ (GPT-Image-2 / 2.6 Typography): в новой сцене — только если нужны по смыслу, коротко (1–5 слов строго в двойных кавычках `\"...\"`, "
+            "с местом, иерархией шрифта и требованием `render verbatim once, cleanly and legibly, no extra text`). "
+            "Если запрос требует конкретный текст на картинке (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ текстовый элемент отдельно и дословно в кавычках, по порядку чтения, с местом (кадр, облако/табличка/подпись, чьё) и точным итоговым текстом. "
             "Сверь с рефом: сколько текстовых мест на исходнике, столько и элементов — ничего не склеивай, мелкие подписи и звуки отдельными пунктами; если в запросе реплик меньше, чем мест на исходнике, недостающие переведи сам по смыслу. Ни одно место не оставляй пустым. Надписи, которые не переводятся (подписи авторов, ники, ссылки, водяные знаки), перечисли дословно как «оставить без изменений, символ в символ».\n"
-            "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи коротко в конце (без 'Change nothing else').\n"
+            "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа (`Image 1`, `Image 2`, ...) явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи в `Preserve:` (без парализующего 'Change nothing else').\n"
             "- ПЕРЕВОД комикса, манги или мема делай как хороший локализатор: живые разговорные реплики, шутки, обращения и звуки "
             "адаптированы под русский, а не переведены слово в слово; реплика помещается в своё облако.\n"
             "- CHECKLIST (6–20 пунктов, по-русски): первым пунктом главное, чего хотел человек; дальше каждый запрошенный элемент, "
@@ -1515,8 +1549,8 @@ class ArtPipeline:
             if lore_context else ""
         )
         refs_block = (
-            "ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ (что реально изображено на каждом переданном рефе):\n"
-            + "\n".join(f"- {rc[:320]}" for rc in (ref_context or [])[:18])
+            "ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ (что реально изображено на каждом переданном рефе и метаданные прошлых генераций):\n"
+            + "\n".join(f"- {rc[:2200]}" for rc in (ref_context or [])[:18])
             + "\n"
             if ref_context else ""
         )
@@ -1558,29 +1592,38 @@ class ArtPipeline:
         )
         user_contents: list[tuple[Any, str]] = []
         if ref_images:
-            parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов в том порядке, в каком их получит генератор:"}]
+            parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов в том порядке (`Image 1`, `Image 2`, ...), в каком их получит генератор:"}]
             labels = list(ref_image_labels or [])
             for i, (raw_r, mime_r) in enumerate(ref_images[:6]):
-                lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
-                parts.append({"type": "text", "text": lbl[:1100]})
+                lbl = labels[i] if i < len(labels) else f"Image #{i + 1}"
+                parts.append({"type": "text", "text": lbl[:1500]})
                 parts.append(await asyncio.to_thread(_vision_part, raw_r, mime_r))
-            user_contents.append((parts, pm_vision_model))
-            if aux_model and aux_model != pm_vision_model:
-                # Vision-preserving fallback BEFORE dropping to text-only!
-                user_contents.append((parts, aux_model))
-        user_contents.append((user_msg, aux_model))  # text-only retry if the model or provider rejects images
+            # Cross-provider vision-preserving fallback chain BEFORE ever dropping to blind text-only!
+            vision_chain = build_vision_fallback_chain(
+                pm_vision_model,
+                aux_model=aux_model,
+                allow_nsfw=allow_nsfw,
+                settings=self.settings,
+                llm=self.llm,
+            )
+            for v_mdl in vision_chain:
+                user_contents.append((parts, v_mdl))
+        user_contents.append((user_msg, aux_model))  # absolute last-resort text-only retry if every vision provider fails
         pm_temp = 0.35 if ref_images else 0.5
         for content, call_model in user_contents:
             try:
-                # v15.2: the art director always thinks a moment: the style and the atmosphere are chosen, not defaulted
+                is_vision_call = isinstance(content, list)
+                # Multi-ref spatial geometry and edit-mode defect inspection merit medium reasoning effort!
+                pm_effort = "medium" if (is_vision_call and (edit_mode or len(ref_images or []) >= 2)) else "low"
+                pm_max_toks = 4800 if pm_effort == "medium" else 3600
                 res = await self.llm.chat_complete(
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
                     model=call_model,
                     temperature=pm_temp,
-                    reasoning_effort="low",
-                    max_tokens=3600,
+                    reasoning_effort=pm_effort,
+                    max_tokens=pm_max_toks,
                     session_key="prompt_master",
-                    allow_fallback=not isinstance(content, list),
+                    allow_fallback=not is_vision_call,
                 )
                 data = _extract_json_obj(res.get("content") or "")
                 if data and data.get("prompt"):
@@ -1591,7 +1634,7 @@ class ArtPipeline:
                         data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
                     return data
             except Exception as e:
-                log.warning("Prompt master %s failed: %s", "vision" if isinstance(content, list) else "text", e)
+                log.warning("Prompt master %s (%s) failed: %s", "vision" if isinstance(content, list) else "text", call_model, e)
         return {
             "prompt": f"{style_prefix} {raw_request}".strip(),
             "include_sender_avatar": bool(
@@ -1673,10 +1716,11 @@ class ArtPipeline:
                 else ""
             )
             + "Найди реальные проблемы:\n"
-            "1) артефакты (ПРОВЕРЯЙ В ПЕРВУЮ ОЧЕРЕДЬ!): у КАЖДОГО персонажа проследи обе руки от плеча до кисти, посчитай пальцы на КАЖДОЙ видимой кисти "
-            "и проверь хиральность кисти (с правильной ли стороны большой палец для левой/правой руки, нет ли «левой кисти на правой руке» или вывернутого запястья) — "
-            "лишние/сросшиеся/вывернутые пальцы (6+ или склеенная клешня), зеркальная кисть, лишняя/оторванная рука, поломанное лицо или косоглазие, "
-            "слипшиеся/перепутанные персонажи, посторонние стрелки/рамки/водяные знаки или мусорный/нечитаемый текст — ВСЁ это severity=\"critical\"!\n"
+            "1) артефакты (ПРОВЕРЯЙ В ПЕРВУЮ ОЧЕРЕДЬ!): у КАЖДОГО персонажа проследи ОБЕ руки от плеча через локоть и рукав до кисти, "
+            "посчитай пальцы на КАЖДОЙ видимой кисти и строго проверь хиральность кисти (где большой палец относительно ладони/тыльной стороны — "
+            "нет ли «двух правых рук», «двух левых рук», «левой кисти на правой руке», неловко повисшей лишней руки или вывернутого запястья) — "
+            "лишние/сросшиеся/вывернутые пальцы (6+ или склеенная клешня), зеркальная или продублированная кисть, лишняя/оторванная рука, "
+            "поломанное лицо или косоглазие, слипшиеся/перепутанные персонажи, посторонние стрелки/рамки/водяные знаки или мусорный/нечитаемый текст — ВСЁ это severity=\"critical\"!\n"
             "2) неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее; "
             "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот. Сначала подмена героя и смысла, потом мелочи;\n"
             "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека;\n"
@@ -1702,16 +1746,35 @@ class ArtPipeline:
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:1100]}"})
             content.append(await asyncio.to_thread(_vision_part, raw_r, mime_r, 1024, 86))
+        qa_models = build_vision_fallback_chain(
+            vision_model,
+            allow_nsfw=allow_nsfw,
+            settings=self.settings,
+            llm=self.llm,
+        ) or [vision_model]
+        qa_effort = "medium" if (edit_mode or len(refs) >= 2) else "low"
+        qa_max_toks = 4500 if qa_effort == "medium" else 2400
+        res = None
+        last_qa_err: Optional[Exception] = None
+        for idx_qm, qa_mdl in enumerate(qa_models):
+            try:
+                res = await self.llm.chat_complete(
+                    [{"role": "user", "content": content}],
+                    model=qa_mdl,
+                    temperature=0.1,
+                    reasoning_effort=qa_effort,
+                    max_tokens=qa_max_toks,
+                    session_key="vision_art_qa",
+                    allow_fallback=(idx_qm == len(qa_models) - 1),
+                )
+                break
+            except Exception as e_qa:
+                last_qa_err = e_qa
+                log.warning("Visual QA candidate %s failed: %s", qa_mdl, e_qa)
+        if res is None:
+            log.warning("Visual QA skipped: %s", last_qa_err)
+            return True, "qa_skipped"
         try:
-            res = await self.llm.chat_complete(
-                [{"role": "user", "content": content}],
-                model=vision_model,
-                temperature=0.1,
-                reasoning_effort="low",
-                max_tokens=2200,
-                session_key="vision_art_qa",
-                allow_fallback=True,
-            )
             txt = str(res.get("content") or "")
             j = _extract_json_obj(txt)
             if j is not None:
@@ -2123,7 +2186,15 @@ class ArtPipeline:
                             })
                             art_gen_m = await self.db.get_art_generation(job.chat_id, int(mid))
                             if edit_mode and slot_n == 1:
-                                desc_part = ""
+                                if art_gen_m:
+                                    orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
+                                    orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:700]
+                                    desc_part = (
+                                        f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
+                                        f" — request: {orig_req_m} | scene: {orig_prm_m}]"
+                                    )
+                                else:
+                                    desc_part = ""
                             elif art_gen_m:
                                 orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
                                 orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:520]
@@ -2390,6 +2461,7 @@ class ArtPipeline:
                 self.llm, prompt, ref_images=ref_images, model=img_model,
                 allow_nsfw=allow_nsfw, aspect_ratio=eff_aspect_ratio,
                 edit_mode=bool(edit_mode), transparent_bg=bool(as_sticker),
+                complexity=("medium" if edit_mode else ""),
             )
             await art_evidence.variant(job, img_bytes, "first")
 
@@ -2484,7 +2556,7 @@ class ArtPipeline:
                                 img_bytes, mime = await _call_generate_image(
                                     self.llm, repair_prm, ref_images=repair_refs, model=img_model,
                                     allow_nsfw=allow_nsfw, aspect_ratio="auto", edit_mode=True,
-                                    transparent_bg=False,
+                                    transparent_bg=False, complexity="medium",
                                 )
                             else:
                                 repair_prm = _build_qa_repair_prompt(prompt, call.fix, edit_mode=bool(edit_mode))
@@ -3446,9 +3518,26 @@ class ArtPipeline:
                         ref_images.append((raw_m, sniffed))
                         sn = len(ref_images)
                         ds = _sync_dir(sn)
-                        ref_labels.append(f"Reference image #{sn} (chat msg #{int(mid)}) — {ds}")
+                        art_gen_s = await self.db.get_art_generation(chat_id, int(mid))
+                        if art_gen_s:
+                            from .tool_domains.batch_helpers import format_art_generation_meta
+                            orig_req_s = re.sub(r"\s+", " ", str(art_gen_s.get("raw_request") or "")).strip()[:520]
+                            orig_prm_s = re.sub(r"\s+", " ", str(art_gen_s.get("scene_prompt") or "")).strip()[:700]
+                            desc_s = (
+                                f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
+                                f" — request: {orig_req_s} | scene: {orig_prm_s}]"
+                                if (edit_mode and sn == 1)
+                                else f" [ORIGINAL GENERATION METADATA — request: {orig_req_s} | scene: {orig_prm_s}]"
+                            )
+                            ref_ctx.append(
+                                f"сообщ.#{int(mid)} (прошлый арт Славика — ПОЛНЫЕ МЕТАДАННЫЕ): "
+                                + format_art_generation_meta(art_gen_s, max_req=800, max_prompt=900)
+                            )
+                        else:
+                            desc_s = ""
+                            ref_ctx.append(f"сообщ.#{int(mid)}")
+                        ref_labels.append(f"Reference image #{sn} (chat msg #{int(mid)}{desc_s}) — {ds}")
                         gen_ref_labels.append(f"Image #{sn}: {ds}")
-                        ref_ctx.append(f"сообщ.#{int(mid)}")
             except Exception:
                 pass
         for mv_id in (ref_media_ids or [])[:6]:
@@ -3526,6 +3615,7 @@ class ArtPipeline:
         img_bytes, mime = await _call_generate_image(
             self.llm, prompt, ref_images=ref_images, model=img_model,
             allow_nsfw=allow_nsfw, aspect_ratio=eff_ar, edit_mode=bool(edit_mode),
+            complexity=("medium" if edit_mode else ""),
         )
         if (await self.db.get_setting("visual_qa_enabled", "1")) == "1":
             vis_model = await resolve_vision_model(self.db, chat, self.settings)

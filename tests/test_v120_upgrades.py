@@ -665,7 +665,8 @@ async def test_v1201_prompt_master_and_qa_use_low_effort_and_edit_diff_check(tmp
             edit_mode=True, ref_images=[(img_b, "image/jpeg")], ref_image_labels=["Ref #1"],
         )
         assert plan["prompt"] == "Remove extra sleeve cleanly"
-        assert seen_calls[0]["reasoning_effort"] == "low"
+        # v31.9: edit_mode with image pixels uses medium reasoning effort to catch hand chirality & spatial defects
+        assert seen_calls[0]["reasoning_effort"] == "medium"
         sys_txt = seen_calls[0]["messages"][0]["content"]
         assert "if present" in sys_txt and "Change nothing else" in sys_txt
         assert "ПОЛНОСТЬЮ СТЕРЕТЬ" in sys_txt
@@ -676,7 +677,7 @@ async def test_v1201_prompt_master_and_qa_use_low_effort_and_edit_diff_check(tmp
             ref_images=[(img_b, "image/jpeg")], edit_mode=True,
         )
         assert ok is True
-        assert seen_calls[1]["reasoning_effort"] == "low"
+        assert seen_calls[1]["reasoning_effort"] == "medium"
         qa_txt = seen_calls[1]["messages"][0]["content"][0]["text"]
         assert "РЕЗУЛЬТАТ с РЕФЕРЕНС 1" in qa_txt
         assert "ПОЛНОСТЬЮ СТЕРЕТЬ" in qa_txt

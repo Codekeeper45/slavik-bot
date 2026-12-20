@@ -60,6 +60,72 @@ async def resolve_vision_model(
     )
 
 
+def _provider_bucket(model_spec: str) -> str:
+    ms = str(model_spec or "").strip().lower()
+    if ms.startswith("opencode-go/"):
+        return "opencode-go"
+    if ms.startswith("openrouter/"):
+        return "openrouter"
+    if ms.startswith("custom/"):
+        return "custom"
+    return "cliproxy"
+
+
+def build_vision_fallback_chain(
+    primary: str,
+    *,
+    aux_model: str = "",
+    allow_nsfw: bool = False,
+    settings: Any = None,
+    llm: Any = None,
+) -> list[str]:
+    """Build a deduplicated cross-provider vision candidate chain so a single provider 429
+    (e.g. OpenCode Go weekly quota) NEVER drops Art Director or Visual QA into blind text-only mode.
+    Orders cross-provider vision fallbacks ahead of a same-provider aux model, and respects cooldowns."""
+    raw: list[str] = []
+    seen: set[str] = set()
+
+    def _add(m: str) -> None:
+        ms = str(m or "").strip()
+        if ms and ms not in seen:
+            seen.add(ms)
+            raw.append(ms)
+
+    p_clean = str(primary or "").strip()
+    a_clean = str(aux_model or "").strip()
+    p_bucket = _provider_bucket(p_clean)
+    a_same_provider = bool(p_clean and a_clean and _provider_bucket(a_clean) == p_bucket)
+
+    _add(p_clean)
+    if a_clean and not a_same_provider:
+        _add(a_clean)
+
+    has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
+    has_cliproxy = bool(getattr(settings, "cliproxy_api_key", "")) if settings is not None else False
+
+    pool = (
+        ("gpt-5.6-terra", "openrouter/meta/muse-ember-1.1", "gemini-3.8-flash")
+        if allow_nsfw
+        else ("gemini-3.8-flash", "gpt-5.6-terra", "openrouter/meta/muse-ember-1.1")
+    )
+    for cand in pool:
+        if cand.startswith("openrouter/") and not has_openrouter:
+            continue
+        if not cand.startswith(("openrouter/", "opencode-go/")) and not has_cliproxy:
+            continue
+        _add(cand)
+
+    if a_clean and a_same_provider:
+        _add(a_clean)
+
+    if llm is not None and hasattr(llm, "_order_candidates_by_cooldown") and len(raw) > 1:
+        try:
+            return list(llm._order_candidates_by_cooldown(raw))
+        except Exception:
+            pass
+    return raw
+
+
 def _sniff_raw_image_mime(raw: bytes) -> Optional[str]:
     if not raw or len(raw) < 12:
         return None

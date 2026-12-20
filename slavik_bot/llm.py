@@ -88,6 +88,7 @@ from .image_utils import (
     _normalize_ref_image,
     _sniff_raw_image_mime,
     _validate_decoded_image,
+    build_vision_fallback_chain,
     flatten_image_for_vision,
     resolve_vision_model,
 )
@@ -586,7 +587,13 @@ class LLMClient:
         elif status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low):
             dur = 600.0
             reason = "model_not_found"
-        elif status_code in (429, 503) and ("usage_limit_reached" in low or "auth_unavailable" in low or "rate_limit" in low):
+        elif status_code in (429, 503) and (
+            "usage_limit_reached" in low
+            or "usage limit reached" in low
+            or "gousagelimiterror" in low
+            or "auth_unavailable" in low
+            or "rate_limit" in low
+        ):
             dur = 180.0
             if key == TERRA and "usage_limit_reached" in low:
                 self._quota_checks = min(4, getattr(self, "_quota_checks", 0) + 1)
@@ -3359,6 +3366,7 @@ class LLMClient:
         aspect_ratio: str = "",
         quality: str = "high",
         input_fidelity: str = "high",
+        complexity: str = "",
         edit_mode: bool = False,
         transparent_bg: bool = False,
     ) -> tuple[bytes, str]:
@@ -3369,11 +3377,14 @@ class LLMClient:
         norm_ar = _normalize_aspect_ratio(aspect_ratio)
         oa_size = _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode)
         qual_val = (quality or "high").strip().lower()
-        if qual_val not in ("low", "medium", "high", "auto"):
+        if qual_val not in ("low", "medium", "high", "xhigh", "max", "auto"):
             qual_val = "high"
         fid_val = (input_fidelity or "high").strip().lower()
         if fid_val not in ("low", "high"):
             fid_val = "high"
+        comp_val = (complexity or "").strip().lower()
+        if comp_val not in ("low", "medium", "high"):
+            comp_val = ""
 
         # Pre-normalize up to 6 reference images (EXIF transpose, clean MIME/ext, bounded size)
         norm_refs: list[tuple[bytes, str, str]] = []
@@ -3467,18 +3478,27 @@ class LLMClient:
         async def _call_openai_edits(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]]) -> Optional[tuple[bytes, str]]:
             base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
             hdr_auth = {k: v for k, v in headers.items() if k.lower() != "content-type"}
-            is_gpt_img = "gpt-image" in cand_mdl.lower()
+            mdl_low = cand_mdl.lower()
+            is_gpt_img = "gpt-image" in mdl_low
+            is_gpt_img_2plus = "gpt-image-2" in mdl_low
+            is_gpt_img_26 = "gpt-image-2.6" in mdl_low
             form_data: dict[str, str] = {"model": wire_mdl, "prompt": prm, "n": "1"}
             if oa_size:
                 form_data["size"] = oa_size
             if is_gpt_img:
                 form_data["quality"] = qual_val
-                form_data["input_fidelity"] = fid_val
+                # Per OpenAI official docs: omit `input_fidelity` on gpt-image-2/2.5/2.6 (built-in high fidelity);
+                # keep it strictly for legacy gpt-image-1 / gpt-image-1.5.
+                if not is_gpt_img_2plus:
+                    form_data["input_fidelity"] = fid_val
+                # Per OpenAI GPT-Image-2.6 docs: `complexity` controls pre-render planning (`low`/`medium`/`high`).
+                if is_gpt_img_26 and comp_val:
+                    form_data["complexity"] = comp_val
                 if transparent_bg:
                     form_data["background"] = "transparent"
                     form_data["output_format"] = "png"
-            stripped_opts = False
-            for attempt in range(2):
+            strip_stage = 0
+            for attempt in range(3):
                 files = [
                     ("image[]", (f"ref_{idx}.{rext}", rb, rm))
                     for idx, (rb, rm, rext) in enumerate(refs_n[:6])
@@ -3509,12 +3529,19 @@ class LLMClient:
                         raise ImageModelSafetyRefusal(
                             f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
                         )
-                    if r_ed.status_code == 400 and not stripped_opts and len(form_data) > 3:
-                        # Proxy/backend rejected an optional parameter (e.g. input_fidelity/background/quality) -> clean retry!
-                        stripped_opts = True
-                        form_data = {"model": wire_mdl, "prompt": prm, "n": "1"}
-                        log.info("/images/edits HTTP 400 on %s, retrying without optional params", cand_mdl)
-                        continue
+                    if r_ed.status_code == 400 and len(form_data) > 3:
+                        # Surgical HTTP 400 fallback: drop newer/model-specific params first while preserving size/quality/background!
+                        if strip_stage == 0 and any(k in form_data for k in ("complexity", "input_fidelity")):
+                            strip_stage = 1
+                            form_data.pop("complexity", None)
+                            form_data.pop("input_fidelity", None)
+                            log.info("/images/edits HTTP 400 on %s, retrying without complexity/input_fidelity", cand_mdl)
+                            continue
+                        if strip_stage < 2:
+                            strip_stage = 2
+                            form_data = {"model": wire_mdl, "prompt": prm, "n": "1"}
+                            log.info("/images/edits HTTP 400 on %s, retrying without optional params", cand_mdl)
+                            continue
                     if r_ed.is_success and isinstance(r_ed_j, dict):
                         out = await self._extract_images_api(r_ed_j)
                         if out:
@@ -3547,7 +3574,9 @@ class LLMClient:
 
         async def _call_openai_generations(cand_mdl: str, prm: str) -> Optional[tuple[bytes, str]]:
             base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
-            is_gpt_img = "gpt-image" in cand_mdl.lower()
+            mdl_low = cand_mdl.lower()
+            is_gpt_img = "gpt-image" in mdl_low
+            is_gpt_img_26 = "gpt-image-2.6" in mdl_low
             payload: dict[str, Any] = {"model": wire_mdl, "prompt": prm, "n": 1}
             if oa_size and oa_size != "auto":
                 payload["size"] = oa_size
@@ -3555,11 +3584,13 @@ class LLMClient:
                 payload["size"] = "auto"
             if is_gpt_img:
                 payload["quality"] = qual_val
+                if is_gpt_img_26 and comp_val:
+                    payload["complexity"] = comp_val
                 if transparent_bg:
                     payload["background"] = "transparent"
                     payload["output_format"] = "png"
-            stripped_opts = False
-            for attempt in range(2):
+            strip_stage = 0
+            for attempt in range(3):
                 try:
                     r2 = await self._http.post(
                         f"{base_url}/images/generations",
@@ -3587,11 +3618,17 @@ class LLMClient:
                                 f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
                             )
                         return None
-                    if r2.status_code == 400 and not stripped_opts and len(payload) > 3:
-                        stripped_opts = True
-                        payload = {"model": wire_mdl, "prompt": prm, "n": 1}
-                        log.info("/images/generations HTTP 400 on %s, retrying without optional params", cand_mdl)
-                        continue
+                    if r2.status_code == 400 and len(payload) > 3:
+                        if strip_stage == 0 and "complexity" in payload:
+                            strip_stage = 1
+                            payload.pop("complexity", None)
+                            log.info("/images/generations HTTP 400 on %s, retrying without complexity", cand_mdl)
+                            continue
+                        if strip_stage < 2:
+                            strip_stage = 2
+                            payload = {"model": wire_mdl, "prompt": prm, "n": 1}
+                            log.info("/images/generations HTTP 400 on %s, retrying without optional params", cand_mdl)
+                            continue
                     if r2.is_success and isinstance(r2_j, dict):
                         out = await self._extract_images_api(r2_j)
                         if out:

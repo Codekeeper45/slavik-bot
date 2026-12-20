@@ -73,7 +73,7 @@ async def ask_slavik_about_art(
 ) -> ArtCall:
     """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Any failure means "send as is"."""
     from .art_pipeline import _extract_json_obj
-    from .llm import resolve_vision_model
+    from .llm import build_vision_fallback_chain, resolve_vision_model
     from .persona import DEFAULT_PERSONAS
 
     try:
@@ -81,6 +81,13 @@ async def ask_slavik_about_art(
         model = await resolve_vision_model(db, chat, settings)
         if not model:
             model = chat.get("model_override") or await db.get_setting("chat_model", settings.default_chat_model)
+        review_chain = build_vision_fallback_chain(
+            model,
+            allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+            settings=settings,
+            llm=llm,
+        ) or [model]
+        model = review_chain[0]
         chat_id = int(chat.get("chat_id") or 0)
         tail = await _chat_tail(db, chat_id, thread_id)
         prob, _, fix_hint = (p.strip() for p in str(remark or "").partition("|| FIX:"))

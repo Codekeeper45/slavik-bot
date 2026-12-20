@@ -69,7 +69,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "ref_notes": {"type": "string", "description": "По рефам: кто на каком, что брать, что и где править, что сохранить."},
+                    "ref_notes": {"type": "string", "description": "Роли рефов (TAKE/IGNORE): кто на каком, что брать/отбросить; при правке — что и где менять."},
                     "no_refs": {"type": "boolean"},
                     "edit_mode": {"type": "boolean"},
                 },

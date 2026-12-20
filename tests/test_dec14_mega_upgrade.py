@@ -119,11 +119,12 @@ async def test_generate_image_forwards_params_strips_400_and_never_drops_edit_re
 
     llm = LLMClient(Settings(cliproxy_api_key="k", default_image_model="gpt-image-2.6"))
     try:
-        # 1. Verify /images/edits forwards size/quality/input_fidelity/background and gracefully strips on HTTP 400
+        # 1. Verify /images/edits forwards size/quality/background (and omits deprecated input_fidelity on gpt-image-2.6)
+        #    and gracefully strips optional params on HTTP 400
         async def _post_400_then_ok(url, **kw):
             calls.append((url, kw))
             if len(calls) == 1:
-                return _FakeResp(400, {"error": {"message": "unknown field input_fidelity"}})
+                return _FakeResp(400, {"error": {"message": "unknown field background"}})
             return _FakeResp(200, {"data": [{"b64_json": good_b64}]})
 
         llm._http.post = _post_400_then_ok  # type: ignore[method-assign]
@@ -136,7 +137,7 @@ async def test_generate_image_forwards_params_strips_400_and_never_drops_edit_re
         first_data = calls[0][1]["data"]
         assert first_data["size"] == "1536x1024"
         assert first_data["quality"] == "high"
-        assert first_data["input_fidelity"] == "high"
+        assert "input_fidelity" not in first_data
         assert first_data["background"] == "transparent"
         assert calls[1][1]["data"] == {"model": "gpt-image-2.6", "prompt": "sticker", "n": "1"}
 
