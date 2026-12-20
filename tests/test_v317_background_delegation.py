@@ -1,0 +1,313 @@
+"""Tests for v3.17 unified autonomous background task delegation (`background_task`)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from slavik_bot import background_tasks as bt
+from slavik_bot import music_studio
+from slavik_bot.persona import DEFAULT_PERSONAS, build_static_system_prompt
+from slavik_bot.tool_domains import toster_archive
+from slavik_bot.tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
+
+
+def _make_ctx(
+    tmp_path: Path,
+    *,
+    mgr: bt.BackgroundTaskManager | None = None,
+    llm: object = None,
+    sender: object = None,
+    client: object = None,
+    bg_enabled: bool = True,
+    chat_id: int = -1002567687026,
+    sender_id: int = 42,
+    is_owner: bool = False,
+    turn_tools: list[dict] | None = None,
+    target: object = None,
+) -> ToolContext:
+    return ToolContext(
+        client=client if client is not None else SimpleNamespace(),
+        db=None,
+        llm=llm,
+        memory=None,
+        quotas=None,
+        sender=sender,
+        art=None,
+        fish=None,
+        sandbox=None,
+        settings=SimpleNamespace(owner_id=1, db_path=tmp_path / "bg.db", default_chat_model="gpt-6.1-terra"),
+        chat={"chat_id": chat_id, "enabled": 1, "username": "TosterScriptChat", "allow_tg_links": 1},
+        chat_id=chat_id,
+        msg_id=101,
+        sender_id=sender_id,
+        sender_name="Тестер",
+        sender_username="tester",
+        is_dm=False,
+        thread_id=5,
+        reply_to_id=99,
+        trigger_text="Собери полный разбор по архиву",
+        turn_id="turn-orig-1",
+        trigger_kind="direct",
+        is_owner_verified=is_owner,
+        target=target,
+        bg_tasks_enabled=bg_enabled,
+        bg_tasks=mgr,
+        bg_turn_tools=list(turn_tools) if turn_tools is not None else [toster_archive.TOOL_SCHEMA, music_studio.TOOL_SCHEMA],
+        bg_recent_snapshot="#99 Автор: старый контекст\n#101 Тестер: Собери полный разбор по архиву",
+    )
+
+
+def test_schema_and_prompt_budgets_unchanged():
+    assert len(TOOL_SCHEMAS) == 54
+    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31_100
+    assert bt.TOOL_SCHEMA["function"]["name"] == "background_task"
+    assert "background_task" not in [t["function"]["name"] for t in TOOL_SCHEMAS]
+    static = build_static_system_prompt(DEFAULT_PERSONAS[0], {"chat_id": -10, "allow_nsfw": 1}, [])
+    assert len(static) < 15_600
+    assert "background_task" in toster_archive.TOOL_SCHEMA["function"]["description"]
+    assert "background_task" in music_studio.TOOL_SCHEMA["function"]["description"]
+    assert ToolExecutor.is_read_only_call("background_task", {"action": "status"}) is True
+    assert ToolExecutor.is_read_only_call("background_task", {"action": "start", "task": "x"}) is False
+    assert ToolExecutor.is_read_only_call("background_task", {"action": "cancel", "job_id": "x"}) is False
+
+
+async def test_background_start_runs_async_and_delivers_with_target(tmp_path):
+    saved_msgs: list[tuple] = []
+    sent_calls: list[dict] = []
+
+    async def _send_burst(client, chat_id, text, **kwargs):
+        sent_calls.append({"chat_id": chat_id, "text": text, **kwargs})
+        return [{"msg_id": 555, "text": text, "clean_text": text, "reply_to": kwargs.get("reply_to")}]
+
+    async def _save_bot_message(chat_id, msg_id, text, reply_to, thread_id=0):
+        saved_msgs.append((chat_id, msg_id, text, reply_to, thread_id))
+
+    bot = SimpleNamespace(_is_write_blocked=lambda cid: False, _save_bot_message=_save_bot_message)
+    mgr = bt.BackgroundTaskManager(bot)
+
+    gate = asyncio.Event()
+    calls = {"n": 0}
+
+    async def _chat_complete(messages, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await gate.wait()
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "toster_archive", "arguments": json.dumps({"action": "schema"})},
+                    }
+                ],
+            }
+        return {"content": "Нашёл всё по архиву:\n[expand]\n- пункт 1\n- пункт 2\n[/expand]"}
+
+    llm = SimpleNamespace(chat_complete=_chat_complete)
+    sender = SimpleNamespace(send_burst=_send_burst)
+    target = SimpleNamespace(topic=77, reply=101)
+    ctx = _make_ctx(tmp_path, mgr=mgr, llm=llm, sender=sender, target=target)
+    ex = ToolExecutor(ctx)
+
+    out = await ex.execute_outcome("background_task", {"action": "start", "task": "Просканируй архив", "focus": "archive"})
+    assert out.ok is True
+    payload = json.loads(out.display_out)
+    assert payload["ok"] is True and payload["status"] == "running"
+    jid = payload["job_id"]
+    assert out.side_effects.get("status") == "queued"
+
+    # Non-blocking: job is still running and visible in status & pending_brief
+    st_out = await ex.execute_outcome("background_task", {"action": "status"})
+    st_data = json.loads(st_out.display_out)
+    assert any(j["job_id"] == jid and j["status"] == "running" for j in st_data["jobs"])
+    brief = mgr.pending_brief(ctx.chat_id)
+    assert jid in brief and "running" in brief
+
+    # Release worker and wait for completion
+    gate.set()
+    await asyncio.wait_for(mgr._jobs[jid]._asyncio_task, timeout=5.0)
+
+    job = mgr._jobs[jid]
+    assert job.status == "done"
+    assert job.delivered is True
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["chat_id"] == ctx.chat_id
+    assert sent_calls[0]["thread_id"] == 77
+    assert sent_calls[0]["reply_to"] == 101
+    assert sent_calls[0]["auto_collapse"] is False
+    assert "[expand]" in sent_calls[0]["text"]
+    assert saved_msgs and saved_msgs[0][1] == 555 and saved_msgs[0][4] == 77
+
+
+async def test_silent_after_media_delivery_avoids_duplicate_text(tmp_path, monkeypatch):
+    sent_calls: list[dict] = []
+
+    async def _send_burst(client, chat_id, text, **kwargs):
+        sent_calls.append({"chat_id": chat_id, "text": text, **kwargs})
+        return [{"msg_id": 777, "text": text}]
+
+    bot = SimpleNamespace(_is_write_blocked=lambda cid: False, _save_bot_message=AsyncMock())
+    mgr = bt.BackgroundTaskManager(bot)
+
+    orig_exec = ToolExecutor.execute_outcome
+
+    async def _fake_exec(self, name, args, *, call_id=""):
+        if name == "generate_music":
+            self.ctx.sent_media_in_turn = True
+            self.ctx.sent_msg_ids_in_turn.append(888)
+            return SimpleNamespace(display_out="Трек #1 отправлен в чат.", raw_out="", ok=True, status="ok", side_effects={})
+        return await orig_exec(self, name, args, call_id=call_id)
+
+    monkeypatch.setattr(ToolExecutor, "execute_outcome", _fake_exec)
+
+    step = {"i": 0}
+
+    async def _chat_complete(messages, **kwargs):
+        step["i"] += 1
+        if step["i"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "m1",
+                        "type": "function",
+                        "function": {"name": "generate_music", "arguments": json.dumps({"action": "generate", "prompt": "рок"})},
+                    }
+                ],
+            }
+        return {"content": "SILENT"}
+
+    ctx = _make_ctx(tmp_path, mgr=mgr, llm=SimpleNamespace(chat_complete=_chat_complete), sender=SimpleNamespace(send_burst=_send_burst))
+    res = mgr.spawn(ctx, task="Сгенерируй рок песню про Тостера", focus="music")
+    jid = res["job_id"]
+    await asyncio.wait_for(mgr._jobs[jid]._asyncio_task, timeout=5.0)
+
+    job = mgr._jobs[jid]
+    assert job.status == "done"
+    assert job.delivered is True
+    assert job.sent_msg_ids == [888]
+    assert sent_calls == []  # no redundant duplicate message!
+
+
+async def test_permission_and_recursive_spawn_isolation(tmp_path):
+    """Worker strictly blocks forbidden tools and tools absent from originating turn_tools."""
+    bot = SimpleNamespace(_is_write_blocked=lambda cid: False, _save_bot_message=AsyncMock())
+    mgr = bt.BackgroundTaskManager(bot)
+
+    observed_tool_results: list[str] = []
+    step = {"i": 0}
+
+    async def _chat_complete(messages, **kwargs):
+        step["i"] += 1
+        if step["i"] == 1:
+            # Verify worker tool schema excludes forbidden tools and non-offered python_repl
+            tool_names = {t["function"]["name"] for t in (kwargs.get("tools") or [])}
+            assert "background_task" not in tool_names
+            assert "analysis_job" not in tool_names
+            assert "python_repl" not in tool_names
+            assert "toster_archive" in tool_names
+            # Attempt hallucinated forbidden + unauthorized calls
+            return {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "background_task", "arguments": '{"action":"start","task":"loop"}'}},
+                    {"id": "c2", "type": "function", "function": {"name": "python_repl", "arguments": '{"code":"print(1)"}'}},
+                ],
+            }
+        for m in messages:
+            if m.get("role") == "tool":
+                observed_tool_results.append(str(m.get("content") or ""))
+        return {"content": "Готово."}
+
+    sender = SimpleNamespace(send_burst=AsyncMock(return_value=[{"msg_id": 900, "text": "Готово."}]))
+    ctx = _make_ctx(
+        tmp_path,
+        mgr=mgr,
+        llm=SimpleNamespace(chat_complete=_chat_complete),
+        sender=sender,
+        turn_tools=[toster_archive.TOOL_SCHEMA, bt.TOOL_SCHEMA],
+    )
+    res = mgr.spawn(ctx, task="Проверка изоляции")
+    await asyncio.wait_for(mgr._jobs[res["job_id"]]._asyncio_task, timeout=5.0)
+    assert len(observed_tool_results) == 2
+    assert all("недоступен" in r for r in observed_tool_results)
+
+
+async def test_dedup_limits_cancel_auth_and_write_block(tmp_path):
+    gate = asyncio.Event()
+    sent_calls: list[dict] = []
+
+    async def _send_burst(client, chat_id, text, **kwargs):
+        sent_calls.append({"chat_id": chat_id, "text": text})
+        return [{"msg_id": 600, "text": text}]
+
+    write_blocked = {"v": False}
+    bot = SimpleNamespace(_is_write_blocked=lambda cid: write_blocked["v"], _save_bot_message=AsyncMock())
+    mgr = bt.BackgroundTaskManager(bot)
+
+    async def _slow_llm(messages, **kwargs):
+        await gate.wait()
+        return {"content": "Финал"}
+
+    ctx = _make_ctx(tmp_path, mgr=mgr, llm=SimpleNamespace(chat_complete=_slow_llm), sender=SimpleNamespace(send_burst=_send_burst))
+
+    # Disabled live flag refuses start
+    ctx_off = _make_ctx(tmp_path, mgr=mgr, bg_enabled=False)
+    off_res = json.loads(await bt.execute_tool(ctx_off, {"action": "start", "task": "x"}))
+    assert off_res["ok"] is False
+
+    # Spawn #1 + dedup same task
+    r1 = mgr.spawn(ctx, task="Первая задача")
+    assert r1["ok"] is True
+    r1_dup = mgr.spawn(ctx, task="  первая   задача ")
+    assert r1_dup["ok"] is True and r1_dup["deduplicated"] is True and r1_dup["job_id"] == r1["job_id"]
+
+    # Spawn #2 & #3 hit per-chat limit (3), #4 refused
+    r2 = mgr.spawn(ctx, task="Вторая задача")
+    r3 = mgr.spawn(ctx, task="Третья задача")
+    r4 = mgr.spawn(ctx, task="Четвёртая задача")
+    assert r2["ok"] is True and r3["ok"] is True and r4["ok"] is False
+
+    # Stranger cannot cancel r1; author CAN cancel r1
+    deny = mgr.cancel_job(ctx.chat_id, r1["job_id"], actor_id=999, is_owner=False)
+    assert deny["ok"] is False
+    ok_cancel = mgr.cancel_job(ctx.chat_id, r1["job_id"], actor_id=ctx.sender_id, is_owner=False)
+    assert ok_cancel["ok"] is True and ok_cancel["status"] == "cancelled"
+
+    # Owner CAN cancel r2
+    ok_owner = mgr.cancel_job(ctx.chat_id, r2["job_id"], actor_id=1, is_owner=True)
+    assert ok_owner["ok"] is True
+
+    # Write-block suppresses delivery of r3
+    write_blocked["v"] = True
+    gate.set()
+    for jid in (r1["job_id"], r2["job_id"], r3["job_id"]):
+        try:
+            await asyncio.wait_for(mgr._jobs[jid]._asyncio_task, timeout=5.0)
+        except asyncio.CancelledError:
+            pass
+    assert sent_calls == []
+
+
+def test_restart_guard_tracks_bg_tasks():
+    rg_path = Path(__file__).resolve().parent.parent / "scripts" / "restart_guard.py"
+    spec = importlib.util.spec_from_file_location("rg_bg_test", rg_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    rows = [
+        json.dumps({"ts": 100, "event": "bg_task_started", "chat_id": -5, "msg_id": 10, "data": {"job_id": "bg_12345678"}}),
+    ]
+    busy = mod.scan(rows, 50)
+    assert len(busy) == 1 and "bg-bg_12345678" in busy[0]
+    rows.append(json.dumps({"ts": 105, "event": "bg_task_finished", "chat_id": -5, "msg_id": 10, "data": {"job_id": "bg_12345678"}}))
+    assert mod.scan(rows, 50) == []

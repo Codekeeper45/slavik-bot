@@ -37,6 +37,20 @@ class ToolDispatchMixin:
                     if args.get("action") in ("start", "resume") and parsed["stage"] in ("collect","map","reduce","deliver"):
                         record_call_effect("status", "queued")
                 return wrap_untrusted("analysis_job", report)
+            if name == "background_task":
+                from ..background_tasks import execute_tool as exec_bg_task
+                raw_bg = await exec_bg_task(c, args)
+                try:
+                    parsed_bg = json.loads(raw_bg)
+                except ValueError:
+                    parsed_bg = {}
+                if parsed_bg.get("ok") is False:
+                    set_call_ok(False)
+                if parsed_bg.get("job_id"):
+                    record_call_effect("bg_task", {k: parsed_bg.get(k) for k in ("job_id", "status", "focus")})
+                    if str(args.get("action") or "").strip().lower() == "start" and parsed_bg.get("status") == "running":
+                        record_call_effect("status", "queued")
+                return raw_bg
             # 0. DIRECT COMPACTED HANDLE READER + CONSOLIDATED TOOL ROUTER (100% backward-compatible with legacy names!)
             # ---- v9.6 ORTHOGONAL FUNDAMENTAL PRIMITIVES ----
             if name == "read_skill":

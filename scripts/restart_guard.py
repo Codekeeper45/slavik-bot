@@ -57,6 +57,10 @@ def scan(lines: list[str], since: float) -> list[str]:
             turns["browser-" + d["job_id"]] = where
         elif ev == "browser_job_finished":
             turns.pop("browser-" + d["job_id"], None)
+        elif ev == "bg_task_started":
+            turns["bg-" + str(d.get("job_id") or "")] = where
+        elif ev == "bg_task_finished":
+            turns.pop("bg-" + str(d.get("job_id") or ""), None)
         elif ev == "art_job_started":
             arts[str(d.get("job_id") or "")]=where
         elif ev in ("art_job_result","art_job_finished"):

@@ -240,10 +240,12 @@ class SlavikUserbot:
         from .stream_moments import StreamMoments
         from .music_studio import MusicStudio
         from .tool_domains.browser_agent import BrowserAgentManager
+        from .background_tasks import BackgroundTaskManager
 
         self.stream_moments = StreamMoments(settings, db, llm)
         self.music = MusicStudio(settings, db, llm)
         self.browser_agent = BrowserAgentManager(self)
+        self.bg_tasks = BackgroundTaskManager(self)
         self.diag = DiagnosticsMonitor(db, settings.owner_id)
         self.art = ArtPipeline(
             settings, db, llm, self.sender,
@@ -733,6 +735,11 @@ class SlavikUserbot:
         if hasattr(self.vec_mem, "flush_pending_embeds"):
             try:
                 await asyncio.wait_for(self.vec_mem.flush_pending_embeds(), timeout=6.0)
+            except Exception:
+                pass
+        if hasattr(self, "bg_tasks") and self.bg_tasks is not None:
+            try:
+                self.bg_tasks.cancel_all()
             except Exception:
                 pass
         all_tasks = (
@@ -4537,6 +4544,11 @@ class SlavikUserbot:
             if pending:
                 coach_trigger += "\nТекущие задания автора (данные): " + pending
                 skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
+            if getattr(self, "bg_tasks", None) is not None:
+                bg_pending = self.bg_tasks.pending_brief(chat_id)
+                if bg_pending:
+                    coach_trigger += "\nАктивные фоновые задачи чата: " + bg_pending
+                    skill_block += "\n\n### Активные фоновые задачи в этом чате\n" + bg_pending
             initial_row = await self.db.get_message_by_id(chat_id, msg_id)
             if initial_row and initial_row.get("media_type"):
                 from .context_threads import previous_media_request
@@ -4979,12 +4991,31 @@ class SlavikUserbot:
         )
         from .turn_context import DELIVERY, TurnUpdates
         from .analysis_jobs import JOB
+        from .background_tasks import TOOL_SCHEMA as BG_TASK_SCHEMA
+        bg_live = bool(
+            live_direct
+            and not str(trigger_reason or "").startswith("shadow_bench:")
+            and not getattr(self, "_historical_shadow", False)
+        )
         if live_direct:
             tctx.jobs_enabled = True
             tctx.updates = TurnUpdates(msg_id, set(series_ids), original=(initial_row or {}).get("text"))
             if series_rows:
                 tctx.trigger_text += "\n" + _ser_note
             await tctx.updates.poll(tctx)
+        if bg_live and getattr(self, "bg_tasks", None) is not None:
+            tctx.bg_tasks_enabled = True
+            tctx.bg_tasks = self.bg_tasks
+            _snap_lines: list[str] = []
+            if reply_block:
+                _snap_lines.append(f"Ответ на сообщение:\n{reply_block[:800]}")
+            for _rm in (recent or [])[-16:]:
+                _rm_id = int(_rm.get("msg_id") or 0)
+                _rm_who = str(_rm.get("sender_name") or ("Славик" if _rm.get("is_bot") else "?"))
+                _rm_med = f" [{_rm['media_type']}]" if _rm.get("media_type") else ""
+                _rm_txt = str(_rm.get("text") or _rm.get("media_desc") or "").replace("\n", " ").strip()[:240]
+                _snap_lines.append(f"#{_rm_id} {_rm_who}{_rm_med}: {_rm_txt}")
+            tctx.bg_recent_snapshot = "\n".join(_snap_lines)
         tctx.ledger.turn_id = turn_id
         tctx.ledger.prefix_hash = assembled.prefix_hash
         tctx.ledger.dynamic_hash = assembled.dynamic_hash
@@ -5047,6 +5078,9 @@ class SlavikUserbot:
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
         if live_direct:
             extras = ([DELIVERY] if not is_dm else []) + [JOB]
+            if bg_live and tctx.bg_tasks is not None:
+                tctx.bg_turn_tools = list(turn_tools)
+                extras.append(BG_TASK_SCHEMA)
             turn_tools = list(turn_tools) + [t for t in extras if t["function"]["name"] not in _hidden_tools]
         consec_dups = 0
         progress_nudged = False
@@ -5521,7 +5555,7 @@ class SlavikUserbot:
                         tool_errors_count += 1
                     tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
                     # Browser refs and page state change even with identical arguments.
-                    is_dup_call = fn not in ("browser", "browser_agent") and tsig in seen_tool_sigs
+                    is_dup_call = fn not in ("browser", "browser_agent", "background_task") and tsig in seen_tool_sigs
                     if is_dup_call:
                         duplicate_tool_calls += 1
                     else:

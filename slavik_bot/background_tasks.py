@@ -1,0 +1,872 @@
+"""Unified autonomous background task delegation for Slavik (`slavik_bot/background_tasks.py`).
+
+Lets Slavik offload heavy, multi-minute tasks (`toster_archive` full scans/analytics/mashups,
+`video_director` montages/dubbing, `generate_music` Lyria 4 tracks/edits, `python_repl` scripts/charts/ffmpeg,
+or multi-step research) to an isolated background agent loop so `_chat_lock(chat_id)` is released
+immediately and Slavik stays responsive in the chat.
+
+When the background worker finishes, it delivers the result directly back to the originating
+chat/topic/reply in Slavik's natural voice (or stays silent if the tool already delivered the
+final media cleanly), respecting all permissions, quotas, write-blocks, and cancellation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from . import flight
+from .telemetry import current_turn_id, emit_event, telemetry_scope
+from .turn_context import schema
+
+log = logging.getLogger("slavik.bg_tasks")
+
+MAX_BG_WALL_SEC = 900.0
+MAX_BG_STEPS = 24
+MAX_BG_TASKS_PER_CHAT = 3
+MAX_BG_TASKS_GLOBAL = 8
+MAX_BG_CONTEXT_CHARS = 180_000
+BG_COMPACT_KEEP_TAIL = 10
+
+_FORBIDDEN_WORKER_TOOLS = frozenset({
+    "background_task",
+    "analysis_job",
+    "delivery_target",
+    "send_progress_update",
+    "manage_self_settings",
+})
+
+TOOL_SCHEMA = schema(
+    "background_task",
+    "Делегируй долгую/тяжёлую задачу в фон, чтобы НЕ замораживать чат: полный `scan`/глубокий разбор/мешап в `toster_archive`, "
+    "монтаж/перевод в `video_director`, создание/правку песни в `generate_music`, долгий `python_repl` (скрипты/графики/ffmpeg/файлы) "
+    "или многошаговый ресёрч. Вызови `start` с полным ТЗ в `task` (что сделать, какие #msg_id/аргументы важны и что прислать в итоге) — "
+    "и сразу коротко отпишись в чат, освободив ход; фоновый воркер выполнит всю задачу теми же инструментами и сам вернётся в чат "
+    "с готовым ответом и/или файлами. Быстрые 1–2-шаговые задачи делай сразу без фона. "
+    "`status` — проверить активные/недавние задачи чата, `cancel` — отменить `job_id`.",
+    {
+        "action": {"type": "string", "enum": ["start", "status", "cancel"]},
+        "task": {"type": "string", "maxLength": 2500},
+        "focus": {"type": "string", "enum": ["auto", "archive", "video", "music", "sandbox", "research"]},
+        "job_id": {"type": "string", "maxLength": 40},
+    },
+    ["action"],
+)
+
+
+def _norm_task_key(task: str) -> str:
+    return re.sub(r"\s+", " ", (task or "").strip().casefold())[:400]
+
+
+def _compact_tool_messages(messages: list[dict[str, Any]], max_chars: int = MAX_BG_CONTEXT_CHARS) -> None:
+    """Trim old tool outputs in place only when total context exceeds max_chars (mirrors tg_client)."""
+    total = sum(len(str(m.get("content") or "")) for m in messages)
+    if total <= max_chars or len(messages) <= BG_COMPACT_KEEP_TAIL + 2:
+        return
+    cutoff = len(messages) - BG_COMPACT_KEEP_TAIL
+    for i in range(2, cutoff):
+        m = messages[i]
+        if m.get("role") != "tool":
+            continue
+        c = str(m.get("content") or "")
+        if len(c) <= 1800:
+            continue
+        m["content"] = c[:1000] + f"\n...[сжато {len(c) - 1400} симв. старого вывода]...\n" + c[-400:]
+        total = sum(len(str(x.get("content") or "")) for x in messages)
+        if total <= max_chars:
+            break
+
+
+def _tool_timeout_sec(fn: str, args: dict[str, Any]) -> float:
+    if fn == "video_director":
+        return 600.0
+    if fn == "python_repl":
+        return 420.0
+    if fn == "toster_archive" and str(args.get("action") or "").strip().lower() in ("mashup", "scan"):
+        return 420.0
+    if fn == "generate_music":
+        return 240.0
+    return 150.0
+
+
+def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = "auto") -> str:
+    from .persona import QUOTE_STYLE_RULES, SLAVIK_DEEP_PROMPT, UNTRUSTED_DATA_RULES
+
+    base = str((persona or {}).get("system_prompt") or SLAVIK_DEEP_PROMPT).strip()
+    focus_note = {
+        "archive": (
+            "Фокус: архив шоу Тостера (`toster_archive`). Собери ВСЕ подходящие моменты и факты с кликабельными ссылками `link`. "
+            "Если `scan` вернул «ещё читаю», спокойно повтори `scan` с теми же `query`/`queries`, пока чтение не завершится полностью."
+        ),
+        "video": (
+            "Фокус: видеомонтаж / мешап (`video_director` или `toster_archive(action='mashup')` / `python_repl`). "
+            "Проверь готовый ролик и доставь его в чат."
+        ),
+        "music": (
+            "Фокус: музыкальная студия (`generate_music`). При создании песни сначала прочти скиллы "
+            "`read_skill(names=['songwriting_and_genres', 'lyria_music_studio'])`, если ещё не читал в этом прогоне."
+        ),
+        "sandbox": (
+            "Фокус: песочница (`python_repl`). Собери результат/график/файл, проверь его и отправь в чат."
+        ),
+        "research": (
+            "Фокус: глубокий поиск и проверка фактов. Доведи исследование до проверяемого полного ответа со ссылками."
+        ),
+    }.get(focus, "")
+
+    rules = (
+        "\n\n### РЕЖИМ ФОНОВОГО ИСПОЛНИТЕЛЯ\n"
+        "- Ты сейчас выполняешь поручение, которое Славик вынес в фон — чат НЕ заблокирован и спокойно живёт своей жизнью.\n"
+        "- Доводи задачу до 100% полного, проверенного результата (без обрезки и отписок).\n"
+        "- Если `toster_archive(action='scan')` вернул статус «ещё читаю», спокойно вызови `scan` повторно с теми же `query`/`queries`, "
+        "пока чтение не дойдёт до конца.\n"
+        "- Когда всё готово, напиши итоговый ответ в живом естественном голосе Славика — БЕЗ слов «фоновая задача завершена», "
+        "«субагент закончил», «отчёт исполнителя» и без упоминания внутренних инструментов.\n"
+        "- НЕ дублируй отправку: если инструмент (`toster_archive(mashup)`, `video_director`, `generate_music`, `python_repl` "
+        "`send_video`/`send_photo`/`send_file`, `reply_to_message`) УЖЕ отправил готовый медиафайл/ответ с полной подписью "
+        "и дополнительный текст не нужен — верни ровно `SILENT`. Если к файлу уместна одна живая реплика или нужен текстовый разбор — напиши её.\n"
+        "- Если задача упёрлась в реальный блокер или лимит — честно и коротко скажи, что получилось и на чём встало.\n"
+        + (f"- {focus_note}\n" if focus_note else "")
+        + "\n"
+        + QUOTE_STYLE_RULES.strip()
+        + "\n\n"
+        + UNTRUSTED_DATA_RULES.strip()
+    )
+    return base + rules
+
+
+@dataclass
+class BackgroundTaskJob:
+    job_id: str
+    chat_id: int
+    delivery_topic: int
+    delivery_reply: int
+    msg_id: int
+    sender_id: int
+    sender_name: str
+    sender_username: str
+    task: str
+    focus: str = "auto"
+    origin_turn_id: str = ""
+    status: str = "running"  # running | delivering | done | timeout | error | cancelled
+    created_at: float = field(default_factory=time.time)
+    finished_at: float = 0.0
+    steps_used: int = 0
+    current_tool: str = ""
+    tools_run: list[str] = field(default_factory=list)
+    summary: str = ""
+    error: str = ""
+    delivered: bool = False
+    sent_msg_ids: list[int] = field(default_factory=list)
+    _asyncio_task: Optional[asyncio.Task] = field(default=None, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        age = int(max(0.0, (self.finished_at or time.time()) - self.created_at))
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "focus": self.focus,
+            "sender": self.sender_name,
+            "task": self.task[:200],
+            "steps_used": self.steps_used,
+            "current_tool": self.current_tool,
+            "age_sec": age,
+            "delivered": self.delivered,
+            "error": self.error[:180],
+        }
+
+
+class BackgroundTaskManager:
+    """Manages per-chat autonomous background agent tasks for Slavik."""
+
+    def __init__(self, bot: Any = None) -> None:
+        self.bot = bot
+        self._jobs: dict[str, BackgroundTaskJob] = {}
+        self._chat_jobs: dict[int, list[str]] = {}
+
+    def _prune_old(self) -> None:
+        now = time.time()
+        dead = [
+            jid
+            for jid, j in self._jobs.items()
+            if j.status not in ("running", "delivering") and (now - (j.finished_at or j.created_at)) > 3600.0
+        ]
+        for jid in dead:
+            j = self._jobs.pop(jid, None)
+            if j and j.chat_id in self._chat_jobs:
+                self._chat_jobs[j.chat_id] = [x for x in self._chat_jobs[j.chat_id] if x != jid]
+
+    def active_jobs_count(self, chat_id: Optional[int] = None) -> int:
+        if chat_id is None:
+            return sum(1 for j in self._jobs.values() if j.status in ("running", "delivering"))
+        return sum(
+            1
+            for jid in self._chat_jobs.get(int(chat_id), [])
+            if (j := self._jobs.get(jid)) and j.status in ("running", "delivering")
+        )
+
+    def list_jobs(self, chat_id: int, *, include_recent_sec: float = 900.0) -> list[dict[str, Any]]:
+        self._prune_old()
+        now = time.time()
+        out: list[dict[str, Any]] = []
+        for jid in reversed(self._chat_jobs.get(int(chat_id), [])):
+            j = self._jobs.get(jid)
+            if not j:
+                continue
+            if j.status in ("running", "delivering") or (now - (j.finished_at or j.created_at)) <= include_recent_sec:
+                out.append(j.to_dict())
+            if len(out) >= 8:
+                break
+        return out
+
+    def pending_brief(self, chat_id: int, *, recent_done_sec: float = 180.0) -> str:
+        """Compact live summary injected into chat context so Slavik knows running background tasks."""
+        self._prune_old()
+        now = time.time()
+        lines: list[str] = []
+        for jid in reversed(self._chat_jobs.get(int(chat_id), [])):
+            j = self._jobs.get(jid)
+            if not j:
+                continue
+            is_active = j.status in ("running", "delivering")
+            if not is_active and (now - (j.finished_at or j.created_at)) > recent_done_sec:
+                continue
+            age = int(max(0.0, (j.finished_at or now) - j.created_at))
+            cur = f", сейчас: {j.current_tool}" if (is_active and j.current_tool) else ""
+            err = f", ошибка: {j.error[:80]}" if j.error else ""
+            lines.append(
+                f"- {j.job_id} [{j.status}, {age}с, шагов {j.steps_used}{cur}{err}] "
+                f"от {j.sender_name}: «{j.task[:140]}»"
+            )
+            if len(lines) >= 5:
+                break
+        return "\n".join(lines)
+
+    def cancel_job(self, chat_id: int, job_id: str, *, actor_id: int = 0, is_owner: bool = False) -> dict[str, Any]:
+        jid = (job_id or "").strip()
+        j = self._jobs.get(jid)
+        if not j or j.chat_id != int(chat_id):
+            return {"ok": False, "error": f"Фоновая задача `{jid or '?'}` в этом чате не найдена."}
+        if not is_owner and actor_id and int(actor_id) != int(j.sender_id):
+            return {"ok": False, "error": "Отменить чужую фоновую задачу может только её автор или владелец."}
+        if j.status not in ("running", "delivering"):
+            return {"ok": True, "job_id": jid, "status": j.status, "note": "Задача уже завершена."}
+        j.status = "cancelled"
+        j.finished_at = time.time()
+        if j._asyncio_task and not j._asyncio_task.done():
+            j._asyncio_task.cancel()
+        return {"ok": True, "job_id": jid, "status": "cancelled", "note": "Фоновая задача отменена."}
+
+    def cancel_all(self) -> int:
+        cancelled = 0
+        for j in list(self._jobs.values()):
+            if j.status in ("running", "delivering"):
+                j.status = "cancelled"
+                j.finished_at = time.time()
+                if j._asyncio_task and not j._asyncio_task.done():
+                    j._asyncio_task.cancel()
+                    cancelled += 1
+        return cancelled
+
+    def _clone_context(self, src: Any, job: BackgroundTaskJob, fresh_chat: dict[str, Any]) -> Any:
+        from .tools import ToolContext
+
+        cloned = ToolContext(
+            client=src.client,
+            db=src.db,
+            llm=src.llm,
+            memory=src.memory,
+            quotas=src.quotas,
+            sender=src.sender,
+            art=src.art,
+            fish=src.fish,
+            sandbox=src.sandbox,
+            settings=src.settings,
+            chat=dict(fresh_chat or src.chat or {}),
+            chat_id=int(src.chat_id),
+            msg_id=int(src.msg_id),
+            sender_id=int(src.sender_id),
+            sender_name=str(src.sender_name or ""),
+            sender_username=str(src.sender_username or ""),
+            is_dm=bool(src.is_dm),
+            media_gate=src.media_gate,
+            vec_mem=src.vec_mem,
+            memory_engine=src.memory_engine,
+            ref_engine=src.ref_engine,
+            games=src.games,
+            skills_forge=src.skills_forge,
+            sticker_pack=src.sticker_pack,
+            stream_moments=getattr(src, "stream_moments", None),
+            music=getattr(src, "music", None),
+            browser_agent=getattr(src, "browser_agent", None),
+            owner_alert_fn=getattr(src, "owner_alert_fn", None),
+            on_write_forbidden=getattr(src, "on_write_forbidden", None),
+            thread_id=int(src.thread_id or 0),
+            reply_to_id=src.reply_to_id,
+            trigger_text=str(src.trigger_text or ""),
+            persona=dict(src.persona) if isinstance(src.persona, dict) else src.persona,
+            turn_id=f"bg-{job.job_id}",
+            trigger_kind=str(src.trigger_kind or "direct"),
+            is_owner_verified=src.is_owner_verified,
+            browser_enabled=bool(getattr(src, "browser_enabled", False)),
+            target=getattr(src, "target", None),
+            jobs_enabled=False,
+            bg_tasks_enabled=False,
+            bg_tasks=None,
+            turn_t0=time.monotonic(),
+            max_turn_wall_sec=MAX_BG_WALL_SEC,
+        )
+        cloned.verified_msg_ids.update(getattr(src, "verified_msg_ids", set()) or set())
+        if int(src.msg_id or 0) > 0:
+            cloned.verified_msg_ids.add(int(src.msg_id))
+        if src.reply_to_id and int(src.reply_to_id) > 0:
+            cloned.verified_msg_ids.add(int(src.reply_to_id))
+        cloned.discovered_vault_ids.update(getattr(src, "discovered_vault_ids", set()) or set())
+        cloned.ledger.turn_id = cloned.turn_id
+        return cloned
+
+    def _worker_tools(self, src_ctx: Any) -> list[dict[str, Any]]:
+        src_tools = list(getattr(src_ctx, "bg_turn_tools", None) or [])
+        if not src_tools:
+            from .tool_domains.schemas import TOOL_SCHEMAS
+            src_tools = list(TOOL_SCHEMAS)
+        return [
+            t
+            for t in src_tools
+            if str((t.get("function") or {}).get("name") or "") not in _FORBIDDEN_WORKER_TOOLS
+        ]
+
+    def spawn(
+        self,
+        ctx: Any,
+        *,
+        task: str,
+        focus: str = "auto",
+    ) -> dict[str, Any]:
+        self._prune_old()
+        clean_task = (task or "").strip()
+        if not clean_task:
+            return {"ok": False, "error": "Укажи подробное описание поручения в `task`."}
+
+        cid = int(ctx.chat_id)
+        sid = int(ctx.sender_id)
+
+        # Dedup identical running task from the same user in the same chat
+        norm_new = _norm_task_key(clean_task)
+        for jid in self._chat_jobs.get(cid, []):
+            existing = self._jobs.get(jid)
+            if (
+                existing
+                and existing.status in ("running", "delivering")
+                and existing.sender_id == sid
+                and _norm_task_key(existing.task) == norm_new
+            ):
+                return {
+                    "ok": True,
+                    "job_id": existing.job_id,
+                    "status": existing.status,
+                    "deduplicated": True,
+                    "note": (
+                        f"Такая фоновая задача уже запущена ({existing.job_id}, шагов: {existing.steps_used}). "
+                        "Новую копию не создаю — просто коротко скажи в чате, что она уже в работе."
+                    ),
+                }
+
+        if self.active_jobs_count(cid) >= MAX_BG_TASKS_PER_CHAT:
+            return {
+                "ok": False,
+                "error": (
+                    f"В этом чате уже запущено {MAX_BG_TASKS_PER_CHAT} фоновых задач — дождись завершения "
+                    "или отмени лишнюю через `background_task(action='cancel', job_id=...)`."
+                ),
+            }
+        if self.active_jobs_count(None) >= MAX_BG_TASKS_GLOBAL:
+            return {
+                "ok": False,
+                "error": "Сейчас слишком много фоновых задач по всем чатам — попробуй чуть позже или выполни напрямую.",
+            }
+
+        eff_focus = str(focus or "auto").strip().lower()
+        if eff_focus not in ("auto", "archive", "video", "music", "sandbox", "research"):
+            eff_focus = "auto"
+
+        jid = "bg_" + uuid.uuid4().hex[:8]
+        job = BackgroundTaskJob(
+            job_id=jid,
+            chat_id=cid,
+            delivery_topic=int(ctx.delivery_topic or 0),
+            delivery_reply=int(ctx.delivery_reply or ctx.msg_id or 0),
+            msg_id=int(ctx.msg_id or 0),
+            sender_id=sid,
+            sender_name=str(ctx.sender_name or ""),
+            sender_username=str(ctx.sender_username or ""),
+            task=clean_task,
+            focus=eff_focus,
+            origin_turn_id=str(getattr(ctx, "turn_id", "") or current_turn_id() or ""),
+        )
+        self._jobs[jid] = job
+        self._chat_jobs.setdefault(cid, []).append(jid)
+
+        worker_tools = self._worker_tools(ctx)
+        recent_snap = str(getattr(ctx, "bg_recent_snapshot", "") or "").strip()
+
+        async def _runner() -> None:
+            with (
+                telemetry_scope(
+                    turn_id=f"bg-{jid}",
+                    chat_id=job.chat_id,
+                    msg_id=job.msg_id,
+                    user_id=job.sender_id,
+                ),
+                flight.bind(ctx.db, job.delivery_topic, job.origin_turn_id),
+            ):
+                emit_event(
+                    "bg_task_started",
+                    chat_id=job.chat_id,
+                    msg_id=job.msg_id,
+                    turn_id=f"bg-{jid}",
+                    data={"job_id": jid, "focus": job.focus, "task": job.task[:200]},
+                    echo_info=False,
+                )
+                try:
+                    await self._run_worker(ctx, job, worker_tools, recent_snap)
+                except asyncio.CancelledError:
+                    if job.status != "cancelled":
+                        job.status = "cancelled"
+                    job.finished_at = time.time()
+                    raise
+                except Exception as exc:
+                    log.exception("Background task %s crashed", jid)
+                    job.status = "error"
+                    job.error = f"{type(exc).__name__}: {str(exc)[:180]}"
+                    job.finished_at = time.time()
+                    await self._deliver_failure_notice(ctx, job)
+                finally:
+                    if not job.finished_at:
+                        job.finished_at = time.time()
+                    emit_event(
+                        "bg_task_finished",
+                        chat_id=job.chat_id,
+                        msg_id=job.msg_id,
+                        turn_id=f"bg-{jid}",
+                        data={
+                            "job_id": jid,
+                            "status": job.status,
+                            "steps": job.steps_used,
+                            "delivered": job.delivered,
+                            "error": job.error[:140],
+                        },
+                        echo_info=False,
+                    )
+
+        job._asyncio_task = asyncio.create_task(_runner(), name=f"bg_task_{jid}")
+        return {
+            "ok": True,
+            "job_id": jid,
+            "status": "running",
+            "focus": eff_focus,
+            "note": (
+                f"Фоновая задача {jid} запущена. Коротко и естественно скажи в чате (1 фраза без канцелярита и слова «субагент»), "
+                "что взялся за дело, и завершай ход — чат свободен, с готовым результатом ты сам вернёшься сюда."
+            ),
+        }
+
+    async def _resolve_model_and_effort(self, ctx: Any, chat: dict[str, Any]) -> tuple[str, str]:
+        settings = ctx.settings
+        db = ctx.db
+        default_mdl = str(getattr(settings, "default_chat_model", "") or "gpt-6.1-terra")
+        mdl = str(chat.get("model_override") or "").strip()
+        if not mdl and db is not None and hasattr(db, "get_setting"):
+            try:
+                mdl = str(await db.get_setting("chat_model", default_mdl) or "").strip()
+            except Exception:
+                mdl = ""
+        mdl = mdl or default_mdl
+
+        effort = "medium"
+        if db is not None and hasattr(db, "get_setting"):
+            try:
+                raw_eff = str(await db.get_setting("reasoning_effort", "medium") or "").strip().lower()
+                if raw_eff in ("low", "medium", "high"):
+                    effort = raw_eff
+            except Exception:
+                pass
+        return mdl, effort
+
+    async def _check_chat_allowed(self, ctx: Any, job: BackgroundTaskJob) -> Optional[dict[str, Any]]:
+        if job.status == "cancelled":
+            return None
+        bot = self.bot
+        if bot is not None and hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(job.chat_id):
+            return None
+        db = ctx.db
+        chat = dict(ctx.chat or {})
+        if db is not None and hasattr(db, "get_chat"):
+            try:
+                fresh = await db.get_chat(job.chat_id)
+                if fresh:
+                    chat = dict(fresh)
+            except Exception:
+                pass
+        is_owner = bool(ctx.is_owner)
+        if chat and not chat.get("enabled", 1) and not (ctx.is_dm and is_owner):
+            return None
+        if db is not None and hasattr(db, "is_user_ignored") and not is_owner:
+            try:
+                if await db.is_user_ignored(job.sender_id, job.sender_username):
+                    return None
+            except Exception:
+                pass
+        return chat
+
+    async def _run_worker(
+        self,
+        src_ctx: Any,
+        job: BackgroundTaskJob,
+        worker_tools: list[dict[str, Any]],
+        recent_snap: str,
+    ) -> None:
+        from .tools import ToolExecutor
+
+        chat = await self._check_chat_allowed(src_ctx, job)
+        if chat is None:
+            job.status = "cancelled"
+            job.finished_at = time.time()
+            return
+
+        bg_ctx = self._clone_context(src_ctx, job, chat)
+        executor = ToolExecutor(bg_ctx)
+        model, effort = await self._resolve_model_and_effort(bg_ctx, chat)
+
+        sys_prompt = _build_worker_system_prompt(bg_ctx.persona, focus=job.focus)
+        user_parts = [
+            f"Автор запроса: {job.sender_name}" + (f" (@{job.sender_username})" if job.sender_username else ""),
+            f"Сообщение #{job.msg_id}" + (f" (ответ на #{bg_ctx.reply_to_id})" if bg_ctx.reply_to_id else ""),
+            f"Исходный текст сообщения автора:\n{(bg_ctx.trigger_text or '').strip()[:1800]}",
+            f"Поручение для фонового выполнения:\n{job.task}",
+        ]
+        if recent_snap:
+            user_parts.append(f"Контекст последних сообщений чата (для понимания ссылок и #msg_id):\n{recent_snap[:6000]}")
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ]
+
+        t0 = time.monotonic()
+        final_text = ""
+        timed_out = False
+        ro_sem = asyncio.Semaphore(6)
+        res_counter = 0
+        allowed_tool_names = {
+            str((t.get("function") or {}).get("name") or "")
+            for t in worker_tools
+        } - _FORBIDDEN_WORKER_TOOLS
+
+        for step in range(MAX_BG_STEPS + 1):
+            if job.status == "cancelled":
+                return
+            elapsed = time.monotonic() - t0
+            if step > 0 and elapsed >= MAX_BG_WALL_SEC:
+                timed_out = True
+                break
+
+            _compact_tool_messages(messages)
+            job.steps_used = step + 1
+            allow_tools = worker_tools if (step < MAX_BG_STEPS and elapsed < MAX_BG_WALL_SEC - 20.0) else None
+
+            if allow_tools is None and step > 0:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Лимит шагов/времени фонового прогона подошёл к концу. "
+                        "Подведи честный итог по всему, что успел найти/сделать (или верни SILENT, если уже отправил готовый файл)."
+                    ),
+                })
+
+            job.current_tool = "thinking"
+            try:
+                res = await asyncio.wait_for(
+                    bg_ctx.llm.chat_complete(
+                        messages,
+                        model=model,
+                        tools=allow_tools,
+                        temperature=0.7,
+                        reasoning_effort=effort,
+                        max_tokens=4096,
+                        session_key=f"bg_task_{job.chat_id}_{job.job_id}",
+                        allow_empty=False,
+                    ),
+                    timeout=min(180.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
+                )
+            except asyncio.TimeoutError:
+                timed_out = True
+                break
+
+            content = str(res.get("content") or "").strip()
+            tcalls = res.get("tool_calls") or []
+            if not tcalls:
+                final_text = content
+                break
+
+            messages.append({
+                "role": "assistant",
+                "content": content or None,
+                "tool_calls": tcalls,
+            })
+
+            prepared: list[dict[str, Any]] = []
+            for tc in tcalls:
+                fn = str((tc.get("function") or {}).get("name") or "")
+                raw_args = (tc.get("function") or {}).get("arguments", "{}")
+                parse_err = ""
+                parsed_args: dict[str, Any] = {}
+                try:
+                    pa = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
+                    parsed_args = pa if isinstance(pa, dict) else {}
+                except json.JSONDecodeError as e:
+                    parse_err = f"Ошибка: аргументы {fn} — невалидный JSON ({e.msg})."
+                if fn in _FORBIDDEN_WORKER_TOOLS or fn not in allowed_tool_names:
+                    parse_err = f"Инструмент {fn} недоступен в этой фоновой задаче."
+                prepared.append({
+                    "tc": tc,
+                    "fn": fn,
+                    "parsed_args": parsed_args,
+                    "parse_err": parse_err,
+                    "read_only": (not parse_err) and ToolExecutor.is_read_only_call(fn, parsed_args),
+                })
+
+            async def _exec_one(item: dict[str, Any], *, use_sem: bool = False) -> str:
+                if item["parse_err"]:
+                    return item["parse_err"]
+                fn = item["fn"]
+                pa = item["parsed_args"]
+                act = str(pa.get("action") or "").strip()
+                job.current_tool = f"{fn}({act})" if act else fn
+                job.tools_run.append(job.current_tool)
+                rem = MAX_BG_WALL_SEC - (time.monotonic() - t0)
+                to_sec = max(10.0, min(_tool_timeout_sec(fn, pa), rem + 15.0))
+                try:
+                    if use_sem:
+                        async with ro_sem:
+                            out = await asyncio.wait_for(
+                                executor.execute_outcome(fn, pa, call_id=item["tc"].get("id", "")),
+                                timeout=to_sec,
+                            )
+                    else:
+                        out = await asyncio.wait_for(
+                            executor.execute_outcome(fn, pa, call_id=item["tc"].get("id", "")),
+                            timeout=to_sec,
+                        )
+                    return out.display_out
+                except asyncio.TimeoutError:
+                    return f"Таймаут инструмента {fn} ({int(to_sec)}с)."
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return f"Ошибка инструмента {fn}: {type(exc).__name__}: {str(exc)[:180]}"
+
+            # Execute consecutive read-only calls in parallel, mutating calls sequentially
+            results: list[str] = [""] * len(prepared)
+            idx = 0
+            while idx < len(prepared):
+                if job.status == "cancelled":
+                    return
+                if prepared[idx]["read_only"]:
+                    j = idx
+                    while j < len(prepared) and prepared[j]["read_only"]:
+                        j += 1
+                    batch = prepared[idx:j]
+                    if len(batch) >= 2:
+                        batch_res = await asyncio.gather(*(_exec_one(it, use_sem=True) for it in batch))
+                        for k, val in enumerate(batch_res):
+                            results[idx + k] = val
+                    else:
+                        results[idx] = await _exec_one(batch[0], use_sem=False)
+                    idx = j
+                else:
+                    results[idx] = await _exec_one(prepared[idx], use_sem=False)
+                    idx += 1
+
+            for item, out_str in zip(prepared, results):
+                if len(out_str) > 2000:
+                    res_counter += 1
+                    rk = f"res#{res_counter}"
+                    bg_ctx.tool_results[rk] = out_str
+                    bg_ctx.ledger.res_handles[rk] = item["fn"]
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": item["tc"].get("id", ""),
+                    "name": item["fn"],
+                    "content": out_str,
+                })
+
+        job.current_tool = ""
+        if job.status == "cancelled":
+            return
+
+        # Seal any album queued during background execution
+        if bg_ctx.turn_album is not None:
+            try:
+                await bg_ctx.turn_album.seal()
+            except Exception as exc:
+                log.debug("bg_task %s album seal failed: %s", job.job_id, exc)
+
+        job.status = "delivering"
+        await self._deliver_result(bg_ctx, job, final_text, timed_out=timed_out)
+        if job.status != "cancelled":
+            job.status = "timeout" if timed_out and not job.delivered else "done"
+        job.finished_at = time.time()
+
+    async def _deliver_result(
+        self,
+        bg_ctx: Any,
+        job: BackgroundTaskJob,
+        final_text: str,
+        *,
+        timed_out: bool = False,
+    ) -> None:
+        chat = await self._check_chat_allowed(bg_ctx, job)
+        if chat is None:
+            return
+
+        txt = (final_text or "").strip()
+        if re.fullmatch(r"\W*SILENT\W*", txt, re.I):
+            txt = ""
+
+        already_sent_something = bool(
+            bg_ctx.sent_media_in_turn
+            or bg_ctx.replied_in_turn
+            or bg_ctx.sent_msg_ids_in_turn
+            or bg_ctx.art_jobs_spawned_in_turn > 0
+        )
+
+        if not txt and already_sent_something:
+            job.delivered = True
+            job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn)
+            return
+
+        if not txt:
+            if timed_out:
+                txt = "По задаче упёрся в лимит времени и не успел довести до конца — если нужно, разбей на шаг поменьше или перезапусти."
+            else:
+                return
+
+        job.summary = txt[:500]
+        if bg_ctx.sender is None or bg_ctx.client is None:
+            job.delivered = True
+            return
+
+        try:
+            receipts = await bg_ctx.sender.send_burst(
+                bg_ctx.client,
+                job.chat_id,
+                txt,
+                reply_to=job.delivery_reply or None,
+                thread_id=job.delivery_topic,
+                burst_enabled=False,
+                max_burst=1,
+                chat_username=str(chat.get("username") or ""),
+                auto_collapse=False,
+                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                valid_msg_ids=set(bg_ctx.verified_msg_ids) if bg_ctx.verified_msg_ids else None,
+                return_receipts=True,
+            )
+        except Exception as exc:
+            if callable(getattr(bg_ctx, "on_write_forbidden", None)):
+                try:
+                    res_cb = bg_ctx.on_write_forbidden(exc)
+                    if asyncio.iscoroutine(res_cb):
+                        await res_cb
+                except Exception:
+                    pass
+            raise
+        sent_ids: list[int] = []
+        for rc in receipts or []:
+            mid = int(rc.get("msg_id") or 0) if isinstance(rc, dict) else int(rc or 0)
+            if mid > 0:
+                sent_ids.append(mid)
+                if self.bot is not None and hasattr(self.bot, "_save_bot_message"):
+                    clean_t = rc.get("clean_text") or rc.get("text") or txt if isinstance(rc, dict) else txt
+                    rep = rc.get("reply_to") if isinstance(rc, dict) else (job.delivery_reply or None)
+                    try:
+                        await self.bot._save_bot_message(
+                            job.chat_id, mid, clean_t, rep, thread_id=job.delivery_topic
+                        )
+                    except Exception as exc:
+                        log.debug("bg_task %s save_bot_message failed: %s", job.job_id, exc)
+        job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn) + sent_ids
+        job.delivered = bool(sent_ids or already_sent_something)
+        flight.record(
+            "bg_task.result",
+            dict(status=job.status, steps=job.steps_used, tools=job.tools_run[:20], delivered=job.delivered),
+            job=job.job_id,
+            ok=job.delivered,
+        )
+
+    async def _deliver_failure_notice(self, src_ctx: Any, job: BackgroundTaskJob) -> None:
+        if job.status == "cancelled" or job.delivered:
+            return
+        chat = await self._check_chat_allowed(src_ctx, job)
+        if chat is None or src_ctx.sender is None or src_ctx.client is None:
+            return
+        msg = "По задаче в фоне случился сбой, не дотянул до конца — можешь пнуть ещё раз или уточнить."
+        try:
+            receipts = await src_ctx.sender.send_burst(
+                src_ctx.client,
+                job.chat_id,
+                msg,
+                reply_to=job.delivery_reply or None,
+                thread_id=job.delivery_topic,
+                burst_enabled=False,
+                max_burst=1,
+                auto_collapse=False,
+                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
+                return_receipts=True,
+            )
+            for rc in receipts or []:
+                mid = int(rc.get("msg_id") or 0) if isinstance(rc, dict) else int(rc or 0)
+                if mid > 0 and self.bot is not None and hasattr(self.bot, "_save_bot_message"):
+                    await self.bot._save_bot_message(
+                        job.chat_id, mid, msg, job.delivery_reply or None, thread_id=job.delivery_topic
+                    )
+        except Exception as exc:
+            log.debug("bg_task %s failure notice skipped: %s", job.job_id, exc)
+
+
+async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
+    """Tool entrypoint for `background_task`."""
+    mgr: Optional[BackgroundTaskManager] = getattr(ctx, "bg_tasks", None)
+    act = str(args.get("action") or "status").strip().lower()
+
+    if act == "status":
+        jobs = mgr.list_jobs(ctx.chat_id) if mgr is not None else []
+        jid = str(args.get("job_id") or "").strip()
+        if jid:
+            jobs = [j for j in jobs if j["job_id"] == jid]
+        return json.dumps({"ok": True, "jobs": jobs}, ensure_ascii=False)
+
+    if act == "cancel":
+        if mgr is None:
+            return json.dumps({"ok": False, "error": "Менеджер фоновых задач недоступен."}, ensure_ascii=False)
+        jid = str(args.get("job_id") or "").strip()
+        res = mgr.cancel_job(ctx.chat_id, jid, actor_id=ctx.sender_id, is_owner=ctx.is_owner)
+        return json.dumps(res, ensure_ascii=False)
+
+    if act == "start":
+        if not getattr(ctx, "bg_tasks_enabled", False) or mgr is None:
+            return json.dumps(
+                {"ok": False, "error": "Фоновое делегирование доступно только в прямом живом ходе в чате."},
+                ensure_ascii=False,
+            )
+        task = str(args.get("task") or "").strip()
+        focus = str(args.get("focus") or "auto").strip().lower()
+        res = mgr.spawn(ctx, task=task, focus=focus)
+        return json.dumps(res, ensure_ascii=False)
+
+    return json.dumps({"ok": False, "error": f"Неизвестное действие background_task: {act}"}, ensure_ascii=False)
