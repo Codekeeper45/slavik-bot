@@ -85,7 +85,7 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "fresh": {"type": "boolean", "description": "для mashup: «другие моменты» — не те вырезки, что в прошлый раз"},
                 "use_tts": {"type": "boolean", "description": "для mashup: доозвучивать отсутствующие в архиве слова голосом персонажа (default true; false — только живые вырезки из шоу)"},
                 "meaning": {"type": "boolean", "description": "для find: добавить by_meaning (default true)"},
-                "query": {"type": "string", "description": "что искать (фраза, тема, событие)"},
+                "query": {"type": "string", "description": "что искать (фраза, тема, событие). В games и videos текст не фильтрует выдачу. Для названий есть video, для периода date_from и date_to"},
                 "speaker": {"type": "string", "description": "персонаж: Гемини, Клод, Тостер…"},
                 "video": {"type": "string", "description": "слова из названия или id"},
                 "date_from": {"type": "string", "description": "YYYY, YYYY-MM или YYYY-MM-DD"},
@@ -1382,6 +1382,11 @@ async def _vectors(ctx: Any, texts: list[str]) -> list[list[float]]:
         return []
 
 
+def _unused_text(args: dict[str, Any]) -> dict[str, Any]:
+    fields = [key for key in ("query", "queries") if args.get(key)]
+    return {"ignored": fields, "filter_note": "Текст запроса не применялся. Для названия или ID есть video, для периода date_from и date_to."} if fields else {}
+
+
 def _search_kw(args: dict[str, Any]) -> dict[str, str]:
     return {"video": str(args.get("video") or ""), "date_from": str(args.get("date_from") or ""),
             "date_to": str(args.get("date_to") or "")}
@@ -1638,13 +1643,17 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": "error" not in out, **out}
         if action == "games":
             from .archive_games import query_games
+            filters = dict(
+                **_search_kw(args),
+                role=str(args.get("role") or "").strip().lower(), winner=str(args.get("winner") or "").strip().lower(),
+                tie=bool(args.get("tie")), nominated_min=_safe_int(args.get("nominated_min"), 0),
+            )
+            speaker = str(args.get("speaker") or "").strip()
             out = await asyncio.to_thread(
-                query_games, arch, player=str(args.get("speaker") or "").strip(), role=str(args.get("role") or ""),
-                winner=str(args.get("winner") or ""), tie=bool(args.get("tie")), nominated_min=_safe_int(args.get("nominated_min"), 0),
-                video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
-                date_to=str(args.get("date_to") or ""), order=order or "newest",
-                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 200))
+                query_games, arch, player=speaker, **filters, order=order or "newest",
+                offset=max(0, _safe_int(args.get("offset"), 0)), limit=_safe_int(args.get("limit"), 200))
             if "games" in out:
+                out = {"applied": {"action": "games", "speaker": speaker, **filters}, **_unused_text(args), **out}
                 count = len(out["games"])
                 off = max(0,_safe_int(args.get("offset"),0))
                 while len(out["games"])>1 and len(json.dumps(out,ensure_ascii=False))>55000:
@@ -1672,7 +1681,7 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 5))
             return {"ok": not bool(out.get("error")), **out}
         if action == "videos":
-            return {"ok": True, **await asyncio.to_thread(
+            return {"ok": True, **_unused_text(args), **await asyncio.to_thread(
                 arch.videos, video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), order=order or "newest",
                 offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 200))}

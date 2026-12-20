@@ -129,3 +129,17 @@ def test_asr_joined_name_is_a_hint_only(tmp_path):
     assert any(x["form"] == "асекуран" and x["kind"] == "glued" for x in r["forms_found"])
     assert not next(x for x in r["rows"] if x["id"] == 75)["exact"]
     assert all(x["id"] != 75 for x in find(arch, "Ася Куран", exact_only=True)["rows"])
+
+
+async def test_catalogs_report_unused_text_without_guessing_filters(tmp_path):
+    ctx = _ctx(tmp_path, None)
+    _index(tmp_path)
+    for action in ("games", "videos"):
+        base = await ta.exec_toster_archive(ctx, dict(action=action))
+        r = await ta.exec_toster_archive(ctx, dict(action=action, query="первый сезон", queries=["победы"]))
+        assert r["ok"] and r["ignored"] == ["query", "queries"]
+        assert r[action] == base[action] and r[action] and "ignored" not in base
+        assert r["applied"]["date_from"] == r["applied"]["date_to"] == ""
+    r = await ta.exec_toster_archive(ctx, dict(action="games", speaker=" Кими ", role="мафия", date_from="2020"))
+    assert r["applied"]["speaker"] == "Кими" and r["applied"]["role"] == "мафия"
+    assert r["applied"]["date_from"] == "2020" and r["found"] == 1
