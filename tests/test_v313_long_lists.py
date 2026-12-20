@@ -20,4 +20,4 @@ def test_a_folded_list_cut_in_two_messages_stays_folded_in_both():
 
 
 def test_slavik_knows_a_long_answer_is_split_for_him():
-    assert "сам делит на сообщения" in QUOTE_STYLE_RULES and "не режь из-за длины" in QUOTE_STYLE_RULES
+    assert "Длинное уйдёт частями сам: список не режь" in QUOTE_STYLE_RULES
