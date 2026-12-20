@@ -707,8 +707,8 @@ class TosterArchive:
                     pass
 
     def videos(self, *, video: str = "", date_from: str = "", date_to: str = "", order: str = "newest",
-               offset: int = 0, limit: int = 30) -> dict[str, Any]:
-        limit = max(1, min(100, int(limit or 30)))
+               offset: int = 0, limit: int = 200) -> dict[str, Any]:
+        limit = max(1, min(200, int(limit or 200)))   # the whole channel in one call (Embro 20.12, #5667)
         offset = max(0, int(offset or 0))
         with self._lock, closing(self._conn()) as conn:
             vids = self._videos(conn)
@@ -1543,7 +1543,7 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True, **await asyncio.to_thread(
                 arch.videos, video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), order=order or "newest",
-                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 30))}
+                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 200))}
         if action == "read":
             out = await asyncio.to_thread(arch.read, video=str(args.get("video") or ""), t=args.get("t") or 0)
             return {"ok": not bool(out.get("error")), **out}
