@@ -311,3 +311,96 @@ def test_restart_guard_tracks_bg_tasks():
     assert len(busy) == 1 and "bg-bg_12345678" in busy[0]
     rows.append(json.dumps({"ts": 105, "event": "bg_task_finished", "chat_id": -5, "msg_id": 10, "data": {"job_id": "bg_12345678"}}))
     assert mod.scan(rows, 50) == []
+
+
+async def test_analysis_jobs_peer_status_and_parallel_speedup(tmp_path):
+    from datetime import datetime, timezone
+    from slavik_bot import analysis_jobs as jobs
+    from slavik_bot.db import Database
+
+    db = Database(tmp_path / "aj.sqlite")
+    await db.connect()
+    try:
+        await db.upsert_chat(-55, "Шар")
+        await jobs.write(db, "UPDATE chats SET enabled=1")
+        chat = await db.get_chat(-55)
+
+        class _Client:
+            async def iter_messages(self, cid, offset_id, limit):
+                for mid in range(offset_id - 1, max(0, offset_id - limit - 1), -1):
+                    yield SimpleNamespace(
+                        id=mid, chat_id=cid, date=datetime.fromtimestamp(1796000000 + mid, timezone.utc),
+                        sender_id=mid % 5 + 1, sender=SimpleNamespace(first_name="Участник"),
+                        reply_to=None, media=None, raw_text=f"Реплика {mid}", reply_to_msg_id=None,
+                    )
+
+        author_ctx = ToolContext(
+            client=_Client(), db=db, llm=None, memory=None, quotas=None, sender=None, art=None, fish=None,
+            sandbox=None, settings=SimpleNamespace(owner_id=1, db_path=db.path),
+            chat=chat, chat_id=-55, msg_id=601, sender_id=77, sender_name="Эмбро",
+            trigger_text="Разбери", jobs_enabled=True, is_dm=False,
+        )
+        started = json.loads(await jobs.command(author_ctx, {"action": "start", "limit": 560, "instructions": "секрет"}))
+        jid = started["id"]
+
+        # Another member in the same group chat sees safe progress via status, but cannot mutate/sql/results
+        peer_ctx = ToolContext(
+            client=_Client(), db=db, llm=None, memory=None, quotas=None, sender=None, art=None, fish=None,
+            sandbox=None, settings=SimpleNamespace(owner_id=1, db_path=db.path),
+            chat=chat, chat_id=-55, msg_id=602, sender_id=88, sender_name="Макс",
+            trigger_text="долго собирает", jobs_enabled=True, is_dm=False,
+        )
+        peer_status = json.loads(await jobs.command(peer_ctx, {"action": "status", "job_id": jid}))
+        assert peer_status["id"] == jid and peer_status["other_author"] is True
+        assert "instructions" not in peer_status and "result" not in peer_status
+        for blocked_act in (
+            {"action": "cancel", "job_id": jid},
+            {"action": "sql", "job_id": jid, "sql": "SELECT 1"},
+            {"action": "results", "job_id": jid},
+        ):
+            with pytest.raises(ValueError):
+                await jobs.command(peer_ctx, blocked_act)
+
+        # DM stranger still cannot peek
+        peer_ctx.is_dm = True
+        with pytest.raises(ValueError):
+            await jobs.command(peer_ctx, {"action": "status", "job_id": jid})
+
+        # Verify map uses low effort & 6x80 batching after warmup, while final reduce uses medium effort
+        efforts: list[tuple[str, str, int]] = []
+
+        async def _llm_complete(messages, **kw):
+            payload = json.loads(messages[-1]["content"])["data"]
+            if isinstance(payload, dict):
+                efforts.append(("final", kw["reasoning_effort"], 1))
+                return {"content": "Итог"}
+            if isinstance(payload[0], str):
+                efforts.append(("merge", kw["reasoning_effort"], len(payload)))
+                return {"content": "Сводка"}
+            efforts.append(("map", kw["reasoning_effort"], len(payload)))
+            return {"content": jobs.dump({"rows": [[r["msg_id"], 1, "ок"] for r in payload], "note": "Заметка"})}
+
+        bot = SimpleNamespace(
+            db=db, client=_Client(), me=SimpleNamespace(id=999),
+            llm=SimpleNamespace(chat_complete=_llm_complete),
+            sender=SimpleNamespace(send_burst=AsyncMock(return_value=[{"msg_id": 901, "text": "Итог"}])),
+            _save_bot_message=AsyncMock(), _is_write_blocked=lambda _: False,
+            quotas=SimpleNamespace(check_and_consume=AsyncMock(return_value=SimpleNamespace(allowed=True))),
+        )
+        # Collect 560 msgs (6 pages of 100)
+        for _ in range(6):
+            assert await jobs.tick(bot)
+        # Warmup map tick: 1 page of 80
+        assert await jobs.tick(bot)
+        assert (await jobs.stats(db, jid))["processed"] == 80
+        # Full parallel map tick: 6 pages x 80 = 480 in ONE tick (total 560/560)!
+        assert await jobs.tick(bot)
+        assert (await jobs.stats(db, jid))["processed"] == 560
+        # Transition map -> reduce, then final reduce
+        assert await jobs.tick(bot)
+        assert await jobs.tick(bot)
+        assert any(k == "map" and e == "low" and n == 80 for k, e, n in efforts)
+        assert any(k == "final" and e == "medium" for k, e, _ in efforts)
+    finally:
+        await db.close()
+

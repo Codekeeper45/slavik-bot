@@ -15,6 +15,10 @@ from .turn_context import resolve, schema, topic_of
 
 log = logging.getLogger(__name__)
 MODEL = "gpt-6.1-terra"
+MAP_PAGE_SIZE = 80
+MAP_BATCH_CHARS = 48_000
+MAP_WIDTH = 6
+REDUCE_WIDTH = 4
 JOB = schema(
     "analysis_job",
     "Запусти долгий разбор истории по поручению автора через start. Сам вернёшься с итогом по адресу "
@@ -229,6 +233,34 @@ async def command(c, args):
         jid,
     )
     if not found:
+        if action == "status" and not c.is_dm:
+            peer = await rows(
+                db,
+                """SELECT * FROM analysis_jobs WHERE chat_id=?
+                AND (?=0 OR id=?) ORDER BY id DESC LIMIT 1""",
+                c.chat_id,
+                jid,
+                jid,
+            )
+            if peer:
+                pjob = peer[0]
+                pspec = json.loads(pjob["spec"])
+                pstats = await stats(db, pjob["id"])
+                return dump(
+                    {
+                        "id": pjob["id"],
+                        "stage": pjob["stage"],
+                        "wake": pjob["wake"],
+                        "error": pjob["error"],
+                        "collected": pstats["collected"],
+                        "processed": pstats["processed"],
+                        "scored": pstats["scored"],
+                        "requested_limit": pspec.get("limit"),
+                        "version": pspec.get("version", 1),
+                        "other_author": True,
+                        "note": "Разбор запущен другим участником этого чата; менять или отменять его может только автор или владелец.",
+                    }
+                )
         raise ValueError("Нет доступного задания в этом чате")
     job = found[0]
     jid = job["id"]
@@ -408,7 +440,7 @@ async def collect(bot, job, spec):
     )
 
 
-async def ask(bot, job, spec, instruction, data):
+async def ask(bot, job, spec, instruction, data, *, effort="medium", max_tokens=5000):
     changes = []
     for update in spec.get("changes", []) if job["stage"] == "reduce" else ():
         info = dict(update)
@@ -445,10 +477,10 @@ async def ask(bot, job, spec, instruction, data):
         ],
         model=MODEL,
         allow_fallback=False,
-        reasoning_effort="medium",
+        reasoning_effort=effort,
         temperature=0.2,
         session_key=f"analysis:{job['chat_id']}:{job['id']}",
-        max_tokens=5000,
+        max_tokens=max_tokens,
     )
     return res["content"].strip()
 
@@ -456,11 +488,11 @@ async def ask(bot, job, spec, instruction, data):
 async def classify(bot, job, spec):
     jid = job["id"]
     page_size = (
-        max(1, 40 >> min(job["attempts"], 6))
+        max(1, MAP_PAGE_SIZE >> min(job["attempts"], 6))
         if job["error"].strip() in ("JSONDecodeError", "ValueError", "TypeError", "KeyError")
-        else 40
+        else MAP_PAGE_SIZE
     )
-    width = 1 if job["attempts"] or not (await stats(bot.db, jid))["processed"] else 2
+    width = 1 if job["attempts"] or not (await stats(bot.db, jid))["processed"] else MAP_WIDTH
     batch = await rows(
         bot.db,
         """SELECT msg_id,sender_id,sender_name,ts,thread_id,reply_to_msg_id,
@@ -493,7 +525,7 @@ def trim_batch(batch):
     size = 0
     for i, r in enumerate(batch):
         size += len(dump(r))
-        if i and size > 32000:
+        if i and size > MAP_BATCH_CHARS:
             batch = batch[:i]
             break
     return batch
@@ -509,6 +541,8 @@ async def classify_page(bot, job, spec, batch):
         "Для каждого id ровно одна строка. Оценка по критерию автора от -10 до 10, null если "
         "неприменимо или нет данных. Различай автора, цитату и иронию. Заметка до 1000 символов.",
         batch,
+        effort="low",
+        max_tokens=6000,
     )
     data = json.loads(raw)
     pending = {r["msg_id"] for r in batch}
@@ -530,27 +564,36 @@ async def classify_page(bot, job, spec, batch):
 
 async def reduce_notes(bot, job, spec):
     db, jid = bot.db, job["id"]
-    notes = await rows(db, "SELECT * FROM analysis_notes WHERE job_id=? ORDER BY level,first_id LIMIT 17", jid)
+    notes = await rows(
+        db,
+        "SELECT * FROM analysis_notes WHERE job_id=? ORDER BY level,first_id LIMIT ?",
+        jid,
+        16 * REDUCE_WIDTH + 1,
+    )
     if len(notes) > 16:
-        group = [r for r in notes[:16] if r["level"] == notes[0]["level"]]
-        note = (
-            group[0]["note"]
-            if len(group) == 1
-            else await ask(
-                bot,
-                job,
-                spec,
-                "Сведи наблюдения в заметку до 1500 символов. Сохрани разногласия и номера примеров.",
-                [r["note"] for r in group],
+        lvl = notes[0]["level"]
+        same_lvl = [r for r in notes if r["level"] == lvl]
+        groups = [same_lvl[i : i + 16] for i in range(0, min(len(same_lvl), 16 * REDUCE_WIDTH), 16)]
+        if len(groups) > 1 and len(groups[-1]) == 1:
+            groups = groups[:-1]
+
+        async def _merge_group(group):
+            note = (
+                group[0]["note"]
+                if len(group) == 1
+                else await ask(
+                    bot,
+                    job,
+                    spec,
+                    "Сведи наблюдения в заметку до 1500 символов. Сохрани разногласия и номера примеров.",
+                    [r["note"] for r in group],
+                    effort="low",
+                    max_tokens=2000,
+                )
             )
-        )
-        if not note:
-            raise ValueError("empty summary")
-        await checkpoint(
-            db,
-            job,
-            "reduce",
-            inserts=[
+            if not note:
+                raise ValueError("empty summary")
+            return [
                 (
                     "DELETE FROM analysis_notes WHERE job_id=? AND level=? AND first_id=?",
                     [(jid, r["level"], r["first_id"]) for r in group],
@@ -559,8 +602,19 @@ async def reduce_notes(bot, job, spec):
                     "INSERT INTO analysis_notes VALUES(?,?,?,?)",
                     [(jid, group[0]["level"] + 1, group[0]["first_id"], note)],
                 ),
-            ],
-        )
+            ]
+
+        width = 1 if job["attempts"] else len(groups)
+        results = await asyncio.gather(*(_merge_group(g) for g in groups[:width]), return_exceptions=True)
+        inserts = []
+        for res in results:
+            if not isinstance(res, BaseException):
+                inserts.extend(res)
+        failure = next((v for v in results if isinstance(v, BaseException)), None)
+        if inserts:
+            await checkpoint(db, job, "reduce", inserts=inserts)
+        if failure:
+            raise failure
         return
     totals = await stats(db, jid)
     payload = {
@@ -574,16 +628,19 @@ async def reduce_notes(bot, job, spec):
         bot,
         job,
         spec,
-        "Ответь пользователю на русском живым языком Славика до 3200 символов, обычным текстом без "
-        "управляющих тегов. Покажи результат с конкретными примерами, отделяя свои версии. "
-        "Сверь ответ с исходной задачей и всеми amendments. Для сравнения укажи конкретные совпадения, "
-        "различия и примеры с номерами сообщений. Различай выводы по выборке и утверждения других авторов. "
+        "Ответь пользователю на русском живым языком Славика до 3200 символов, без управляющих тегов "
+        "(кроме сворачиваемой цитаты [expand]...[/expand] для длинных списков). Если запрос шуточный — "
+        "пиши живо и остроумно, без канцелярита и юридических оговорок. Покажи результат с конкретными примерами, "
+        "отделяя свои версии. Сверь ответ с исходной задачей и всеми amendments. Для сравнения укажи конкретные "
+        "совпадения, различия и примеры с номерами сообщений. Различай выводы по выборке и утверждения других авторов. "
         "top — первые 30 по adjusted = среднее × rated/(rated+30), учитываются только оценённые "
         "реплики, без ботов. Для рейтинга поясни метод. counts — точные числа по всей выборке: n — все "
         "сообщения человека, rated — сколько подошло под критерий, positive — с оценкой выше нуля, labels — "
         "сколько раз встретилась каждая метка. На вопросы «сколько / кто больше» отвечай этими числами, "
         "а не по заметкам. Охват будет добавлен автоматически.",
         payload,
+        effort="medium",
+        max_tokens=5000,
     )
     if not answer or len(answer.encode("utf-16-le")) > 7600:
         raise ValueError("invalid final size")
@@ -758,7 +815,7 @@ async def worker(bot):
         except Exception:
             log.exception("analysis worker")
             active = False
-        await asyncio.sleep(1 if active else 10)
+        await asyncio.sleep(0.2 if active else 10)
 
 
 async def erase_user_locked(conn, cid, uid, now):
