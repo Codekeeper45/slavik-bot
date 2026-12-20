@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-15T06:24:12.906Z
+    at: 2026-12-20T06:54:02.432Z
 sources:
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
@@ -38,13 +38,11 @@ sources:
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-  - id: openwiki-source-91dfd3ab435dca4d3713e40c
-    resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
+generated: { by: "codex", at: "2026-12-20T06:54:02.432Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -125,15 +123,15 @@ flowchart TD
 ### Как разделена ответственность в дуэте
 1. **Ядро характера (`SLAVIK_DEEP_PROMPT` в `slavik_bot/persona.py#L14-L50`):**
    - Сохраняет живую, острую и некабинетную манеру (без `!`, `...`, длинных тире ` — `, скобочек `))`, канцелярита и серий извинений) в пределах бюджета `static_sys ≤ 18 500` символов.
-   - В п. 4 (`ЭПИСТЕМИЧЕСКОЕ ЯДРО`) чётко разведены **выдумка проверяемого факта** (запрещено — проверяй) и **живые догадки/выводы по контексту** (поощряются словами `походу / скорее всего / видимо / 1 из 2` и через `style_consult`, без срывов в «источник прямо не подтверждает»).
-   - Контрольные суммы `SLAVIK_DEEP_PROMPT`, `SLAVIK_SELF_CORE` и `format_style_coach_post_tool_echo` закреплены в `tests/test_peak8.py#L20-L51`, при этом пользовательские промпты персон в БД не перезаписываются.
+   - В п. 4 Славик сопоставляет версии с фактами и ищет противоречия перед ответом. Он может высказать догадку с конкретной зацепкой или спросить `style_consult`. Выбор принадлежит модели.
+   - Контрольные суммы `SLAVIK_DEEP_PROMPT`, `SLAVIK_SELF_CORE` и `format_style_coach_post_tool_echo` закреплены в `tests/test_peak8.py#L20-L56`, при этом пользовательские промпты персон в БД не перезаписываются.
 2. **Pre-Turn режиссура (`generate_style_coach_hint()` в `slavik_bot/style_coach.py`):**
    - Работает параллельно с подготовкой хода на `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`, `max_tokens=700`) в режиме `style_coach_mode="full"` (или отключается в `consult_only`).
    - Опирается на `FACT_FOCUS` и `CHAT_RHYTHM` (`style_coach.py#L62-L98`): короткий первый заход без преамбул и переименований («это не X, а Y»), смелые догадки по контексту, продолжение ролевой игры прямо из роли, и полная глубина, когда человек просит объяснить или выполнить поручение.
 3. **Советник догадок `style_consult` (`dispatch.py#L65-L120`):**
    - Роутится на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, `reasoning_effort="low"`, `max_tokens=2200`, `timeout=22s`) с автоматическим фоллбэком на `style_coach_model`.
    - Принимает `situation`, `draft` и слот `uncertainty` (что именно неясно в контексте) — помогает GPT читать между строк и строить правдоподобную гипотезу вместо ступора.
-4. **Редактура по запросу Terra.** Через `style_consult(mode="edit", draft=…, facts=…)` модель получает исходник и решение `keep` или `rewrite` с вариантом GLM Flash. Команды действий и молчания от редактора отбрасываются. При сбое остаётся исходник. При выключенной редактуре `style_post_tool_enabled=0` дополнительного обращения к Flash нет. Сравнить предложение с ответом можно в [журнале хода](./telegram-turn-lifecycle.md).
+4. **Редактура после инструментов.** Предложение коуча может вернуться основной модели для повторной формулировки. Система проверяет сохранность ответа. Для отдельного совета Terra может вызвать `style_consult` с goal, facts или draft.
 5. **Диагностика владельца `/слречь` (`slavik_bot/commands.py#L1649-L1672`):**
    - Показывает статус коуча (`включён` / `по запросу` / `выключен`), модель стиля (`style_coach_model` с учётом по-чатового override), доступность редактуры (`style_post_tool_enabled`), градус (`soft`/`balanced`/`sharp`/`spicy`) и модель советника `style_consult` (`style_consult_model`).
 
