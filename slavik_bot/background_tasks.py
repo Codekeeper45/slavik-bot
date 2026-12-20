@@ -95,6 +95,227 @@ def _tool_timeout_sec(fn: str, args: dict[str, Any]) -> float:
     return 150.0
 
 
+async def slavik_finalize_work_reply(
+    bot: Any,
+    *,
+    chat_id: int,
+    chat: Optional[dict[str, Any]] = None,
+    work_kind: str = "background_task",
+    sender_id: int = 0,
+    sender_name: str = "",
+    trigger_text: str = "",
+    task: str = "",
+    work_result: str = "",
+    thread_id: int = 0,
+    reply_to_id: Optional[int] = None,
+    already_sent_media: bool = False,
+    max_chars_hint: int = 0,
+    is_owner: bool = False,
+) -> str:
+    """Run Slavik's own finishing turn over a completed background work result.
+
+    Loads Slavik's real full persona (`build_static_system_prompt` with `QUOTE_STYLE_RULES` `[expand]`),
+    fresh recent messages from the chat (so Slavik sees what happened while the task ran), and
+    optional StyleCoach direction, then drafts the final Telegram reply on Slavik's configured chat
+    model and reasoning effort. Fails open to `work_result` on any error.
+    """
+    raw = (work_result or "").strip()
+    if not raw or bot is None or getattr(bot, "llm", None) is None:
+        return raw
+
+    from .memory import format_history_lines
+    from .persona import (
+        DEFAULT_PERSONAS,
+        SLAVIK_SELF_CORE,
+        build_static_system_prompt,
+    )
+    from .style_coach import (
+        DEFAULT_STYLE_COACH_INTENSITY,
+        DEFAULT_STYLE_COACH_MODEL,
+        format_style_coach_tail_block,
+        generate_style_coach_hint,
+    )
+
+    db = getattr(bot, "db", None)
+    settings = getattr(bot, "settings", None)
+    eff_chat = dict(chat or {})
+    if not eff_chat and db is not None and hasattr(db, "get_chat"):
+        try:
+            eff_chat = dict(await db.get_chat(int(chat_id)) or {})
+        except Exception:
+            eff_chat = {}
+
+    persona = DEFAULT_PERSONAS[0]
+    if db is not None and hasattr(db, "get_persona"):
+        try:
+            persona = await db.get_persona(eff_chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
+        except Exception:
+            persona = DEFAULT_PERSONAS[0]
+
+    stickers: list[dict[str, Any]] = []
+    if bool(eff_chat.get("allow_stickers", 1)) and db is not None and hasattr(db, "list_stickers"):
+        try:
+            stickers = await db.list_stickers(approved_only=True)
+        except Exception:
+            stickers = []
+
+    recent: list[dict[str, Any]] = []
+    if db is not None and hasattr(db, "get_recent_messages"):
+        try:
+            recent = await db.get_recent_messages(int(chat_id), limit=14, thread_id=(int(thread_id or 0) or None))
+        except Exception:
+            recent = []
+
+    summary_row: dict[str, Any] = {}
+    if db is not None and hasattr(db, "get_summary"):
+        try:
+            summary_row = await db.get_summary(int(chat_id)) or {}
+        except Exception:
+            summary_row = {}
+
+    default_mdl = str(getattr(settings, "default_chat_model", "") or "gpt-6.1-terra")
+    mdl = str(eff_chat.get("model_override") or "").strip()
+    if not mdl and db is not None and hasattr(db, "get_setting"):
+        try:
+            mdl = str(await db.get_setting("chat_model", default_mdl) or "").strip()
+        except Exception:
+            mdl = ""
+    mdl = mdl or default_mdl
+
+    default_eff = str(getattr(settings, "default_reasoning_effort", "") or "medium")
+    effort = default_eff
+    if db is not None and hasattr(db, "get_setting"):
+        try:
+            raw_eff = str(await db.get_setting("reasoning_effort", default_eff) or "").strip().lower()
+            if raw_eff in ("none", "minimal", "low", "medium", "high"):
+                effort = raw_eff
+            elif raw_eff == "auto":
+                effort = "medium"
+        except Exception:
+            pass
+    if effort not in ("none", "minimal", "low", "medium", "high"):
+        effort = "medium"
+
+    owner_id = int(getattr(settings, "owner_id", 0) or 0)
+    static_sys = build_static_system_prompt(persona=persona, chat=eff_chat, stickers=stickers)
+
+    # Optional hidden StyleCoach direction so the finishing turn keeps Slavik's live voice
+    sc_tail = ""
+    if db is not None and hasattr(db, "get_setting"):
+        try:
+            sc_on = str(await db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+            if sc_on:
+                sc_mdl = (
+                    str(eff_chat.get("style_coach_model_override") or "").strip()
+                    or str(await db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
+                    or DEFAULT_STYLE_COACH_MODEL
+                )
+                sc_int = (
+                    str(eff_chat.get("style_coach_intensity_override") or "").strip()
+                    or str(await db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
+                    or DEFAULT_STYLE_COACH_INTENSITY
+                )
+                sc_prm = str(await db.get_setting("style_coach_prompt", "") or "").strip()
+                sc_res = await generate_style_coach_hint(
+                    bot.llm,
+                    chat_id=int(chat_id),
+                    chat_title=str(eff_chat.get("title") or chat_id),
+                    sender_name=sender_name or "участник",
+                    trigger_text=f"{trigger_text or task}\n[возвращаешься с готовым результатом работы]",
+                    recent_msgs=recent,
+                    model=sc_mdl,
+                    intensity=sc_int,
+                    custom_prompt=sc_prm,
+                    allow_nsfw=bool(eff_chat.get("allow_nsfw", 0)),
+                    allow_reactions=False,
+                    is_owner=bool(is_owner or (owner_id and int(sender_id or 0) == owner_id)),
+                    owner_id=owner_id,
+                    reply_preview=raw[:500],
+                    timeout=9.0,
+                )
+                if sc_res.get("ok") and sc_res.get("hint"):
+                    sc_tail = format_style_coach_tail_block(sc_res["hint"], intensity=sc_int)
+        except Exception as sc_e:
+            log.debug("finalize_work StyleCoach skipped: %s", sc_e)
+
+    ctx_parts: list[str] = []
+    if str(persona.get("id") or "slavik") == "slavik":
+        ctx_parts.append(SLAVIK_SELF_CORE.strip())
+    if summary_row.get("rolling_summary"):
+        ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
+    if recent:
+        hist_lines = format_history_lines(recent, char_budget=5000, owner_id=owner_id)
+        if hist_lines:
+            ctx_parts.append("### ПОСЛЕДНИЕ СООБЩЕНИЯ В ЧАТЕ (пока выполнялась работа)\n" + "\n".join(hist_lines[-14:]))
+
+    size_rule = (
+        f"- Уложись до {max_chars_hint} символов (чтобы итог и футер охвата влезли одним аккуратным сообщением).\n"
+        if max_chars_hint > 0
+        else ""
+    )
+    media_rule = (
+        "- Готовый медиафайл/ролик/трек УЖЕ отправлен в чат: не дублируй его и не пиши «вот ссылка/файл», "
+        "дай только короткую живую реплику по делу (или верни ровно `SILENT`, если текст вообще лишний).\n"
+        if already_sent_media
+        else ""
+    )
+    work_label = {
+        "analysis_job": "долгий разбор истории чата",
+        "browser_agent": "проверка сайта в браузере",
+        "background_task": "выполненная фоновая работа",
+    }.get(work_kind, "выполненная работа")
+
+    user_content = (
+        ("\n\n".join(ctx_parts) + "\n\n" if ctx_parts else "")
+        + f"### ЗАВЕРШАЮЩИЙ ХОД СЛАВИКА ({work_label})\n"
+        + f"Кто просил: {sender_name or 'участник'}"
+        + (f" (ответ на #{reply_to_id})" if reply_to_id else "")
+        + "\n"
+        + (f"Исходный запрос: {(trigger_text or '').strip()[:1200]}\n" if (trigger_text or "").strip() else "")
+        + (f"Поручение: {task.strip()[:1200]}\n" if (task or "").strip() and task.strip() != (trigger_text or "").strip() else "")
+        + f"\n### ГОТОВЫЙ РЕЗУЛЬТАТ ВЫПОЛНЕННОЙ РАБОТЫ (ФАКТЫ)\n{raw[:36000]}\n\n"
+        + "### ЗАДАЧА ЗАВЕРШАЮЩЕГО ХОДА\n"
+        + "- Ты — Славик, и именно ТЫ сейчас возвращаешься в чат с готовым результатом.\n"
+        + "- Оформи финальный ответ живо, естественно и в своём стиле (можешь тонко обыграть, что творилось в чате, пока ты собирал).\n"
+        + "- Сохрани ВСЕ реальные факты, цифры, имена, кликабельные ссылки `[название](URL)` и номера `#msg_id` из результата выше — ничего не выдумывай и не выкидывай пункты.\n"
+        + "- БЕЗ роботских отписок, канцелярита и оговорок про «мне переданы не все сообщения, а заметки с пропусками» / «не склеиваю имена без доказательств» / «фоновая задача завершена» / «субагент закончил».\n"
+        + "- Если ответ длинный (ориентир — от ~700–900 символов, список от 5 пунктов, перечень участников/партий/моментов, разбор) — "
+        + "короткий заход/вывод и шутку оставь снаружи, а сам список и подробности сверни в `[expand]...[/expand]`.\n"
+        + size_rule
+        + media_rule
+        + (f"\n{sc_tail}" if sc_tail else "")
+    )
+
+    try:
+        res = await asyncio.wait_for(
+            bot.llm.chat_complete(
+                [
+                    {"role": "system", "content": static_sys},
+                    {"role": "user", "content": user_content},
+                ],
+                model=mdl,
+                tools=None,
+                temperature=float(eff_chat.get("temperature_override") or persona.get("temperature") or 0.8),
+                reasoning_effort=effort,
+                max_tokens=4096,
+                session_key=f"finalize_{work_kind}_{chat_id}",
+                allow_empty=False,
+            ),
+            timeout=90.0,
+        )
+        out = str(res.get("content") or "").strip()
+        if not out:
+            return raw
+        if re.fullmatch(r"\W*SILENT\W*", out, re.I):
+            return "" if already_sent_media else raw
+        if hasattr(bot, "_clean_final_text"):
+            out = bot._clean_final_text(out, trigger_text=trigger_text or task)
+        return out.strip() or raw
+    except Exception as exc:
+        log.warning("slavik_finalize_work_reply fallback (%s chat=%s): %s", work_kind, chat_id, exc)
+        return raw
+
+
 def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = "auto") -> str:
     from .persona import QUOTE_STYLE_RULES, SLAVIK_DEEP_PROMPT, UNTRUSTED_DATA_RULES
 
@@ -756,6 +977,34 @@ class BackgroundTaskManager:
                 txt = "По задаче упёрся в лимит времени и не успел довести до конца — если нужно, разбей на шаг поменьше или перезапусти."
             else:
                 return
+
+        # Hand the completed work result to Slavik's own finishing turn so his real persona,
+        # recent chat context, StyleCoach, and [expand] formatting produce the final message!
+        if self.bot is not None and hasattr(self.bot, "finalize_completed_work"):
+            try:
+                voiced = await self.bot.finalize_completed_work(
+                    chat_id=job.chat_id,
+                    chat=chat,
+                    work_kind="background_task",
+                    sender_id=job.sender_id,
+                    sender_name=job.sender_name,
+                    trigger_text=str(bg_ctx.trigger_text or ""),
+                    task=job.task,
+                    work_result=txt,
+                    thread_id=job.delivery_topic,
+                    reply_to_id=job.delivery_reply or None,
+                    already_sent_media=already_sent_something,
+                    is_owner=bool(bg_ctx.is_owner),
+                )
+                txt = (voiced or "").strip()
+            except Exception as exc:
+                log.debug("bg_task %s finalize_completed_work fallback: %s", job.job_id, exc)
+
+        if not txt:
+            if already_sent_something:
+                job.delivered = True
+                job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn)
+            return
 
         job.summary = txt[:500]
         if bg_ctx.sender is None or bg_ctx.client is None:

@@ -405,6 +405,12 @@ class SlavikUserbot:
             self._chat_locks[chat_id] = asyncio.Lock()
         return self._chat_locks[chat_id]
 
+    async def finalize_completed_work(self, **kwargs: Any) -> str:
+        """Slavik's own finishing turn over completed background work (analysis_job, background_task, browser_agent)."""
+        from .background_tasks import slavik_finalize_work_reply
+
+        return await slavik_finalize_work_reply(self, **kwargs)
+
     # A series: people often say one thing in several messages. Right before the main request Slavik is shown what the
     # same person wrote after the message he is answering, and his one answer (or silence) covers all of it: the turns
     # queued for those messages do not run. No waiting is added anywhere.

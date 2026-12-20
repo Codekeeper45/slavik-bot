@@ -628,11 +628,12 @@ async def reduce_notes(bot, job, spec):
         bot,
         job,
         spec,
-        "Ответь пользователю на русском живым языком Славика до 3200 символов, без управляющих тегов "
-        "(кроме сворачиваемой цитаты [expand]...[/expand] для длинных списков). Если запрос шуточный — "
-        "пиши живо и остроумно, без канцелярита и юридических оговорок. Покажи результат с конкретными примерами, "
-        "отделяя свои версии. Сверь ответ с исходной задачей и всеми amendments. Для сравнения укажи конкретные "
-        "совпадения, различия и примеры с номерами сообщений. Различай выводы по выборке и утверждения других авторов. "
+        "Собери точный отчёт на русском до 3200 символов с конкретными примерами и номерами #id. "
+        "Если отчёт длинный (ориентир — от ~700–900 символов, список от 5 пунктов или перечень участников), "
+        "короткий вывод и шутку оставь снаружи, а сам список и подробности сверни в `[expand]...[/expand]`. "
+        "Никаких других управляющих тегов (`[reply]`, `[quote]`). Если запрос шуточный — пиши живо и остроумно, "
+        "без канцелярита и юридических оговорок. Сверь ответ с исходной задачей и всеми amendments. "
+        "Для сравнения укажи конкретные совпадения, различия и примеры с номерами сообщений. "
         "top — первые 30 по adjusted = среднее × rated/(rated+30), учитываются только оценённые "
         "реплики, без ботов. Для рейтинга поясни метод. counts — точные числа по всей выборке: n — все "
         "сообщения человека, rated — сколько подошло под критерий, positive — с оценкой выше нуля, labels — "
@@ -644,6 +645,25 @@ async def reduce_notes(bot, job, spec):
     )
     if not answer or len(answer.encode("utf-16-le")) > 7600:
         raise ValueError("invalid final size")
+    if hasattr(bot, "finalize_completed_work"):
+        try:
+            voiced = await bot.finalize_completed_work(
+                chat_id=job["chat_id"],
+                work_kind="analysis_job",
+                sender_id=job["actor"],
+                sender_name=str(spec.get("username") or ""),
+                trigger_text=str(spec.get("task") or ""),
+                task=str(spec.get("instructions") or spec.get("task") or ""),
+                work_result=answer,
+                thread_id=int(spec.get("destination") or 0),
+                reply_to_id=spec.get("reply") or None,
+                max_chars_hint=3300,
+            )
+            voiced = (voiced or "").strip()
+            if voiced and len(voiced.encode("utf-16-le")) <= 7600:
+                answer = voiced
+        except Exception as exc:
+            log.warning("analysis job=%s finalize_completed_work fallback: %s", jid, exc)
     coverage = f"Разбор №{jid} · обработано {totals['processed']}"
     if spec["limit"]:
         coverage += f" из запрошенных {spec['limit']}"
@@ -687,6 +707,8 @@ async def deliver(bot, job, spec, chat):
         thread_id=topic,
         burst_enabled=False,
         max_burst=1,
+        chat_username=str(chat.get("username") or ""),
+        auto_collapse=False,
         return_receipts=True,
         allow_tg_links=bool(chat.get("allow_tg_links", 1)),
     )

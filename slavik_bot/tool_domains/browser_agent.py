@@ -614,38 +614,58 @@ class BrowserAgentManager:
             chat = await bot.db.get_chat(job.chat_id) or dict(getattr(ctx, "chat", None) or {})
             urls_txt = "\n".join(f"- {u}" for u in job.urls[:6]) if job.urls else "(нет)"
             evidence = [f"browser_agent({job.status}, {job.steps_used} шагов): {job.summary[:1600]}\nСсылки:\n{urls_txt}"]
-            # 1. Draft concise Slavik reply grounded strictly in DeepSeek's report
-            chat_mdl = chat.get("model_override") or await bot.db.get_setting("chat_model", bot.settings.default_chat_model)
+            # 1. Hand the browser agent's factual report to Slavik's own finishing turn
             raw_draft = job.summary.strip()
-            try:
-                synth = await bot.llm.chat_complete(
-                    [
-                        {
-                            "role": "system",
-                            "content": (
-                                "Ты — Славик. Ты вернулся в чат с результатом фоновой проверки сайта. "
-                                "Ответь живо, коротко и по делу в голосе Славика (без «отчёт агента», без упоминания "
-                                "субагента/браузера/тулов, без `!` и ` — `). Сохрани все точные факты, цифры и нужные ссылки `[текст](url)`."
-                            ),
-                        },
-                        {
-                            "role": "user",
-                            "content": f"Просьба от {job.sender_name}: {job.task}\n\nРезультат проверки:\n{evidence[0]}",
-                        },
-                    ],
-                    model=chat_mdl,
-                    tools=None,
-                    temperature=0.75,
-                    reasoning_effort="low",
-                    max_tokens=1600,
-                    session_key=f"browser_bg_out_{job.chat_id}",
-                    allow_empty=False,
-                )
-                txt = str(synth.get("content") or "").strip()
-                if txt:
-                    raw_draft = "" if re.fullmatch(r"\W*SILENT\W*", txt, re.I) else txt
-            except Exception as se:
-                log.debug("Browser background synthesis fallback: %s", se)
+            if hasattr(bot, "finalize_completed_work"):
+                try:
+                    voiced = await bot.finalize_completed_work(
+                        chat_id=job.chat_id,
+                        chat=chat,
+                        work_kind="browser_agent",
+                        sender_id=job.sender_id,
+                        sender_name=job.sender_name,
+                        trigger_text=job.task,
+                        task=job.task,
+                        work_result=evidence[0],
+                        thread_id=job.thread_id,
+                        reply_to_id=job.reply_to_msg_id or None,
+                        is_owner=bool(getattr(ctx, "is_owner", False)),
+                    )
+                    if voiced is not None:
+                        raw_draft = "" if re.fullmatch(r"\W*SILENT\W*", voiced, re.I) else voiced.strip()
+                except Exception as se:
+                    log.debug("Browser background finalize_completed_work fallback: %s", se)
+            else:
+                chat_mdl = chat.get("model_override") or await bot.db.get_setting("chat_model", bot.settings.default_chat_model)
+                try:
+                    synth = await bot.llm.chat_complete(
+                        [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Ты — Славик. Ты вернулся в чат с результатом фоновой проверки сайта. "
+                                    "Ответь живо, коротко и по делу в голосе Славика (без «отчёт агента», без упоминания "
+                                    "субагента/браузера/тулов, без `!` и ` — `). Сохрани все точные факты, цифры и нужные ссылки `[текст](url)`."
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": f"Просьба от {job.sender_name}: {job.task}\n\nРезультат проверки:\n{evidence[0]}",
+                            },
+                        ],
+                        model=chat_mdl,
+                        tools=None,
+                        temperature=0.75,
+                        reasoning_effort="low",
+                        max_tokens=1600,
+                        session_key=f"browser_bg_out_{job.chat_id}",
+                        allow_empty=False,
+                    )
+                    txt = str(synth.get("content") or "").strip()
+                    if txt:
+                        raw_draft = "" if re.fullmatch(r"\W*SILENT\W*", txt, re.I) else txt
+                except Exception as se:
+                    log.debug("Browser background synthesis fallback: %s", se)
 
             # Optional artifact delivery (screenshot) if requested and captured
             if job.status == "cancelled" or (hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(job.chat_id)):
@@ -678,6 +698,8 @@ class BrowserAgentManager:
                 thread_id=job.thread_id,
                 burst_enabled=bool(chat.get("max_burst_override", 0) != 1),
                 max_burst=2,
+                chat_username=str(chat.get("username") or ""),
+                auto_collapse=False,
                 return_receipts=True,
                 allow_tg_links=bool(chat.get("allow_tg_links", 1)),
             )

@@ -404,3 +404,160 @@ async def test_analysis_jobs_peer_status_and_parallel_speedup(tmp_path):
     finally:
         await db.close()
 
+
+async def test_slavik_finalize_work_reply_uses_full_persona_recent_chat_and_style_coach(tmp_path):
+    from slavik_bot.db import Database
+    from slavik_bot.persona import SLAVIK_DEEP_PROMPT
+
+    db = Database(tmp_path / "fin.sqlite")
+    await db.connect()
+    try:
+        await db.upsert_chat(-100500, "Шар", username="sharysteam18")
+        await db.set_setting("chat_model", "gpt-6.1-terra")
+        await db.set_setting("reasoning_effort", "medium")
+        await db.set_setting("style_coach_enabled", "1")
+        await db.save_message(-100500, 41221, 1, "Embro", "embro", None, "это займет еще минут 5")
+        await db.save_message(-100500, 41222, 1, "Embro", "embro", None, "как то раз он анализировал всю ночь")
+        chat = await db.get_chat(-100500)
+
+        seen_calls: list[dict] = []
+
+        async def _chat_complete(messages, **kw):
+            seen_calls.append({"messages": messages, "kw": kw})
+            if "glm" in str(kw.get("model") or ""):
+                return {"content": "Пошути про 5 минут и сверни список в цитату"}
+            return {"content": "Уложился быстрее ночи, держи грехи.\n[expand]\n• пункт 1 #10\n• пункт 2 #20\n[/expand]"}
+
+        bot = SimpleNamespace(
+            db=db,
+            llm=SimpleNamespace(chat_complete=_chat_complete),
+            settings=SimpleNamespace(owner_id=1, default_chat_model="gpt-6.1-terra", default_reasoning_effort="medium"),
+            _clean_final_text=lambda txt, trigger_text="": txt.strip(),
+        )
+        out = await bt.slavik_finalize_work_reply(
+            bot,
+            chat_id=-100500,
+            chat=chat,
+            work_kind="analysis_job",
+            sender_id=1,
+            sender_name="Embro",
+            trigger_text="перечисли все грехи чата",
+            task="грехи",
+            work_result="Сырой список: пункт 1 #10, пункт 2 #20",
+            reply_to_id=41193,
+            max_chars_hint=3300,
+            is_owner=True,
+        )
+        assert "[expand]" in out and "Уложился быстрее ночи" in out
+        # 1st call: StyleCoach (GLM), 2nd call: Slavik finishing turn (gpt-6.1-terra, medium)
+        assert len(seen_calls) == 2
+        final_call = seen_calls[-1]
+        assert final_call["kw"]["model"] == "gpt-6.1-terra"
+        assert final_call["kw"]["reasoning_effort"] == "medium"
+        sys_txt = final_call["messages"][0]["content"]
+        usr_txt = final_call["messages"][1]["content"]
+        assert sys_txt.startswith(SLAVIK_DEEP_PROMPT.strip())
+        assert "[expand]" in sys_txt
+        assert "это займет еще минут 5" in usr_txt
+        assert "Сырой список: пункт 1 #10" in usr_txt
+        assert "Пошути про 5 минут" in usr_txt
+
+        # Fail-open returns raw work_result on LLM crash
+        bot_err = SimpleNamespace(
+            db=db,
+            llm=SimpleNamespace(chat_complete=AsyncMock(side_effect=RuntimeError("boom"))),
+            settings=SimpleNamespace(owner_id=1, default_chat_model="gpt-6.1-terra", default_reasoning_effort="medium"),
+        )
+        fallback = await bt.slavik_finalize_work_reply(
+            bot_err, chat_id=-100500, chat=chat, work_result="Сырой итог"
+        )
+        assert fallback == "Сырой итог"
+    finally:
+        await db.close()
+
+
+async def test_analysis_job_and_background_task_delegate_final_turn_to_slavik(tmp_path):
+    from datetime import datetime, timezone
+    from slavik_bot import analysis_jobs as jobs
+    from slavik_bot.db import Database
+
+    db = Database(tmp_path / "aj_fin.sqlite")
+    await db.connect()
+    try:
+        await db.upsert_chat(-55, "Шар", username="sharysteam18")
+        await jobs.write(db, "UPDATE chats SET enabled=1")
+        chat = await db.get_chat(-55)
+
+        class _Client:
+            async def get_messages(self, chat_id, ids):
+                if isinstance(ids, list):
+                    return [SimpleNamespace(id=i, chat_id=chat_id, sender_id=999, reply_to_msg_id=10, reply_to=None) for i in ids]
+                return SimpleNamespace(id=ids, chat_id=chat_id, reply_to=None, sender_id=77)
+
+            async def iter_messages(self, cid, offset_id, limit):
+                for mid in range(offset_id - 1, max(0, offset_id - limit - 1), -1):
+                    yield SimpleNamespace(
+                        id=mid, chat_id=cid, date=datetime.fromtimestamp(1796000000 + mid, timezone.utc),
+                        sender_id=1, sender=SimpleNamespace(first_name="Участник"),
+                        reply_to=None, media=None, raw_text=f"Текст {mid}", reply_to_msg_id=None,
+                    )
+
+        ctx = ToolContext(
+            client=_Client(), db=db, llm=None, memory=None, quotas=None, sender=None, art=None, fish=None,
+            sandbox=None, settings=SimpleNamespace(owner_id=1, db_path=db.path),
+            chat=chat, chat_id=-55, msg_id=10, sender_id=77, sender_name="Embro",
+            trigger_text="грехи", jobs_enabled=True, is_dm=False,
+        )
+        jid = json.loads(await jobs.command(ctx, {"action": "start", "limit": 3}))["id"]
+
+        finalize_mock = AsyncMock(return_value="Собрал.\n[expand]\n• факт #9\n[/expand]")
+        send_burst_mock = AsyncMock(return_value=[{"msg_id": 500, "text": "ok", "clean_text": "ok", "reply_to": 10}])
+
+        async def _llm(messages, **kw):
+            payload = json.loads(messages[-1]["content"])["data"]
+            if isinstance(payload, dict):
+                return {"content": "Сырой отчёт аналитика #9"}
+            return {"content": jobs.dump({"rows": [[r["msg_id"], 1, "ок"] for r in payload], "note": "Заметка #9"})}
+
+        bot = SimpleNamespace(
+            db=db, client=_Client(), me=SimpleNamespace(id=999),
+            llm=SimpleNamespace(chat_complete=_llm),
+            sender=SimpleNamespace(send_burst=send_burst_mock),
+            _save_bot_message=AsyncMock(), _is_write_blocked=lambda _: False,
+            quotas=SimpleNamespace(check_and_consume=AsyncMock(return_value=SimpleNamespace(allowed=True))),
+            finalize_completed_work=finalize_mock,
+        )
+        for _ in range(10):
+            if not await jobs.tick(bot):
+                break
+        finalize_mock.assert_awaited_once()
+        assert finalize_mock.await_args.kwargs["work_kind"] == "analysis_job"
+        assert "Сырой отчёт аналитика #9" in finalize_mock.await_args.kwargs["work_result"]
+        send_burst_mock.assert_awaited_once()
+        assert "[expand]" in send_burst_mock.await_args.args[2]
+        assert send_burst_mock.await_args.kwargs["chat_username"] == "sharysteam18"
+        assert send_burst_mock.await_args.kwargs["auto_collapse"] is False
+    finally:
+        await db.close()
+
+    # Also verify BackgroundTaskManager._deliver_result calls bot.finalize_completed_work
+    bg_finalize = AsyncMock(return_value="Принёс готовое.\n[expand]\n- строка\n[/expand]")
+    bg_send = AsyncMock(return_value=[{"msg_id": 601, "text": "ok", "clean_text": "ok", "reply_to": 101}])
+    bg_bot = SimpleNamespace(
+        _is_write_blocked=lambda cid: False,
+        _save_bot_message=AsyncMock(),
+        finalize_completed_work=bg_finalize,
+    )
+    mgr = bt.BackgroundTaskManager(bg_bot)
+    bg_ctx = _make_ctx(
+        tmp_path, mgr=mgr,
+        llm=SimpleNamespace(chat_complete=AsyncMock(return_value={"content": "Сырой вывод воркера"})),
+        sender=SimpleNamespace(send_burst=bg_send),
+    )
+    r = mgr.spawn(bg_ctx, task="Сделай разбор")
+    await asyncio.wait_for(mgr._jobs[r["job_id"]]._asyncio_task, timeout=5.0)
+    bg_finalize.assert_awaited_once()
+    assert bg_finalize.await_args.kwargs["work_kind"] == "background_task"
+    assert "[expand]" in bg_send.await_args.args[2]
+
+
