@@ -217,3 +217,18 @@ async def test_collect_orders_by_score_and_includes_candidates_note(tmp_path: Pa
     assert r["results"][1]["moments"][0]["score"] == 0.6
     assert "ВСЕ реально подходящие" in (r.get("candidates_note") or "")
 
+
+async def test_query_games_includes_game_notes_for_filtered_selections(tmp_path: Path):
+    from tests.test_v30_archive_everything import _index
+
+    ctx = _ctx(tmp_path, None)
+    _index(tmp_path)
+    with sqlite3.connect(tmp_path / ag.GAMES_DB) as conn:
+        conn.execute("INSERT INTO game_notes VALUES (1, 'AAAAAAAAAAA', 295.0, 'Клод ловко подставил Гемини на дневном голосовании')")
+        conn.commit()
+    r = await ta.exec_toster_archive(ctx, {"action": "games", "speaker": "Клод", "role": "мафия", "winner": "мафия"})
+    assert r["ok"] and r["found"] == 1
+    notes = r["games"][0].get("notes") or []
+    assert len(notes) == 1 and "подставил Гемини" in notes[0]["what"] and notes[0]["link"].endswith("?t=293")
+
+

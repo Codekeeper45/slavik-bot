@@ -121,6 +121,9 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
             for r in conn.execute("SELECT * FROM game_days ORDER BY game_id, day") if tie or nominated_min else ():
                 if (r["tie"] or not tie) and r["nominated_n"] >= nominated_min:
                     days.setdefault(r["game_id"], []).append(dict(r))
+            notes_by_game: dict[int, list[dict[str, Any]]] = {}
+            for r in conn.execute("SELECT game_id, start, what FROM game_notes ORDER BY game_id, start"):
+                notes_by_game.setdefault(int(r["game_id"]), []).append(dict(r))
         except sqlite3.Error:
             return {"error": "справки по партиям ещё нет: ищи через scan или search"}
         vids = arch._videos(conn)
@@ -195,6 +198,12 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
         if g["game_id"] in days:
             item["days"] = [{"day": d["day"], "nominated": d["nominated"], "voted_out": d["voted_out"], "tie": bool(d["tie"]),
                              "link": _link(g["video_id"], d["start"] or g["start"] or 0)} for d in days[g["game_id"]]]
+        if len(sel) <= 50 and g["game_id"] in notes_by_game:
+            item["notes"] = [
+                {"at": _clock(nt["start"] or 0), "link": _link(g["video_id"], (nt["start"] or g["start"] or 0) - 2),
+                 "what": nt["what"]}
+                for nt in notes_by_game[g["game_id"]]
+            ]
         if g["check_note"]:
             item["doubt"] = g["check_note"]
         out.append(item)
