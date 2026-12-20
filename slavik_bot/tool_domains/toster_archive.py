@@ -386,7 +386,12 @@ class TosterArchive:
         rows = conn.execute(
             "SELECT video_id, title, upload_date, duration_sec, stage, fmt, roster_json, n_utterances FROM videos"
         ).fetchall()
-        return {r["video_id"]: dict(r) for r in rows}
+        vids = {r["video_id"]: dict(r) for r in rows}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_titles'").fetchone():
+            for vid, title in conn.execute("SELECT video_id,title FROM video_titles"):
+                if vid in vids and title != vids[vid]["title"]:
+                    vids[vid].setdefault("aliases", []).append(title)
+        return vids
 
     @staticmethod
     def _coverage(vids: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -415,8 +420,9 @@ class TosterArchive:
             if hi and (not d or d > hi):
                 continue
             if stems:
-                title_words = _TOKEN_RE.findall(_norm(v["title"]))
-                if not all(any(w.startswith(s) for w in title_words) for s in stems):
+                titles = [v["title"], *v.get("aliases", [])]
+                tokens = (_TOKEN_RE.findall(_norm(title)) for title in titles)
+                if not any(all(any(w.startswith(s) for w in words) for s in stems) for words in tokens):
                     continue
             out.append(vid)
         return out
@@ -785,6 +791,8 @@ class TosterArchive:
                     "duration": _clock(float(v["duration_sec"] or 0)), "in_archive": v["stage"] == "done",
                     "players": ", ".join(str(x) for x in roster[:16]), "link": _link(i, 0),
                 }
+                if v.get("aliases"):
+                    row_v["other_titles"] = v["aliases"]
                 if _gbv:
                     row_v["games_count"] = len(_gbv.get(i, []))
                 out.append(row_v)

@@ -105,3 +105,16 @@ async def test_pending_scope_does_not_mix_episodes(tmp_path):
         "C"*11: dict(title="Short", stage="detected", upload_date="20261202", words=[[1, "Кими"]])}))
     data = await ta.exec_toster_archive(ctx, dict(action="find", video="A"*11, query="Кими"))
     assert data["ok"] and not data.get("pending")
+
+
+def test_localized_title_search_keeps_old_alias_and_scoping(tmp_path):
+    arch = _arch(tmp_path / "localized.db")
+    with sqlite3.connect(arch.path) as d:
+        d.execute("CREATE TABLE video_titles(video_id,title)")
+        d.execute("INSERT INTO video_titles VALUES ('AAAAAAAAAAA','Lord of Chaos')")
+        d.execute("UPDATE videos SET title='Лорд Хаоса' WHERE video_id='AAAAAAAAAAA'")
+        d.row_factory = sqlite3.Row
+        videos = arch._videos(d)
+    for q in ("Лорд Хаоса", "Lord of Chaos", "AAAAAAAAAAA"):
+        assert arch._filter_videos(videos, q, "", "") == ["AAAAAAAAAAA"]
+    assert not arch._filter_videos(videos, "Лорд Chaos", "", "")

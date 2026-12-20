@@ -58,11 +58,11 @@
       "completedRunId": "5073841e-c091-45d0-b655-d871be5168fe"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
-      "pageVersion": "sha256:9da6f018cc18138064732ffd65f5924f3cd7ff97d27301dfa9a8b5f692e03e61",
+      "pageVersion": "sha256:8f0b591e84d0c8a504cadab621c2c149b890ae31f6f483c1e359b4141bf222cf",
       "completedBy": "codex",
-      "completedRunId": "95fcace2-f81f-4e5b-b35c-b12ea1a162c6",
-      "gitHead": "55f6d4d8ea5947e8f5ab66ebc47e83d0a7c4aaa7",
-      "sourceFingerprint": "sha256:88f448ae5f44293fa2b9af18748b8db87d790ce8b8d31ab4a354120fd90c9800"
+      "completedRunId": "555f4cc1-9fe6-4cf7-a892-ef75bccce50b",
+      "gitHead": "6b6376c70ecf8cb04c180af06b03fffa828f3a98",
+      "sourceFingerprint": "sha256:b0272b90d80cdeb5e599986406840e8f43c29ff08af690ced2145dda5e4cb20f"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
       "gitHead": "5c7f65331931b899405a77a67214172f3c57bc89",
