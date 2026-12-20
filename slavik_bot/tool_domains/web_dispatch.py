@@ -92,7 +92,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 "из разных источников (отдельно отметь подтверждённые факты и слухи/инсайды)."
             )
         c.web_searches_in_turn += 1
-        q_list = q_list[:4]
+        q_list = q_list[:6]
         plat_arg = str(args.get("platform") or "").strip().lower()
         for qs in q_list:
             c.web_search_queries_in_turn.append(qs.lower())

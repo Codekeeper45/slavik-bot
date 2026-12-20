@@ -31,8 +31,9 @@ _SESSION_ID = uuid.uuid4().hex
 _USER_AGENT = "slavik-agent/1.0"
 _KEENABLE_TITLE = "slavik-agent"
 
-_SEARCH_RING: tuple[str, ...] = ("exa", "parallel", "keenable")
+_SEARCH_RING: tuple[str, ...] = ("parallel", "keenable", "exa")
 _EXTRACT_RING: tuple[str, ...] = ("parallel", "exa", "keenable")
+_SITE_OP_RE = re.compile(r"(?:^|\s)site:([A-Za-z0-9._-]+(?:/[^\s]*)?)", re.I)
 
 _ring_lock = threading.Lock()
 _search_cursor = int(_SESSION_ID, 16) % len(_SEARCH_RING)
@@ -99,13 +100,46 @@ def _host_matches(url: str, domains: list[str]) -> bool:
     return False
 
 
+def _extract_site_constraints(query: str) -> tuple[str, list[str], list[str]]:
+    """Extract `site:host[/path]` from query into (normalized_query, domains, path_prefixes).
+
+    Prevents providers like Exa that ignore `site:` from returning unrelated domains (e.g. NCBI
+    gene pages for `FRA3A site:youtube.com/@`), and strips `/path` from `site:host/path` so
+    `parallel` / `ddgs` don't fail on path suffixes while enforcing the prefix after retrieval.
+    """
+    domains: list[str] = []
+    prefixes: list[str] = []
+
+    def _repl(m: re.Match) -> str:
+        lead = m.group(0)[: len(m.group(0)) - len(m.group(0).lstrip())]
+        tok = m.group(1).strip().rstrip(".,;:")
+        if "/" in tok:
+            host, rest = tok.split("/", 1)
+            host_c = host.lower().removeprefix("www.")
+            if host_c and host_c not in domains:
+                domains.append(host_c)
+            pref = "/" + rest.lstrip("/")
+            if pref != "/" and pref.lower() not in prefixes:
+                prefixes.append(pref.lower())
+            return f"{lead}site:{host_c}" if host_c else lead
+        host_c = tok.lower().removeprefix("www.")
+        if host_c and host_c not in domains:
+            domains.append(host_c)
+        return m.group(0)
+
+    norm_q = _SITE_OP_RE.sub(_repl, query or "").strip()
+    return norm_q, domains, prefixes
+
+
 def _filter_results_by_domains(
     rows: list[dict[str, Any]],
     include_domains: Optional[list[str]] = None,
     exclude_domains: Optional[list[str]] = None,
+    path_prefixes: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
-    inc = [str(d).strip().lower() for d in (include_domains or []) if str(d).strip()]
-    exc = [str(d).strip().lower() for d in (exclude_domains or []) if str(d).strip()]
+    inc = [str(d).strip().lower().removeprefix("www.") for d in (include_domains or []) if str(d).strip()]
+    exc = [str(d).strip().lower().removeprefix("www.") for d in (exclude_domains or []) if str(d).strip()]
+    prefs = [str(p).strip().lower() for p in (path_prefixes or []) if str(p).strip()]
     out: list[dict[str, Any]] = []
     for r in rows:
         u = str(r.get("url") or "").strip()
@@ -115,6 +149,13 @@ def _filter_results_by_domains(
             continue
         if inc and not _host_matches(u, inc):
             continue
+        if prefs:
+            try:
+                p_low = (urlparse(u).path or "").lower()
+            except Exception:
+                p_low = ""
+            if not any(p_low.startswith(pf) for pf in prefs):
+                continue
         out.append(r)
     return out
 
@@ -474,8 +515,10 @@ async def free_web_search(
 
     t0 = time.monotonic()
     n_res = max(1, min(10, int(max_results or 5)))
-    fetch_lim = min(15, n_res + (4 if (include_domains or exclude_domains) else 0))
-    scoped_q = _apply_domain_scope_to_query(q_raw, include_domains)
+    norm_q, site_domains, site_prefixes = _extract_site_constraints(q_raw)
+    eff_include = list(dict.fromkeys([*(include_domains or []), *site_domains])) or None
+    fetch_lim = min(15, n_res + (4 if (eff_include or exclude_domains or site_prefixes) else 0))
+    scoped_q = _apply_domain_scope_to_query(norm_q or q_raw, eff_include)
 
     # Start free image search concurrently if requested so total wall latency stays low
     img_task: Optional[asyncio.Task[list[dict[str, Any]]]] = None
@@ -486,6 +529,9 @@ async def free_web_search(
 
     prefer_ddgs_first = (topic == "news") or bool(time_range in ("day", "week"))
     ring_order = _next_order(_SEARCH_RING, for_extract=False)
+    if eff_include:
+        # Exa ignores `site:` operators in queries; try strict domain-aware providers first.
+        ring_order = [p for p in ring_order if p != "exa"] + ([p for p in ring_order if p == "exa"])
     providers: list[str] = (["ddgs"] + ring_order) if prefer_ddgs_first else (ring_order + ["ddgs"])
 
     errors: list[str] = []
@@ -509,13 +555,18 @@ async def free_web_search(
                     allow_nsfw=allow_nsfw,
                     timeout=min(timeout, 18.0),
                 )
-            filtered = _filter_results_by_domains(raw_rows, include_domains=include_domains, exclude_domains=exclude_domains)
+            filtered = _filter_results_by_domains(
+                raw_rows,
+                include_domains=eff_include,
+                exclude_domains=exclude_domains,
+                path_prefixes=site_prefixes or None,
+            )
             if filtered:
                 results = filtered[:n_res]
                 served_by = prov
                 break
-            # If include_domains was set and returned 0 strict matches, keep trying next provider
-            if raw_rows and not include_domains:
+            # If site:/include_domains was set and returned 0 strict matches, keep trying next provider
+            if raw_rows and not eff_include and not site_prefixes:
                 results = raw_rows[:n_res]
                 served_by = prov
                 break

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
 from ..free_web_search import free_web_extract, free_web_search
+from ..gemini_web import gemini_web_search, is_available as gemini_web_available
 from ..media_utils import album_photo_bytes
+
+_ORIG_FREE_WEB_SEARCH = free_web_search
 from ..social_media import (
     detect_social_platform,
     enrich_social_urls,
@@ -146,8 +149,17 @@ class WebSuiteMixin:
             type(self)._tavily_post is not WebSuiteMixin._tavily_post
             or "_tavily_post" in getattr(self, "__dict__", {})
         )
-        prefer_tavily = tavily_mocked or os.getenv("SLAVIK_WEB_BACKEND", "").strip().lower() == "tavily"
+        free_mocked = free_web_search is not _ORIG_FREE_WEB_SEARCH
+        env_backend = os.getenv("SLAVIK_WEB_BACKEND", "").strip().lower()
+        prefer_tavily = tavily_mocked or env_backend == "tavily"
+        use_gemini_first = (
+            (not prefer_tavily)
+            and (not free_mocked)
+            and env_backend not in ("free", "tavily")
+            and gemini_web_available(getattr(self.ctx, "settings", None))
+        )
         data: Optional[dict[str, Any]] = None
+        gemini_answer_hint = ""
         last_err: Optional[Exception] = None
         if prefer_tavily:
             try:
@@ -164,6 +176,29 @@ class WebSuiteMixin:
                         cached[1],
                         answer=f"Кэш по этому запросу, возраст {int(time.time() - cached[0])} с. " + (cached[1].get("answer") or ""),
                     )
+        if data is None and use_gemini_first:
+            try:
+                g_data = await gemini_web_search(
+                    q,
+                    settings=self.ctx.settings,
+                    topic=payload["topic"],
+                    time_range=str(payload.get("time_range") or ""),
+                    max_results=n_res,
+                    include_images=include_images,
+                    include_domains=inc_d or None,
+                    exclude_domains=exc_d or None,
+                    allow_nsfw=allow_nsfw,
+                    timeout=24.0,
+                )
+                has_strict_hits = bool(g_data.get("results"))
+                has_general_answer = bool((g_data.get("answer") or "").strip()) and not inc_d and "site:" not in q.lower()
+                if has_strict_hits or has_general_answer:
+                    data = g_data
+                else:
+                    gemini_answer_hint = str(g_data.get("answer") or "").strip()
+            except Exception as g_exc:
+                last_err = g_exc
+                log.debug("gemini_web_search fallback to free_web_search q=%r: %s", q[:80], g_exc)
         if data is None:
             try:
                 data = await free_web_search(
@@ -177,6 +212,8 @@ class WebSuiteMixin:
                     allow_nsfw=allow_nsfw,
                     timeout=22.0,
                 )
+                if gemini_answer_hint and not data.get("answer"):
+                    data = dict(data, answer=gemini_answer_hint)
             except Exception as exc:
                 last_err = exc
                 # Optional fallback to Tavily if key is configured and not in cooldown
@@ -185,6 +222,8 @@ class WebSuiteMixin:
                         data = await self._tavily_post("search", payload, timeout=30.0)
                     except Exception as t_exc:
                         last_err = t_exc
+                if data is None and gemini_answer_hint:
+                    data = {"query": q, "answer": gemini_answer_hint, "results": [], "images": [], "backend": "gemini_google_search"}
         if data is None:
             cached = self._recent_searches.get(key)
             if not cached or time.time() - cached[0] > 3600:

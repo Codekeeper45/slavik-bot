@@ -497,7 +497,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_video",
-            "description": "КОГДА: посмотреть видео/кружок/GIF/ссылку (YouTube/TikTok/X/IG) в динамике + услышать речь (Muse Ember + STT) из чата, сейфа, URL или `/workspace`.",
+            "description": "КОГДА: посмотреть видео/кружок/GIF/YouTube (нативно по URL через Gemini + Muse Ember/STT для чата, сейфа, `/workspace`).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -744,7 +744,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: сначала проверь факты по источникам. Гипотезы только для пробелов после проверки. До 4 queries, соцсети по platform. Курсы/погода → live_quote.",
+            "description": "КОГДА: проверь факты через Google (Gemini Search). До 6 queries, соцсети по platform. Если нет ссылки — проверь прямой URL через fetch_url/browser. Курсы → live_quote.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -300,9 +300,29 @@ async def digest_link(
     allow_nsfw: bool = False,
 ) -> str:
     """Fetch YouTube/TikTok/X/Instagram/GitHub/PDF/Article and generate 5 crisp bullet points + verdict.
-    For subtitle-less YouTube Shorts / TikTok / Instagram Reels / X videos, falls back to native video
-    understanding (`meta/muse-ember-1.1:free` + parallel audio STT); for scanned PDFs without a text layer,
-    falls back to native PDF file analysis via Meta Muse Ember."""
+    For YouTube URLs, watches the video natively by URL via Gemini (`fileData.fileUri` — full audio+visual,
+    works even without subtitles, zero download), with fallback to transcripts + Muse Ember; for scanned
+    PDFs without a text layer, falls back to native PDF file analysis via Meta Muse Ember."""
+    yt_id = extract_youtube_id(url or "")
+    if yt_id:
+        from .gemini_web import gemini_watch_youtube, is_available as gemini_yt_available
+
+        llm_settings = getattr(llm, "settings", None)
+        if gemini_yt_available(llm_settings):
+            try:
+                focus_q = (
+                    f"Сделай сжатый, живой и предельно фактический разбор видео на русском: "
+                    f"5 чётких тезисов (главная суть, визуал, ключевые эпизоды с таймкодами) и короткий честный вердикт в 1 предложении."
+                    + (f" Особый фокус: {focus.strip()}" if (focus or "").strip() else "")
+                )
+                gw = await gemini_watch_youtube(url, settings=llm_settings, question=focus_q, timeout=65.0)
+                if gw.get("ok") and gw.get("text"):
+                    win_s = f" | окно: {gw['window']}" if gw.get("window") else ""
+                    meta_line = f"Канал: {gw.get('author') or '?'} | Нативный просмотр ({gw.get('engine')}){win_s}"
+                    return f"[YOUTUBE] {gw.get('title') or f'YouTube {yt_id}'}\n{meta_line}\n\n{gw['text']}"
+            except Exception as ge:
+                log.debug("link_digest native Gemini YouTube fallback for %s: %s", yt_id, ge)
+
     info = await fetch_link_content(url, tavily_api_key=tavily_api_key)
     body = (info.get("text") or "").strip()
     kind = str(info.get("kind") or "")

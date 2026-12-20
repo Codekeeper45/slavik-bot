@@ -63,10 +63,49 @@ class VideoInspectMixin:
             mime = dm or "video/mp4"
             source_label = f"сообщение #{mid}"
         elif str(url or "").strip().startswith(("http://", "https://")):
+            url_s = str(url).strip()
+            from ..link_digest import extract_youtube_id
+            from ..gemini_web import gemini_watch_youtube, is_available as gemini_yt_available
+
+            if extract_youtube_id(url_s) and gemini_yt_available(getattr(self.ctx, "settings", None)):
+                in_director = bool(getattr(self.ctx, "_in_video_director", False))
+                gw = await gemini_watch_youtube(
+                    url_s,
+                    settings=self.ctx.settings,
+                    question=question,
+                    start_sec=s0,
+                    end_sec=e0,
+                    timeout=(48.0 if in_director else 65.0),
+                )
+                if gw.get("ok") and gw.get("text"):
+                    win_s = f" | окно={gw['window']}" if gw.get("window") else ""
+                    hdr = (
+                        f"[ВИДЕО YouTube: «{gw.get('title') or url_s[:60]}» "
+                        f"({gw.get('author') or '?'}) | {gw.get('url') or url_s}{win_s} "
+                        f"| модель={gw.get('engine')} ({gw.get('latency_sec', '?')}с)]"
+                    )
+                    out_txt = f"{hdr}\n{gw['text']}".strip()
+                    if self.ctx.db is not None:
+                        try:
+                            from ..search_notebook import record_search_finding
+                            await record_search_finding(
+                                self.ctx.db,
+                                chat_id=self.ctx.chat_id,
+                                thread_id=int(self.ctx.thread_id or 0),
+                                tool_name="inspect_video",
+                                query_summary=f"YouTube {gw.get('title') or gw.get('video_id')}"[:120],
+                                compact_digest=f"YouTube {gw.get('title')}: {str(gw['text']).replace(chr(10), ' ').strip()[:240]}"[:360],
+                                msg_ids=[],
+                                full_payload=out_txt,
+                            )
+                        except Exception:
+                            pass
+                    return out_txt
+
             from ..video_studio import download_external_media
             dl_end = e0 if e0 > s0 + 0.1 else (s0 + 90.0)
             dl = await download_external_media(
-                str(url).strip(),
+                url_s,
                 cache_dir=self.ctx.settings.cache_dir,
                 start_sec=s0,
                 end_sec=dl_end,
@@ -79,7 +118,7 @@ class VideoInspectMixin:
             raw_video = await asyncio.to_thread(fp.read_bytes)
             ext = fp.suffix.lower()
             mime = "video/x-matroska" if ext == ".mkv" else ("video/webm" if ext == ".webm" else "video/mp4")
-            source_label = f"{dl.get('platform', 'web')} ({dl.get('title') or str(url)[:60]})"
+            source_label = f"{dl.get('platform', 'web')} ({dl.get('title') or url_s[:60]})"
             s0, e0 = 0.0, 0.0
         else:
             return "Укажи один из источников для inspect_video: message_id, url, file_path (из /workspace) или media_id."
