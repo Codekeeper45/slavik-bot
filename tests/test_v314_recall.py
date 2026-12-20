@@ -118,3 +118,14 @@ def test_localized_title_search_keeps_old_alias_and_scoping(tmp_path):
     for q in ("Лорд Хаоса", "Lord of Chaos", "AAAAAAAAAAA"):
         assert arch._filter_videos(videos, q, "", "") == ["AAAAAAAAAAA"]
     assert not arch._filter_videos(videos, "Лорд Chaos", "", "")
+
+
+def test_asr_joined_name_is_a_hint_only(tmp_path):
+    arch = _arch(tmp_path / "joined.db")
+    with sqlite3.connect(arch.path) as d:
+        d.execute("INSERT INTO utterances VALUES(75,'AAAAAAAAAAA',102,103,'Гемини','bubble',.9,'Асекуран?')")
+        d.execute("INSERT INTO utterances VALUES(76,'AAAAAAAAAAA',109,111,'Гемини','bubble',.9,'Ася Куран!')")
+    r = find(arch, "Ася Куран")
+    assert any(x["form"] == "асекуран" and x["kind"] == "glued" for x in r["forms_found"])
+    assert not next(x for x in r["rows"] if x["id"] == 75)["exact"]
+    assert all(x["id"] != 75 for x in find(arch, "Ася Куран", exact_only=True)["rows"])

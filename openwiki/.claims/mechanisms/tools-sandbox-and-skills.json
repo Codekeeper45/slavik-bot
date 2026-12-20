@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:8f0b591e84d0c8a504cadab621c2c149b890ae31f6f483c1e359b4141bf222cf",
+  "pageVersion": "sha256:f052f1fa8f51c6972c897a18f34201e1cf5f6fd6dfb143895aaced52e3002f89",
   "claims": [
     {
       "id": "claim_5d523a9e3d644c95b92ef15c3b2824e2",
@@ -437,8 +437,8 @@
       "statement": "Поиск различает точные вхождения и варианты. Сканирование возобновляется по видео. Статистика ролей сохраняет число участий до фильтра.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L329-L355",
-          "version": "repo-lines-v1:sha256:c731367b3986e671eaf337657d0c2b1acf1cb247189f48c75029be22853d0f4d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwYjJlOTcwNDJlM2JhNmYxZDhhNzEyZmUyY2IxYTkwYmY1ZjRmZWU3NjQ2NDAwOTNiM2UzMTYyNzBmOGNjNDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjliODBiOGQ0ODdmYzBmNmMyYWNmOGUwNzhjOGIzZjI1N2QwMWMyOGNiMTAwYjEyMjNhMmYzZGQ4N2IyNjBkMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJhMjExYWY3NjlhYmQwZDNjZDNmNmQxMzYyYWZkMWVjODg3YTBkMmM2YmQzMzkyZTYxZTFjZTQzZjViZDdkMGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE1N2Q1ZTBhODM3YzFiNTkwN2Q0MWNmY2JhNjM2NjMzMjk5OWQ5N2NiYjI2Y2U2NzM0Y2U1ODQ1ODlhNTk4M2IifQ"
+          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L342-L369",
+          "version": "repo-lines-v1:sha256:59f41d9b3f7a626ba47f6902801682d447034874242cb3b82aebca213b6cb979:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwYjJlOTcwNDJlM2JhNmYxZDhhNzEyZmUyY2IxYTkwYmY1ZjRmZWU3NjQ2NDAwOTNiM2UzMTYyNzBmOGNjNDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjliODBiOGQ0ODdmYzBmNmMyYWNmOGUwNzhjOGIzZjI1N2QwMWMyOGNiMTAwYjEyMjNhMmYzZGQ4N2IyNjBkMjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJhMjExYWY3NjlhYmQwZDNjZDNmNmQxMzYyYWZkMWVjODg3YTBkMmM2YmQzMzkyZTYxZTFjZTQzZjViZDdkMGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE1N2Q1ZTBhODM3YzFiNTkwN2Q0MWNmY2JhNjM2NjMzMjk5OWQ5N2NiYjI2Y2U2NzM0Y2U1ODQ1ODlhNTk4M2IifQ"
         },
         {
           "resource": "repo://slavik_bot/tool_domains/archive_games.py#L132-L154",
@@ -455,12 +455,12 @@
       "statement": "В schema частоты публикуются при наличии таблицы. У совпадений фразы на стыке строк видны номера участвующих строк.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L259-L279",
+          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L267-L287",
           "version": "repo-lines-v1:sha256:be9f94026cbb4ce9e7b7a70c8cb162b5c351d968365f8215665b75b443a85235:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkOGE5ZTljMzI1MjgyMGM2NWE4MTY1MjBiOGRiNDkzMjI4MDg0OWVjOGM3ZDJlYjYyNzJhZmRmZWJlMDU5YzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4ZmM1NTEyYTUyZTY2YjgyMjAwMmIyNTNjNjYyNGNjYjJmNzFjNDFiNzllNjM5ZGI1ZjhlNzJiOTQ0NzBmZTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM0MzlhNTY4MDQzMzAwYmIwYTQ0NmIwYjkzNjkyYjhhZTcxZGNmZWI4ZjY4ZmMwNjcwMDhlMDczY2Q2Yzc4ZjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRkMTBmYzFmNjIyODM4MmE3NGJjN2Q1N2ZhODIzMTljY2RlOTcyZGQwNDU2Nzg2YjdiMGQyYTY3NTA1ZWQyM2EifQ"
         },
         {
-          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L332-L338",
-          "version": "repo-lines-v1:sha256:2c19be8833cf2b78d0b8b12331bb60ef37c46d33058dd9c1c56be0df6d870def:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzcyZmI3ZTk2ZDMwODM0ZWI0YTUyZmQ0NzYxYjE2YmJmM2IzM2M5N2FmZmQ4MjRjMDAxODY5ZWQ0NmRhY2UwZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZWY2MDc4MjhkNDFkNTliOGMzZjRiZmY5ZDRlZDJkNGQ4NjIzNGU4ZmY4YTgzZTk5NDg4ZjIyOGM1ZDMzMzNlYSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzAwNzQwNTVmMGY5ZWY1ZDlkMDU2ZmFlZjk1Njg1MGFlOTk0M2NiNmZjYjk0NjhiYTI2OTUyMzI2MzU3YmJjOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzUyMWYzM2I0MTJmNzJhMmZlMDQ4MDczZWFjMDdlNjUyNWRkNzliMGEwNWUzOGExMDBkOTg4NDEyOTA3NjJjYSJ9"
+          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L345-L351",
+          "version": "repo-lines-v1:sha256:2c19be8833cf2b78d0b8b12331bb60ef37c46d33058dd9c1c56be0df6d870def:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzcyZmI3ZTk2ZDMwODM0ZWI0YTUyZmQ0NzYxYjE2YmJmM2IzM2M5N2FmZmQ4MjRjMDAxODY5ZWQ0NmRhY2UwZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZWY2MDc4MjhkNDFkNTliOGMzZjRiZmY5ZDRlZDJkNGQ4NjIzNGU4ZmY4YTgzZTk5NDg4ZjIyOGM1ZDMzMzNlYSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzAwNzQwNTVmMGY5ZWY1ZDlkMDU2ZmFlZjk1Njg1MGFlOTk0M2NiNmZjYjk0NjhiYTI2OTUyMzI2MzU3YmJjOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjBlZWFjY2U3NDM5MjFmZGViNDQ1NDc3NjVjN2RmNGQyOTA1OWExMTNmYjkzNmRiMGUwNGJhY2VkODIyMWY1ZCJ9"
         },
         {
           "resource": "repo://slavik_bot/tool_domains/toster_archive.py#L1239-L1249",
@@ -485,10 +485,28 @@
           "version": "repo-lines-v1:sha256:1caeebf4e90687776f3ccca817da99cf984c76f79246dbdcd884d7001e89b234:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYzNlZDRjNTc4MmNiMzljMDlhZmNjZDliODAxYzIwNjkyNGNkZjBkZjk5MTQxOGIxM2ZkMTA4ZDJhNjExYmUxZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTliNDA2MTI3ZmVjNGFkMGNiY2QxYzE3OGRmNzJjN2RiNDdiZGM1MGU1ZTdjY2RkZTc3OTEwZDUwZWM3ZWYxNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNjRmMDEyMDBkMTlmZDE3M2JkNDJiNDcwOWM0M2UxYTBlM2FjMzI1OGU0MjU5ZWMwZDdkMTczMjdlNDMzMDBmOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzUyYzgxY2QzNmU5MWI3YmMxMzdlN2M0MmU4NmQxNjA2MTZjM2ZmNjM2YmY0ZTU4OGI5MGIzMGQ1MjQ0ZDc4MiJ9"
         }
       ]
+    },
+    {
+      "id": "claim_c04b559b25da47449ee42c8d3d0d1252",
+      "statement": "Для фраз в find склейки слов из субтитров показаны как варианты. Поиск только точных совпадений исключает такие подсказки.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L233-L241",
+          "version": "repo-lines-v1:sha256:36ce16892f15986a1d3c8be807468578d48139134fe9940b620404bc7e45bc66:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZmU1M2VkMTJkZjk4YWIwNDc4NzZlOTE0OTlkYzc1MTZjNjE3NTc1M2NkOWJkYTE4YzhjOGI0ODNiMjcwZDc4NCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMjRhODAwY2E4NmRhMjQzMmRkYWZkZjY5YzFiZTcyMjJjMjEzMzM1YjgxNzVjYTI3NmQ3NmQ5MDdjN2JiMTM5MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzI2N2Q1ZGZhMjJjYzllOTAyNGIyYmI3MzhiMTBmZDM0YjA0NGY1MzJjN2I3Yjc0ZGEwMzEzMTRlOTgzMjUxMCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNGJlNTY4YTdkOGU5MTU5MzgwYjQ1MjQ0YWI3MzM3YTg0MmU4YWYxYjFlZTliNTdlNGI5ZjJmYWU4NmRmZWMxNSJ9"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L300-L314",
+          "version": "repo-lines-v1:sha256:c8d6920d9329d214984466d532f475711e803b173e7118fbca41929b69014c7e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY1ZDVlZTI0M2FmZTVkMTQyNGI3YWM5NmFjZjNlMGZkYzI4NGQ0OTMyMWI5NzE1OTljMDY5ZjUzMGY3MmJlNGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg2ZjNmMTg0NmIzZjA2ODc1ZjEwZDhlNzViOWQ5NjVlOGMyYWVmNDc1ZTQyYjBiZmYzZWY5ZTRmYjYyNWYzMTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk1ZTQ0YjEyMTFhNmRhMzcyMWE3MjE3N2Y2MTA3ODQ4ZWY3ZGYwM2VlOTJjMDJmMDViNTkxNTRiODgwOTFhZjUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkzM2MzMWFlN2QyMmI5OGY2ZjE0OWFmYWQ5OWNkMWI5NzlmNzQ2ZDMyNDhjNThiNjU5YmQ5Y2Q2YTQ3ODgyNTIifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/tool_domains/archive_find.py#L351-L358",
+          "version": "repo-lines-v1:sha256:497c0580a29f2034e16ccd852ac133cf50c5f0d3435eec9d53ca1651349f450d:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZWY2MDc4MjhkNDFkNTliOGMzZjRiZmY5ZDRlZDJkNGQ4NjIzNGU4ZmY4YTgzZTk5NDg4ZjIyOGM1ZDMzMzNlYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDgzYzdhYjNiOWYyYjRlNjc5NWQxZTY4NjE0YzIwYWNmZGFhNDcyNzM0MGZhZjZkOGFmMjk1N2QwYjZmYWFmZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMmFjMzFiN2RlY2UxZjgyNDE2ZTE2MDJkMmUwMDFjN2M4NmZiZWIwZWQwZWY4Y2VhNTUyYTMyOWVkOTY4NTQ3MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiM2FhNWY1MmI2ZmY4MTYwMmFhNDJhNmJiNGE3NmM4N2U5YTE5YzcyMjgzOWM3MjM2YzE0NGI0ZWQ3MWE3YjcyNCJ9"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-20T06:09:58.924Z"
+    "at": "2026-12-20T06:13:25.969Z"
   }
 }

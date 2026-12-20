@@ -230,6 +230,14 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             vs = [v for v in vs if v["count"] > 0] or [{"form": t, "kind": "exact", "count": 0}]
             variants[t] = vs
             groups.append({v["form"] for v in vs})
+        # A single ASR token can span several words, e.g. «Асекуран».
+        # Report it as a separate candidate. It never contributes to exact counts.
+        joined_forms = set()
+        joined_query = "".join(q_toks)
+        if not exact_only and len(groups) > 1 and 6 <= len(joined_query) <= 42:
+            joined_forms = {v["form"] for v in voc.variants(joined_query)
+                            if len(v["form"]) >= 5 and abs(len(v["form"]) - len(joined_query)) <= 1
+                            and v["form"] not in q_toks}
         # FTS5 does not fold ё into е (unlike _Vocab which folds ё->е): expand each form with its е/ё variants
         from .toster_archive import TosterArchive as _TA
 
@@ -296,6 +304,10 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
                     if len(run)==len(groups):
                         pos.extend(run)
                         occ += 1
+                if joined_forms:
+                    glued = [i for i, t in enumerate(toks) if t in joined_forms and i not in pos]
+                    pos.extend(glued)
+                    occ += len(glued)
                 if not pos and not exact_only and len(groups)>=3:
                     pos, partial = _match_positions(toks, groups)
                     occ = int(bool(pos))
@@ -317,7 +329,8 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
         out_rows = []
         for h in shown:
             r = h["r"]
-            t_word = _word_time(conn, r, h["forms"] if len(groups)==1 else list(groups[0]))
+            forms = h["forms"] if len(groups) == 1 else list(groups[0] | joined_forms.intersection(h["forms"]))
+            t_word = _word_time(conn, r, forms)
             if t_word is None:
                 t_word = float(r["start"])
             text = str(r["text"] or "")
@@ -337,6 +350,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
                 "said_as": h["forms"], **({"partial": True} if h["partial"] else {}), "text": snippet,
             })
         kinds = {v["form"]: v["kind"] for vs in variants.values() for v in vs}
+        kinds.update({f: "glued" for f in joined_forms if f not in kinds})
         res: dict[str, Any] = {
             "coverage": {**arch._coverage(vids), "videos_searched": len(allowed), "source": "автосубтитры"},
             "exact_occurrences": sum(h["exact"] for h in hits),
