@@ -1,0 +1,83 @@
+import json
+import sqlite3
+
+from slavik_bot.db import _serialize_steps_json
+from slavik_bot.prompt_assembler import assemble_chat_messages
+from slavik_bot.tool_domains import archive_scan, toster_archive as ta
+from slavik_bot.tool_domains.archive_find import find
+from tests.test_v119_archive_find import _arch
+from tests.test_v30_archive_everything import _ctx, _index, _LLM
+
+
+def test_phrase_literal_repeats_cross_lines_and_speakers(tmp_path):
+    arch = _arch(tmp_path/"test.db")
+    d = sqlite3.connect(arch.path)
+    for i, who, text in [(11,"Кими","сон тут сон тут сон"),(12,"Кими","тут сон"),(13,"Инимег","тут")]:
+        d.execute("INSERT INTO utterances VALUES(?,?,?,?,?,?,?,?)",(i,"AAAAAAAAAAA",i+100,i+101,who,"bubble",.9,text))
+    d.commit()
+    d.close()
+    res = find(arch,"сон тут",exact_only=True,show=1)
+    assert res["exact_occurrences"]==3 and res["next_offset"]==1
+    assert find(arch,"сон тут",exact_only=True,offset=1)["rows"][0]["across_lines"]
+    assert find(arch,"Китай Китай",exact_only=True)["total_lines"]==0
+
+
+async def test_related_without_network_and_two_groups(tmp_path):
+    ctx = _ctx(tmp_path,None)
+    data = await ta.exec_toster_archive(ctx,dict(action="related",video="https://youtube.com/shorts/AAAAAAAAAAA",t=10))
+    assert data["ok"] and data["scanned"]>=2 and data["results"]
+    ctx.chat_id = -1003931608844
+    assert not (await ta.exec_toster_archive(ctx,dict(action="schema")))["ok"]
+
+
+async def test_denominator_is_prior_to_role_filter(tmp_path):
+    ctx = _ctx(tmp_path,None)
+    _index(tmp_path)
+    r = await ta.exec_toster_archive(ctx,dict(action="games",speaker="Кими",role="шериф"))
+    assert r["found"]==0 and r["role_table"][0]["played"]==1
+    assert r["role_table"][0]["black_pct_range"]==[100,100]
+
+
+def test_scan_has_no_lost_tail():
+    row = dict(video_id="v",speaker="Инимег",kind="прямо",fact="да")
+    data = dict(games={},task="слова",videos={"v":dict(title="test",date="20261201")},coverage={},
+                hits=[dict(row,t=i,quote=str(i)) for i in range(105)])
+    off = 0
+    hits = []
+    while True:
+        page = archive_scan.page(data,off)
+        hits += [h["quote"] for b in page["results"] for h in b["hits"]]
+        off = page.get("next_offset")
+        if off is None:
+            break
+    assert hits == list(map(str,range(105)))
+
+
+async def test_partial_judge_reports_real_count(tmp_path):
+    class Some(_LLM):
+        async def decision_evaluate(self, state, questions, **kwargs):
+            if getattr(self,"called",False):
+                return {"answers":{}}
+            self.called=True
+            return {"answers":{"d0":{"noul":0.95}}}
+    r = await ta.exec_toster_archive(_ctx(tmp_path,Some()),{"action":"search","query":"эль"})
+    assert r["checked"]["judged"]==1 < r["checked"]["candidates"]
+
+
+def test_cut_window_and_replay():
+    msgs = [dict(msg_id=i,ts=i+1,sender_id=33,text="ы"*1500+" финал") for i in range(1,22)]
+    r = assemble_chat_messages(static_sys="test",dyn_ctx="",recent_msgs=msgs,sender_name="a",msg_id=21,
+        trigger_text=msgs[-1]["text"],window_meta={"window_count":21,"first_msg_id":1,"last_msg_id":21})
+    content = r.messages[-1]["content"]
+    assert "Фактически" in content and "все 21" not in content and "финал" in content
+    x=dict(tool="toster_archive",args_obj={"sql":"select 42"},args="{}",out="x"*3000)
+    assert all(i["args_obj"]==x["args_obj"] for i in json.loads(_serialize_steps_json([x]*30)))
+
+async def test_unassigned_short_separate_from_speaker_evidence(tmp_path):
+    ctx=_ctx(tmp_path,None)
+    (tmp_path/"pending.json").write_text(json.dumps({
+        "C"*11:dict(title="Short",stage="detected",upload_date="20261202",words=[[1,"Кими"],[2,"дон"]]),
+        "A"*11:dict(title="duplicate",stage="detected",upload_date="20261202",words=[[1,"Кими"]])}))
+    data=await ta.exec_toster_archive(ctx,dict(action="pending",query="Кими"))
+    assert len(data["catalog"])==data["matches"]==1
+    assert "speaker" not in data["rows"][0] and data["rows"][0]["video"]=="C"*11

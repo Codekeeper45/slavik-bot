@@ -19,7 +19,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-15T06:24:12.906Z
+    at: 2026-12-20T05:32:39.737Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -63,8 +63,14 @@ sources:
     resource: repo://slavik_bot/tool_domains/analytics.py
   - id: openwiki-source-25bffe99442b7ee89d637565
     resource: repo://slavik_bot/tool_domains/archive_find.py
+  - id: openwiki-source-28113640c0eaab9d2758cb47
+    resource: repo://slavik_bot/tool_domains/archive_games.py
   - id: openwiki-source-89318d78ddc685cc8a521d01
     resource: repo://slavik_bot/tool_domains/archive_mashup.py
+  - id: openwiki-source-a15d7d8782d58b9fed38dba0
+    resource: repo://slavik_bot/tool_domains/archive_pending.py
+  - id: openwiki-source-fa3ca4fafceac0daf184c75a
+    resource: repo://slavik_bot/tool_domains/archive_scan.py
   - id: openwiki-source-5fa9b8c44980ea511d4da98f
     resource: repo://slavik_bot/tool_domains/browser_agent.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
@@ -105,7 +111,7 @@ sources:
     resource: repo://tests/test_duet_glm_art_browser_agent.py
   - id: openwiki-source-7158a33e244f76e08b2906b5
     resource: repo://tests/test_free_web_search.py
-generated: { by: "codex", at: "2026-12-15T06:24:12.906Z" }
+generated: { by: "codex", at: "2026-12-20T05:32:39.737Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -237,7 +243,7 @@ flowchart LR
 1. **`chat_info` (`tool_domains/chat_info.py#L42-L498`):** `info` / `members` / `admins` / `user` / `my_chats` с приватным барьером по ЛС (открыты только для Embro) и SQLite-fallback при `ChatAdminRequiredError`.
 2. **`read_skill`, `inspect_attachment`, `chat_sql`, `live_quote`, `telegram_poll` (`primitives.py`):** хостовые примитивы без Docker; в `chat_sql` поддерживается Unicode `REGEXP` и лимит `2000` строк для RPC песочницы.
 3. **Социальный поиск (`social_media.py`, `web_suite.py`, `web_dispatch.py`):** `web_search(platform="x"|"instagram"|"tiktok"|"youtube"|"reddit"|"github")` и `web_image_search(source=...)` с авто-обогащением постов и лимитом до 10 веб-поисков за ход.
-4. **Чат-скоуп `toster_archive` (`tool_domains/toster_archive.py`):** подключается в `Тостер Скрипт` (`-1002567687026`), `Светомафия` (`-1001953788663`), `Гетерошиппы нейромафии` (`-1003931608844`), ЛС с Embro и чатах из DB-настройки `toster_archive_chats`. Поддерживает `search`, `read`, `videos`, `schema`, read-only `sql` (SQLite authorizer + Unicode `lower`/`upper`/`LIKE`) и пословный `words`, возвращая `video_id`, `start_sec`, `end_sec`, `attribution_basis` и `attribution_confidence`.
+4. **Архив шоу** доступен в Тостерчате и Светомафии. См. раздел «Охват архива шоу» ниже.
 5. **Батч-инструменты, `memory_agency` и чат-игры (`chat_game`):** 8 батч-инструментов (вкл. `chat_inspect_image`/`web_inspect_image` до 6 фото), строгий граф `artifact_history`, честный охват `get_chat_digest` и 6 режимов `chat_game` (см. [Чат-игры, ведущий и движок «Башня»](./chat-games-and-clocktower.md)).
 
 ---
@@ -272,3 +278,23 @@ flowchart LR
 - [Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа](./visual-refs-art-and-safety.md)
 - [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)
 - [Веб-панель управления и REST API](../reference/web-panel-and-api.md)
+
+## Охват архива шоу
+
+Славик читает готовые записи. Обработку кадров и пополнение ведут ноутбуки. Поиск ограничен Тостерчатом и Светомафией, в том числе для вызовов из песочницы. SQL работает на чтение. При запросе доли ролей `games.role_table` показывает участия до фильтра по роли, пустые роли и диапазон доли чёрных ролей. Отметки сомнительных игр учитываются отдельно.
+
+```mermaid
+flowchart LR
+    C[Канал] --> P[Субтитры без подписей]
+    P --> A[Визуальная разметка и векторы]
+    P --> Q[pending]
+    A --> R[Архив только для чтения]
+    R --> S[find и related]
+    R --> V[scan по видео]
+    V --> H[Проверка цитат и продолжение]
+    H --> T[Модель диалога]
+    S --> T
+    Q --> T
+```
+
+В `find` точное число вхождений отделено от наводок словаря. `related` ищет по сохранённому вектору фрагмента с заданным таймкодом. `scan` хранит прогресс по выпускам, проверяет цитаты по строкам и возвращает продолжение для длинной выдачи. Охват чтения не измеряет качество выводов модели. Результат инструмента поступает в [ход Telegram](./telegram-turn-lifecycle.md).

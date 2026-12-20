@@ -4063,7 +4063,7 @@ class SlavikUserbot:
         # Hydrate out-of-window reply targets in chronological order across the whole window so KV prefix stays stable
         recent_id_set = {int(m["msg_id"]) for m in recent if m.get("msg_id")}
         missing_rids: list[int] = []
-        for m_r in recent:
+        for m_r in reversed(recent):
             rid_m = int(m_r.get("reply_to_msg_id") or 0)
             if rid_m > 0 and rid_m not in recent_id_set and rid_m not in missing_rids:
                 missing_rids.append(rid_m)
@@ -4537,6 +4537,15 @@ class SlavikUserbot:
                 coach_trigger += "\nТекущие задания автора (данные): " + pending
                 skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
             initial_row = await self.db.get_message_by_id(chat_id, msg_id)
+            if initial_row and initial_row.get("media_type"):
+                from .context_threads import previous_media_request
+                try:
+                    previous = await asyncio.wait_for(previous_media_request(
+                        self.db, chat_id, sender_id, thread_id, initial_row), timeout=1.0)
+                    if previous:
+                        skill_block += "\n\n" + previous
+                except Exception as exc:
+                    log.debug("Prior media agreements skipped: %s", type(exc).__name__)
             prior = await self._series_followups(chat_id, sender_id, msg_id, thread_id)
             if prior:
                 before_coach = self._series_note(prior, sender_name)

@@ -141,6 +141,8 @@ def assemble_chat_messages(
         else []
     )
 
+    shortened: set[int] = set()
+
     def _fmt_one_user_msg(m: dict[str, Any]) -> str:
         dt = datetime.fromtimestamp(m["ts"], TZ_LOCAL).strftime("%d.%m %H:%M")
         sid_m = int(m.get("sender_id") or 0)
@@ -187,8 +189,9 @@ def assemble_chat_messages(
         elif mtype:
             media_part = f" [{mtype}]"
         txt = (m.get("text") or "").replace("\n", " ").strip()
-        if is_pure_win and len(txt) > 1200:
-            txt = txt[:1190] + "…"
+        if is_pure_win and len(txt)>1200 and m.get("msg_id") != msg_id:
+            shortened.add(int(m.get("msg_id") or 0))
+            txt = txt[:780] + " … " + txt[-410:]
         btn_part = ""
         if m.get("buttons_json"):
             from .bot_buttons import format_buttons_tag
@@ -207,8 +210,9 @@ def assemble_chat_messages(
 
     def _fmt_one_bot_body(m: dict[str, Any]) -> str:
         txt = (m.get("text") or "").strip()
-        if is_pure_win and len(txt) > 1200:
-            txt = txt[:1190] + "…"
+        if is_pure_win and len(txt)>1200 and m.get("msg_id") != msg_id:
+            shortened.add(int(m.get("msg_id") or 0))
+            txt = txt[:780] + " … " + txt[-410:]
         raw_mtype = str(m.get("media_type") or "").strip()
         if raw_mtype == "system_quota_notice":
             # Constitution Art. 4: system quota alert sent by Python code, NOT Slavik's own authored speech!
@@ -373,7 +377,8 @@ def assemble_chat_messages(
         if role == "assistant":
             content = " || ".join(pieces)
             if len(content) > per_turn_bot_cap:
-                content = content[: per_turn_bot_cap - 10] + "…"
+                shortened.update(piece_ids)
+                content = content[:per_turn_bot_cap//2] + " … " + content[-per_turn_bot_cap//2+5:]
             turn_ids = set(piece_ids)
         else:
             kept_pairs = list(zip(pieces, piece_ids + [0] * max(0, len(pieces) - len(piece_ids))))
@@ -386,6 +391,7 @@ def assemble_chat_messages(
                     kept_pairs.pop(0)
             content = "\n".join(p for p, _ in kept_pairs)
             if len(content) > per_turn_user_cap and trig_marker not in content:
+                shortened.update(mid for _,mid in kept_pairs if mid)
                 content = content[-per_turn_user_cap:]
             turn_ids = {mid for _, mid in kept_pairs if mid}
         used_tail_chars += len(content)
@@ -400,6 +406,17 @@ def assemble_chat_messages(
     surviving_ids: set[int] = set()
     for rt in rendered_turns:
         surviving_ids.update(rt.get("ids") or set())
+    if is_pure_win and (tail_ids-surviving_ids or shortened & surviving_ids):
+        missing = sorted(tail_ids-surviving_ids)
+        kept = sorted(shortened & surviving_ids)
+        note = (f"[Фактически в диалоге {len(surviving_ids)} из {len(tail_ids)} сообщений. "
+                f"Вне контекста {len(missing)}, последние ID {missing[-10:]}. "
+                f"Сокращены {len(kept)}, последние ID {kept[-10:]}. Оригиналы доступны через chat_read_context.]")
+        if window_meta and volatile_parts and volatile_parts[0].startswith("[Окно диалога"):
+            volatile_parts[0] = note
+        else:
+            volatile_parts.insert(0,note)
+        volatile_tail = "\n\n".join(volatile_parts)
     if surviving_ids:
         tail_ids = surviving_ids
 

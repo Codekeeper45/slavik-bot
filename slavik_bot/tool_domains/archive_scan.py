@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import hashlib
+import os
 import json
 import logging
 import re
@@ -29,7 +30,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .archive_games import LONG, _ask, _render, find_quote, games_by_video
+from .archive_games import LONG, _ask, _render, games_by_video
 
 log = logging.getLogger(__name__)
 READERS = 32             # streams read at once, the longest first so that no tail is left for the end
@@ -42,7 +43,7 @@ _one = asyncio.Lock()
 _running: dict[str, tuple["asyncio.Task[dict[str, Any]]", dict[str, Any]]] = {}
 
 READ_PROMPT = """Ты ищешь ответ на вопрос в автосубтитрах одного видео шоу «Мафия с нейросетями». Строка: [секунда] говорящий: текст.
-Подпись говорящего надёжна, имена внутри текста искажены: Гимини, Джимини, Гемени это Гемини; Кини, Тими, Ими это Кими;
+Подпись говорящего может ошибаться на стыках реплик и у края кадра, имена внутри текста искажены: Гимини, Джимини, Гемени это Гемини; Кини, Тими, Ими это Кими;
 Чаджи Пити, Чат Гопти это ЧатГПТ; Флш это Флэш. Не путай персонажей между собой.
 Ночью рядовой маф говорит первым, дон после него решает, кого убить, проверяет на шерифа и пишет план; днём персонажи
 врут о ролях. Справка о партиях собрана заранее и верна в большинстве случаев.
@@ -51,8 +52,7 @@ READ_PROMPT = """Ты ищешь ответ на вопрос в автосуб�
 Верни только JSON: {"hits":[{"t":секунда строки,"speaker":"","quote":"дословно из строки, 4–16 слов",
 "kind":"прямо|частично|косвенно|против","fact":"что это говорит по вопросу, до 14 слов"}],"also":[]}.
 kind: «прямо» — место само подтверждает то, что ищут; «частично» — даёт часть ответа; «косвенно» — намёк или след;
-«против» — показывает, что здесь это НЕ так (ищут, где дон Кими, а дон тут Мистраль), даже если сказано прямо. Если мест больше десяти,
-распиши десять сильнейших, а секунды всех остальных перечисли числами в also. Ничего нет: {"hits":[],"also":[]}."""
+«против» — показывает, что здесь это НЕ так (ищут, где дон Кими, а дон тут Мистраль), даже если сказано прямо. Дай все места с цитатами. Если не хватает места, дай оставшиеся секунды в also. Ничего нет: {"hits":[],"also":[]}."""
 
 
 def game_at(games: list[dict[str, Any]], t: float) -> Optional[dict[str, Any]]:
@@ -94,7 +94,7 @@ def _hints(arch: Any, lines: dict[str, list[tuple[float, str, str]]], vecs: list
 
 
 async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str = "", date_from: str = "",
-               date_to: str = "", live: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+               date_to: str = "", live: Optional[dict[str, Any]] = None, checkpoint: Optional[Path] = None) -> dict[str, Any]:
     t0 = time.monotonic()
     data = await asyncio.to_thread(_load, arch, video, date_from, date_to)
     vids, lines, games = data["vids"], data["lines"], data["games"]
@@ -106,7 +106,7 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
     except Exception as e:  # noqa: BLE001 - hints only; the streams are read whole anyway
         log.warning("archive scan without vector hints: %s", str(e)[:120])
         vecs = []
-    hints = await asyncio.to_thread(_hints, arch, lines, vecs, queries)
+    hints = await asyncio.to_thread(_hints, arch, lines, vecs, wordings)
     from .toster_archive import _date_h
     sem, unread, dropped = asyncio.Semaphore(READERS), [], 0
     hits: list[dict[str, Any]] = []
@@ -114,8 +114,27 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
     res = live if live is not None else {}
     res.update(task=task, hits=hits, games={v: games[v] for v in vids if v in games}, coverage=cov, videos=vids)
 
+    done: set[str] = set()
+    if checkpoint and checkpoint.is_file():
+        for raw in checkpoint.read_text("utf-8").splitlines():
+            try:
+                entry = json.loads(raw)
+            except ValueError:  # a power loss can tear the last record
+                continue
+            if entry["id"] in vids and entry["id"] not in done:
+                hits.extend(entry["hits"])
+                done.add(entry["id"])
+                dropped += entry["dropped"]
+    cov.update(videos_read_whole=len(done), resumed=len(done), lines_asked=sum(map(len, lines.values())),
+               lines_read=sum(len(lines[v]) for v in done), vectors=len(vecs), quotes_dropped=dropped)
+
     async def read(v: str) -> None:
         nonlocal dropped
+        if v in done:
+            return
+        if not lines[v]:
+            unread.append(v)
+            return
         cast = "\n".join(f"партия {g['n']} ({int(g['start'])}–{int(g['end'])} с): {g['cast']}" for g in games.get(v, []))
         body = (f"Видео «{vids[v]['title']}», {_date_h(vids[v]['date'])}\n" + (f"Справка о партиях:\n{cast}\n" if cast else "")
                 + f"\n{_render(lines[v])}\n\nВОПРОС: {task}"
@@ -124,27 +143,44 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
         async with sem:
             try:
                 got = await _ask(llm, LONG, READ_PROMPT, body, max_tokens=0, tries=2, timeout=READ_TIMEOUT)
+                if not isinstance(got.get("hits"), list) or not isinstance(got.get("also", []), list):
+                    raise ValueError("invalid scan result")
             except Exception as e:  # noqa: BLE001 - named in coverage, never silent
                 log.warning("archive scan %s: %s", v, str(e)[:160])
                 unread.append(v)
                 return
-        cov["videos_read_whole"] += 1
+        start, before = len(hits), dropped
+        starts = [ln[0] for ln in lines[v]]
+        from .archive_games import _words
+        normalized = [(" " + " ".join(_words(line[2])) + " ", line) for line in lines[v]]
         for h in got.get("hits") or []:
             try:
-                at = find_quote(lines[v], str(h.get("quote") or ""), float(h.get("t") or 0))
+                quote = str(h.get("quote") or "").strip()
+                at = float(h.get("t") or 0)
+                # Attribute the quote to its actual line. A near match across speakers is not a quote.
+                needle = " " + " ".join(_words(quote)) + " "
+                if not needle.strip():
+                    raise ValueError()
+                st, who, tx = min((line for text, line in normalized if needle in text),
+                                  key=lambda line: abs(line[0] - at))
             except (AttributeError, TypeError, ValueError):
-                at = None
-            if at is None:
                 dropped += 1
                 continue
-            hits.append({"video_id": v, "t": at, "speaker": str(h.get("speaker") or ""), "quote": str(h["quote"])[:200],
+            hits.append({"video_id": v, "t": st, "speaker": who, "quote": quote,
                          "kind": str(h.get("kind") or "косвенно"), "fact": str(h.get("fact") or "")[:160]})
 
-        starts = [ln[0] for ln in lines[v]]
         for t in got.get("also") or []:
-            if isinstance(t, (int, float)) and starts:
+            if isinstance(t, (int, float)) and starts and int(starts[0]) <= t <= starts[-1] + 1:
                 s, who, tx = lines[v][max(0, bisect.bisect_right(starts, float(t) + 0.99) - 1)]
                 hits.append({"video_id": v, "t": s, "speaker": who, "quote": tx[:110], "kind": "косвенно", "fact": ""})
+
+        cov["videos_read_whole"] += 1
+        cov["lines_read"] += len(lines[v])
+        cov["quotes_dropped"] = dropped
+        if checkpoint:
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            with checkpoint.open("a", encoding="utf-8") as fp:
+                fp.write("\n" + json.dumps(dict(id=v, hits=hits[start:], dropped=dropped-before), ensure_ascii=False) + "\n")
 
     await asyncio.gather(*(read(v) for v in sorted(vids, key=lambda v: -len(lines[v]))))
     if unread:
@@ -159,18 +195,26 @@ async def run(arch: Any, llm: Any, task: str, *, queries: list[str], video: str,
               offset: int, root: str) -> dict[str, Any]:
     """Page of a finished reading, or progress while it goes on. One reading at a time; a finished one is kept on disk."""
     args = {"task": task, "queries": queries, "video": video, "from": date_from, "to": date_to}
+    from .archive_games import GAMES_DB
+    def fingerprint(path: Path):
+        return (s.st_mtime_ns, s.st_size, s.st_ino) if path.is_file() and (s := path.stat()) else None
     st = Path(arch.path).stat()
+    args["version"] = [2, st.st_mtime_ns, st.st_ino, fingerprint(Path(arch.path).with_name(GAMES_DB))]
     key = hashlib.sha256(json.dumps([args, int(st.st_mtime), st.st_size], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]
     kept = Path(root) / f"{key}.json"
+    checkpoint = Path(root).with_name(Path(root).name + "_pending") / f"{key}.jsonl"
     if kept.is_file():
         return page(json.loads(kept.read_text("utf-8")), offset)
 
     async def work(live: dict[str, Any]) -> dict[str, Any]:
         async with _one:
-            res = await scan(arch, llm, task, queries=queries, video=video, date_from=date_from, date_to=date_to, live=live)
+            res = await scan(arch, llm, task, queries=queries, video=video, date_from=date_from, date_to=date_to, live=live, checkpoint=checkpoint)
         if not res.get("error") and not res["coverage"].get("not_read"):
             kept.parent.mkdir(parents=True, exist_ok=True)
-            kept.write_text(json.dumps(res, ensure_ascii=False), "utf-8")
+            tmp = kept.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(res, ensure_ascii=False), "utf-8")
+            tmp.replace(kept)
+            checkpoint.unlink(missing_ok=True)
         return res
 
     if key not in _running:
@@ -182,7 +226,8 @@ async def run(arch: Any, llm: Any, task: str, *, queries: list[str], video: str,
         part = page(live, offset) if live.get("videos") else {"task": task}
         return {"status": "ещё читаю: ниже только найденное к этой минуте, это НЕ полный ответ",
                 "hint": "вызови scan с теми же query и queries ещё раз, он дождётся остального", **part}
-    _running.pop(key, None)
+    if _running.get(key, (None,))[0] is job:
+        _running.pop(key, None)
     res = job.result()
     return res if res.get("error") else page(res, offset)
 
@@ -195,7 +240,7 @@ def page(res: dict[str, Any], offset: int = 0) -> dict[str, Any]:
     from .toster_archive import _clock, _date_h, _link
     groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
     told = {(h["video_id"], int(h["t"])) for h in res["hits"] if h["fact"]}
-    found = list({(h["video_id"], int(h["t"]), h["fact"][:40]): h for h in res["hits"]
+    found = list({(h["video_id"], h["t"], h["speaker"], h["quote"], h["fact"]): h for h in res["hits"]
                   if h["fact"] or (h["video_id"], int(h["t"])) not in told}.values())
     for h in found:
         g = game_at(res["games"].get(h["video_id"], []), h["t"])
@@ -208,16 +253,17 @@ def page(res: dict[str, Any], offset: int = 0) -> dict[str, Any]:
                                                    res["videos"][kv[0][0]]["date"], kv[0][1]))
     out: list[dict[str, Any]] = []
     used = 0
-    for (v, n), hs in order[offset:]:
+    chunks = [(key, sorted_hs[i:i+40]) for key, hs in order
+              for sorted_hs in [sorted(hs, key=lambda h: (rank(h), not h["fact"], h["t"]))]
+              for i in range(0, len(hs), 40)]
+    offset = max(offset, 0)
+    for (v, n), hs in chunks[offset:]:
         g = next((x for x in res["games"].get(v, []) if x["n"] == n), None)
-        hs = sorted(hs, key=lambda h: (rank(h), not h["fact"], h["t"]))
         item: dict[str, Any] = {
             "video": res["videos"][v]["title"], "video_id": v, "date": _date_h(res["videos"][v]["date"]),
             **({"game": f"партия {n}: {g['cast']}"} if g else {}), "places": len(hs),
             "hits": [{"at": _clock(h["t"]), "link": _link(v, h["t"] - 2), "who": h["speaker"], "quote": h["quote"],
-                      "kind": h["kind"], "fact": h["fact"]} for h in hs[:6]]}
-        if len(hs) > 6:
-            item["more_at"] = [_clock(h["t"]) for h in hs[6:30]]
+                      "kind": h["kind"], "fact": h["fact"]} for h in hs]}
         size = len(json.dumps(item, ensure_ascii=False))
         if out and used + size > PAGE_CHARS:
             break
@@ -228,9 +274,9 @@ def page(res: dict[str, Any], offset: int = 0) -> dict[str, Any]:
     ans: dict[str, Any] = {
         "task": res["task"], "coverage": res["coverage"],
         "found": {"places": len(kinds), **{k: kinds.count(k) for k in _RANK}, "groups": len(order), "videos": len({v for v, _ in groups})},
-        "shown": f"{offset + 1}–{end} из {len(order)}" if out else "0", "results": out,
+        "shown": f"{offset + 1}–{end} блоков из {len(chunks)}" if out else "0", "results": out,
         "note": "kind — как место отвечает на вопрос, «против» — прямо отвечает «нет»; game — справка о партии. Спорное сверь через read"}
-    if end < len(order):
+    if end < len(chunks):
         ans["next_offset"] = end
     return ans
 

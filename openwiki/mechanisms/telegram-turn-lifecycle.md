@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-15T06:29:53.867Z
+    at: 2026-12-20T05:32:39.737Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -29,6 +29,8 @@ sources:
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
+  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
+    resource: repo://slavik_bot/db.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
@@ -49,6 +51,8 @@ sources:
     resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
+  - id: openwiki-source-512de4c01c3489ab83e91663
+    resource: repo://slavik_bot/quotas.py
   - id: openwiki-source-330d820bd083c517b1d00e1c
     resource: repo://slavik_bot/scenes.py
   - id: openwiki-source-4b77d081b02565af33617f42
@@ -75,7 +79,7 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-15T06:29:53.867Z" }
+generated: { by: "codex", at: "2026-12-20T05:32:39.737Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -250,3 +254,7 @@ sequenceDiagram
 - [Квоты, тарифные планы, управление активностью и защита от флуда](./quotas-and-antiabuse.md)
 - [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench (229) и ИИ-Оценщик](./observability-exams-and-ai-reviewer.md)
 - [Технический долг, архитектурные риски и дорожная карта](../governance/tech-debt-risks-and-roadmap.md)
+
+## Видимость контекста и проверка поручений
+
+При сокращении истории в запросе указаны число оставшихся сообщений и ID для дочитывания. На прямом ходе с медиа в группе в контекст попадает указатель прежних обращений этого автора в той же теме. Выбор применимой договорённости и сворачивания подробностей остаётся за моделью. Личные остатки GPT Image и бюджет сообщений показаны отдельно. При сжатии трассы система сначала сокращает вывод, сохраняя аргументы для повторной проверки [инструментов](./tools-sandbox-and-skills.md).

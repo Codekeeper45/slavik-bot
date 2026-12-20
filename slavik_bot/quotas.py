@@ -769,6 +769,10 @@ class QuotaManager:
                 )
             else:
                 chat_part = ""
+            ca = int(chat.get("daily_art_limit") or 0)
+            if ca > 0:
+                ca += int(cb.get("extra_art") or 0)
+                chat_part += f", GPT Image на чат осталось {max(0,ca-int(cb.get('art_used') or 0))}/{ca}"
             if user_id == self.owner_id and not limit_owner:
                 return f"OWNER безлимит{chat_part}"
             tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
@@ -782,9 +786,9 @@ class QuotaManager:
             mu_part = f", песни {int(usage.get('music_used') or 0)}/{mu_cap}" if int(chat.get("allow_music", 1)) else ""
             return (
                 f"тариф {tier.upper()}, сообщ {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
-                f"{w_part}, арты {usage['art_used']}/{a_cap}"
-                f"{' (дальше рисует Muse Image 2)' if self.muse_image_ready and usage['art_used'] >= a_cap else ''}"
-                f"{mu_part}{chat_part}"
+                f"{w_part}. Отдельно арты {usage['art_used']}/{a_cap}"
+                f"{' (дальше рисует Muse Image 2)' if self.muse_image_ready and (usage['art_used'] >= a_cap or ca and int(cb.get('art_used') or 0)>=ca) else ''}"
+                f" (личный остаток GPT Image {max(0, a_cap-usage['art_used'])}){mu_part}{chat_part}"
             )
         except Exception:
             return ""

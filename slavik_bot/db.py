@@ -847,7 +847,20 @@ def _serialize_steps_json(steps: Sequence[dict[str, Any]], max_chars: int = 2400
     raw = json.dumps(items, ensure_ascii=False, default=str)
     if len(raw) <= max_chars:
         return raw
-    # Pass 1: drop verbose args_obj dict (args string already keeps preview)
+    # Prefer replayable requests to duplicate argument previews and verbose tool output.
+    for width in (180, 48, 0):
+        replay = []
+        for item in items:
+            row = dict(item)
+            if row.get("args_obj"):
+                row.pop("args",None)
+            if len(str(row.get("out") or "")) > width:
+                row["out"] = str(row["out"])[:width] + "…"
+            replay.append(row)
+        raw = json.dumps(replay, ensure_ascii=False, default=str, separators=(",",":"))
+        if len(raw) <= max_chars:
+            return raw
+    # A replay that will not fit must be visibly marked as partial.
     comp = [{k: v for k, v in s.items() if k != "args_obj"} for s in items]
     raw = json.dumps(comp, ensure_ascii=False, default=str)
     if len(raw) <= max_chars:
@@ -859,6 +872,7 @@ def _serialize_steps_json(steps: Sequence[dict[str, Any]], max_chars: int = 2400
             sc = dict(s)
             if isinstance(sc.get("args"), str) and len(sc["args"]) > lim_a:
                 sc["args"] = sc["args"][:lim_a] + "…"
+                sc["args_truncated"] = True
             if isinstance(sc.get("out"), str) and len(sc["out"]) > lim_o:
                 sc["out"] = sc["out"][:lim_o] + "…"
             tight.append(sc)
@@ -872,7 +886,8 @@ def _serialize_steps_json(steps: Sequence[dict[str, Any]], max_chars: int = 2400
         raw = json.dumps(comp, ensure_ascii=False, default=str)
         if len(raw) <= max_chars:
             return raw
-    return json.dumps(comp[:2], ensure_ascii=False, default=str)[:max_chars]
+    brief = json.dumps([{"omitted_steps": len(items)}])
+    return brief if len(brief) <= max_chars else "[]"
 
 
 class _RollbackSafeWriteLock:

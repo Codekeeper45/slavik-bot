@@ -373,3 +373,28 @@ def dedup_dynamic_blocks(existing_text: str, new_block: str) -> str:
             continue
         kept.append(ln)
     return "\n".join(kept).strip()
+
+
+async def previous_media_request(db: Any, chat_id: int, sender_id: int, thread_id: int,
+                                 current: dict[str, Any]) -> str:
+    """Retrieve a prior exchange about the requested format, scoped to this author and topic."""
+    if not current.get("media_type") or not sender_id or chat_id >= 0:
+        return ""
+    conn = getattr(db, "ro_conn", None) or db.conn
+    async with conn.execute(
+        """SELECT m.msg_id, coalesce(substr(m.text,1,65),''), b.msg_id, substr(b.text,1,80)
+           FROM messages b JOIN messages m ON m.chat_id=b.chat_id AND m.msg_id=b.reply_to_msg_id
+           WHERE b.chat_id=? AND b.msg_id<? AND b.is_bot=1 AND m.sender_id=? AND m.is_bot=0
+             AND COALESCE(b.thread_id,0)=? AND COALESCE(m.thread_id,0)=?
+             AND m.msg_id<b.msg_id AND length(b.text)>0
+           ORDER BY b.msg_id DESC LIMIT 32""",
+        (chat_id, current["msg_id"], sender_id, thread_id or 0, thread_id or 0)
+    ) as cur:
+        exchanges = [f"#{mid} автор: {q[:65]} → #{bid} Славик: {a[:80]}" for mid,q,bid,a in await cur.fetchall()]
+    if not exchanges:
+        return ""
+    # A compact index lets Terra select the original exchange without spending
+    # another provider request or treating yesterday's answer as an instruction.
+    return ("Указатель прошлых диалогов с этим же автором в этой теме. Старые ответы могут быть ошибочны. "
+            "Полный текст по ID через chat_read_context.\n" + "\n".join(
+                line.replace("\n"," ") for line in exchanges))

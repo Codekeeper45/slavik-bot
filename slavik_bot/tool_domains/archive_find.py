@@ -17,6 +17,7 @@ is reported as `partial`. Passage embeddings add `by_meaning`: retold or paraphr
 from __future__ import annotations
 
 import bisect
+import os
 import difflib
 import re
 import sqlite3
@@ -28,8 +29,6 @@ from typing import Any, Optional
 import numpy as np
 
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
-MAX_VARIANTS = 80          # forms searched per query word (most frequent first)
-MAX_HITS = 20000
 SHOW_DEFAULT = 150          # Embro 20.12: all lines at once, completeness beats context
 PHRASE_GAP = 2             # other words allowed between two words of a phrase
 
@@ -127,12 +126,17 @@ class _Vocab:
         return rows
 
 
+def _revision(arch: Any) -> tuple[int, int]:
+    st = os.stat(arch.path)
+    return st.st_ino, st.st_mtime_ns
+
+
 _VOCAB: dict[str, tuple[tuple[int, int], _Vocab]] = {}
 _VOCAB_LOCK = threading.Lock()
 
 
 def vocab_for(arch: Any, conn: sqlite3.Connection) -> _Vocab:
-    key = tuple(conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM utterances").fetchone())
+    key = _revision(arch)
     with _VOCAB_LOCK:
         hit = _VOCAB.get(arch.path)
         if hit and hit[0] == key:
@@ -155,7 +159,7 @@ def speaker_counts(arch: Any, speaker: str) -> Counter:
         names = tuple(arch._speaker_names(conn, speaker)) if speaker else ()
         if not names:
             return Counter()
-        key = tuple(conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM utterances").fetchone())
+        key = _revision(arch)
         hit = _SPK.get((arch.path, names))
         if hit and hit[0] == key:
             return hit[1]
@@ -209,6 +213,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
     q_toks = [t for t in _TOKEN_RE.findall(_norm(query))]
     if not q_toks:
         return {"error": "пустой query: передай слово или фразу"}
+    offset = max(0, offset)
     show = max(1, min(400, int(show or SHOW_DEFAULT)))
     with arch._lock, closing(arch._conn()) as conn:
         vids = arch._videos(conn)
@@ -217,13 +222,12 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
         if speaker and not spk:
             return {"error": f"говорящего «{speaker}» нет в архиве (точный список: action=schema)"}
         voc = vocab_for(arch, conn)
-        content = [t for t in q_toks if len(t) >= 3] or q_toks
         variants: dict[str, list[dict[str, Any]]] = {}
         groups: list[set[str]] = []
         for t in q_toks:
             vs = [{"form": t, "kind": "exact", "count": voc.counts.get(t, 0)}] if (exact_only or len(t) <= 2) \
                 else voc.variants(t)
-            vs = [v for v in vs if v["count"] > 0][:MAX_VARIANTS] or [{"form": t, "kind": "exact", "count": 0}]
+            vs = [v for v in vs if v["count"] > 0] or [{"form": t, "kind": "exact", "count": 0}]
             variants[t] = vs
             groups.append({v["form"] for v in vs})
         # FTS5 does not fold ё into е (unlike _Vocab which folds ё->е): expand each form with its е/ё variants
@@ -235,38 +239,61 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
                 expanded.update(_TA._fts_word_variants(fm))
             return "(" + " OR ".join(f'"{f}"' for f in sorted(expanded)) + ")"
 
-        content_idx = [i for i, t in enumerate(q_toks) if t in content]
-        group_exprs = [_fts_group(groups[i]) for i in content_idx]
-        # Full phrase (all content words ANDed), plus leave-one-out clauses for 3..5 content words so partial
-        # matches (1 lost word in a 3+ word phrase) actually reach _match_positions instead of being dropped by FTS
-        if 3 <= len(group_exprs) <= 5:
-            loo = [
-                "(" + " AND ".join(e for k, e in enumerate(group_exprs) if k != skip) + ")"
-                for skip in range(len(group_exprs))
-            ]
-            fts = " OR ".join(loo)
-        else:
-            fts = " AND ".join(group_exprs)
+        # An exact count has no preview cap. Phrases may cross a subtitle seam and
+        # cannot be prefiltered with AND, even when speaker and all words are known.
         sph = ",".join("?" for _ in spk)
-        sql = ("SELECT u.id, u.video_id, u.start, u.end, u.speaker, u.text FROM utterances_fts f "
-               "JOIN utterances u ON u.id = f.utt_id WHERE utterances_fts MATCH ?"
-               + (f" AND u.speaker IN ({sph})" if spk else "") + f" LIMIT {MAX_HITS}")
-        try:
-            rows = conn.execute(sql, (fts, *spk)).fetchall()
-        except sqlite3.OperationalError as e:
-            return {"error": f"поиск не удался: {e}"[:300]}
+        select = "SELECT u.id,u.video_id,u.start,u.end,u.speaker,u.source,u.confidence,u.text "
+        if len(groups) == 1 and len(groups[0]) < 250:
+            sql = (select + "FROM utterances_fts f JOIN utterances u ON u.id=f.utt_id WHERE utterances_fts MATCH ?"
+                   + (f" AND u.speaker IN ({sph})" if spk else ""))
+            params = (_fts_group(groups[0]), *spk)
+        else:
+            sql = select + "FROM utterances u ORDER BY video_id,start,id"
+            params = ()
         hits: list[dict[str, Any]] = []
-        for r in rows:
-            if r["video_id"] not in allowed:
+        prev = None
+        tail: list[str] = []
+        for r in conn.execute(sql, params):
+            if r["video_id"] not in allowed or (spk and r["speaker"] not in spk):
+                prev, tail = None, []
                 continue
             toks = _TOKEN_RE.findall(_norm(r["text"]))
-            pos, partial = _match_positions(toks, groups)
-            if not pos:
-                continue
-            occ = len(pos) if len(groups) == 1 else 1
-            forms = sorted({toks[p] for p in pos})
-            hits.append({"r": r, "pos": pos, "partial": partial, "occ": occ, "forms": forms})
-        hits.sort(key=lambda h: (h["partial"], str(vids[h["r"]["video_id"]].get("upload_date") or ""), float(h["r"]["start"])))
+            if len(groups)>1 and prev and prev["video_id"]==r["video_id"] and prev["speaker"]==r["speaker"] and 0 <= r["start"]-prev["end"] <= 2:
+                joined = tail + toks[:len(groups)-1]
+                for i in range(len(tail)):
+                    run = joined[i:i+len(groups)]
+                    if len(run)==len(groups) and all(t in g for t,g in zip(run,groups)):
+                        line = dict(prev, text=prev["text"]+" "+r["text"], end=r["end"])
+                        hits.append(dict(r=line, pos=[], partial=False, occ=1, forms=sorted(set(run)),
+                                         exact=int(run==q_toks), seam=True))
+            prev, tail = r, toks[-(len(groups)-1):] if len(groups)>1 else []
+            if len(groups)==1:
+                pos = [i for i,t in enumerate(toks) if t in groups[0]]
+                occ, exact, partial = len(pos), toks.count(q_toks[0]), False
+            else:
+                starts = [i for i,t in enumerate(toks) if t in groups[0]]
+                exact = sum(toks[i:i+len(groups)]==q_toks for i in starts)
+                pos = []
+                occ = 0
+                partial = False
+                for i in starts:
+                    run = [i]
+                    for g in groups[1:]:
+                        j = run[-1]+1
+                        nxt = next((k for k in range(j, min(len(toks),j+1+(0 if exact_only else PHRASE_GAP))) if toks[k] in g),None)
+                        if nxt is None:
+                            break
+                        run.append(nxt)
+                    if len(run)==len(groups):
+                        pos.extend(run)
+                        occ += 1
+                if not pos and not exact_only and len(groups)>=3:
+                    pos, partial = _match_positions(toks, groups)
+                    occ = int(bool(pos))
+            if pos:
+                hits.append(dict(r=r, pos=pos, partial=partial, occ=occ, exact=exact,
+                                 forms=sorted({toks[p] for p in pos})))
+        hits.sort(key=lambda h: (not h["exact"], h["partial"], str(vids[h["r"]["video_id"]].get("upload_date") or ""), float(h["r"]["start"])))
         by_speaker: Counter = Counter()
         occ_speaker: Counter = Counter()
         by_video: Counter = Counter()
@@ -281,7 +308,9 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
         out_rows = []
         for h in shown:
             r = h["r"]
-            t_word = _word_time(conn, r, h["forms"]) or float(r["start"])
+            t_word = _word_time(conn, r, h["forms"] if len(groups)==1 else list(groups[0]))
+            if t_word is None:
+                t_word = float(r["start"])
             text = str(r["text"] or "")
             low = _norm(text)
             first = h["forms"][0] if h["forms"] else ""
@@ -294,21 +323,38 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
                 "date": date_fn(str(v.get("upload_date") or "")) if date_fn else str(v.get("upload_date") or ""),
                 "at": clock_fn(t_word) if clock_fn else round(t_word, 1),
                 "link": link_fn(r["video_id"], t_word - 2) if link_fn else "",
+                "source": r["source"], "confidence": r["confidence"], "id": r["id"],
+                "exact": h["exact"], **({"across_lines": True} if h.get("seam") else {}),
                 "said_as": h["forms"], **({"partial": True} if h["partial"] else {}), "text": snippet,
             })
         kinds = {v["form"]: v["kind"] for vs in variants.values() for v in vs}
         res: dict[str, Any] = {
+            "coverage": {**arch._coverage(vids), "videos_searched": len(allowed), "source": "автосубтитры"},
+            "exact_occurrences": sum(h["exact"] for h in hits),
+            "exact_lines": sum(bool(h["exact"]) for h in hits),
             "total_lines": len(hits),
             "total_occurrences": sum(h["occ"] for h in hits),
             "partial_lines": sum(1 for h in hits if h["partial"]),
-            "by_speaker": [{"speaker": s, "lines": n, "occurrences": occ_speaker[s]} for s, n in by_speaker.most_common(20)],
+            "by_speaker": [{"speaker": s, "lines": n, "occurrences": occ_speaker[s]} for s, n in by_speaker.most_common()],
             "videos": len(by_video),
-            "forms_found": [{"form": f, "kind": kinds.get(f, "?"), "lines": n} for f, n in used_forms.most_common(40)],
+            "forms_found": [{"form": f, "kind": kinds.get(f, "?"), "lines": n} for f, n in used_forms.most_common()],
             "shown": f"{offset + 1}-{offset + len(shown)} из {len(hits)}" if hits else "0",
             "rows": out_rows,
         }
         if offset + len(shown) < len(hits):
+            res["next_offset"] = offset + len(shown)
             res["next"] = f"следующие строки: offset={offset + len(shown)}"
+        if not exact_only and len(q_toks)==1 and spk:
+            # Speaker-specific alternatives, including glued fragments and short names.
+            # Never treat them as literal occurrences or use them as audio automatically.
+            word = q_toks[0]
+            counts = speaker_counts(arch, speaker)
+            other = [w for w in counts if w not in used_forms and len(word)>=3 and
+                     (word in w or phon(w)==phon(word) or (abs(len(w)-len(word))<=1 and
+                      difflib.SequenceMatcher(None,w,word).ratio() >= max(0.66,1-1/len(word)-0.001)))]
+            if other:
+                res["speaker_dictionary"] = {w:counts[w] for w in sorted(other,key=lambda t:-counts[t])}
+                res["dictionary_scope"] = "Весь словарь персонажа, включая другие видео. Наводки вне счёта, сверь через find/read."
         if any(f["kind"] in ("typo", "glued") for f in res["forms_found"]):
             res["check_forms"] = ("typo/glued — написания субтитров, похожие на искомое: проверь по forms_found, нет ли "
                                   "ложных (другое слово), и вычти их строки из счёта")

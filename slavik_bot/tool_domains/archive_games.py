@@ -129,6 +129,19 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     by_game: dict[int, list[dict[str, Any]]] = {}
     for x in people:
         by_game.setdefault(x["game_id"], []).append(x)
+    # Denominators never inherit the role or winning-side filter.
+    population: dict[str,Counter] = {}
+    for g in games:
+        if g["video_id"] not in allowed:
+            continue
+        for x in by_game.get(g["game_id"], []):
+            if player and not arch._speaker_match(player,x["player"]):
+                continue
+            counts = population.setdefault(x["player"],Counter())
+            counts["played"] += 1
+            counts[x["role"] or "unknown"] += 1
+            counts["uncertain"] += int(not x["sure"] or bool(g["check_note"]))
+            counts["black"] += int(x["role"] in ("дон","мафия","маньяк"))
     sel = []
     for g in games:
         if g["video_id"] not in allowed or (winner and g["winner"] != winner):
@@ -180,10 +193,15 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     ans: dict[str, Any] = {
         "coverage": {"games_total": len(games), "videos_indexed": len(read & set(done)), "videos_in_archive": len(done),
                      "unique_videos_matched": len({g["video_id"] for g, _ in sel}),
-                     **({"not_indexed": missing[:12]} if missing else {})},
+                     **({"not_indexed": missing} if missing else {})},
         "found": len(sel), "has_more": (offset + len(out)) < len(sel),
         "shown": f"{offset + 1}–{offset + len(out)} из {len(sel)}" if out else "0",
-        "stats": stats[:40] if not (player and len(stats) > 6) else stats[:6], "games": out,
+        "stats": stats, "games": out,
+        "role_scope": "Все участия за выбранные видео и даты до фильтров партий. black = дон + мафия + маньяк. Интервал учитывает пустые роли, uncertain отдельно.",
+        "role_table": [{"player":name, **counts,
+                        "black_pct_range":[round(100*n/counts["played"],2) for n in
+                                           (counts["black"],counts["black"]+counts["unknown"])]}
+                       for name,counts in sorted(population.items())],
         "note": "роли прочитаны моделью по субтитрам; sure=false или doubt — сверь по link, прежде чем утверждать"
                 + ("; ничьи и выставления собраны не все, для «найди все» добавь scan" if tie or nominated_min else "")}
     if offset + len(out) < len(sel):
