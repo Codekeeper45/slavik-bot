@@ -96,7 +96,7 @@ def compare(arch, *, video="", date_from="", date_to="", players=None, offset=0,
     if alias_pairs:
         result["same_character_labels"] = [list(p) for p in alias_pairs]
     # Leave headroom for the tool envelope. Never truncate a source row or silently drop players.
-    budget = 54000 - len(json.dumps(result, ensure_ascii=False))
+    budget = 120000 - len(json.dumps(result, ensure_ascii=False))
     for row in evidence[offset:offset + limit]:
         budget -= len(json.dumps(row, ensure_ascii=False)) + 2
         if budget < 0:

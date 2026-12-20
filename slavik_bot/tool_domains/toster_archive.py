@@ -106,24 +106,24 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 RRF_K = 60.0
-SEARCH_POOL = 40         # candidates of one wording that go to the decision model (order=oldest/newest)
-SEARCH_SHOW = 12
+SEARCH_POOL = 60         # candidates of one wording (order=oldest/newest)
+SEARCH_SHOW = 40
 # Full collection (Embro 20.12: «на каждый вопрос 100 % информации, одним сканом по эмбеддингам + реранк»): every
 # wording is scored against every passage of the archive at once, the candidates go to the decision model in bands
 # in order of closeness, and the digging goes on while a band still holds something relevant.
-COLLECT_POOL = 500       # baseline candidates per wording (single-wording queries expand up to 1000)
+COLLECT_POOL = 800       # baseline candidates per wording (single-wording queries expand up to 1500)
 COLLECT_BAND = 100       # passages judged per step (10 decision calls at once)
-COLLECT_ANSWER_CHARS = 45000  # all found moments go out at once; each quote shrinks when there are many (Embro 20.12)
-COLLECT_MAX = 2000       # judged in total, at most (M1 20.12: answers sat as deep as 874 and 1154)
+COLLECT_ANSWER_CHARS = 115000  # Embro 20.12: generous budget so ALL matching candidates + readable quotes reach the model
+COLLECT_MAX = 3000       # judged in total, at most (M1 20.12: answers sat as deep as 874 and 1154)
 COLLECT_EMPTY_STOP = 3   # stop after 3 straight 0+0 bands once >=300 checked (saves quota without cutting recall)
 COLLECT_SEC = 150.0      # judging stops after this long, the rest is reported as not checked
 COLLECT_TEXT = 1500      # the judge reads the whole passage (16 % are longer than the 650 shown)
 COLLECT_REL = 0.5        # decision probability from which a place is an answer
 COLLECT_MAYBE = 0.25     # below the answer, still named as «может быть»
 COLLECT_MERGE_SEC = 45.0 # found places of one video closer than this are one moment
-SQL_MAX_ROWS = 500
+SQL_MAX_ROWS = 1000
 SQL_MAX_CELL = 600
-SQL_MAX_CHARS = 40000
+SQL_MAX_CHARS = 95000
 SQL_COUNT_CAP = 2000     # rows counted past the shown ones, so a partial list is never taken for all
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
 
@@ -523,7 +523,7 @@ class TosterArchive:
                           self._speaker_match(speaker,s) for s in self._p_meta[i][3].split(",")))]
             offset = max(offset,0)
             rows = []
-            for i in ranked[offset:offset+max(1,min(40,limit))]:
+            for i in ranked[offset:offset+max(1,min(80,limit))]:
                 v,a,b,who = self._p_meta[i]
                 passage = conn.execute("SELECT text FROM passages WHERE id=?", (int(self._p_ids[i]),)).fetchone()
                 rows.append(dict(video=v,title=videos[v]["title"],start=a,end=b,link=_link(v,a),
@@ -818,7 +818,7 @@ class TosterArchive:
                     "has_more": has_more, "next_offset": (offset + len(out)) if has_more else None,
                     "videos": out}
 
-    def events(self, queries, *, video="", date_from="", date_to="", speaker="", offset=0, limit=5):
+    def events(self, queries, *, video="", date_from="", date_to="", speaker="", offset=0, limit=12):
         terms = []
         for phrase in queries[:8]:
             words = _TOKEN_RE.findall(_norm(str(phrase)))[:8]
@@ -832,7 +832,7 @@ class TosterArchive:
                 terms.append('"' + " ".join(c) + '"*')
         if not terms:
             return {"error": "Укажи queries с формулировками события"}
-        offset, limit = max(0, offset), max(1, min(10, limit))
+        offset, limit = max(0, offset), max(1, min(25, limit))
         with self._lock, closing(self._conn()) as conn:
             conn.execute("BEGIN")
             vids = self._videos(conn)
@@ -916,7 +916,7 @@ class TosterArchive:
                 src_tag = " [без облака→ведущий]" if str(r["source"] or "") == "host_no_bubble" else ""
                 ln = (f"[{_clock(r['start'])} t={int(r['start'])}] {r['speaker'] or 'Неизвестно'}{src_tag}: "
                       f"{r['text']}")
-                if used + len(ln) > 3800:
+                if used + len(ln) > 7500:
                     lines.append("… (дальше: read с t=" + _clock(r["start"]) + ")")
                     break
                 lines.append(ln)
@@ -1543,7 +1543,7 @@ async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[li
     from .archive_games import games_by_video
 
     t0 = time.monotonic()
-    eff_pool = max(COLLECT_POOL, min(1000, 1200 // max(1, len(qs))))
+    eff_pool = max(COLLECT_POOL, min(1500, 1800 // max(1, len(qs))))
     parts = [await asyncio.to_thread(
         arch.search, q, vecs[i] if i < len(vecs) else None, speaker=who, order="relevance",
         limit=eff_pool, pool=eff_pool, **_search_kw(args)) for i, q in enumerate(qs)]
@@ -1617,6 +1617,7 @@ async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[li
         return {"ok": True, **res}
     for x in ranked:
         x["relevance"] = round(score.get(x["id"], 0.0), 2)
+        x["touch_score"] = round(touch.get(x["id"], 0.0), 2)
     found = [x for x in ranked if x["id"] in score and score[x["id"]] >= COLLECT_REL]
     # A partial or retold answer (flirt for «love confessions», a host retelling) goes out with its quote too: the
     # model, not the threshold, decides whether it counts (M1 20.12: dates and kisses with Gemma sat in bare links).
@@ -1626,30 +1627,46 @@ async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[li
     partial = _moments(partial_rows)
     if order in ("oldest", "newest"):
         moments.sort(key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]), reverse=order == "newest")
+        partial.sort(key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]), reverse=order == "newest")
     else:
-        moments.sort(key=lambda x: -x["relevance"])
+        moments.sort(key=lambda x: (-x["relevance"], -x["touch_score"]))
+        partial.sort(key=lambda x: (-x["touch_score"], -x["relevance"]))
     off = max(0, _safe_int(args.get("offset"), 0))
     if args.get("individual"):
         moments, partial = found, partial_rows
     page = moments
-    # Everything goes out in one answer under the archive ceiling: a video title once, then its moments; the quote
-    # length follows the count (20.12: 106 + 116 moments of «Гемини ЧСВ» made 98 000 chars and were cut).
+    # Everything goes out in one answer under the archive ceiling: direct hits keep generous readable quotes
+    # even when there are many partial candidates; videos are ordered by strongest match score first on relevance.
     vids = len({x["video_id"] for x in page} | {x["video_id"] for x in partial})
-    room = COLLECT_ANSWER_CHARS - 110 * (len(page) + len(partial)) - 120 * vids
-    quote = max(60, min(650, room // max(1, len(page) + len(partial) // 2)))
+    room = max(4000, COLLECT_ANSWER_CHARS - 120 * (len(page) + len(partial)) - 120 * vids)
+    q_direct = max(140, min(750, int(room * 0.65) // max(1, len(page)))) if page else 400
+    q_partial = max(80, min(380, int(room * 0.35) // max(1, len(partial)))) if partial else 200
+    if not partial:
+        q_direct = max(140, min(850, room // max(1, len(page))))
+    elif not page:
+        q_partial = max(120, min(650, room // max(1, len(partial))))
 
-    def grouped(rows: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    def grouped(rows: list[dict[str, Any]], n: int, *, use_touch: bool = False) -> list[dict[str, Any]]:
         by: dict[str, dict[str, Any]] = {}
-        for m in sorted(rows, key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"])):
+        ordered_rows = (
+            sorted(rows, key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]))
+            if order in ("oldest", "newest")
+            else rows
+        )
+        for m in ordered_rows:
             v = by.setdefault(m["video_id"], {"video": m["video"], "date": m["date"], "moments": []})
-            v["moments"].append({"at": m["at"], "link": m["link"], "text": str(m.get("text") or "")[:n]})
+            sc_val = m["touch_score"] if use_touch else m["relevance"]
+            v["moments"].append({"at": m["at"], "score": sc_val, "link": m["link"], "text": str(m.get("text") or "")[:n]})
         return list(by.values())
 
     res["found_total"] = len(moments)
     res["videos_total"] = len({x["video_id"] for x in moments})
     res["partial_total"] = len(partial)
     def blocks(n):
-        return grouped(moments[off:off+n],quote), grouped(partial[max(0,off-len(moments)):max(0,off+n-len(moments))],max(50,quote//2))
+        return (
+            grouped(moments[off:off+n], q_direct, use_touch=False),
+            grouped(partial[max(0,off-len(moments)):max(0,off+n-len(moments))], q_partial, use_touch=True),
+        )
     left = len(moments) + len(partial) - off
     n = max(0,left)
     direct, indirect = blocks(n)
@@ -1660,6 +1677,11 @@ async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[li
     res["partial"] = indirect
     if n < left:
         res["next_offset"] = off+n
+    if len(moments) > 1 or (len(moments) <= 2 and len(partial) >= 3):
+        res["candidates_note"] = (
+            f"Найдено {len(moments)} прямых и {len(partial)} частичных кандидатов (отсортированы по силе совпадения score). "
+            "Не своди ответ к одному случайному выпуску: проверь и перечисли ВСЕ реально подходящие варианты со ссылками."
+        )
     res["checked"] = {"candidates": len(ranked), "judged": judged, "stopped": stop, "seconds": round(time.monotonic() - t0, 1),
                       "found_per_100": " ".join(per_band)}
     res["matched_by"] = [*res.get("matched_by", []), "judged"]
@@ -1713,12 +1735,12 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             out = await asyncio.to_thread(arch.related, str(args.get("video") or ""), args.get("t") or 0,
                    speaker=str(args.get("speaker") or ""), date_from=str(args.get("date_from") or ""),
                    date_to=str(args.get("date_to") or ""), offset=_safe_int(args.get("offset"),0),
-                   limit=_safe_int(args.get("limit"),25))
+                   limit=_safe_int(args.get("limit"),40))
             return {"ok": "error" not in out, **out}
         if action == "compare":
             from .archive_compare import compare
             out = await asyncio.to_thread(compare, arch, **_search_kw(args), players=args.get("players"),
-                                           offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 25))
+                                           offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 50))
             ignored = [k for k, v in args.items() if k not in out.get("applied", {}) and v and k != "action"]
             return {"ok": "error" not in out, **({"ignored": ignored} if ignored else {}), **out}
         if action == "games":
@@ -1736,7 +1758,7 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 out = {"applied": {"action": "games", "speaker": speaker, **filters}, **_unused_text(args), **out}
                 count = len(out["games"])
                 off = max(0,_safe_int(args.get("offset"),0))
-                while len(out["games"])>1 and len(json.dumps(out,ensure_ascii=False))>55000:
+                while len(out["games"])>1 and len(json.dumps(out,ensure_ascii=False))>120000:
                     del out["games"][len(out["games"])*4//5:]
                 if len(out["games"])<count:
                     out.update(has_more=True,next_offset=off+len(out["games"]),
@@ -1758,7 +1780,7 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             out = await asyncio.to_thread(arch.events, args.get("queries") or [args.get("query") or ""],
                 video=str(args.get("video") or ""), speaker=str(args.get("speaker") or ""),
                 date_from=str(args.get("date_from") or ""), date_to=str(args.get("date_to") or ""),
-                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 5))
+                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 12))
             return {"ok": not bool(out.get("error")), **out}
         if action == "videos":
             return {"ok": True, **_unused_text(args), **await asyncio.to_thread(
@@ -1792,14 +1814,14 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 _find, arch, q, fvecs[i] if i < len(fvecs) else None, speaker=str(args.get("speaker") or "").strip(),
                 video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), exact_only=bool(args.get("exact_only", False)),
-                offset=_safe_int(args.get("offset"), 0), show=max(30, _safe_int(args.get("limit"), 150 * len(qs)) // len(qs)),
+                offset=_safe_int(args.get("offset"), 0), show=max(40, _safe_int(args.get("limit"), 250 * len(qs)) // len(qs)),
                 link_fn=_link, clock_fn=_clock, date_fn=_date_h) for i, q in enumerate(qs)]
             # Keep JSON valid under transport limits. Each query retains its own continuation.
             for f in found:
                 rows = f.get("rows") or []
                 off = max(0,_safe_int(args.get("offset"),0))
                 n = len(rows)
-                while len(rows)>1 and len(json.dumps(f, ensure_ascii=False))>52000//len(found):
+                while len(rows)>1 and len(json.dumps(f, ensure_ascii=False))>120000//len(found):
                     del rows[len(rows)*4//5:]
                 if len(rows)<n:
                     f.update(next_offset=off+len(rows),next=f"следующие строки: offset={off+len(rows)}",

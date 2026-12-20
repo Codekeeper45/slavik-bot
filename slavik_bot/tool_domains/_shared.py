@@ -160,12 +160,12 @@ MAX_VAULT_ITEMS_PER_CHAT = 150
 _REDOS_NESTED_Q_RE = re.compile(r"\([^)]*(?:[+*?|]|\{\d*,?\d*\})[^)]*\)(?:[+*?]|\{\d*,?\d*\})|\\[1-9]")
 _REDOS_ADJACENT_WILDCARD_RE = re.compile(r"\.[+*]\??\.[+*]")
 _REDOS_UNBOUNDED_Q_RE = re.compile(r"(?<!\\)(?:[+*]|\{\d+,\})")
-MAX_TOOL_OUTPUT_CHARS = 18000
+MAX_TOOL_OUTPUT_CHARS = 32000
 # Embro 20.12: for the show archive completeness beats context; a whole list of moments must reach the model
-MAX_ARCHIVE_OUTPUT_CHARS = 60000
+MAX_ARCHIVE_OUTPUT_CHARS = 140000
 TAVILY_BASE_URL = "https://api.tavily.com"
-WEB_SEARCH_MAX_RESULTS = 8
-WEB_SEARCH_SNIPPET_CHARS = 800
+WEB_SEARCH_MAX_RESULTS = 12
+WEB_SEARCH_SNIPPET_CHARS = 1000
 WEB_EXTRACT_MAX_URLS = 5
 WEB_EXTRACT_MAX_CHARS = 8000
 WEB_CRAWL_MAX_PAGES = 8

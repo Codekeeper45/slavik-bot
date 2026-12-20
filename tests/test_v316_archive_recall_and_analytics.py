@@ -194,3 +194,26 @@ def test_games_check_allows_one_mafia_in_mini_games():
         "nights": [{"killed": ["В"]}],
     }
     assert ag.check(mini) == []
+
+
+async def test_collect_orders_by_score_and_includes_candidates_note(tmp_path: Path):
+    from slavik_bot.tool_domains._shared import MAX_ARCHIVE_OUTPUT_CHARS, MAX_TOOL_OUTPUT_CHARS
+    from slavik_bot.tool_domains.archive_scan import PAGE_CHARS
+
+    assert MAX_ARCHIVE_OUTPUT_CHARS >= 140000
+    assert MAX_TOOL_OUTPUT_CHARS >= 32000
+    assert ta.COLLECT_ANSWER_CHARS >= 115000
+    assert PAGE_CHARS >= 110000
+    assert ta.SEARCH_SHOW >= 40
+
+    db = tmp_path / "toster.db"
+    _make_db(db)
+    # Newer video (BBBBBBBBBBB, 20261101) scores 0.95; older video (AAAAAAAAAAA, 20260301) scores 0.60
+    llm = _LLM(decide=lambda p: 0.95 if "эль" in p else (0.60 if "Голосую" in p else 0.0))
+    r = await ta.exec_toster_archive(_ctx(tmp_path, llm), {"action": "search", "query": "спор"})
+    assert r["ok"] and r["found_total"] == 2
+    assert r["results"][0]["video"] == "Таверна ТостерГПТ #2"
+    assert r["results"][0]["moments"][0]["score"] == 0.95
+    assert r["results"][1]["moments"][0]["score"] == 0.6
+    assert "ВСЕ реально подходящие" in (r.get("candidates_note") or "")
+

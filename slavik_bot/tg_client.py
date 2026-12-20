@@ -5082,9 +5082,9 @@ class SlavikUserbot:
                         last_round_tools += 1
                     else:
                         break
-                keep_tail = max(6, last_round_tools)
+                keep_tail = max(10, last_round_tools)
                 total_msg_chars = sum(len(str(m.get("content") or "")) for m in messages)
-                if len(tool_idxs) > keep_tail and (total_msg_chars > 36000 or len(tool_idxs) > 10):
+                if len(tool_idxs) > keep_tail and (total_msg_chars > 180000 or len(tool_idxs) > 14):
                     for ti in tool_idxs[:-keep_tail]:
                         raw_c = str(messages[ti].get("content") or "")
                         if len(raw_c) > 1400:
