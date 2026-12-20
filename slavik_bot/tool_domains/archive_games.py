@@ -66,7 +66,7 @@ READ_PROMPT = _SHOW + """
 "days":[{{"n":1,"t":сек,"nominated":["кого выставили на голосование"],"out":["кого казнили"],"tie":true|false}}],
 "nights":[{{"n":1,"t":сек,"killed":[""],"don_check":"кого: шериф|не шериф","sheriff_check":"кого: мафия|не мафия","healed":""}}],
 "notes":[{{"t":сек,"what":"до 8 самых ярких или нелепых событий партии, по 8–18 слов, с именами"}}]}}
-Чего в субтитрах нет, оставь пустым, не придумывай. Выбывание тоже бери только из текста."""
+Если в партии все чёрные роли (дон, мафия, и маньяк, если он есть в правилах этой партии) и спецроли уже надёжно установлены по тексту, укажи для каждого из оставшихся участников role="мирный" с basis="вывод" (а если мирный статус назван ведущим или вскрылся после выбывания — basis="ведущий"). Если состав чёрных ролей неполный или спорный, оставь невыясненных без роли — не придумывай. Выбывание тоже бери только из текста."""
 
 
 def games_path(archive_path: str) -> Path:
@@ -214,6 +214,9 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
                        for name,counts in sorted(population.items())],
         "note": "Роли извлечены из субтитров. won=null — исход игрока не записан. Для сверки есть role_evidence, basis и ссылки. Игроки могут блефовать, сверяй заявления со словами ведущего и ночными действиями."
                 + ("; ничьи и выставления собраны не все, для «найди все» добавь scan" if tie or nominated_min else "")}
+    alias_pairs = [(a, b) for a, b in (("Клод", "Клод Опус"), ("Флэш", "Гемини Флэш")) if a in population and b in population]
+    if alias_pairs:
+        ans["same_character_labels"] = [list(p) for p in alias_pairs]
     if offset + len(out) < len(sel):
         ans["next_offset"] = offset + len(out)
     return ans
@@ -316,9 +319,10 @@ def check(got: dict[str, Any]) -> list[str]:
     if len(dons) != 1:
         bad.append(f"донов {len(dons)}: {', '.join(dons) or 'не назван'}")
     mafia = {p for p, r in roles.items() if r in ("дон", "мафия")}
-    if len(mafia) < 2:
-        bad.append(f"мафии всего {len(mafia)}")
     people = {str(p) for p in got.get("players") or []} | set(roles)
+    min_mafia = 1 if (people and len(people) <= 5) else 2
+    if len(mafia) < min_mafia:
+        bad.append(f"мафии всего {len(mafia)}")
     if len(mafia) > 2 and len(people) <= 9:
         bad.append(f"мафии {len(mafia)} на {len(people)} игроков: {', '.join(sorted(mafia))} (признание после финала бывает шуткой)")
     if sum(r == "шериф" for r in roles.values()) > 1:

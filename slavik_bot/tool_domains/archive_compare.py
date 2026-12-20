@@ -92,6 +92,9 @@ def compare(arch, *, video="", date_from="", date_to="", players=None, offset=0,
     if focus:
         result["not_in_index"] = [x for x in focus if x not in stats]
         result["games_by_group_size"] = dict(sorted(together.items()))
+    alias_pairs = [(a, b) for a, b in (("Клод", "Клод Опус"), ("Флэш", "Гемини Флэш")) if a in stats and b in stats]
+    if alias_pairs:
+        result["same_character_labels"] = [list(p) for p in alias_pairs]
     # Leave headroom for the tool envelope. Never truncate a source row or silently drop players.
     budget = 54000 - len(json.dumps(result, ensure_ascii=False))
     for row in evidence[offset:offset + limit]:

@@ -2314,23 +2314,25 @@ class LLMClient:
                 return "", "", "nsfw_bypass_moderated_video_model"
 
             cand_specs: list[str] = []
+            has_oc = bool(getattr(self.settings, "opencode_go_api_key", ""))
+            has_or = bool(getattr(self.settings, "openrouter_api_key", ""))
             if norm_spec.startswith("opencode-go/"):
-                if self.settings.opencode_go_api_key:
+                if has_oc:
                     cand_specs.append(norm_spec)
-                if self.settings.openrouter_api_key:
+                if has_or:
                     cand_specs.extend(["openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
             else:
                 or_id = norm_spec.split("/", 1)[1] if norm_spec.startswith("openrouter/") else norm_spec
                 if or_id in ("meta/muse-ember-1.1:free", "stealth/tinsel-alpha"):
-                    if self.settings.opencode_go_api_key:
+                    if has_oc:
                         cand_specs.append(DEFAULT_MUSE_OPENCODE_MODEL)
-                    if self.settings.openrouter_api_key:
+                    if has_or:
                         if or_id == "meta/muse-ember-1.1:free":
                             cand_specs.extend(["openrouter/meta/muse-ember-1.1:free", "openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
                         else:
                             cand_specs.extend(["openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
                 else:
-                    if self.settings.openrouter_api_key:
+                    if has_or:
                         cand_specs.append(f"openrouter/{or_id}")
                         if or_id == "meta/muse-ember-1.1":
                             cand_specs.append("openrouter/meta/muse-ember")

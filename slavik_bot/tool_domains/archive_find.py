@@ -102,7 +102,9 @@ class _Vocab:
                         share[w] += 1
             need = max(1, int(len(bgs) * 0.45))
             pq = phon(q)
-            thr = 0.86 if n <= 5 else 0.8
+            # On n=5 a 1-letter substitution («гемма»->«хемма») has ratio 4/5 = 0.80; 0.86 rejected ALL 1-char
+            # substitutions on 5-letter words while n=4 keeps 0.86 so «даун» does not pull «таун» (0.75).
+            thr = 0.86 if n <= 4 else 0.795
             sound = n >= 6          # a sound key of a short word is too coarse: «блядь» ~ «плот», «даун» ~ «таун»
             for w, k in share.items():
                 if k < need or w in out:
@@ -115,6 +117,32 @@ class _Vocab:
                 for w in self.by_phon.get(pq, ()):
                     if abs(len(w) - n) <= 2:
                         out.setdefault(w, "typo")
+            elif n == 5 and len(pq) >= 4:
+                # Exact phonetic twins for 5-letter names/words, gated by spelling ratio >= 0.60 so unrelated short words never leak in.
+                for w in self.by_phon.get(pq, ()):
+                    if w not in out and abs(len(w) - n) <= 1 and difflib.SequenceMatcher(None, q, w).ratio() >= 0.60:
+                        out[w] = "typo"
+            # Double-consonant ASR drops in inflected & prefixed forms (e.g. «гемма» -> «гема» -> «гему»/«геми»/«джема»),
+            # strictly keeping length <= len(dq)+1 so «гемини»/«гемени» never mix into «гемма».
+            dq = re.sub(r"(.)\1+", r"\1", q)
+            if dq != q and len(dq) >= 4:
+                if dq in self.counts:
+                    out.setdefault(dq, "typo")
+                for bg in {dq[i:i + 2] for i in range(len(dq) - 1)}:
+                    for w in self.by_bigram.get(bg, ()):
+                        if w not in out and abs(len(w) - len(dq)) <= 1 and difflib.SequenceMatcher(None, dq, w).ratio() >= 0.85:
+                            out[w] = "typo"
+                if dq[-1] in "аяеуюиыо":
+                    d_pre = dq[:-1]
+                    j = bisect.bisect_left(self.sorted_words, d_pre)
+                    while j < len(self.sorted_words) and self.sorted_words[j].startswith(d_pre):
+                        w = self.sorted_words[j]
+                        if w not in out and (
+                            (len(w) == len(dq) and w[-1] in "аяеуюиы")
+                            or (len(w) == len(dq) + 1 and w[-2:] in ("ой", "ей", "ом", "ем", "ам", "ах"))
+                        ):
+                            out[w] = "typo"
+                        j += 1
         if n >= 5:
             # glued at the front: «игемма», «чатгемини» (rare, so a scan of words that contain q is fine)
             for w in self.by_bigram.get(q[:2], ()):
@@ -378,15 +406,28 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             res["next_offset"] = offset + len(shown)
             res["next"] = f"следующие строки: offset={offset + len(shown)}"
         if not exact_only and len(q_toks)==1 and spk:
-            # Speaker-specific alternatives, including glued fragments and short names.
+            # Speaker-specific alternatives, including glued fragments, deduplicated stems and phonetic ASR typos.
             # Never treat them as literal occurrences or use them as audio automatically.
             word = q_toks[0]
+            dword = re.sub(r"(.)\1+", r"\1", word)
+            pword = phon(word)
             counts = speaker_counts(arch, speaker)
-            other = [w for w in counts if w not in used_forms and len(word)>=3 and
-                     (word in w or phon(w)==phon(word) or (abs(len(w)-len(word))<=1 and
-                      difflib.SequenceMatcher(None,w,word).ratio() >= max(0.66,1-1/len(word)-0.001)))]
+            other = [
+                w for w in counts
+                if w not in used_forms and len(word) >= 3 and (
+                    word in w
+                    or (len(dword) >= 4 and dword in w)
+                    or phon(w) == pword
+                    or (len(pword) >= 4 and abs(len(w) - len(word)) <= 2
+                        and difflib.SequenceMatcher(None, pword, phon(w)).ratio() >= 0.78
+                        and difflib.SequenceMatcher(None, word, w).ratio() >= 0.50)
+                    or (len(dword) >= 4 and len(w) <= len(dword) + 2 and w.endswith(dword[1:]))
+                    or (abs(len(w) - len(word)) <= 1
+                        and difflib.SequenceMatcher(None, w, word).ratio() >= max(0.66, 1 - 1 / len(word) - 0.001))
+                )
+            ]
             if other:
-                res["speaker_dictionary"] = {w:counts[w] for w in sorted(other,key=lambda t:-counts[t])}
+                res["speaker_dictionary"] = {w: counts[w] for w in sorted(other, key=lambda t: -counts[t])[:40]}
                 res["dictionary_scope"] = "Весь словарь персонажа, включая другие видео. Наводки вне счёта, сверь через find/read."
         if any(f["kind"] in ("typo", "glued") for f in res["forms_found"]):
             res["check_forms"] = ("typo/glued — написания субтитров, похожие на искомое: проверь по forms_found, нет ли "
