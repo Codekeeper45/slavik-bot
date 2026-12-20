@@ -51,18 +51,18 @@
       "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
+      "gitHead": "2fca58fbbe6fa82794b8fc99fc788c68885d2c66",
+      "sourceFingerprint": "sha256:0eddfadf94ce6e470f9e231f7d8f15f1a6297678e5542803d34cdbedb872f08a",
       "pageVersion": "sha256:c5cdbaea95e068f93b7b43058430943c563ec8ddad0a68a98c2215188df5e608",
       "completedBy": "codex",
-      "completedRunId": "5073841e-c091-45d0-b655-d871be5168fe",
-      "gitHead": "2fca58fbbe6fa82794b8fc99fc788c68885d2c66",
-      "sourceFingerprint": "sha256:0eddfadf94ce6e470f9e231f7d8f15f1a6297678e5542803d34cdbedb872f08a"
+      "completedRunId": "5073841e-c091-45d0-b655-d871be5168fe"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
-      "pageVersion": "sha256:b1c5871097d64bf0c70ecd42867d37c68eb0d5390d1229ca238a0f2b547480e6",
+      "pageVersion": "sha256:9da6f018cc18138064732ffd65f5924f3cd7ff97d27301dfa9a8b5f692e03e61",
       "completedBy": "codex",
-      "completedRunId": "5073841e-c091-45d0-b655-d871be5168fe",
-      "gitHead": "2fca58fbbe6fa82794b8fc99fc788c68885d2c66",
-      "sourceFingerprint": "sha256:0eddfadf94ce6e470f9e231f7d8f15f1a6297678e5542803d34cdbedb872f08a"
+      "completedRunId": "95fcace2-f81f-4e5b-b35c-b12ea1a162c6",
+      "gitHead": "55f6d4d8ea5947e8f5ab66ebc47e83d0a7c4aaa7",
+      "sourceFingerprint": "sha256:88f448ae5f44293fa2b9af18748b8db87d790ce8b8d31ab4a354120fd90c9800"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
       "gitHead": "5c7f65331931b899405a77a67214172f3c57bc89",

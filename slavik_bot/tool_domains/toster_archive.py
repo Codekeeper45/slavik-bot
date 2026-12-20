@@ -46,7 +46,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             "related: поиск похожих фрагментов по готовому примеру video и t без сетевой модели, даже на лимите; "
             "похожие фрагменты — наводки. Пересказ прошлой игры не образует новую партию. "
             "events: найди эпизоды по нескольким queries (фразы или префиксы), сверяй соседние реплики и продолжай с next_offset. "
-            "Число совпадений слов не равно числу событий. "
+            "Совпадения слов могут относиться к одному событию. Для частот слов по всему архиву есть word_counts (см. schema). Реплики с именем могут быть обращением, донатом или пересказом. Самопредставления проверяй по тексту и соседям. "
             "find: автосубтитры, exact_occurrences дословно, total_occurrences с вариантами и частичными, speaker_dictionary для поиска ослышек (+speaker): ищет и искажённые субтитрами написания "
             "(формы, опечатки, похожее звучание, склейки), отдаёт полный счёт по персонажам и видео, все формы с числом "
             "(ложные вычти), строки страницами (offset) и by_meaning — пересказы по смыслу; для «найди все», «сколько раз» "
@@ -1228,11 +1228,17 @@ class TosterArchive:
                 chars = [r[0] for r in conn.execute("SELECT name FROM characters ORDER BY bubbles DESC")]
             except sqlite3.Error:
                 chars = []
+            guide = SCHEMA_GUIDE
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='word_counts'").fetchone():
+                guide += ("\n• word_counts(form,n,videos) — отдельные слова субтитров готовых выпусков в нижнем регистре, "
+                          "с пунктуацией как в words. Частота n и число видео для каждой формы. "
+                          "SELECT form,n,videos FROM word_counts WHERE form GLOB 'свет*' ORDER BY n DESC. "
+                          "Для объединения форм суммируй n, число видео пересекается. Отбор по персонажу и дате через words и utterances.")
             return {"applied": {"action": "schema"}, "coverage": self._coverage(vids),
                     "archive": {"videos": sum(1 for v in vids.values() if v["stage"] == "done"),
                                 "dates": f"{_date_h(str(span[0] or ''))} — {_date_h(str(span[1] or ''))}",
                                 "hours": span[2], "utterances": n_utt, "characters": chars},
-                    "guide": SCHEMA_GUIDE}
+                    "guide": guide}
 
     def sql(self, query: str, params: Optional[list[Any]] = None, limit: int = 50,
             timeout_s: float = 6.0) -> dict[str, Any]:
@@ -1583,11 +1589,12 @@ async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[li
 
 async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     out = await _execute(ctx,args)
-    if out.get("ok") and args.get("action") in ("videos","games","find","scan","search"):
+    action = str(args.get("action") or "search").strip().lower()
+    if out.get("ok") and action in ("videos", "games", "find", "scan", "search"):
         from .archive_pending import pending
         arch = TosterArchive.get(str(ctx.settings.toster_archive_db))
-        snapshot = await asyncio.to_thread(pending,arch,query=str(args.get("query") or "") if args["action"]=="find" else "",
-                                           limit=3, date_from=str(args.get("date_from") or ""),
+        snapshot = await asyncio.to_thread(pending,arch,query=str(args.get("query") or "") if action == "find" else "",
+                                           video=str(args.get("video") or ""), limit=3, date_from=str(args.get("date_from") or ""),
                                            date_to=str(args.get("date_to") or ""))
         if snapshot:
             out["pending"] = snapshot

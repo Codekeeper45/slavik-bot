@@ -252,21 +252,30 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             params = ()
         hits: list[dict[str, Any]] = []
         prev = None
-        tail: list[str] = []
+        tail: list[tuple[str, sqlite3.Row]] = []
         for r in conn.execute(sql, params):
             if r["video_id"] not in allowed or (spk and r["speaker"] not in spk):
                 prev, tail = None, []
                 continue
             toks = _TOKEN_RE.findall(_norm(r["text"]))
-            if len(groups)>1 and prev and prev["video_id"]==r["video_id"] and prev["speaker"]==r["speaker"] and 0 <= r["start"]-prev["end"] <= 2:
-                joined = tail + toks[:len(groups)-1]
+            if len(groups) > 1:
+                if (not prev or prev["video_id"] != r["video_id"] or prev["speaker"] != r["speaker"]
+                        or not 0 <= r["start"] - prev["end"] <= 2):
+                    tail.clear()
+                # Carry at most a phrase of context. Only count a match when its last token arrives.
+                width = len(groups) - 1
+                joined = tail + [(t, r) for t in toks[:width]]
                 for i in range(len(tail)):
-                    run = joined[i:i+len(groups)]
-                    if len(run)==len(groups) and all(t in g for t,g in zip(run,groups)):
-                        line = dict(prev, text=prev["text"]+" "+r["text"], end=r["end"])
+                    chunk = joined[i:i+len(groups)]
+                    run = [t for t, _ in chunk]
+                    if len(run) == len(groups) and all(t in g for t, g in zip(run, groups)):
+                        lines = {row["id"]: row for _, row in chunk}
+                        line = dict(chunk[0][1], text=" ".join(row["text"] for row in lines.values()),
+                                    end=r["end"], confidence=min((row["confidence"] or 0) for row in lines.values()))
                         hits.append(dict(r=line, pos=[], partial=False, occ=1, forms=sorted(set(run)),
-                                         exact=int(run==q_toks), seam=True))
-            prev, tail = r, toks[-(len(groups)-1):] if len(groups)>1 else []
+                                         exact=int(run == q_toks), seam=list(lines)))
+                tail = (tail + [(t, r) for t in toks[-width:]])[-width:]
+                prev = r
             if len(groups)==1:
                 pos = [i for i,t in enumerate(toks) if t in groups[0]]
                 occ, exact, partial = len(pos), toks.count(q_toks[0]), False
@@ -324,7 +333,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
                 "at": clock_fn(t_word) if clock_fn else round(t_word, 1),
                 "link": link_fn(r["video_id"], t_word - 2) if link_fn else "",
                 "source": r["source"], "confidence": r["confidence"], "id": r["id"],
-                "exact": h["exact"], **({"across_lines": True} if h.get("seam") else {}),
+                "exact": h["exact"], **({"across_lines": True, "line_ids": h["seam"]} if h.get("seam") else {}),
                 "said_as": h["forms"], **({"partial": True} if h["partial"] else {}), "text": snippet,
             })
         kinds = {v["form"]: v["kind"] for vs in variants.values() for v in vs}

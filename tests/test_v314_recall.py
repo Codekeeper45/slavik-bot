@@ -81,3 +81,27 @@ async def test_unassigned_short_separate_from_speaker_evidence(tmp_path):
     data=await ta.exec_toster_archive(ctx,dict(action="pending",query="Кими"))
     assert len(data["catalog"])==data["matches"]==1
     assert "speaker" not in data["rows"][0] and data["rows"][0]["video"]=="C"*11
+
+
+def test_long_phrase_across_three_captions(tmp_path):
+    arch = _arch(tmp_path / "word.db")
+    d = sqlite3.connect(arch.path)
+    for i, word in enumerate(("ты", "должен", "помнить", "меня"), 45):
+        d.execute("INSERT INTO utterances VALUES(?,?,?,?,?,?,?,?)",
+                  (i, "AAAAAAAAAAA", i + 100, i + 101, "Кими", "bubble", .9, word))
+    d.commit()
+    assert "word_counts(" not in arch.schema()["guide"]
+    d.execute("CREATE TABLE word_counts(form,n,videos)")
+    d.close()
+    assert "word_counts(" in arch.schema()["guide"]
+    r = find(arch, "ты должен помнить меня", exact_only=True)
+    assert r["exact_occurrences"] == 1
+    assert r["rows"][0]["line_ids"] == [45, 46, 47, 48]
+
+
+async def test_pending_scope_does_not_mix_episodes(tmp_path):
+    ctx = _ctx(tmp_path, None)
+    (tmp_path / "pending.json").write_text(json.dumps({
+        "C"*11: dict(title="Short", stage="detected", upload_date="20261202", words=[[1, "Кими"]])}))
+    data = await ta.exec_toster_archive(ctx, dict(action="find", video="A"*11, query="Кими"))
+    assert data["ok"] and not data.get("pending")
