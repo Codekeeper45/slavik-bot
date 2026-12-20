@@ -525,6 +525,9 @@ def _extract_reasoning_text(msg: dict[str, Any]) -> str:
 
 
 CUSTOM_PREFIX = "custom/"   # models of the OpenAI-compatible provider set in the panel or .env
+# Muse Image 2 through Embro's muse2api gateway (settings.muse_image_*); takes at most 4 references
+MUSE_IMAGE_SPEC = "muse/image"
+MUSE_IMAGE_MAX_REFS = 4
 
 
 class LLMClient:
@@ -3376,6 +3379,9 @@ class LLMClient:
                 continue
             norm_refs.append(await asyncio.to_thread(_normalize_ref_image, raw_bytes, mime or "image/jpeg"))
 
+        if mdl.startswith("muse/"):
+            return await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img)
+
         def _is_retryable_status(code: int) -> bool:
             return code in (500, 502, 503, 504)
 
@@ -3677,6 +3683,61 @@ class LLMClient:
             error="image_generation_failed",
         )
         raise RuntimeError("Не удалось сгенерировать изображение ни через одну доступную модель")
+
+    async def _generate_image_muse(
+        self, prompt: str, refs: list[tuple[bytes, str, str]], aspect_ratio: str, t0: float,
+    ) -> tuple[bytes, str]:
+        """One picture from Muse Image 2 via the muse2api gateway (OpenAI images API shape).
+        Muse redraws from the references (no inpainting), so an edit becomes a new picture after them."""
+        s = self.settings
+        if not s.muse_image_api_key:
+            raise RuntimeError("Muse Image 2 не подключён")
+        body: dict[str, Any] = {"model": s.muse_image_model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
+        if aspect_ratio and aspect_ratio != "auto":
+            body["size"] = aspect_ratio
+        if refs:
+            body["image"] = [f"data:{rm};base64,{base64.b64encode(rb).decode('ascii')}" for rb, rm, _ in refs[:MUSE_IMAGE_MAX_REFS]]
+        err = ""
+        try:
+            r = await self._http.post(
+                f"{s.muse_image_base_url}/images/generations",
+                headers={"Authorization": f"Bearer {s.muse_image_api_key}", "Content-Type": "application/json"},
+                json=body, timeout=httpx.Timeout(300.0, connect=10.0),
+            )
+            rj: Any = None
+            try:
+                rj = r.json()
+            except Exception:
+                rj = None
+            refusal = _detect_image_safety_refusal(status_code=r.status_code, body_text=(r.text or "")[:600], payload=rj)
+            if refusal:
+                self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, ok=False, error="image_model_safety_refusal",
+                                     latency_ms=int((time.monotonic() - t0) * 1000))
+                raise ImageModelSafetyRefusal(f"Muse Image 2 отклонил запрос своим фильтром ({refusal[:120]})")
+            if r.is_success and isinstance(rj, dict):
+                for item in rj.get("data") or []:
+                    b64 = str((item or {}).get("b64_json") or "")
+                    raw = base64.b64decode(b64) if b64 else b""
+                    ok_img = _validate_decoded_image(raw, "image/png") if raw else None
+                    if ok_img:
+                        self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, images_count=1, ok=True,
+                                             latency_ms=int((time.monotonic() - t0) * 1000))
+                        return ok_img
+                err = "Muse вернул пустой ответ без картинки"
+            else:
+                e_obj = (rj or {}).get("error") if isinstance(rj, dict) else None
+                msg = (e_obj or {}).get("message") if isinstance(e_obj, dict) else ""
+                err = f"Muse HTTP {r.status_code}: {str(msg or r.text or '')[:160]}"
+        except ImageModelSafetyRefusal:
+            raise
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            err = "Muse не ответил за 5 минут"
+        except httpx.HTTPError as e:
+            err = f"шлюз Muse недоступен ({type(e).__name__})"
+        log.warning("Muse Image 2 failed: %s", err)
+        self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, ok=False, error=err[:120],
+                             latency_ms=int((time.monotonic() - t0) * 1000))
+        raise RuntimeError(f"Не удалось нарисовать через Muse Image 2: {err}")
 
     async def _extract_chat_image(self, res: dict[str, Any]) -> Optional[tuple[bytes, str]]:
         from .netguard import safe_get

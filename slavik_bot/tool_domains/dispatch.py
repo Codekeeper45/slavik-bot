@@ -6,6 +6,15 @@ from ._shared import *  # noqa: F401,F403
 from .batch_helpers import MAX_ART_PARTICIPANTS
 
 
+def _art_quota_warning(c: Any, cap_a: int, why_a: str) -> str:
+    """Pre-flight note when the GPT Image limit is at 0: Muse Image 2 takes over while messages last."""
+    if getattr(c.quotas, "muse_image_ready", False):
+        return (f"ℹ️ Лимит картинок GPT Image: 0/{cap_a} ({why_a}). generate_art всё равно нарисует — через Muse Image 2, "
+                "пока у человека есть сообщения; скажи ему, что эта картинка от Muse.")
+    return (f"⚠️ ПРЕДУПРЕЖДЕНИЕ ПО АРТ-КВОТЕ: осталось 0/{cap_a} генераций ({why_a}). "
+            "Вызов generate_art вернёт ОТКАЗ_ПО_ЛИМИТУ — если просили нарисовать, сразу честно скажи про лимит (или покажи найденный реф).")
+
+
 class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
@@ -511,10 +520,11 @@ class ToolDispatchMixin:
                     kind="art",
                     is_dm=c.is_dm,
                     skip_cooldown=(c.art_jobs_spawned_in_turn > 0),
+                    allow_muse=True,
                 )
                 if not q.allowed:
                     from ..quotas import format_quota_denial_reason
-                    return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
+                    return f"ОТКАЗ_ПО_ЛИМИТУ ({c.sender_name}): {format_quota_denial_reason(q)}"
                 # Same slot layout the art pipeline applies, so the reply names exactly what the generator gets.
                 from .batch_helpers import layout_ref_slots
                 _explicit = ([f"фото #{rmid}" for rmid in ref_msg_ids_clean] + [f"сейф#{mid_v}" for mid_v in media_ids]
@@ -566,6 +576,7 @@ class ToolDispatchMixin:
                     # v15.2: the art director and the self-check read the person's own words, not only the retelling
                     ask={"msg_id": int(c.msg_id or 0), "author": c.sender_name, "text": str(c.trigger_text or "")[:1200],
                          "reply_to": int(c.reply_to_id or 0), **({"exact_caption": exact} if exact else {})},
+                    engine=getattr(q, "engine", ""),
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
                     job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
@@ -578,6 +589,9 @@ class ToolDispatchMixin:
                 miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 mode_note = " | edit_mode=True" if eff_edit_mode else ""
+                if getattr(q, "engine", "") == "muse":
+                    mode_note += (f" | РИСУЕТ MUSE IMAGE 2: {q.detail}. Muse берёт не больше 4 рефов и рисует заново по ним "
+                                  "(точную правку картинки не гарантирует)")
                 prm_echo = f" | запрос: «{prompt[:140]}»"
                 batch_note = (
                     f" В этом ходе это генерация №{c.art_jobs_spawned_in_turn}: все придут ОДНИМ альбомом вместе с картинками "
@@ -791,8 +805,7 @@ class ToolDispatchMixin:
                         rem_a, cap_a, why_a = await c.quotas.peek_art_remaining(c.chat_id, c.sender_id)
                         if rem_a <= 0:
                             sections.append(
-                                f"⚠️ ПРЕДУПРЕЖДЕНИЕ ПО АРТ-КВОТЕ: осталось 0/{cap_a} генераций ({why_a}). "
-                                "Вызов generate_art вернёт ОТКАЗ_ПО_ЛИМИТУ — если просили нарисовать, сразу честно скажи про лимит (или покажи найденный реф)."
+                                _art_quota_warning(c, cap_a, why_a)
                             )
                     return wrap_untrusted("найденные визуальные референсы этого чата (по каждому запросу)", "\n\n".join(sections))
 
@@ -953,8 +966,7 @@ class ToolDispatchMixin:
                     rem_a, cap_a, why_a = await c.quotas.peek_art_remaining(c.chat_id, c.sender_id)
                     if rem_a <= 0:
                         lines.append(
-                            f"⚠️ ПРЕДУПРЕЖДЕНИЕ ПО АРТ-КВОТЕ: осталось 0/{cap_a} генераций ({why_a}). "
-                            "Вызов generate_art вернёт ОТКАЗ_ПО_ЛИМИТУ — если просили нарисовать, сразу честно скажи про лимит (или покажи найденный реф)."
+                            _art_quota_warning(c, cap_a, why_a)
                         )
                 return wrap_untrusted("найденные визуальные референсы этого чата", "\n".join(lines))
 

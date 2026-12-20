@@ -38,6 +38,12 @@ class Settings:
     openrouter_base_url: str = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
     openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
 
+    # Embro's own muse2api gateway on Kubik: Muse Image 2 draws once a person's GPT Image limit is spent
+    # and they still have messages left. Without a key the fallback is off and the limit works as before.
+    muse_image_base_url: str = os.getenv("MUSE_IMAGE_BASE_URL", "http://127.0.0.1:18610/v1").rstrip("/")
+    muse_image_api_key: str = os.getenv("MUSE_IMAGE_API_KEY", "")
+    muse_image_model: str = os.getenv("MUSE_IMAGE_MODEL", "muse-image")
+
     cliproxy_base_url: str = os.getenv("CLIPROXY_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/")
     cliproxy_api_key: str = os.getenv("CLIPROXY_API_KEY", "")
     cliproxy_management_password: str = os.getenv("CLIPROXY_MANAGEMENT_PASSWORD", "")

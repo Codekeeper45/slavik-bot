@@ -116,6 +116,28 @@ async def ranking(db, jid, offset=0):
     )
 
 
+async def counts(db, jid):
+    """Exact totals over the whole collected sample: code counts, the model reads them (20.12: a 9-hour job
+    on 162k messages ended with "no verifiable count" while the same count took 0.4 s)."""
+    people = await rows(
+        db,
+        """WITH r AS (
+        SELECT sender_id, count(*) n, count(score) rated, sum(score>0) positive, max(msg_id) last_id
+        FROM analysis_rows WHERE job_id=? AND is_bot=0 AND sender_id!=0 GROUP BY sender_id HAVING rated>0
+        ) SELECT a.sender_name, n, rated, positive FROM r JOIN analysis_rows a ON a.job_id=? AND a.msg_id=r.last_id
+        ORDER BY positive DESC, rated DESC, r.sender_id LIMIT 30""",
+        jid,
+        jid,
+    )
+    labels = await rows(
+        db,
+        """SELECT label, count(*) n FROM analysis_rows WHERE job_id=? AND is_bot=0 AND score IS NOT NULL
+        GROUP BY label ORDER BY n DESC LIMIT 20""",
+        jid,
+    )
+    return {"people": people, "labels": labels}
+
+
 async def pending_brief(db, cid, actor):
     if not getattr(db, "conn", None):
         return ""
@@ -545,6 +567,7 @@ async def reduce_notes(bot, job, spec):
         "coverage": totals,
         "requested": spec["limit"],
         "top": await ranking(db, jid),
+        "counts": await counts(db, jid),
         "notes": [r["note"] for r in notes],
     }
     answer = await ask(
@@ -556,7 +579,10 @@ async def reduce_notes(bot, job, spec):
         "Сверь ответ с исходной задачей и всеми amendments. Для сравнения укажи конкретные совпадения, "
         "различия и примеры с номерами сообщений. Различай выводы по выборке и утверждения других авторов. "
         "top — первые 30 по adjusted = среднее × rated/(rated+30), учитываются только оценённые "
-        "реплики, без ботов. Для рейтинга поясни метод. Охват будет добавлен автоматически.",
+        "реплики, без ботов. Для рейтинга поясни метод. counts — точные числа по всей выборке: n — все "
+        "сообщения человека, rated — сколько подошло под критерий, positive — с оценкой выше нуля, labels — "
+        "сколько раз встретилась каждая метка. На вопросы «сколько / кто больше» отвечай этими числами, "
+        "а не по заметкам. Охват будет добавлен автоматически.",
         payload,
     )
     if not answer or len(answer.encode("utf-16-le")) > 7600:

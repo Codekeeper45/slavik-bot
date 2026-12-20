@@ -322,13 +322,17 @@ def evaluate_turn_anomalies(
     # with a ~20k static system/history prefix do NOT drown real anomalies in false token_burn noise.
     uncached_in = max(0, pt - cat)
     eff_tok = uncached_in + int(cat * 0.12) + ct
+    # A cold cache on the first round is the price of starting, not waste: one round's prompt is not counted as burn
+    # (20.12 review: 45 of 69 "suspicious" turns were just a cold start or one ordinary tool call).
+    cold_start = min(uncached_in, pt // max(1, rounds))
+    burn_tok = eff_tok - cold_start
     has_async_art = bool(set(tnames) & {"generate_art", "generate_sticker_set"})
     has_sticker_send = "send_sticker" in tnames
     if (
-        eff_tok >= 25_000
+        burn_tok >= 25_000
         or tot_tok >= 140_000
         or (
-            eff_tok >= 15_000
+            burn_tok >= 15_000
             and final_text_len < 240
             and not sent_media_or_voice
             and not has_async_art
@@ -337,7 +341,7 @@ def evaluate_turn_anomalies(
         )
     ):
         flags.append("token_burn")
-        score += 20 if (eff_tok < 45_000 and tot_tok < 250_000) else 30
+        score += 20 if (burn_tok < 45_000 and tot_tok < 250_000) else 30
 
     slow_thr = 45_000 if has_heavy_tool else 20_000
     if wall >= slow_thr:

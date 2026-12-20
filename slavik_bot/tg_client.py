@@ -225,6 +225,7 @@ class SlavikUserbot:
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
+        self.quotas.muse_image_ready = bool(getattr(settings, "muse_image_api_key", ""))
         self.sender = AntiBanSender(
             max_msgs_per_min=settings.global_max_msgs_per_min,
             min_cross_chat_gap_sec=settings.min_cross_chat_gap_sec,
@@ -3983,6 +3984,8 @@ class SlavikUserbot:
         incoming = current_scope()
         turn_id = (incoming["turn_id"] if incoming["chat_id"] == chat_id and incoming["msg_id"] == msg_id else "") or uuid.uuid4().hex[:16]
         _pre_t0 = time.monotonic()
+        # Where the time before the coach goes, step by step (20.12: 2.4 s median, not yet broken down)
+        _pre_marks: list[tuple[str, float]] = [("start", _pre_t0)]
         self._active_turns_count = int(getattr(self, "_active_turns_count", 0) or 0) + 1
         self._last_turn_activity_ts = _pre_t0
         _scope_cm = telemetry_scope(
@@ -4021,6 +4024,7 @@ class SlavikUserbot:
         recent = mark_other_topic_rows(recent, thread_id, general=not thread_id)
         summary_row = await self.db.get_summary(chat_id)
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
+        _pre_marks.append(("history", time.monotonic()))
         # Focused dossier selection: current sender + reply target + up to 5 active recent participants + mentioned users
         focused_uids: list[int] = [int(sender_id)]
         if tgt_for_recall and not tgt_for_recall.get("is_bot") and int(tgt_for_recall.get("sender_id") or 0) > 0:
@@ -4114,6 +4118,54 @@ class SlavikUserbot:
             except Exception:
                 return await self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text)
 
+        # Stickers/GIFs by meaning: started here, beside the reads below, awaited only when the context is built
+        # (20.12: done serially it was the largest pre-turn step, ~2.3 s median).
+        _media_task: Optional[asyncio.Task] = None
+        if chat.get("allow_stickers", 1):
+            from .sticker_gif_engine import search_gifs_hybrid, search_stickers_hybrid
+
+            # Search by MEANING of what Slavik is answering: the words, or what is pictured when a person sent only a sticker/photo.
+            _trig_row_st = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
+            st_q = " ".join(filter(None, [
+                (trigger_text or "").strip(),
+                str((_trig_row_st or {}).get("media_desc") or "").strip()[:160],
+                quote_text,
+                str((tgt_for_recall or {}).get("text") or (tgt_for_recall or {}).get("media_desc") or "").strip()[:160],
+            ])).strip()[:240] or recall_query[:220]
+
+            async def _match_media() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                fav_st_ids: set[int] = set()
+                try:
+                    from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
+                    if self.memory_engine is not None:
+                        fav_st_ids = await list_favorite_sticker_doc_ids(self.memory_engine, chat_id)
+                except Exception:
+                    fav_st_ids = set()
+
+                async def _find_media(use_vector: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                    (st_hits, _), (gf_hits, _) = await asyncio.gather(
+                        search_stickers_hybrid(
+                            self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8,
+                            favorite_doc_ids=fav_st_ids, use_vector=use_vector,
+                        ),
+                        search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=use_vector)
+                        if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
+                    )
+                    return st_hits, gf_hits
+
+                try:
+                    # Lexical/FTS5 first (0 embedding calls); the vector leg only on direct turns when lexical found <3 stickers.
+                    found = await _find_media(False)
+                    if trigger_kind == "direct" and len(found[0]) < 3 and len(st_q) >= 16:
+                        try:
+                            found = await asyncio.wait_for(_find_media(True), timeout=1.5)
+                        except asyncio.TimeoutError:
+                            pass
+                    return found
+                except Exception:
+                    return [], []
+
+            _media_task = asyncio.create_task(_match_media())
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_music_tracks, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
             _search_community_lore(),
             self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
@@ -4138,91 +4190,16 @@ class SlavikUserbot:
                 chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
             ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         )
+        _pre_marks.append(("gather", time.monotonic()))
         if recent_art_gens and hasattr(self.db, "attach_art_originals"):
             try:
                 await self.db.attach_art_originals(chat_id, recent_art_gens)
             except Exception as exc:
                 log.debug("art originals unavailable: %s", exc)
-        matched_stickers: list[dict[str, Any]] = []
-        matched_gifs: list[dict[str, Any]] = []
         sticker_packs_summary = ""
-        recent_media_note = ""
-        if chat.get("allow_stickers", 1):
-            from .sticker_gif_engine import (
-                format_all_sticker_packs_summary,
-                search_gifs_hybrid,
-                search_stickers_hybrid,
-            )
-
-            if stickers:
-                sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=480)
-            # Search by MEANING of what Slavik is answering: the words, or what is pictured when a person sent only a sticker/photo.
-            _trig_row_st = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
-            st_q = " ".join(filter(None, [
-                (trigger_text or "").strip(),
-                str((_trig_row_st or {}).get("media_desc") or "").strip()[:160],
-                quote_text,
-                str((tgt_for_recall or {}).get("text") or (tgt_for_recall or {}).get("media_desc") or "").strip()[:160],
-            ])).strip()[:240] or recall_query[:220]
-            fav_st_ids: set[int] = set()
-            try:
-                from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
-                if stickers and self.memory_engine is not None:
-                    fav_st_ids = await list_favorite_sticker_doc_ids(self.memory_engine, chat_id)
-            except Exception:
-                fav_st_ids = set()
-
-            async def _find_media(use_vector: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-                (st_hits, _), (gf_hits, _) = await asyncio.gather(
-                    search_stickers_hybrid(
-                        self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8,
-                        favorite_doc_ids=fav_st_ids, use_vector=use_vector,
-                    )
-                    if stickers else asyncio.sleep(0, result=([], 0.0)),
-                    search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=use_vector)
-                    if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
-                )
-                return st_hits, gf_hits
-
-            try:
-                # Lexical/FTS5 first (0ms, 0 Gemini Embedding calls!); hit vector leg ONLY on direct turns when lexical found <3 stickers!
-                matched_stickers, matched_gifs = await _find_media(False)
-                if trigger_kind == "direct" and len(matched_stickers) < 3 and len(st_q) >= 16:
-                    try:
-                        matched_stickers, matched_gifs = await asyncio.wait_for(_find_media(True), timeout=1.5)
-                    except asyncio.TimeoutError:
-                        pass
-            except Exception:
-                matched_stickers, matched_gifs = [], []
-            if stickers and len(matched_stickers) < 5:
-                # Few meaning hits: show described stickers he has used least, one per pack, so the choice stays varied.
-                seen_ms = {int(x["doc_id"]) for x in matched_stickers}
-                by_pk_r: dict[str, list[dict[str, Any]]] = {}
-                for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x.get("use_count") or 0))):
-                    if int(st_r["doc_id"]) not in seen_ms:
-                        by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
-                for bucket_r in by_pk_r.values():
-                    if bucket_r and len(matched_stickers) < 6:
-                        matched_stickers.append(bucket_r[0])
-            # A fact, not a rule: which stickers/GIFs he has already sent here lately.
-            _sent_media_facts: list[str] = []
-            _bot_steps = 0
-            for _rm_m in reversed(recent or ()):
-                if not _rm_m.get("is_bot"):
-                    continue
-                _mt_low = str(_rm_m.get("media_type") or "").strip().lower()
-                if _mt_low in ("sticker", "стикер", "gif", "гифка"):
-                    _md_low = re.sub(r"\s+", " ", str(_rm_m.get("media_desc") or "")).strip()[:56]
-                    _sent_media_facts.append(
-                        ("стикер" if _mt_low in ("sticker", "стикер") else "GIF")
-                        + (f" «{_md_low}»" if _md_low else "")
-                        + (f" ({_bot_steps} твоих реплик назад)" if _bot_steps else " (последним сообщением)")
-                    )
-                    if len(_sent_media_facts) >= 3:
-                        break
-                _bot_steps += 1
-            if _sent_media_facts:
-                recent_media_note = "Недавно здесь уже кидал: " + "; ".join(_sent_media_facts)
+        if chat.get("allow_stickers", 1) and stickers:
+            from .sticker_gif_engine import format_all_sticker_packs_summary
+            sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=480)
         self_prof = getattr(self, "_self_profile_cache", None)
         if not isinstance(self_prof, dict):
             try:
@@ -4348,6 +4325,47 @@ class SlavikUserbot:
             matches = await search_self_entries(self.db, chat_id, trigger_text)
             existing = {item.get("content") for item in self_lore_hits or ()}
             self_lore_hits = list(self_lore_hits or ()) + [m for m in matches if m["content"] not in existing]
+        matched_stickers: list[dict[str, Any]] = []
+        matched_gifs: list[dict[str, Any]] = []
+        recent_media_note = ""
+        if _media_task is not None:
+            try:
+                matched_stickers, matched_gifs = await _media_task
+            except Exception:
+                matched_stickers, matched_gifs = [], []
+            if not stickers:
+                matched_stickers = []
+            matched_stickers, matched_gifs = list(matched_stickers), list(matched_gifs)
+            _pre_marks.append(("stickers", time.monotonic()))
+            if stickers and len(matched_stickers) < 5:
+                # Few meaning hits: show described stickers he has used least, one per pack, so the choice stays varied.
+                seen_ms = {int(x["doc_id"]) for x in matched_stickers}
+                by_pk_r: dict[str, list[dict[str, Any]]] = {}
+                for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x.get("use_count") or 0))):
+                    if int(st_r["doc_id"]) not in seen_ms:
+                        by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
+                for bucket_r in by_pk_r.values():
+                    if bucket_r and len(matched_stickers) < 6:
+                        matched_stickers.append(bucket_r[0])
+            # A fact, not a rule: which stickers/GIFs he has already sent here lately.
+            _sent_media_facts: list[str] = []
+            _bot_steps = 0
+            for _rm_m in reversed(recent or ()):
+                if not _rm_m.get("is_bot"):
+                    continue
+                _mt_low = str(_rm_m.get("media_type") or "").strip().lower()
+                if _mt_low in ("sticker", "стикер", "gif", "гифка"):
+                    _md_low = re.sub(r"\s+", " ", str(_rm_m.get("media_desc") or "")).strip()[:56]
+                    _sent_media_facts.append(
+                        ("стикер" if _mt_low in ("sticker", "стикер") else "GIF")
+                        + (f" «{_md_low}»" if _md_low else "")
+                        + (f" ({_bot_steps} твоих реплик назад)" if _bot_steps else " (последним сообщением)")
+                    )
+                    if len(_sent_media_facts) >= 3:
+                        break
+                _bot_steps += 1
+            if _sent_media_facts:
+                recent_media_note = "Недавно здесь уже кидал: " + "; ".join(_sent_media_facts)
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         dyn_ctx = build_dynamic_context_block(
             chat=chat,
@@ -4390,6 +4408,7 @@ class SlavikUserbot:
             visible_msg_ids={int(m.get("msg_id") or 0) for m in (recent or ()) if m.get("msg_id")},
             active_model=str(model or ""),
         )
+        _pre_marks.append(("context", time.monotonic()))
 
         reply_block = ""
         if reply_to_id:
@@ -4528,6 +4547,7 @@ class SlavikUserbot:
         style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
         style_coach_block = ""
         style_coach_echo = ""
+        _pre_marks.append(("reply_visual_series", time.monotonic()))
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
         _sc_mdl = (
             str(chat.get("style_coach_model_override") or "").strip()
@@ -4554,7 +4574,9 @@ class SlavikUserbot:
             )
 
         assoc_res = None
+        _pre_marks.append(("coach_settings", time.monotonic()))
         pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
+        pre_steps_ms = {name: int((t - _pre_marks[i - 1][1]) * 1000) for i, (name, t) in enumerate(_pre_marks) if i}
         try:
             # Stage 1 (fast local ~10-25ms): System 1 recall + unconscious associations run FIRST
             # so StyleCoach receives full recalled memories, episodes, open loops, stickers & memes!
@@ -5936,7 +5958,7 @@ class SlavikUserbot:
                     human_typos=bool(cur_chat.get("human_typos", 0)),
                     quote_lookup=quote_lookup,
                     chat_username=chat_un,
-                    auto_collapse=True,
+                    auto_collapse=False,  # Slavik decides himself what goes into [expand] (Embro, 20.12)
                     allow_tg_links=allow_links,
                     thread_id=delivery_thread,
                     msg_thread_map=(msg_thread_map if cand_link_ids else None),
@@ -5956,7 +5978,7 @@ class SlavikUserbot:
                     human_typos=bool(cur_chat.get("human_typos", 0)),
                     quote_lookup=quote_lookup,
                     chat_username=chat_un,
-                    auto_collapse=True,
+                    auto_collapse=False,  # Slavik decides himself what goes into [expand] (Embro, 20.12)
                     allow_tg_links=allow_links,
                     thread_id=delivery_thread,
                     return_receipts=True,
@@ -6188,6 +6210,7 @@ class SlavikUserbot:
         recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
         turn_phases = {
             "pre_turn_db_ms": max(0, pre_turn_db_only_ms),
+            "pre_steps_ms": pre_steps_ms,
             "recall_ms": recall_ms_int,
             "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
             "llm_ms": int(total_ms),

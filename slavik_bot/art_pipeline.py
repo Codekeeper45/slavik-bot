@@ -30,7 +30,7 @@ from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
-from .llm import ImageModelSafetyRefusal, LLMClient, flatten_image_for_vision, resolve_vision_model
+from .llm import MUSE_IMAGE_SPEC, ImageModelSafetyRefusal, LLMClient, flatten_image_for_vision, resolve_vision_model
 from .telemetry import emit_event, get_bot_version
 from .media_gate import compute_dhash
 from .memory import name_match_score, ru_to_lat
@@ -414,6 +414,8 @@ class ArtJob:
     refunded: bool = False
     # v15.2: the order as the person wrote it: {"msg_id", "author", "text", "reply_to"}
     ask: dict[str, Any] = field(default_factory=dict)
+    # "muse" when the person's GPT Image limit was spent and Muse Image 2 draws this picture (quotas.QuotaDecision.engine)
+    engine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1846,6 +1848,12 @@ class ArtPipeline:
             "raw_request": job.raw_request[:140],
         }
 
+    async def _image_model_for(self, job: Any, chat: dict[str, Any]) -> str:
+        """Muse Image 2 once the person's GPT Image limit is spent (job.engine), otherwise the chat/global image model."""
+        if getattr(job, "engine", "") == "muse":
+            return MUSE_IMAGE_SPEC
+        return chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+
     def spawn_background_art(
         self,
         *,
@@ -1875,6 +1883,7 @@ class ArtPipeline:
         album: Any = None,
         album_slot: int = -1,
         ask: Optional[dict[str, Any]] = None,
+        engine: str = "",
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -1885,6 +1894,7 @@ class ArtPipeline:
             refs_planned=list(refs_planned or [])[:16],
             reply_to_msg_id=int(reply_to_msg_id or 0),
             ask={k: v for k, v in dict(ask or {}).items() if k in ("msg_id", "author", "text", "reply_to", "exact_caption")},
+            engine=str(engine or ""),
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -1943,6 +1953,7 @@ class ArtPipeline:
                 "no_refs": bool(no_refs),
                 "aspect_ratio": str(aspect_ratio or "").strip(),
                 "ask": dict(job.ask),
+                "engine": job.engine,
             },
         )
 
@@ -2362,7 +2373,7 @@ class ArtPipeline:
 
             job.refs_count = len(ref_images)
             job.refs_planned = list(ref_sources[:16])
-            img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+            img_model = await self._image_model_for(job, chat)
             job.model = img_model
             eff_aspect_ratio = "1:1" if as_sticker else str(aspect_ratio or plan.get("aspect_ratio") or ("auto" if edit_mode else "1:1")).strip()
 
@@ -3000,6 +3011,7 @@ class ArtPipeline:
                         no_refs=bool(sp.get("no_refs", False)),
                         aspect_ratio=str(sp.get("aspect_ratio") or ""),
                         ask=sp.get("ask") if isinstance(sp.get("ask"), dict) else None,
+                        engine=str(sp.get("engine") or ""),
                     )
                 resumed += 1
             except Exception as e:
@@ -3136,7 +3148,7 @@ class ArtPipeline:
             )
 
             job.refs_count = len(ref_images)
-            img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+            img_model = await self._image_model_for(job, chat)
             job.model = img_model
             sheet_ar = "3:2" if cols == 3 else "1:1"
 
