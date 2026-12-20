@@ -160,7 +160,7 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
               "by_role": {r: f"{t[r]} (побед {t[r + '_wins']})" for r in ROLES if t.get(r)}}
              for k, t in sorted(table.items(), key=lambda kv: -kv[1]["games"])]
     out = []
-    for g, who in sel[offset:offset + max(1, min(60, limit))]:
+    for g, who in sel[offset:offset + max(1, min(200, limit))]:
         v = vids[g["video_id"]]
         item: dict[str, Any] = {"date": _date_h(str(v["upload_date"] or "")), "video": v["title"], "video_id": g["video_id"],
                                 "n": g["n"], "at": _clock(g["start"] or 0), "link": _link(g["video_id"], g["start"] or 0),

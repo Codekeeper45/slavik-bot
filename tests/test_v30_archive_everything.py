@@ -27,7 +27,7 @@ class _LLM:
         if self.decide is None:
             raise RuntimeError("429")
         parts = state.split("=== P")[1:]
-        return {"answers": {f"p{i}": {"noul": self.decide(p)} for i, p in enumerate(parts)}}
+        return {"answers": {k: {"noul": self.decide(parts[int(k[1:])])} for k in questions}}
 
     async def long_read(self, system, body, **_):
         self.bodies.append(body)
@@ -78,7 +78,7 @@ async def test_decision_model_reorders_and_its_failure_changes_nothing(tmp_path)
     plain = await ta.exec_toster_archive(_ctx(tmp_path, _LLM()), args)
     assert plain["ok"] and "мирный" in plain["results"][0]["text"] and "reranked" not in plain["matched_by"]
     best = await ta.exec_toster_archive(_ctx(tmp_path, _LLM(decide=lambda p: 0.9 if "эль" in p else 0.1)), args)
-    assert "эль" in best["results"][0]["text"] and "reranked" in best["matched_by"]
+    assert "эль" in best["results"][0]["moments"][0]["text"] and "judged" in best["matched_by"] and best["found_total"] == 1
 
 
 async def test_games_index_answers_roles_and_statistics(tmp_path):

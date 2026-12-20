@@ -30,7 +30,7 @@ import numpy as np
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
 MAX_VARIANTS = 80          # forms searched per query word (most frequent first)
 MAX_HITS = 20000
-SHOW_DEFAULT = 40
+SHOW_DEFAULT = 150          # Embro 20.12: all lines at once, completeness beats context
 PHRASE_GAP = 2             # other words allowed between two words of a phrase
 
 _PHON = str.maketrans({"о": "а", "ы": "и", "э": "и", "я": "а", "ю": "у", "е": "и", "б": "п", "в": "ф", "г": "к",
@@ -209,7 +209,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
     q_toks = [t for t in _TOKEN_RE.findall(_norm(query))]
     if not q_toks:
         return {"error": "пустой query: передай слово или фразу"}
-    show = max(1, min(80, int(show or SHOW_DEFAULT)))
+    show = max(1, min(400, int(show or SHOW_DEFAULT)))
     with arch._lock, closing(arch._conn()) as conn:
         vids = arch._videos(conn)
         allowed = {v for v in arch._filter_videos(vids, video, date_from, date_to) if vids[v]["stage"] == "done"}

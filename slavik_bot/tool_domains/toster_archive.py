@@ -40,7 +40,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             "games: справка по всем партиям мафии: кто дон, мафия, шериф, кто победил, ничьи и число выставленных за день (speaker — игрок, role, winner, tie, nominated_min, video, даты), "
             "со ссылками и процентом побед; с неё начинай вопросы о ролях, победах, «лучший игрок», «список игр»; "
             "scan: АБСОЛЮТНЫЙ поиск: каждое видео целиком читается ради одного вопроса (query — вопрос полным предложением, queries — "
-            "другие формулировки; сузить video/датами). Минуты, бесплатно. Бери, когда нужно ВСЁ или search/find не дали ответа; "
+            "другие формулировки; сузить video/датами). Минуты, бесплатно. Бери, когда search проверил не всех кандидатов (checked) или ответа нет; "
             "если в ответе status — вызови ещё раз с теми же query и queries; "
             "events: найди эпизоды по нескольким queries (фразы или префиксы), сверяй соседние реплики и продолжай с next_offset. "
             "Число совпадений слов не равно числу событий. "
@@ -48,8 +48,10 @@ TOOL_SCHEMA: dict[str, Any] = {
             "(формы, опечатки, похожее звучание, склейки), отдаёт полный счёт по персонажам и видео, все формы с числом "
             "(ложные вычти), строки страницами (offset) и by_meaning — пересказы по смыслу; для «найди все», «сколько раз» "
             "бери find, не search/sql; "
-            "search: быстрые лучшие места по смыслу и словам с переоценкой (query и/или до 6 формулировок в queries; +speaker, video, "
-            "date_from/date_to, order); это верхушка, а не все случаи; all_words_by_speaker — все говорящие со всеми словами запроса; "
+            "search: ВСЕ места по смыслу: векторы по всем формулировкам, потом ИИ проверяет кандидатов пачками, пока находятся новые "
+            "(10–40 с). Отдаёт сразу ВСЕ найденные моменты: found_total, results (по видео: цитата и ссылка каждого момента), partial "
+            "(частичные и косвенные ответы с цитатами: реши сам, какие засчитать) и checked. query и/или до 6 формулировок в queries (+speaker, video, date_from/date_to; order oldest/newest — "
+            "быстрый список по датам без проверки); all_words_by_speaker — все говорящие со всеми словами запроса; "
             "videos: список видео; read: стенограмма с секунды t; words: точные таймкоды слов у speaker для нарезки; "
             "schema: как устроена база, таблицы и примеры SQL (вызови перед первым sql); "
             "sql: аналитический SELECT по базе, только чтение; "
@@ -95,11 +97,23 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 RRF_K = 60.0
-SEARCH_POOL = 40         # candidates of one wording that go to the decision model
+SEARCH_POOL = 40         # candidates of one wording that go to the decision model (order=oldest/newest)
 SEARCH_SHOW = 12
-SQL_MAX_ROWS = 200
+# Full collection (Embro 20.12: «на каждый вопрос 100 % информации, одним сканом по эмбеддингам + реранк»): every
+# wording is scored against every passage of the archive at once, the candidates go to the decision model in bands
+# in order of closeness, and the digging goes on while a band still holds something relevant.
+COLLECT_POOL = 500       # candidates of one wording (vectors + words) that may reach the decision model
+COLLECT_BAND = 100       # passages judged per step (10 decision calls at once)
+COLLECT_ANSWER_CHARS = 45000  # all found moments go out at once; each quote shrinks when there are many (Embro 20.12)
+COLLECT_MAX = 2000       # judged in total, at most (M1 20.12: answers sat as deep as 874 and 1154)
+COLLECT_SEC = 150.0      # judging stops after this long, the rest is reported as not checked
+COLLECT_TEXT = 1500      # the judge reads the whole passage (16 % are longer than the 650 shown)
+COLLECT_REL = 0.5        # decision probability from which a place is an answer
+COLLECT_MAYBE = 0.25     # below the answer, still named as «может быть»
+COLLECT_MERGE_SEC = 45.0 # found places of one video closer than this are one moment
+SQL_MAX_ROWS = 500
 SQL_MAX_CELL = 600
-SQL_MAX_CHARS = 14000
+SQL_MAX_CHARS = 40000
 SQL_COUNT_CAP = 2000     # rows counted past the shown ones, so a partial list is never taken for all
 _TOKEN_RE = re.compile(r"[0-9a-zа-яё]+", re.I)
 
@@ -454,8 +468,12 @@ class TosterArchive:
 
     # ---- actions ----
     def search(self, query: str, qvec: Optional[list[float]], *, speaker: str = "", video: str = "",
-               date_from: str = "", date_to: str = "", order: str = "relevance", limit: int = 6) -> dict[str, Any]:
-        limit = max(1, min(SEARCH_POOL, int(limit or 6)))
+               date_from: str = "", date_to: str = "", order: str = "relevance", limit: int = 6,
+               pool: int = 0) -> dict[str, Any]:
+        """`pool` > 0: collection mode, up to `pool` candidates (vectors over the whole archive + words), each with `sim`."""
+        limit = max(1, min(max(SEARCH_POOL, int(pool or 0)), int(limit or 6)))
+        vec_top = max(300, int(pool or 0))
+        fts_cap = max(600, int(pool or 0) * 2)
         with self._lock, closing(self._conn()) as conn:
             # Single read snapshot prevents TOCTOU KeyError while background worker writes new passages
             conn.execute("BEGIN DEFERRED")
@@ -507,6 +525,7 @@ class TosterArchive:
                     return None
 
                 fused: dict[int, float] = {}
+                sim_of: dict[int, float] = {}
                 best_line: dict[int, sqlite3.Row] = {}
                 modes: list[str] = []
                 notes: list[str] = []
@@ -515,7 +534,7 @@ class TosterArchive:
                     fts_q = " OR ".join(f'"{_stem(t)}"*' for t in dict.fromkeys(toks))
                     try:
                         # Filter allowed videos IN SQL before LIMIT so scoped searches never starve!
-                        fts_lim = 2000 if order in ("oldest", "newest") else 600
+                        fts_lim = 2000 if order in ("oldest", "newest") else fts_cap
                         hits = conn.execute(
                             f"SELECT u.id, u.video_id, u.start, u.end, u.speaker, u.source, u.text "
                             f"FROM utterances_fts f JOIN utterances u ON u.id = f.utt_id "
@@ -570,12 +589,13 @@ class TosterArchive:
                                 valid_idx = np.flatnonzero(mask)
                                 if valid_idx.size:
                                     sims = self._p_mat[valid_idx] @ q
-                                    top_k = min(int(valid_idx.size), 300)
+                                    top_k = min(int(valid_idx.size), vec_top)
                                     rel_ord = np.argsort(-sims)[:top_k]
                                     for rank, ri in enumerate(rel_ord):
                                         pid = int(self._p_ids[int(valid_idx[int(ri)])])
                                         if pid in p_vid_start:
                                             fused[pid] = fused.get(pid, 0.0) + 1.0 / (RRF_K + rank)
+                                            sim_of[pid] = float(sims[int(ri)])
                                 modes.append("meaning")
 
                 if not query.strip() and speaker:
@@ -661,7 +681,10 @@ class TosterArchive:
                         "link": _link(p["video_id"], at - 2),
                         "speakers": p["speakers"],
                         "text": str(p["text"])[:650],
+                        "fused": round(fused.get(pid, 0.0), 5),
                     }
+                    if pid in sim_of:
+                        item["sim"] = round(sim_of[pid], 4)
                     if bl is not None:
                         src_b = str(bl["source"] or "")
                         item["line"] = f"{bl['speaker'] or 'Неизвестно'}: {str(bl['text'])[:240]}"
@@ -1157,7 +1180,7 @@ class TosterArchive:
             return {**base, "error": "пустой sql: нужен один SELECT (action=schema покажет таблицы и примеры)"}
         if ";" in q.replace("';'", ""):
             return {**base, "error": "только один запрос за вызов"}
-        lim = max(1, min(SQL_MAX_ROWS, _safe_int(limit, 50)))
+        lim = max(1, min(SQL_MAX_ROWS, _safe_int(limit, 200)))
         allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
                    getattr(sqlite3, "SQLITE_RECURSIVE", 33)}
 
@@ -1280,6 +1303,199 @@ async def _vectors(ctx: Any, texts: list[str]) -> list[list[float]]:
         return []
 
 
+def _search_kw(args: dict[str, Any]) -> dict[str, str]:
+    return {"video": str(args.get("video") or ""), "date_from": str(args.get("date_from") or ""),
+            "date_to": str(args.get("date_to") or "")}
+
+
+async def _search_top(arch: "TosterArchive", qs: list[str], vecs: list[list[float]], who: str, args: dict[str, Any],
+                      order: str, show: int) -> dict[str, Any]:
+    """Chronological lists and speaker-only browsing: the first places in time, no judging."""
+    parts = [await asyncio.to_thread(
+        arch.search, q, vecs[i] if i < len(vecs) else None, speaker=who, order=order or "relevance",
+        limit=show, **_search_kw(args)) for i, q in enumerate(qs or [""])]
+    res = parts[0]
+    items: dict[int, dict[str, Any]] = {}
+    for part in parts:
+        for x in part["results"]:
+            items.setdefault(x["id"], x)
+    ranked = list(items.values())
+    if order in ("oldest", "newest"):
+        ranked.sort(key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]), reverse=order == "newest")
+    res["results"] = [{k: v for k, v in x.items() if k not in ("id", "fused", "sim")} for x in ranked[:show]]
+    if res["results"]:
+        res.pop("hint", None)
+    if qs and not vecs:
+        note = "поиск по смыслу недоступен (эмбеддинги не ответили), искал только по словам"
+        res["note"] = f"{res['note']}; {note}" if res.get("note") else note
+    return {"ok": True, **res}
+
+
+async def _judge(llm: Any, task: str, items: list[dict[str, Any]], video_games: dict[str, list]) -> dict[int, tuple[float, float]]:
+    """Decision-1, two questions per passage in one call: does it show what was asked (an answer), does it touch it
+    at all (a «может быть»). With one lenient question 8 «dragon-donkey donation» moments came back, 1–2 of them real (M7, 20.12)."""
+    from .archive_scan import game_at
+
+    def text(x: dict[str, Any]) -> str:
+        g = game_at(video_games.get(x["video_id"], []), x["start_sec"])
+        return f"[{x['video']}, {x['date']}{'; ' + g['cast'] if g else ''}]\n{x['text']}"
+
+    async def one(b: list[dict[str, Any]]) -> dict[int, tuple[float, float]]:
+        state = f"ЗАДАЧА ПОИСКА: {task}\n\n" + "\n\n".join(f"=== P{i} ===\n{text(x)}" for i, x in enumerate(b))
+        qs: dict[str, dict[str, Any]] = {}
+        for i in range(len(b)):
+            qs[f"d{i}"] = {"type": "noul", "instructions":
+                           f"Does fragment P{i} itself show what the ЗАДАЧА ПОИСКА asks for (the asked event, words or moment "
+                           f"happen or are told in it), not only mention the same characters or topic?"}
+            qs[f"p{i}"] = {"type": "noul", "instructions":
+                           f"Does fragment P{i} give at least a partial, indirect or retold answer to the ЗАДАЧА ПОИСКА?"}
+        got = await llm.decision_evaluate(state, qs, session_key="archive_decision", timeout=10.0, allow_fallback=False)
+        ans = got.get("answers") or {}
+        out: dict[int, tuple[float, float]] = {}
+        for i, x in enumerate(b):
+            d, p = ans.get(f"d{i}"), ans.get(f"p{i}")
+            if isinstance(d, dict) and d.get("noul") is not None:
+                pd = float(d["noul"])
+                pp = float(p["noul"]) if isinstance(p, dict) and p.get("noul") is not None else pd
+                out[x["id"]] = (pd, max(pd, pp))
+        return out
+
+    try:
+        got = await asyncio.gather(*(one(items[i:i + 10]) for i in range(0, len(items), 10)))
+    except Exception:  # noqa: BLE001 - half of a judgement is worse than saying it failed
+        return {}
+    return {k: v for d in got for k, v in d.items()}
+
+
+def _full_texts(arch: "TosterArchive", ids: list[int]) -> dict[int, str]:
+    if not ids:
+        return {}
+    with closing(arch._conn()) as conn:
+        return {int(r[0]): str(r[1])[:COLLECT_TEXT] for r in conn.execute(
+            f"SELECT id, text FROM passages WHERE id IN ({','.join('?' for _ in ids)})", ids)}
+
+
+def _moments(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Places of one video closer than COLLECT_MERGE_SEC are one moment; it keeps its best-judged text."""
+    out: list[dict[str, Any]] = []
+    for x in sorted(found, key=lambda x: (x["video_id"], x["start_sec"])):
+        last = out[-1] if out else None
+        if last and last["video_id"] == x["video_id"] and x["start_sec"] - last["end_sec"] <= COLLECT_MERGE_SEC:
+            last["end_sec"] = max(last["end_sec"], x["end_sec"])
+            last["places"] += 1
+            if x["relevance"] > last["relevance"]:
+                keep = {k: last[k] for k in ("start_sec", "at", "link", "end_sec", "places")}
+                last.update(x, **keep)
+            continue
+        out.append({**x, "places": 1})
+    return out
+
+
+async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[list[float]], who: str,
+                   args: dict[str, Any], order: str, show: int) -> dict[str, Any]:
+    """Every wording against the whole archive at once, then the decision model judges the candidates band by band in
+    order of closeness while a band still holds an answer: «all places», not «the best few» (Embro 20.12)."""
+    from .archive_games import games_by_video
+
+    t0 = time.monotonic()
+    parts = [await asyncio.to_thread(
+        arch.search, q, vecs[i] if i < len(vecs) else None, speaker=who, order="relevance",
+        limit=COLLECT_POOL, pool=COLLECT_POOL, **_search_kw(args)) for i, q in enumerate(qs)]
+    res = parts[0]
+    res["applied"]["query"] = qs if len(qs) > 1 else qs[0]
+    if len(parts) > 1:
+        res["all_words_by_speaker"] = [{"query": q, **x} for q, p in zip(qs, parts) for x in p.get("all_words_by_speaker") or []][:16]
+    rrf: dict[int, float] = {}
+    best_sim: dict[int, float] = {}
+    items: dict[int, dict[str, Any]] = {}
+    for part in parts:
+        for rank, x in enumerate(part["results"]):
+            rrf[x["id"]] = rrf.get(x["id"], 0.0) + 1.0 / (RRF_K + rank)
+            if "sim" in x:
+                best_sim[x["id"]] = max(best_sim.get(x["id"], -1.0), float(x["sim"]))
+            items.setdefault(x["id"], x)
+    # The fused rank of words and meaning over all wordings, closeness by the best wording breaks ties.
+    ranked = sorted(items.values(), key=lambda x: (-rrf[x["id"]], -best_sim.get(x["id"], -1.0)))
+    with closing(arch._conn()) as conn:
+        games = await asyncio.to_thread(games_by_video, conn)
+    task = "; ".join(qs) + (f" (персонаж: {who})" if who else "")
+    score: dict[int, float] = {}
+    touch: dict[int, float] = {}
+    judged = bands = 0
+    per_band: list[str] = []
+    stop = "кандидаты кончились"
+    failed = False
+    while judged < len(ranked):
+        if judged >= COLLECT_MAX:
+            stop = f"потолок {COLLECT_MAX} проверенных мест"
+            break
+        if time.monotonic() - t0 > COLLECT_SEC:
+            stop = f"время проверки вышло ({int(COLLECT_SEC)} с)"
+            break
+        band = ranked[judged:judged + COLLECT_BAND]
+        full = await asyncio.to_thread(_full_texts, arch, [x["id"] for x in band])
+        judged_band = await _judge(ctx.llm, task, [{**x, "text": full.get(x["id"], x["text"])} for x in band], games)
+        if not judged_band:
+            failed = True
+            stop = "модель переоценки не ответила"
+            break
+        score.update({k: v[0] for k, v in judged_band.items()})
+        touch.update({k: v[1] for k, v in judged_band.items()})
+        judged += len(band)
+        bands += 1
+        hits = sum(1 for x in band if score.get(x["id"], 0.0) >= COLLECT_REL)
+        weak = sum(1 for x in band if score.get(x["id"], 0.0) < COLLECT_REL and touch.get(x["id"], 0.0) >= COLLECT_REL)
+        per_band.append(f"{hits}+{weak}")
+    if failed and not score:
+        # No judge at all: the old top by closeness, said plainly.
+        res["results"] = [{k: v for k, v in x.items() if k not in ("id", "fused", "sim")} for x in ranked[:show]]
+        res["note"] = "переоценка недоступна: это ближайшие места по смыслу и словам, НЕ полный список"
+        return {"ok": True, **res}
+    for x in ranked:
+        x["relevance"] = round(score.get(x["id"], 0.0), 2)
+    found = [x for x in ranked if x["id"] in score and score[x["id"]] >= COLLECT_REL]
+    # A partial or retold answer (flirt for «love confessions», a host retelling) goes out with its quote too: the
+    # model, not the threshold, decides whether it counts (M1 20.12: dates and kisses with Gemma sat in bare links).
+    partial_rows = [x for x in ranked if x["id"] in score and score[x["id"]] < COLLECT_REL
+                    and (touch.get(x["id"], 0.0) >= COLLECT_REL or score[x["id"]] >= COLLECT_MAYBE)]
+    moments = _moments(found)
+    partial = _moments(partial_rows)
+    if order in ("oldest", "newest"):
+        moments.sort(key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]), reverse=order == "newest")
+    else:
+        moments.sort(key=lambda x: -x["relevance"])
+    off = max(0, _safe_int(args.get("offset"), 0))
+    page = moments[off:]
+    # Everything goes out in one answer under the archive ceiling: a video title once, then its moments; the quote
+    # length follows the count (20.12: 106 + 116 moments of «Гемини ЧСВ» made 98 000 chars and were cut).
+    vids = len({x["video_id"] for x in page} | {x["video_id"] for x in partial})
+    room = COLLECT_ANSWER_CHARS - 110 * (len(page) + len(partial)) - 120 * vids
+    quote = max(60, min(650, room // max(1, len(page) + len(partial) // 2)))
+
+    def grouped(rows: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+        by: dict[str, dict[str, Any]] = {}
+        for m in sorted(rows, key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"])):
+            v = by.setdefault(m["video_id"], {"video": m["video"], "date": m["date"], "moments": []})
+            v["moments"].append({"at": m["at"], "link": m["link"], "text": str(m.get("text") or "")[:n]})
+        return list(by.values())
+
+    res["found_total"] = len(moments)
+    res["videos_total"] = len({x["video_id"] for x in moments})
+    res["results"] = grouped(page, quote)[::-1] if order == "newest" else grouped(page, quote)
+    res["partial_total"] = len(partial)
+    res["partial"] = grouped(partial, max(50, quote // 2))
+    res["checked"] = {"candidates": len(ranked), "judged": judged, "stopped": stop, "seconds": round(time.monotonic() - t0, 1),
+                      "found_per_100": " ".join(per_band)}
+    res["matched_by"] = [*res.get("matched_by", []), "judged"]
+    if judged < len(ranked):
+        res["note"] = f"проверено {judged} из {len(ranked)} кандидатов ({stop}); сузь вопрос датами/video или дай другие формулировки"
+    if not vecs:
+        res["note"] = (res.get("note", "") + "; " if res.get("note") else "") + "поиск по смыслу недоступен, искал только по словам"
+    if moments:
+        res.pop("hint", None)
+    return {"ok": True, **res}
+
+
 async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     settings = ctx.settings
     extra_chats = ""
@@ -1303,7 +1519,7 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 winner=str(args.get("winner") or ""), tie=bool(args.get("tie")), nominated_min=_safe_int(args.get("nominated_min"), 0),
                 video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), order=order or "newest",
-                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 25))
+                offset=_safe_int(args.get("offset"), 0), limit=_safe_int(args.get("limit"), 200))
             return {"ok": not bool(out.get("error")), **out}
         if action == "scan":
             from .archive_scan import run as _scan
@@ -1355,57 +1571,30 @@ async def exec_toster_archive(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 _find, arch, q, fvecs[i] if i < len(fvecs) else None, speaker=str(args.get("speaker") or "").strip(),
                 video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), exact_only=bool(args.get("exact_only", False)),
-                offset=_safe_int(args.get("offset"), 0), show=max(5, _safe_int(args.get("limit"), 40) // len(qs)),
+                offset=_safe_int(args.get("offset"), 0), show=max(30, _safe_int(args.get("limit"), 150 * len(qs)) // len(qs)),
                 link_fn=_link, clock_fn=_clock, date_fn=_date_h) for i, q in enumerate(qs)]
             if len(found) == 1:
                 return {"ok": not bool(found[0].get("error")), **found[0]}
-            return {"ok": any(not f.get("error") for f in found), "by_query": [{"query": q, **f} for q, f in zip(qs, found)]}
+            # 20.12 replay #3068: two exact «нахуй» sat inside the 6th of 8 blocks and the answer said «почти не нашлось».
+            # A short table up front keeps every hit in sight before the rows.
+            totals = []
+            for q, f in zip(qs, found):
+                forms = f.get("forms_found") or []
+                totals.append({"query": q, "lines": int(f.get("total_lines") or 0),
+                               "exact": sum(int(x.get("lines") or 0) for x in forms if x.get("kind") == "exact"),
+                               "other_forms_check_each": [f"{x['form']} ({x['kind']}) ×{x['lines']}" for x in forms
+                                                          if x.get("kind") != "exact"][:6]})
+            return {"ok": any(not f.get("error") for f in found), "totals": totals,
+                    "by_query": [{"query": q, **f} for q, f in zip(qs, found)]}
         qs = [q[:300] for q in _queries(args)]
         who = str(args.get("speaker") or "").strip()
         if not qs and not who:
             return {"ok": False, "error": "search: нужен query (или queries), либо хотя бы speaker"}
         vecs = await _vectors(ctx, qs)
-        show = max(1, min(SEARCH_SHOW, _safe_int(args.get("limit"), 6)))
+        show = max(1, min(SEARCH_SHOW, _safe_int(args.get("limit"), SEARCH_SHOW)))
         chrono = order in ("oldest", "newest")
-        pool = show if chrono or not qs else SEARCH_POOL
-        parts = [await asyncio.to_thread(
-            arch.search, q, vecs[i] if i < len(vecs) else None, speaker=who, video=str(args.get("video") or ""),
-            date_from=str(args.get("date_from") or ""), date_to=str(args.get("date_to") or ""),
-            order=order or "relevance", limit=pool) for i, q in enumerate(qs or [""])]
-        res = parts[0]
-        if len(parts) > 1:
-            res["applied"]["query"] = qs
-            res["all_words_by_speaker"] = [{"query": q, **x} for q, p in zip(qs, parts) for x in p.get("all_words_by_speaker") or []][:16]
-        rrf: dict[int, float] = {}
-        items: dict[int, dict[str, Any]] = {}
-        for part in parts:
-            for rank, x in enumerate(part["results"]):
-                rrf[x["id"]] = rrf.get(x["id"], 0.0) + 1.0 / (RRF_K + rank)
-                items.setdefault(x["id"], x)
-        if chrono:
-            ranked = sorted(items.values(), key=lambda x: (x["date"][6:] + x["date"][3:5] + x["date"][:2], x["start_sec"]), reverse=order == "newest")
-        else:
-            ranked = sorted(items.values(), key=lambda x: -rrf[x["id"]])[:SEARCH_POOL]
-            if qs and ctx.llm is not None and len(ranked) > show:
-                from .archive_games import games_by_video
-                from .archive_scan import rerank
-
-                def _games() -> dict[str, Any]:
-                    with closing(arch._conn()) as conn:
-                        return games_by_video(conn)
-
-                score = await rerank(ctx.llm, "; ".join(qs), ranked, await asyncio.to_thread(_games))
-                if score:
-                    ranked.sort(key=lambda x: -(score.get(x["id"], 0.0) + rrf[x["id"]]))
-                    res["matched_by"] = [*res.get("matched_by", []), "reranked"]
-                    for x in ranked:
-                        x["relevance"] = round(score.get(x["id"], 0.0), 2)
-        res["results"] = [{k: v for k, v in x.items() if k != "id"} for x in ranked[:show]]
-        if res["results"]:
-            res.pop("hint", None)
-        if qs and not vecs:
-            note = "поиск по смыслу недоступен (эмбеддинги не ответили), искал только по словам"
-            res["note"] = f"{res['note']}; {note}" if res.get("note") else note
-        return {"ok": True, **res}
+        if chrono or not qs or ctx.llm is None:
+            return await _search_top(arch, qs, vecs, who, args, order, show)
+        return await _collect(ctx, arch, qs, vecs, who, args, order, show)
     except sqlite3.Error as e:
         return {"ok": False, "error": f"ошибка чтения архива: {type(e).__name__}: {str(e)[:160]}"}

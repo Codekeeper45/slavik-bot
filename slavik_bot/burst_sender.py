@@ -64,6 +64,11 @@ def _split_long(text: str, limit: int = TG_MAX_TEXT) -> list[str]:
             lang = re.sub(r"[^a-zA-Z0-9_+#.-]", "", lang_line.strip())[:24]
             head = head + "\n```"
             tail = f"```{lang}\n" + tail
+        # A cut inside [expand]…[/expand] closes the fold on this message and opens it again on the next (20.12: the
+        # raw tags leaked into the chat and nothing folded when a long list went out as two messages).
+        if head.lower().count("[expand]") > head.lower().count("[/expand]"):
+            head = head + "\n[/expand]"
+            tail = "[expand]\n" + tail
         out.append(head)
         rest = tail
     if rest:

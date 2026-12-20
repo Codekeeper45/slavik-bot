@@ -1892,8 +1892,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         finally:
             end_call_scratch(scratch_tok)
 
-        if len(out) > MAX_TOOL_OUTPUT_CHARS:
-            out = out[:MAX_TOOL_OUTPUT_CHARS] + "\n…[вывод обрезан]"
+        from .tool_domains._shared import MAX_ARCHIVE_OUTPUT_CHARS
+        out_cap = MAX_ARCHIVE_OUTPUT_CHARS if name == "toster_archive" else MAX_TOOL_OUTPUT_CHARS
+        if len(out) > out_cap:
+            out = out[:out_cap] + "\n…[вывод обрезан]"
         is_failed = (
             (not inner_ok)
             or out.startswith("Ошибка")

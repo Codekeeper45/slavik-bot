@@ -161,6 +161,8 @@ _REDOS_NESTED_Q_RE = re.compile(r"\([^)]*(?:[+*?|]|\{\d*,?\d*\})[^)]*\)(?:[+*?]|
 _REDOS_ADJACENT_WILDCARD_RE = re.compile(r"\.[+*]\??\.[+*]")
 _REDOS_UNBOUNDED_Q_RE = re.compile(r"(?<!\\)(?:[+*]|\{\d+,\})")
 MAX_TOOL_OUTPUT_CHARS = 18000
+# Embro 20.12: for the show archive completeness beats context; a whole list of moments must reach the model
+MAX_ARCHIVE_OUTPUT_CHARS = 60000
 TAVILY_BASE_URL = "https://api.tavily.com"
 WEB_SEARCH_MAX_RESULTS = 8
 WEB_SEARCH_SNIPPET_CHARS = 800
