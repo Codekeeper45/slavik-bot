@@ -4114,6 +4114,7 @@ class SlavikUserbot:
                     chat_id=chat_id,
                     limit=5,
                     kind="community",
+                    use_remote_embed=(trigger_kind == "direct"),
                 )
             except Exception:
                 return await self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text)
@@ -4768,7 +4769,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         reply_preview=reply_block or "",
                         extra_context=_sc_extra_ctx,
-                        timeout=12.0,
+                        timeout=6.0,
                     )
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
@@ -6263,6 +6264,7 @@ class SlavikUserbot:
             trigger_kind=trigger_kind,
             suppressed_reason=suppressed_reason,
             final_text_len=len(effective_final_preview),
+            final_text=effective_final_preview,
             sent_media_or_voice=bool(tctx.sent_media_in_turn or tctx.sent_voice_in_turn),
             error=err_txt,
         )

@@ -199,7 +199,8 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     except Exception:
                         cmeta = {}
                     last_cur = float(cmeta.get("last_run_at") or 0.0)
-                    if (now_kb - last_cur) >= (48 * 3600.0):
+                    last_harv = float(cmeta.get("last_harvest_at") or last_cur or 0.0)
+                    if (now_kb - last_cur) >= (36 * 3600.0):
                         try:
                             cr_res = await run_chat_curiosity_pass(
                                 bot.db,
@@ -215,6 +216,33 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         except Exception as cre:
                             log.debug("Idle curiosity pass failed chat=%s: %s", cid_kb, cre)
                         break  # at most 1 curiosity pass per idle tick
+                    elif (now_kb - last_harv) >= (12 * 3600.0):
+                        try:
+                            from .solution_kb import harvest_chat_solutions
+                            recent_for_harv = await bot.db.get_recent_messages(cid_kb, limit=45)
+                            if len(recent_for_harv) >= 6:
+                                aux_h = (
+                                    str(ch_kb.get("aux_model_override") or "").strip()
+                                    or str(await bot.db.get_setting("aux_model", bot.settings.default_aux_model) or "").strip()
+                                    or bot.settings.default_aux_model
+                                )
+                                hr_res = await harvest_chat_solutions(
+                                    bot.db,
+                                    bot.llm,
+                                    chat_id=cid_kb,
+                                    recent_msgs=recent_for_harv,
+                                    aux_model=aux_h,
+                                )
+                                cmeta["last_harvest_at"] = now_kb
+                                await bot.db.set_setting(
+                                    f"chat_curiosity_meta_{cid_kb}",
+                                    json.dumps(cmeta, ensure_ascii=False),
+                                )
+                                if hr_res.get("added") or hr_res.get("outdated") or hr_res.get("confirmed"):
+                                    log.info("Idle solution harvest chat=%s res=%s", cid_kb, hr_res)
+                        except Exception as hre:
+                            log.debug("Idle solution harvest failed chat=%s: %s", cid_kb, hre)
+                        break  # at most 1 harvest pass per idle tick
             except Exception as kb_loop_e:
                 log.debug("Idle KB maintenance skipped: %s", kb_loop_e)
         except asyncio.CancelledError:

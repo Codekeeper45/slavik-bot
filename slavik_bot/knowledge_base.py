@@ -568,7 +568,7 @@ async def search_lore_hybrid(
         and getattr(db, "ro_conn", None) is not None
     ):
         try:
-            qv = await asyncio.wait_for(vec_mem._get_query_vector(q_focus[:240]), timeout=1.8)
+            qv = await asyncio.wait_for(vec_mem._get_query_vector(q_focus[:240]), timeout=0.9)
             if qv is not None:
                 ph = ",".join("?" for _ in scope_cids)
                 cur = await db.ro_conn.execute(

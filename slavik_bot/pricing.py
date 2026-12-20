@@ -241,6 +241,20 @@ _BATCHABLE_TOOLS = frozenset({
 })
 
 
+_IMPOSSIBLE_CYR_RE = re.compile(r"(?:[ьъ][ыъ]|[аеёиоуыэюя]{4,}|[бвгджзклмнпрстфхцчшщ]{6,}|[а-яё]{24,})", re.I)
+
+
+def _has_glued_bpe_tail(text: str) -> bool:
+    """Telemetry-only detector for unmistakable BPE token glitches (no text mutation)."""
+    if not text or "http" in text or "```" in text:
+        return False
+    from .typos import is_bpe_latin_eos_glitch
+    words = re.findall(r"[A-Za-zА-Яа-яЁё]+", text)
+    if words and is_bpe_latin_eos_glitch(words[-1]):
+        return True
+    return any(_IMPOSSIBLE_CYR_RE.search(w) for w in words)
+
+
 def evaluate_turn_anomalies(
     *,
     prompt_tokens: int,
@@ -264,6 +278,7 @@ def evaluate_turn_anomalies(
     sent_media_or_voice: bool = False,
     tool_steps: list[dict[str, Any]] | None = None,
     error: str = "",
+    final_text: str = "",
 ) -> tuple[list[str], int, dict[str, Any]]:
     """Detect both hard failures AND silent irrationality/waste on zero-error turns.
 
@@ -368,10 +383,15 @@ def evaluate_turn_anomalies(
         flags.append("heavy_tools_short_reply")
         score += 15
 
+    # Observe accidental glued Cyrillic BPE garbage without mutating outgoing text via regex
+    if final_text and _has_glued_bpe_tail(final_text):
+        flags.append("bpe_glitch")
+        score += 20
+
     anomaly_score = min(100, score)
     categories = {"technical": [], "resources": [], "execution_review": []}
     for flag in flags:
-        group = ("technical" if flag in {"error", "tool_error", "broken_link"} else
+        group = ("technical" if flag in {"error", "tool_error", "broken_link", "bpe_glitch"} else
                  "execution_review" if flag in {"heavy_tools_short_reply", "wasted_autonomy", "grounding_retry"}
                  else "resources")
         categories[group].append(flag)

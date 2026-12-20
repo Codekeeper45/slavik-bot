@@ -59,14 +59,16 @@ def _user_facing_error(e: BaseException) -> str:
     msg = str(e) or ""
     low = msg.lower()
     if isinstance(e, ImageModelSafetyRefusal):
-        return "модель генерации сама отклонила запрос своим фильтром безопасности — попробуй переформулировать чуть мягче"
+        return "модель генерации отклонила запрос своим фильтром безопасности — попробуй переформулировать чуть мягче"
     if isinstance(e, ValueError) and ("заблок" in low or "фильтр" in low):
         return "фильтр безопасности отклонил этот вариант — попробуй переформулировать чуть мягче"
     if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)):
         return "генератор не ответил вовремя"
     if isinstance(e, httpx.HTTPError):
         return "генератор картинок сейчас недоступен"
-    return _INTERNAL_URL_RE.sub("<url>", msg)[:90] or "внутренняя ошибка"
+    cleaned = _INTERNAL_URL_RE.sub("<url>", msg).strip()
+    cleaned = re.sub(r"upstream replied with text only:\s*$", "модель ответила текстом вместо картинки", cleaned, flags=re.I)
+    return cleaned[:220] or "внутренняя ошибка"
 
 
 def _vision_part(raw: bytes, mime: str, max_side: int = 1280, quality: int = 88) -> dict[str, Any]:

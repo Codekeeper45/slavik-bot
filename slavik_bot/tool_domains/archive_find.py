@@ -256,8 +256,18 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
                    + (f" AND u.speaker IN ({sph})" if spk else ""))
             params = (_fts_group(groups[0]), *spk)
         else:
-            sql = select + "FROM utterances u ORDER BY video_id,start,id"
-            params = ()
+            clauses = []
+            params_l: list[Any] = []
+            if allowed and len(allowed) < len(vids):
+                vph = ",".join("?" for _ in allowed)
+                clauses.append(f"u.video_id IN ({vph})")
+                params_l.extend(sorted(allowed))
+            if spk:
+                clauses.append(f"u.speaker IN ({sph})")
+                params_l.extend(spk)
+            where_s = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            sql = select + "FROM utterances u" + where_s + " ORDER BY video_id,start,id"
+            params = tuple(params_l)
         hits: list[dict[str, Any]] = []
         prev = None
         tail: list[tuple[str, sqlite3.Row]] = []
@@ -268,7 +278,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             toks = _TOKEN_RE.findall(_norm(r["text"]))
             if len(groups) > 1:
                 if (not prev or prev["video_id"] != r["video_id"] or prev["speaker"] != r["speaker"]
-                        or not 0 <= r["start"] - prev["end"] <= 2):
+                        or not -0.6 <= r["start"] - prev["end"] <= 2.0):
                     tail.clear()
                 # Carry at most a phrase of context. Only count a match when its last token arrives.
                 width = len(groups) - 1

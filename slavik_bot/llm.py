@@ -132,7 +132,8 @@ class ImageModelSafetyRefusal(ValueError):
 
 _UPSTREAM_IMG_SAFETY_RE = re.compile(
     r"(?:IMAGE_SAFETY|PROHIBITED_CONTENT|BLOCKED_REASON|SAFETY_BLOCK|"
-    r"content_policy_violation|moderation_blocked|safety\s+system|safety\s+filter|"
+    r"content_policy_violation|moderation_blocked|safety\s+system|safety\s+filter|safety\s+check|"
+    r"blocked\s+by\s+(?:the\s+)?image\s+tool|policy\s+check|"
     r"violates?\s+(?:our\s+)?(?:content|usage|safety)\s+polic|rejected\s+as\s+a\s+result\s+of\s+our\s+safety)",
     re.I,
 )
@@ -165,7 +166,7 @@ def _detect_image_safety_refusal(
                 ct_txt = ct if isinstance(ct, str) else ""
                 if ct_txt and (_UPSTREAM_IMG_SAFETY_RE.search(ct_txt) or is_policy_refusal(ct_txt)):
                     return ct_txt.strip()[:200]
-    if status_code in (400, 403, 422, 451) and body_text and _UPSTREAM_IMG_SAFETY_RE.search(body_text):
+    if status_code in (400, 403, 422, 451, 502) and body_text and _UPSTREAM_IMG_SAFETY_RE.search(body_text):
         return body_text.strip()[:200]
     return ""
 
@@ -3698,42 +3699,61 @@ class LLMClient:
         if refs:
             body["image"] = [f"data:{rm};base64,{base64.b64encode(rb).decode('ascii')}" for rb, rm, _ in refs[:MUSE_IMAGE_MAX_REFS]]
         err = ""
-        try:
-            r = await self._http.post(
-                f"{s.muse_image_base_url}/images/generations",
-                headers={"Authorization": f"Bearer {s.muse_image_api_key}", "Content-Type": "application/json"},
-                json=body, timeout=httpx.Timeout(300.0, connect=10.0),
-            )
-            rj: Any = None
+        for attempt in range(2):
             try:
-                rj = r.json()
-            except Exception:
-                rj = None
-            refusal = _detect_image_safety_refusal(status_code=r.status_code, body_text=(r.text or "")[:600], payload=rj)
-            if refusal:
-                self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, ok=False, error="image_model_safety_refusal",
-                                     latency_ms=int((time.monotonic() - t0) * 1000))
-                raise ImageModelSafetyRefusal(f"Muse Image 2 отклонил запрос своим фильтром ({refusal[:120]})")
-            if r.is_success and isinstance(rj, dict):
-                for item in rj.get("data") or []:
-                    b64 = str((item or {}).get("b64_json") or "")
-                    raw = base64.b64decode(b64) if b64 else b""
-                    ok_img = _validate_decoded_image(raw, "image/png") if raw else None
-                    if ok_img:
-                        self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, images_count=1, ok=True,
-                                             latency_ms=int((time.monotonic() - t0) * 1000))
-                        return ok_img
-                err = "Muse вернул пустой ответ без картинки"
-            else:
+                r = await self._http.post(
+                    f"{s.muse_image_base_url}/images/generations",
+                    headers={"Authorization": f"Bearer {s.muse_image_api_key}", "Content-Type": "application/json"},
+                    json=body, timeout=httpx.Timeout(300.0, connect=10.0),
+                )
+                rj: Any = None
+                try:
+                    rj = r.json()
+                except Exception:
+                    rj = None
                 e_obj = (rj or {}).get("error") if isinstance(rj, dict) else None
-                msg = (e_obj or {}).get("message") if isinstance(e_obj, dict) else ""
-                err = f"Muse HTTP {r.status_code}: {str(msg or r.text or '')[:160]}"
-        except ImageModelSafetyRefusal:
-            raise
-        except (httpx.TimeoutException, asyncio.TimeoutError):
-            err = "Muse не ответил за 5 минут"
-        except httpx.HTTPError as e:
-            err = f"шлюз Muse недоступен ({type(e).__name__})"
+                e_msg = str((e_obj or {}).get("message") or "") if isinstance(e_obj, dict) else ""
+                refusal = _detect_image_safety_refusal(
+                    status_code=r.status_code,
+                    body_text=(e_msg or r.text or "")[:600],
+                    payload=rj,
+                )
+                if refusal:
+                    # Extract concise reason after 'upstream replied with text only:' when muse2api wraps it
+                    clean_ref = re.sub(r"^.*?upstream replied with text only:\s*", "", refusal, flags=re.I).strip() or refusal
+                    self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, ok=False, error="image_model_safety_refusal",
+                                         latency_ms=int((time.monotonic() - t0) * 1000))
+                    raise ImageModelSafetyRefusal(f"Muse Image 2 отклонил запрос своим фильтром ({clean_ref[:140]})")
+                if r.is_success and isinstance(rj, dict):
+                    for item in rj.get("data") or []:
+                        b64 = str((item or {}).get("b64_json") or "")
+                        raw = base64.b64decode(b64) if b64 else b""
+                        ok_img = _validate_decoded_image(raw, "image/png") if raw else None
+                        if ok_img:
+                            self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, images_count=1, ok=True,
+                                                 latency_ms=int((time.monotonic() - t0) * 1000))
+                            return ok_img
+                    err = "Muse вернул пустой ответ без картинки"
+                else:
+                    clean_msg = str(e_msg or r.text or "").strip()
+                    err = f"Muse HTTP {r.status_code}: {clean_msg[:200]}" if clean_msg else f"Muse HTTP {r.status_code}"
+                # One retry on Muse Image 2 itself for transient upstream hiccups (not safety refusals)
+                if attempt == 0 and (r.status_code in (500, 502, 503, 504) or "пустой ответ" in err):
+                    log.warning("Muse Image 2 transient failure (attempt 1/2), retrying on Muse: %s", err)
+                    await asyncio.sleep(2.0)
+                    continue
+                break
+            except ImageModelSafetyRefusal:
+                raise
+            except (httpx.TimeoutException, asyncio.TimeoutError):
+                err = "Muse не ответил за 5 минут"
+                break
+            except httpx.HTTPError as e:
+                err = f"шлюз Muse недоступен ({type(e).__name__})"
+                if attempt == 0:
+                    await asyncio.sleep(2.0)
+                    continue
+                break
         log.warning("Muse Image 2 failed: %s", err)
         self._dispatch_usage(subsystem="art", model=MUSE_IMAGE_SPEC, ok=False, error=err[:120],
                              latency_ms=int((time.monotonic() - t0) * 1000))

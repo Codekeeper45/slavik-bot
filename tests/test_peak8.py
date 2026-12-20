@@ -21,16 +21,9 @@ def digest(text):
 
 
 def test_peak8_archive_and_persona_scope():
-    # Keep the original fingerprint for everything outside the one revised paragraph.
-    original = (
-        '   - **Догадки по контексту — норма:** '
-        'нет прямой цитаты — не пиши «источник прямо не говорит / выдал догадку за факт». '
-        'Сделай живой вывод («походу / скорее всего / 1 из 2») или спроси `style_consult` (GLM 5.4).'
-    )
-    revised, = (line for line in p.SLAVIK_DEEP_PROMPT.splitlines() if "Догадки по контексту" in line)
-    assert digest(revised) == "083a4078e2771f893bcdccbb86cc7c1825bdebb0f5dc4c9805385fd9f6070c15"
+    # Built-in strings from 18b6b0c, byte-for-byte pinned to Dec 8 peak voice.
     assert (
-        digest(p.SLAVIK_DEEP_PROMPT.replace(revised, original))
+        digest(p.SLAVIK_DEEP_PROMPT)
         == "22397f0d4ab793a92e6a9431294215027a3dbe1fca73f558ecd23e54274dcb4f"
     )
     assert (

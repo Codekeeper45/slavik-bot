@@ -433,10 +433,17 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         c.rpc_counts[kind] = cur + 1
 
     async def _check_vault_quota(self, incoming_bytes: int) -> None:
-        """Per-chat disk & item quota for media_vault (M3)."""
-        cnt, used_bytes = await self.ctx.db.get_chat_vault_stats(self.ctx.chat_id)
-        if cnt >= MAX_VAULT_ITEMS_PER_CHAT:
-            raise ValueError(f"Медиа-сейф этого чата переполнен ({cnt}/{MAX_VAULT_ITEMS_PER_CHAT} файлов).")
+        """Per-chat disk & item quota for media_vault (M3).
+        Manual saves have their own item quota independent of auto-indexed chat photos/stickers,
+        and proactively trim oldest auto-archived files before rejecting on disk bytes."""
+        manual_cnt, _ = await self.ctx.db.get_chat_vault_stats(self.ctx.chat_id, exclude_auto=True)
+        if manual_cnt >= MAX_VAULT_ITEMS_PER_CHAT:
+            raise ValueError(f"Медиа-сейф этого чата переполнен ({manual_cnt}/{MAX_VAULT_ITEMS_PER_CHAT} сохранённых файлов).")
+        _, used_bytes = await self.ctx.db.get_chat_vault_stats(self.ctx.chat_id)
+        if used_bytes + int(incoming_bytes or 0) > MAX_VAULT_BYTES_PER_CHAT:
+            if hasattr(self.ctx.db, "rotate_chat_auto_gallery"):
+                await self.ctx.db.rotate_chat_auto_gallery(self.ctx.chat_id, max_auto=60)
+                _, used_bytes = await self.ctx.db.get_chat_vault_stats(self.ctx.chat_id)
         if used_bytes + int(incoming_bytes or 0) > MAX_VAULT_BYTES_PER_CHAT:
             raise ValueError(f"Превышен лимит объёма медиа-сейфа этого чата ({MAX_VAULT_BYTES_PER_CHAT // (1024*1024)} МБ).")
 

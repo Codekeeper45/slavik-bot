@@ -2736,7 +2736,7 @@ class Database:
         r = await cur.fetchone()
         return int(r["c"]) if r else 0
 
-    async def rotate_chat_auto_gallery(self, chat_id: int, max_auto: int = 160) -> int:
+    async def rotate_chat_auto_gallery(self, chat_id: int, max_auto: int = 120) -> int:
         """Keep per-chat auto-archived gallery bounded without ever deleting manual, generated,
         or retention-pinned items referenced by Slavik's active personal visual memories!"""
         try:
@@ -3068,9 +3068,17 @@ class Database:
                 await self.conn.commit()
         return row["file_path"] if row else None
 
-    async def get_chat_vault_stats(self, chat_id: int) -> tuple[int, int]:
-        """Return (item_count, total_bytes_on_disk) for this chat's media_vault."""
-        cur = await self.conn.execute("SELECT file_path FROM media_vault WHERE chat_id = ?", (int(chat_id),))
+    async def get_chat_vault_stats(self, chat_id: int, *, exclude_auto: bool = False) -> tuple[int, int]:
+        """Return (item_count, total_bytes_on_disk) for this chat's media_vault.
+        When `exclude_auto=True`, counts only manually saved / generated items so auto-archived
+        photos/stickers never block manual saves."""
+        if exclude_auto:
+            cur = await self.conn.execute(
+                "SELECT file_path FROM media_vault WHERE chat_id = ? AND COALESCE(source_kind, 'manual') NOT IN ('auto_photo', 'auto_sticker')",
+                (int(chat_id),),
+            )
+        else:
+            cur = await self.conn.execute("SELECT file_path FROM media_vault WHERE chat_id = ?", (int(chat_id),))
         rows = await cur.fetchall()
         total_bytes = 0
         for r in rows:

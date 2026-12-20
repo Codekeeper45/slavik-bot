@@ -27,9 +27,9 @@ async def consult_theories(llm, models, *, goal: str, facts: str, draft: str) ->
             res = await asyncio.wait_for(llm.chat_complete(
                 messages=[{"role": "system", "content": prompt},
                           {"role": "user", "content": json.dumps(dict(data, clipped=clipped), ensure_ascii=False)}],
-                model=model, tools=None, reasoning_effort="low", max_tokens=2200,
-                session_key=session, allow_fallback=False, timeout=22.0,
-            ), timeout=23.0)
+                model=model, tools=None, reasoning_effort="medium", max_tokens=2800,
+                session_key=session, allow_fallback=False, timeout=30.0,
+            ), timeout=31.0)
         except Exception:
             continue
         text = str((res or {}).get("content") or "").strip()

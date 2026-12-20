@@ -48,17 +48,17 @@ def character_key(name):
     return "seen_" + hashlib.sha256(norm.encode()).hexdigest()[:20]
 
 
-async def record(db, cid, mid, items, *, caption, allow_self=False, actor=None, owner=False, proof_id=0, image=None, require_fragment=False):
+async def record(db, cid, mid, items, *, caption, allow_self=False, actor=None, owner=False, proof_id=0, image=None, require_fragment=False, api_keys=()):
     """Verify the actual Telegram source again under the write lock after Vision returns."""
     if not items or not cid or not mid:
         return []
     fragments = {}
     if image:
-        from .visual_fragments import fingerprints
+        from .visual_fragments import fingerprints_async
         boxes = [v.get("box") if isinstance(v, dict) and v.get("kind") != "self" else None
                  for v in items[:10]]
         if any(boxes):
-            fragments = await asyncio.to_thread(fingerprints, image, boxes)
+            fragments = await fingerprints_async(image, boxes, api_keys=tuple(api_keys or ()))
     if require_fragment and not fragments:
         return []
     async with db._write_lock:
@@ -149,7 +149,8 @@ async def describe(bot, msg, chat, image, *, prompt, **kwargs):
     text, items = split_result(raw)
     if items:
         try:
-            await record(bot.db, cid, mid, items, caption=caption, image=image,
+            _gkeys = tuple(getattr(getattr(bot, "settings", None), "google_genai_api_keys", ()) or ())
+            await record(bot.db, cid, mid, items, caption=caption, image=image, api_keys=_gkeys,
                          allow_self=not getattr(msg, "fwd_from", None) and not getattr(msg, "via_bot_id", None))
         except Exception:
             log.exception("visual_memory skipped chat=%s msg=%s", cid, mid)
@@ -266,10 +267,11 @@ async def command(c, args):
         image = await load_source(c, mid)
         if not image:
             return {"ok": False, "error": "Проверь фото и границы фрагмента"}
+    _gkeys = tuple(getattr(getattr(c, "settings", None), "google_genai_api_keys", ()) or ())
     items = await record(c.db, c.chat_id, mid, [{"name": query, "box": args.get("box"), "look": args.get("note"),
                          "kind": "correction", "evidence": f"уточнение к #{mid}"}],
                          caption=row.get("text"), actor=c.sender_id, owner=admin, image=image,
-                         require_fragment=args.get("box") is not None)
+                         api_keys=_gkeys, require_fragment=args.get("box") is not None)
     return {"ok": bool(items), "saved": items, **({} if items else {
         "error": "Нужны фото или стикер от автора запроса, имя персонажа, описание и корректная рамка, если задана"})}
 

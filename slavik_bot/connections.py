@@ -13,21 +13,28 @@ def norm(text):
 
 def _stem(word):
     from .ref_engine import _ru_stem
+    if word.isascii():
+        for suf in ("ies", "ing", "ed", "es", "s"):
+            if len(word) >= len(suf) + 3 and word.endswith(suf):
+                return word[:-len(suf)] + ("y" if suf == "ies" else "")
+        return word
     if len(word) >= 5 and word.endswith(("ая", "яя", "ый", "ий", "ое", "ее", "ые", "ие", "ую", "юю", "ых", "их")):
         return word[:-2]
     return _ru_stem(word)
 
 
 def _forms(terms):
-    """Build short, bounded patterns once. Leave handles, numbers and short words exact."""
+    """Build short, bounded patterns once for RU/EN/hyphenated words. Leave handles and numbers exact."""
     out = {}
     for term in terms:
-        if not re.fullmatch(r"[а-я]+(?: [а-я]+){0,5}", term):
+        if not re.fullmatch(r"[а-яa-z-]+(?: [а-яa-z-]+){0,5}", term):
+            continue
+        if term.startswith("@"):
             continue
         roots = [_stem(word) for word in term.split()]
         if min(map(len, roots)) < 3:
             continue
-        pattern = r"\b" + r"\s+".join(root + r"[а-я]{0,4}" for root in roots) + r"\b"
+        pattern = r"\b" + r"\s+".join(re.escape(root) + r"[а-яa-z-]{0,4}" for root in roots) + r"\b"
         out[term] = (roots, re.compile(pattern))
     return out
 
@@ -133,16 +140,18 @@ def _join(rows, terms):
                 sample=sorted(refs.values(), key=lambda r: r["id"]))
 
 
-async def connections(ctx, query, before=0):
+async def connections(ctx, query, before=0, *, all_topics=False):
     terms = list(dict.fromkeys(norm(s.strip()) for s in str(query or "").split("|") if s.strip()))
     if not 1 <= len(terms) <= 6 or max(map(len, terms)) > 120:
         raise ValueError("Нужны 1–6 фрагментов до 120 знаков через |")
     topic = int(ctx.thread_id or 0)
-    # A seek cursor is scoped to the local chat/topic, including the general topic.
-    sql = """SELECT m.msg_id,m.ts,m.sender_id,m.sender_name,m.sender_username,
+    # A seek cursor is scoped to the local chat/topic (or whole forum when all_topics=True).
+    topic_clause = "" if all_topics else " AND m.thread_id=?"
+    params = (ctx.chat_id, int(before or 2**62)) if all_topics else (ctx.chat_id, topic, int(before or 2**62))
+    sql = f"""SELECT m.msg_id,m.ts,m.sender_id,m.sender_name,m.sender_username,
                 m.is_bot,m.reply_to_msg_id,m.text,m.media_desc
              FROM messages m
-             WHERE m.chat_id=? AND m.thread_id=? AND m.msg_id<?
+             WHERE m.chat_id=?{topic_clause} AND m.msg_id<?
              AND NOT EXISTS (SELECT 1 FROM memory_source_state s WHERE s.chat_id=m.chat_id
                   AND s.msg_id=m.msg_id AND s.availability IN ('expired','erased'))
              AND NOT EXISTS (SELECT 1 FROM analysis_erasure e WHERE e.chat_id IN (0,m.chat_id)
@@ -151,8 +160,9 @@ async def connections(ctx, query, before=0):
                   (m.sender_id>0 AND i.user_id=m.sender_id) OR
                   (length(m.sender_username)>0 AND lower(i.username)=lower(m.sender_username)))
              ORDER BY m.msg_id DESC LIMIT 5001"""
-    async with ctx.db.ro_conn.execute(sql, (ctx.chat_id, topic, int(before or 2**62))) as cur:
+    async with ctx.db.ro_conn.execute(sql, params) as cur:
         rows = await cur.fetchall()
     data = await asyncio.to_thread(_join, rows[:5000], terms)
-    return dict(scope="страница локальной темы, выборка. literal_by_term подстроки, by_term также похожие формы. Проверяй оригинал",
-                thread_id=topic, next_msg_id=rows[4999]["msg_id"] if len(rows)>5000 else None, **data)
+    scope_lbl = "страница всех тем чата" if all_topics else "страница локальной темы"
+    return dict(scope=f"{scope_lbl}, выборка. literal_by_term подстроки, by_term также похожие формы. Проверяй оригинал",
+                thread_id=(None if all_topics else topic), next_msg_id=rows[4999]["msg_id"] if len(rows)>5000 else None, **data)

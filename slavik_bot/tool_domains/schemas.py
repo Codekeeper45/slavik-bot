@@ -940,7 +940,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "КОГДА: GLM 5.4. theory — если после проверки остались вопросы, передай goal и facts для гипотез без истории. style — подтекст и подача.",
+            "description": "КОГДА: 2-е мнение GLM 5.4. theory — тупик/контрпример: передай goal и facts (без истории) для альтернативных гипотез. style — подтекст и подача.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -387,7 +387,7 @@ async def previous_media_request(db: Any, chat_id: int, sender_id: int, thread_i
            WHERE b.chat_id=? AND b.msg_id<? AND b.is_bot=1 AND m.sender_id=? AND m.is_bot=0
              AND COALESCE(b.thread_id,0)=? AND COALESCE(m.thread_id,0)=?
              AND m.msg_id<b.msg_id AND length(b.text)>0
-           ORDER BY b.msg_id DESC LIMIT 32""",
+           ORDER BY b.msg_id DESC LIMIT 8""",
         (chat_id, current["msg_id"], sender_id, thread_id or 0, thread_id or 0)
     ) as cur:
         exchanges = [f"#{mid} автор: {q[:65]} → #{bid} Славик: {a[:80]}" for mid,q,bid,a in await cur.fetchall()]
