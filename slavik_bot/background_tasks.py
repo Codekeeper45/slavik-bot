@@ -13,12 +13,14 @@ final media cleanly), respecting all permissions, quotas, write-blocks, and canc
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from . import flight
@@ -33,6 +35,181 @@ MAX_BG_TASKS_PER_CHAT = 3
 MAX_BG_TASKS_GLOBAL = 8
 MAX_BG_CONTEXT_CHARS = 180_000
 BG_COMPACT_KEEP_TAIL = 10
+MAX_FINALIZE_STEPS = 4
+
+_DELIVER_WORKSPACE_SCHEMA = schema(
+    "deliver_workspace_media",
+    "Отправить в чат готовый файл/медиа из `/workspace`, созданный фоновой работой (фото, GIF, видео, кружок, аудио, голосовое, стикер, PDF/документ или альбом из 2–10 фото/видео). "
+    "Используй только для файлов из блока «ГОТОВЫЕ ФАЙЛЫ В /workspace», которые ещё НЕ отправлены.",
+    {
+        "kind": {"type": "string", "enum": ["photo", "video", "gif", "file", "voice", "sticker", "album"]},
+        "path": {"type": "string", "maxLength": 300},
+        "paths": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
+        "caption": {"type": "string", "maxLength": 1000},
+        "as_document": {"type": "boolean"},
+        "as_circle": {"type": "boolean"},
+        "spoiler": {"type": "boolean"},
+        "emoji": {"type": "string", "maxLength": 8},
+    },
+    ["kind"],
+)
+
+_DELIVER_BROWSER_ARTIFACT_SCHEMA = schema(
+    "deliver_browser_artifact",
+    "Отправить в чат файл или скриншот, скачанный/снятый браузер-субагентом (из списка «АРТЕФАКТЫ БРАУЗЕРА»). "
+    "Поддерживает картинки, GIF, видео, PDF и любые документы.",
+    {
+        "artifact": {"type": "string", "maxLength": 120},
+        "caption": {"type": "string", "maxLength": 900},
+        "as_file": {"type": "boolean"},
+    },
+    ["artifact"],
+)
+
+
+def _snapshot_workspace(executor: Any) -> dict[str, tuple[float, int]]:
+    """Snapshot top-level files in chat /workspace as {name: (mtime_ns, size)}."""
+    if executor is None or getattr(getattr(executor, "ctx", None), "sandbox", None) is None:
+        return {}
+    try:
+        root = executor._ws_root()
+        if not root or not root.is_dir():
+            return {}
+        out: dict[str, tuple[float, int]] = {}
+        for p in root.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+                out[p.name] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+        return out
+    except Exception:
+        return {}
+
+
+def _diff_unsent_workspace_files(
+    executor: Any,
+    before: dict[str, tuple[float, int]],
+    sent_hashes: set[str],
+) -> list[dict[str, Any]]:
+    """Return files created or modified in /workspace during the job that have NOT been sent yet."""
+    if executor is None or getattr(getattr(executor, "ctx", None), "sandbox", None) is None:
+        return []
+    try:
+        root = executor._ws_root()
+        if not root or not root.is_dir():
+            return []
+    except Exception:
+        return []
+
+    candidates: list[tuple[float, Path, int]] = []
+    for p in root.iterdir():
+        if not p.is_file():
+            continue
+        name = p.name
+        if name.startswith(("tmp_", ".")) or name.endswith(("_clips.json", ".tmp", ".part")):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        prev = before.get(name)
+        if prev is None or prev != (st.st_mtime_ns, st.st_size):
+            candidates.append((st.st_mtime_ns, p, st.st_size))
+
+    candidates.sort(key=lambda x: -x[0])
+    out: list[dict[str, Any]] = []
+    for _, p, sz in candidates[:20]:
+        if sz <= 0 or sz > 45_000_000:
+            continue
+        if sent_hashes:
+            try:
+                h = hashlib.sha256(p.read_bytes()).hexdigest()
+                if h in sent_hashes:
+                    continue
+            except OSError:
+                continue
+        out.append({"path": f"/workspace/{p.name}", "name": p.name, "bytes": sz, "ext": p.suffix.lower()})
+    return out
+
+
+async def _exec_deliver_workspace_media(executor: Any, args: dict[str, Any]) -> str:
+    kind = str(args.get("kind") or "file").strip().lower()
+    cap = str(args.get("caption") or "").strip()[:1000]
+    if kind == "album":
+        paths = [str(p).strip() for p in (args.get("paths") or []) if str(p).strip()][:10]
+        if len(paths) < 2:
+            return json.dumps({"ok": False, "error": "Для album передай от 2 до 10 путей в paths."}, ensure_ascii=False)
+        res = await executor._sandbox_rpc("send_album", {"paths": paths, "caption": cap})
+        return json.dumps(res, ensure_ascii=False, default=str)
+
+    path = str(args.get("path") or "").strip()
+    if not path:
+        return json.dumps({"ok": False, "error": "Укажи path файла в /workspace."}, ensure_ascii=False)
+    if not path.startswith("/workspace/"):
+        path = "/workspace/" + path.lstrip("/")
+
+    if kind == "photo":
+        res = await executor._sandbox_rpc("send_photo", {"path": path, "caption": cap})
+    elif kind == "video":
+        res = await executor._sandbox_rpc(
+            "send_video",
+            {
+                "path": path,
+                "caption": cap,
+                "as_document": bool(args.get("as_document", False)),
+                "as_circle": bool(args.get("as_circle", False)),
+                "spoiler": bool(args.get("spoiler", False)),
+            },
+        )
+    elif kind == "gif":
+        ext = Path(path).suffix.lower()
+        if ext in (".mp4", ".mov", ".m4v", ".webm"):
+            res = await executor._sandbox_rpc("send_video", {"path": path, "caption": cap, "as_gif": True})
+        else:
+            res = await executor._sandbox_rpc("send_file", {"path": path, "caption": cap, "as_gif": True})
+    elif kind == "voice":
+        res = await executor._sandbox_rpc("send_file", {"path": path, "caption": cap, "voice_note": True})
+    elif kind == "sticker":
+        res = await executor._sandbox_rpc(
+            "send_sticker_file",
+            {"path": path, "emoji": str(args.get("emoji") or "🔥")[:8]},
+        )
+    else:
+        res = await executor._sandbox_rpc(
+            "send_file",
+            {"path": path, "caption": cap, "as_document": bool(args.get("as_document", False))},
+        )
+    return json.dumps(res, ensure_ascii=False, default=str)
+
+
+async def _exec_deliver_browser_artifact(executor: Any, args: dict[str, Any]) -> str:
+    from .tool_domains import browser, browser_files
+
+    art_id = str(args.get("artifact") or "").strip()
+    if not art_id:
+        return json.dumps({"ok": False, "error": "Укажи artifact ID."}, ensure_ascii=False)
+    try:
+        prefix, _, key = browser.ACCESS.read_text().strip().partition("=")
+        if prefix != "CAMOFOX_ACCESS_KEY" or not key:
+            return json.dumps({"ok": False, "error": "Браузерное хранилище артефактов недоступно."}, ensure_ascii=False)
+        user_scope = browser._scope(executor.ctx, key)
+        res = await browser_files.deliver(
+            executor,
+            user_scope,
+            {
+                "action": "send",
+                "artifact": art_id,
+                "send": True,
+                "caption": str(args.get("caption") or "")[:900],
+                "as_file": bool(args.get("as_file", False)),
+            },
+        )
+        return json.dumps(res, ensure_ascii=False, default=str)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}, ensure_ascii=False)
 
 _FORBIDDEN_WORKER_TOOLS = frozenset({
     "background_task",
@@ -109,6 +286,13 @@ async def slavik_finalize_work_reply(
     thread_id: int = 0,
     reply_to_id: Optional[int] = None,
     already_sent_media: bool = False,
+    already_sent_files: Optional[list[str]] = None,
+    workspace_files: Optional[list[dict[str, Any]]] = None,
+    browser_artifacts: Optional[list[str]] = None,
+    browser_screenshot: str = "",
+    executor: Any = None,
+    allow_delivery_tools: bool = False,
+    delivery_state: Optional[dict[str, Any]] = None,
     max_chars_hint: int = 0,
     is_owner: bool = False,
 ) -> str:
@@ -117,10 +301,14 @@ async def slavik_finalize_work_reply(
     Loads Slavik's real full persona (`build_static_system_prompt` with `QUOTE_STYLE_RULES` `[expand]`),
     fresh recent messages from the chat (so Slavik sees what happened while the task ran), and
     optional StyleCoach direction, then drafts the final Telegram reply on Slavik's configured chat
-    model and reasoning effort. Fails open to `work_result` on any error.
+    model and reasoning effort. When `allow_delivery_tools=True` and `executor` is provided, Slavik
+    can also directly deliver images, GIFs, videos, audio, documents/PDFs, albums, stickers, or
+    browser artifacts produced by the background job. Fails open to `work_result` on any error.
     """
     raw = (work_result or "").strip()
-    if not raw or bot is None or getattr(bot, "llm", None) is None:
+    ws_files = list(workspace_files or [])
+    br_arts = list(dict.fromkeys([a for a in [*(browser_artifacts or []), browser_screenshot] if str(a or "").strip()]))
+    if (not raw and not ws_files and not br_arts) or bot is None or getattr(bot, "llm", None) is None:
         return raw
 
     from .memory import format_history_lines
@@ -135,6 +323,7 @@ async def slavik_finalize_work_reply(
         format_style_coach_tail_block,
         generate_style_coach_hint,
     )
+    from .tool_domains.schemas import TOOL_SCHEMAS
 
     db = getattr(bot, "db", None)
     settings = getattr(bot, "settings", None)
@@ -227,16 +416,35 @@ async def slavik_finalize_work_reply(
                     intensity=sc_int,
                     custom_prompt=sc_prm,
                     allow_nsfw=bool(eff_chat.get("allow_nsfw", 0)),
-                    allow_reactions=False,
+                    allow_reactions=bool(eff_chat.get("allow_reactions", 1)),
                     is_owner=bool(is_owner or (owner_id and int(sender_id or 0) == owner_id)),
                     owner_id=owner_id,
-                    reply_preview=raw[:500],
+                    reply_preview=(raw or str(ws_files[:3]))[:500],
                     timeout=9.0,
                 )
                 if sc_res.get("ok") and sc_res.get("hint"):
                     sc_tail = format_style_coach_tail_block(sc_res["hint"], intensity=sc_int)
         except Exception as sc_e:
             log.debug("finalize_work StyleCoach skipped: %s", sc_e)
+
+    # Build permission-scoped delivery toolset for Slavik's finishing turn
+    finalize_tools: list[dict[str, Any]] = []
+    if allow_delivery_tools and executor is not None:
+        if ws_files:
+            finalize_tools.append(_DELIVER_WORKSPACE_SCHEMA)
+        if br_arts:
+            finalize_tools.append(_DELIVER_BROWSER_ARTIFACT_SCHEMA)
+        allowed_std: set[str] = {"send_web_image"}
+        if bool(eff_chat.get("allow_stickers", 1)):
+            allowed_std.update({"send_sticker", "media_vault"})
+        if bool(eff_chat.get("allow_voice", 1)):
+            allowed_std.add("send_voice")
+        if bool(eff_chat.get("allow_reactions", 1)):
+            allowed_std.add("react_to_message")
+        for sch in TOOL_SCHEMAS:
+            if (sch.get("function") or {}).get("name") in allowed_std:
+                finalize_tools.append(sch)
+    allowed_fin_names = {str((t.get("function") or {}).get("name") or "") for t in finalize_tools}
 
     ctx_parts: list[str] = []
     if str(persona.get("id") or "slavik") == "slavik":
@@ -248,17 +456,43 @@ async def slavik_finalize_work_reply(
         if hist_lines:
             ctx_parts.append("### ПОСЛЕДНИЕ СООБЩЕНИЯ В ЧАТЕ (пока выполнялась работа)\n" + "\n".join(hist_lines[-14:]))
 
+    media_inventory: list[str] = []
+    if already_sent_media or already_sent_files:
+        sent_desc = ", ".join(already_sent_files[:8]) if already_sent_files else "готовый медиафайл/ответ"
+        media_inventory.append(f"УЖЕ ОТПРАВЛЕНО В ЧАТ (НЕ ДУБЛИРУЙ!): {sent_desc}")
+    if ws_files:
+        ws_lines = [f"- {f['path']} ({f['bytes']} Б)" for f in ws_files[:16]]
+        media_inventory.append(
+            "ГОТОВЫЕ ФАЙЛЫ В /workspace (ещё НЕ отправлены — отправь нужные через `deliver_workspace_media` "
+            "как photo/video/gif/file/voice/sticker/album со своей подписью!):\n" + "\n".join(ws_lines)
+        )
+    if br_arts:
+        art_lines = [
+            f"- {a}" + (" (скриншот)" if a == browser_screenshot else "")
+            for a in br_arts[:10]
+        ]
+        media_inventory.append(
+            "АРТЕФАКТЫ БРАУЗЕРА (скачанные файлы/картинки/скриншоты — отправь нужные через `deliver_browser_artifact` "
+            "со своей подписью!):\n" + "\n".join(art_lines)
+        )
+
     size_rule = (
         f"- Уложись до {max_chars_hint} символов (чтобы итог и футер охвата влезли одним аккуратным сообщением).\n"
         if max_chars_hint > 0
         else ""
     )
-    media_rule = (
-        "- Готовый медиафайл/ролик/трек УЖЕ отправлен в чат: не дублируй его и не пиши «вот ссылка/файл», "
-        "дай только короткую живую реплику по делу (или верни ровно `SILENT`, если текст вообще лишний).\n"
-        if already_sent_media
-        else ""
-    )
+    media_rule = ""
+    if ws_files or br_arts:
+        media_rule += (
+            "- Если в блоке вложений выше есть готовые картинки, GIF, видео, PDF, документы или артефакты для пользователя — "
+            "ОБЯЗАТЕЛЬНО отправь их через `deliver_workspace_media` / `deliver_browser_artifact` (2–10 картинок можно одним `album`). "
+            "Если после отправки с полной подписью отдельный текст не нужен — верни ровно `SILENT`.\n"
+        )
+    if already_sent_media:
+        media_rule += (
+            "- Что указано в «УЖЕ ОТПРАВЛЕНО В ЧАТ» — НЕ дублируй! Если дополнительный текст не нужен — верни ровно `SILENT`.\n"
+        )
+
     work_label = {
         "analysis_job": "долгий разбор истории чата",
         "browser_agent": "проверка сайта в браузере",
@@ -273,7 +507,8 @@ async def slavik_finalize_work_reply(
         + "\n"
         + (f"Исходный запрос: {(trigger_text or '').strip()[:1200]}\n" if (trigger_text or "").strip() else "")
         + (f"Поручение: {task.strip()[:1200]}\n" if (task or "").strip() and task.strip() != (trigger_text or "").strip() else "")
-        + f"\n### ГОТОВЫЙ РЕЗУЛЬТАТ ВЫПОЛНЕННОЙ РАБОТЫ (ФАКТЫ)\n{raw[:36000]}\n\n"
+        + (f"\n### ВЛОЖЕНИЯ И МЕДИА ПО ИТОГАМ РАБОТЫ\n" + "\n\n".join(media_inventory) + "\n" if media_inventory else "")
+        + (f"\n### ГОТОВЫЙ РЕЗУЛЬТАТ ВЫПОЛНЕННОЙ РАБОТЫ (ФАКТЫ)\n{raw[:36000]}\n\n" if raw else "\n")
         + "### ЗАДАЧА ЗАВЕРШАЮЩЕГО ХОДА\n"
         + "- Ты — Славик, и именно ТЫ сейчас возвращаешься в чат с готовым результатом.\n"
         + "- Оформи финальный ответ живо, естественно и в своём стиле (можешь тонко обыграть, что творилось в чате, пока ты собирал).\n"
@@ -286,34 +521,127 @@ async def slavik_finalize_work_reply(
         + (f"\n{sc_tail}" if sc_tail else "")
     )
 
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": static_sys},
+        {"role": "user", "content": user_content},
+    ]
+
+    sent_media_now = False
+    sent_ids_now: list[int] = []
+    sent_arts_now: list[str] = []
+    max_steps = MAX_FINALIZE_STEPS if finalize_tools else 1
+    out_text = ""
+
     try:
-        res = await asyncio.wait_for(
-            bot.llm.chat_complete(
-                [
-                    {"role": "system", "content": static_sys},
-                    {"role": "user", "content": user_content},
-                ],
-                model=mdl,
-                tools=None,
-                temperature=float(eff_chat.get("temperature_override") or persona.get("temperature") or 0.8),
-                reasoning_effort=effort,
-                max_tokens=4096,
-                session_key=f"finalize_{work_kind}_{chat_id}",
-                allow_empty=False,
-            ),
-            timeout=90.0,
-        )
-        out = str(res.get("content") or "").strip()
-        if not out:
-            return raw
-        if re.fullmatch(r"\W*SILENT\W*", out, re.I):
-            return "" if already_sent_media else raw
-        if hasattr(bot, "_clean_final_text"):
-            out = bot._clean_final_text(out, trigger_text=trigger_text or task)
-        return out.strip() or raw
+        for step_f in range(max_steps):
+            use_tools = finalize_tools if (finalize_tools and step_f < max_steps - 1) else None
+            res = await asyncio.wait_for(
+                bot.llm.chat_complete(
+                    messages,
+                    model=mdl,
+                    tools=use_tools,
+                    temperature=float(eff_chat.get("temperature_override") or persona.get("temperature") or 0.8),
+                    reasoning_effort=effort,
+                    max_tokens=4096,
+                    session_key=f"finalize_{work_kind}_{chat_id}",
+                    allow_empty=bool(already_sent_media or sent_media_now),
+                ),
+                timeout=90.0,
+            )
+            content = str(res.get("content") or "").strip()
+            tcalls = (res.get("tool_calls") or []) if use_tools else []
+            if not tcalls:
+                out_text = content
+                break
+
+            messages.append({
+                "role": "assistant",
+                "content": content or None,
+                "tool_calls": tcalls,
+            })
+            for tc in tcalls[:6]:
+                fn = str((tc.get("function") or {}).get("name") or "")
+                raw_a = (tc.get("function") or {}).get("arguments", "{}")
+                try:
+                    pa = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
+                    pa = pa if isinstance(pa, dict) else {}
+                except json.JSONDecodeError as je:
+                    pa = {}
+                    tc_out = f"Ошибка: аргументы {fn} — невалидный JSON ({je.msg})."
+                else:
+                    if fn not in allowed_fin_names:
+                        tc_out = f"Инструмент {fn} недоступен на завершающем ходе."
+                    elif fn == "deliver_workspace_media":
+                        try:
+                            tc_out = await asyncio.wait_for(_exec_deliver_workspace_media(executor, pa), timeout=90.0)
+                            parsed_w = json.loads(tc_out)
+                            if parsed_w.get("ok"):
+                                sent_media_now = True
+                                for k_id in ("sent_msg_id", "msg_id"):
+                                    if parsed_w.get(k_id):
+                                        sent_ids_now.append(int(parsed_w[k_id]))
+                                for m_id in (parsed_w.get("sent_msg_ids") or []):
+                                    if m_id:
+                                        sent_ids_now.append(int(m_id))
+                        except Exception as we:
+                            tc_out = json.dumps({"ok": False, "error": f"{type(we).__name__}: {str(we)[:180]}"}, ensure_ascii=False)
+                    elif fn == "deliver_browser_artifact":
+                        try:
+                            tc_out = await asyncio.wait_for(_exec_deliver_browser_artifact(executor, pa), timeout=60.0)
+                            parsed_b = json.loads(tc_out)
+                            if parsed_b.get("sent") or parsed_b.get("sent_msg_id"):
+                                sent_media_now = True
+                                if parsed_b.get("sent_msg_id"):
+                                    sent_ids_now.append(int(parsed_b["sent_msg_id"]))
+                                if pa.get("artifact"):
+                                    sent_arts_now.append(str(pa["artifact"]))
+                        except Exception as be:
+                            tc_out = json.dumps({"ok": False, "error": f"{type(be).__name__}: {str(be)[:180]}"}, ensure_ascii=False)
+                    else:
+                        try:
+                            oc = await asyncio.wait_for(
+                                executor.execute_outcome(fn, pa, call_id=tc.get("id", "")),
+                                timeout=45.0,
+                            )
+                            tc_out = oc.display_out
+                            if oc.ok and fn in ("send_web_image", "send_sticker", "media_vault", "send_voice"):
+                                sent_media_now = True
+                        except Exception as te:
+                            tc_out = f"Ошибка инструмента {fn}: {type(te).__name__}: {str(te)[:180]}"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", ""),
+                    "name": fn,
+                    "content": tc_out,
+                })
     except Exception as exc:
         log.warning("slavik_finalize_work_reply fallback (%s chat=%s): %s", work_kind, chat_id, exc)
         return raw
+    finally:
+        if executor is not None and getattr(getattr(executor, "ctx", None), "turn_album", None) is not None:
+            try:
+                await executor.ctx.turn_album.seal()
+                sent_media_now = True
+            except Exception as ae:
+                log.debug("finalize_work album seal failed: %s", ae)
+        if delivery_state is not None:
+            delivery_state["sent_media"] = bool(sent_media_now or delivery_state.get("sent_media"))
+            if sent_ids_now:
+                delivery_state.setdefault("sent_msg_ids", []).extend(sent_ids_now)
+            if sent_arts_now:
+                delivery_state.setdefault("sent_artifacts", []).extend(sent_arts_now)
+
+    any_media_sent = bool(already_sent_media or sent_media_now)
+    if not out_text:
+        return "" if any_media_sent else raw
+    if re.fullmatch(r"\W*SILENT\W*", out_text, re.I):
+        return "" if any_media_sent else raw
+    if hasattr(bot, "_clean_final_text"):
+        out_text = bot._clean_final_text(out_text, trigger_text=trigger_text or task)
+    out_text = out_text.strip()
+    if not out_text:
+        return "" if any_media_sent else raw
+    return out_text
 
 
 def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = "auto") -> str:
@@ -763,6 +1091,7 @@ class BackgroundTaskManager:
 
         bg_ctx = self._clone_context(src_ctx, job, chat)
         executor = ToolExecutor(bg_ctx)
+        ws_before = _snapshot_workspace(executor)
         model, effort = await self._resolve_model_and_effort(bg_ctx, chat)
 
         sys_prompt = _build_worker_system_prompt(bg_ctx.persona, focus=job.focus)
@@ -938,8 +1267,16 @@ class BackgroundTaskManager:
             except Exception as exc:
                 log.debug("bg_task %s album seal failed: %s", job.job_id, exc)
 
+        unsent_ws = _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))
         job.status = "delivering"
-        await self._deliver_result(bg_ctx, job, final_text, timed_out=timed_out)
+        await self._deliver_result(
+            bg_ctx,
+            job,
+            final_text,
+            timed_out=timed_out,
+            executor=executor,
+            workspace_files=unsent_ws,
+        )
         if job.status != "cancelled":
             job.status = "timeout" if timed_out and not job.delivered else "done"
         job.finished_at = time.time()
@@ -951,6 +1288,8 @@ class BackgroundTaskManager:
         final_text: str,
         *,
         timed_out: bool = False,
+        executor: Any = None,
+        workspace_files: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         chat = await self._check_chat_allowed(bg_ctx, job)
         if chat is None:
@@ -960,6 +1299,7 @@ class BackgroundTaskManager:
         if re.fullmatch(r"\W*SILENT\W*", txt, re.I):
             txt = ""
 
+        ws_files = list(workspace_files or [])
         already_sent_something = bool(
             bg_ctx.sent_media_in_turn
             or bg_ctx.replied_in_turn
@@ -967,19 +1307,20 @@ class BackgroundTaskManager:
             or bg_ctx.art_jobs_spawned_in_turn > 0
         )
 
-        if not txt and already_sent_something:
+        # Skip finishing turn ONLY when worker already delivered everything and left no unsent workspace files
+        if not txt and already_sent_something and not ws_files:
             job.delivered = True
             job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn)
             return
 
-        if not txt:
+        if not txt and not ws_files:
             if timed_out:
                 txt = "По задаче упёрся в лимит времени и не успел довести до конца — если нужно, разбей на шаг поменьше или перезапусти."
             else:
                 return
 
-        # Hand the completed work result to Slavik's own finishing turn so his real persona,
-        # recent chat context, StyleCoach, and [expand] formatting produce the final message!
+        # Hand the completed work result + any unsent /workspace files to Slavik's own finishing turn
+        delivery_state: dict[str, Any] = {}
         if self.bot is not None and hasattr(self.bot, "finalize_completed_work"):
             try:
                 voiced = await self.bot.finalize_completed_work(
@@ -994,16 +1335,23 @@ class BackgroundTaskManager:
                     thread_id=job.delivery_topic,
                     reply_to_id=job.delivery_reply or None,
                     already_sent_media=already_sent_something,
+                    already_sent_files=list(bg_ctx.sent_files_log_in_turn),
+                    workspace_files=ws_files,
+                    executor=executor,
+                    allow_delivery_tools=True,
+                    delivery_state=delivery_state,
                     is_owner=bool(bg_ctx.is_owner),
                 )
                 txt = (voiced or "").strip()
             except Exception as exc:
                 log.debug("bg_task %s finalize_completed_work fallback: %s", job.job_id, exc)
 
+        extra_sent_ids = list(delivery_state.get("sent_msg_ids") or [])
+        media_delivered_now = bool(delivery_state.get("sent_media"))
         if not txt:
-            if already_sent_something:
+            if already_sent_something or media_delivered_now:
                 job.delivered = True
-                job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn)
+                job.sent_msg_ids = list(dict.fromkeys(list(bg_ctx.sent_msg_ids_in_turn) + extra_sent_ids))
             return
 
         job.summary = txt[:500]
@@ -1049,8 +1397,8 @@ class BackgroundTaskManager:
                         )
                     except Exception as exc:
                         log.debug("bg_task %s save_bot_message failed: %s", job.job_id, exc)
-        job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn) + sent_ids
-        job.delivered = bool(sent_ids or already_sent_something)
+        job.sent_msg_ids = list(dict.fromkeys(list(bg_ctx.sent_msg_ids_in_turn) + extra_sent_ids + sent_ids))
+        job.delivered = bool(sent_ids or already_sent_something or media_delivered_now)
         flight.record(
             "bg_task.result",
             dict(status=job.status, steps=job.steps_used, tools=job.tools_run[:20], delivered=job.delivered),

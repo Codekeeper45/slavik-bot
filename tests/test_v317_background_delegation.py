@@ -561,3 +561,147 @@ async def test_analysis_job_and_background_task_delegate_final_turn_to_slavik(tm
     assert "[expand]" in bg_send.await_args.args[2]
 
 
+async def test_finalize_delivers_workspace_photo_gif_pdf_album_and_dedups(tmp_path):
+    """Slavik's finishing turn sees unsent /workspace files, delivers media/GIF/PDF/album, and respects SHA dedup + chat flags."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "old.png").write_bytes(b"already-there")
+    sandbox = SimpleNamespace(workspace_for=lambda cid, is_owner=False: ws)
+    ctx = _make_ctx(tmp_path)
+    ctx.sandbox = sandbox
+    ex = ToolExecutor(ctx)
+
+    before = bt._snapshot_workspace(ex)
+    # Worker generates new files: a PNG, an animated MP4 GIF, a PDF, and an already-sent duplicate
+    (ws / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\nchart-bytes")
+    (ws / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42gif-bytes")
+    (ws / "report.pdf").write_bytes(b"%PDF-1.7 report")
+    already_bytes = b"already-sent-video"
+    (ws / "sent_already.mp4").write_bytes(already_bytes)
+    (ws / "tmp_scratch.mp4").write_bytes(b"temp-ignore")
+
+    import hashlib
+    sent_hashes = {hashlib.sha256(already_bytes).hexdigest()}
+    unsent = bt._diff_unsent_workspace_files(ex, before, sent_hashes)
+    names = {f["name"] for f in unsent}
+    assert names == {"chart.png", "clip.mp4", "report.pdf"}
+
+    rpc_calls: list[tuple[str, dict]] = []
+
+    async def _fake_rpc(method, args, **kw):
+        rpc_calls.append((method, dict(args)))
+        return {"ok": True, "sent_msg_id": 700 + len(rpc_calls)}
+
+    ex._sandbox_rpc = _fake_rpc
+
+    step = {"i": 0}
+    seen_tool_names: set[str] = set()
+
+    async def _chat_complete(messages, **kw):
+        step["i"] += 1
+        if step["i"] == 1:
+            seen_tool_names.update(t["function"]["name"] for t in (kw.get("tools") or []))
+            return {
+                "content": "",
+                "tool_calls": [
+                    {"id": "w1", "type": "function", "function": {"name": "deliver_workspace_media", "arguments": json.dumps({"kind": "photo", "path": "/workspace/chart.png", "caption": "График"})}},
+                    {"id": "w2", "type": "function", "function": {"name": "deliver_workspace_media", "arguments": json.dumps({"kind": "gif", "path": "/workspace/clip.mp4", "caption": "Гифка"})}},
+                    {"id": "w3", "type": "function", "function": {"name": "deliver_workspace_media", "arguments": json.dumps({"kind": "file", "path": "/workspace/report.pdf", "as_document": True})}},
+                ],
+            }
+        return {"content": "SILENT"}
+
+    bot = SimpleNamespace(
+        db=None,
+        llm=SimpleNamespace(chat_complete=_chat_complete),
+        settings=SimpleNamespace(owner_id=1, default_chat_model="gpt-6.1-terra", default_reasoning_effort="medium"),
+    )
+    chat_restricted = {"chat_id": ctx.chat_id, "allow_stickers": 0, "allow_voice": 0, "allow_reactions": 0}
+    dstate: dict = {}
+    out = await bt.slavik_finalize_work_reply(
+        bot,
+        chat_id=ctx.chat_id,
+        chat=chat_restricted,
+        work_kind="background_task",
+        sender_name="Embro",
+        task="Сделай график, гифку и PDF",
+        work_result="Файлы готовы в /workspace.",
+        workspace_files=unsent,
+        executor=ex,
+        allow_delivery_tools=True,
+        delivery_state=dstate,
+    )
+    assert out == ""  # SILENT after sending media avoids redundant text bubble
+    assert dstate["sent_media"] is True
+    assert dstate["sent_msg_ids"] == [701, 702, 703]
+    assert ("send_photo", {"path": "/workspace/chart.png", "caption": "График"}) in rpc_calls
+    assert ("send_video", {"path": "/workspace/clip.mp4", "caption": "Гифка", "as_gif": True}) in rpc_calls
+    assert ("send_file", {"path": "/workspace/report.pdf", "caption": "", "as_document": True}) in rpc_calls
+    assert "deliver_workspace_media" in seen_tool_names
+    # Chat flags strictly respected
+    assert "send_sticker" not in seen_tool_names
+    assert "send_voice" not in seen_tool_names
+    assert "react_to_message" not in seen_tool_names
+
+
+async def test_finalize_delivers_browser_artifacts_without_duplicate_screenshot(tmp_path, monkeypatch):
+    from slavik_bot.tool_domains import browser, browser_files
+
+    access_file = tmp_path / "access.env"
+    access_file.write_text("CAMOFOX_ACCESS_KEY=testsecret\n", encoding="utf-8")
+    monkeypatch.setattr(browser, "ACCESS", access_file)
+
+    delivered_arts: list[tuple[str, bool, str]] = []
+
+    async def _fake_deliver(executor, scope, args):
+        delivered_arts.append((args["artifact"], bool(args.get("as_file")), str(args.get("caption") or "")))
+        return {"ok": True, "sent": True, "sent_msg_id": 810 + len(delivered_arts)}
+
+    monkeypatch.setattr(browser_files, "deliver", _fake_deliver)
+
+    ctx = _make_ctx(tmp_path)
+    ex = ToolExecutor(ctx)
+    step = {"i": 0}
+
+    async def _chat_complete(messages, **kw):
+        step["i"] += 1
+        if step["i"] == 1:
+            tnames = {t["function"]["name"] for t in (kw.get("tools") or [])}
+            assert "deliver_browser_artifact" in tnames
+            return {
+                "content": "",
+                "tool_calls": [
+                    {"id": "b1", "type": "function", "function": {"name": "deliver_browser_artifact", "arguments": json.dumps({"artifact": "art_shot_1", "caption": "Вот скрин"})}},
+                    {"id": "b2", "type": "function", "function": {"name": "deliver_browser_artifact", "arguments": json.dumps({"artifact": "art_doc_2", "as_file": True})}},
+                ],
+            }
+        return {"content": "SILENT"}
+
+    bot = SimpleNamespace(
+        db=None,
+        llm=SimpleNamespace(chat_complete=_chat_complete),
+        settings=SimpleNamespace(owner_id=1, default_chat_model="gpt-6.1-terra", default_reasoning_effort="medium"),
+    )
+    dstate: dict = {}
+    out = await bt.slavik_finalize_work_reply(
+        bot,
+        chat_id=ctx.chat_id,
+        chat=ctx.chat,
+        work_kind="browser_agent",
+        sender_name="Embro",
+        task="Скачай PDF и сделай скрин",
+        work_result="Всё скачано.",
+        browser_artifacts=["art_doc_2"],
+        browser_screenshot="art_shot_1",
+        executor=ex,
+        allow_delivery_tools=True,
+        delivery_state=dstate,
+    )
+    assert out == ""
+    assert dstate["sent_media"] is True
+    assert set(dstate["sent_artifacts"]) == {"art_shot_1", "art_doc_2"}
+    assert dstate["sent_msg_ids"] == [811, 812]
+    assert delivered_arts == [("art_shot_1", False, "Вот скрин"), ("art_doc_2", True, "")]
+
+
+

@@ -614,8 +614,9 @@ class BrowserAgentManager:
             chat = await bot.db.get_chat(job.chat_id) or dict(getattr(ctx, "chat", None) or {})
             urls_txt = "\n".join(f"- {u}" for u in job.urls[:6]) if job.urls else "(нет)"
             evidence = [f"browser_agent({job.status}, {job.steps_used} шагов): {job.summary[:1600]}\nСсылки:\n{urls_txt}"]
-            # 1. Hand the browser agent's factual report to Slavik's own finishing turn
+            # 1. Hand the browser agent's factual report & artifacts to Slavik's own finishing turn
             raw_draft = job.summary.strip()
+            delivery_state: dict[str, Any] = {}
             if hasattr(bot, "finalize_completed_work"):
                 try:
                     voiced = await bot.finalize_completed_work(
@@ -629,6 +630,11 @@ class BrowserAgentManager:
                         work_result=evidence[0],
                         thread_id=job.thread_id,
                         reply_to_id=job.reply_to_msg_id or None,
+                        browser_artifacts=list(job.artifacts),
+                        browser_screenshot=job.screenshot,
+                        executor=executor,
+                        allow_delivery_tools=True,
+                        delivery_state=delivery_state,
                         is_owner=bool(getattr(ctx, "is_owner", False)),
                     )
                     if voiced is not None:
@@ -667,11 +673,16 @@ class BrowserAgentManager:
                 except Exception as se:
                     log.debug("Browser background synthesis fallback: %s", se)
 
-            # Optional artifact delivery (screenshot) if requested and captured
+            # Optional artifact delivery (screenshot) if requested and Slavik didn't already send it
             if job.status == "cancelled" or (hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(job.chat_id)):
                 return
             job.status = "delivering"
-            if job.want_screenshot and job.screenshot and executor is not None:
+            sent_arts = set(delivery_state.get("sent_artifacts") or [])
+            fin_sent_ids = list(delivery_state.get("sent_msg_ids") or [])
+            if fin_sent_ids:
+                job.delivered = True
+                await self._receipts(job, fin_sent_ids)
+            if job.want_screenshot and job.screenshot and job.screenshot not in sent_arts and executor is not None:
                 try:
                     prefix, _, key = browser.ACCESS.read_text().strip().partition("=")
                     if prefix == "CAMOFOX_ACCESS_KEY" and key:
@@ -681,14 +692,16 @@ class BrowserAgentManager:
                             user_scope,
                             {"action": "send", "artifact": job.screenshot, "send": True, "caption": raw_draft[:950]},
                         )
-                        job.delivered = bool(sent.get("sent_msg_id"))
-                        if job.delivered:
+                        if sent.get("sent_msg_id"):
+                            job.delivered = True
                             await self._receipts(job, [sent["sent_msg_id"]])
-                        return
+                            return
                 except Exception as ae:
                     log.debug("Background screenshot send skipped, sending text: %s", ae)
 
             if not raw_draft:
+                if delivery_state.get("sent_media"):
+                    job.delivered = True
                 return
             receipts = await bot.sender.send_burst(
                 bot.client,
