@@ -223,19 +223,19 @@ async def run(arch: Any, llm: Any, task: str, *, queries: list[str], video: str,
     job, live = _running[key]
     await asyncio.wait({job}, timeout=WAIT_SEC)
     if not job.done():
-        part = page(live, offset) if live.get("videos") else {"task": task}
+        part = page(live, 0, in_progress=True) if live.get("videos") else {"task": task, "provisional": True, "pagination_stable": False}
         return {"status": "ещё читаю: ниже только найденное к этой минуте, это НЕ полный ответ",
-                "hint": "вызови scan с теми же query и queries ещё раз, он дождётся остального", **part}
+                "hint": "вызови scan с теми же query и queries ещё раз (без сдвига offset), он дождётся остального", **part}
     if _running.get(key, (None,))[0] is job:
         _running.pop(key, None)
     res = job.result()
-    return res if res.get("error") else page(res, offset)
+    return res if res.get("error") else page(res, offset, in_progress=False)
 
 
 _RANK = {"прямо": 0, "частично": 1, "косвенно": 2, "против": 3}
 
 
-def page(res: dict[str, Any], offset: int = 0) -> dict[str, Any]:
+def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> dict[str, Any]:
     """Hits grouped by game, the strongest games first; every page says how many groups are still ahead."""
     from .toster_archive import _clock, _date_h, _link
     groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
@@ -256,12 +256,13 @@ def page(res: dict[str, Any], offset: int = 0) -> dict[str, Any]:
     chunks = [(key, sorted_hs[i:i+40]) for key, hs in order
               for sorted_hs in [sorted(hs, key=lambda h: (rank(h), not h["fact"], h["t"]))]
               for i in range(0, len(hs), 40)]
-    offset = max(offset, 0)
-    for (v, n), hs in chunks[offset:]:
+    eff_offset = 0 if in_progress else max(offset, 0)
+    for (v, n), hs in chunks[eff_offset:]:
         g = next((x for x in res["games"].get(v, []) if x["n"] == n), None)
         item: dict[str, Any] = {
             "video": res["videos"][v]["title"], "video_id": v, "date": _date_h(res["videos"][v]["date"]),
-            **({"game": f"партия {n}: {g['cast']}"} if g else {}), "places": len(hs),
+            **({"game": f"партия {n}: {g['cast']}", "game_key": f"{v}#{n}"} if g else {"game_key": f"{v}#0"}),
+            "places": len(hs),
             "hits": [{"at": _clock(h["t"]), "link": _link(v, h["t"] - 2), "who": h["speaker"], "quote": h["quote"],
                       "kind": h["kind"], "fact": h["fact"]} for h in hs]}
         size = len(json.dumps(item, ensure_ascii=False))
@@ -270,13 +271,37 @@ def page(res: dict[str, Any], offset: int = 0) -> dict[str, Any]:
         out.append(item)
         used += size
     kinds = [h["kind"] for h in found]
-    end = offset + len(out)
+    end = eff_offset + len(out)
+    cov_d = res.get("coverage") or {}
+    vids_total = int(cov_d.get("videos_total") or len(res.get("videos") or {}))
+    vids_read = int(cov_d.get("videos_read") or 0)
+    remaining_blocks = max(0, len(chunks) - end)
+    game_keys = [f"{v}#{n}" for (v, n), _ in order]
     ans: dict[str, Any] = {
-        "task": res["task"], "coverage": res["coverage"],
-        "found": {"places": len(kinds), **{k: kinds.count(k) for k in _RANK}, "groups": len(order), "videos": len({v for v, _ in groups})},
-        "shown": f"{offset + 1}–{end} блоков из {len(chunks)}" if out else "0", "results": out,
-        "note": "kind — как место отвечает на вопрос, «против» — прямо отвечает «нет»; game — справка о партии. Спорное сверь через read"}
-    if end < len(chunks):
+        "task": res["task"],
+        "coverage": cov_d,
+        "provisional": bool(in_progress),
+        "pagination_stable": not bool(in_progress),
+        "found": {
+            "places": len(kinds),
+            **{k: kinds.count(k) for k in _RANK},
+            "groups": len(order),
+            "videos": len({v for v, _ in groups}),
+            "game_keys": game_keys[:60],
+        },
+        "total_blocks": len(chunks),
+        "remaining_blocks": remaining_blocks,
+        "remaining_videos": max(0, vids_total - vids_read),
+        "shown": f"{eff_offset + 1}–{end} блоков из {len(chunks)}" if out else "0",
+        "results": out,
+        "note": "kind — как место отвечает на вопрос, «против» — прямо отвечает «нет»; game — справка о партии. Спорное сверь через read",
+    }
+    if in_progress:
+        ans["pending_cursor_note"] = (
+            "Скан ещё выполняется — список и порядок блоков предварительные, курсор offset не зафиксирован. "
+            "Повтори scan с теми же query/queries без offset, чтобы дождаться стабильной полной пагинации."
+        )
+    elif end < len(chunks):
         ans["next_offset"] = end
     return ans
 

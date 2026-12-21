@@ -63,6 +63,7 @@ class ToolContext:
     progress_sent_in_turn: bool = False
     progress_texts_in_turn: list[str] = field(default_factory=list)
     art_jobs_spawned_in_turn: int = 0
+    spawned_art_job_ids: list[str] = field(default_factory=list)
     turn_album: Any = None  # album_batch.TurnAlbum: all pictures of this turn go out as one album
     media_sends_in_turn: int = 0
     sent_file_hashes_in_turn: set[str] = field(default_factory=set)

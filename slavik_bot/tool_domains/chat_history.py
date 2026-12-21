@@ -459,7 +459,8 @@ class ChatHistoryMixin:
                             sid, sname, suname = await _get_sender_fast(m)
                             if not _sender_ok(sid, sname, suname):
                                 continue
-                            raw_t = m.raw_text or ""
+                            from ..burst_sender import extract_text_with_entity_urls
+                            raw_t = extract_text_with_entity_urls(m)
                             if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
                                 continue
                             seen_ids.add(m.id)
@@ -868,6 +869,7 @@ class ChatHistoryMixin:
             if mtid > 0 and rep_id and int(rep_id) == mtid:
                 rep_id = None
             from ..bot_buttons import extract_buttons_from_message, serialize_buttons_json
+            from ..burst_sender import extract_text_with_entity_urls
             return {
                 "msg_id": int(m.id),
                 "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
@@ -875,7 +877,7 @@ class ChatHistoryMixin:
                 "username": suname,
                 "reply_to": int(rep_id) if rep_id else None,
                 "topic_id": mtid,
-                "text": (m.raw_text or "")[:420],
+                "text": extract_text_with_entity_urls(m)[:420],
                 "has_media": bool(m.media),
                 "media_type": type(m.media).__name__ if m.media else "",
                 "buttons_json": serialize_buttons_json(extract_buttons_from_message(m)),
@@ -1908,6 +1910,7 @@ class ChatHistoryMixin:
                 sname = "Embro (с аккаунта Славика)"
             from ..bot_buttons import extract_buttons_from_message, serialize_buttons_json
             mtid = msg_topic_hint.get(int(m.id)) or self._msg_topic_id(m)
+            from ..burst_sender import extract_text_with_entity_urls
             rows.append({
                 "msg_id": int(m.id),
                 "ts": dt_loc.timestamp(),
@@ -1917,7 +1920,7 @@ class ChatHistoryMixin:
                 "sender_name": sname,
                 "sender_username": suname,
                 "username": suname,
-                "text": (m.raw_text or "")[:900],
+                "text": extract_text_with_entity_urls(m)[:900],
                 "reply_to_msg_id": real_reply_to_msg_id(m),
                 "media_type": mk,
                 "media_kind": mk,

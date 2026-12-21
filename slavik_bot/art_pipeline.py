@@ -7,6 +7,7 @@ import inspect
 import io
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -172,6 +173,32 @@ def _extract_json_obj(txt: str) -> Optional[dict[str, Any]]:
         except json.JSONDecodeError:
             pass
         pos = idx + 1
+
+
+def _build_qa_zoom_crops(img_bytes: bytes) -> list[tuple[str, bytes, str]]:
+    """Build 2 overlapping high-res vertical crops (top 58% / bottom 58%) for tall/comic images so tiny text is crisp."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            if w < 240 or h < 360:
+                return []
+            if h < int(w * 1.15):
+                return []
+            split_top = int(h * 0.58)
+            split_bot = int(h * 0.42)
+            out: list[tuple[str, bytes, str]] = []
+            for lbl, box in (
+                ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (верх)", (0, 0, w, split_top)),
+                ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (низ)", (0, split_bot, w, h)),
+            ):
+                crop = im.crop(box)
+                buf = io.BytesIO()
+                crop.save(buf, format="JPEG", quality=92)
+                out.append((lbl, buf.getvalue(), "image/jpeg"))
+            return out
+    except Exception:
+        return []
 
 
 def _sniff_image_mime(raw: bytes) -> Optional[str]:
@@ -429,6 +456,8 @@ class ArtJob:
     ask: dict[str, Any] = field(default_factory=dict)
     # "muse" when the person's GPT Image limit was spent and Muse Image 2 draws this picture (quotas.QuotaDecision.engine)
     engine: str = ""
+    origin_turn_id: str = ""
+    qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -529,10 +558,105 @@ class ArtPipeline:
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self._task_specs: dict[asyncio.Task, tuple[ArtJob, dict[str, Any]]] = {}
-        self.fandom_dir = settings.db_path.parent / "fandom"
-        self.fandom_dir.mkdir(parents=True, exist_ok=True)
-        self.vault_dir = settings.db_path.parent / "media_vault"
-        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        self._art_orig_cache_max_files = 60
+        self._art_orig_cache_max_bytes = 120 * 1024 * 1024
+        if getattr(settings, "db_path", None) is not None:
+            self.fandom_dir = settings.db_path.parent / "fandom"
+            self.fandom_dir.mkdir(parents=True, exist_ok=True)
+            self.vault_dir = settings.db_path.parent / "media_vault"
+            self.vault_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.fandom_dir = Path("data/fandom")
+            self.vault_dir = Path("data/media_vault")
+
+    def _art_orig_cache_dir(self) -> Path:
+        dbp = getattr(self.settings, "db_path", None)
+        if dbp is not None:
+            return Path(dbp).parent / "art_originals"
+        base = getattr(self.settings, "data_dir", None)
+        root = Path(base) if base else Path("data")
+        return root / "art_originals"
+
+    def _save_art_original_sync(self, chat_id: int, msg_id: int, raw: bytes, mime: str) -> None:
+        if not raw or int(msg_id or 0) <= 0:
+            return
+        ext = "png" if "png" in (mime or "").lower() else ("webp" if "webp" in (mime or "").lower() else "jpg")
+        cdir = self._art_orig_cache_dir()
+        cdir.mkdir(parents=True, exist_ok=True)
+        # Remove any stale extension for same (chat_id, msg_id)
+        prefix = f"{int(chat_id)}_{int(msg_id)}."
+        for old in cdir.glob(f"{prefix}*"):
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        target = cdir / f"{prefix}{ext}"
+        tmp = target.with_suffix(f".{ext}.tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(target)
+        # Enforce BOTH file-count cap and total-bytes cap (LRU by mtime) to protect Kubik disk space
+        entries: list[tuple[float, int, Path]] = []
+        total_b = 0
+        for p in cdir.iterdir():
+            if not p.is_file() or p.name.endswith(".tmp"):
+                continue
+            try:
+                st = p.stat()
+                entries.append((st.st_mtime, st.st_size, p))
+                total_b += st.st_size
+            except OSError:
+                continue
+        if len(entries) > self._art_orig_cache_max_files or total_b > self._art_orig_cache_max_bytes:
+            entries.sort(key=lambda x: x[0])  # oldest first
+            cur_n = len(entries)
+            for _mt, sz, p in entries:
+                if cur_n <= self._art_orig_cache_max_files and total_b <= self._art_orig_cache_max_bytes:
+                    break
+                try:
+                    p.unlink(missing_ok=True)
+                    cur_n -= 1
+                    total_b -= sz
+                except OSError:
+                    pass
+
+    def load_art_original_sync(self, chat_id: int, msg_id: int) -> Optional[tuple[bytes, str]]:
+        if int(msg_id or 0) <= 0:
+            return None
+        cdir = self._art_orig_cache_dir()
+        if not cdir.is_dir():
+            return None
+        prefix = f"{int(chat_id)}_{int(msg_id)}."
+        for p in cdir.glob(f"{prefix}*"):
+            if not p.is_file() or p.name.endswith(".tmp"):
+                continue
+            try:
+                raw = p.read_bytes()
+                mime = _sniff_image_mime(raw)
+                if raw and mime:
+                    try:
+                        os.utime(p, None)
+                    except OSError:
+                        pass
+                    return raw, mime
+            except OSError:
+                continue
+        return None
+
+    def purge_art_originals(self, chat_id: int, msg_ids: list[int]) -> int:
+        cdir = self._art_orig_cache_dir()
+        if not cdir.is_dir():
+            return 0
+        removed = 0
+        for mid in msg_ids or ():
+            if int(mid or 0) <= 0:
+                continue
+            for p in cdir.glob(f"{int(chat_id)}_{int(mid)}.*"):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     async def _archive_generated_to_chat_gallery(
         self, chat_id: int, user_id: int, sent_msg_id: int, img_bytes: bytes, mime: str, title: str, tags: str, desc: str, kind: str = "photo"
@@ -1711,7 +1835,10 @@ class ArtPipeline:
                 "Это ПРАВКА исходной картинки (РЕФЕРЕНС 1): ОБЯЗАТЕЛЬНО сравни РЕЗУЛЬТАТ с РЕФЕРЕНС 1 — проверь, что запрошенное изменение "
                 "РЕАЛЬНО и наглядно применено! Если дефект остался на месте или результат почти идентичен исходнику — СТРОГО ставь ok=false "
                 "и в repair_hint выбери простейшую анатомически чистую правку: прямо укажи, какую лишнюю/оторванную деталь ПОЛНОСТЬЮ СТЕРЕТЬ "
-                "и каким чистым фоном/поверхностью заполнить это место. Остальные элементы, которые менять не просили, не должны сломаться.\n"
+                "и каким чистым фоном/поверхностью заполнить это место. "
+                "СОХРАННОСТЬ СОСЕДЕЙ (ОБЯЗАТЕЛЬНО!): по очереди сравни КАЖДОГО НЕЗАТРОНУТОГО персонажа, его лицо, причёску, аксессуары "
+                "(например повязку/маску/очки) и позу между РЕЗУЛЬТАТ и РЕФЕРЕНС 1 — если соседний персонаж превратился в клона другого героя, "
+                "получил чужой аксессуар/маску или его лицо/одежда поплыли, СТРОГО ставь ok=false и severity=\"critical\"!\n"
                 if edit_mode
                 else ""
             )
@@ -1725,15 +1852,20 @@ class ArtPipeline:
             "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот. Сначала подмена героя и смысла, потом мелочи;\n"
             "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
-            "4) текст: каждая требуемая надпись есть дословно и на своём месте; ни одно облако, табличка или подпись не осталось пустым и не сохранило старый текст, если его просили заменить; реплики не перепутаны местами.\n"
+            "4) текст и комиксы (ДОСЛОВНАЯ ВЫЧИТКА!): если на картинке есть ЛЮБЫЕ надписи, облачка диалогов, звуки (SFX) или таблички — "
+            "СНАЧАЛА дословно и побуквенно перепиши КАЖДУЮ видимую надпись/облако в поле `transcribed_text` (как реально нарисовано на картинке, "
+            "НЕ додумывая правильное слово!). Затем сверь каждую букву: битая кириллица, бессмысленный набор букв, пропуск/подмена слова, "
+            "оставшийся старый иностранный текст вместо перевода, пустой пузырь или перепутанные реплики — СТРОГО `ok: false`, `severity: \"critical\"`.\n"
             + people_clause
             + "Мелкие стилистические расхождения проблемой не считай, но стиль, который человек прямо назвал, — требование. "
             "Различай тяжесть найденных проблем:\n"
             "- `severity: \"critical\"` — сломанная анатомия (лишние/сросшиеся/искажённые руки и пальцы, два рта, кривое лицо), "
-            "чужой или пропущенный персонаж, битый/нечитаемый текст, крупные артефактные пятна/стрелки, или при правке изменение НЕ применено.\n"
+            "чужой, пропущенный или случайно склонированный соседний персонаж, битый/нечитаемый текст или опечатка в облаке, крупные артефактные пятна/стрелки, или при правке изменение НЕ применено.\n"
             "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
             "Ответь СТРОГО JSON: "
-            '{"ok": true/false, "severity": "none|minor|critical", "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
+            '{"transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
+            '"neighbor_preserved": true/false, '
+            '"ok": true/false, "severity": "none|minor|critical", "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
             '"unverified_resemblance": ["чьё сходство нельзя установить"], '
             '"repair_hint": "precise actionable English instructions for the image model describing what to fix while keeping everything else intact"}'
         )
@@ -1742,6 +1874,15 @@ class ArtPipeline:
             {"type": "text", "text": "РЕЗУЛЬТАТ:"},
             await asyncio.to_thread(_vision_part, img_bytes, mime, 1536, 90),
         ]
+        # Attach 2 overlapping magnified crops on tall/comic/text-heavy images so tiny Cyrillic letters are crisp in the same QA call
+        _has_text_focus = bool(
+            re.search(r"комикс|перевод|облач|пузыр|реплик|надпис|текст|typography|bubble|speech|comic|translate|caption", f"{raw_request} {prompt}", re.I)
+        )
+        if _has_text_focus or edit_mode:
+            zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
+            for z_lbl, z_raw, z_mime in zoom_crops:
+                content.append({"type": "text", "text": z_lbl})
+                content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1280, 90))
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:1100]}"})
@@ -1778,13 +1919,25 @@ class ArtPipeline:
             txt = str(res.get("content") or "")
             j = _extract_json_obj(txt)
             if j is not None:
-                raw_ok = j.get("ok", True)
+                # Never silently default a missing `ok` field in malformed JSON to True (treat as qa_skipped!)
+                if "ok" not in j or j.get("ok") is None:
+                    log.warning("Visual QA JSON missing explicit 'ok' field -> qa_skipped")
+                    return True, "qa_skipped"
+                raw_ok = j.get("ok")
                 if isinstance(raw_ok, bool):
                     ok = raw_ok
                 elif isinstance(raw_ok, str):
-                    ok = raw_ok.strip().lower() not in ("false", "0", "no", "нет")
+                    low_ok = raw_ok.strip().lower()
+                    if low_ok in ("true", "1", "yes", "да"):
+                        ok = True
+                    elif low_ok in ("false", "0", "no", "нет"):
+                        ok = False
+                    else:
+                        return True, "qa_skipped"
                 else:
                     ok = bool(raw_ok)
+                if edit_mode and j.get("neighbor_preserved") is False:
+                    ok = False
                 sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
                 problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
                 missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
@@ -2167,11 +2320,23 @@ class ArtPipeline:
                 if len(ref_images) >= 6:
                     break
                 try:
-                    m = await client.get_messages(job.chat_id, ids=int(mid))
-                    if m and m.media:
-                        raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
-                        sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
-                        if raw_m and sniffed and len(raw_m) < 16_000_000:
+                    raw_m: Optional[bytes] = None
+                    sniffed: Optional[str] = None
+                    m: Any = None
+                    # v32.0: Prefer native-format cached original bytes for recent Slavik arts to avoid Telegram JPEG degradation!
+                    cached_orig = await asyncio.to_thread(self.load_art_original_sync, job.chat_id, int(mid))
+                    if cached_orig:
+                        raw_m, sniffed = cached_orig
+                        try:
+                            m = await client.get_messages(job.chat_id, ids=int(mid))
+                        except Exception:
+                            m = None
+                    else:
+                        m = await client.get_messages(job.chat_id, ids=int(mid))
+                        if m and m.media:
+                            raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
+                            sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
+                    if raw_m and sniffed and len(raw_m) < 16_000_000:
                             ref_images.append((raw_m, sniffed))
                             slot_n = len(ref_images)
                             ref_sources.append(f"сообщ.#{int(mid)}")
@@ -2514,12 +2679,26 @@ class ArtPipeline:
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
                 flight.record("art.qa", dict(hint=hint), job=job.job_id, ok=None if hint == "qa_skipped" else ok)
                 if ok and hint == "qa_skipped":
+                    job.qa_status = "skipped"
                     job.qa_verdict = "пропущена (ошибка проверки)"
+                    emit_event(
+                        "art_qa_skipped",
+                        chat_id=job.chat_id,
+                        user_id=job.user_id,
+                        msg_id=int(reply_to_msg_id or 0),
+                        turn_id=job.origin_turn_id or f"art-{job.job_id}",
+                        ok=False,
+                        echo_info=False,
+                        data={"job_id": job.job_id, "model": img_model, "edit_mode": bool(edit_mode)},
+                    )
                 elif ok and hint:
+                    job.qa_status = "passed_with_notes"
                     job.qa_verdict = f"OK (замечания: {hint[:220]})"
                 elif ok:
+                    job.qa_status = "passed"
                     job.qa_verdict = "OK"
                 else:
+                    job.qa_status = "failed"
                     job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
                 if not ok and hint:
                     from .art_review import ask_slavik_about_art
@@ -2682,6 +2861,12 @@ class ArtPipeline:
             if not sent_id:
                 raise RuntimeError("Telegram не вернул ID отправленного арта")
             job.delivered = True
+            # v32.0: Save native-format raw bytes in bounded local cache so follow-up edits avoid Telegram JPEG compression drift!
+            if not as_sticker:
+                try:
+                    await asyncio.to_thread(self._save_art_original_sync, job.chat_id, int(sent_id), img_bytes, mime)
+                except Exception as _oc_e:
+                    log.debug("save_art_original skipped for %s: %s", job.job_id, _oc_e)
             from .turn_context import Target, audit_receipts
             receipt = await audit_receipts(client, job.chat_id, [int(sent_id)],
                                            Target(int(thread_id or 0), reply_to_msg_id or None))
@@ -2793,14 +2978,18 @@ class ArtPipeline:
                 chat_id=job.chat_id,
                 user_id=job.user_id,
                 msg_id=int(reply_to_msg_id or 0),
+                turn_id=job.origin_turn_id or f"art-{job.job_id}",
                 ok=receipt["ok"] is not False,
                 ms=art_ms,
                 echo_info=False,
                 data={
                     "job_id": job.job_id,
+                    "origin_turn_id": job.origin_turn_id or "",
+                    "sent_msg_id": int(sent_id or 0),
                     "receipt": receipt,
                     "model": img_model,
                     "refs_count": job.refs_count,
+                    "qa_status": job.qa_status or ("off" if not qa_on else "passed"),
                     "qa_verdict": job.qa_verdict or "off",
                     "as_sticker": bool(as_sticker),
                     "prompt_preview": job.raw_request[:140],
@@ -2838,18 +3027,46 @@ class ArtPipeline:
                 chat_id=job.chat_id,
                 user_id=job.user_id,
                 msg_id=int(reply_to_msg_id or 0),
+                turn_id=job.origin_turn_id or f"art-{job.job_id}",
                 ok=False,
                 ms=art_ms,
                 echo_info=True,
                 error=str(e)[:240],
                 data={
                     "job_id": job.job_id,
+                    "origin_turn_id": job.origin_turn_id or "",
                     "model": job.model,
                     "refs_count": job.refs_count,
                     "prompt_preview": job.raw_request[:140],
                     "quota_refunded": job.refunded,
                 },
             )
+            try:
+                await self.db.save_turn_trace(
+                    chat_id=job.chat_id,
+                    user_id=job.user_id,
+                    trigger_msg_id=int(reply_to_msg_id or 0),
+                    model=job.model or "",
+                    steps=[{
+                        "step": 1,
+                        "tool": "art_failed",
+                        "args": f"job=#{job.job_id} origin={job.origin_turn_id or '-'}",
+                        "out": str(e)[:400],
+                        "ms": art_ms,
+                        "ok": False,
+                        "out_len": len(str(e)),
+                    }],
+                    prompt_tokens=0,
+                    cached_tokens=0,
+                    completion_tokens=0,
+                    total_ms=art_ms,
+                    error=str(e)[:300],
+                    turn_id="art-" + job.job_id,
+                    trigger_kind="art_bg",
+                    bot_version=get_bot_version(),
+                )
+            except Exception:
+                pass
             await self.db.log_audit(
                 "art_job_error", chat_id=job.chat_id, user_id=job.user_id,
                 model=job.model, summary=job.raw_request[:120], error=str(e),

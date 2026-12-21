@@ -176,7 +176,7 @@ def _forward_label(m: Any, raw_text: str) -> str:
         fid = getattr(fwd, "from_id", None)
         cid = (getattr(fid, "channel_id", None) or getattr(fid, "user_id", None) or getattr(fid, "chat_id", None)) if fid else None
         src = f"источник #{cid}" if cid else "другого чата"
-    return f"[переслано от {src.replace(chr(10), ' ')[:60]}] {raw_text}".strip()
+    return f"[переслано (чужое сообщение, оригинал от {src.replace(chr(10), ' ')[:60]})] {raw_text}".strip()
 
 
 async def local_span(db: Any, chat_id: int, *, since_ts: Optional[float] = None, until_ts: Optional[float] = None) -> dict[str, Any]:
@@ -306,7 +306,8 @@ async def sync_history_range(
                 res["scanned"] += 1
                 if int(m.id) in have:
                     continue
-                raw = getattr(m, "raw_text", "") or ""
+                from .burst_sender import extract_text_with_entity_urls
+                raw = extract_text_with_entity_urls(m)
                 if getattr(m, "action", None) is not None and not raw.strip() and not getattr(m, "media", None):
                     continue
                 mt, md = SlavikUserbot._media_label(m) if getattr(m, "media", None) else ("", "")

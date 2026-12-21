@@ -848,12 +848,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "КОГДА: глазами проверить 1 или сразу до 6 (urls=[...] -> 1 контакт-лист VLM!) веб-картинок через Vision перед артом или отправкой.",
+            "description": "КОГДА: проверить 1–6 (urls=[...]) веб-картинок Vision до арта/отправки; compare_msg_id — сравнить рядом с фото #msg_id из чата.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "urls": {"type": "array", "items": {"type": "string"}, "description": "До 6 URL контакт-листом."},
+                    "compare_msg_id": {"type": "integer"},
                     "question": {"type": "string"},
                 },
             },

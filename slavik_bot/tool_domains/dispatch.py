@@ -601,7 +601,11 @@ class ToolDispatchMixin:
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
                     job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
+                if hasattr(job, "origin_turn_id") and not getattr(job, "origin_turn_id", ""):
+                    job.origin_turn_id = str(c.turn_id or "")
                 c.art_jobs_spawned_in_turn += 1
+                if getattr(job, "job_id", "") and job.job_id not in c.spawned_art_job_ids:
+                    c.spawned_art_job_ids.append(str(job.job_id))
                 refs_note = (
                     f" | Рефы (только эти, других не будет): [{', '.join(refs_planned)}]"
                     if refs_planned
@@ -671,7 +675,11 @@ class ToolDispatchMixin:
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
                     job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
+                if hasattr(job, "origin_turn_id") and not getattr(job, "origin_turn_id", ""):
+                    job.origin_turn_id = str(c.turn_id or "")
                 c.art_jobs_spawned_in_turn += 1
+                if getattr(job, "job_id", "") and job.job_id not in c.spawned_art_job_ids:
+                    c.spawned_art_job_ids.append(str(job.job_id))
                 return (
                     f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу."

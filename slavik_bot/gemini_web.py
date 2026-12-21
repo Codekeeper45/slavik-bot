@@ -211,8 +211,8 @@ async def _call_gemini_v1beta(
     if not attempts:
         raise RuntimeError("Gemini CLIProxy / GOOGLE_GENAI_API_KEYS не настроены")
 
-    own_client = http_client is None
-    cl = http_client or httpx.AsyncClient(timeout=timeout)
+    own_client = False
+    cl = http_client or _get_shared_http_client()
     errors: list[str] = []
     try:
         for tag, mdl, ep, hdrs in attempts:
@@ -243,6 +243,20 @@ async def _call_gemini_v1beta(
     finally:
         if own_client:
             await cl.aclose()
+
+
+_SHARED_HTTP: Optional[httpx.AsyncClient] = None
+
+
+def _get_shared_http_client() -> httpx.AsyncClient:
+    """Reuse a keepalive httpx.AsyncClient pool across Gemini grounding calls (cuts TLS handshakes)."""
+    global _SHARED_HTTP
+    if _SHARED_HTTP is None or _SHARED_HTTP.is_closed:
+        _SHARED_HTTP = httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, connect=8.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _SHARED_HTTP
 
 
 async def gemini_web_search(
@@ -319,8 +333,8 @@ async def gemini_web_search(
         },
     }
 
-    own_client = http_client is None
-    cl = http_client or httpx.AsyncClient(timeout=timeout)
+    own_client = False
+    cl = http_client or _get_shared_http_client()
     try:
         data, used_mdl = await _call_gemini_v1beta(
             settings,
@@ -367,13 +381,15 @@ async def gemini_web_search(
             if not title:
                 title = (urlparse(u_clean).hostname or "").removeprefix("www.") or u_clean[:80]
             snips = chunk_snippets.get(idx_c) or []
-            snippet = " ".join(dict.fromkeys(snips))[:800] if snips else ""
+            raw_snip = " ".join(dict.fromkeys(snips))[:760] if snips else ""
+            snippet = f"[сводка Google/Gemini] {raw_snip}" if raw_snip else ""
             rows.append({
                 "title": title[:160],
                 "url": u_clean,
                 "published_date": "",
                 "score": round(max(0.3, 1.0 - idx_c * 0.05), 4),
                 "content": snippet,
+                "content_kind": "generative_summary" if raw_snip else "url_only",
             })
 
         # Add any verified URLs explicitly cited in the grounded answer that weren't in resolved chunks
@@ -501,8 +517,8 @@ async def gemini_watch_youtube(
             },
         }
 
-    own_client = http_client is None
-    cl = http_client or httpx.AsyncClient(timeout=timeout)
+    own_client = False
+    cl = http_client or _get_shared_http_client()
     t0 = time.monotonic()
     try:
         oembed_task = asyncio.create_task(_fetch_youtube_oembed(yt_id, cl))

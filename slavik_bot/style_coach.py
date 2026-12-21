@@ -536,6 +536,7 @@ async def generate_style_coach_hint(
                 "ok": True,
                 "hint": "",
                 "skipped": True,
+                "error_kind": "skip_coach",
                 "model": str((res or {}).get("model") or mdl),
                 "intensity": lvl,
                 "latency_ms": lat_ms,
@@ -547,29 +548,49 @@ async def generate_style_coach_hint(
         return {
             "ok": bool(hint),
             "hint": hint,
+            "skipped": False,
+            "error_kind": "ok" if hint else "empty_hint",
             "model": str((res or {}).get("model") or mdl),
             "intensity": lvl,
             "latency_ms": lat_ms,
             "error": "" if hint else "empty_hint",
         }
+    except asyncio.CancelledError:
+        raise
     except asyncio.TimeoutError:
         return {
             "ok": False,
             "hint": "",
+            "skipped": False,
+            "error_kind": "timeout",
             "model": mdl,
             "intensity": lvl,
             "latency_ms": int((time.monotonic() - t0) * 1000),
-            "error": f"timeout>{timeout:.1f}s",
+            "error": f"TimeoutError: timeout>{timeout:.1f}s",
         }
     except Exception as e:
-        log.debug("Style coach skipped (%s): %s", mdl, str(e)[:140])
+        exc_name = type(e).__name__
+        exc_txt = str(e).strip()
+        err_full = f"{exc_name}: {exc_txt}" if exc_txt else exc_name
+        low_err = err_full.lower()
+        if isinstance(e, TimeoutError) or "timeout" in exc_name.lower() or "timed out" in low_err:
+            err_kind = "timeout"
+        elif "429" in low_err or "rate limit" in low_err or "usage limit" in low_err or "quota" in low_err:
+            err_kind = "rate_limit_429"
+        elif "http " in low_err or "status" in exc_name.lower():
+            err_kind = "http_error"
+        else:
+            err_kind = "error"
+        log.debug("Style coach skipped (%s, %s): %s", mdl, err_kind, err_full[:160])
         return {
             "ok": False,
             "hint": "",
+            "skipped": False,
+            "error_kind": err_kind,
             "model": mdl,
             "intensity": lvl,
             "latency_ms": int((time.monotonic() - t0) * 1000),
-            "error": str(e)[:140],
+            "error": err_full[:180],
         }
 
 

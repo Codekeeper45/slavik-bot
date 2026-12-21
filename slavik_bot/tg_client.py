@@ -56,6 +56,7 @@ from .burst_sender import (
     FloodCooldownActive,
     PartialSendError,
     extract_candidate_msg_ids,
+    extract_text_with_entity_urls,
     strip_quote_tags,
 )
 from .commands import CommandHandler
@@ -834,7 +835,7 @@ class SlavikUserbot:
                 batch_rows.append((
                     chat_id, int(m.id), int(m.sender_id or 0), rn, getattr(r_sender, "username", "") or "",
                     real_reply_to_msg_id(m),
-                    self._format_forwarded_text(m, m.raw_text or ""), rt, rd,
+                    self._format_forwarded_text(m, extract_text_with_entity_urls(m)), rt, rd,
                     1 if (self.me and m.sender_id == self.me.id) else 0,
                     m.date.timestamp() if m.date else time.time(), self._extract_thread_id(m),
                 ))
@@ -1187,7 +1188,7 @@ class SlavikUserbot:
             try:
                 if event.chat_id and event.id:
                     cid_e, mid_e = int(event.chat_id), int(event.id)
-                    new_txt = event.raw_text or ""
+                    new_txt = extract_text_with_entity_urls(event.message)
                     row_before = await self.db.get_message_by_id(cid_e, mid_e)
                     old_txt = str((row_before or {}).get("text") or "")
                     if row_before and not row_before.get("is_bot") and is_meaningful_edit(old_txt, new_txt):
@@ -1447,7 +1448,7 @@ class SlavikUserbot:
         if row and row.get("is_bot"):
             return
         await self.db.mark_owner_manual(chat_id, mid, ts=event.message.date.timestamp() if event.message.date else None)
-        text = event.raw_text or ""
+        text = extract_text_with_entity_urls(event.message)
         mlabel, mdesc = self._media_label(event.message) if event.media else ("", "")
         await self.db.save_message(
             chat_id=chat_id, msg_id=mid, sender_id=int(self.settings.owner_id or 0),
@@ -2914,6 +2915,11 @@ class SlavikUserbot:
             await self.db.delete_messages_by_ids(chat_id, del_ids)
         except Exception as e:
             log.debug("delete_messages_by_ids in _handle_deleted failed: %s", e)
+        if getattr(self, "art", None) is not None and hasattr(self.art, "purge_art_originals"):
+            try:
+                self.art.purge_art_originals(chat_id, del_ids)
+            except Exception:
+                pass
         emit_event(
             "message_delete",
             chat_id=int(chat_id),
@@ -3246,7 +3252,7 @@ class SlavikUserbot:
             else:
                 src_label = "другого чата"
         src_label = src_label.replace("\n", " ")[:60]
-        return f"[переслано от {src_label}] {raw_text}".strip()
+        return f"[переслано (чужое сообщение, оригинал от {src_label})] {raw_text}".strip()
 
     async def _handle_incoming(self, event) -> None:
         if not self.me:
@@ -3324,7 +3330,7 @@ class SlavikUserbot:
                     or str(sender_id)
                 )
             )
-        text = event.raw_text or ""
+        text = extract_text_with_entity_urls(event.message)
 
         thread_id = self._extract_thread_id(event.message)
         # In Telegram Forum supergroups, forum_topic=True with reply_to_top_id=None means "message in topic", NOT reply!
@@ -3630,7 +3636,7 @@ class SlavikUserbot:
             self._album_buf[akey] = {"items": [a_item]}
             await asyncio.sleep(1.25)
             done_a = self._album_buf.pop(akey, None)
-            items_a = (done_a or {}).get("items") or [a_item]
+            items_a = sorted((done_a or {}).get("items") or [a_item], key=lambda it: int(it["msg_id"]))
             triggered = any(it["triggered"] for it in items_a)
             if triggered:
                 if any(it.get("trigger_kind") == "direct" for it in items_a if it["triggered"]):
@@ -3666,7 +3672,7 @@ class SlavikUserbot:
                 reply_to_id = primary_a["reply_to_id"] or next((it["reply_to_id"] for it in items_a if it["reply_to_id"]), None)
                 quote_text = primary_a["quote_text"] or next((it["quote_text"] for it in items_a if it["quote_text"]), "")
                 caps = [it["stored_text"].strip() for it in items_a if (it["stored_text"] or "").strip()]
-                ids_lbl = ", ".join(f"#{it['msg_id']}" for it in items_a[:10])
+                ids_lbl = ", ".join(f"{idx_a}-й: #{it['msg_id']}" for idx_a, it in enumerate(items_a[:10], 1))
                 base_cap = " | ".join(dict.fromkeys(caps))
                 stored_text = f"{base_cap} [Альбом из {len(items_a)} медиа: {ids_lbl}]".strip()
                 album_events = [it["event"] for it in items_a]
@@ -3799,26 +3805,33 @@ class SlavikUserbot:
                         except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                             await self._handle_chat_access_error(chat_id, chat_title, ae)
                     return
-                media_evs = [ev_a for ev_a in album_events if getattr(ev_a, "media", None)][:4]
+                media_evs = sorted(
+                    [ev_a for ev_a in album_events if getattr(ev_a, "media", None)],
+                    key=lambda ev_a: int(getattr(ev_a, "id", 0) or 0),
+                )[:4]
                 if media_evs:
                     descs_list = await asyncio.gather(
                         *(self._describe_incoming_media(ev_a.message, chat) for ev_a in media_evs),
                         return_exceptions=True,
                     )
-                    for ev_a, d_res in zip(media_evs, descs_list):
+                    total_album_media = len(media_evs)
+                    for album_pos, (ev_a, d_res) in enumerate(zip(media_evs, descs_list), 1):
                         if isinstance(d_res, BaseException):
                             continue
                         m_type, m_desc = d_res
                         if ev_a.id == event.id:
                             ev_txt = stored_text
                         elif getattr(ev_a.message, "fwd_from", None):
-                            ev_txt = await self.enrichment.format_forwarded_text_rich(self.client, ev_a.message, ev_a.raw_text or "")
+                            ev_raw = extract_text_with_entity_urls(ev_a.message)
+                            ev_txt = await self.enrichment.format_forwarded_text_rich(self.client, ev_a.message, ev_raw)
                         else:
-                            ev_txt = ev_a.raw_text or ""
+                            ev_txt = extract_text_with_entity_urls(ev_a.message)
                         ev_rt = real_reply_to_msg_id(ev_a) if getattr(ev_a, "reply_to", None) else reply_to_id
                         ev_ce = extract_custom_emojis_hint(ev_a.message)
                         if m_desc and ev_ce and ev_ce not in m_desc:
                             m_desc = f"{m_desc} {ev_ce}".strip()
+                        if m_desc and total_album_media >= 2:
+                            m_desc = f"[альбом: {album_pos}-й из {total_album_media}] {m_desc}"
                         if m_desc:
                             await self.db.save_message(
                                 chat_id=chat_id, msg_id=ev_a.id, sender_id=sender_id,
@@ -3914,7 +3927,7 @@ class SlavikUserbot:
             or getattr(r_sender, "title", "") or str(msg.sender_id or 0)
         )
         ru = getattr(r_sender, "username", "") or ""
-        txt = self._format_forwarded_text(msg, msg.raw_text or "")
+        txt = self._format_forwarded_text(msg, extract_text_with_entity_urls(msg))
         await self.db.save_message(
             chat_id=chat_id, msg_id=msg.id, sender_id=msg.sender_id or 0,
             sender_name=rn, sender_username=ru,
@@ -4180,31 +4193,89 @@ class SlavikUserbot:
                     return [], []
 
             _media_task = asyncio.create_task(_match_media())
+        gather_branch_ms: dict[str, int] = {}
+        gather_branch_status: dict[str, str] = {}
+
+        async def _timed_gather_branch(
+            bname: str,
+            coro: Any,
+            *,
+            default: Any,
+            timeout_sec: Optional[float] = None,
+        ) -> Any:
+            bt0 = time.monotonic()
+            try:
+                if timeout_sec is not None:
+                    val = await asyncio.wait_for(coro, timeout=timeout_sec)
+                else:
+                    val = await coro
+                gather_branch_status[bname] = "ok"
+                return val
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                gather_branch_status[bname] = "timeout"
+                log.warning("Pre-turn gather branch '%s' timed out after %.1fs (chat=%s)", bname, float(timeout_sec or 0.0), chat_id)
+                return default() if callable(default) else default
+            except Exception as _g_exc:
+                gather_branch_status[bname] = f"error:{type(_g_exc).__name__}"
+                log.debug("Pre-turn gather branch '%s' failed (chat=%s): %s", bname, chat_id, _g_exc)
+                return default() if callable(default) else default
+            finally:
+                gather_branch_ms[bname] = int((time.monotonic() - bt0) * 1000)
+
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_music_tracks, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
-            _search_community_lore(),
-            self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs),
-            self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(),
-            self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(),
-            self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False),
-            (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)),
-            self.db.list_turn_traces(limit=25, chat_id=chat_id),
-            self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(),
-            self.db.list_recent_music_tracks(chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(),
-            self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(),
-            self.enrichment.fetch_turn_enrichment(
-                client=self.client,
-                chat_id=chat_id,
-                thread_id=thread_id,
-                focused_uids=focused_uids,
-                is_dm=is_dm,
-                allow_bg_refresh=(not str(trigger_reason or "").startswith("shadow_bench:")),
-            ) if hasattr(self, "enrichment") else _empty_dict(),
-            self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(),
-            self.memory_engine.get_relationship_brief(
-                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
-            ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
+            _timed_gather_branch("lore_community", _search_community_lore(), default=list),
+            _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
+            _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
+            _timed_gather_branch("meme_hits", self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(), default=list),
+            _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list),
+            _timed_gather_branch("active_game", (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)), default=None),
+            _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list),
+            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
+            _timed_gather_branch("recent_music", self.db.list_recent_music_tracks(chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(), default=list),
+            _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
+            _timed_gather_branch(
+                "enrichment",
+                self.enrichment.fetch_turn_enrichment(
+                    client=self.client,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    focused_uids=focused_uids,
+                    is_dm=is_dm,
+                    allow_bg_refresh=(not str(trigger_reason or "").startswith("shadow_bench:")),
+                ) if hasattr(self, "enrichment") else _empty_dict(),
+                default=dict,
+                timeout_sec=3.0,
+            ),
+            _timed_gather_branch("golden_replies", self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(), default=list),
+            _timed_gather_branch(
+                "rel_brief",
+                self.memory_engine.get_relationship_brief(
+                    chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
+                ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
+                default="",
+            ),
         )
         _pre_marks.append(("gather", time.monotonic()))
+        gather_slow_branches = {k: v for k, v in gather_branch_ms.items() if v >= 5000}
+        gather_unavailable = {k: v for k, v in gather_branch_status.items() if v != "ok"}
+        if gather_slow_branches or gather_unavailable:
+            emit_event(
+                "gather_profile",
+                chat_id=chat_id,
+                user_id=sender_id,
+                msg_id=msg_id,
+                turn_id=turn_id,
+                ms=max(gather_branch_ms.values(), default=0),
+                ok=not bool(gather_unavailable),
+                echo_info=False,
+                data={
+                    "branch_ms": gather_branch_ms,
+                    "slow_branches": gather_slow_branches,
+                    "unavailable": gather_unavailable,
+                },
+            )
         if recent_art_gens and hasattr(self.db, "attach_art_originals"):
             try:
                 await self.db.attach_art_originals(chat_id, recent_art_gens)
@@ -4575,6 +4646,10 @@ class SlavikUserbot:
         style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
         style_coach_block = ""
         style_coach_echo = ""
+        _sc_bg_task: Optional[asyncio.Task] = None
+        _sc_event_emitted = False
+        _sc_ctx_chars = 0
+        _sc_started_t0 = 0.0
         _pre_marks.append(("reply_visual_series", time.monotonic()))
         _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
         _sc_mdl = (
@@ -4770,29 +4845,41 @@ class SlavikUserbot:
                         include_profiles=False,
                         max_chars=4800,
                     )
-                    _sc_out = await generate_style_coach_hint(
-                        self.llm,
-                        chat_id=chat_id,
-                        chat_title=str(chat.get("title") or chat_id),
-                        sender_name=sender_name,
-                        trigger_text=coach_trigger,
-                        recent_msgs=recent,
-                        model=_sc_mdl,
-                        intensity=_sc_int,
-                        custom_prompt=_sc_prm,
-                        trigger_kind=trigger_kind,
-                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                        allow_reactions=bool(chat.get("allow_reactions", 1)),
-                        is_owner=eff_is_owner,
-                        owner_id=int(self.settings.owner_id or 0),
-                        reply_preview=reply_block or "",
-                        extra_context=_sc_extra_ctx,
-                        timeout=6.0,
+                    _sc_ctx_chars = len(_sc_extra_ctx)
+                    _sc_started_t0 = time.monotonic()
+                    _sc_bg_task = asyncio.create_task(
+                        generate_style_coach_hint(
+                            self.llm,
+                            chat_id=chat_id,
+                            chat_title=str(chat.get("title") or chat_id),
+                            sender_name=sender_name,
+                            trigger_text=coach_trigger,
+                            recent_msgs=recent,
+                            model=_sc_mdl,
+                            intensity=_sc_int,
+                            custom_prompt=_sc_prm,
+                            trigger_kind=trigger_kind,
+                            allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                            allow_reactions=bool(chat.get("allow_reactions", 1)),
+                            is_owner=eff_is_owner,
+                            owner_id=int(self.settings.owner_id or 0),
+                            reply_preview=reply_block or "",
+                            extra_context=_sc_extra_ctx,
+                            timeout=15.0,
+                        )
                     )
+                    _sc_out: Any = None
+                    try:
+                        _sc_out = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        # v32.0: Do NOT cancel GLM if step-1 wait budget expires — keep it alive for late-join on tool turns!
+                        _sc_out = None
                     if isinstance(_sc_out, dict):
                         style_coach_res = _sc_out
+                        _sc_event_emitted = True
                         if getattr(self, "_historical_shadow", False):
                             self._historical_voice.update(director_ok=bool(_sc_out.get("ok")))
+                        _sc_delivery_stage = "step1_skip" if _sc_out.get("skipped") else ("step1" if (_sc_out.get("ok") and _sc_out.get("hint")) else "failed_step1")
                         if style_coach_res.get("ok") and style_coach_res.get("hint"):
                             _sc_hint_txt = str(style_coach_res["hint"])
                             _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
@@ -4811,15 +4898,21 @@ class SlavikUserbot:
                                 "model": style_coach_res.get("model") or "",
                                 "intensity": style_coach_res.get("intensity") or "",
                                 "error": style_coach_res.get("error") or "",
-                                "context_chars": len(_sc_extra_ctx),
+                                "error_kind": style_coach_res.get("error_kind") or ("skip_coach" if style_coach_res.get("skipped") else ("ok" if style_coach_res.get("ok") else "error")),
+                                "skipped": bool(style_coach_res.get("skipped")),
+                                "delivery_stage": _sc_delivery_stage,
+                                "context_chars": _sc_ctx_chars,
                                 "profile": "peak8",
                                 "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
                             },
                         )
                 except asyncio.CancelledError:
+                    if _sc_bg_task is not None and not _sc_bg_task.done():
+                        _sc_bg_task.cancel()
                     raise
                 except Exception as _sc_e:
                     log.warning("StyleCoach pre-turn error: %s", _sc_e)
+                    _sc_event_emitted = True
                     emit_event(
                         "style_coach",
                         chat_id=chat_id,
@@ -4829,7 +4922,11 @@ class SlavikUserbot:
                         ms=0,
                         ok=False,
                         echo_info=False,
-                        data={"error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}"},
+                        data={
+                            "error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}",
+                            "error_kind": "error",
+                            "delivery_stage": "failed_step1",
+                        },
                     )
         except asyncio.CancelledError:
             raise
@@ -5560,8 +5657,16 @@ class SlavikUserbot:
                     else:
                         tool_errors_count += 1
                     tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
-                    # Browser refs and page state change even with identical arguments.
-                    is_dup_call = fn not in ("browser", "browser_agent", "background_task") and tsig in seen_tool_sigs
+                    # Browser refs, polling background tasks, and repeating in-progress archive scans change state on identical args.
+                    _is_archive_scan_poll = (
+                        fn == "toster_archive"
+                        and str((item.get("parsed_args") or {}).get("action") or "").strip().lower() == "scan"
+                    )
+                    is_dup_call = (
+                        fn not in ("browser", "browser_agent", "background_task", "analysis_job")
+                        and not _is_archive_scan_poll
+                        and tsig in seen_tool_sigs
+                    )
                     if is_dup_call:
                         duplicate_tool_calls += 1
                     else:
@@ -5629,7 +5734,43 @@ class SlavikUserbot:
                         else:
                             if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
                                 out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
-                            if style_coach_echo and step == 0 and fn != "style_consult":
+                            # v32.0: Late-join GLM StyleCoach hint if it finished while Terra was running tools!
+                            if (not style_coach_echo) and (not _sc_event_emitted) and _sc_bg_task is not None and _sc_bg_task.done():
+                                try:
+                                    _late_out = _sc_bg_task.result()
+                                except Exception as _le:
+                                    _late_out = {"ok": False, "hint": "", "error": f"{type(_le).__name__}: {str(_le)[:140]}", "error_kind": "error"}
+                                _sc_event_emitted = True
+                                if isinstance(_late_out, dict):
+                                    style_coach_res = _late_out
+                                    if getattr(self, "_historical_shadow", False):
+                                        self._historical_voice.update(director_ok=bool(_late_out.get("ok")))
+                                    _late_stage = "step2_skip" if _late_out.get("skipped") else ("step2_late_join" if (_late_out.get("ok") and _late_out.get("hint")) else "failed_late")
+                                    if _late_out.get("ok") and _late_out.get("hint"):
+                                        _sc_eff_int = str(_late_out.get("intensity") or _sc_int or DEFAULT_STYLE_COACH_INTENSITY)
+                                        style_coach_echo = format_style_coach_post_tool_echo(str(_late_out["hint"]), intensity=_sc_eff_int)
+                                    emit_event(
+                                        "style_coach",
+                                        chat_id=chat_id,
+                                        user_id=sender_id,
+                                        msg_id=msg_id,
+                                        turn_id=turn_id,
+                                        ms=int(_late_out.get("latency_ms") or int((time.monotonic() - _sc_started_t0) * 1000)),
+                                        ok=bool(_late_out.get("ok")),
+                                        echo_info=False,
+                                        data={
+                                            "model": _late_out.get("model") or _sc_mdl,
+                                            "intensity": _late_out.get("intensity") or _sc_int,
+                                            "error": _late_out.get("error") or "",
+                                            "error_kind": _late_out.get("error_kind") or ("skip_coach" if _late_out.get("skipped") else ("ok" if _late_out.get("ok") else "error")),
+                                            "skipped": bool(_late_out.get("skipped")),
+                                            "delivery_stage": _late_stage,
+                                            "context_chars": _sc_ctx_chars,
+                                            "profile": "peak8",
+                                            "hint_preview": str(_late_out.get("hint") or "")[:1200],
+                                        },
+                                    )
+                            if style_coach_echo and fn != "style_consult":
                                 out_s = out_s + style_coach_echo
                                 style_coach_echo = ""
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
@@ -5639,6 +5780,65 @@ class SlavikUserbot:
             err_txt = str(e)[:300]
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
+        finally:
+            if _sc_bg_task is not None and not _sc_event_emitted:
+                _sc_event_emitted = True
+                if _sc_bg_task.done() and not _sc_bg_task.cancelled():
+                    try:
+                        _fin_sc = _sc_bg_task.result()
+                    except Exception as _fse:
+                        _fin_sc = {"ok": False, "hint": "", "error": f"{type(_fse).__name__}: {str(_fse)[:140]}", "error_kind": "error"}
+                    if isinstance(_fin_sc, dict):
+                        style_coach_res = _fin_sc
+                        _fin_stage = "after_turn_skip" if _fin_sc.get("skipped") else ("finished_after_step1" if _fin_sc.get("ok") else "failed_after_step1")
+                        emit_event(
+                            "style_coach",
+                            chat_id=chat_id,
+                            user_id=sender_id,
+                            msg_id=msg_id,
+                            turn_id=turn_id,
+                            ms=int(_fin_sc.get("latency_ms") or int((time.monotonic() - _sc_started_t0) * 1000)),
+                            ok=bool(_fin_sc.get("skipped")),
+                            echo_info=False,
+                            data={
+                                "model": _fin_sc.get("model") or _sc_mdl,
+                                "intensity": _fin_sc.get("intensity") or _sc_int,
+                                "error": _fin_sc.get("error") or ("missed_step1_window" if _fin_sc.get("ok") and not _fin_sc.get("skipped") else ""),
+                                "error_kind": "missed_step1" if (_fin_sc.get("ok") and not _fin_sc.get("skipped")) else (_fin_sc.get("error_kind") or "error"),
+                                "skipped": bool(_fin_sc.get("skipped")),
+                                "delivery_stage": _fin_stage,
+                                "context_chars": _sc_ctx_chars,
+                                "profile": "peak8",
+                                "hint_preview": str(_fin_sc.get("hint") or "")[:1200],
+                            },
+                        )
+                else:
+                    _sc_bg_task.cancel()
+                    try:
+                        await _sc_bg_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    emit_event(
+                        "style_coach",
+                        chat_id=chat_id,
+                        user_id=sender_id,
+                        msg_id=msg_id,
+                        turn_id=turn_id,
+                        ms=int((time.monotonic() - _sc_started_t0) * 1000) if _sc_started_t0 else 0,
+                        ok=False,
+                        echo_info=False,
+                        data={
+                            "model": _sc_mdl,
+                            "intensity": _sc_int,
+                            "error": "cancelled_after_turn_end",
+                            "error_kind": "late_cancelled",
+                            "skipped": False,
+                            "delivery_stage": "cancelled_after_turn",
+                            "context_chars": _sc_ctx_chars,
+                            "profile": "peak8",
+                            "hint_preview": "",
+                        },
+                    )
 
         if tctx.turn_album is not None:
             # Turn is over: no more pictures will join, the album leaves as soon as its arts are ready.
@@ -6261,8 +6461,13 @@ class SlavikUserbot:
         turn_phases = {
             "pre_turn_db_ms": max(0, pre_turn_db_only_ms),
             "pre_steps_ms": pre_steps_ms,
+            "gather_branch_ms": gather_branch_ms,
+            "gather_slow_branches": gather_slow_branches,
+            "gather_unavailable": gather_unavailable,
             "recall_ms": recall_ms_int,
             "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
+            "style_coach_ok": bool(style_coach_res.get("ok")),
+            "style_coach_error_kind": str(style_coach_res.get("error_kind") or ""),
             "llm_ms": int(total_ms),
             "tools_ms": int(total_tools_ms),
             "tool_call_sum_ms": sum(int(st.get("ms") or 0) for st in trace_steps if st.get("tool") != "final_answer"),
@@ -6387,7 +6592,7 @@ class SlavikUserbot:
                 turn_id=turn_id,
                 trigger_kind=trigger_kind,
                 trigger_text=clean_trig[:800],
-                final_text=effective_final_preview[:1500],
+                final_text=effective_final_preview[:4000],
                 sent_msg_ids=all_sent_ids,
                 recall_summary=recall_summary,
                 decision_score=decision_score,

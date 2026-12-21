@@ -686,6 +686,76 @@ def strip_html_tags(text: str) -> str:
     return _html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
 
 
+_A_HREF_RE = re.compile(
+    r'<a\s+[^>]*?href\s*=\s*(?:"([^"]+)"|\'([^\']+)\')[^>]*>(.*?)</a>',
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+
+def strip_html_keep_links(text: str) -> str:
+    """Strip Telegram HTML formatting for history storage while preserving clickable <a href> URLs as [label](url)."""
+    if not text:
+        return ""
+
+    def _repl(m: re.Match) -> str:
+        url = _html.unescape((m.group(1) or m.group(2) or "").strip())
+        inner = _html.unescape(re.sub(r"<[^>]+>", "", m.group(3) or "")).strip()
+        if not url or not re.match(r"^(?:https?://|tg://)", url, re.IGNORECASE):
+            return inner
+        if not inner:
+            return url
+        if url in inner:
+            return inner
+        return f"[{inner}]({url})"
+
+    expanded = _A_HREF_RE.sub(_repl, text)
+    return _html.unescape(re.sub(r"<[^>]+>", "", expanded)).strip()
+
+
+def extract_text_with_entity_urls(message: Any, raw_text: Optional[str] = None) -> str:
+    """Extract Telegram message text preserving hidden clickable MessageEntityTextUrl links as [label](url)."""
+    txt = str(getattr(message, "raw_text", "") or "") if raw_text is None else str(raw_text or "")
+    entities = getattr(message, "entities", None) or ()
+    if not txt or not entities:
+        return txt
+    spans: list[tuple[int, int, str]] = []
+    for ent in entities:
+        url = str(getattr(ent, "url", "") or "").strip()
+        if not url or not re.match(r"^(?:https?://|tg://)", url, re.IGNORECASE):
+            continue
+        off = int(getattr(ent, "offset", -1) or -1)
+        length = int(getattr(ent, "length", 0) or 0)
+        if off >= 0 and length > 0:
+            spans.append((off, off + length, url))
+    if not spans:
+        return txt
+    try:
+        u16 = txt.encode("utf-16-le")
+    except Exception:
+        return txt
+    total_units = len(u16) // 2
+    spans.sort(key=lambda x: (x[0], -x[1]))
+    out_parts: list[str] = []
+    cursor = 0
+    for start, end, url in spans:
+        if start < cursor or start >= total_units:
+            continue
+        end = min(end, total_units)
+        if end <= start:
+            continue
+        if start > cursor:
+            out_parts.append(u16[cursor * 2 : start * 2].decode("utf-16-le", errors="replace"))
+        label = u16[start * 2 : end * 2].decode("utf-16-le", errors="replace")
+        if url in label or not label.strip():
+            out_parts.append(label or url)
+        else:
+            out_parts.append(f"[{label}]({url})")
+        cursor = end
+    if cursor < total_units:
+        out_parts.append(u16[cursor * 2 :].decode("utf-16-le", errors="replace"))
+    return "".join(out_parts)
+
+
 def _extract_sent_msg_id(res) -> Optional[int]:
     if res is None:
         return None
@@ -901,6 +971,7 @@ class AntiBanSender:
                 self._virtual_msg_seq += 1
                 mid = self._virtual_msg_seq
                 plain_chunk = strip_html_tags(raw_chunk)
+                stored_chunk = strip_html_keep_links(raw_chunk) if parse_mode == "html" else raw_chunk
                 self._virtual_dm_inbox[int(chat_id)].append({
                     "msg_id": mid,
                     "ts": time.time(),
@@ -912,7 +983,7 @@ class AntiBanSender:
                 receipts.append({
                     "msg_id": mid,
                     "text": plain_chunk,
-                    "clean_text": plain_chunk,
+                    "clean_text": stored_chunk,
                     "reply_to": reply_to,
                     "chunk_idx": idx,
                 })
@@ -958,7 +1029,7 @@ class AntiBanSender:
                             allow_tg_links=allow_tg_links,
                             valid_msg_ids=valid_msg_ids,
                         )
-                        clean_plain_chunk = strip_html_tags(clean_html) if clean_pm == "html" else clean_html
+                        clean_plain_chunk = strip_html_keep_links(clean_html) if clean_pm == "html" else clean_html
                     else:
                         clean_plain_chunk = None
                 elif not allow_tg_links:
@@ -966,6 +1037,11 @@ class AntiBanSender:
                     clean_plain_chunk = None
                 else:
                     clean_plain_chunk = None
+                stored_plain_chunk = (
+                    clean_plain_chunk
+                    if clean_plain_chunk is not None
+                    else (strip_html_keep_links(chunk) if eff_pm == "html" else chunk)
+                )
                 # Suppress huge Telegram web-preview cards on multi-link lists, t.me message deep-links, or collapsed quotes
                 disable_preview = bool(
                     re.search(r"t\.me/|<blockquote\s+expandable", chunk, re.I)
@@ -1055,7 +1131,7 @@ class AntiBanSender:
                     receipts.append({
                         "msg_id": int(mid),
                         "text": plain_chunk,
-                        "clean_text": clean_plain_chunk if clean_plain_chunk is not None else plain_chunk,
+                        "clean_text": stored_plain_chunk,
                         "reply_to": stored_rt,
                         "chunk_idx": idx,
                     })

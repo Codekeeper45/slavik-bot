@@ -1,11 +1,159 @@
 from __future__ import annotations
 
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
 from ._shared import *  # noqa: F401,F403
 from ..free_web_search import free_web_extract, free_web_search
 from ..gemini_web import gemini_web_search, is_available as gemini_web_available
-from ..media_utils import album_photo_bytes
+from ..media_utils import album_photo_bytes, download_best_visual
 
 _ORIG_FREE_WEB_SEARCH = free_web_search
+_DIRECT_IMG_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|avif|bmp)(?:$|[?#])", re.IGNORECASE)
+_NOISY_HTML_IMG_RE = re.compile(
+    r"(?:favicon|apple-touch-icon|1x1|pixel\.gif|spacer\.gif|blank\.gif|sprite|doubleclick|googlesyndication|/ads/|badge\.svg|\.svg(?:$|[?#]))",
+    re.IGNORECASE,
+)
+
+
+def _best_srcset_url(srcset: str) -> str:
+    """Pick the highest-resolution candidate URL from an HTML srcset attribute."""
+    best_u = ""
+    best_score = -1.0
+    for part in (srcset or "").split(","):
+        toks = part.strip().split()
+        if not toks:
+            continue
+        cand_u = toks[0].strip()
+        if not cand_u or cand_u.startswith("data:"):
+            continue
+        score = 1.0
+        if len(toks) >= 2:
+            m = re.match(r"^(\d+(?:\.\d+)?)(w|x)$", toks[1].strip(), re.I)
+            if m:
+                val = float(m.group(1))
+                score = val if m.group(2).lower() == "w" else val * 1000.0
+        if score >= best_score:
+            best_score = score
+            best_u = cand_u
+    return best_u
+
+
+def extract_html_page_images(
+    raw_html: str,
+    base_url: str,
+    *,
+    allow_nsfw: bool = False,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Extract ordered candidate image URLs (og:image, picture/srcset, img/data-src, linked originals) from HTML."""
+    if not raw_html or "<" not in raw_html:
+        return []
+
+    class _ImgParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.items: list[dict[str, Any]] = []
+            self._a_href_stack: list[str] = []
+            self._in_picture = False
+            self._pic_sources: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+            t = tag.lower()
+            amap = {k.lower(): (v or "").strip() for k, v in attrs}
+            if t == "a":
+                self._a_href_stack.append(amap.get("href", ""))
+            elif t == "picture":
+                self._in_picture = True
+                self._pic_sources = []
+            elif t == "source" and self._in_picture:
+                ss = _best_srcset_url(amap.get("srcset") or amap.get("data-srcset") or "")
+                if ss:
+                    self._pic_sources.append(ss)
+            elif t == "meta":
+                prop = (amap.get("property") or amap.get("name") or "").lower()
+                if prop in ("og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"):
+                    u = amap.get("content", "")
+                    if u:
+                        self.items.append({"raw_url": u, "alt": "", "title": prop, "detected_via": prop, "w": 0, "h": 0, "parent_href": ""})
+            elif t == "img":
+                raw_u = (
+                    _best_srcset_url(amap.get("srcset") or amap.get("data-srcset") or "")
+                    or amap.get("data-original")
+                    or amap.get("data-lazy-src")
+                    or amap.get("data-src")
+                    or amap.get("src")
+                    or (self._pic_sources[-1] if self._pic_sources else "")
+                )
+                if not raw_u:
+                    return
+                w = int(m.group(1)) if (m := re.match(r"^(\d+)", amap.get("width", ""))) else 0
+                h = int(m.group(1)) if (m := re.match(r"^(\d+)", amap.get("height", ""))) else 0
+                phref = self._a_href_stack[-1] if self._a_href_stack else ""
+                self.items.append({
+                    "raw_url": raw_u,
+                    "alt": amap.get("alt", "")[:220],
+                    "title": amap.get("title", "")[:220],
+                    "detected_via": "picture" if self._in_picture else "img",
+                    "w": w,
+                    "h": h,
+                    "parent_href": phref,
+                })
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t == "a" and self._a_href_stack:
+                self._a_href_stack.pop()
+            elif t == "picture":
+                self._in_picture = False
+                self._pic_sources = []
+
+    p = _ImgParser()
+    try:
+        p.feed(raw_html[:350_000])
+    except Exception:
+        pass
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for it in p.items:
+        # Prefer direct full-size image link if <img> is wrapped in <a href="...png/jpg">
+        cand_raw = it["raw_url"]
+        ph = it.get("parent_href") or ""
+        if ph and _DIRECT_IMG_EXT_RE.search(ph):
+            cand_raw = ph
+        if not cand_raw or cand_raw.startswith(("data:", "javascript:", "mailto:")):
+            continue
+        abs_u = urljoin(base_url, cand_raw)
+        if not abs_u.startswith(("http://", "https://")) or abs_u in seen:
+            continue
+        if _NOISY_HTML_IMG_RE.search(abs_u):
+            continue
+        # Skip tiny icons when explicit dimensions are tiny
+        if (it["w"] and it["w"] < 48) or (it["h"] and it["h"] < 48):
+            continue
+        alt_t = " | ".join(x for x in (it["alt"], it["title"]) if x and x != it["detected_via"])[:260]
+        bad_i, _ = (
+            is_hard_banned_web_query_or_url(f"{abs_u} {alt_t}")
+            if allow_nsfw
+            else is_unsafe_web_query_or_url(f"{abs_u} {alt_t}")
+        )
+        if bad_i:
+            continue
+        seen.add(abs_u)
+        row: dict[str, Any] = {
+            "url": abs_u,
+            "alt": alt_t,
+            "detected_via": it["detected_via"],
+            "index": len(out) + 1,
+        }
+        if it["w"] and it["h"]:
+            row["width"] = it["w"]
+            row["height"] = it["h"]
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out
 from ..social_media import (
     detect_social_platform,
     enrich_social_urls,
@@ -238,15 +386,24 @@ class WebSuiteMixin:
             if len(self._recent_searches) >= 64:
                 self._recent_searches.pop(next(iter(self._recent_searches)))
             self._recent_searches[key] = (time.time(), data)
-        images_clean: list[dict[str, str]] = []
+        images_clean: list[dict[str, Any]] = []
         if include_images:
             for item in (data.get("images") or []):
+                src_u = ""
+                w_im = 0
+                h_im = 0
                 if isinstance(item, str):
                     u, t, desc = item, "", ""
                 elif isinstance(item, dict):
                     u = str(item.get("url") or "").strip()
                     t = str(item.get("title") or "").strip()
                     desc = str(item.get("description") or "").strip()
+                    src_u = str(item.get("source_url") or item.get("page_url") or "").strip()
+                    try:
+                        w_im = int(item.get("width") or 0)
+                        h_im = int(item.get("height") or 0)
+                    except (TypeError, ValueError):
+                        w_im, h_im = 0, 0
                 else:
                     continue
                 if not u.startswith(("http://", "https://")):
@@ -254,10 +411,16 @@ class WebSuiteMixin:
                 u_low = u.lower()
                 if any(bad_part in u_low for bad_part in _NON_IMAGE_PROXY_URL_PARTS):
                     continue
-                bad_i, _ = is_hard_banned_web_query_or_url(f"{u} {t} {desc}") if allow_nsfw else is_unsafe_web_query_or_url(f"{u} {t} {desc}")
+                bad_i, _ = is_hard_banned_web_query_or_url(f"{u} {t} {desc} {src_u}") if allow_nsfw else is_unsafe_web_query_or_url(f"{u} {t} {desc} {src_u}")
                 if bad_i:
                     continue
-                images_clean.append({"url": u, "title": t[:140], "description": desc[:260]})
+                im_row: dict[str, Any] = {"url": u, "title": t[:140], "description": desc[:260]}
+                if src_u:
+                    im_row["source_url"] = src_u
+                if w_im > 0 and h_im > 0:
+                    im_row["width"] = w_im
+                    im_row["height"] = h_im
+                images_clean.append(im_row)
         def _classify_source_tier(url_s: str) -> str:
             ul = str(url_s or "").lower()
             if "github.com/" in ul and ("/issues/" in ul or "/pull/" in ul or "/discussions/" in ul or "/releases" in ul):
@@ -551,10 +714,63 @@ class WebSuiteMixin:
                         mr["appearance_hint"] = snip
                     canon_wiki_pages.append(mr)
 
+        # Preserve direct image URLs AND matched web pages from search results (never throw away xkcd.com/927 or direct PNG hits!)
+        raw_imgs = list(((data.get("images") or []) if isinstance(data, dict) else []))
+        seen_im_u = {str((im or {}).get("url") or "").strip() for im in raw_imgs if isinstance(im, dict)}
+        direct_files: list[dict[str, Any]] = []
+        matched_pages: list[dict[str, Any]] = []
+        seen_pg_u: set[str] = set()
+        for src_d in (data, wiki_data):
+            if not isinstance(src_d, dict):
+                continue
+            for res_it in (src_d.get("results") or []):
+                if not isinstance(res_it, dict):
+                    continue
+                ru = str(res_it.get("url") or "").strip()
+                if not ru.startswith(("http://", "https://")):
+                    continue
+                rtitle = str(res_it.get("title") or "").strip()[:140]
+                rsnip = str(res_it.get("snippet") or res_it.get("content") or "").strip()[:240]
+                bad_r, _ = (
+                    is_hard_banned_web_query_or_url(f"{ru} {rtitle} {rsnip}")
+                    if allow_nsfw
+                    else is_unsafe_web_query_or_url(f"{ru} {rtitle} {rsnip}")
+                )
+                if bad_r:
+                    continue
+                if _DIRECT_IMG_EXT_RE.search(urlsplit(ru).path or ""):
+                    if ru not in seen_im_u:
+                        seen_im_u.add(ru)
+                        df_item = {
+                            "url": ru,
+                            "title": rtitle,
+                            "description": rsnip,
+                            "source_url": ru,
+                            "detected_via": "direct_search_result",
+                        }
+                        direct_files.append(df_item)
+                        raw_imgs.insert(0, df_item)
+                elif ru not in seen_pg_u and len(matched_pages) < 6:
+                    seen_pg_u.add(ru)
+                    matched_pages.append({"url": ru, "title": rtitle, "snippet": rsnip})
+
         out_res: dict[str, Any] = {
             "query": q,
-            "images": ((data.get("images") or []) if isinstance(data, dict) else [])[:lim],
+            "images": raw_imgs[:lim],
+            "direct_files": direct_files[:lim],
+            "pages": matched_pages,
         }
+        if not out_res["images"] and not canon_wiki_pages and matched_pages:
+            emit_event(
+                "web_image_empty_with_web_hits",
+                chat_id=self.ctx.chat_id,
+                user_id=self.ctx.sender_id,
+                msg_id=self.ctx.msg_id,
+                turn_id=self.ctx.turn_id,
+                ok=True,
+                echo_info=False,
+                data={"query": q[:120], "pages_count": len(matched_pages), "top_page": matched_pages[0]["url"][:180]},
+            )
         if canon_wiki_pages:
             out_res["canon_wiki_pages"] = canon_wiki_pages
             out_res["hint"] = (
@@ -571,6 +787,14 @@ class WebSuiteMixin:
         if not u.startswith(("http://", "https://")):
             raise ValueError("Нужен прямой http/https URL изображения")
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        # In-turn memoization: never re-download or re-run safety VLM for the exact same verified URL in one turn!
+        _img_memo: dict[tuple[str, bool], tuple[bytes, str, str, dict[str, Any]]] = getattr(self.ctx, "_turn_web_img_cache", None)
+        if _img_memo is None:
+            _img_memo = {}
+            setattr(self.ctx, "_turn_web_img_cache", _img_memo)
+        _memo_key = (u, allow_nsfw)
+        if _memo_key in _img_memo:
+            return _img_memo[_memo_key]
         # Layer 1: URL & hint blocklist (SFW strict when allow_nsfw=0; universal red-lines always enforced!)
         bad, reason = (
             is_hard_banned_web_query_or_url(f"{u} {context_hint}")
@@ -630,9 +854,52 @@ class WebSuiteMixin:
                 f"ОТКАЗ_ФИЛЬТРА: картинка не прошла проверку безопасности ({verdict.get('reason') or verdict.get('category')}). "
                 "Отправлять и сохранять такой контент запрещено."
             )
+        if len(_img_memo) < 24:
+            _img_memo[_memo_key] = (raw, mime, ext, verdict)
         return raw, mime, ext, verdict
 
-    async def _do_web_inspect_image(self, url: str, question: str = "") -> str:
+    async def _load_chat_compare_image(self, compare_msg_id: int) -> Optional[bytes]:
+        """Load image bytes from a chat message in the current chat for side-by-side contact-sheet comparison."""
+        mid = int(compare_msg_id or 0)
+        if mid <= 0:
+            return None
+        art = getattr(self.ctx, "art", None)
+        if art is not None and hasattr(art, "load_art_original_sync"):
+            try:
+                orig = await asyncio.to_thread(art.load_art_original_sync, self.ctx.chat_id, mid)
+                if orig and orig[0]:
+                    return orig[0]
+            except Exception:
+                pass
+        try:
+            if self.ctx.client is not None:
+                m = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+                if isinstance(m, list):
+                    m = m[0] if m else None
+                if m and getattr(m, "media", None):
+                    raw_m, _mime_m = await download_best_visual(self.ctx.client, m, max_bytes=10_000_000)
+                    if raw_m:
+                        return raw_m
+        except Exception as e:
+            log.debug("compare_msg_id #%s telegram load skipped: %s", mid, e)
+        try:
+            ro = getattr(self.ctx.db, "ro_conn", None)
+            if ro is not None:
+                cur = await ro.execute(
+                    "SELECT file_path FROM media_vault WHERE chat_id=? AND source_msg_id=? AND file_path != '' ORDER BY id DESC LIMIT 1",
+                    (int(self.ctx.chat_id), mid),
+                )
+                row = await cur.fetchone()
+                fp = str(row[0] or "") if row else ""
+                if fp and Path(fp).is_file():
+                    return await asyncio.to_thread(Path(fp).read_bytes)
+        except Exception:
+            pass
+        return None
+
+    async def _do_web_inspect_image(self, url: str, question: str = "", *, compare_msg_id: int = 0) -> str:
+        if int(compare_msg_id or 0) > 0:
+            return await self._do_batch_web_inspect_images([url], question=question, compare_msg_id=int(compare_msg_id))
         raw, mime, _ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
         from ..llm import resolve_vision_model
         vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
@@ -643,10 +910,15 @@ class WebSuiteMixin:
         desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
         return f"[Фильтр безопасности: OK ({verdict.get('model')}, риск={verdict.get('score')})]\n" + (desc or "Не удалось описать картинку.")
 
-    async def _do_batch_web_inspect_images(self, urls: list[str], question: str = "") -> str:
-        """v9.6 Batch Web Vision: concurrently fetch & safety-check up to 6 URLs, compose 1 labeled contact sheet,
-        and inspect all of them in ONE Vision LLM call!"""
+    async def _do_batch_web_inspect_images(
+        self, urls: list[str], question: str = "", *, compare_msg_id: int = 0
+    ) -> str:
+        """v9.6+v32.0 Batch Web Vision: concurrently fetch & safety-check up to 6 URLs (or 5 + [TARGET] chat image),
+        compose 1 labeled contact sheet, and inspect/compare all of them in ONE Vision LLM call!"""
         from .batch_helpers import build_labeled_contact_sheet
+
+        cmp_mid = int(compare_msg_id or 0)
+        cap_urls = 5 if cmp_mid > 0 else 6
 
         async def _one(idx: int, u: str) -> tuple[int, str, Optional[bytes], str]:
             try:
@@ -655,25 +927,50 @@ class WebSuiteMixin:
             except Exception as e:
                 return idx, u, None, f"ПРОПУЩЕНО: {str(e)[:140]}"
 
-        fetched = list(await asyncio.gather(*(_one(i, u) for i, u in enumerate(urls[:6], 1))))
+        target_raw: Optional[bytes] = None
+        if cmp_mid > 0:
+            target_raw, fetched = await asyncio.gather(
+                self._load_chat_compare_image(cmp_mid),
+                asyncio.gather(*(_one(i, u) for i, u in enumerate(urls[:cap_urls], 1))),
+            )
+            fetched = list(fetched)
+        else:
+            fetched = list(await asyncio.gather(*(_one(i, u) for i, u in enumerate(urls[:cap_urls], 1))))
         labeled: list[tuple[str, bytes]] = []
         manifest: list[str] = []
+        if cmp_mid > 0:
+            if target_raw:
+                labeled.append((f"[TARGET #{cmp_mid}]", target_raw))
+                manifest.append(f"[TARGET] Исходник из чата #{cmp_mid}")
+            else:
+                manifest.append(f"[TARGET] ⚠️ Не удалось загрузить картинку из чата #{cmp_mid} — сравниваю только кандидатов")
         for idx, u, raw, st in fetched:
             manifest.append(f"[{idx}] {u} — {st}")
             if raw:
                 labeled.append((f"[{idx}] URL #{idx}", raw))
-        if not labeled:
+        if not any(lbl.startswith("[") and not lbl.startswith("[TARGET") for lbl, _ in labeled):
             return "Ни одна из веб-картинок не прошла загрузку/фильтр безопасности:\n" + "\n".join(manifest)
         sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
         if not sheet_bytes:
             return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(manifest)
         from ..llm import resolve_vision_model
         vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
-        base_q = (question or "").strip() or "Опиши каждое пронумерованное изображение [1]..[N]: кто/что изображено, стиль (канон/фанарт/скриншот/мем), качество и видимый текст."
-        q = (
-            f"Перед тобой контакт-лист с пронумерованными картинками [1]..[{len(labeled)}]. "
-            f"Дай краткий точный разбор ПО КАЖДОМУ номеру отдельно.\nЗадача: {base_q}"
-        )
+        if cmp_mid > 0 and target_raw:
+            base_q = (question or "").strip() or (
+                "Сравни [TARGET] с каждым кандидатом [1]..[N]: какой именно совпадает по сцене/панели/персонажу/композиции? "
+                "Учитывай кроп, отзеркаливание, другой перевод, перекраску и водяные знаки — и прямо отметь различия в надписях/деталях."
+            )
+            q = (
+                f"Перед тобой контакт-лист: первый тайл [TARGET #{cmp_mid}] — исходная картинка из чата, "
+                f"остальные [1]..[{len(labeled) - 1}] — кандидаты из сети. "
+                f"Оцени каждого кандидата по сравнению с [TARGET] и назови лучшего (или честно скажи, что точного совпадения нет).\nЗадача: {base_q}"
+            )
+        else:
+            base_q = (question or "").strip() or "Опиши каждое пронумерованное изображение [1]..[N]: кто/что изображено, стиль (канон/фанарт/скриншот/мем), качество и видимый текст."
+            q = (
+                f"Перед тобой контакт-лист с пронумерованными картинками [1]..[{len(labeled)}]. "
+                f"Дай краткий точный разбор ПО КАЖДОМУ номеру отдельно.\nЗадача: {base_q}"
+            )
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         desc = await self.ctx.llm.vision_describe(sheet_bytes, mime_type="image/jpeg", prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
         return "Проверенные URL:\n" + "\n".join(manifest) + "\n\nРазбор Vision (1 вызов по контакт-листу):\n" + (desc or "Не удалось описать.")
@@ -1153,6 +1450,13 @@ class WebSuiteMixin:
         u = str(url or "").strip()
         if not u:
             raise ValueError("Пустой URL")
+        # In-turn fetch memoization: avoid re-fetching the exact same URL within a single turn
+        _fetch_memo: dict[str, str] = getattr(self.ctx, "_turn_fetch_url_cache", None)
+        if _fetch_memo is None:
+            _fetch_memo = {}
+            setattr(self.ctx, "_turn_fetch_url_cache", _fetch_memo)
+        if u in _fetch_memo:
+            return _fetch_memo[u]
 
         # 0. Social media post extractor (Instagram / X / TikTok — ported from Raxel_bot)
         if detect_social_platform(u) is not None:
@@ -1224,16 +1528,33 @@ class WebSuiteMixin:
             if ct and not (ct.startswith("text/") or "json" in ct or "xml" in ct or "javascript" in ct):
                 return f"[{ct}, {len(r.content)} байт — не текстовая страница]"
             raw = r.text()
-            txt = raw.strip()[:6000] if ("json" in ct or ct == "text/plain") else html_to_text(raw, limit=6000)
+            is_html_doc = not ("json" in ct or ct == "text/plain")
+            page_imgs: list[dict[str, Any]] = []
+            if is_html_doc:
+                allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+                page_imgs = extract_html_page_images(raw, getattr(r, "url", "") or u, allow_nsfw=allow_nsfw, limit=10)
+            img_tail = ""
+            if page_imgs:
+                ilines = []
+                for pi in page_imgs:
+                    dims = f" ({pi['width']}x{pi['height']})" if pi.get("width") and pi.get("height") else ""
+                    alt_s = f" | {pi['alt']}" if pi.get("alt") else ""
+                    ilines.append(f"{pi['index']}. [{pi['detected_via']}{dims}] {pi['url']}{alt_s}")
+                img_tail = "\n\n=== ИЗОБРАЖЕНИЯ НА СТРАНИЦЕ (прямые URL для web_inspect_image / send_web_image) ===\n" + "\n".join(ilines)
+            body_cap = max(1400, 6200 - len(img_tail))
+            txt = raw.strip()[:body_cap] if not is_html_doc else html_to_text(raw, limit=body_cap)
             low_t = txt.lower()
             is_cf_gate = (
                 "just a moment" in low_t
                 or "checking your browser" in low_t
                 or "enable javascript and cookies" in low_t
-                or ("text/html" in (ct or "") and len(txt.strip()) < 100)
+                or ("text/html" in (ct or "") and len(txt.strip()) < 100 and not page_imgs)
             )
             if not is_cf_gate:
-                return txt + (" …[обрезано]" if r.truncated else "")
+                out_fetch = txt + (" …[обрезано]" if r.truncated else "") + img_tail
+                if len(_fetch_memo) < 16:
+                    _fetch_memo[u] = out_fetch
+                return out_fetch
             need_fallback = True
             fallback_reason = "Cloudflare/JS-заглушка"
 
@@ -1338,6 +1659,22 @@ class WebSuiteMixin:
             failed_fb.append({"url": u, "error": failed_map.get(u, "empty content")})
         for u in remaining_urls[3:]:
             failed_fb.append({"url": u, "error": failed_map.get(u, "skipped")})
+        if include_images and pages:
+            allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+            for pg in pages[:3]:
+                pu = str(pg.get("url") or "").strip()
+                if not pu or pg.get("images") or "ИЗОБРАЖЕНИЯ НА СТРАНИЦЕ" in str(pg.get("content") or ""):
+                    continue
+                try:
+                    r_img = await _call_safe_get(pu, max_bytes=1_500_000, timeout=10.0)
+                    if r_img.is_success and "html" in (r_img.content_type or "text/html"):
+                        pimgs = extract_html_page_images(r_img.text(), getattr(r_img, "url", "") or pu, allow_nsfw=allow_nsfw, limit=10)
+                        if pimgs:
+                            pg["images"] = [pi["url"] for pi in pimgs]
+                            ilines = [f"{pi['index']}. {pi['url']}" + (f" | {pi['alt']}" if pi.get("alt") else "") for pi in pimgs]
+                            pg["content"] = (str(pg.get("content") or "") + "\n\nИЗОБРАЖЕНИЯ СО СТРАНИЦЫ:\n" + "\n".join(ilines))[:WEB_EXTRACT_MAX_CHARS]
+                except Exception:
+                    pass
         return {"pages": pages, "failed": failed_fb}
 
     async def _do_web_crawl(
