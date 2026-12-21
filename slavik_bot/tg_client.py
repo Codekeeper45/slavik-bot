@@ -5152,7 +5152,7 @@ class SlavikUserbot:
         if not sandbox_allowed:
             _hidden_tools.add("python_repl")
             _hidden_tools.add("video_director")
-        if not _sc_enabled or _sc_mode != "consult_only":
+        if not _sc_enabled:
             _hidden_tools.add("style_consult")
         turn_tools = (
             TOOL_SCHEMAS

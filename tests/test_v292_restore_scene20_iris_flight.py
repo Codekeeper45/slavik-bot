@@ -1,5 +1,5 @@
 """v29.2 regressions: restore adaptive scene20/Dec-8 voice, unblock playful Iris RP,
-disable heavy post-tool GLM pass & style_consult in default full mode, and preserve
+keep automatic post-tool GLM off while permitting on-demand consultations, and preserve
 unrelated turn_traces when a chat message in the sliding window is deleted."""
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from slavik_bot import flight, knowledge_base as kb, persona as p, style_coach a
 from slavik_bot.analysis_jobs import rows
 from slavik_bot.db import Database
 from slavik_bot.telemetry import telemetry_scope
-from slavik_bot.tools import ToolExecutor
 
 
 def test_scene20_voice_restored_and_gpt_stays_free():
@@ -44,59 +43,51 @@ def test_iris_play_unblocked_in_persona_and_lore():
 
 
 @pytest.mark.asyncio
-async def test_default_full_mode_hides_style_consult_and_skips_post_tool(tmp_path, monkeypatch):
-    from test_v82_live_progress_feedback import _as_outcome, _fake_client, _init_db, _make_light_bot
+@pytest.mark.parametrize("mode,enabled", [("full", True), ("consult_only", True), ("full", False)])
+async def test_consult_visibility_and_automatic_coach(tmp_path, mode, enabled):
+    from slavik_bot.memory_engine.engine import System1Result
+    from test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
 
     db, settings, chat = await _init_db(tmp_path, allow_progress_updates=1)
     try:
-        await db.set_setting("style_coach_enabled", "1")
-        seen_tools_by_mode: dict[str, list[str]] = {}
-        closing_calls: list[str] = []
+        await db.set_setting("style_coach_enabled", "1" if enabled else "0")
+        await db.set_setting("style_coach_mode", mode)
+        coach_calls, offered, tool_results = [], [], []
 
-        for mode in ("full", "consult_only"):
-            await db.set_setting("style_coach_mode", mode)
-            seen_tools: list[str] = []
+        async def muse_idea(brief):
+            return "чайник на удалёнке"
 
-            async def chat_complete(messages, **kw):
-                base = dict(model="m", prompt_tokens=1, completion_tokens=1, latency_ms=1, tool_calls=[])
-                if "glm" in str(kw.get("model")):
-                    if "ФИНАЛЬНАЯ РЕЖИССУРА" in str(messages[0]["content"]):
-                        closing_calls.append(mode)
-                    return dict(base, content="Короткий живой заход")
-                if kw.get("tools") is not None and not seen_tools:
-                    seen_tools.extend(
-                        str((t.get("function") or {}).get("name") or "")
-                        for t in (kw.get("tools") or [])
-                    )
-                if not any(m.get("role") == "tool" for m in messages):
-                    tcs = [{"id": "t1", "type": "function", "function": {"name": "python_repl", "arguments": '{"code": "print(7)"}'}}]
+        async def chat_complete(messages, **kw):
+            base = dict(model="m", prompt_tokens=1, completion_tokens=1, latency_ms=1)
+            if "glm" in str(kw.get("model")):
+                coach_calls.append(messages[0]["content"])
+                return dict(base, content="Короткий живой заход", tool_calls=[])
+            if kw.get("tools") is not None and not offered:
+                offered.extend(t["function"]["name"] for t in kw["tools"])
+                if "style_consult" in offered:
+                    tcs = [{"id": "t1", "type": "function", "function": {"name": "style_consult",
+                            "arguments": '{"mode":"muse","goal":"идея о чайнике"}'}}]
                     return dict(base, content="", tool_calls=tcs, raw_message={"role": "assistant", "content": "", "tool_calls": tcs})
-                return dict(base, content="Получилось ровно семь, без лишней магии и проверок")
+            tool_results.extend(m["content"] for m in messages if m.get("role") == "tool")
+            return dict(base, content="Чайник ушёл на удалёнку", tool_calls=[])
 
-            async def tool(self_ex, name, args):
-                return "7", "7", True
+        async def send_burst(client, chat_id, text, **kw):
+            return [{"msg_id": 601, "text": text, "clean_text": text}] if kw.get("return_receipts") else [601]
 
-            async def send_burst(client, chat_id, text, **kw):
-                return [{"msg_id": 601, "text": text, "clean_text": text}] if kw.get("return_receipts") else [601]
-
-            monkeypatch.setattr(ToolExecutor, "execute_outcome", _as_outcome(tool))
-            bot = _make_light_bot(
-                db,
-                llm=SimpleNamespace(chat_complete=chat_complete),
-                sender=SimpleNamespace(send_burst=send_burst),
-                client=_fake_client([]),
-                settings=settings,
-            )
-            await bot._generate_and_send_reply(
-                chat=chat, chat_id=-1009982, msg_id=201 if mode == "full" else 202,
-                sender_id=1529155574, sender_name="Embro", sender_username="Embir1",
-                trigger_text="посчитай", reply_to_id=None, is_dm=False,
-            )
-            seen_tools_by_mode[mode] = seen_tools
-
-        assert "style_consult" not in seen_tools_by_mode["full"]
-        assert "style_consult" in seen_tools_by_mode["consult_only"]
-        assert closing_calls == []
+        bot = _make_light_bot(
+            db, llm=SimpleNamespace(chat_complete=chat_complete, muse_idea=muse_idea),
+            sender=SimpleNamespace(send_burst=send_burst), client=_fake_client([]), settings=settings,
+        )
+        bot.memory_engine.recall_system1.return_value = System1Result(-1009982, "чайник", "full", 1)
+        await bot._generate_and_send_reply(
+            chat=chat, chat_id=-1009982, msg_id=201,
+            sender_id=1529155574, sender_name="Embro", sender_username="Embir1",
+            trigger_text="Спроси у Muse идею о чайнике", reply_to_id=None, is_dm=False,
+        )
+        assert offered and offered.count("style_consult") == int(enabled)
+        assert len(coach_calls) == int(enabled and mode == "full")
+        assert all("ФИНАЛЬНАЯ РЕЖИССУРА" not in call for call in coach_calls)
+        assert any("чайник на удалёнке" in out for out in tool_results) == enabled
     finally:
         await db.close()
 
