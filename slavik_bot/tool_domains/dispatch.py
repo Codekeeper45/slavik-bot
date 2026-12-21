@@ -94,6 +94,15 @@ class ToolDispatchMixin:
                 goal_sc = str(args.get("goal") or args.get("question") or "").strip()
                 if not (facts_sc or draft_sc or goal_sc):
                     return "Ошибка: передай goal (вопрос «что сделать» / где нужна догадка / цель подачи), facts и/или draft."
+                if args.get("mode") == "muse":
+                    if c.chat_id >= 0:
+                        return "Совет Muse доступен в группах."
+                    brief = "\n".join((goal_sc[:450], facts_sc[:2500], draft_sc[:800]))
+                    idea = await c.llm.muse_idea(brief)
+                    if not idea:
+                        set_call_ok(False)
+                        return "Совет Muse не получен."
+                    return wrap_untrusted("Идея Muse, факты не проверены", idea)
                 mdl_sc = (
                     str(c.chat.get("style_coach_model_override") or "").strip()
                     or str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
@@ -596,7 +605,7 @@ class ToolDispatchMixin:
                     aspect_ratio=str(args.get("aspect_ratio") or "").strip(),
                     # v15.2: the art director and the self-check read the person's own words, not only the retelling
                     ask={"msg_id": int(c.msg_id or 0), "author": c.sender_name, "text": str(c.trigger_text or "")[:1200],
-                         "reply_to": int(c.reply_to_id or 0), **({"exact_caption": exact} if exact else {})},
+                         "reply_to": int(c.reply_to_id or 0), "composition": args.get("composition"), **({"exact_caption": exact} if exact else {})},
                     engine=getattr(q, "engine", ""),
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
@@ -1056,6 +1065,14 @@ class ToolDispatchMixin:
                 )
 
             if name == "send_sticker":
+                if args.get("preview") is True:
+                    if args.get("kind") != "gif" or not c.chat.get("allow_stickers", 1):
+                        return "Предпросмотр доступен для разрешённых GIF."
+                    from ..sticker_gif_engine import search_gifs_hybrid
+                    rows, _ = await search_gifs_hybrid(c.db, c.vec_mem, query=str(args.get("query") or ""), chat_id=c.chat_id)
+                    return wrap_untrusted("GIF, ничего не отправлено", json.dumps([
+                        {"doc_id": str(r["doc_id"]), "description": r.get("description"), "tags": r.get("mood_tags")}
+                        for r in rows], ensure_ascii=False))
                 before = set(c.sent_msg_ids_in_turn)
                 message = await self._send_sticker_by_id(
                     int(args.get("doc_id") or 0),

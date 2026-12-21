@@ -656,7 +656,7 @@ def build_dynamic_context_block(
             )
     if (matched_stickers or matched_gifs or sticker_packs_summary) and bool(chat.get("allow_stickers", 1)):
         ms_lines: list[str] = []
-        if sticker_packs_summary and not matched_stickers:
+        if sticker_packs_summary:
             ms_lines.append(f"• Все паки аккаунта: {sticker_packs_summary[:240]}")
         for ms in (matched_stickers or [])[:5]:
             ms_desc = str(ms.get("description") or ms.get("mood_tags") or ms.get("pack_title") or "")[:56]
@@ -665,7 +665,7 @@ def build_dynamic_context_block(
         for mg in (matched_gifs or [])[:2]:
             mg_desc = str(mg.get("description") or mg.get("query_hint") or "GIF")[:56]
             ms_lines.append(f"• GIF id={mg['doc_id']} | {mg_desc}")
-        ms_lines.append("• Ответный стикер/GIF: [sticker: id] / [gif: id]; поиск шире: send_sticker(query='...', live_search=true) / send_sticker(kind='gif', query='...')")
+        ms_lines.append("• [sticker: id] / [gif: id]. send_sticker(kind='gif', query='...', preview=true) покажет варианты без отправки. live_search=true ищет в Telegram.")
         if recent_media_note and recent_media_note.strip():
             ms_lines.append(f"• {recent_media_note.strip()[:160]}")
         if ms_lines:

@@ -10,6 +10,7 @@ Architecture & Privacy Guarantees (Constitution Art. 4, 5, 9):
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -489,6 +490,12 @@ def _get_local_lore_encoder():
     return _LOCAL_LORE_ENCODER
 
 
+@functools.lru_cache(maxsize=512)
+def _article_vector(content: str):
+    # The cache only holds projections. Access checks and ranking run anew per query.
+    return _get_local_lore_encoder().encode(content)
+
+
 async def search_lore_hybrid(
     db: Any,
     vec_mem: Any = None,
@@ -608,7 +615,7 @@ async def search_lore_hybrid(
                 loc_hits: list[tuple[float, int]] = []
                 for rid, r in visible_by_id.items():
                     doc_txt = f"{r.get('title') or ''} {r.get('aliases') or ''} {r.get('content') or ''}"
-                    dv = enc.encode(doc_txt)
+                    dv = _article_vector(doc_txt)
                     if dv is not None:
                         sim = float(np.dot(q_loc, dv))
                         if sim >= 0.34:

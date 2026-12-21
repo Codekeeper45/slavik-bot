@@ -178,6 +178,9 @@ class HybridVectorMemory:
                 fut.set_result(None)
             return None
         finally:
+            # A cancelling caller must release coalesced readers as well.
+            if not fut.done():
+                fut.set_result(None)
             self._query_embed_inflight.pop(key, None)
 
     async def index_items(

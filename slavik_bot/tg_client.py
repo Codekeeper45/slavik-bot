@@ -4254,7 +4254,7 @@ class SlavikUserbot:
             _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
             _timed_gather_branch("meme_hits", self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(), default=list),
             _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list),
-            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
+            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=20) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
             _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
             _timed_gather_branch("golden_replies", self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(), default=list),
             _timed_gather_branch(
@@ -4266,6 +4266,10 @@ class SlavikUserbot:
             ),
         )
         _pre_marks.append(("gather", time.monotonic()))
+        # Keep the compact version map in the visible conversation. Only enrich the latest three.
+        visible_ids = {m.get("msg_id") for m in recent if not m.get("_other_topic")}
+        art_versions = [g for g in recent_art_gens if g.get("msg_id") in visible_ids]
+        recent_art_gens = recent_art_gens[-3:]
         if recent_art_gens and hasattr(self.db, "attach_art_originals"):
             try:
                 await self.db.attach_art_originals(chat_id, recent_art_gens)
@@ -4531,8 +4535,11 @@ class SlavikUserbot:
                 if bg_pending:
                     coach_trigger += "\nАктивные фоновые задачи чата: " + bg_pending
                     skill_block += "\n\n### Активные фоновые задачи в этом чате\n" + bg_pending
+            from .context_threads import edit_map
+            if versions := edit_map(art_versions):
+                skill_block += "\n\n" + versions
             initial_row = await self.db.get_message_by_id(chat_id, msg_id)
-            if initial_row and initial_row.get("media_type"):
+            if initial_row and (initial_row.get("media_type") or initial_row.get("reply_to_msg_id")):
                 from .context_threads import previous_media_request
                 try:
                     previous = await asyncio.wait_for(previous_media_request(
@@ -6541,7 +6548,7 @@ class SlavikUserbot:
                 error=err_txt,
                 turn_id=turn_id,
                 trigger_kind=trigger_kind,
-                trigger_text=clean_trig[:800],
+                trigger_text=clean_trig,
                 final_text=effective_final_preview[:4000],
                 sent_msg_ids=all_sent_ids,
                 recall_summary=recall_summary,

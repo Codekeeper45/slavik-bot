@@ -134,9 +134,9 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
         by_game.setdefault(x["game_id"], []).append(x)
     # Denominators never inherit the role or winning-side filter.
     population: dict[str,Counter] = {}
-    for g in games:
-        if g["video_id"] not in allowed:
-            continue
+    cohort = [g for g in games if g["video_id"] in allowed]
+    roster = {x["player"] for g in cohort for x in by_game.get(g["game_id"], [])}
+    for g in cohort:
         for x in by_game.get(g["game_id"], []):
             if player and not arch._speaker_match(player,x["player"]):
                 continue
@@ -146,8 +146,8 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
             counts["uncertain"] += int(not x["sure"] or bool(g["check_note"]))
             counts["black"] += int(x["role"] in ("дон","мафия","маньяк"))
     sel = []
-    for g in games:
-        if g["video_id"] not in allowed or (winner and g["winner"] != winner):
+    for g in cohort:
+        if winner and g["winner"] != winner:
             continue
         who = [x for x in by_game.get(g["game_id"], []) if (not player or arch._speaker_match(player, x["player"]))
                and (not role or x["role"] == role or (role == "мафия" and x["role"] == "дон"))]
@@ -180,7 +180,7 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     for g, who in sel[offset:offset + max(1, min(200, limit))]:
         v = vids[g["video_id"]]
         item: dict[str, Any] = {"date": _date_h(str(v["upload_date"] or "")), "video": v["title"], "video_id": g["video_id"],
-                                "n": g["n"], "game_key": f"{g['video_id']}#{g['n']}",
+                                "n": g["n"], "game_id": g["game_id"], "game_key": f"{g['video_id']}#{g['n']}",
                                 "at": _clock(g["start"] or 0), "end": _clock(g["end"]) if g["end"] else None,
                                 "link": _link(g["video_id"], g["start"] or 0),
                                 "cast": casts.get(g["game_id"], "")}
@@ -214,6 +214,7 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     missing = [vids[x]["title"] for x in done if x in allowed and x not in read]
     ans: dict[str, Any] = {
         "coverage": {"games_total": len(games), "videos_indexed": len(read & set(done)), "videos_in_archive": len(done),
+                     "before_player_role_outcome_filters": {"games": len(cohort), "players": sorted(roster)},
                      "unique_videos_matched": len({g["video_id"] for g, _ in sel}),
                      **({"not_indexed": missing} if missing else {})},
         "found": len(sel), "has_more": (offset + len(out)) < len(sel),

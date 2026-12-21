@@ -1779,6 +1779,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         """True iff the tool call is strictly side-effect-free (safe for caching & asyncio.gather parallel runs)."""
         a = args if isinstance(args, dict) else {}
         act = str(a.get("action") or "").strip().lower()
+        if name == "send_sticker" and a.get("preview") is True:
+            return True
         if name == "toster_archive" and act == "mashup":
             return False      # renders and sends a video: never cached, never run as a parallel read
         if name == "generate_music":

@@ -66,12 +66,14 @@ def crop(raw, box):
         return buf.getvalue(), "image/png"
 
 
-async def concepts(db, llm, chat, order):
+async def concepts(db, llm, chat, order, *, composition=None):
     # Uses the configured director only for new compositions. Never a fallback purchase.
     from .style_coach import DEFAULT_STYLE_COACH_MODEL
 
-    if not chat.get("chat_id", 0) < 0 or await db.get_setting("art_concepts_enabled", "1") != "1":
+    if composition == "solo" or chat.get("chat_id", 0) >= 0 or await db.get_setting("art_concepts_enabled", "1") != "1":
         return ""
+    if composition == "muse":
+        return await llm.muse_idea(order)
     try:
         out = await llm.chat_complete(
             [

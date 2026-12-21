@@ -1857,6 +1857,8 @@ class ArtPipeline:
             "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст и комиксы (ДОСЛОВНАЯ ВЫЧИТКА!): если на картинке есть ЛЮБЫЕ надписи, облачка диалогов, звуки (SFX) или таблички — "
+            "Сверь по панелям порядок чтения, говорящего и смысл относительно оригинала. В problems укажи номер панели и расхождение. "
+            "Для реального устройства проследи соединения от начала до конца по референсу. "
             "СНАЧАЛА дословно и побуквенно перепиши КАЖДУЮ видимую надпись/облако в поле `transcribed_text` (как реально нарисовано на картинке, "
             "НЕ додумывая правильное слово!). Затем сверь каждую букву: битая кириллица, бессмысленный набор букв, пропуск/подмена слова, "
             "оставшийся старый иностранный текст вместо перевода, пустой пузырь или перепутанные реплики — СТРОГО `ok: false`, `severity: \"critical\"`.\n"
@@ -1937,6 +1939,12 @@ class ArtPipeline:
                 else:
                     return True, "qa_skipped"
                 transcript = j.get("transcribed_text")
+                from . import flight
+                flight.record("art.readback", {
+                    "transcribed_text": transcript, "visible_text_count": j.get("visible_text_count"),
+                    "neighbor_preserved": j.get("neighbor_preserved"),
+                    "missing_people": j.get("missing_people"), "unverified_resemblance": j.get("unverified_resemblance"),
+                }, artifact=flight.digest(img_bytes))
                 complete = isinstance(transcript, list) and all(
                     isinstance(line, str) and line.strip() for line in transcript
                 )
@@ -1946,7 +1954,9 @@ class ArtPipeline:
                 if edit_mode:
                     complete = complete and isinstance(j.get("neighbor_preserved"), bool)
                 neighbor_changed = edit_mode and j.get("neighbor_preserved") is False
-                if neighbor_changed:
+                if exp_p and any(not isinstance(j.get(k), list) for k in ("missing_people", "unverified_resemblance")):
+                    complete = False
+                if neighbor_changed or j.get("severity") == "critical":
                     ok = False
                 sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
                 problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
@@ -1969,6 +1979,8 @@ class ArtPipeline:
                 fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
                 if missing_p and "missing" not in fix.lower():
                     fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
+                if j.get("severity") == "critical" and not problems:
+                    problems.append("Проверка отметила критическое расхождение.")
                 if ok and not complete:
                     # A partial response cannot confirm a pass. Keep explicit negative evidence.
                     if problems or unv_note:
@@ -2558,13 +2570,20 @@ class ArtPipeline:
             if edit_mode:
                 order_ctx += "\nПроверь кому принадлежит деталь, её положение в кадре и что должно остаться без изменений."
             if use_prompt_master:
-                art_canon, recent_styles, art_lessons_now = await self.art_director_context(
+                context = self.art_director_context(
                     job.chat_id, allow_nsfw=allow_nsfw,
                     order_text=f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}",
                 )
-                creative_ideas = ""
-                if not edit_mode:
-                    creative_ideas = await art_evidence.concepts(self.db, self.llm, chat, job.raw_request + "\n" + order_ctx)
+                if edit_mode:
+                    art_canon, recent_styles, art_lessons_now = await context
+                    creative_ideas = ""
+                else:
+                    (art_canon, recent_styles, art_lessons_now), creative_ideas = await asyncio.gather(
+                        context, art_evidence.concepts(
+                            self.db, self.llm, chat, job.raw_request + "\n" + order_ctx,
+                            composition=(job.ask or {}).get("composition"),
+                        ),
+                    )
                 plan = await self.run_prompt_master(
                     job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
                     roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
@@ -2783,7 +2802,9 @@ class ArtPipeline:
                                 job.qa_status = "skipped" if hint2 == "qa_skipped" else "failed"
                                 remaining = hint2 if hint2 and hint2 != "qa_skipped" else "повторная проверка недоступна"
                                 job.qa_verdict = f"ПЕРЕДЕЛАНО, осталось: {remaining[:300]}"
-                                call = await _slavik_decides(remaining, redone=True,
+                                comparison = (f"Переделанный вариант: {remaining.partition('|| FIX:')[0][:325]}\n"
+                                              f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}")
+                                call = await _slavik_decides(comparison, redone=True,
                                     original=await asyncio.to_thread(_vision_part, *original))
                                 if getattr(call, "original", False):
                                     img_bytes, mime = original

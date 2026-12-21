@@ -581,9 +581,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 if "send_video" in tc_args_s and out_str.strip():
                     last_send_snippet = out_str.strip()[-400:]
             elif tname == "inspect_video":
-                qa_checked_after_repl = bool(out_str.strip())
-                if out_str.strip():
-                    last_qa_snippet = out_str.strip()[-900:]
+                qa_checked_after_repl = any(line.startswith("[ВИДЕО:") for line in out_str.splitlines())
+                last_qa_snippet = out_str.strip()[-900:] if qa_checked_after_repl else ""
 
             # Keep director context compact so multi-round renders stay sharp and under context limits
             clipped = out_str if len(out_str) <= 9000 else (out_str[:6500] + "\n…[обрезано]…\n" + out_str[-1500:])

@@ -715,7 +715,14 @@ class SandboxBridgeMixin:
             if not msg or not msg.media:
                 raise ValueError(f"В сообщении #{mid} нет медиа")
             _, ext, _ = await self._detect_media_meta(msg)
-            raw = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
+            if "length" in args or "offset" in args:
+                from .primitives import read_document_range
+                doc = getattr(msg.media, "document", None)
+                if doc is None:
+                    raise ValueError("Диапазон доступен только для документов")
+                raw = await read_document_range(c.client, doc, int(args.get("offset", 0)), int(args["length"]))
+            else:
+                raw = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
             fname = _safe_fname(args.get("filename"), f"msg_{mid}.{_safe_fname(ext, 'bin')[:8]}")
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, raw, root=self._ws_root())

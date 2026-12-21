@@ -36,7 +36,7 @@ def compare(arch, *, video="", date_from="", date_to="", players=None, offset=0,
                 if vid not in eligible:
                     continue
                 gid = g["game_id"]
-                rows = conn.execute("""SELECT player, role, side, sure, won FROM game_players
+                rows = conn.execute("""SELECT player, role, side, sure, won, out_how FROM game_players
                                     WHERE game_id=? ORDER BY player""", (gid,)).fetchall()
                 roles = {p["player"]: p["role"] or "?" for p in rows}
                 team = {p["player"] for p in rows if p["side"] == "мафия"}
@@ -56,12 +56,13 @@ def compare(arch, *, video="", date_from="", date_to="", players=None, offset=0,
                 for p in rows:
                     name = p["player"]
                     s = stats.setdefault(name, dict(played=0, wins=0, outcome_unknown=0, roles=Counter(),
-                                                    uncertain=0, mafia_partners=Counter(), first_lines=0))
+                                                    uncertain=0, mafia_partners=Counter(), first_lines=0, exits=Counter()))
                     s["played"] += 1
                     s["wins"] += int(p["won"] == 1)
                     s["outcome_unknown"] += int(p["won"] is None)
                     s["roles"][roles[name]] += 1
                     s["uncertain"] += int(not p["sure"] or bool(g["check_note"]))
+                    s["exits"][f"{p['side'] or '?'} / {p['out_how'] or '?'}"] += 1
                     if name in team:
                         s["mafia_partners"].update(sorted(team - {name}))
                     if first and first["speaker"] == name:
@@ -84,6 +85,7 @@ def compare(arch, *, video="", date_from="", date_to="", players=None, offset=0,
         "note": ("Сводка по всем отобранным партиям, страницы только у sources. Даты публикации, не номера сезонов. "
                  "Имена буквальные. ? — роль неизвестна, uncertain — сомнительные записи. "
                  "mafia_partners — совместные партии за мафию, включая дона. "
+                 "exits — сторона / способ выбытия. ? означает отсутствие записи, в том числе у оставшихся в игре. "
                  "first_lines — первая подписанная реплика участника по субтитрам, возможна ошибка начала круга. "
                  "Пропуск в индексе не доказывает отсутствия события."),
         "by_player": {k: stats[k] for k in dict.fromkeys([*focus, *sorted(stats)]) if k in stats},

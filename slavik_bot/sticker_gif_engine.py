@@ -1265,6 +1265,8 @@ async def send_gif_from_tool(
         if row and int(row.get("approved") or 0) == 1 and int(row.get("chat_scope") or 0) in (0, int(c.chat_id)):
             match = row
 
+    if doc_id and not match:
+        return "GIF с этим doc_id недоступна. Ничего не отправлено."
     if not match and not live_search and query.strip() and c.db is not None and hasattr(c.db, "search_saved_gifs"):
         cands, top_sc = await search_gifs_hybrid(c.db, c.vec_mem, query=query, chat_id=int(c.chat_id), limit=5)
         if cands and top_sc >= 0.72:
@@ -1331,6 +1333,9 @@ async def send_gif_from_tool(
                 await executor._record_bot_media(sent_sid, "gif", f"GIF: {gdesc}")
             c.sent_media_in_turn = True
             return f"Гифка отправлена (msg_id=#{sent_sid or 0} | doc_id={eff_did} | описание: «{gdesc}»)."
+
+    if doc_id:
+        return 'Не удалось отправить выбранную GIF по doc_id.'
 
     # 2. Live search via Telegram's native `@gif` (Tenor) inline bot
     q_eff = (query or "").strip()

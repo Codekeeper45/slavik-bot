@@ -53,7 +53,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "generate_art",
             "description": (
                 "КОГДА: арт/мем/стикер (as_sticker→512 WebP), до 6/ход (один альбом). "
-                "Рефы для новой сцены: оригиналы героев (find_chat_references/web_image_search), не свои прошлые арты. Правка: edit_mode=true."
+                "Рефы для новой сцены: оригиналы героев (find_chat_references/web_image_search), не свои прошлые арты. Правка: edit_mode=true. Идея кадра: composition."
             ),
             "parameters": {
                 "type": "object",
@@ -61,6 +61,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prompt": {"type": "string"},
                     "exact_caption": {"type":"string", "maxLength":180, "description":"Дословная подпись полосой под артом (без эмодзи)."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
+                    "composition": {"type": "string", "enum": ["glm", "muse", "solo"]},
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
                     "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},
@@ -207,7 +208,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "КОГДА: стикер со всех паков/чата или GIF (kind='gif' — сохранённые или @gif). По doc_id или query/emoji/pack; live_search=true ищет в Telegram.",
+            "description": "КОГДА: стикер или GIF. kind=gif + preview=true ищет без отправки, doc_id шлёт конкретную. live_search ищет в Telegram.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -217,6 +218,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "emoji": {"type": "string"},
                     "pack": {"type": "string"},
                     "live_search": {"type": "boolean"},
+                    "preview": {"type": "boolean"},
                     "caption": {"type": "string"},
                 },
             },
@@ -942,11 +944,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "КОГДА: 2-е мнение GLM 5.4. theory — тупик/контрпример: передай goal и facts (без истории) для альтернативных гипотез. style — подтекст и подача.",
+            "description": "КОГДА: GLM style — подача, theory — гипотезы и контрпримеры. muse — творческая идея, образ, подтекст. Дай goal и facts.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["style", "theory"]},
+                    "mode": {"type": "string", "enum": ["style", "theory", "muse"]},
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
                     "goal": {"type": "string"},

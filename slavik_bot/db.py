@@ -4205,7 +4205,7 @@ class Database:
                     int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(total_ms), (error or "")[:300],
                     str(turn_id or "")[:40],
                     str(trigger_kind or "direct")[:32],
-                    str(trigger_text or "")[:600],
+                    str(trigger_text or ""),
                     str(final_text or "")[:4000],
                     json.dumps([int(x) for x in (sent_msg_ids or ())]),
                     json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:6000],

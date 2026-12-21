@@ -115,6 +115,11 @@ async def run_chat_digest(
         if ts_prev > 0 and ts_cur > 0 and (ts_cur - ts_prev) > 6 * 3600:
             gap_count += 1
     scope_desc += f", пересечений={duplicates}, без содержимого={len(rows)-len(formatted)}"
+    clipped = sum(len(str(r.get("text") or "").strip()) > 260 for r in rows)
+    if clipped:
+        scope_desc += f", укорочено до 260 символов: {clipped}"
+    if used_local_fallback or fetched_n >= int(limit or 120):
+        scope_desc += ", покрытие всего периода не проверено"
     if gap_count:
         scope_desc += f", пауз>6ч={gap_count}"
     if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
@@ -234,13 +239,22 @@ async def run_chat_digest(
         proc_first = processed_rows[0] if processed_rows else rows[0]
         proc_last = processed_rows[-1] if processed_rows else rows[-1]
         first_uncov = uncovered_rows[0]
-        last_uncov = uncovered_rows[-1]
+        gaps = []
+        for pos, row in enumerate(fetched_unique_rows):
+            mid = int(row["msg_id"])
+            if mid in processed_ids:
+                continue
+            if not gaps or gaps[-1][2] != pos - 1:
+                gaps.append([mid, mid, pos])
+            else:
+                gaps[-1][1:] = [mid, pos]
+        ranges = ", ".join(f"#{lo}..#{hi}" for lo, hi, _ in gaps)
         cont_after = max(0, int(first_uncov["msg_id"]) - 1)
         cov_line = (
             f"[Охват: ЧАСТИЧНЫЙ — источник={cov_src}; извлечено уникальных={fetched_n} (#{rows[0]['msg_id']}..#{rows[-1]['msg_id']}); "
             f"реально обработано суммаризатором={processed_n} ({_row_tm(proc_first)} #{proc_first['msg_id']} … {_row_tm(proc_last)} #{proc_last['msg_id']}); "
-            f"НЕ вошло в сводку={len(uncovered_rows)} сообщ. (#{first_uncov['msg_id']}..#{last_uncov['msg_id']}); {scope_desc}; "
-            f"продолжить с первой необработанной части: chat_read_history(mode='range', after_id={cont_after}) — начинается с #{first_uncov['msg_id']} ({_row_tm(first_uncov)})]"
+            f"НЕ вошло в сводку={len(uncovered_rows)} сообщ. ({ranges}); {scope_desc}; "
+            f"продолжить с первой необработанной части: chat_read_history(mode='range', order='oldest', after_id={cont_after}, before_id={gaps[0][1]+1}) — начинается с #{first_uncov['msg_id']} ({_row_tm(first_uncov)})]"
         )
         title_line = (
             f"Частичная сводка реальной истории чата за «{label}» "

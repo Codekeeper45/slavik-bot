@@ -470,9 +470,10 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         )
 
     # --- Media, Avatars & Sending to THIS Chat ---
-    def download_chat_media(self, msg_id: int, filename: str = "") -> str:
-        """Download photo/sticker/GIF/video/voice/document from #msg_id into /workspace and return path."""
-        return str(_rpc_call("download_chat_media", msg_id=int(msg_id), filename=filename))
+    def download_chat_media(self, msg_id: int, filename: str = "", *, offset: int = 0, length: int = 0) -> str:
+        """Download media, or a byte window of a Telegram document, to /workspace."""
+        window = {"offset": int(offset), "length": int(length)} if offset or length else {}
+        return str(_rpc_call("download_chat_media", msg_id=int(msg_id), filename=filename, **window))
 
     def download_avatar(self, user_ref: str | int = "sender", filename: str = "") -> str:
         """Download Telegram avatar of 'sender', @username, or user_id into /workspace."""
@@ -1987,7 +1988,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "generate_art_to_file(prompt, filename='', refs=..., ref_msg_ids=..., ref_media_ids=..., ref_urls=..., ref_notes='') / tts_to_file(text, filename='', voice_id='') — прямо в /workspace без спама в чат!",
             "probe_media / preflight_verify_media / ffmpeg_run / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio(..., mode='replace'|'mix'|'duck') / make_video_sticker / convert_media",
             "send_video(path, caption='', as_circle=False, as_gif=False, as_document=False, codec='h264', spoiler=False) — стриминг MP4+thumb, кружок, GIF, WebM-стикер или точный контейнер (.mkv/.webm/.mov)",
-            "download_chat_media(msg_id, filename='') / download_avatar(user_ref='sender') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
+            "download_chat_media(msg_id, filename='', offset=0, length=0) / download_avatar(user_ref='sender') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
             "make_sticker_webp(src_path, ...) / video_to_gif(src_path, ...) / video_to_webm_sticker(src_path, ...) — все локальные в /workspace!",
             "=== Память, Медиа-сейф, Скиллы и действия ===",
             "save_media(source, title, tags, note) / list_media(query='') / send_saved_media(media_id, caption='')",

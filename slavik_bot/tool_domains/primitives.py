@@ -343,6 +343,53 @@ def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", 
     return f"{header}\nБинарный файл ({len(raw):,} байт). Для глубокого разбора бинарных/медиа-данных используй python_repl."
 
 
+async def read_document_range(client, doc, offset: int, length: int) -> bytes:
+    """Read one bounded window. Telegram downloads are aligned to 4 KiB."""
+    size = int(doc.size)
+    if offset < 0 or offset >= size or not 0 < length <= _MAX_ATTACHMENT_BYTES:
+        raise ValueError("Недопустимый диапазон документа (до 15 МиБ за вызов)")
+    skip = offset % 4096
+    want = min(size - offset, length)
+    buf = bytearray()
+    stream = client.iter_download(doc, offset=offset - skip, file_size=size)
+    try:
+        async for block in stream:
+            buf.extend(block)
+            if len(buf) >= want + skip:
+                return bytes(buf[skip:skip + want])
+    finally:
+        await stream.close()
+    raise IOError("Telegram вернул неполный диапазон документа")
+
+
+def _archive_index(head: bytes, tail: bytes, size: int, limit: int) -> str:
+    """List directory metadata only. Never unpack, execute or test archived files."""
+    import subprocess
+    import tempfile
+
+    if not head.startswith((b"7z\xbc\xaf\x27\x1c", b"PK\x03\x04")):
+        return ""
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "index"
+        with path.open("wb") as f:
+            f.write(head)
+            f.seek(size - len(tail))
+            f.write(tail)
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.run(
+                ["prlimit", "--as=268435456", "--cpu=4", "--fsize=2097152", "--",
+                 "7z", "l", "-ba", "-bd", "-sccUTF-8", str(path)],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, timeout=6,
+                cwd=folder, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+            if proc.returncode:
+                return ""
+            out.seek(0)
+            lines = out.read().decode("utf-8", "replace").strip()
+            if not lines:
+                return ""
+            return lines[:limit] + ("\n[список обрезан]" if len(lines) > limit else "")
+
+
 async def exec_inspect_attachment(
     ctx: Any,
     *,
@@ -378,10 +425,23 @@ async def exec_inspect_attachment(
             f"Сообщение #{mid} содержит фотографию (не документ). "
             "Для осмотра картинок используй chat_inspect_image(message_id=...)."
         )
+    if 4096 < fsize <= 4 * 1024**3 and (fname.lower().endswith(".7z") or
+            (fsize > _MAX_ATTACHMENT_BYTES and fname.lower().endswith(".zip"))):
+        try:
+            async with asyncio.timeout(35):
+                head = await read_document_range(ctx.client, doc, 0, 4096)
+                tail = await read_document_range(ctx.client, doc, max(0, fsize - 1024**2), 1024**2)
+                index = await asyncio.to_thread(_archive_index, head, tail, fsize, min(32000, max(500, max_chars)))
+                if index:
+                    return f"Архив #{mid}, {fsize} байт. Прочитан каталог по краям файла. Содержимое файлов и безопасность не проверены.\n{index}"
+        except Exception as exc:
+            log.debug("Archive directory unavailable: %s", type(exc).__name__)
     if fsize > _MAX_ATTACHMENT_BYTES:
+        from ..harness import record_call_effect
+        record_call_effect("status", "partial")
         return (
             f"📎 Файл `{fname or 'document'}` в #{mid} слишком большой ({fsize / 1_048_576:.1f} МБ, лимит хоста 15 МБ). "
-            "При необходимости обработай его потоково в python_repl."
+            f"Размер {fsize} байт. В python_repl доступен download_chat_media({mid}, offset=0, length=1048576) для чтения частями."
         )
     from ..media_cache import download_media_cached
     raw = await download_media_cached(ctx.client, m, chat_id=int(ctx.chat_id), msg_id=mid, timeout=30.0)

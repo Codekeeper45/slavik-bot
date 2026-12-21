@@ -145,6 +145,9 @@ class VideoInspectMixin:
             "Кратко и точно опиши на русском, что происходит в этом видео по ходу времени (таймкоды сцен, персонажи, "
             "действия, видимый текст/субтитры и главный смысл)."
         )
+        if in_director:
+            prompt += (" Для проверки монтажа сравни начало, середину и конец с таймкодами. "
+                       "Какие движения объектов видны, что меняется только за счёт камеры, где кадр неподвижен?")
         res = await self.ctx.llm.video_describe(
             raw_video,
             mime_type=mime,
@@ -158,7 +161,7 @@ class VideoInspectMixin:
             allow_nsfw=allow_nsfw,
             video_timeout_sec=(42.0 if in_director else 55.0),
         )
-        if not res.get("ok"):
+        if not res.get("ok") or not str(res.get("text") or "").strip():
             return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('fallback_reason') or 'ошибка модели'}."
         meta = res.get("meta") or {}
         hdr = (

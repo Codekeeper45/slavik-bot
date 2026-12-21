@@ -38,7 +38,7 @@ TOOL_SCHEMA: dict[str, Any] = {
             "видео, когда, сколько раз, кто чаще. База фандома: субтитры всех видео канала с подписью говорящего "
             "персонажа; не память чата и не сведения о людях из чата. "
             "compare: ищи закономерности и исключения среди персонажей. Сводка по ВСЕМ игрокам, пары и число совместных игр за мафию, роли, победы, первые реплики. "
-            "players — сравниваемая группа, включая все варианты исключения. Остальные игроки тоже видны для проверки. Период по date_from/date_to или video. Источники по страницам. "
+            "players — сравниваемая группа, включая все варианты исключения. Остальные игроки тоже видны для проверки. Период по date_from/date_to или video. В video фраза в «кавычках» ищется дословно в названии. Источники по страницам. "
             "games: справка по всем партиям мафии: кто дон, мафия, шериф, кто победил, ничьи, число выставленных за день и ключевые события партии (notes с таймкодами, если партий ≤50) (speaker — игрок, role, winner, tie, nominated_min, video, даты), "
             "со ссылками и процентом побед; для долей ролей используй role_table (все участия, пропуски, диапазон), чёрные = дон + мафия + маньяк, если автор так задал; с неё начинай вопросы о ролях, победах, «лучший игрок», «список игр», «как победил»; "
             "scan: каждая стенограмма целиком читается ради одного вопроса (query — вопрос полным предложением, queries — "
@@ -258,6 +258,11 @@ SCHEMA_GUIDE = """\
   bubbles — облаков, first_video — id самого раннего видео. first_seen — время пересчёта учёта, НЕ дата шоу.
 • words(video_id, idx, start, end, text) — отдельные слова субтитров (1,5 млн строк, фильтруй по video_id).
 • СПРАВКА ПО ПАРТИЯМ (в одном видео бывает несколько партий; готовые ответы даёт action=games):
+  Границы сезона задаёт состав выпусков, дата загрузки может пересекаться с другими сезонами.
+  Для проверки «только эти игроки» сравни весь состав, включая нулевые результаты. После JOIN по дням
+  число партий = COUNT(DISTINCT game_id). Контроль выборки: SELECT v.title,g.video_id,
+  COUNT(DISTINCT g.game_id),GROUP_CONCAT(DISTINCT p.player) FROM games g JOIN videos v USING(video_id)
+  LEFT JOIN game_players p ON p.game_id=g.game_id GROUP BY g.video_id;
   games(game_id, video_id, n, start, end, setting, winner 'мафия|мирные|маньяк|ничья|неизвестно', win_t, players_n, days_n,
   ties_n — дней с ничьей в голосовании, check_note — что не сошлось);
   game_players(game_id, video_id, player, role 'дон|мафия|шериф|доктор|маньяк|мирный', side, won 0/1, basis, sure 0/1, start, quote,
@@ -417,7 +422,8 @@ class TosterArchive:
         m = re.search(r"(?:youtu\.be/|v=|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})", v_raw)
         if m:
             v_id = m.group(1)
-        stems = [_stem(t) for t in _TOKEN_RE.findall(_norm(v_raw))] if v_raw and not v_id else []
+        literal = _norm(v_raw[1:-1].strip()) if (v_raw[:1], v_raw[-1:]) in (("«", "»"), ('"', '"')) else ""
+        stems = [_stem(t) for t in _TOKEN_RE.findall(_norm(v_raw))] if v_raw and not v_id and not literal else []
         out: list[str] = []
         for vid, v in vids.items():
             if v_id and vid != v_id:
@@ -426,6 +432,8 @@ class TosterArchive:
             if lo and (not d or d < lo):
                 continue
             if hi and (not d or d > hi):
+                continue
+            if literal and literal not in _norm(v["title"]):
                 continue
             if stems:
                 titles = [v["title"], *v.get("aliases", [])]
