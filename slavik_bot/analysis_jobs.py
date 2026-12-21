@@ -24,7 +24,8 @@ JOB = schema(
     "analysis_job",
     "Запусти долгий разбор истории по поручению автора через start. Сам вернёшься с итогом по адресу "
     "delivery_target после обработки, даже при лимите. limit — последние N записей до запроса, "
-    "since/until — интервал ISO с часовым поясом [от,до), topic_id — область выборки (по умолчанию весь чат). "
+    "since/until — интервал ISO с часовым поясом [от,до), topic_id — область выборки (по умолчанию весь чат), "
+    "sender — фильтр по автору. "
     "amend меняет инструкции отчёта, reclassify=true пересчитывает оценки по новому критерию. "
     "Для сравнения с репликой или чужим отчётом из чата вызови add_source с message_id и instructions о сравнении. Вопрос о ходе разбора — status. compare добавляет итог завершённого compare_job_id для сравнения. "
     "Для правки нужен job_id. status, results (рейтинг с offset), cancel, resume, sql (SELECT по chat_messages снимка, включая score и label).",
@@ -40,6 +41,7 @@ JOB = schema(
         "instructions": {"type": "string"},
         "limit": {"type": "integer", "minimum": 1},
         "topic_id": {"type": "integer", "minimum": 1},
+        "sender": {"type": "string"},
         "since": {"type": "string"},
         "until": {"type": "string"},
         "offset": {"type": "integer", "minimum": 0},
@@ -196,6 +198,27 @@ async def command(c, args):
             raise ValueError("Укажи число сообщений или начало периода и проверь границы")
         if topic is not None and (type(topic) is not int or topic < 1):
             raise ValueError("Неверная тема")
+        sender_raw = str(args.get("sender") or "").strip()
+        sender_uid: int | None = None
+        if sender_raw:
+            if sender_raw.isdigit():
+                sender_uid = int(sender_raw)
+            else:
+                from .memory import name_match_score
+
+                cand_rows = await rows(
+                    db,
+                    "SELECT DISTINCT sender_id, sender_name, sender_username FROM messages "
+                    "WHERE chat_id=? AND sender_id>0",
+                    c.chat_id,
+                )
+                best_sc, best_id = 0.0, None
+                for cr in cand_rows:
+                    sc = name_match_score(sender_raw, str(cr.get("sender_name") or ""), str(cr.get("sender_username") or ""))
+                    if sc > best_sc:
+                        best_sc, best_id = sc, int(cr["sender_id"])
+                if best_sc >= 0.72 and best_id:
+                    sender_uid = best_id
         spec = dict(
             task=c.trigger_text,
             instructions=args.get("instructions", ""),
@@ -203,6 +226,8 @@ async def command(c, args):
             since=lo,
             until=hi,
             topic=topic,
+            sender=sender_raw,
+            sender_id=sender_uid,
             destination=c.delivery_topic,
             reply=c.delivery_reply,
             dm=c.is_dm,
@@ -356,7 +381,7 @@ async def command(c, args):
         version=spec.get("version", 1), changes=spec.get("changes", []), instructions=spec["instructions"]
     )
     flight.record("analysis." + action, out, job=jid)
-    out["requested"] = {k: spec[k] for k in ("limit", "since", "until", "topic", "destination", "reply")}
+    out["requested"] = {k: spec.get(k) for k in ("limit", "since", "until", "topic", "sender", "destination", "reply")}
     if action == "results":
         offset = max(0, int(args.get("offset", 0)))
         out["ranking"] = await ranking(db, jid, offset)
@@ -380,6 +405,8 @@ async def checkpoint(db, job, stage, *, inserts=(), result=None):
 
 
 async def collect(bot, job, spec):
+    from .memory import name_match_score
+
     db, cid, jid = bot.db, job["chat_id"], job["id"]
     fences = {
         r["actor"]: r["cutoff"]
@@ -390,10 +417,102 @@ async def collect(bot, job, spec):
         )
     }
     count = (await stats(db, jid))["collected"]
+    sender_filter = str(spec.get("sender") or "").strip()
+    sender_uid = int(spec.get("sender_id") or 0) or None
+
+    def _sender_ok(uid_v: int, name_v: str, uname_v: str) -> bool:
+        if not sender_filter and not sender_uid:
+            return True
+        if sender_uid:
+            return int(uid_v or 0) == sender_uid
+        return name_match_score(sender_filter, name_v or "", uname_v or "") >= 0.72
+
+    # SQLite-first fast collection (up to 1000 rows per tick) before falling back to Telegram below SQLite's floor.
+    # Strictly preserves analysis_erasure fences, topic/since/until/sender filters, and cursor monotonicity.
     batch = []
-    seen = 0
     done = False
-    async for m in bot.client.iter_messages(cid, offset_id=job["cursor"], limit=100):
+    used_sqlite = False
+    if getattr(db, "ro_conn", None) is not None and job["cursor"] > 1:
+        sql_clauses = ["chat_id=?", "msg_id<?"]
+        sql_params: list = [cid, job["cursor"]]
+        if spec.get("topic"):
+            if spec["topic"] == 1:
+                sql_clauses.append("coalesce(thread_id,0) IN (0,1)")
+            else:
+                sql_clauses.append("thread_id=?")
+                sql_params.append(int(spec["topic"]))
+        if sender_uid:
+            sql_clauses.append("sender_id=?")
+            sql_params.append(sender_uid)
+        if spec.get("until") is not None:
+            sql_clauses.append("ts<?")
+            sql_params.append(float(spec["until"]))
+        sql_lim = min(1000, max(1, (spec["limit"] - count) if spec.get("limit") else 1000))
+        if sender_filter and not sender_uid:
+            sql_lim = 1000
+        sql_params.append(sql_lim)
+        local_rows = await rows(
+            db,
+            f"SELECT msg_id,ts,sender_id,sender_name,sender_username,reply_to_msg_id,text,media_type,media_desc,is_bot,thread_id "
+            f"FROM messages WHERE {' AND '.join(sql_clauses)} ORDER BY msg_id DESC LIMIT ?",
+            *sql_params,
+        )
+        if local_rows:
+            used_sqlite = True
+            for lr in local_rows:
+                mid_l = int(lr["msg_id"])
+                if mid_l >= job["cursor"]:
+                    continue
+                job["cursor"] = mid_l
+                ts_l = float(lr.get("ts") or 0.0)
+                if spec["since"] is not None and ts_l < spec["since"]:
+                    done = True
+                    break
+                if spec["until"] is not None and ts_l >= spec["until"]:
+                    continue
+                uid_l = int(lr.get("sender_id") or 0)
+                if ts_l <= fences.get(uid_l, 0):
+                    continue
+                name_l = str(lr.get("sender_name") or "") or str(uid_l)
+                uname_l = str(lr.get("sender_username") or "")
+                if not _sender_ok(uid_l, name_l, uname_l):
+                    continue
+                batch.append(
+                    (
+                        jid,
+                        mid_l,
+                        ts_l,
+                        uid_l,
+                        name_l,
+                        uname_l,
+                        lr.get("reply_to_msg_id"),
+                        str(lr.get("text") or ""),
+                        str(lr.get("media_type") or ""),
+                        str(lr.get("media_desc") or ""),
+                        int(bool(lr.get("is_bot")) or (uid_l == bot.me.id) or uname_l.lower().endswith("bot")),
+                        int(lr.get("thread_id") or 0),
+                    )
+                )
+                if spec["limit"] and count + len(batch) >= spec["limit"]:
+                    done = True
+                    break
+            if job["cursor"] <= 1:
+                done = True
+            if not done and getattr(bot, "client", None) is None and len(local_rows) < sql_lim:
+                done = True
+            await checkpoint(
+                db,
+                job,
+                "map" if done else "collect",
+                inserts=[("INSERT OR IGNORE INTO analysis_rows VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", batch)] if batch else (),
+            )
+            return
+
+    seen = 0
+    iter_kw = dict(offset_id=job["cursor"], limit=100)
+    if sender_uid:
+        iter_kw["from_user"] = sender_uid
+    async for m in bot.client.iter_messages(cid, **iter_kw):
         seen += 1
         if m.id >= job["cursor"] or m.chat_id != cid:
             raise ValueError("history cursor mismatch")
@@ -413,6 +532,9 @@ async def collect(bot, job, spec):
             continue
         name = " ".join(filter(None, (getattr(sender, "first_name", ""), getattr(sender, "last_name", ""))))
         name = name or getattr(sender, "title", "") or str(uid)
+        uname = getattr(sender, "username", "") or ""
+        if not _sender_ok(uid, name, uname):
+            continue
         cached = await db.get_message_by_id(cid, m.id) if m.media else None
         batch.append(
             (
@@ -421,7 +543,7 @@ async def collect(bot, job, spec):
                 ts,
                 uid,
                 name,
-                getattr(sender, "username", "") or "",
+                uname,
                 m.reply_to_msg_id,
                 extract_text_with_entity_urls(m),
                 type(m.media).__name__ if m.media else "",
@@ -437,7 +559,7 @@ async def collect(bot, job, spec):
         db,
         job,
         "map" if done or seen < 100 else "collect",
-        inserts=[("INSERT INTO analysis_rows VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", batch)],
+        inserts=[("INSERT OR IGNORE INTO analysis_rows VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", batch)],
     )
 
 

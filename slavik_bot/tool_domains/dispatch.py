@@ -1495,10 +1495,14 @@ class ToolDispatchMixin:
 
             if name == "chat_ant_search":
                 ant_q = str(args.get("query") or "").strip()
+                ant_criteria = args.get("criteria") if isinstance(args.get("criteria"), list) else None
+                ant_before_id = int(args.get("before_id") or 0)
                 ant_out = await self._do_chat_ant_search(
                     ant_q,
-                    int(args.get("limit") or 600),
+                    int(args.get("limit") or 2000),
                     period=str(args.get("period") or "recent").strip(),
+                    criteria=ant_criteria,
+                    before_id=ant_before_id,
                     date_from=str(args.get("date_from") or ""),
                     date_to=str(args.get("date_to") or ""),
                     sender=str(args.get("sender") or ""),
@@ -1506,23 +1510,33 @@ class ToolDispatchMixin:
                 )
                 try:
                     from ..search_notebook import record_search_finding
-                    ant_mids = [int(x) for x in dict.fromkeys(re.findall(r"#(\d{2,10})\b", str(ant_out or "")))][:12]
+                    cached_ids = getattr(self, "_last_ant_hit_ids", None)
+                    ant_mids = (
+                        list(dict.fromkeys(int(x) for x in cached_ids if int(x) > 0))[:60]
+                        if isinstance(cached_ids, list) and cached_ids
+                        else [int(x) for x in dict.fromkeys(re.findall(r"#(\d{2,10})\b", str(ant_out or "")))][:60]
+                    )
                     if ant_out and ant_mids:
                         ant_dig = re.sub(r"\s+", " ", str(ant_out)).strip()[:340]
+                        q_sum = (
+                            f"{ant_q} [{len(ant_criteria)} крит.]"
+                            if ant_criteria
+                            else (ant_q or str(args.get("sender") or "смысловой поиск"))
+                        )[:120]
                         await record_search_finding(
                             c.db,
                             chat_id=c.chat_id,
                             thread_id=int(c.thread_id or 0),
                             tool_name="chat_ant_search",
-                            query_summary=(ant_q or str(args.get("sender") or "смысловой поиск"))[:120],
+                            query_summary=q_sum,
                             compact_digest=ant_dig,
-                            full_payload=str(ant_out)[:12000],
+                            full_payload=str(ant_out)[:24000],
                             msg_ids=ant_mids,
                         )
                 except Exception:
                     pass
                 return wrap_untrusted(
-                    "смысловой поиск по чату (Gemini Decision 1 Scout + вся история)",
+                    "смысловой батчевый скан чата (Decision-сканер, дословные реплики)",
                     ant_out,
                 )
 

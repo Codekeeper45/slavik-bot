@@ -565,7 +565,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
-            "chat_model", "aux_model", "vision_model", "video_model", "video_director_model", "video_director_effort",
+            "chat_model", "aux_model", "scan_fallback_models", "vision_model", "video_model", "video_director_model", "video_director_effort",
             "dream_model", "afterthought_model", "domain_study_model", "image_model", "music_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
             "visual_qa_enabled", "art_lessons_enabled", "art_concepts_enabled", "self_growth_enabled",

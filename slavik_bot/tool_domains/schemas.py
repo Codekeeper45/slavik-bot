@@ -417,7 +417,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_search",
-            "description": "КОГДА: поиск до #1 в Telegram. До 5 коротких queries, deep, sender, даты, min_chars, timeline по дням, topic_ids.",
+            "description": "КОГДА: точный поиск слов до #1 в Telegram (queries до 5, deep, sender, даты, timeline, topic_ids).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -499,7 +499,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_video",
-            "description": "КОГДА: посмотреть видео/кружок/GIF/YouTube (нативно по URL через Gemini + Muse Ember/STT для чата, сейфа, `/workspace`).",
+            "description": "КОГДА: посмотреть видео/кружок/GIF/YouTube (из чата, сейфа, /workspace или по URL).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -518,10 +518,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_analytics",
-            "description": (
-                "КОГДА: локальная статистика чата (топ авторов, полуночники/жаворонки, пики часов, пары), профиль участника "
-                "ИЛИ подсчёт terms. Кеш до 25k сообщ. (period='all' = локальный кеш, см. coverage)."
-            ),
+            "description": "КОГДА: статистика чата (топ авторов, пики, пары), профиль или подсчёт terms (кеш до 25k, см. coverage).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -540,17 +537,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "КОГДА: найти эпизод/тему ПО СМЫСЛУ без точных слов. Decision-1 читает до 6000 сообщ. из Telegram + давних кандидатов с соседями, отдаёт #msg_id. Неделя живого чата: limit 3000–6000.",
+            "description": "КОГДА: быстрый батчевый скан истории (весь чат или sender, до 6000). Есть несколько тем/пунктов — ВСЕГДА передавай их массивом criteria (до 8 за 1 скан), иначе найдётся лишь 1 тема. Глубже — before_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "criteria": {"type": "array", "items": {"type": "string"}, "description": "Отдельные пункты/категории (до 8) — каждый ищется независимо."},
                     "period": {"type": "string", "default": "recent"},
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
                     "sender": {"type": "string"},
                     "topic_ids": {"type": "array", "items": {"type": "string"}},
-                    "limit": {"type": "integer"},
+                    "before_id": {"type": "integer"},
+                    "limit": {"type": "integer", "default": 2000},
                 },
                 "required": ["query"],
             },
@@ -560,7 +559,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": "КОГДА: «что было за вчера/неделю / дайджест / что пропустил» — сжимает реальную историю (до 3000 сообщ., focus, topic_ids).",
+            "description": "КОГДА: «что было за вчера/неделю / дайджест» — сжимает реальную историю (до 3000 сообщ., focus, topic_ids).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -578,7 +577,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "КОГДА: быстрый семантический + FTS5 поиск по локальному архиву чата, памяти и сейфу (когда chat_search промахивается). Пусто ≠ не было: дальше chat_ant_search.",
+            "description": "КОГДА: локальный FTS5 + векторный поиск по чату, памяти и сейфу. Пусто ≠ не было: дальше chat_ant_search.",
             "parameters": {
                 "type": "object",
                 "properties": {

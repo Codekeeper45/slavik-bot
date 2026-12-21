@@ -122,6 +122,29 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             footer += f" Это самые ранние доступные сообщения чата! Чтобы читать дальше вперёд — передай after_id={rows[-1]['msg_id']}."
         elif not rev and len(rows) >= lim:
             footer += f" Чтобы полистать ещё глубже в прошлое — передай before_id={rows[0]['msg_id']}."
+        if snd_f and c.db is not None and getattr(c.db, "ro_conn", None) is not None:
+            try:
+                _uid_cnt = None
+                try:
+                    _uid_cnt, _, _ = await executor._resolve_user(snd_f)
+                except Exception:
+                    _uid_cnt = None
+                if _uid_cnt:
+                    _cur_a = await c.db.ro_conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND sender_id = ?",
+                        (int(c.chat_id), int(_uid_cnt)),
+                    )
+                    _arow = await _cur_a.fetchone()
+                    _tot_author = int(_arow["cnt"] or 0) if _arow else 0
+                    if _tot_author > 0:
+                        footer += f" У автора в архиве {_tot_author} сообщ., прочитано {uniq_n}."
+                        if _tot_author > uniq_n:
+                            footer += (
+                                " Для смыслового скана по всем репликам автора (сразу до 8 критериев) — "
+                                "chat_ant_search(sender=..., criteria=[...], limit=5000)."
+                            )
+            except Exception:
+                pass
         if len(rows) >= lim and (df or dt_ or per):
             est_total = await executor._estimate_period_size(per, df, dt_)
             if est_total > len(rows):

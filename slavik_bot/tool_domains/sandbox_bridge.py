@@ -148,8 +148,10 @@ class SandboxBridgeMixin:
             self._consume_rpc_budget("semantic", non_owner_max=2)
             return await self._do_chat_ant_search(
                 str(args.get("query") or ""),
-                int(args.get("limit") or 600),
+                int(args.get("limit") or 2000),
                 period=str(args.get("period") or "recent").strip(),
+                criteria=(args.get("criteria") if isinstance(args.get("criteria"), list) else None),
+                before_id=int(args.get("before_id") or 0),
                 date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""),
                 sender=str(args.get("sender") or ""),

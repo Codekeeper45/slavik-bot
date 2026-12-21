@@ -566,16 +566,21 @@ async def search_lore_hybrid(
             fts_ids = list(dict.fromkeys(rid for _, rid in fts_scored))[:10]
 
     # 3. Lane C: Neural 768d semantic cosine (`gemini-embedding-2` from `vec_index`, strictly scoped SQL!)
+    # Skip remote embed when OpenCode Go is in 429 cooldown or lexical/FTS already produced >=3 hits (saves 1-2.9s pre-turn stall).
     neural_ids: list[int] = []
+    _llm_ref = getattr(vec_mem, "llm", None) if vec_mem is not None else None
+    _go_cooled = bool(hasattr(_llm_ref, "is_opencode_go_cooled") and _llm_ref.is_opencode_go_cooled())
     if (
         use_remote_embed
+        and not _go_cooled
+        and (len(lex_ids) + len(fts_ids)) < 3
         and vec_mem is not None
-        and getattr(getattr(vec_mem, "llm", None), "settings", None) is not None
-        and getattr(vec_mem.llm.settings, "opencode_go_api_key", "")
+        and getattr(_llm_ref, "settings", None) is not None
+        and getattr(_llm_ref.settings, "opencode_go_api_key", "")
         and getattr(db, "ro_conn", None) is not None
     ):
         try:
-            qv = await asyncio.wait_for(vec_mem._get_query_vector(q_focus[:240]), timeout=0.9)
+            qv = await asyncio.wait_for(vec_mem._get_query_vector(q_focus[:240]), timeout=0.55)
             if qv is not None:
                 ph = ",".join("?" for _ in scope_cids)
                 cur = await db.ro_conn.execute(

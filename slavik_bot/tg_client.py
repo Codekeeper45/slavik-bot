@@ -4249,7 +4249,7 @@ class SlavikUserbot:
             ),
         )
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, recent_art_gens, recent_react_rows, golden_replies, rel_brief = await asyncio.gather(
-            _timed_gather_branch("lore_community", _search_community_lore(), default=list),
+            _timed_gather_branch("lore_community", _search_community_lore(), default=list, timeout_sec=1.2),
             _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
             _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
             _timed_gather_branch("meme_hits", self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(), default=list),

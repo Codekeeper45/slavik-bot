@@ -179,10 +179,23 @@ LONG_READ_BASE_URL = EMBEDDINGS_BASE_URL
 LONG_READ_MODEL = "subq-savant-1.4-free"
 # Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
 _OPENCODE_429_UNTIL: float = 0.0
+_OPENCODE_MONTHLY_COOLDOWN_SEC: float = 21600.0  # 6h pause on monthly GoUsageLimitError (avoids retrying every 3m all month)
+
+
+def _opencode_cooldown_duration(body_text: str, default_sec: float = 180.0) -> float:
+    """Classify OpenCode Go 429 response into monthly quota pause vs transient rate-limit pause."""
+    low = str(body_text or "").lower()
+    if "gousagelimiterror" in low or ("usage limit reached" in low and "monthly" in low):
+        return _OPENCODE_MONTHLY_COOLDOWN_SEC
+    return float(default_sec)
 
 
 class DecisionProviderCooldownError(RuntimeError):
     """Raised when Decision-1 (SystemOne) is skipped/blocked by HTTP 429 cooldown (never meaningful silence)."""
+
+
+class DecisionSafetyRefusalError(RuntimeError):
+    """Raised when a Decision provider explicitly blocks input via safety/content policy (HTTP 400)."""
 
 _COMPLEX_REASONING_RE = re.compile(
     r"(?:докажи|формул|теорем|архитектур|оптимиз|код|скрипт|python|sql|график|диаграмм|таблиц|excel|pdf|docx|"
@@ -572,6 +585,21 @@ class LLMClient:
             return 0.0
         return rem
 
+    def is_opencode_go_cooled(self) -> bool:
+        return time.monotonic() < max(
+            _OPENCODE_429_UNTIL,
+            float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
+        )
+
+    def mark_opencode_go_429(self, body_text: str = "", *, default_sec: float = 180.0) -> float:
+        global _OPENCODE_429_UNTIL
+        dur = _opencode_cooldown_duration(body_text, default_sec=default_sec)
+        until = time.monotonic() + dur
+        if until > _OPENCODE_429_UNTIL:
+            _OPENCODE_429_UNTIL = until
+        self._opencode_429_until = max(float(getattr(self, "_opencode_429_until", 0.0) or 0.0), until)
+        return dur
+
     def _mark_model_cooldown(self, mdl_spec: str, status_code: int, body_text: str = "") -> None:
         key = self._cooldown_key(mdl_spec)
         if not key:
@@ -595,7 +623,12 @@ class LLMClient:
             or "auth_unavailable" in low
             or "rate_limit" in low
         ):
-            dur = 180.0
+            if "gousagelimiterror" in low or ("usage limit reached" in low and "monthly" in low):
+                dur = self.mark_opencode_go_429(body_text)
+                reason = "opencode_monthly_limit"
+            else:
+                dur = 180.0
+                reason = "quota_or_rate_limit"
             if key == TERRA and "usage_limit_reached" in low:
                 self._quota_checks = min(4, getattr(self, "_quota_checks", 0) + 1)
                 dur = min(900, 120 * 2 ** (self._quota_checks - 1))
@@ -605,7 +638,6 @@ class LLMClient:
                 waits = [int(x)-time.time() for x in resets] + [int(x) for x in delays]
                 if positive := [x for x in waits if x > 0]:
                     dur = min(positive)
-            reason = "quota_or_rate_limit"
         elif status_code in (502, 503, 504):
             dur = 120.0
             reason = "upstream_5xx"
@@ -788,8 +820,7 @@ class LLMClient:
             timeout=timeout,
         )
         if r.status_code == 429:
-            _OPENCODE_429_UNTIL = time.monotonic() + 600.0
-            self._opencode_429_until = _OPENCODE_429_UNTIL
+            self.mark_opencode_go_429(r.text, default_sec=600.0)
         r.raise_for_status()
         body = r.json()
         data = body.get("data") or []
@@ -915,23 +946,29 @@ class LLMClient:
         timeout: float = 25.0,
         allow_fallback: bool = True,
         allow_nsfw: bool = False,
+        excluded_models: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions.
         - When `allow_nsfw=True` (text state & OpenRouter key present): uses uncensored `scaledown/classify-1` FIRST,
-          falling back to OpenCode Go SystemOne on transport error/timeout.
+          falling back to OpenCode Go SystemOne (`gpt-6-luna-decision` before `gemini-decision-1`) on transport error/402.
         - Otherwise: uses fast OpenCode Go SystemOne (`gemini-decision-1`) FIRST, automatically falling back to
-          `scaledown/classify-1` on Google safety/censorship HTTP 400 or OpenCode Go HTTP 429 cooldown!
+          `gpt-6-luna-decision` and `scaledown/classify-1` on Google safety/censorship HTTP 400 or OpenCode Go HTTP 429!
         """
-        global _OPENCODE_429_UNTIL
-        can_scaledown = bool(self.settings.openrouter_api_key and isinstance(state, str))
+        excl = {str(x).strip().lower() for x in (excluded_models or set()) if x}
+        can_scaledown = bool(
+            self.settings.openrouter_api_key
+            and isinstance(state, str)
+            and "scaledown" not in excl
+            and "scaledown/classify-1" not in excl
+        )
         if can_scaledown and time.monotonic() < getattr(self, "_decisions_402_until", 0.0):
             if not self.settings.opencode_go_api_key or (not allow_fallback and (allow_nsfw or "classify-1" in str(model))):
                 raise DecisionProviderCooldownError("OpenRouter Decisions HTTP 402 cooldown")
             can_scaledown = False
-        opencode_avail = bool(self.settings.opencode_go_api_key)
-        opencode_cooled = time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0))
+        opencode_avail = bool(self.settings.opencode_go_api_key) and ("systemone_all" not in excl)
+        opencode_cooled = self.is_opencode_go_cooled()
         if not opencode_avail and not can_scaledown:
-            raise RuntimeError("OPENCODE_GO_API_KEY and OPENROUTER_API_KEY are not configured")
+            raise DecisionProviderCooldownError("Decision providers unavailable or excluded")
 
         t0_dec = time.monotonic()
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
@@ -970,14 +1007,23 @@ class LLMClient:
         if not opencode_avail or opencode_cooled:
             if opencode_cooled and not sd_tried:
                 raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
-            raise last_err or RuntimeError("Decision provider unavailable")
+            raise last_err or DecisionProviderCooldownError("Decision provider unavailable")
 
         if base_model == "classify-1":
             base_model = "gemini-decision-1"
-        candidates = [base_model]
-        if allow_fallback and base_model != "gpt-6-luna-decision":
-            candidates.append("gpt-6-luna-decision")
+        # In allow_nsfw chats (when ScaleDown is unavailable), try gpt-6-luna-decision BEFORE gemini-decision-1
+        # to avoid guaranteed Google Prohibited Use HTTP 400 rejections on spicy chat slices.
+        if allow_nsfw and allow_fallback and base_model == "gemini-decision-1":
+            raw_cands = ["gpt-6-luna-decision", "gemini-decision-1"]
+        else:
+            raw_cands = [base_model]
+            if allow_fallback and base_model != "gpt-6-luna-decision":
+                raw_cands.append("gpt-6-luna-decision")
+        candidates = [c for c in raw_cands if c.lower() not in excl]
+        if not candidates:
+            raise last_err or DecisionProviderCooldownError("All SystemOne decision candidates excluded")
         n_429 = 0
+        last_429_body = ""
         saw_censorship_400 = False
         for idx_c, cand in enumerate(candidates):
             rem_s = deadline_mono - time.monotonic()
@@ -1051,6 +1097,7 @@ class LLMClient:
                     )
                     if _is_safety_400:
                         saw_censorship_400 = True
+                        last_err = DecisionSafetyRefusalError(str(last_err))
                         # Google Gemini Decision-1 rejected content (censorship/safety) -> jump to uncensored ScaleDown!
                         if can_scaledown and not sd_tried and allow_fallback:
                             sd_tried = True
@@ -1074,15 +1121,19 @@ class LLMClient:
                                     log.warning("ScaleDown censorship fallback failed: %s", str(e_sd2)[:160])
                 if r.status_code == 429:
                     n_429 += 1
+                    last_429_body = r.text or ""
                     last_err = DecisionProviderCooldownError(str(last_err))
+                    # Monthly GoUsageLimitError applies to the whole OpenCode Go org — stop immediately & pause!
+                    if "gousagelimiterror" in last_429_body.lower() or ("usage limit reached" in last_429_body.lower() and "monthly" in last_429_body.lower()):
+                        self.mark_opencode_go_429(last_429_body)
+                        break
                     # Try fallback candidate before triggering global cooldown!
                     continue
             except Exception as e:
                 last_err = e
                 log.warning("SystemOne %s failed: %s", cand, e)
         if n_429 > 0 and n_429 >= len(candidates):
-            _OPENCODE_429_UNTIL = time.monotonic() + 180.0
-            self._opencode_429_until = _OPENCODE_429_UNTIL
+            self.mark_opencode_go_429(last_429_body, default_sec=180.0)
         # Fallback to ScaleDown Classify-1 ONLY on rate-limit 429 or explicit censorship 400 (never unrelated SFW bad-request 400!)
         if can_scaledown and not sd_tried and allow_fallback and (n_429 > 0 or saw_censorship_400):
             rem_sd3 = deadline_mono - time.monotonic()

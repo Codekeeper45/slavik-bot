@@ -71,6 +71,9 @@ class Settings:
     # Runtime defaults (editable live in Web Panel / SQLite settings)
     default_chat_model: str = "gpt-6.1-terra"
     default_aux_model: str = "opencode-go/deepseek-v4.1-flash"
+    default_scan_fallback_models: str = os.getenv(
+        "DEFAULT_SCAN_FALLBACK_MODELS", "gemini-3.5-flash-lite,gpt-6-luna,gemini-3.1-flash-lite"
+    )
     default_audio_model: str = "gemini-3.8-flash"
     default_video_model: str = os.getenv("DEFAULT_VIDEO_MODEL", "opencode-go/muse-ember-1.1")
     default_video_director_model: str = os.getenv("DEFAULT_VIDEO_DIRECTOR_MODEL", "gpt-6.2-sol")
