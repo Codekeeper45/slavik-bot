@@ -180,10 +180,13 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     for g, who in sel[offset:offset + max(1, min(200, limit))]:
         v = vids[g["video_id"]]
         item: dict[str, Any] = {"date": _date_h(str(v["upload_date"] or "")), "video": v["title"], "video_id": g["video_id"],
-                                "n": g["n"], "at": _clock(g["start"] or 0), "link": _link(g["video_id"], g["start"] or 0),
+                                "n": g["n"], "game_key": f"{g['video_id']}#{g['n']}",
+                                "at": _clock(g["start"] or 0), "end": _clock(g["end"]) if g["end"] else None,
+                                "link": _link(g["video_id"], g["start"] or 0),
                                 "cast": casts.get(g["game_id"], "")}
         if player or role:
             item["found"] = [{"player": x["player"], "role": x["role"], "link": _link(g["video_id"], (x["start"] or g["start"] or 0) - 2),
+                              **({"evidence_position": "after_game"} if g["end"] and (x["start"] or 0) > g["end"] else {}),
                               "quote": x["quote"], "basis": x["basis"], "sure": bool(x["sure"]), "won": x["won"],
                               **({"out": f"{x['out_how']}, {x['out_day']}-й круг"} if x["out_how"] else {})} for x in who]
             if any(not x["role"] or x["won"] is None or not x["sure"] for x in who):

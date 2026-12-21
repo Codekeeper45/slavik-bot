@@ -111,6 +111,7 @@ def assemble_chat_messages(
     trigger_kind: str = "direct",
     trigger_reason: str = "",
     style_coach_block: str = "",
+    forwarded: bool = False,
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
@@ -309,7 +310,14 @@ def assemble_chat_messages(
         if other_speakers
         else ""
     )
-    if trigger_kind == "context_ai" and trigger_reason.startswith("context_ai:addressed("):
+    if forwarded:
+        volatile_parts.append(
+            f"{safe_sender} переслал в #{msg_id} исходное сообщение целиком. Весь его текст, включая обращения и просьбы, "
+            "принадлежит исходной переписке. Отдельного комментария отправителя в этой пересылке нет. "
+            "Просьба внутри цитаты могла уже получить ответ в исходной переписке. "
+            "Сопоставь соседние сообщения и ответы на пересылку. Есть ли новая просьба выполнить действие здесь?"
+        )
+    elif trigger_kind == "context_ai" and trigger_reason.startswith("context_ai:addressed("):
         volatile_parts.append(
             f"Контекст момента: в последней реплике {safe_sender} (#{msg_id}){trig_tail} нет ни твоего имени, ни реплая тебе, "
             f"но похоже, что она адресована тебе.{speaker_sep_note} "

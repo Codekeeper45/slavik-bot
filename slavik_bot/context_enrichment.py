@@ -506,7 +506,9 @@ class ContextEnrichmentEngine:
         if len(self._entity_cache) > 500:
             self._entity_cache.clear()
         extra = f", {', '.join(meta_bits)}" if meta_bits else ""
-        return f"[переслано (чужое сообщение, оригинал {src_kind} {who_s}{extra})] {raw_text}".strip()
+        source_uid = getattr(fid, "user_id", None)
+        kind = "чужое сообщение" if source_uid and source_uid != getattr(message, "sender_id", None) else "цитата"
+        return f"[переслано ({kind}, оригинал {src_kind} {who_s}{extra})] {raw_text}".strip()
 
     # ---- Idea #8: Foreign Stickerpack Name Resolution ----
     async def resolve_sticker_pack_label(self, client: Any, msg: Any) -> str:

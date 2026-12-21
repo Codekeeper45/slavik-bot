@@ -542,6 +542,7 @@ class LLMClient:
         self.gemini_tts = GeminiTTSClient(settings.google_genai_api_keys, self._http, models=tts_models)
         self._stt_key_idx = 0
         self._audio_proxy_cooldown_until: float = 0.0
+        self._decisions_402_until = 0.0
         self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._usage_cb: Optional[Any] = None
@@ -861,6 +862,9 @@ class LLMClient:
             timeout=per_try + 0.5,
         )
         if r.status_code != 200:
+            if r.status_code == 402:
+                self._decisions_402_until = time.monotonic() + 900
+                raise RuntimeError("OpenRouter Decisions HTTP 402, повтор через 15 минут")
             raise RuntimeError(f"OpenRouter Decisions {model} HTTP {r.status_code}: {r.text[:240]}")
         data = r.json()
         if not isinstance(data, dict) or not isinstance(data.get("answers"), dict) or not data["answers"]:
@@ -920,6 +924,10 @@ class LLMClient:
         """
         global _OPENCODE_429_UNTIL
         can_scaledown = bool(self.settings.openrouter_api_key and isinstance(state, str))
+        if can_scaledown and time.monotonic() < getattr(self, "_decisions_402_until", 0.0):
+            if not self.settings.opencode_go_api_key or (not allow_fallback and (allow_nsfw or "classify-1" in str(model))):
+                raise DecisionProviderCooldownError("OpenRouter Decisions HTTP 402 cooldown")
+            can_scaledown = False
         opencode_avail = bool(self.settings.opencode_go_api_key)
         opencode_cooled = time.monotonic() < max(_OPENCODE_429_UNTIL, float(getattr(self, "_opencode_429_until", 0.0) or 0.0))
         if not opencode_avail and not can_scaledown:
@@ -964,6 +972,8 @@ class LLMClient:
                 raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
             raise last_err or RuntimeError("Decision provider unavailable")
 
+        if base_model == "classify-1":
+            base_model = "gemini-decision-1"
         candidates = [base_model]
         if allow_fallback and base_model != "gpt-6-luna-decision":
             candidates.append("gpt-6-luna-decision")

@@ -176,7 +176,7 @@ def _forward_label(m: Any, raw_text: str) -> str:
         fid = getattr(fwd, "from_id", None)
         cid = (getattr(fid, "channel_id", None) or getattr(fid, "user_id", None) or getattr(fid, "chat_id", None)) if fid else None
         src = f"источник #{cid}" if cid else "другого чата"
-    return f"[переслано (чужое сообщение, оригинал от {src.replace(chr(10), ' ')[:60]})] {raw_text}".strip()
+    return f"[переслано (цитата, оригинал от {src.replace(chr(10), ' ')[:60]})] {raw_text}".strip()
 
 
 async def local_span(db: Any, chat_id: int, *, since_ts: Optional[float] = None, until_ts: Optional[float] = None) -> dict[str, Any]:

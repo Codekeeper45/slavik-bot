@@ -766,11 +766,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": "КОГДА: прочитать полный текст 1–5 страниц/постов (первоисточник, доки, посты X/Instagram/TikTok с фото; обходит JS/Cloudflare).",
+            "description": "Полный текст 1–5 страниц/постов. Для карты картинок включи include_images.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "urls": {"type": "array", "items": {"type": "string"}},
+                    "include_images": {"type": "boolean"},
                     "extract_depth": {"type": "string", "enum": ["basic", "advanced"]},
                 },
                 "required": ["urls"],
@@ -848,7 +849,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "КОГДА: проверить 1–6 (urls=[...]) веб-картинок Vision до арта/отправки; compare_msg_id — сравнить рядом с фото #msg_id из чата.",
+            "description": "Vision для 1–6 URL. compare_msg_id сравнит до 5 с фото из чата.",
             "parameters": {
                 "type": "object",
                 "properties": {

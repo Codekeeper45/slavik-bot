@@ -4206,7 +4206,7 @@ class Database:
                     str(turn_id or "")[:40],
                     str(trigger_kind or "direct")[:32],
                     str(trigger_text or "")[:600],
-                    str(final_text or "")[:1200],
+                    str(final_text or "")[:4000],
                     json.dumps([int(x) for x in (sent_msg_ids or ())]),
                     json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:6000],
                     (float(decision_score) if decision_score is not None else None),
@@ -4226,7 +4226,7 @@ class Database:
                     json.dumps(list(flags or ()), ensure_ascii=False)[:600],
                     int(anomaly_score or 0),
                     json.dumps(efficiency or {}, ensure_ascii=False, default=str)[:1200],
-                    json.dumps(phases or {}, ensure_ascii=False, default=str)[:1200],
+                    json.dumps(phases or {}, ensure_ascii=False, default=str, separators=(",", ":")),
                 ),
             )
             await save_receipts(self.conn,chat_id,turn_id,sent_msg_ids,steps)

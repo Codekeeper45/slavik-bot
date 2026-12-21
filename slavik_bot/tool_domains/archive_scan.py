@@ -256,14 +256,19 @@ def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> 
     chunks = [(key, sorted_hs[i:i+40]) for key, hs in order
               for sorted_hs in [sorted(hs, key=lambda h: (rank(h), not h["fact"], h["t"]))]
               for i in range(0, len(hs), 40)]
+    cov_d = res.get("coverage") or {}
+    incomplete = bool(cov_d.get("not_read"))
+    in_progress = in_progress or incomplete
     eff_offset = 0 if in_progress else max(offset, 0)
     for (v, n), hs in chunks[eff_offset:]:
         g = next((x for x in res["games"].get(v, []) if x["n"] == n), None)
         item: dict[str, Any] = {
             "video": res["videos"][v]["title"], "video_id": v, "date": _date_h(res["videos"][v]["date"]),
-            **({"game": f"партия {n}: {g['cast']}", "game_key": f"{v}#{n}"} if g else {"game_key": f"{v}#0"}),
+            **({"game": f"партия {n}: {g['cast']}", "game_key": f"{v}#{n}",
+                "game_link": _link(v, g["start"]), "end": _clock(g["end"])} if g else {"game_key": f"{v}#0"}),
             "places": len(hs),
             "hits": [{"at": _clock(h["t"]), "link": _link(v, h["t"] - 2), "who": h["speaker"], "quote": h["quote"],
+                      **({"evidence_position": "after_game"} if g and h["t"] > g["end"] else {}),
                       "kind": h["kind"], "fact": h["fact"]} for h in hs]}
         size = len(json.dumps(item, ensure_ascii=False))
         if out and used + size > PAGE_CHARS:
@@ -272,9 +277,8 @@ def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> 
         used += size
     kinds = [h["kind"] for h in found]
     end = eff_offset + len(out)
-    cov_d = res.get("coverage") or {}
-    vids_total = int(cov_d.get("videos_total") or len(res.get("videos") or {}))
-    vids_read = int(cov_d.get("videos_read") or 0)
+    vids_total = int(cov_d.get("videos_asked", len(res.get("videos") or {})))
+    vids_read = int(cov_d.get("videos_read_whole") or 0)
     remaining_blocks = max(0, len(chunks) - end)
     game_keys = [f"{v}#{n}" for (v, n), _ in order]
     ans: dict[str, Any] = {
@@ -287,7 +291,7 @@ def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> 
             **{k: kinds.count(k) for k in _RANK},
             "groups": len(order),
             "videos": len({v for v, _ in groups}),
-            "game_keys": game_keys[:60],
+            "game_keys": game_keys,
         },
         "total_blocks": len(chunks),
         "remaining_blocks": remaining_blocks,
@@ -296,7 +300,9 @@ def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> 
         "results": out,
         "note": "kind — как место отвечает на вопрос, «против» — прямо отвечает «нет»; game — справка о партии. Спорное сверь через read",
     }
-    if in_progress:
+    if incomplete:
+        ans["pending_cursor_note"] = "Часть видео не прочитана. При повторном scan порядок может измениться, начни без offset."
+    elif in_progress:
         ans["pending_cursor_note"] = (
             "Скан ещё выполняется — список и порядок блоков предварительные, курсор offset не зафиксирован. "
             "Повтори scan с теми же query/queries без offset, чтобы дождаться стабильной полной пагинации."

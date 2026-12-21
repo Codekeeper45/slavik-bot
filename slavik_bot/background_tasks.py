@@ -221,17 +221,14 @@ _FORBIDDEN_WORKER_TOOLS = frozenset({
 
 TOOL_SCHEMA = schema(
     "background_task",
-    "Делегируй долгую/тяжёлую задачу в фон, чтобы НЕ замораживать чат: полный `scan`/глубокий разбор/мешап в `toster_archive`, "
-    "монтаж/перевод в `video_director`, создание/правку песни в `generate_music`, долгий `python_repl` (скрипты/графики/ffmpeg/файлы) "
-    "или многошаговый ресёрч. Вызови `start` с полным ТЗ в `task` (что сделать, какие #msg_id/аргументы важны и что прислать в итоге) — "
-    "и сразу коротко отпишись в чат, освободив ход; фоновый воркер выполнит всю задачу теми же инструментами и сам вернётся в чат "
-    "с готовым ответом и/или файлами. Быстрые 1–2-шаговые задачи делай сразу без фона. "
-    "`note` — передать новое уточнение/пожелание в уже работающую задачу `job_id` (запись в память НЕ меняет запущенный воркер!). "
-    "`status` — проверить активные/недавние задачи чата, `cancel` — отменить `job_id`.",
+    "Долгое поручение в фоне (полный scan в toster_archive, анализ, монтаж, арты, python_repl). "
+    "start: передай в task цель, #msg_id и ожидаемый результат. Воркер сам ответит в чат. "
+    "status: ход и ID. note: уточнение для job_id, для правки конкретного рисунка укажи art_job_id. cancel: отмена.",
     {
         "action": {"type": "string", "enum": ["start", "status", "note", "cancel"]},
         "task": {"type": "string", "maxLength": 2500},
         "note": {"type": "string", "maxLength": 1200},
+        "art_job_id": {"type": "string"},
         "focus": {"type": "string", "enum": ["auto", "archive", "video", "music", "sandbox", "research"]},
         "job_id": {"type": "string", "maxLength": 40},
     },
@@ -312,7 +309,7 @@ async def slavik_finalize_work_reply(
     raw = (work_result or "").strip()
     ws_files = list(workspace_files or [])
     br_arts = list(dict.fromkeys([a for a in [*(browser_artifacts or []), browser_screenshot] if str(a or "").strip()]))
-    if (not raw and not ws_files and not br_arts) or bot is None or getattr(bot, "llm", None) is None:
+    if (not raw and not ws_files and not br_arts and not failed_art_jobs and not pending_art_jobs) or bot is None or getattr(bot, "llm", None) is None:
         return raw
 
     from .memory import format_history_lines
@@ -472,8 +469,7 @@ async def slavik_finalize_work_reply(
             for pa in pend_arts[:8]
         ]
         media_inventory.append(
-            "ЗАПУЩЕНЫ И СЕЙЧАС РЕНДЕРЯТСЯ В ФОНЕ (они САМИ придут в чат по готовности через ~30–90с — "
-            "НИКОГДА не говори, что картинок нет или что они пропали! Если дополнительно писать нечего — верни `SILENT`):\n"
+            "Арты в работе, доставка пока не подтверждена. Если добавить нечего, можно вернуть SILENT.\n"
             + "\n".join(pa_lines)
         )
     if fail_arts:
@@ -504,6 +500,11 @@ async def slavik_finalize_work_reply(
         else ""
     )
     media_rule = ""
+    if pend_arts or fail_arts:
+        media_rule += (
+            "Статус каждого вложения выше получен после черновика. Сверь с ним выводы. "
+            "Сбой рендера сам по себе ничего не говорит о наличии исходников.\n"
+        )
     if ws_files or br_arts:
         media_rule += (
             "- Если в блоке вложений выше есть готовые картинки, GIF, видео, PDF, документы или артефакты для пользователя — "
@@ -518,7 +519,7 @@ async def slavik_finalize_work_reply(
     work_label = {
         "analysis_job": "долгий разбор истории чата",
         "browser_agent": "проверка сайта в браузере",
-        "background_task": "выполненная фоновая работа",
+        "background_task": "состояние поручения",
     }.get(work_kind, "выполненная работа")
 
     user_content = (
@@ -530,7 +531,7 @@ async def slavik_finalize_work_reply(
         + (f"Исходный запрос: {(trigger_text or '').strip()[:1200]}\n" if (trigger_text or "").strip() else "")
         + (f"Поручение: {task.strip()[:1200]}\n" if (task or "").strip() and task.strip() != (trigger_text or "").strip() else "")
         + (f"\n### ВЛОЖЕНИЯ И МЕДИА ПО ИТОГАМ РАБОТЫ\n" + "\n\n".join(media_inventory) + "\n" if media_inventory else "")
-        + (f"\n### ГОТОВЫЙ РЕЗУЛЬТАТ ВЫПОЛНЕННОЙ РАБОТЫ (ФАКТЫ)\n{raw[:36000]}\n\n" if raw else "\n")
+        + (f"\n### ЧЕРНОВИК ИСПОЛНИТЕЛЯ\n{raw[:36000]}\n\n" if raw else "\n")
         + "### ЗАДАЧА ЗАВЕРШАЮЩЕГО ХОДА\n"
         + "- Ты — Славик, и именно ТЫ сейчас возвращаешься в чат с готовым результатом.\n"
         + "- Оформи финальный ответ живо, естественно и в своём стиле (можешь тонко обыграть, что творилось в чате, пока ты собирал).\n"
@@ -638,12 +639,12 @@ async def slavik_finalize_work_reply(
                 })
     except Exception as exc:
         log.warning("slavik_finalize_work_reply fallback (%s chat=%s): %s", work_kind, chat_id, exc)
-        return raw
+        return "" if pend_arts else raw
     finally:
         if executor is not None and getattr(getattr(executor, "ctx", None), "turn_album", None) is not None:
             try:
                 await executor.ctx.turn_album.seal()
-                sent_media_now = True
+                # Sealing only closes the batch. Delivery is confirmed by receipts.
             except Exception as ae:
                 log.debug("finalize_work album seal failed: %s", ae)
         if delivery_state is not None:
@@ -655,14 +656,14 @@ async def slavik_finalize_work_reply(
 
     any_media_sent = bool(already_sent_media or sent_media_now)
     if not out_text:
-        return "" if any_media_sent else raw
+        return "" if any_media_sent or pend_arts else raw
     if re.fullmatch(r"\W*SILENT\W*", out_text, re.I):
-        return "" if any_media_sent else raw
+        return ""
     if hasattr(bot, "_clean_final_text"):
         out_text = bot._clean_final_text(out_text, trigger_text=trigger_text or task)
     out_text = out_text.strip()
     if not out_text:
-        return "" if any_media_sent else raw
+        return "" if any_media_sent or pend_arts else raw
     return out_text
 
 
@@ -712,6 +713,14 @@ def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = 
     return base + rules
 
 
+def _art_state(art: Any) -> str:
+    if getattr(art, "delivered", False):
+        return "sent"
+    if art.status in ("interrupted", "error", "failed", "cancelled", "done"):
+        return "failed"
+    return "pending"
+
+
 @dataclass
 class BackgroundTaskJob:
     job_id: str
@@ -725,7 +734,7 @@ class BackgroundTaskJob:
     task: str
     focus: str = "auto"
     origin_turn_id: str = ""
-    status: str = "running"  # running | delivering | done | timeout | error | cancelled
+    status: str = "running"  # running | delivering | waiting_art | done | timeout | error | cancelled
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     steps_used: int = 0
@@ -738,7 +747,30 @@ class BackgroundTaskJob:
     version: int = 1
     notes: list[dict[str, Any]] = field(default_factory=list)
     child_art_job_ids: list[str] = field(default_factory=list)
+    art_delivery: dict[str, str] = field(default_factory=dict)
     _asyncio_task: Optional[asyncio.Task] = field(default=None, repr=False)
+
+    def update_art(self, art: Any) -> None:
+        self.art_delivery[art.job_id] = _art_state(art)
+        for mid in getattr(art, "receipt_ids", ()):
+            if mid not in self.sent_msg_ids:
+                self.sent_msg_ids.append(mid)
+        if self.status == "waiting_art":
+            self.finish_delivery()
+
+    def finish_delivery(self) -> None:
+        if not self.child_art_job_ids:
+            self.status = "done"
+            return
+        states = [self.art_delivery.get(cid, "unknown") for cid in self.child_art_job_ids]
+        self.delivered = all(state == "sent" for state in states)
+        self.status = "waiting_art" if "pending" in states else ("done" if self.delivered else "error")
+        if self.status != "waiting_art":
+            self.finished_at = time.time()
+        if self.status == "error":
+            self.error = "Без подтверждения доставки: " + ", ".join(
+                cid for cid in self.child_art_job_ids if self.art_delivery.get(cid) != "sent"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         age = int(max(0.0, (self.finished_at or time.time()) - self.created_at))
@@ -756,7 +788,9 @@ class BackgroundTaskJob:
             "delivered": self.delivered,
             "unread_notes": unread,
             "notes_count": len(self.notes),
-            "child_art_job_ids": list(self.child_art_job_ids[-6:]),
+            "child_art_job_ids": list(self.child_art_job_ids),
+            "art_delivery": dict(self.art_delivery),
+            "sent_msg_ids": list(self.sent_msg_ids),
             "error": self.error[:180],
         }
 
@@ -774,7 +808,7 @@ class BackgroundTaskManager:
         dead = [
             jid
             for jid, j in self._jobs.items()
-            if j.status not in ("running", "delivering") and (now - (j.finished_at or j.created_at)) > 3600.0
+            if j.status not in ("running", "delivering", "waiting_art") and (now - (j.finished_at or j.created_at)) > 3600.0
         ]
         for jid in dead:
             j = self._jobs.pop(jid, None)
@@ -798,7 +832,7 @@ class BackgroundTaskManager:
             j = self._jobs.get(jid)
             if not j:
                 continue
-            if j.status in ("running", "delivering") or (now - (j.finished_at or j.created_at)) <= include_recent_sec:
+            if j.status in ("running", "delivering", "waiting_art") or (now - (j.finished_at or j.created_at)) <= include_recent_sec:
                 out.append(j.to_dict())
             if len(out) >= 8:
                 break
@@ -813,13 +847,15 @@ class BackgroundTaskManager:
             j = self._jobs.get(jid)
             if not j:
                 continue
-            is_active = j.status in ("running", "delivering")
+            is_active = j.status in ("running", "delivering", "waiting_art")
             if not is_active and (now - (j.finished_at or j.created_at)) > recent_done_sec:
                 continue
             age = int(max(0.0, (j.finished_at or now) - j.created_at))
             cur = f", сейчас: {j.current_tool}" if (is_active and j.current_tool) else ""
             err = f", ошибка: {j.error[:80]}" if j.error else ""
             n_info = f", v{j.version} (правок: {len(j.notes)})" if j.notes else ""
+            if j.child_art_job_ids:
+                n_info += ", арты " + ", ".join(f"{cid}={j.art_delivery.get(cid, '?')}" for cid in j.child_art_job_ids)
             lines.append(
                 f"- {j.job_id} [{j.status}, {age}с, шагов {j.steps_used}{cur}{n_info}{err}] "
                 f"от {j.sender_name}: «{j.task[:140]}»"
@@ -838,16 +874,19 @@ class BackgroundTaskManager:
         actor_name: str = "",
         is_owner: bool = False,
         art: Any = None,
+        art_job_id: str = "",
     ) -> dict[str, Any]:
         """Deliver a mid-flight clarification/preference to a running background task (and strictly its own child ArtJobs)."""
-        clean_note = re.sub(r"\s+", " ", str(note_text or "")).strip()[:1200]
+        clean_note = re.sub(r"\s+", " ", str(note_text or "")).strip()
+        if len(clean_note) > 1200:
+            return {"ok": False, "error": "Лимит уточнения 1200 символов."}
         if not clean_note:
             return {"ok": False, "error": "Укажи текст уточнения в поле `note`."}
         jid = (job_id or "").strip()
         active_in_chat = [
             j
             for jid_i in reversed(self._chat_jobs.get(int(chat_id), []))
-            if (j := self._jobs.get(jid_i)) and j.status in ("running", "delivering")
+            if (j := self._jobs.get(jid_i)) and j.status == "running"
         ]
         job: Optional[BackgroundTaskJob] = None
         if jid:
@@ -864,13 +903,17 @@ class BackgroundTaskManager:
             }
         if job is None:
             return {"ok": False, "error": f"Активная фоновая задача `{jid or '?'}` в этом чате не найдена."}
-        if job.status not in ("running", "delivering"):
-            return {"ok": False, "job_id": job.job_id, "status": job.status, "error": "Задача уже завершена — поправку внести нельзя."}
+        if job.status != "running":
+            return {"ok": False, "job_id": job.job_id, "status": job.status, "error": "Воркер больше не принимает уточнения."}
         is_author = bool(actor_id and int(actor_id) == int(job.sender_id))
+        if art_job_id and art_job_id not in job.child_art_job_ids:
+            return {"ok": False, "error": "Арт не принадлежит этой задаче.", "children": job.child_art_job_ids}
+        target = art_job_id or (job.child_art_job_ids[0] if len(job.child_art_job_ids) == 1 else "")
         job.version += 1
         entry = {
             "version": job.version,
             "text": clean_note,
+            "art_job_id": target,
             "author_id": int(actor_id or 0),
             "author_name": str(actor_name or "участник")[:64],
             "is_author": is_author,
@@ -880,22 +923,15 @@ class BackgroundTaskManager:
         }
         job.notes.append(entry)
 
-        # Forward to ALREADY-spawned child ArtJobs strictly by explicit target_job_id (never touch unrelated jobs!),
-        # and ONLY when the note comes from the job's author or owner (non-author suggestions go to the worker LLM first).
-        art_forwarded: list[dict[str, Any]] = []
-        if (is_author or is_owner) and art is not None and hasattr(art, "attach_clarification_to_active_job") and job.child_art_job_ids:
-            for c_art_id in list(job.child_art_job_ids):
-                try:
-                    am = art.attach_clarification_to_active_job(
-                        int(chat_id),
-                        clean_note,
-                        user_id=int(actor_id or 0),
-                        target_job_id=str(c_art_id),
-                    )
-                    if am:
-                        art_forwarded.append(am)
-                except Exception:
-                    pass
+        art_forwarded = []
+        if target and (is_author or is_owner) and hasattr(art, "attach_clarification_to_active_job"):
+            am = art.attach_clarification_to_active_job(
+                job.chat_id, clean_note, user_id=int(actor_id or 0), target_job_id=target
+            )
+            if am:
+                art_forwarded.append(am)
+                entry["forwarded"] = True
+
         flight.record(
             "bg_task.note",
             dict(
@@ -915,6 +951,7 @@ class BackgroundTaskManager:
             "status": job.status,
             "is_author_or_owner": bool(is_author or is_owner),
             "queued_for_worker": True,
+            "child_art_job_ids": list(job.child_art_job_ids),
             "forwarded_to_child_art_jobs": art_forwarded,
             "note": (
                 f"Уточнение v{job.version} передано в активную задачу `{job.job_id}` — воркер увидит его перед следующим шагом."
@@ -1256,6 +1293,10 @@ class BackgroundTaskManager:
                     if n.get("is_author")
                     else ("владелец" if n.get("is_owner") else f"другой участник — НЕ автор исходного заказа {job.sender_name}")
                 )
+                if n.get("art_job_id"):
+                    role_tag += f", арт {n['art_job_id']}"
+                if n.get("forwarded"):
+                    role_tag += ", правка уже передана рендеру"
                 nlines.append(f"- [v{n['version']} | {n['author_name']} ({role_tag})]: {n['text']}")
             return (
                 "### НОВЫЕ УТОЧНЕНИЯ ПО ХОДУ РАБОТЫ (ОБЯЗАТЕЛЬНО УЧТИ ДО СЛЕДУЮЩЕГО ДЕЙСТВИЯ!)\n"
@@ -1264,9 +1305,12 @@ class BackgroundTaskManager:
                 "Если от другого участника — оцени, совместимо ли оно с просьбой автора заказа (чужой заказ без согласия автора не ломай)."
             )
 
-        for step in range(MAX_BG_STEPS + 1):
+        # One extra, final read of a clarification arriving during the last inference.
+        for step in range(MAX_BG_STEPS + 2):
             if job.status == "cancelled":
                 return
+            if step > MAX_BG_STEPS:
+                job.status = "delivering"
             elapsed = time.monotonic() - t0
             if step > 0 and elapsed >= MAX_BG_WALL_SEC:
                 timed_out = True
@@ -1310,26 +1354,10 @@ class BackgroundTaskManager:
 
             content = str(res.get("content") or "").strip()
             tcalls = res.get("tool_calls") or []
-            # If a fresh clarification arrived while the worker LLM was thinking and BEFORE a mutating art/delivery call,
-            # feed the clarification first so we never launch a stale generate_art (#6482)!
-            _mutating_art_planned = any(
-                str((tc.get("function") or {}).get("name") or "") in ("generate_art", "generate_sticker_set", "generate_music", "video_director")
-                for tc in tcalls
-            )
-            if _mutating_art_planned and any(not n.get("read") for n in job.notes) and step < MAX_BG_STEPS - 1:
-                late_note = _drain_unread_notes()
-                if late_note:
-                    messages.append({
-                        "role": "user",
-                        "content": late_note + "\n(Пришло прямо перед запуском генерации — учти перед вызовом инструмента!)",
-                    })
-                    continue
+            if any(not n["read"] for n in job.notes):
+                # Replan before starting any batch. Only the next pass consumes the notes.
+                continue
             if not tcalls:
-                late_note_end = _drain_unread_notes()
-                if late_note_end and step < MAX_BG_STEPS - 1:
-                    messages.append({"role": "assistant", "content": content})
-                    messages.append({"role": "user", "content": late_note_end})
-                    continue
                 final_text = content
                 break
 
@@ -1409,7 +1437,13 @@ class BackgroundTaskManager:
                         results[idx] = await _exec_one(batch[0], use_sem=False)
                     idx = j
                 else:
-                    results[idx] = await _exec_one(prepared[idx], use_sem=False)
+                    if any(not n["read"] for n in job.notes):
+                        results[idx] = "Действие не запускалось. Поступило уточнение."
+                    else:
+                        results[idx] = await _exec_one(prepared[idx], use_sem=False)
+                        for aid in bg_ctx.spawned_art_job_ids:
+                            if aid not in job.child_art_job_ids:
+                                job.child_art_job_ids.append(aid)
                     idx += 1
 
             for item, out_str in zip(prepared, results):
@@ -1424,15 +1458,12 @@ class BackgroundTaskManager:
                     "name": item["fn"],
                     "content": out_str,
                 })
-            # Sync newly spawned child ArtJob IDs onto BackgroundTaskJob so `note` & finalizer see exact children
-            for aid in list(getattr(bg_ctx, "spawned_art_job_ids", None) or ()):
-                if aid and aid not in job.child_art_job_ids:
-                    job.child_art_job_ids.append(aid)
 
         job.current_tool = ""
         if job.status == "cancelled":
             return
 
+        job.status = "delivering"
         # Seal any album queued during background execution
         if bg_ctx.turn_album is not None:
             try:
@@ -1441,7 +1472,6 @@ class BackgroundTaskManager:
                 log.debug("bg_task %s album seal failed: %s", job.job_id, exc)
 
         unsent_ws = _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))
-        job.status = "delivering"
         await self._deliver_result(
             bg_ctx,
             job,
@@ -1451,7 +1481,9 @@ class BackgroundTaskManager:
             workspace_files=unsent_ws,
         )
         if job.status != "cancelled":
-            job.status = "timeout" if timed_out and not job.delivered else "done"
+            job.finish_delivery()
+            if timed_out and not job.delivered and job.status == "done":
+                job.status = "timeout"
         job.finished_at = time.time()
 
     async def _deliver_result(
@@ -1478,12 +1510,18 @@ class BackgroundTaskManager:
         sent_arts: list[dict[str, Any]] = []
         failed_arts: list[dict[str, Any]] = []
         art_mgr = getattr(bg_ctx, "art", None)
-        if art_mgr is not None and job.child_art_job_ids:
-            art_by_id = {str(getattr(aj, "job_id", "")): aj for aj in (getattr(art_mgr, "jobs", None) or ())}
+        if job.child_art_job_ids:
+            art_by_id = {aj.job_id: aj for aj in (getattr(art_mgr, "jobs", None) or ())
+                         if getattr(aj, "chat_id", job.chat_id) == job.chat_id}
             for cid in job.child_art_job_ids:
                 aj = art_by_id.get(str(cid))
                 if aj is None:
+                    job.art_delivery[cid] = "unknown"
+                    failed_arts.append({"job_id": cid, "error": "статус недоступен"})
                     continue
+                job.update_art(aj)
+                if job.art_delivery[cid] == "pending":
+                    aj.delivery_callback = job.update_art
                 st = str(getattr(aj, "status", "") or "").lower()
                 info = {
                     "job_id": str(aj.job_id),
@@ -1492,9 +1530,9 @@ class BackgroundTaskManager:
                     "error": str(getattr(aj, "error", "") or "")[:180],
                     "delivered": bool(getattr(aj, "delivered", False)),
                 }
-                if info["delivered"] or st == "done":
+                if job.art_delivery[cid] == "sent":
                     sent_arts.append(info)
-                elif st in ("error", "failed", "cancelled"):
+                elif job.art_delivery[cid] == "failed":
                     failed_arts.append(info)
                 else:
                     running_arts.append(info)
@@ -1513,7 +1551,7 @@ class BackgroundTaskManager:
         # Skip finishing turn ONLY when worker already delivered everything (or delegated to still-rendering art jobs with no extra text/files)
         if not txt and (already_sent_something or running_arts) and not ws_files and not failed_arts:
             job.delivered = bool(already_sent_something)
-            job.sent_msg_ids = list(bg_ctx.sent_msg_ids_in_turn)
+            job.sent_msg_ids = list(dict.fromkeys(job.sent_msg_ids + list(bg_ctx.sent_msg_ids_in_turn)))
             return
 
         if not txt and not ws_files and not running_arts and not failed_arts:
@@ -1551,6 +1589,8 @@ class BackgroundTaskManager:
                 if re.fullmatch(r"\W*SILENT\W*", txt, re.I):
                     txt = ""
             except Exception as exc:
+                if running_arts:
+                    txt = ""
                 log.debug("bg_task %s finalize_completed_work fallback: %s", job.job_id, exc)
 
         extra_sent_ids = list(delivery_state.get("sent_msg_ids") or [])
@@ -1558,12 +1598,12 @@ class BackgroundTaskManager:
         if not txt:
             if already_sent_something or media_delivered_now:
                 job.delivered = True
-                job.sent_msg_ids = list(dict.fromkeys(list(bg_ctx.sent_msg_ids_in_turn) + extra_sent_ids))
+                job.sent_msg_ids = list(dict.fromkeys(job.sent_msg_ids + list(bg_ctx.sent_msg_ids_in_turn) + extra_sent_ids))
             return
 
         job.summary = txt[:500]
         if bg_ctx.sender is None or bg_ctx.client is None:
-            job.delivered = True
+            job.delivered = already_sent_something or media_delivered_now
             return
 
         try:
@@ -1604,7 +1644,7 @@ class BackgroundTaskManager:
                         )
                     except Exception as exc:
                         log.debug("bg_task %s save_bot_message failed: %s", job.job_id, exc)
-        job.sent_msg_ids = list(dict.fromkeys(list(bg_ctx.sent_msg_ids_in_turn) + extra_sent_ids + sent_ids))
+        job.sent_msg_ids = list(dict.fromkeys(job.sent_msg_ids + list(bg_ctx.sent_msg_ids_in_turn) + extra_sent_ids + sent_ids))
         job.delivered = bool(sent_ids or already_sent_something or media_delivered_now)
         flight.record(
             "bg_task.result",
@@ -1668,6 +1708,7 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
             actor_name=ctx.sender_name,
             is_owner=ctx.is_owner,
             art=getattr(ctx, "art", None),
+            art_job_id=str(args.get("art_job_id") or "").strip(),
         )
         return json.dumps(res, ensure_ascii=False)
 

@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import flight
+from .burst_sender import extract_text_with_entity_urls
 from .telemetry import current_turn_id, telemetry_scope
 from .turn_context import resolve, schema, topic_of
 
@@ -422,7 +423,7 @@ async def collect(bot, job, spec):
                 name,
                 getattr(sender, "username", "") or "",
                 m.reply_to_msg_id,
-                m.raw_text or "",
+                extract_text_with_entity_urls(m),
                 type(m.media).__name__ if m.media else "",
                 (cached or {}).get("media_desc") or "",
                 int(uid == bot.me.id or bool(getattr(sender, "bot", False))),

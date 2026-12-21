@@ -457,6 +457,8 @@ class ArtJob:
     # "muse" when the person's GPT Image limit was spent and Muse Image 2 draws this picture (quotas.QuotaDecision.engine)
     engine: str = ""
     origin_turn_id: str = ""
+    delivery_callback: Any = field(default=None, repr=False)
+    receipt_ids: list[int] = field(default_factory=list)
     qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
 
     def to_dict(self) -> dict[str, Any]:
@@ -578,7 +580,7 @@ class ArtPipeline:
         return root / "art_originals"
 
     def _save_art_original_sync(self, chat_id: int, msg_id: int, raw: bytes, mime: str) -> None:
-        if not raw or int(msg_id or 0) <= 0:
+        if not raw or len(raw) > self._art_orig_cache_max_bytes or int(msg_id or 0) <= 0:
             return
         ext = "png" if "png" in (mime or "").lower() else ("webp" if "webp" in (mime or "").lower() else "jpg")
         cdir = self._art_orig_cache_dir()
@@ -1865,7 +1867,7 @@ class ArtPipeline:
             "чужой, пропущенный или случайно склонированный соседний персонаж, битый/нечитаемый текст или опечатка в облаке, крупные артефактные пятна/стрелки, или при правке изменение НЕ применено.\n"
             "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
             "Ответь СТРОГО JSON: "
-            '{"transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
+            '{"visible_text_count": число видимых надписей, "transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
             '"neighbor_preserved": true/false, '
             '"ok": true/false, "severity": "none|minor|critical", "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
             '"unverified_resemblance": ["чьё сходство нельзя установить"], '
@@ -1876,15 +1878,11 @@ class ArtPipeline:
             {"type": "text", "text": "РЕЗУЛЬТАТ:"},
             await asyncio.to_thread(_vision_part, img_bytes, mime, 1536, 90),
         ]
-        # Attach 2 overlapping magnified crops on tall/comic/text-heavy images so tiny Cyrillic letters are crisp in the same QA call
-        _has_text_focus = bool(
-            re.search(r"комикс|перевод|облач|пузыр|реплик|надпис|текст|typography|bubble|speech|comic|translate|caption", f"{raw_request} {prompt}", re.I)
-        )
-        if _has_text_focus or edit_mode:
-            zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
-            for z_lbl, z_raw, z_mime in zoom_crops:
-                content.append({"type": "text", "text": z_lbl})
-                content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1280, 90))
+        # Geometry alone decides whether the result needs magnified detail.
+        zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
+        for z_lbl, z_raw, z_mime in zoom_crops:
+            content.append({"type": "text", "text": z_lbl})
+            content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1280, 90))
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:1100]}"})
@@ -1937,8 +1935,18 @@ class ArtPipeline:
                     else:
                         return True, "qa_skipped"
                 else:
-                    ok = bool(raw_ok)
-                if edit_mode and j.get("neighbor_preserved") is False:
+                    return True, "qa_skipped"
+                transcript = j.get("transcribed_text")
+                complete = isinstance(transcript, list) and all(
+                    isinstance(line, str) and line.strip() for line in transcript
+                )
+                if "visible_text_count" in j:
+                    count = j["visible_text_count"]
+                    complete = complete and type(count) is int and count == len(transcript)
+                if edit_mode:
+                    complete = complete and isinstance(j.get("neighbor_preserved"), bool)
+                neighbor_changed = edit_mode and j.get("neighbor_preserved") is False
+                if neighbor_changed:
                     ok = False
                 sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
                 problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
@@ -1947,6 +1955,8 @@ class ArtPipeline:
                 for up in unv_p:
                     if up not in unv_res:
                         unv_res.append(up)
+                if neighbor_changed and not problems:
+                    problems.append("При правке изменился соседний персонаж или объект.")
                 if missing_p:
                     ok = False
                     sev = "critical"
@@ -1959,6 +1969,11 @@ class ArtPipeline:
                 fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
                 if missing_p and "missing" not in fix.lower():
                     fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
+                if ok and not complete:
+                    # A partial response cannot confirm a pass. Keep explicit negative evidence.
+                    if problems or unv_note:
+                        return False, "; ".join(filter(None, [*problems, unv_note]))[:900]
+                    return True, "qa_skipped"
                 if ok and not problems and not unv_note:
                     return True, ""
                 if ok:
@@ -1968,7 +1983,7 @@ class ArtPipeline:
                     return True, "; ".join(notes)[:600]
                 if unv_note:
                     problems.append(unv_note)
-                findings = "; ".join(problems)[:900]
+                findings = "; ".join(problems)[:900] or "Проверка отметила несоответствие без пояснения."
                 return False, (f"{findings} || FIX: {fix}" if findings and fix else (findings or fix))[:1400]
         except Exception as e:
             log.warning("Visual QA skipped: %s", e)
@@ -2021,7 +2036,7 @@ class ArtPipeline:
           pass executed automatically right after the first render finishes (`queued_late_edit=True`), so
           clarifications are NEVER accepted and silently lost!
         """
-        clar = re.sub(r"\s+", " ", str(clarification or "")).strip()[:280]
+        clar = re.sub(r"\s+", " ", str(clarification or "")).strip()[:1200]
         if not clar:
             return None
         now = time.time()
@@ -2196,6 +2211,9 @@ class ArtPipeline:
             try:
                 return await run(**params)
             finally:
+                if job.delivery_callback is not None:
+                    callback, job.delivery_callback = job.delivery_callback, None
+                    callback(job)
                 record("art."+job.status,job=job.job_id,ok=job.delivered)
                 emit_event("art_job_finished",data=dict(job_id=job.job_id),ok=job.delivered)
 
@@ -2619,7 +2637,7 @@ class ArtPipeline:
 
             if job.pending_clarifications:
                 _pre_clars = list(job.pending_clarifications)
-                prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars[-4:])
+                prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars)
                 job.applied_clarifications_count = len(_pre_clars)
             job.stage_generation_started = True
             flight.record("art.plan", dict(plan=plan, refs=ref_entries, labels=ref_labels, gen_labels=gen_ref_labels, prompt=prompt,
@@ -2641,7 +2659,7 @@ class ArtPipeline:
                 _late_clars = list(job.pending_clarifications[job.applied_clarifications_count:])
                 job.applied_clarifications_count = len(job.pending_clarifications)
                 job.status = "clarification_edit"
-                _late_text = " | ".join(_late_clars[-4:])
+                _late_text = " | ".join(_late_clars)
                 job.raw_request = f"{job.raw_request}\nПозднее уточнение: {_late_text}"
                 prompt = f"{prompt}\n\nLATE USER CLARIFICATIONS (must be present): {_late_text}"
                 scene_prompt = f"{scene_prompt}\nLate clarification applied: {_late_text}"
@@ -2659,6 +2677,7 @@ class ArtPipeline:
                         transparent_bg=bool(as_sticker),
                     )
                     job.late_edit_applied = True
+                    job.qa_status = "skipped"
                     job.qa_verdict = "Изменено после проверки, новая версия не проверена"
                     await art_evidence.variant(job, img_bytes, "clarified")
                 except Exception as le_err:
@@ -2702,7 +2721,7 @@ class ArtPipeline:
                 else:
                     job.qa_status = "failed"
                     job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
-                if not ok and hint:
+                if hint and hint != "qa_skipped":
                     from .art_review import ask_slavik_about_art
 
                     ref_thumbs: list[tuple[str, dict[str, Any]]] = []
@@ -2756,20 +2775,28 @@ class ArtPipeline:
                                 repair_mode=("in_place" if use_in_place else "redraw"),
                                 verified=None if hint2 == "qa_skipped" else ok2)
                             if ok2 and hint2 != "qa_skipped":
-                                job.qa_verdict = f"ПЕРЕДЕЛАНО, теперь OK (было: {hint[:200]})"
+                                job.qa_status = "passed_with_notes" if hint2 else "passed"
+                                job.qa_verdict = f"ПЕРЕДЕЛАНО, замечания: {hint2[:240]}" if hint2 else "ПЕРЕДЕЛАНО, теперь OK"
+                                if hint2:
+                                    call = await _slavik_decides(hint2, redone=True)
                             else:
+                                job.qa_status = "skipped" if hint2 == "qa_skipped" else "failed"
                                 remaining = hint2 if hint2 and hint2 != "qa_skipped" else "повторная проверка недоступна"
                                 job.qa_verdict = f"ПЕРЕДЕЛАНО, осталось: {remaining[:300]}"
                                 call = await _slavik_decides(remaining, redone=True,
                                     original=await asyncio.to_thread(_vision_part, *original))
                                 if getattr(call, "original", False):
                                     img_bytes, mime = original
+                                    job.qa_status = "passed_with_notes" if ok else "failed"
                                     job.qa_verdict = f"Выбран первый вариант. Замечания: {hint[:300]}"
                         job.status = "running"
                     slavik_words = call.say
 
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
-            await _drain_late_clarifications()
+            if len(job.pending_clarifications) > job.applied_clarifications_count:
+                await _drain_late_clarifications()
+                if job.qa_status == "skipped":
+                    slavik_words = ""
             job.status = "delivering"
             caption = job.ask.get("exact_caption")
             if caption:
@@ -2863,6 +2890,7 @@ class ArtPipeline:
             if not sent_id:
                 raise RuntimeError("Telegram не вернул ID отправленного арта")
             job.delivered = True
+            job.receipt_ids = [int(sent_id)]
             # v32.0: Save native-format raw bytes in bounded local cache so follow-up edits avoid Telegram JPEG compression drift!
             if not as_sticker:
                 try:
@@ -3533,6 +3561,7 @@ class ArtPipeline:
                 if sid:
                     job.delivered = True
                     sent_ids.append(int(sid))
+                    job.receipt_ids = list(sent_ids)
 
             allow_links = bool(chat.get("allow_tg_links", 1))
             if pack_url and pack_added > 0 and input_docs:

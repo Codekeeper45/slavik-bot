@@ -9,7 +9,7 @@ import re
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
@@ -723,7 +723,9 @@ def extract_text_with_entity_urls(message: Any, raw_text: Optional[str] = None) 
         url = str(getattr(ent, "url", "") or "").strip()
         if not url or not re.match(r"^(?:https?://|tg://)", url, re.IGNORECASE):
             continue
-        off = int(getattr(ent, "offset", -1) or -1)
+        off = getattr(ent, "offset", None)
+        if not isinstance(off, int):
+            continue
         length = int(getattr(ent, "length", 0) or 0)
         if off >= 0 and length > 0:
             spans.append((off, off + length, url))
@@ -1283,7 +1285,7 @@ class AntiBanSender:
             self._virtual_dm_inbox[int(chat_id)].append({
                 "msg_id": mid_v,
                 "ts": time.time(),
-                "text": f"[file:{action}] {strip_html_tags(caption or '')}".strip(),
+                "text": f"[file:{action}] {strip_html_keep_links(caption or '')}".strip(),
                 "reply_to": reply_to,
                 "thread_id": int(thread_id or 0),
             })
@@ -1313,7 +1315,7 @@ class AntiBanSender:
                     "kind": "voice" if voice_note else action,
                     "msg_id": int(mid),
                     "filename": str(getattr(file_obj, "name", "") or ""),
-                    "text": strip_html_tags(caption or "")[:950],
+                    "text": strip_html_keep_links(caption or "")[:950],
                     "thread_id": int(thread_id or 0),
                     "reply_to": eff_rt,
                 })
@@ -1325,7 +1327,7 @@ class AntiBanSender:
                     "kind": "voice" if voice_note else action,
                     "reply_to": eff_rt,
                     "thread_id": int(thread_id or 0),
-                    "caption": strip_html_tags(caption or "")[:120],
+                    "caption": strip_html_keep_links(caption or "")[:120],
                 },
             )
             return mid

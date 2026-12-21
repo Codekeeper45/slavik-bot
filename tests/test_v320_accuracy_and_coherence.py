@@ -94,7 +94,7 @@ def test_v320_strip_html_keep_links_and_utf16_entity_urls():
 def test_v320_archive_scan_provisional_vs_stable_pagination():
     res = {
         "task": "победы Гемини",
-        "coverage": {"videos_total": 10, "videos_read": 4},
+        "coverage": {"videos_asked": 10, "videos_read_whole": 4},
         "videos": {
             "v1": {"title": "Video 1", "date": "2026-01-01"},
             "v2": {"title": "Video 2", "date": "2026-01-02"},
@@ -116,7 +116,7 @@ def test_v320_archive_scan_provisional_vs_stable_pagination():
     assert prov["remaining_videos"] == 6
     assert len(prov["results"]) == 2  # offset forced to 0 while provisional
 
-    res_done = dict(res, coverage={"videos_total": 10, "videos_read": 10})
+    res_done = dict(res, coverage={"videos_asked": 10, "videos_read_whole": 10})
     final = ascan.page(res_done, offset=0, in_progress=False)
     assert final["provisional"] is False
     assert final["pagination_stable"] is True
@@ -206,6 +206,8 @@ async def test_v320_web_inspect_image_compare_msg_id_and_memo():
         async def _fetch_and_verify_web_image(self, url: str, *, context_hint: str = ""):
             nonlocal fetch_count
             fetch_count += 1
+            if url.endswith("missing.png"):
+                raise RuntimeError("404")
             return raw_cand, "image/png", "png", {"safe": True, "model": "test", "score": 0.01}
 
     d = _DummyWS()
@@ -215,6 +217,11 @@ async def test_v320_web_inspect_image_compare_msg_id_and_memo():
     assert fetch_count == 1
     assert vision_mock.await_count == 1
     assert "[TARGET #41769]" in vision_mock.await_args.kwargs["prompt"]
+    out = await d._do_batch_web_inspect_images(
+        ["https://example.com/missing.png", "https://example.com/p2.png"], compare_msg_id=41769
+    )
+    assert "[1] https://example.com/p2.png" in out
+    assert "[1]..[1]" in vision_mock.await_args.kwargs["prompt"]
 
 
 def test_v320_budgets_strictly_respected():
@@ -272,14 +279,12 @@ def test_v320_background_task_note_author_and_child_art_targeting():
 
 
 async def test_v320_background_finalizer_4state_pending_arts_not_marked_sent():
-    captured_kw: dict = {}
-
-    class _DummyBot:
-        async def finalize_completed_work(self, **kwargs):
-            captured_kw.update(kwargs)
-            return "SILENT"
-
-    mgr = bt.BackgroundTaskManager(bot=_DummyBot())
+    from slavik_bot.tg_client import SlavikUserbot
+    llm = SimpleNamespace(chat_complete=AsyncMock(return_value={"content": "SILENT"}))
+    bot = SlavikUserbot.__new__(SlavikUserbot)
+    bot.llm, bot.settings, bot.db = llm, SimpleNamespace(), None
+    bot._is_write_blocked = lambda _: False
+    mgr = bt.BackgroundTaskManager(bot=bot)
     job = bt.BackgroundTaskJob(
         job_id="bg2",
         chat_id=-100,
@@ -313,8 +318,10 @@ async def test_v320_background_finalizer_4state_pending_arts_not_marked_sent():
         verified_msg_ids=set(),
     )
     await mgr._deliver_result(bg_ctx, job, "Запустил перевод всех трёх страниц")
-    assert captured_kw["already_sent_media"] is False
-    assert len(captured_kw["pending_art_jobs"]) == 3
+    model_input = llm.chat_complete.await_args.args[0][-1]["content"]
+    assert all(f"арт #a{i}" in model_input for i in range(1,4))
+    assert "УЖЕ ОТПРАВЛЕНО В ЧАТ (НЕ ДУБЛИРУЙ!)" not in model_input
+    assert not job.summary
     assert job.delivered is False  # arts are still rendering, not falsely marked delivered!
 
 
@@ -390,7 +397,7 @@ async def test_v320_visual_qa_missing_ok_is_skipped_and_neighbor_false_fails():
 async def test_v320_forward_provenance_clearly_marks_foreign_original():
     eng = ContextEnrichmentEngine(db=None, llm=None, settings=SimpleNamespace())
     msg = SimpleNamespace(
-        fwd_from=SimpleNamespace(from_name="Иван", from_id=None, post_author="", date=None, channel_post=0),
+        fwd_from=SimpleNamespace(from_name="Иван", from_id=SimpleNamespace(user_id=432), post_author="", date=None, channel_post=0),
         views=0,
     )
     out = await eng.format_forwarded_text_rich(None, msg, "Нарисуй кота")

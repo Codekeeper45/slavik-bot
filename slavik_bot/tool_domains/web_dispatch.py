@@ -400,6 +400,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         data = await executor._do_web_extract(
             args.get("urls") or [],
             extract_depth=str(args.get("extract_depth") or "basic"),
+            include_images=bool(args.get("include_images")),
         )
         if data.get("error"):
             set_call_ok(False)

@@ -11,7 +11,7 @@ from ..media_utils import album_photo_bytes, download_best_visual
 _ORIG_FREE_WEB_SEARCH = free_web_search
 _DIRECT_IMG_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|avif|bmp)(?:$|[?#])", re.IGNORECASE)
 _NOISY_HTML_IMG_RE = re.compile(
-    r"(?:favicon|apple-touch-icon|1x1|pixel\.gif|spacer\.gif|blank\.gif|sprite|doubleclick|googlesyndication|/ads/|badge\.svg|\.svg(?:$|[?#]))",
+    r"(?:favicon|apple-touch-icon|1x1|pixel\.gif|spacer\.gif|blank\.gif|doubleclick|googlesyndication|/ads/|badge\.svg|\.svg(?:$|[?#]))",
     re.IGNORECASE,
 )
 
@@ -62,7 +62,10 @@ def extract_html_page_images(
             t = tag.lower()
             amap = {k.lower(): (v or "").strip() for k, v in attrs}
             if t == "a":
-                self._a_href_stack.append(amap.get("href", ""))
+                href = amap.get("href", "")
+                self._a_href_stack.append(href)
+                if _DIRECT_IMG_EXT_RE.search(href):
+                    self.items.append(dict(raw_url=href, detected_via="a", alt="", title=amap.get("title", ""), w=0, h=0))
             elif t == "picture":
                 self._in_picture = True
                 self._pic_sources = []
@@ -82,14 +85,16 @@ def extract_html_page_images(
                     or amap.get("data-original")
                     or amap.get("data-lazy-src")
                     or amap.get("data-src")
-                    or amap.get("src")
                     or (self._pic_sources[-1] if self._pic_sources else "")
+                    or amap.get("src")
                 )
                 if not raw_u:
                     return
                 w = int(m.group(1)) if (m := re.match(r"^(\d+)", amap.get("width", ""))) else 0
                 h = int(m.group(1)) if (m := re.match(r"^(\d+)", amap.get("height", ""))) else 0
                 phref = self._a_href_stack[-1] if self._a_href_stack else ""
+                if phref and self.items and self.items[-1].get("detected_via") == "a" and self.items[-1]["raw_url"] == phref:
+                    self.items.pop()
                 self.items.append({
                     "raw_url": raw_u,
                     "alt": amap.get("alt", "")[:220],
@@ -130,7 +135,7 @@ def extract_html_page_images(
         if _NOISY_HTML_IMG_RE.search(abs_u):
             continue
         # Skip tiny icons when explicit dimensions are tiny
-        if (it["w"] and it["w"] < 48) or (it["h"] and it["h"] < 48):
+        if cand_raw == it["raw_url"] and ((it["w"] and it["w"] < 48) or (it["h"] and it["h"] < 48)):
             continue
         alt_t = " | ".join(x for x in (it["alt"], it["title"]) if x and x != it["detected_via"])[:260]
         bad_i, _ = (
@@ -147,7 +152,7 @@ def extract_html_page_images(
             "detected_via": it["detected_via"],
             "index": len(out) + 1,
         }
-        if it["w"] and it["h"]:
+        if cand_raw == it["raw_url"] and it["w"] and it["h"]:
             row["width"] = it["w"]
             row["height"] = it["h"]
         out.append(row)
@@ -441,6 +446,7 @@ class WebSuiteMixin:
                 "title": item.get("title", ""),
                 "url": u_item,
                 "source_tier": _classify_source_tier(u_item),
+                **({"content_kind": item["content_kind"]} if item.get("content_kind") else {}),
                 "published_date": item.get("published_date", ""),
                 "score": round(float(item.get("score") or 0.0), 4),
                 "snippet": (item.get("content") or "")[:WEB_SEARCH_SNIPPET_CHARS],
@@ -944,10 +950,14 @@ class WebSuiteMixin:
                 manifest.append(f"[TARGET] Исходник из чата #{cmp_mid}")
             else:
                 manifest.append(f"[TARGET] ⚠️ Не удалось загрузить картинку из чата #{cmp_mid} — сравниваю только кандидатов")
-        for idx, u, raw, st in fetched:
-            manifest.append(f"[{idx}] {u} — {st}")
-            if raw:
-                labeled.append((f"[{idx}] URL #{idx}", raw))
+        number = 0
+        for _, u, raw, st in fetched:
+            if not raw:
+                manifest.append(f"[пропуск] {u} — {st}")
+                continue
+            number += 1
+            manifest.append(f"[{number}] {u} — {st}")
+            labeled.append((f"[{number}] URL #{number}", raw))
         if not any(lbl.startswith("[") and not lbl.startswith("[TARGET") for lbl, _ in labeled):
             return "Ни одна из веб-картинок не прошла загрузку/фильтр безопасности:\n" + "\n".join(manifest)
         sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
@@ -1672,7 +1682,11 @@ class WebSuiteMixin:
                         if pimgs:
                             pg["images"] = [pi["url"] for pi in pimgs]
                             ilines = [f"{pi['index']}. {pi['url']}" + (f" | {pi['alt']}" if pi.get("alt") else "") for pi in pimgs]
-                            pg["content"] = (str(pg.get("content") or "") + "\n\nИЗОБРАЖЕНИЯ СО СТРАНИЦЫ:\n" + "\n".join(ilines))[:WEB_EXTRACT_MAX_CHARS]
+                            tail = ("\n\nИЗОБРАЖЕНИЯ СО СТРАНИЦЫ:\n" + "\n".join(ilines))[:WEB_EXTRACT_MAX_CHARS // 2]
+                            body = str(pg.get("content") or "")
+                            room = WEB_EXTRACT_MAX_CHARS - len(tail)
+                            pg["truncated"] = pg.get("truncated") or len(body) > room
+                            pg["content"] = body[:room] + tail
                 except Exception:
                     pass
         return {"pages": pages, "failed": failed_fb}

@@ -2355,7 +2355,7 @@ class SlavikUserbot:
                     who = "Славику (мне)" if is_me else (
                         " ".join(x for x in (getattr(snd, "first_name", ""), getattr(snd, "last_name", "")) if x).strip() or "участнику"
                     )
-                    body = (rep.raw_text or "").replace("\n", " ").strip()
+                    body = extract_text_with_entity_urls(rep).replace("\n", " ").strip()
             except Exception:
                 pass
         if not who:
@@ -3252,7 +3252,7 @@ class SlavikUserbot:
             else:
                 src_label = "другого чата"
         src_label = src_label.replace("\n", " ")[:60]
-        return f"[переслано (чужое сообщение, оригинал от {src_label})] {raw_text}".strip()
+        return f"[переслано (цитата, оригинал от {src_label})] {raw_text}".strip()
 
     async def _handle_incoming(self, event) -> None:
         if not self.me:
@@ -3814,7 +3814,7 @@ class SlavikUserbot:
                         *(self._describe_incoming_media(ev_a.message, chat) for ev_a in media_evs),
                         return_exceptions=True,
                     )
-                    total_album_media = len(media_evs)
+                    total_album_media = len(album_events)
                     for album_pos, (ev_a, d_res) in enumerate(zip(media_evs, descs_list), 1):
                         if isinstance(d_res, BaseException):
                             continue
@@ -3895,6 +3895,7 @@ class SlavikUserbot:
                     decision_log_id=decision_log_id,
                     trigger_reason=trigger_reason,
                     repeat_note=repeat_note,
+                    forwarded=bool(getattr(event.message, "fwd_from", None)),
                 )
         finally:
             cur_inf = self._user_inflight.get(ukey)
@@ -4004,6 +4005,7 @@ class SlavikUserbot:
         decision_log_id: Optional[int] = None,
         trigger_reason: str = "",
         repeat_note: str = "",
+        forwarded: bool = False,
     ) -> None:
         from . import flight
         from .telemetry import current_scope
@@ -4224,17 +4226,14 @@ class SlavikUserbot:
             finally:
                 gather_branch_ms[bname] = int((time.monotonic() - bt0) * 1000)
 
-        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, active_game, raw_traces, recent_art_gens, recent_music_tracks, recent_react_rows, enrichment_bundle, golden_replies, rel_brief = await asyncio.gather(
-            _timed_gather_branch("lore_community", _search_community_lore(), default=list),
-            _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
-            _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
-            _timed_gather_branch("meme_hits", self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(), default=list),
-            _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list),
+        # Keep Terra-only reads off the coach's critical path. Cached pins/edits are
+        # shared inputs, so join enrichment just before building the coach context.
+        _terra_inputs = asyncio.gather(
             _timed_gather_branch("active_game", (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)), default=None),
             _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list),
-            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
             _timed_gather_branch("recent_music", self.db.list_recent_music_tracks(chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(), default=list),
-            _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
+        )
+        _enrichment = asyncio.create_task(
             _timed_gather_branch(
                 "enrichment",
                 self.enrichment.fetch_turn_enrichment(
@@ -4248,6 +4247,15 @@ class SlavikUserbot:
                 default=dict,
                 timeout_sec=3.0,
             ),
+        )
+        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, recent_art_gens, recent_react_rows, golden_replies, rel_brief = await asyncio.gather(
+            _timed_gather_branch("lore_community", _search_community_lore(), default=list),
+            _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
+            _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
+            _timed_gather_branch("meme_hits", self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(), default=list),
+            _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list),
+            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=3) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
+            _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
             _timed_gather_branch("golden_replies", self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(), default=list),
             _timed_gather_branch(
                 "rel_brief",
@@ -4258,24 +4266,6 @@ class SlavikUserbot:
             ),
         )
         _pre_marks.append(("gather", time.monotonic()))
-        gather_slow_branches = {k: v for k, v in gather_branch_ms.items() if v >= 5000}
-        gather_unavailable = {k: v for k, v in gather_branch_status.items() if v != "ok"}
-        if gather_slow_branches or gather_unavailable:
-            emit_event(
-                "gather_profile",
-                chat_id=chat_id,
-                user_id=sender_id,
-                msg_id=msg_id,
-                turn_id=turn_id,
-                ms=max(gather_branch_ms.values(), default=0),
-                ok=not bool(gather_unavailable),
-                echo_info=False,
-                data={
-                    "branch_ms": gather_branch_ms,
-                    "slow_branches": gather_slow_branches,
-                    "unavailable": gather_unavailable,
-                },
-            )
         if recent_art_gens and hasattr(self.db, "attach_art_originals"):
             try:
                 await self.db.attach_art_originals(chat_id, recent_art_gens)
@@ -4329,11 +4319,6 @@ class SlavikUserbot:
             dl = await self.living.get_or_generate_daily_life()
             dl_hint = self.living.format_daily_life_hint(dl)
 
-        active_art_jobs = self.art.get_active_jobs(chat_id)
-        recent_actions = [
-            tr for tr in raw_traces
-            if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
-        ][:5]
         live_tail_ids = {int(m.get("msg_id") or 0) for m in recent if m.get("msg_id")}
         visible_bot_lines = sum(1 for m in recent if m.get("is_bot"))
         recent_bot_turns: list[dict[str, Any]] = []
@@ -4349,36 +4334,6 @@ class SlavikUserbot:
         if not str(trigger_reason or "").startswith("shadow_bench:"):
             if hasattr(self, "_pending_sleep_chats"):
                 self._pending_sleep_chats.add(int(chat_id))
-        # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
-        forum_topics: list[dict[str, Any]] = []
-        if not is_dm and int(chat_id) < -1000000000000 and self.client is not None:
-            try:
-                _cached_ft = ToolExecutor._topics_cache.get(int(chat_id))
-                if _cached_ft is not None and (time.monotonic() - _cached_ft[0]) < 300.0:
-                    forum_topics = list(_cached_ft[1])
-                else:
-                    from telethon.tl.functions.messages import GetForumTopicsRequest
-                    ent_f = await self.client.get_entity(chat_id)
-                    if getattr(ent_f, "forum", False) or thread_id > 0:
-                        ft_res = await self.client(
-                            GetForumTopicsRequest(peer=chat_id, offset_date=None, offset_id=0, offset_topic=0, limit=40)
-                        )
-                        forum_topics = [
-                            {
-                                "topic_id": int(t.id),
-                                "title": str(getattr(t, "title", "") or "")[:64],
-                                "top_message": int(getattr(t, "top_message", 0) or 0),
-                                "closed": bool(getattr(t, "closed", False)),
-                                "pinned": bool(getattr(t, "pinned", False)),
-                            }
-                            for t in (getattr(ft_res, "topics", None) or [])
-                            if int(getattr(t, "id", 0) or 0) > 0 and str(getattr(t, "title", "") or "").strip()
-                        ]
-                        ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), list(forum_topics))
-                    else:
-                        ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), [])
-            except Exception:
-                forum_topics = []
         # Cache-optimized split: static system prompt uses ONLY account-wide stickers (KV-stable across chats!)
         account_stickers = [s for s in stickers if int(s.get("chat_scope") or 0) == 0]
         from .memory_sources import origins
@@ -4398,13 +4353,6 @@ class SlavikUserbot:
                 except Exception:
                     sbx_status = ""
         _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
-        _search_nb_blk = ""
-        try:
-            from .search_notebook import format_search_notebook_block, list_recent_findings
-            _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=5)
-            _search_nb_blk = format_search_notebook_block(_recent_finds, max_chars=900)
-        except Exception:
-            _search_nb_blk = ""
         if _is_slavik_persona:
             from .memory_engine.evolution import search_self_entries
             matches = await search_self_entries(self.db, chat_id, trigger_text)
@@ -4452,49 +4400,6 @@ class SlavikUserbot:
             if _sent_media_facts:
                 recent_media_note = "Недавно здесь уже кидал: " + "; ".join(_sent_media_facts)
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
-        dyn_ctx = build_dynamic_context_block(
-            chat=chat,
-            owner_id=self.settings.owner_id,
-            owner_username=self.settings.owner_username,
-            sender_id=sender_id,
-            sender_name=sender_name,
-            sender_username=sender_username,
-            summary_row=summary_row,
-            matched_lore=lore_hits,
-            self_lore=(self_lore_hits if _is_slavik_persona else None),
-            include_self_core=False,
-            vault_items=vault_items,
-            daily_life_hint=dl_hint,
-            active_game=active_game,
-            meme_hits=meme_hits,
-            active_art_jobs=active_art_jobs,
-            recent_actions=recent_actions,
-            forum_topics=forum_topics,
-            current_thread_id=thread_id,
-            sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
-            recent_bot_turns=recent_bot_turns,
-            sandbox_status=sbx_status,
-            self_profile=self_prof,
-            recent_art_generations=recent_art_gens,
-            recent_music_tracks=recent_music_tracks,
-            recent_reactions=recent_react_rows,
-            matched_stickers=matched_stickers,
-            matched_gifs=matched_gifs,
-            sticker_packs_summary=sticker_packs_summary,
-            recent_media_note=recent_media_note,
-            enrichment_bundle=enrichment_bundle,
-            reply_to_msg_id=reply_to_id,
-            active_game_dm_brief=(
-                self.games.format_dm_context_summary(active_game, sender_id)
-                if (is_dm and active_game and hasattr(self.games, "format_dm_context_summary"))
-                else ""
-            ),
-            search_notebook_block=_search_nb_blk,
-            visible_msg_ids={int(m.get("msg_id") or 0) for m in (recent or ()) if m.get("msg_id")},
-            active_model=str(model or ""),
-        )
-        _pre_marks.append(("context", time.monotonic()))
-
         reply_block = ""
         if reply_to_id:
             tgt = tgt_for_recall or await self.db.get_message_by_id(chat_id, int(reply_to_id))
@@ -4647,7 +4552,9 @@ class SlavikUserbot:
         style_coach_block = ""
         style_coach_echo = ""
         _sc_bg_task: Optional[asyncio.Task] = None
-        _sc_event_emitted = False
+        _sc_delivery_stage = ""
+        _sc_generated = False
+        _sc_overlap_ms = 0
         _sc_ctx_chars = 0
         _sc_started_t0 = 0.0
         _pre_marks.append(("reply_visual_series", time.monotonic()))
@@ -4677,9 +4584,10 @@ class SlavikUserbot:
             )
 
         assoc_res = None
+        dyn_ctx = ""  # associations and source provenance appended after the base context
+        _sc_mode = DEFAULT_STYLE_COACH_MODE
         _pre_marks.append(("coach_settings", time.monotonic()))
         pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
-        pre_steps_ms = {name: int((t - _pre_marks[i - 1][1]) * 1000) for i, (name, t) in enumerate(_pre_marks) if i}
         try:
             # Stage 1 (fast local ~10-25ms): System 1 recall + unconscious associations run FIRST
             # so StyleCoach receives full recalled memories, episodes, open loops, stickers & memes!
@@ -4687,31 +4595,10 @@ class SlavikUserbot:
                 s1_res = await _run_s1_recall()
                 if s1_res is not None:
                     stable_world_block = s1_res.stable_world_block or ""
-                    if s1_res.rendered_dynamic_block:
-                        from .context_threads import dedup_dynamic_blocks
-                        _dedup_s1 = dedup_dynamic_blocks(dyn_ctx, s1_res.rendered_dynamic_block)
-                        if _dedup_s1:
-                            dyn_ctx = dyn_ctx + "\n\n" + _dedup_s1
             except asyncio.CancelledError:
                 raise
             except Exception as _s1_e:
                 log.debug("Memory3 System 1 recall skipped: %s", _s1_e)
-            # v31: Practical Solution Cards (verified non-obvious workarounds + outdated warnings)
-            _sol_block = ""
-            try:
-                if hasattr(self.db, "search_solution_cards"):
-                    from .solution_kb import format_solution_cards_block
-                    _sol_q = f"{trigger_text or ''} {' '.join(tail_hist_lines[-3:])}"
-                    _sol_hits = await self.db.search_solution_cards(_sol_q, chat_id=chat_id, limit=3, include_outdated=True)
-                    _sol_block = format_solution_cards_block(_sol_hits, max_chars=950)
-                    if _sol_block:
-                        dyn_ctx = (
-                            dyn_ctx
-                            + "\n\n### ОБЩАЯ БАЗА ЗНАНИЙ И РАБОЧИХ РЕЦЕПТОВ (используй как свои знания; НИКОГДА не пересказывай чужие переписки и не упоминай другие чаты или участников)\n"
-                            + _sol_block
-                        )
-            except Exception as _sol_e:
-                log.debug("Solution cards lookup skipped: %s", _sol_e)
             # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
             if _is_slavik_persona:
                 stable_world_block = (
@@ -4786,6 +4673,7 @@ class SlavikUserbot:
                 )
                 if origin_note:
                     dyn_ctx += "\n\nИсточники воспоминаний\n" + origin_note
+            enrichment_bundle = await _enrichment
             if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
                     _cap_bits: list[str] = []
@@ -4868,70 +4756,172 @@ class SlavikUserbot:
                             timeout=15.0,
                         )
                     )
-                    _sc_out: Any = None
-                    try:
-                        _sc_out = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=8.0)
-                    except asyncio.TimeoutError:
-                        # v32.0: Do NOT cancel GLM if step-1 wait budget expires — keep it alive for late-join on tool turns!
-                        _sc_out = None
-                    if isinstance(_sc_out, dict):
-                        style_coach_res = _sc_out
-                        _sc_event_emitted = True
-                        if getattr(self, "_historical_shadow", False):
-                            self._historical_voice.update(director_ok=bool(_sc_out.get("ok")))
-                        _sc_delivery_stage = "step1_skip" if _sc_out.get("skipped") else ("step1" if (_sc_out.get("ok") and _sc_out.get("hint")) else "failed_step1")
-                        if style_coach_res.get("ok") and style_coach_res.get("hint"):
-                            _sc_hint_txt = str(style_coach_res["hint"])
-                            _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                            style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
-                            style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
-                        emit_event(
-                            "style_coach",
-                            chat_id=chat_id,
-                            user_id=sender_id,
-                            msg_id=msg_id,
-                            turn_id=turn_id,
-                            ms=int(style_coach_res.get("latency_ms") or 0),
-                            ok=bool(style_coach_res.get("ok")),
-                            echo_info=False,
-                            data={
-                                "model": style_coach_res.get("model") or "",
-                                "intensity": style_coach_res.get("intensity") or "",
-                                "error": style_coach_res.get("error") or "",
-                                "error_kind": style_coach_res.get("error_kind") or ("skip_coach" if style_coach_res.get("skipped") else ("ok" if style_coach_res.get("ok") else "error")),
-                                "skipped": bool(style_coach_res.get("skipped")),
-                                "delivery_stage": _sc_delivery_stage,
-                                "context_chars": _sc_ctx_chars,
-                                "profile": "peak8",
-                                "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
-                            },
-                        )
-                except asyncio.CancelledError:
-                    if _sc_bg_task is not None and not _sc_bg_task.done():
-                        _sc_bg_task.cancel()
-                    raise
-                except Exception as _sc_e:
-                    log.warning("StyleCoach pre-turn error: %s", _sc_e)
-                    _sc_event_emitted = True
-                    emit_event(
-                        "style_coach",
-                        chat_id=chat_id,
-                        user_id=sender_id,
-                        msg_id=msg_id,
-                        turn_id=turn_id,
-                        ms=0,
-                        ok=False,
-                        echo_info=False,
-                        data={
-                            "error": f"{type(_sc_e).__name__}: {str(_sc_e)[:140]}",
-                            "error_kind": "error",
-                            "delivery_stage": "failed_step1",
-                        },
-                    )
-        except asyncio.CancelledError:
-            raise
+                except Exception as exc:
+                    log.warning("StyleCoach pre-turn error: %s", exc)
+                    style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
         except Exception as m3_e:
             log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
+
+        # These inputs are used by Terra alone. Preserve the original order of
+        # dynamic blocks, including recall deduplication against the base context.
+        _memory_tail = dyn_ctx
+        try:
+            active_game, raw_traces, recent_music_tracks = await _terra_inputs
+            enrichment_bundle = await _enrichment
+            gather_slow_branches = {k: v for k, v in gather_branch_ms.items() if v >= 5000}
+            gather_unavailable = {k: v for k, v in gather_branch_status.items() if v != "ok"}
+            if gather_slow_branches or gather_unavailable:
+                emit_event(
+                    "gather_profile",
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    msg_id=msg_id,
+                    turn_id=turn_id,
+                    ms=max(gather_branch_ms.values(), default=0),
+                    ok=not bool(gather_unavailable),
+                    echo_info=False,
+                    data={
+                        "branch_ms": gather_branch_ms,
+                        "slow_branches": gather_slow_branches,
+                        "unavailable": gather_unavailable,
+                    },
+                )
+            active_art_jobs = self.art.get_active_jobs(chat_id)
+            recent_actions = [
+                tr for tr in raw_traces
+                if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
+            ][:5]
+            async def _load_topics():
+                # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
+                forum_topics: list[dict[str, Any]] = []
+                if not is_dm and int(chat_id) < -1000000000000 and self.client is not None:
+                    try:
+                        _cached_ft = ToolExecutor._topics_cache.get(int(chat_id))
+                        if _cached_ft is not None and (time.monotonic() - _cached_ft[0]) < 300.0:
+                            forum_topics = list(_cached_ft[1])
+                        else:
+                            from telethon.tl.functions.messages import GetForumTopicsRequest
+                            ent_f = await self.client.get_entity(chat_id)
+                            if getattr(ent_f, "forum", False) or thread_id > 0:
+                                ft_res = await self.client(
+                                    GetForumTopicsRequest(peer=chat_id, offset_date=None, offset_id=0, offset_topic=0, limit=40)
+                                )
+                                forum_topics = [
+                                    {
+                                        "topic_id": int(t.id),
+                                        "title": str(getattr(t, "title", "") or "")[:64],
+                                        "top_message": int(getattr(t, "top_message", 0) or 0),
+                                        "closed": bool(getattr(t, "closed", False)),
+                                        "pinned": bool(getattr(t, "pinned", False)),
+                                    }
+                                    for t in (getattr(ft_res, "topics", None) or [])
+                                    if int(getattr(t, "id", 0) or 0) > 0 and str(getattr(t, "title", "") or "").strip()
+                                ]
+                                ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), list(forum_topics))
+                            else:
+                                ToolExecutor._topics_cache[int(chat_id)] = (time.monotonic(), [])
+                    except Exception:
+                        forum_topics = []
+                return forum_topics
+
+            try:
+                forum_topics = await asyncio.wait_for(_load_topics(), 3.0)
+            except asyncio.TimeoutError:
+                forum_topics = []
+                gather_unavailable["forum_topics"] = "timeout"
+            _search_nb_blk = ""
+            try:
+                from .search_notebook import format_search_notebook_block, list_recent_findings
+                _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=5)
+                _search_nb_blk = format_search_notebook_block(_recent_finds, max_chars=900)
+            except Exception:
+                _search_nb_blk = ""
+            dyn_ctx = build_dynamic_context_block(
+                chat=chat,
+                owner_id=self.settings.owner_id,
+                owner_username=self.settings.owner_username,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                sender_username=sender_username,
+                summary_row=summary_row,
+                matched_lore=lore_hits,
+                self_lore=(self_lore_hits if _is_slavik_persona else None),
+                include_self_core=False,
+                vault_items=vault_items,
+                daily_life_hint=dl_hint,
+                active_game=active_game,
+                meme_hits=meme_hits,
+                active_art_jobs=active_art_jobs,
+                recent_actions=recent_actions,
+                forum_topics=forum_topics,
+                current_thread_id=thread_id,
+                sender_quota_hint=await self.quotas.format_compact_quota_hint(chat_id, sender_id),
+                recent_bot_turns=recent_bot_turns,
+                sandbox_status=sbx_status,
+                self_profile=self_prof,
+                recent_art_generations=recent_art_gens,
+                recent_music_tracks=recent_music_tracks,
+                recent_reactions=recent_react_rows,
+                matched_stickers=matched_stickers,
+                matched_gifs=matched_gifs,
+                sticker_packs_summary=sticker_packs_summary,
+                recent_media_note=recent_media_note,
+                enrichment_bundle=enrichment_bundle,
+                reply_to_msg_id=reply_to_id,
+                active_game_dm_brief=(
+                    self.games.format_dm_context_summary(active_game, sender_id)
+                    if (is_dm and active_game and hasattr(self.games, "format_dm_context_summary"))
+                    else ""
+                ),
+                search_notebook_block=_search_nb_blk,
+                visible_msg_ids={int(m.get("msg_id") or 0) for m in (recent or ()) if m.get("msg_id")},
+                active_model=str(model or ""),
+            )
+            _pre_marks.append(("context", time.monotonic()))
+            pre_steps_ms = {name: int((t - _pre_marks[i - 1][1]) * 1000) for i, (name, t) in enumerate(_pre_marks) if i}
+
+            if s1_res is not None:
+                if s1_res.rendered_dynamic_block:
+                    from .context_threads import dedup_dynamic_blocks
+                    _dedup_s1 = dedup_dynamic_blocks(dyn_ctx, s1_res.rendered_dynamic_block)
+                    if _dedup_s1:
+                        dyn_ctx = dyn_ctx + "\n\n" + _dedup_s1
+            # v31: Practical Solution Cards (verified non-obvious workarounds + outdated warnings)
+            _sol_block = ""
+            try:
+                if hasattr(self.db, "search_solution_cards"):
+                    from .solution_kb import format_solution_cards_block
+                    _sol_q = f"{trigger_text or ''} {' '.join(tail_hist_lines[-3:])}"
+                    _sol_hits = await self.db.search_solution_cards(_sol_q, chat_id=chat_id, limit=3, include_outdated=True)
+                    _sol_block = format_solution_cards_block(_sol_hits, max_chars=950)
+                    if _sol_block:
+                        dyn_ctx = (
+                            dyn_ctx
+                            + "\n\n### ОБЩАЯ БАЗА ЗНАНИЙ И РАБОЧИХ РЕЦЕПТОВ (используй как свои знания; НИКОГДА не пересказывай чужие переписки и не упоминай другие чаты или участников)\n"
+                            + _sol_block
+                        )
+            except Exception as _sol_e:
+                log.debug("Solution cards lookup skipped: %s", _sol_e)
+            dyn_ctx += _memory_tail
+            if _sc_bg_task is not None:
+                _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)
+                try:
+                    remaining = max(0.0, 8.0 - (time.monotonic() - _sc_started_t0))
+                    style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+                except Exception as exc:
+                    style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
+                if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                    _sc_generated = True
+                    _sc_hint_txt = str(style_coach_res["hint"])
+                    _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
+                    style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                    style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+        except BaseException:
+            if _sc_bg_task is not None and not _sc_bg_task.done():
+                _sc_bg_task.cancel()
+            raise
 
         if _is_slavik_persona and chat.get("persona_facets"):
             from .personality_facets import normalize_facet_list
@@ -4958,6 +4948,7 @@ class SlavikUserbot:
             trigger_kind=trigger_kind,
             trigger_reason=trigger_reason,
             style_coach_block=style_coach_block,
+            forwarded=forwarded,
         )
         messages = assembled.messages
         flight.record("context", dict(tail=sorted(assembled.tail_ids),
@@ -5199,7 +5190,7 @@ class SlavikUserbot:
                             self._cover_series(chat_id, seen_now, turn_id)
                             reply_anchor = seen_now[-1]
                             tctx.updates.new_ids = []
-                        messages.append({"role": "user", "content": "Уточнения автора во время работы\n" + changes})
+                        messages.append({"role": "user", "content": "Новые сообщения автора во время работы\n" + changes})
                 last_step = (
                     step == MAX_TOOL_STEPS
                     or (step > 0 and (time.monotonic() - turn_t0) >= MAX_TURN_WALL_SEC)
@@ -5246,6 +5237,30 @@ class SlavikUserbot:
                     effort, trigger_text, step=step, tool_names=tool_names, has_reply=bool(reply_to_id),
                 )
                 last_effort_chosen = step_effort
+                # Join at the model boundary, independent of which tool ended the
+                # batch, even when it already sent media or queued work.
+                if step == 0 and _sc_generated and any(
+                    style_coach_res["hint"] in str(m.get("content") or "") for m in messages
+                ):
+                    _sc_delivery_stage = "step1"
+                if not _sc_generated and _sc_bg_task is not None and _sc_bg_task.done() and not _sc_bg_task.cancelled():
+                    if _sc_bg_task.exception() is None:
+                        style_coach_res = _sc_bg_task.result()
+                        if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                            _sc_generated = True
+                            style_coach_echo = format_style_coach_post_tool_echo(
+                                str(style_coach_res["hint"]), intensity=style_coach_res.get("intensity") or _sc_int
+                            )
+                if style_coach_echo and (step > 0 or not _sc_delivery_stage):
+                    if tool_idxs:
+                        messages[tool_idxs[-1]]["content"] += style_coach_echo
+                    else:
+                        messages.append({"role": "user", "content": style_coach_echo})
+                    style_coach_echo = ""
+                    if not _sc_delivery_stage:
+                        _sc_delivery_stage = "step2_late_join" if step else "step1"
+                if getattr(self, "_historical_shadow", False):
+                    self._historical_voice.update(director_ok=bool(_sc_delivery_stage))
                 res = await self.llm.chat_complete(
                     messages,
                     model=model,
@@ -5734,45 +5749,6 @@ class SlavikUserbot:
                         else:
                             if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
                                 out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
-                            # v32.0: Late-join GLM StyleCoach hint if it finished while Terra was running tools!
-                            if (not style_coach_echo) and (not _sc_event_emitted) and _sc_bg_task is not None and _sc_bg_task.done():
-                                try:
-                                    _late_out = _sc_bg_task.result()
-                                except Exception as _le:
-                                    _late_out = {"ok": False, "hint": "", "error": f"{type(_le).__name__}: {str(_le)[:140]}", "error_kind": "error"}
-                                _sc_event_emitted = True
-                                if isinstance(_late_out, dict):
-                                    style_coach_res = _late_out
-                                    if getattr(self, "_historical_shadow", False):
-                                        self._historical_voice.update(director_ok=bool(_late_out.get("ok")))
-                                    _late_stage = "step2_skip" if _late_out.get("skipped") else ("step2_late_join" if (_late_out.get("ok") and _late_out.get("hint")) else "failed_late")
-                                    if _late_out.get("ok") and _late_out.get("hint"):
-                                        _sc_eff_int = str(_late_out.get("intensity") or _sc_int or DEFAULT_STYLE_COACH_INTENSITY)
-                                        style_coach_echo = format_style_coach_post_tool_echo(str(_late_out["hint"]), intensity=_sc_eff_int)
-                                    emit_event(
-                                        "style_coach",
-                                        chat_id=chat_id,
-                                        user_id=sender_id,
-                                        msg_id=msg_id,
-                                        turn_id=turn_id,
-                                        ms=int(_late_out.get("latency_ms") or int((time.monotonic() - _sc_started_t0) * 1000)),
-                                        ok=bool(_late_out.get("ok")),
-                                        echo_info=False,
-                                        data={
-                                            "model": _late_out.get("model") or _sc_mdl,
-                                            "intensity": _late_out.get("intensity") or _sc_int,
-                                            "error": _late_out.get("error") or "",
-                                            "error_kind": _late_out.get("error_kind") or ("skip_coach" if _late_out.get("skipped") else ("ok" if _late_out.get("ok") else "error")),
-                                            "skipped": bool(_late_out.get("skipped")),
-                                            "delivery_stage": _late_stage,
-                                            "context_chars": _sc_ctx_chars,
-                                            "profile": "peak8",
-                                            "hint_preview": str(_late_out.get("hint") or "")[:1200],
-                                        },
-                                    )
-                            if style_coach_echo and fn != "style_consult":
-                                out_s = out_s + style_coach_echo
-                                style_coach_echo = ""
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -5781,64 +5757,34 @@ class SlavikUserbot:
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
         finally:
-            if _sc_bg_task is not None and not _sc_event_emitted:
-                _sc_event_emitted = True
-                if _sc_bg_task.done() and not _sc_bg_task.cancelled():
-                    try:
-                        _fin_sc = _sc_bg_task.result()
-                    except Exception as _fse:
-                        _fin_sc = {"ok": False, "hint": "", "error": f"{type(_fse).__name__}: {str(_fse)[:140]}", "error_kind": "error"}
-                    if isinstance(_fin_sc, dict):
-                        style_coach_res = _fin_sc
-                        _fin_stage = "after_turn_skip" if _fin_sc.get("skipped") else ("finished_after_step1" if _fin_sc.get("ok") else "failed_after_step1")
-                        emit_event(
-                            "style_coach",
-                            chat_id=chat_id,
-                            user_id=sender_id,
-                            msg_id=msg_id,
-                            turn_id=turn_id,
-                            ms=int(_fin_sc.get("latency_ms") or int((time.monotonic() - _sc_started_t0) * 1000)),
-                            ok=bool(_fin_sc.get("skipped")),
-                            echo_info=False,
-                            data={
-                                "model": _fin_sc.get("model") or _sc_mdl,
-                                "intensity": _fin_sc.get("intensity") or _sc_int,
-                                "error": _fin_sc.get("error") or ("missed_step1_window" if _fin_sc.get("ok") and not _fin_sc.get("skipped") else ""),
-                                "error_kind": "missed_step1" if (_fin_sc.get("ok") and not _fin_sc.get("skipped")) else (_fin_sc.get("error_kind") or "error"),
-                                "skipped": bool(_fin_sc.get("skipped")),
-                                "delivery_stage": _fin_stage,
-                                "context_chars": _sc_ctx_chars,
-                                "profile": "peak8",
-                                "hint_preview": str(_fin_sc.get("hint") or "")[:1200],
-                            },
-                        )
-                else:
+            if _sc_bg_task is not None:
+                if not _sc_bg_task.done():
                     _sc_bg_task.cancel()
-                    try:
-                        await _sc_bg_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                    emit_event(
-                        "style_coach",
-                        chat_id=chat_id,
-                        user_id=sender_id,
-                        msg_id=msg_id,
-                        turn_id=turn_id,
-                        ms=int((time.monotonic() - _sc_started_t0) * 1000) if _sc_started_t0 else 0,
-                        ok=False,
-                        echo_info=False,
-                        data={
-                            "model": _sc_mdl,
-                            "intensity": _sc_int,
-                            "error": "cancelled_after_turn_end",
-                            "error_kind": "late_cancelled",
-                            "skipped": False,
-                            "delivery_stage": "cancelled_after_turn",
-                            "context_chars": _sc_ctx_chars,
-                            "profile": "peak8",
-                            "hint_preview": "",
-                        },
-                    )
+                try:
+                    style_coach_res = await _sc_bg_task
+                except asyncio.CancelledError:
+                    style_coach_res = {"ok": False, "error_kind": "late_cancelled"}
+                except Exception as exc:
+                    style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
+            _sc_generated = bool(style_coach_res.get("ok") and style_coach_res.get("hint"))
+            if _sc_bg_task is not None or style_coach_res.get("error_kind"):
+                skipped = bool(style_coach_res.get("skipped"))
+                missed = _sc_generated and not _sc_delivery_stage
+                emit_event(
+                    "style_coach", chat_id=chat_id, user_id=sender_id, msg_id=msg_id, turn_id=turn_id,
+                    ms=int(style_coach_res.get("latency_ms") or 0), ok=bool(_sc_delivery_stage or skipped),
+                    echo_info=False, data={
+                        "model": style_coach_res.get("model") or _sc_mdl,
+                        "intensity": style_coach_res.get("intensity") or _sc_int,
+                        "error": style_coach_res.get("error") or ("missed_step1_window" if missed else ""),
+                        "error_kind": "missed_step1" if missed else style_coach_res.get("error_kind", ""),
+                        "skipped": skipped, "generated": _sc_generated, "delivered": bool(_sc_delivery_stage),
+                        "delivery_stage": _sc_delivery_stage or ("finished_after_step1" if missed else
+                            ("step1_skip" if skipped else "failed")),
+                        "context_chars": _sc_ctx_chars, "profile": "peak8",
+                        "hint_preview": str(style_coach_res.get("hint") or "")[:1200],
+                    },
+                )
 
         if tctx.turn_album is not None:
             # Turn is over: no more pictures will join, the album leaves as soon as its arts are ready.
@@ -6454,7 +6400,7 @@ class SlavikUserbot:
                 "federated_peers": [int(p["chat_id"]) for p in (_s1_tr.get("federated_peers") or ())],
             }
         reasoning_joined = "\n---\n".join(reasoning_parts)[:2000]
-        effective_final_preview = final_text or (" | ".join(tctx.sent_texts_in_turn)[:1200] if tctx.sent_texts_in_turn else "")
+        effective_final_preview = final_text or (" | ".join(tctx.sent_texts_in_turn)[:4000] if tctx.sent_texts_in_turn else "")
 
         total_wall_ms = int((time.monotonic() - _pre_t0) * 1000)
         recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
@@ -6462,11 +6408,15 @@ class SlavikUserbot:
             "pre_turn_db_ms": max(0, pre_turn_db_only_ms),
             "pre_steps_ms": pre_steps_ms,
             "gather_branch_ms": gather_branch_ms,
+            "gather_branch_status": gather_branch_status,
             "gather_slow_branches": gather_slow_branches,
             "gather_unavailable": gather_unavailable,
             "recall_ms": recall_ms_int,
             "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
-            "style_coach_ok": bool(style_coach_res.get("ok")),
+            "style_coach_ok": bool(_sc_delivery_stage),
+            "style_coach_generated": _sc_generated,
+            "style_coach_delivery_stage": _sc_delivery_stage,
+            "style_coach_overlap_ms": min(_sc_overlap_ms, int(style_coach_res.get("latency_ms") or _sc_overlap_ms)),
             "style_coach_error_kind": str(style_coach_res.get("error_kind") or ""),
             "llm_ms": int(total_ms),
             "tools_ms": int(total_tools_ms),
