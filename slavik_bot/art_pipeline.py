@@ -594,15 +594,15 @@ class ArtPipeline:
         tmp = target.with_suffix(f".{ext}.tmp")
         tmp.write_bytes(raw)
         tmp.replace(target)
-        # Enforce BOTH file-count cap and total-bytes cap (LRU by mtime) to protect Kubik disk space
-        entries: list[tuple[float, int, Path]] = []
+        # Enforce BOTH file-count cap and total-bytes cap (LRU by mtime_ns, never evicting the just-written target)
+        entries: list[tuple[int, int, Path]] = []
         total_b = 0
         for p in cdir.iterdir():
             if not p.is_file() or p.name.endswith(".tmp"):
                 continue
             try:
                 st = p.stat()
-                entries.append((st.st_mtime, st.st_size, p))
+                entries.append((st.st_mtime_ns, st.st_size, p))
                 total_b += st.st_size
             except OSError:
                 continue
@@ -612,6 +612,8 @@ class ArtPipeline:
             for _mt, sz, p in entries:
                 if cur_n <= self._art_orig_cache_max_files and total_b <= self._art_orig_cache_max_bytes:
                     break
+                if p == target:
+                    continue
                 try:
                     p.unlink(missing_ok=True)
                     cur_n -= 1
