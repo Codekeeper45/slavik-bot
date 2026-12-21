@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-21T17:19:28.970Z
+    at: 2026-12-21T17:54:29.502Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -89,13 +89,15 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
+  - id: openwiki-source-ce0a64f38957502ff6155fe3
+    resource: repo://slavik_bot/web_ui.html
   - id: openwiki-source-a5db67fc5abfe6cc8e4ada55
     resource: repo://tests/test_browser.py
   - id: openwiki-source-299b8dc67fe754676c3813d6
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-21T17:19:28.970Z" }
+generated: { by: "codex", at: "2026-12-21T17:54:29.502Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -264,7 +266,7 @@ sequenceDiagram
    - Классификация: `direct` (ЛС, временный игровой пропуск `game_dm` для участников активных групповых игр при `dm.enabled = 0`, активные догадки/безумие/Растяпа в чат-играх через `classify_group_game_trigger`, реплай, `@mention`, алиас), `spontaneous` (случайный шанс с отсевом коротких 1–2-словных междометий `< 14` симв. и `< 3` слов) или `context_ai` (Decision-1). До вызова LLM `try_send_fast_game_reply()` обрабатывает механические игровые вводы (`+`/`-` в лобби, текстовые голоса, `/мояроль`, `/шепот`, лаконичные ночные выборы), а `sync_poll_vote_to_games()` синхронизирует открытые Telegram-опросы в реальном времени.
 2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L410`):**
    - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы. В `v11.0` (`prompt_assembler.py#L145-L165`) при реплае через ≥2 промежуточных сообщения параллельной беседы автоматически встраивается сниппет цели `[ответ на #rid от Автор: «...»]`, чтобы основная модель не путала ветки.
-   - Инструмент `style_consult` автоматически скрывается из `turn_tools`, когда глобальная настройка `style_coach_enabled` выключена.
+   - При включённом советнике Terra видит `style_consult` в обоих режимах. В `full` доступен и автоматический совет GLM перед ответом. В `consult_only` модель сама запрашивает каждый совет. Если выключить `style_coach_enabled`, инструмент исчезнет из списка. Проверяй список в `model.input` у Terra и факт вызова отдельно.
 3. **Агентный цикл, Runtime Harness и протокол вклинивания `v11.2–v11.9` (`tg_client.py#L1409-L1480`, `#L4270-L4565`, `harness.py`):**
    - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 900.0`** (поднято в `v11.7` под тяжёлые видеомонтажи), `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), внешний таймаут `600.0` для `video_director`, `420.0` для `python_repl` и `150.0` для остальных инструментов.
    - `TurnLedger`, `BeforeToolRegistry`, неразрушающее сжатие `res#N` и grounding retry (`_detect_ungrounded_claim`).

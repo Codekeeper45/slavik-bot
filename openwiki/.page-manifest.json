@@ -51,11 +51,11 @@
       "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
-      "pageVersion": "sha256:e5c4e2d8408243cb44b1caf6928f15a1100fc14b73cf7ef364f6469f12df920e",
+      "pageVersion": "sha256:24f6de12f2a55443d4e295aed1470ccebd56f792151df0bc3965fd3d42c00dab",
       "completedBy": "codex",
-      "completedRunId": "c5b1f59f-6074-4f68-bc59-bccabddc40f3",
-      "gitHead": "0121ff630950357f8c95afe01d194980dfced837",
-      "sourceFingerprint": "sha256:20394d22e9551dd955d3ce862666f0c0e98fc85030c1e765170e02fa0ad5c01c"
+      "completedRunId": "d3cf8c4d-259c-4c38-8885-f25eb8a08ca8",
+      "gitHead": "46f939955427aa63d662d167903b4c763cb7b14f",
+      "sourceFingerprint": "sha256:067027e941f30beda8285e6102bfe9b9444b1f90cee3292ccd63e7596ddc2932"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
       "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
