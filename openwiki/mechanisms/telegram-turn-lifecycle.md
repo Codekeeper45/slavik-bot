@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-21T16:28:09.180Z
+    at: 2026-12-21T17:19:28.970Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -25,6 +25,8 @@ sources:
     resource: repo://scripts/restart_guard.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
+  - id: openwiki-source-73ed4738415567742ecde264
+    resource: repo://slavik_bot/art_evidence.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
   - id: openwiki-source-db86aa7217494ed65a80064f
@@ -39,6 +41,8 @@ sources:
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
     resource: repo://slavik_bot/forum_delivery.py
+  - id: openwiki-source-0b68bf9afe47fbec950a92df
+    resource: repo://slavik_bot/llm.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
@@ -71,8 +75,14 @@ sources:
     resource: repo://slavik_bot/tool_domains/browser_files.py
   - id: openwiki-source-939af4e3cbdae21d096bf165
     resource: repo://slavik_bot/tool_domains/browser.py
+  - id: openwiki-source-82bab34d2edb9d2cd03da419
+    resource: repo://slavik_bot/tool_domains/chat_history_digest.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-6bbdc3fa820fa766b14341f8
+    resource: repo://slavik_bot/tool_domains/primitives.py
+  - id: openwiki-source-da826c48c486675b27848930
+    resource: repo://slavik_bot/tool_domains/toster_archive.py
   - id: openwiki-source-91dfd3ab435dca4d3713e40c
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-d2fee580b7705edc07a28094
@@ -85,12 +95,18 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-21T16:28:09.180Z" }
+generated: { by: "codex", at: "2026-12-21T17:19:28.970Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
+
+## Проверка источников в v32.2
+
+При разборе ответа проверь, что именно прочитала модель. Сводка чата показывает пропущенные диапазоны и границы первой дочитки. В [архиве](./tools-sandbox-and-skills.md) параметр `video` в кавычках ограничивает поиск фразой в заголовке. Для больших ZIP и 7z Славик может прочитать каталог по началу и концу файла. Это даёт имена файлов без проверки их содержимого.
+
+В цепочке [правок](./visual-refs-art-and-safety.md) стрелка ведёт от первой ссылки на исходник к результату. Для новой композиции `generate_art` принимает `composition` со значением `glm`, `muse` или `solo`. При правке изображения этап поиска идеи пропускается. Для GIF можно вызвать `send_sticker(kind="gif", preview=true)`, сверить описание и отправить выбранный `doc_id`.
 
 ## Проверка хода в v32.1
 
@@ -148,8 +164,9 @@ flowchart LR
 Обычный ход и инициатива по расписанию используют одно ядро Славика (`SLAVIK_DEEP_PROMPT`). [Настройки дуэта](./llm-models-and-voice.md) действуют независимо от Decision-1. Отдельная разметка сохраняется для кнопок бота и обращений без упоминания.
 
 - **Pre-turn (`tg_client.py#L4677-L4761`):** GLM (`opencode-go/glm-5.3-flash`) получает реплики, частоту повторов, до трёх популярных ответов из чата, связи реплая, локальные визуальные наблюдения и краткие воспоминания с видимыми для Terra ссылками (`shared_recall`). Совет GLM размещается в хвосте запроса (`format_style_coach_tail_block`), не ломая KV-кэш.
-- **Консультация во время хода (`style_consult`):** роутится в `dispatch.py#L52-L120` на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, с учётом по-чатового override и флага 18+ `allow_nsfw`) и помогает строить живые догадки по неполному контексту.
-- **Финальное решение.** Terra при необходимости вызывает `style_consult(mode="edit")` с черновиком и фактами. Окончательный ответ остаётся в основном цикле Terra.
+- **Консультация во время хода (`style_consult`):** в режиме `style` направляется через `dispatch.py#L82-L166` на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, с учётом по-чатового override и флага 18+ `allow_nsfw`) и помогает строить живые догадки по неполному контексту.
+- В группе Terra может запросить одну идею через `style_consult(mode="muse")`. Шлюз получает цель, факты и черновик из аргументов. Если совет недоступен, запрос к другому провайдеру не уходит.
+- **Финальное решение.** Terra при необходимости вызывает `style_consult(mode="style")` с черновиком и фактами. Окончательный ответ остаётся в основном цикле Terra.
 
 Обёртка `execute` передаёт аргументы в `execute_detailed`. Ключ кэша и тип операции определяются при обработке результата вызова через `execute_outcome`.
 
@@ -204,6 +221,9 @@ sequenceDiagram
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=900s (video_director=600s, python_repl=420s)
         BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
         opt Есть tool_calls
+            opt По выбору модели в группе
+                BOT->>LLM: Запросить идею Muse через style_consult
+            end
             BOT->>TOOL: ro_sem=Semaphore(6) parallel / mutating seq + WarmPool O(1) swap [tools_ms, sandbox_boot_ms]
         end
     end
