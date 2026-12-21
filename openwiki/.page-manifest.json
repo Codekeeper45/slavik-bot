@@ -23,18 +23,18 @@
       "completedRunId": "74c4b6f8-c28e-4dbe-aa91-48a1f3a399cc"
     },
     "/openwiki/mechanisms/llm-models-and-voice.md": {
+      "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
+      "sourceFingerprint": "sha256:5dc6e051013da171f81c18e1ab9d3a6870c18b62affc818e1e43c5616ac7e1dd",
       "pageVersion": "sha256:aa240745d26834729a042088ed06e53dac4a03b998cb58498ddff328a91d4e89",
       "completedBy": "codex",
-      "completedRunId": "761ce9a3-fef2-4af5-b415-f00fc2251576",
-      "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
-      "sourceFingerprint": "sha256:5dc6e051013da171f81c18e1ab9d3a6870c18b62affc818e1e43c5616ac7e1dd"
+      "completedRunId": "761ce9a3-fef2-4af5-b415-f00fc2251576"
     },
     "/openwiki/mechanisms/memory-3-and-graph.md": {
+      "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
+      "sourceFingerprint": "sha256:5dc6e051013da171f81c18e1ab9d3a6870c18b62affc818e1e43c5616ac7e1dd",
       "pageVersion": "sha256:49ecd61712a7bd6179cdab70e30110aa08c4f4c497d6a80daf366128f30f37d8",
       "completedBy": "codex",
-      "completedRunId": "761ce9a3-fef2-4af5-b415-f00fc2251576",
-      "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
-      "sourceFingerprint": "sha256:5dc6e051013da171f81c18e1ab9d3a6870c18b62affc818e1e43c5616ac7e1dd"
+      "completedRunId": "761ce9a3-fef2-4af5-b415-f00fc2251576"
     },
     "/openwiki/mechanisms/observability-exams-and-ai-reviewer.md": {
       "gitHead": "9d8203432505c46dc3812be4e035df66e7b31f2a",
@@ -51,11 +51,11 @@
       "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
-      "gitHead": "2fca58fbbe6fa82794b8fc99fc788c68885d2c66",
-      "sourceFingerprint": "sha256:0eddfadf94ce6e470f9e231f7d8f15f1a6297678e5542803d34cdbedb872f08a",
-      "pageVersion": "sha256:c5cdbaea95e068f93b7b43058430943c563ec8ddad0a68a98c2215188df5e608",
+      "pageVersion": "sha256:3351102cb325b4da7ac94ca4796d74bb86881f17d350ee12d00f4f3f02d01dec",
       "completedBy": "codex",
-      "completedRunId": "5073841e-c091-45d0-b655-d871be5168fe"
+      "completedRunId": "c2188e9b-477f-4009-8a0f-21dbf5d1d3cd",
+      "gitHead": "a2014bd0abf98c03ebc60f3ae114545803ab2f45",
+      "sourceFingerprint": "sha256:d8c01f4b84a1998d9ac7abe9e9251531d2669f65dea65d1a8b376379f9e71732"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
       "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
@@ -65,11 +65,11 @@
       "completedRunId": "fba2a0d0-9a0b-4996-9ac7-3f5dffd0aeda"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
+      "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
+      "sourceFingerprint": "sha256:5dc6e051013da171f81c18e1ab9d3a6870c18b62affc818e1e43c5616ac7e1dd",
       "pageVersion": "sha256:81ed3e3d46e865896497afe43911a58ff0183a2272e760783a255980701e0414",
       "completedBy": "codex",
-      "completedRunId": "761ce9a3-fef2-4af5-b415-f00fc2251576",
-      "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
-      "sourceFingerprint": "sha256:5dc6e051013da171f81c18e1ab9d3a6870c18b62affc818e1e43c5616ac7e1dd"
+      "completedRunId": "761ce9a3-fef2-4af5-b415-f00fc2251576"
     },
     "/openwiki/product/overview-and-scenarios.md": {
       "gitHead": "93706d76a675ff2ee0cb09b5d42a1582f621180e",

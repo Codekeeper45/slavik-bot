@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T05:32:39.737Z
+    at: 2026-12-21T16:28:09.180Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -25,6 +25,10 @@ sources:
     resource: repo://scripts/restart_guard.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
+  - id: openwiki-source-63c4977fd540243b21a63b19
+    resource: repo://slavik_bot/art_pipeline.py
+  - id: openwiki-source-db86aa7217494ed65a80064f
+    resource: repo://slavik_bot/background_tasks.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
@@ -61,6 +65,8 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-fa3ca4fafceac0daf184c75a
+    resource: repo://slavik_bot/tool_domains/archive_scan.py
   - id: openwiki-source-c0dfc5d1a2de1905e89ac3fd
     resource: repo://slavik_bot/tool_domains/browser_files.py
   - id: openwiki-source-939af4e3cbdae21d096bf165
@@ -79,12 +85,22 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-20T05:32:39.737Z" }
+generated: { by: "codex", at: "2026-12-21T16:28:09.180Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
+
+## Проверка хода в v32.1
+
+Сначала сверь тип входящего сообщения. Telegram отмечает пересылку отдельно от комментария. В сохранённой реплике остаётся адрес скрытой ссылки, в том числе с первого символа.
+
+После подготовки общей памяти GLM работает параллельно со сбором контекста для Terra. В [телеметрии](./observability-exams-and-ai-reviewer.md) сравни поля `style_coach_generated` и `style_coach_ok`. Первое означает, что совет готов. Второе означает, что его добавили в запрос основной модели. Этап указан в `style_coach_delivery_stage`. По этим полям нельзя судить, согласилась ли модель с советом.
+
+У [фонового поручения](./tools-sandbox-and-skills.md) статус `waiting_art` означает, что воркер закончил работу и ждёт квитанций. В `art_delivery` виден исход по каждому рисунку. Для адресной правки передай `art_job_id` при вызове `background_task` с действием `note`. Без адреса при нескольких рисунках уточнение увидит воркер. [Визуальная проверка](./visual-refs-art-and-safety.md) с неполной расшифровкой или без проверки соседей при правке не подтверждает успех.
+
+В архиве сначала проверь `pagination_stable` и `remaining_videos`. У незавершённого прохода нет стабильного смещения. Для карты иллюстраций страницы в `web_extract` доступен `include_images`.
 
 ## Разбор результата в v28
 
@@ -131,7 +147,7 @@ flowchart LR
 
 Обычный ход и инициатива по расписанию используют одно ядро Славика (`SLAVIK_DEEP_PROMPT`). [Настройки дуэта](./llm-models-and-voice.md) действуют независимо от Decision-1. Отдельная разметка сохраняется для кнопок бота и обращений без упоминания.
 
-- **Pre-turn (`tg_client.py#L4572-L4665`):** GLM (`opencode-go/glm-5.3-flash`) получает реплики, частоту повторов, до трёх популярных ответов из чата, связи реплая, локальные визуальные наблюдения и краткие воспоминания с видимыми для Terra ссылками (`shared_recall`). Совет GLM размещается в хвосте запроса (`format_style_coach_tail_block`), не ломая KV-кэш.
+- **Pre-turn (`tg_client.py#L4677-L4761`):** GLM (`opencode-go/glm-5.3-flash`) получает реплики, частоту повторов, до трёх популярных ответов из чата, связи реплая, локальные визуальные наблюдения и краткие воспоминания с видимыми для Terra ссылками (`shared_recall`). Совет GLM размещается в хвосте запроса (`format_style_coach_tail_block`), не ломая KV-кэш.
 - **Консультация во время хода (`style_consult`):** роутится в `dispatch.py#L52-L120` на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, с учётом по-чатового override и флага 18+ `allow_nsfw`) и помогает строить живые догадки по неполному контексту.
 - **Финальное решение.** Terra при необходимости вызывает `style_consult(mode="edit")` с черновиком и фактами. Окончательный ответ остаётся в основном цикле Terra.
 
@@ -179,7 +195,11 @@ sequenceDiagram
     BOT->>Q: _user_inflight + check_and_consume('msg')
     BOT->>BOT: _chat_lock(chat_id) + telemetry_scope(turn_id) [pre_turn_db_ms]
     BOT->>MEM: resolve_sliding_window() + lock-free RO recall_system1() [recall_ms]
-    BOT->>BOT: Найти уместные воспоминания о себе и запросить совет GLM
+    par Общая память готова
+        BOT->>LLM: Запросить совет GLM
+    and Контекст Terra
+        BOT->>BOT: Загрузить темы форума и карточки решений
+    end
     BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, dyn_ctx)
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=900s (video_director=600s, python_repl=420s)
         BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
