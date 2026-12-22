@@ -1627,7 +1627,7 @@ class ArtPipeline:
             + (
                 'Base Reference: ...\\nChange: ...\\nPreserve: ...\\nConstraints: ...'
                 if edit_mode
-                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ... (anyone without a reference is written as a man or a woman, never by trade alone: 'a young man, a cook')\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
+                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ... (anyone without a reference is written as a man or a woman, never by trade alone: a young man, a cook)\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
             )
             + '", '
             '"include_sender_avatar": true/false, '
