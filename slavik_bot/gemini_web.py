@@ -1,7 +1,7 @@
 """Native Gemini Google Search Grounding & YouTube Video Watching (`slavik_bot/gemini_web.py`).
 
-Uses Embro's local CLIProxy (`/v1beta/models/{model}:generateContent`, zero extra API cost)
-with automatic failover to direct `GOOGLE_GENAI_API_KEYS` (Google AI Studio).
+Only the official `GOOGLE_GENAI_API_KEYS` (Google AI Studio). Never the CLIProxy gateway: its Gemini runs on Antigravity
+accounts and Google suspended three of them for it (Embro, 22.12.2026).
 
 Capabilities:
 1. `gemini_web_search(...)` — real live Google Search index via Gemini `tools: [{"google_search": {}}]`,
@@ -25,18 +25,9 @@ import httpx
 
 log = logging.getLogger("slavik.gemini_web")
 
-CLIPROXY_SEARCH_MODELS: tuple[str, ...] = (
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite",
-)
-CLIPROXY_VIDEO_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.8-flash",
-)
-DIRECT_SEARCH_MODELS: tuple[str, ...] = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
-DIRECT_VIDEO_MODELS: tuple[str, ...] = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
+# Free keys give Google Search only on the 2.5 family (3.x answers 429), YouTube works on both. Checked 22.12.2026.
+SEARCH_MODELS: tuple[str, ...] = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
+VIDEO_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _MD_LINK_RE = re.compile(r"\[([^\[\]\n]{1,120})\]\((https?://[^\s\)\"<>]+)\)")
@@ -45,6 +36,7 @@ _REDIRECT_HOST = "vertexaisearch.cloud.google.com"
 
 # Short per-endpoint cooldowns on 429/5xx so failing endpoints don't add latency
 _COOLDOWN_UNTIL: dict[str, float] = {}
+_KEY_TURN = 0
 
 
 def _is_cooled(key: str) -> bool:
@@ -59,28 +51,13 @@ def _set_cooldown(key: str, sec: float) -> None:
     _COOLDOWN_UNTIL[key] = time.monotonic() + max(5.0, float(sec))
 
 
-def _cliproxy_root(settings: Any) -> tuple[str, str]:
-    base = str(getattr(settings, "cliproxy_base_url", "") or "").strip().rstrip("/")
-    key = str(getattr(settings, "cliproxy_api_key", "") or "").strip()
-    if not base or not key:
-        return "", ""
-    if base.endswith("/v1"):
-        base = base[:-3]
-    return base, key
-
-
 def _direct_keys(settings: Any) -> list[str]:
     raw = getattr(settings, "google_genai_api_keys", ()) or ()
     return [str(k).strip() for k in raw if str(k).strip()]
 
 
 def is_available(settings: Any) -> bool:
-    if settings is None:
-        return False
-    root, key = _cliproxy_root(settings)
-    if root and key:
-        return True
-    return bool(_direct_keys(settings))
+    return settings is not None and bool(_direct_keys(settings))
 
 
 def _extract_site_domains(query: str) -> tuple[list[str], list[str]]:
@@ -191,25 +168,21 @@ async def _call_gemini_v1beta(
     settings: Any,
     *,
     payload: dict[str, Any],
-    cliproxy_models: tuple[str, ...],
-    direct_models: tuple[str, ...],
+    models: tuple[str, ...],
     timeout: float = 22.0,
     http_client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[dict[str, Any], str]:
-    """Call Gemini v1beta `:generateContent` via CLIProxy first, then direct Google GenAI keys."""
-    root, ckey = _cliproxy_root(settings)
-    dkeys = _direct_keys(settings)
-
-    attempts: list[tuple[str, str, str, dict[str, str]]] = []
-    if root and ckey:
-        for mdl in cliproxy_models:
-            attempts.append((f"cliproxy:{mdl}", mdl, f"{root}/v1beta/models/{mdl}:generateContent", {"x-goog-api-key": ckey}))
-    for idx_k, dk in enumerate(dkeys[:5]):
-        for mdl in direct_models:
-            attempts.append((f"genai{idx_k}:{mdl}", mdl, f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent", {"x-goog-api-key": dk}))
-
-    if not attempts:
-        raise RuntimeError("Gemini CLIProxy / GOOGLE_GENAI_API_KEYS не настроены")
+    """Call Gemini v1beta `:generateContent` on the official Google keys: every key for a model, then the next model."""
+    global _KEY_TURN
+    keys = _direct_keys(settings)
+    if not keys:
+        raise RuntimeError("GOOGLE_GENAI_API_KEYS не настроены")
+    _KEY_TURN += 1
+    order = [(_KEY_TURN + n) % len(keys) for n in range(len(keys))]
+    attempts = [
+        (f"genai{i}:{mdl}", mdl, f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent", {"x-goog-api-key": keys[i]})
+        for mdl in models for i in order
+    ]
 
     own_client = False
     cl = http_client or _get_shared_http_client()
@@ -219,8 +192,8 @@ async def _call_gemini_v1beta(
             if _is_cooled(tag):
                 continue
             body = dict(payload)
-            # Direct gemini-2.5-flash-lite rejects thinkingConfig on older endpoints; keep only on CLIProxy / 3.x
-            if tag.startswith("genai") and isinstance(body.get("generationConfig"), dict) and "thinkingConfig" in body["generationConfig"]:
+            # gemini-2.5-flash-lite rejects thinkingConfig
+            if isinstance(body.get("generationConfig"), dict) and "thinkingConfig" in body["generationConfig"]:
                 gc = dict(body["generationConfig"])
                 gc.pop("thinkingConfig", None)
                 body["generationConfig"] = gc
@@ -236,6 +209,8 @@ async def _call_gemini_v1beta(
                     continue
                 if resp.status_code in (429, 502, 503, 504):
                     _set_cooldown(tag, 90.0 if resp.status_code == 429 else 30.0)
+                elif resp.status_code == 404:  # "no longer available to new users": this key will not get the model tomorrow either
+                    _set_cooldown(tag, 86400.0)
                 errors.append(f"{tag}: HTTP {resp.status_code} {resp.text[:140]}")
             except Exception as exc:
                 errors.append(f"{tag}: {type(exc).__name__}: {str(exc)[:120]}")
@@ -339,8 +314,7 @@ async def gemini_web_search(
         data, used_mdl = await _call_gemini_v1beta(
             settings,
             payload=payload,
-            cliproxy_models=CLIPROXY_SEARCH_MODELS,
-            direct_models=DIRECT_SEARCH_MODELS,
+            models=SEARCH_MODELS,
             timeout=timeout,
             http_client=cl,
         )
@@ -527,8 +501,7 @@ async def gemini_watch_youtube(
             data, used_mdl = await _call_gemini_v1beta(
                 settings,
                 payload=_build_payload(s0, e0),
-                cliproxy_models=CLIPROXY_VIDEO_MODELS,
-                direct_models=DIRECT_VIDEO_MODELS,
+                models=VIDEO_MODELS,
                 timeout=timeout,
                 http_client=cl,
             )
@@ -540,8 +513,7 @@ async def gemini_watch_youtube(
                     data, used_mdl = await _call_gemini_v1beta(
                         settings,
                         payload=_build_payload(0.0, 900.0),
-                        cliproxy_models=CLIPROXY_VIDEO_MODELS,
-                        direct_models=DIRECT_VIDEO_MODELS,
+                        models=VIDEO_MODELS,
                         timeout=timeout,
                         http_client=cl,
                     )

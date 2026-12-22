@@ -108,7 +108,7 @@ async def test_gemini_web_search_resolves_grounding_redirects_and_filters_domain
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as cl:
         res = await gw.gemini_web_search(
             '"FRA3A" site:youtube.com/@',
-            settings=_settings(tmp_path),
+            settings=_settings(tmp_path, gkeys=("g1", "g2")),
             max_results=5,
             http_client=cl,
         )
@@ -144,7 +144,7 @@ async def test_gemini_watch_youtube_native_and_long_vod_slice_fallback(tmp_path)
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as cl:
         out = await gw.gemini_watch_youtube(
             "https://youtu.be/kFPwV4fw5fQ",
-            settings=_settings(tmp_path),
+            settings=_settings(tmp_path, gkeys=("g1", "g2")),
             http_client=cl,
         )
     assert out["ok"] is True
@@ -157,7 +157,7 @@ async def test_gemini_watch_youtube_native_and_long_vod_slice_fallback(tmp_path)
 
 @pytest.mark.asyncio
 async def test_inspect_video_and_digest_link_use_native_gemini_youtube(tmp_path):
-    settings = _settings(tmp_path)
+    settings = _settings(tmp_path, gkeys=("g1", "g2"))
     fake_watch = AsyncMock(
         return_value={
             "ok": True,

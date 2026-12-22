@@ -537,6 +537,9 @@ def _extract_reasoning_text(msg: dict[str, Any]) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
+# Google's OpenAI-compatible door for the official keys. Plain `gemini-*` never goes to the CLIProxy gateway: there it runs on
+# Antigravity accounts, and Google suspended three of them (Embro, 22.12.2026).
+GOOGLE_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 CUSTOM_PREFIX = "custom/"   # models of the OpenAI-compatible provider set in the panel or .env
 # Muse Image 2 through Embro's muse2api gateway (settings.muse_image_*); takes at most 4 references
 MUSE_IMAGE_SPEC = "muse/image"
@@ -781,6 +784,12 @@ class LLMClient:
             h["Authorization"] = f"Bearer {self.custom_api_key}"
         return h
 
+    def _google_headers(self) -> dict[str, str]:
+        """Next official Google key in turn."""
+        keys = self.settings.google_genai_api_keys or ("",)
+        self._google_key_turn = (getattr(self, "_google_key_turn", -1) + 1) % len(keys)
+        return {"Content-Type": "application/json", "Authorization": f"Bearer {keys[self._google_key_turn]}"}
+
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
         if model_spec.startswith(CUSTOM_PREFIX) and self.custom_base_url:
             return (self.custom_base_url, self._custom_headers(), model_spec[len(CUSTOM_PREFIX):])
@@ -798,6 +807,8 @@ class LLMClient:
                 self._opencode_headers(session_key),
                 wire,
             )
+        if model_spec.startswith(("gemini-", "google/gemini-")):
+            return GOOGLE_OPENAI_URL, self._google_headers(), model_spec.rsplit("/", 1)[-1]
         return (
             self.settings.cliproxy_base_url,
             self._cliproxy_headers(session_key=session_key),
@@ -1497,7 +1508,7 @@ class LLMClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
-            if session_key and not mdl_spec.startswith(("opencode-go/", "openrouter/", CUSTOM_PREFIX)):
+            if session_key and base_url != GOOGLE_OPENAI_URL and not mdl_spec.startswith(("opencode-go/", "openrouter/", CUSTOM_PREFIX)):
                 # v9.6 KV-Cache affinity for OpenAI-compatible CliProxy pools (safe 400-retry strips if unsupported)
                 _sk_id = _cliproxy_session_id(session_key)
                 payload["prompt_cache_key"] = _sk_id
@@ -1529,6 +1540,14 @@ class LLMClient:
                 r = await chat_post(self._http.post,
                     f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                 )
+                if base_url == GOOGLE_OPENAI_URL:
+                    for _ in range(len(self.settings.google_genai_api_keys or ()) - 1):
+                        if r.status_code not in (401, 403, 404, 429):
+                            break
+                        headers = self._google_headers()  # a spent or older key: the next one may still have the model
+                        r = await chat_post(self._http.post,
+                            f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
+                        )
                 if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key")):
                     body_low = (r.text or "").lower()
                     stripped_any = False
@@ -3338,7 +3357,8 @@ class LLMClient:
         bad_audio_models = getattr(self, "_audio_proxy_bad_models", None)
         if bad_audio_models is None:
             bad_audio_models = self._audio_proxy_bad_models = set()
-        if mdl not in bad_audio_models and now >= float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
+        # Gemini listens only on the official keys, already tried above
+        if not mdl.startswith("gemini-") and mdl not in bad_audio_models and now >= float(getattr(self, "_audio_proxy_cooldown_until", 0.0) or 0.0):
             b64 = base64.b64encode(audio_bytes).decode("ascii")
             m_low = (mime_type or "audio/ogg").lower()
             if "ogg" in m_low or "opus" in m_low:
