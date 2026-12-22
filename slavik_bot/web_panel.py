@@ -1006,6 +1006,18 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; sandbox"
         return resp
 
+    @app.get("/api/arts/{chat_id}/{msg_id}/refs/{n}", dependencies=[Depends(require_auth)])
+    async def art_ref_file(chat_id: int, msg_id: int, n: int):
+        """Reference n (from 0) of a past art: scripts/art_replay.py repeats orders with the same pictures. Read-only."""
+        gen = await db.get_art_generation(chat_id, msg_id)
+        refs = (gen or {}).get("refs") or []
+        if not 0 <= n < len(refs) or not bot.client or not bot.authorized:
+            raise HTTPException(status_code=404, detail="Not found")
+        got = await bot.art.load_recorded_ref(bot.client, chat_id, refs[n])
+        if not got or not str(got[1]).startswith("image/") or "svg" in str(got[1]):
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response(got[0], media_type=got[1], headers={"Content-Security-Policy": "default-src 'none'; sandbox"})
+
     @app.patch("/api/media_vault/{media_id}", dependencies=[Depends(require_auth)])
     async def patch_media_vault(media_id: int, req: MediaVaultUpdateReq):
         await db.update_media_item(media_id, req.title, req.tags, req.note)

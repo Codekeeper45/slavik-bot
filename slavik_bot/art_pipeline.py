@@ -414,6 +414,8 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
     return out_stickers
 
 
+# Pause before the art director's second round when no vision model could look at the references.
+ART_DIRECTOR_RETRY_SEC = 20.0
 # Statuses in which a background order can still take a correction
 _AMENDABLE_STATUSES = ("queued", "running", "qa_repair", "clarification_edit")
 
@@ -1229,6 +1231,26 @@ class ArtPipeline:
             pass
         return None
 
+    async def load_recorded_ref(self, client: Any, chat_id: int, entry: dict[str, Any]) -> Optional[tuple[bytes, str]]:
+        """The picture behind one saved reference of a past art (`refs_json`), so scripts/art_replay.py can repeat the order."""
+        kind = str(entry.get("kind") or "")
+        if kind == "chat_msg":
+            mid = int(entry.get("msg_id") or 0)
+            cached = await asyncio.to_thread(self.load_art_original_sync, chat_id, mid)
+            if cached:
+                return cached
+            m = await client.get_messages(chat_id, ids=mid) if mid else None
+            if not (m and m.media):
+                return None
+            raw, mime = await download_best_visual(client, m, max_bytes=16_000_000)
+            return (raw, _sniff_image_mime(raw) or mime or "image/jpeg") if raw else None
+        if kind == "avatar":
+            for q in (entry.get("username"), entry.get("name")):
+                who = await self.resolve_participant_in_chat(client, chat_id, str(q)) if q else None
+                if who:
+                    return await self._fetch_avatar(client, who[0])
+        return None
+
     async def _get_chat_roster(self, client: TelegramClient, chat_id: int, limit: int = 25) -> list[dict[str, Any]]:
         """Collect active participants of THIS chat (recent messages + live Telegram members)."""
         roster: dict[int, dict[str, Any]] = {}
@@ -1564,6 +1586,7 @@ class ArtPipeline:
             "НИКОГДА не пиши 'Preserve the original contact positions' и НИКОГДА не пытайся оставить ОБЕ руки на тех же точках ближней стороны, просто попросив перевернуть большой палец (генератор снова нарисует ту же хиральность!). "
             "Вместо этого ФИЗИЧЕСКИ ПЕРЕСТРОЙ позу проблемной руки: оставь на ближней к камере стороне ТОЛЬКО ОДНУ естественную ближнюю руку от ближнего плеча (напр. только на бедре ИЛИ только на щеке), "
             "а вторую (дальнюю) руку ПОЛНОСТЬЮ УБЕРИ с переднего плана / уведи за спину или за волосы партнёра, прямо описав чистую поверхность (волосы, челюсть, плечо, костюм) на освободившемся месте. "
+            "Объект правки называй по его собственным приметам и месту, а приметы соседей перечисли в `Preserve`, чтобы правка не ушла на них. "
             "НИКОГДА не пиши слабые оговорки вроде 'if present' / 'if any' и парализующее 'Change nothing else' — они заставляют генератор "
             "вернуть исходник без изменений.\n"
             if edit_mode
@@ -1598,6 +1621,7 @@ class ArtPipeline:
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
+            '"staging": ["по-русски, строка на героя: место в кадре; куда повёрнут; ближняя к камере рука; дальняя рука; опора"], '
             '"prompt": "the English prompt structured for GPT-Image-2 / 2.6 in crisp labeled sections (130-240 words; as long as needed when the order lists many episodes, panels, people or texts): '
             + (
                 'Base Reference: ...\\nChange: ...\\nPreserve: ...\\nConstraints: ...'
@@ -1639,25 +1663,35 @@ class ArtPipeline:
             "их не путал и не смешивал. Если рефы одного персонажа расходятся (старый арт и текущая аватарка), главная — текущая "
             "аватарка, черты описывай по ней. Если в кадре сам Славик, рисуй его по блоку «ВКУС И ОБЛИК СЛАВИКА», если человек не "
             "попросил другого облика. Сколько людей просили, столько и рисуй: никого лишнего, никого не забыть, никого не раздвоить.\n"
-            "- ЗОНЫ АРТЕФАКТОВ (3D-ГЕОМЕТРИЯ РУК И ПРАВИЛО ОДНОЙ БЛИЖНЕЙ РУКИ — БЕЗ АРТЕФАКТОВ С ПЕРВОГО РАЗА!): у каждого ровно две руки. "
-            "Сначала проверь 3D-ориентацию ближней/дальней руки относительно камеры: если герой стоит СЛЕВА в кадре и повернут направо, "
-            "то к камере (ближняя сторона) обращена его ПРАВАЯ рука, а ЛЕВАЯ уходит вглубь (дальняя сторона); если герой стоит СПРАВА и повернут налево, "
-            "ближняя к камере — его ЛЕВАЯ рука, а ПРАВАЯ — дальняя. "
-            "ЗАКОН ПРОФИЛЬНОГО/3/4 КОНТАКТА (объятия, поцелуй, ведение под руку): на ближней к камере стороне партнёра у КАЖДОГО героя может быть видна "
-            "ТОЛЬКО ОДНА его ближняя рука (для героя слева — его правая; для героя справа — его левая)! НИКОГДА не ставь ОБЕ руки одного персонажа "
-            "одновременно на ближнюю сторону партнёра (напр. и на ближнюю щёку, и на ближнее бедро) — обе ближние точки физически требуют одну и ту же кисть "
-            "и почти гарантированно рождают ошибку «две правые руки» / «левой кисти на правой руке»! "
-            "Оставь в переднем плане по ОДНОЙ чистой ближней кисти на персонажа с явным физическим якорем (за что именно держится/на чём лежит ладонь, "
-            "непрерывная линия плечо→рукав→запястье, куда повёрнута тыльная сторона, с какой стороны естественно лежит большой палец), "
-            "а дальнюю руку каждого героя естественно спрячь за спиной/талией/волосами партнёра (не выводи её кисть на ближнюю сторону!). "
-            "Явно укажи, чей рукав/предплечье проходит спереди, а чья сзади. "
-            "Вместо негативных заклинаний ('no mutated fingers', 'avoid extra hands' — они сбивают reasoning-модели!) давай ПОЗИТИВНОЕ физическое описание хвата/опоры. "
-            "Если рука не важна для сцены — спокойно опусти или спрячь её естественно. "
-            "Укажи, куда смотрят, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
-            "Мелкие лица и толпу на фоне упрощай.\n"
+            "- МИЗАНСЦЕНА: СНАЧАЛА РАССТАВЬ КАДР, ПОТОМ ПИШИ ПРОМПТ. Заполни `staging` до `prompt`: по строке на каждого героя, у которого видны "
+            "руки или поза (толпу одной строкой). Потом проверь расстановку и исправь её, если что-то не сходится:\n"
+            "  1) 3D-ориентацию ближней/дальней руки. Герой повёрнут вправо по кадру: ближе к камере его правая рука. Повёрнут влево: левая. "
+            "Стоит лицом к камере: его правая рука в кадре слева, левая справа.\n"
+            "  2) Расписаны ОБЕ руки. Руку, о которой промолчали, генератор придумает сам, и получится третья. Вторая рука занята простым делом "
+            "или не видна, и сказано почему: за спиной партнёра, за краем кадра, в кармане, под столом. Кто наклонился, присел или лежит, "
+            "у того сказано, на что он опирается.\n"
+            "  3) У одной кисти одно дело, и она дотягивается от своего плеча. Под руку и за плечо держат той рукой, что ближе к партнёру. "
+            "В объятии и поцелуе на ближней к камере стороне партнёра лежит ОДНА рука героя, дальняя скрыта за партнёром: обе сразу "
+            "(щека и бедро) дают две правые руки или большой палец левой кисти на правой руке.\n"
+            "  4) Поза не сложнее, чем нужно чувству. Раскрытую к зрителю ладонь с растопыренными пальцами не вводи, если её не просили: "
+            "дай руке предмет, опору или спокойный жест.\n"
+            "  5) Движение и взгляд: где в кадре цель (дверь, человек, предмет), и корпус, шаг и лицо направлены к ней.\n"
+            "В `prompt` перенеси готовую расстановку словами о месте в кадре: 'the arm nearest the camera', 'his arm on the viewer's right'. "
+            "'Left hand' и 'right hand' пиши, только если сторона важна для заказа: генератор путает стороны тела. Говори, что рука делает и "
+            "откуда идёт (плечо, рукав, кисть). Заклинания 'no extra limbs', 'exactly two hands', 'no mutated fingers' не пиши нигде. "
+            "Укажи, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
+            "Мелкие лица и толпу на фоне упрощай. Узнаваемых героев больше шести: расставь рядами, каждому дай одну-две главные приметы, "
+            "лица никто не заслоняет.\n"
+            "- ТОЧНОСТЬ ЗАКАЗА: число пиши словом и раскладкой ('three lit candles in a row'), при правке называй итог, а не добавку. "
+            "Если в кадре есть холст, экран, плакат или лист, скажи, что именно на нём, иначе туда попадёт содержимое рефа. "
+            "В комиксе у каждого кадра свой состав, а пузыри стоят в порядке реплик: слева направо, сверху вниз.\n"
+            "- БУКВЫ И СОСЕДИ С РЕФОВ: каждую надпись, логотип и водяной знак, видимые на рефе у нужного героя, реши явно: это часть его "
+            "костюма и остаётся, или там гладкая ткань. Если на рефе или аватарке несколько фигур, выбери нужную по месту и приметам, "
+            "а в `Subjects & Action` назови полный состав кадра с числом, чтобы сосед с рефа не пришёл в сцену.\n"
             + ref_mode_rule
             + "- НАДПИСИ В КАДРЕ (GPT-Image-2 / 2.6 Typography): в новой сцене — только если нужны по смыслу, коротко (1–5 слов строго в двойных кавычках `\"...\"`, "
             "с местом, иерархией шрифта и требованием `render verbatim once, cleanly and legibly, no extra text`). "
+            "Кавычки в промпте только отделяют текст, на картинке их нет: пиши прямые \"...\", а не «ёлочки», и добавляй `without quotation marks`, если человек не просил кавычки. "
             "Если запрос требует конкретный текст на картинке (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ текстовый элемент отдельно и дословно в кавычках, по порядку чтения, с местом (кадр, облако/табличка/подпись, чьё) и точным итоговым текстом. "
             "Сверь с рефом: сколько текстовых мест на исходнике, столько и элементов — ничего не склеивай, мелкие подписи и звуки отдельными пунктами; если в запросе реплик меньше, чем мест на исходнике, недостающие переведи сам по смыслу. Ни одно место не оставляй пустым. Надписи, которые не переводятся (подписи авторов, ники, ссылки, водяные знаки), перечисли дословно как «оставить без изменений, символ в символ».\n"
             "- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа (`Image 1`, `Image 2`, ...) явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи в `Preserve:` (без парализующего 'Change nothing else').\n"
@@ -1721,7 +1755,7 @@ class ArtPipeline:
             f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (следуй указаниям ref_notes; по умолчанию с рефов бери внешность персонажей)'}\n"
             f"Заказ Славика (его пересказ и черновик): {raw_request}"
         )
-        user_contents: list[tuple[Any, str]] = []
+        content: Any = user_msg
         if ref_images:
             parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов в том порядке (`Image 1`, `Image 2`, ...), в каком их получит генератор:"}]
             labels = list(ref_image_labels or [])
@@ -1729,43 +1763,53 @@ class ArtPipeline:
                 lbl = labels[i] if i < len(labels) else f"Image #{i + 1}"
                 parts.append({"type": "text", "text": lbl[:1500]})
                 parts.append(await asyncio.to_thread(_vision_part, raw_r, mime_r))
-            # Cross-provider vision-preserving fallback chain BEFORE ever dropping to blind text-only!
-            vision_chain = build_vision_fallback_chain(
-                pm_vision_model,
-                aux_model=aux_model,
-                allow_nsfw=allow_nsfw,
-                settings=self.settings,
-                llm=self.llm,
+            content = parts
+
+        def _models() -> list[str]:
+            if not ref_images:
+                return list(dict.fromkeys([aux_model, "gpt-6.1-terra"]))
+            return build_vision_fallback_chain(
+                pm_vision_model, aux_model=aux_model, allow_nsfw=allow_nsfw, settings=self.settings, llm=self.llm,
             )
-            for v_mdl in vision_chain:
-                user_contents.append((parts, v_mdl))
-        user_contents.append((user_msg, aux_model))  # absolute last-resort text-only retry if every vision provider fails
-        pm_temp = 0.35 if ref_images else 0.5
-        for content, call_model in user_contents:
-            try:
-                is_vision_call = isinstance(content, list)
-                # Multi-ref spatial geometry and edit-mode defect inspection merit medium reasoning effort!
-                pm_effort = "medium" if (is_vision_call and (edit_mode or len(ref_images or []) >= 2)) else "low"
-                pm_max_toks = 4800 if pm_effort == "medium" else 3600
-                res = await self.llm.chat_complete(
-                    [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
-                    model=call_model,
-                    temperature=pm_temp,
-                    reasoning_effort=pm_effort,
-                    max_tokens=pm_max_toks,
-                    session_key="prompt_master",
-                    allow_fallback=not is_vision_call,
-                )
-                data = _extract_json_obj(res.get("content") or "")
-                if data and data.get("prompt"):
-                    if not isinstance(data.get("checklist"), list):
-                        data["checklist"] = []
-                    data["checklist"] = [str(x).strip()[:300] for x in data["checklist"] if str(x).strip()][:20]
-                    for key in ("intent", "idea", "style"):
-                        data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
-                    return data
-            except Exception as e:
-                log.warning("Prompt master %s (%s) failed: %s", "vision" if isinstance(content, list) else "text", call_model, e)
+
+        main_model = pm_vision_model if ref_images else aux_model
+        note_helper = getattr(self.llm, "_note_helper", None) or (lambda *_a: None)
+        # Staging needs thought; only an order without pictures stays on the quick setting.
+        pm_effort = "medium" if ref_images else "low"
+        # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
+        # round after a pause, then an honest failure that Slavik explains himself.
+        for attempt in range(2 if ref_images else 1):
+            if attempt:
+                await asyncio.sleep(ART_DIRECTOR_RETRY_SEC)
+            for call_model in _models():
+                try:
+                    res = await self.llm.chat_complete(
+                        [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
+                        model=call_model,
+                        temperature=0.35 if ref_images else 0.5,
+                        reasoning_effort=pm_effort,
+                        max_tokens=5600 if ref_images else 4400,
+                        session_key="prompt_master",
+                        allow_fallback=not ref_images,
+                    )
+                    data = _extract_json_obj(res.get("content") or "")
+                    if data and data.get("prompt"):
+                        for key, cap, lim in (("checklist", 20, 300), ("staging", 14, 400)):
+                            raw_list = data.get(key) if isinstance(data.get(key), list) else []
+                            data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
+                        for key in ("intent", "idea", "style"):
+                            data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
+                        note_helper("art_director", call_model == main_model)
+                        return data
+                    log.warning("Prompt master %s returned no usable plan", call_model)
+                except Exception as e:
+                    log.warning("Prompt master %s (%s) failed: %s", "vision" if ref_images else "text", call_model, e)
+        note_helper("art_director", False)
+        if ref_images:
+            raise RuntimeError(
+                "Рефы сейчас некому посмотреть: модели зрения не отвечают. Вслепую не рисую, иначе герои и руки выйдут наугад. "
+                "Попробуй ещё раз чуть позже."
+            )
         return {
             "prompt": f"{style_prefix} {raw_request}".strip(),
             "include_sender_avatar": bool(

@@ -1,0 +1,177 @@
+"""v33.3: the art director stages the frame before writing, never writes blind, and Embro hears when a stand-in writes.
+
+Cases behind it (14-22.12.2026): both hands of one hero scripted on the same side of the partner, a leaning hero whose
+second hand nobody mentioned, eight prompts written without seeing the references."""
+
+import io
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from slavik_bot import art_pipeline
+from slavik_bot.art_pipeline import ArtPipeline
+from slavik_bot.config import Settings
+from slavik_bot.db import Database
+from slavik_bot.diagnostics import DiagnosticsMonitor
+
+CID = -100333
+
+
+def _png() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (90, 120, 160)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+class _LLM:
+    def __init__(self, broken=(), reply=None):
+        self.broken, self.calls, self.notes = set(broken), [], []
+        self.reply = reply or json.dumps({"staging": ["Кирилл: слева, корпус вправо; ближняя рука держит фонарик; дальняя за спиной Даши"],
+                                          "prompt": "Scene & Framing: a hallway", "checklist": ["двое в кадре"]}, ensure_ascii=False)
+
+    def _note_helper(self, name, ok, detail=""):
+        self.notes.append((name, ok))
+
+    async def chat_complete(self, messages, **kw):
+        self.calls.append({"messages": messages, **kw})
+        if kw["model"] in self.broken or "*" in self.broken:
+            raise RuntimeError("429 weekly limit")
+        return {"content": self.reply}
+
+
+async def _pipe(tmp_path: Path, llm) -> tuple[Database, ArtPipeline]:
+    db = Database(tmp_path / "staging.db")
+    await db.connect()
+    await db.upsert_chat(CID, "Арты")
+    await db.set_setting("vision_model", "opencode-go/muse-ember-1.1")
+    await db.set_setting("aux_model", "opencode-go/deepseek-v4.1-flash")
+    st = Settings(db_path=tmp_path / "staging.db", cliproxy_api_key="k", openrouter_api_key="")
+    return db, ArtPipeline(settings=st, db=db, llm=llm, sender=None, quotas=None)
+
+
+async def _plan(pipe: ArtPipeline, **kw):
+    return await pipe.run_prompt_master("двое с фонариком", {"chat_id": CID, "allow_nsfw": 0}, "Даша", [], **kw)
+
+
+@pytest.mark.asyncio
+async def test_staging_comes_before_the_prompt_and_reaches_the_plan(tmp_path):
+    llm = _LLM()
+    db, pipe = await _pipe(tmp_path, llm)
+    try:
+        plan = await _plan(pipe, ref_images=[(_png(), "image/png")], ref_image_labels=["Image 1"])
+        rules = llm.calls[0]["messages"][0]["content"]
+        assert rules.index('"staging"') < rules.index('"prompt"')
+        assert "Расписаны ОБЕ руки" in rules and "что именно на нём" in rules and "without quotation marks" in rules
+        assert plan["staging"][0].startswith("Кирилл: слева")
+        assert llm.notes == [("art_director", True)]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_references_nobody_saw_never_become_a_blind_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(art_pipeline, "ART_DIRECTOR_RETRY_SEC", 0)
+    llm = _LLM(broken=["*"])
+    db, pipe = await _pipe(tmp_path, llm)
+    try:
+        with pytest.raises(RuntimeError, match="Вслепую не рисую"):
+            await _plan(pipe, ref_images=[(_png(), "image/png")], ref_image_labels=["Image 1"])
+        assert len(llm.calls) >= 4  # the whole chain, twice
+        assert all(any(p.get("type") == "image_url" for p in c["messages"][1]["content"]) for c in llm.calls)
+        assert llm.notes == [("art_director", False)]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stand_in_writes_with_the_pictures_and_is_reported(tmp_path):
+    llm = _LLM(broken=["opencode-go/muse-ember-1.1"])
+    db, pipe = await _pipe(tmp_path, llm)
+    try:
+        plan = await _plan(pipe, ref_images=[(_png(), "image/png")], ref_image_labels=["Image 1"])
+        assert plan["prompt"] and llm.calls[-1]["model"] == "gpt-6.1-terra"
+        assert isinstance(llm.calls[-1]["messages"][1]["content"], list)
+        assert llm.notes == [("art_director", False)]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_order_without_pictures_gets_a_second_writer_before_the_raw_order(tmp_path):
+    llm = _LLM(broken=["opencode-go/deepseek-v4.1-flash"])
+    db, pipe = await _pipe(tmp_path, llm)
+    try:
+        plan = await _plan(pipe)
+        assert plan["prompt"].startswith("Scene & Framing")
+        assert [c["model"] for c in llm.calls] == ["opencode-go/deepseek-v4.1-flash", "gpt-6.1-terra"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_hears_once_about_the_stand_in_art_director(tmp_path):
+    db = Database(tmp_path / "alert.db")
+    await db.connect()
+    sent: list[str] = []
+
+    async def _alert(text, **_kw):
+        sent.append(text)
+
+    try:
+        diag = DiagnosticsMonitor(db, 1)
+        for _ in range(5):
+            await diag.note_helper("art_director", False, alert_fn=_alert)
+        assert len(sent) == 1 and "арт-директор картинок" in sent[0]
+        await diag.note_helper("art_director", True, alert_fn=_alert)
+        assert len(sent) == 2 and "Снова работает: арт-директор картинок" in sent[1]
+    finally:
+        await db.close()
+
+
+def test_recorded_director_input_is_cut_back_into_arguments():
+    from scripts.art_replay import recorded_blocks
+
+    got = recorded_blocks(
+        "Автор запроса: Даша\nЗАКАЗ ИЗ ЧАТА (слова человека, это главное):\n#1 Даша: нарисуй\n#2 Даша: нас   ← ЗАКАЗ\n"
+        "ВКУС И ОБЛИК СЛАВИКА:\nлюбит линию\nПОСЛЕДНИЕ АРТЫ ЭТОГО ЧАТА (идея → манера):\n- кот → тушь\n- дом → гуашь\n"
+        "Режим: НОВАЯ СЦЕНА\nЗаказ Славика: двое"
+    )
+    assert got == {"order_context": "#1 Даша: нарисуй\n#2 Даша: нас   ← ЗАКАЗ", "art_canon": "любит линию",
+                   "recent_styles": ["кот → тушь", "дом → гуашь"]}
+
+
+@pytest.mark.asyncio
+async def test_panel_gives_past_references_only_with_the_token(tmp_path):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from slavik_bot.web_panel import create_app
+
+    db, pipe = await _pipe(tmp_path, _LLM())
+    try:
+        await db.save_art_generation(
+            chat_id=CID, msg_id=7, job_id="j7", kind="photo", model="gpt-image-2.6", edit_mode=False, raw_request="двое",
+            scene_prompt="x", ref_notes="", refs=[{"kind": "avatar", "name": "Даша"}, {"kind": "web_url", "url": "https://e.x/a.png"}],
+            participants=[], qa_verdict="OK",
+        )
+
+        async def _who(_client, _chat, _q):
+            return 5, "Даша", ""
+
+        async def _avatar(_client, _uid):
+            return _png(), "image/png"
+
+        pipe.resolve_participant_in_chat, pipe._fetch_avatar = _who, _avatar
+        st = Settings(db_path=tmp_path / "staging.db", web_panel_token="tok_for_refs_test")
+        app = create_app(st, db, _LLM(), SimpleNamespace(client=object(), authorized=True, art=pipe))  # type: ignore[arg-type]
+        tc, url = TestClient(app), f"/api/arts/{CID}/7/refs/"
+        assert tc.get(url + "0").status_code == 401
+        auth = {"Authorization": "Bearer tok_for_refs_test"}
+        got = tc.get(url + "0", headers=auth)
+        assert got.status_code == 200 and got.content == _png() and got.headers["content-type"] == "image/png"
+        assert tc.get(url + "1", headers=auth).status_code == 404 and tc.get(url + "9", headers=auth).status_code == 404
+    finally:
+        await db.close()

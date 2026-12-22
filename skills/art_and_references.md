@@ -19,7 +19,7 @@ References & Roles:
 - Image 2 (<кто/что> — TAKE: ...; IGNORE: ...).
 Subjects & Action: [расположение слева направо, относительный масштаб, кто куда смотрит, одежда/материалы, конкретное действие и 3D-геометрия видимых рук]
 Typography: [только если нужен текст — точные строки в "кавычках", позиция, шрифт, render verbatim once, no extra text]
-Style & Constraints: [конкретная техника/линия/фактура/палитра из 2-3 цветов; no extra limbs, no unrequested text, no logos, no watermarks]
+Style & Constraints: [конкретная техника/линия/фактура/палитра из 2-3 цветов; no unrequested text, no logos, no watermarks]
 ```
 
 ### Честный медиум (выбирай ОДИН под задачу):
@@ -58,7 +58,7 @@ GPT-Image-2 / 2.6 при правках отлично держат исходн
 Base Reference: Image 1 is the base image to edit cleanly.
 Change: [1–2 конкретных визуальных изменения сразу в начале; прямо разреши чисто перерисовать затронутый участок — плечо, рукав, кисть, фон — и укажи, чем заполнить убранное]
 Preserve: [конкретный список инвариантов: лица, выражения, идентичность, наряды, поза нетронутых частей, ракурс, кадрирование, свет, цветовая температура, стиль и фон]
-Constraints: [no extra limbs, no added props, no extra text or watermarks]
+Constraints: [no added props, no extra text or watermarks]
 ```
 - **ЗАПРЕЩЁННЫЕ фразы и ловушки в правках:**
   - Никогда не пиши слабые оговорки `"if present"` / `"if any"` и парализующее `"Change nothing else"` — генератор вернёт исходник без изменений.
