@@ -80,7 +80,7 @@ async def replay(args: argparse.Namespace) -> None:
 
     os.umask(0o077)
     st = Settings()
-    live = sqlite3.connect(f"file:{st.db_path}?mode=ro", uri=True)
+    live = sqlite3.connect(f"file:{args.db or st.db_path}?mode=ro", uri=True)
     live.row_factory = sqlite3.Row
     models = dict(live.execute("SELECT key, value FROM settings WHERE key IN ('vision_model', 'aux_model')").fetchall())
     out = Path(args.out)
@@ -147,6 +147,7 @@ if __name__ == "__main__":
     ap.add_argument("jobs", nargs="+", help="начало job_id прошлых артов")
     ap.add_argument("--out", required=True)
     ap.add_argument("--draw", action="store_true")
+    ap.add_argument("--db", default="", help="живая база, если скрипт запущен из отдельного worktree")
     ap.add_argument("--conc", type=int, default=4)
     ap.add_argument("--panel", default="http://127.0.0.1:8790")
     asyncio.run(replay(ap.parse_args()))
