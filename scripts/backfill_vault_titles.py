@@ -28,7 +28,7 @@ def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8
     try:
         rows = conn.execute(
             """
-            SELECT id, title, note, vision_desc, sender_name
+            SELECT id, chat_id, title, note, vision_desc, sender_name
             FROM media_vault
             WHERE source_kind = 'auto_photo'
               AND COALESCE(vision_desc, '') != ''
@@ -38,23 +38,23 @@ def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8
             ORDER BY id ASC
             """
         ).fetchall()
-        updates: list[tuple[str, int, str, str]] = []
+        updates: list[tuple[str, int, int, str, str]] = []
         for r in rows:
             new_title = auto_photo_title_from_desc(str(r["vision_desc"] or ""), str(r["sender_name"] or ""), limit=80)
             old_title = str(r["title"] or "")
             if new_title and new_title != old_title:
-                updates.append((new_title[:140], int(r["id"]), old_title, str(r["vision_desc"] or "")[:90]))
+                updates.append((new_title[:140], int(r["id"]), int(r["chat_id"]), old_title, str(r["vision_desc"] or "")[:90]))
 
-        for new_t, mid, old_t, _vis in updates[:sample]:
+        for new_t, mid, _cid, old_t, _vis in updates[:sample]:
             print(f"  #{mid}: {old_t!r} -> {new_t!r}")
 
         if apply and updates:
             with conn:
                 conn.executemany(
                     "UPDATE media_vault SET title = ? WHERE id = ?",
-                    [(new_t, mid) for new_t, mid, _, _ in updates],
+                    [(new_t, mid) for new_t, mid, _, _, _ in updates],
                 )
-                # Refresh vec_index & vec_fts text for updated vault entries if tables exist
+                # Refresh vec_index & vec_fts via indexed (chat_id, kind, ref_id) and O(1) FTS5 rowid (= vec_index.id)
                 has_vec = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_index'"
                 ).fetchone()
@@ -62,26 +62,25 @@ def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_fts'"
                 ).fetchone()
                 if has_vec:
-                    for new_t, mid, _, _ in updates:
+                    for new_t, mid, cid, _, _ in updates:
                         row = conn.execute(
                             "SELECT tags, vision_desc FROM media_vault WHERE id = ?", (mid,)
                         ).fetchone()
                         if row:
                             txt = f"{new_t} {row['tags'] or ''} {row['vision_desc'] or ''}".strip()[:1200]
-                            vec_rows = conn.execute(
-                                "SELECT id, chat_id, author FROM vec_index WHERE kind = 'vault' AND ref_id = ?",
-                                (mid,),
-                            ).fetchall()
-                            conn.execute(
-                                "UPDATE vec_index SET text = ? WHERE kind = 'vault' AND ref_id = ?",
-                                (txt, mid),
-                            )
-                            if has_fts and vec_rows:
-                                for vr in vec_rows:
-                                    conn.execute("DELETE FROM vec_fts WHERE vec_id = ?", (int(vr["id"]),))
+                            vr = conn.execute(
+                                "SELECT id, chat_id, author FROM vec_index WHERE chat_id = ? AND kind = 'vault' AND ref_id = ?",
+                                (cid, mid),
+                            ).fetchone()
+                            if vr:
+                                vid_row = int(vr["id"])
+                                conn.execute("UPDATE vec_index SET text = ? WHERE id = ?", (txt, vid_row))
+                                if has_fts:
+                                    # FTS5 rowid is synchronized with vec_index.id (O(1) lookup, never full-scan vec_id!)
+                                    conn.execute("DELETE FROM vec_fts WHERE rowid = ?", (vid_row,))
                                     conn.execute(
-                                        "INSERT INTO vec_fts(text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, 'vault')",
-                                        (txt, str(vr["author"] or ""), int(vr["id"]), int(vr["chat_id"])),
+                                        "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, ?, 'vault')",
+                                        (vid_row, txt, str(vr["author"] or ""), vid_row, int(vr["chat_id"])),
                                     )
         return {"matched": len(rows), "updated": len(updates), "applied": int(bool(apply and updates))}
     finally:
