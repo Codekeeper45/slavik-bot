@@ -66,6 +66,8 @@ async def test_staging_comes_before_the_prompt_and_reaches_the_plan(tmp_path):
         assert "Расписаны ОБЕ руки" in rules and "что именно на нём" in rules and "without quotation marks" in rules
         # shadow replay 22.12: mismatched eyes and a hat lost to the reference, a hero without one got the toaster's looks
         assert "главнее рефа" in rules and "Герою без рефа" in rules and "с той же стороны, где его тело" in rules
+        # calm poses are for touching hands only; everywhere else the heroes move boldly (Embro 22.12)
+        assert "Простая поза нужна только там" in rules and "двигай героев смело" in rules
         assert plan["staging"][0].startswith("Кирилл: слева")
         assert llm.notes == [("art_director", True)]
     finally:
