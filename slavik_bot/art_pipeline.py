@@ -1621,13 +1621,13 @@ class ArtPipeline:
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
-            '"cast": ["Имя: мужчина/женщина/существо; облик с Image N или без рефа; волосы, одежда, ещё одна примета; в чём заказ спорит с рефом и что берём", "..."], '
+            '"cast": ["Имя: облик с Image N или без рефа (тогда мужчина/женщина/существо); волосы, одежда, ещё одна примета; в чём заказ спорит с рефом и что берём", "..."], '
             '"staging": ["по-русски, строка на героя (в комиксе строка на кадр): место в кадре; что делает всем телом в пик момента; куда повёрнут; ближняя к камере рука; дальняя рука; опора"], '
             '"prompt": "the English prompt structured for GPT-Image-2 / 2.6 in crisp labeled sections (130-240 words; as long as needed when the order lists many episodes, panels, people or texts): '
             + (
                 'Base Reference: ...\\nChange: ...\\nPreserve: ...\\nConstraints: ...'
                 if edit_mode
-                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ...\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
+                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ... (anyone without a reference is written as a man or a woman, never by trade alone: 'a young man, a cook')\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
             )
             + '", '
             '"include_sender_avatar": true/false, '
@@ -1692,8 +1692,8 @@ class ArtPipeline:
             "Укажи, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
             "Мелкие лица и толпу на фоне упрощай. Узнаваемых героев больше шести: расставь рядами, каждому дай одну-две главные приметы, "
             "лица никто не заслоняет.\n"
-            "- ТОЧНОСТЬ ЗАКАЗА: сначала заполни `cast` по-русски на каждого, кто есть в кадре, и перенеси оттуда в `prompt` пол (man / woman) и приметы каждого: "
-            "«chef» без пола генератор нарисует кем угодно. Приметы, названные в заказе и `ref_notes` (цвет волос и глаз, рога, шляпа), "
+            "- ТОЧНОСТЬ ЗАКАЗА: сначала заполни `cast` по-русски на каждого, кто есть в кадре, и перенеси приметы каждого в `prompt`. "
+            "Приметы, названные в заказе и `ref_notes` (цвет волос и глаз, рога, шляпа), "
             "главнее рефа: просили светлые волосы, а на рефе рыжие, значит светлые. Выбери позу, где примету видно (разноцветные глаза открыты). "
             "Герою без рефа придумай свою внешность, не похожую ни на одного героя с рефов, и впиши её в `prompt` словами (кто это, волосы, одежда): "
             "одного имени и шляпы мало, генератор отдаст ему чужое лицо. Число пиши словом и раскладкой ('three lit candles in a row'), при правке называй итог, а не добавку. "
