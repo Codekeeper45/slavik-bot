@@ -121,31 +121,12 @@ def _norm_alias(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower().replace("ё", "е").lstrip("@"))
 
 
-def _norm_stmt_text(s: str) -> str:
-    return re.sub(r"\W+", " ", str(s or "").lower().replace("ё", "е")).strip()
-
-
-def _statements_near_duplicate(a: str, b: str) -> bool:
-    """Detect exact or near-duplicate memory statements within the same (chat, family, kind, subject)."""
-    na = _norm_stmt_text(a)
-    nb = _norm_stmt_text(b)
-    if not na or not nb:
-        return False
-    if na == nb:
-        return True
-    if len(na) >= 45 and len(nb) >= 45 and na[:45] == nb[:45]:
-        return True
-    ta = {w for w in na.split() if len(w) >= 3}
-    tb = {w for w in nb.split() if len(w) >= 3}
-    if len(ta) >= 4 and len(tb) >= 4:
-        inter = len(ta & tb)
-        union = len(ta | tb)
-        if union > 0 and (inter / union) >= 0.72:
-            return True
-        mn = min(len(ta), len(tb))
-        if mn >= 5 and (inter / mn) >= 0.86 and (min(len(na), len(nb)) / max(len(na), len(nb))) >= 0.65:
-            return True
-    return False
+def _same_statement(a: str, b: str) -> bool:
+    """Exact normalized match within a scoped bucket: ignores only case, ё/е, whitespace, and punctuation.
+    Strictly preserves every word (including 'не') and every number ('18' vs '19')."""
+    na = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", str(a or "").lower().replace("ё", "е"))).strip()
+    nb = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", str(b or "").lower().replace("ё", "е"))).strip()
+    return bool(na) and na == nb
 
 
 _CODE_EXP_STMT_RE = re.compile(
@@ -167,7 +148,7 @@ _RU_CASE_SUFFIX_RE = re.compile(
     r"(?:ами|ями|ому|ему|ого|его|ыми|ими|ою|ею|ах|ях|ом|ем|ым|им|ой|ей|ую|юю|ов|ев|ий|ый|ая|яя|ое|ее|ые|ие|а|я|у|ю|ы|и|е|о|ь|й)$"
 )
 _FORWARD_ENVELOPE_RE = re.compile(
-    r"\[(?:переслано|репост|ответ\s+на\s+#\d+|цитата)[^\]]{0,320}\]",
+    r"^\s*\[(?:переслано\s*\([^\]]{0,320}\)|ответ\s+на\s+#\d+)\]\s*",
     re.I,
 )
 _URL_TOKEN_RE = re.compile(r"https?://\S+|(?:t\.me|telegram\.me)/\S+", re.I)
@@ -188,58 +169,45 @@ _FTS_STOPWORDS = frozenset({
 
 
 def clean_recall_query(query: str) -> str:
-    """Strip Telegram forward/quote envelopes, bare URLs, and #msg_id markers so recall matches topic content."""
-    s = _FORWARD_ENVELOPE_RE.sub(" ", str(query or ""))
-    s = _URL_TOKEN_RE.sub(" ", s)
-    s = re.sub(r"\[?#\d{2,}\]?", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+    """Strip Telegram envelopes without rewriting user references or URLs."""
+    s = _FORWARD_ENVELOPE_RE.sub("", str(query or ""))
+    return re.sub(r"(?<!\S)(?:\[#\d+\]|#\d{5,}\b)", " ", s).strip()
 
 
 def _fts_content_terms(query: str, max_terms: int = 14) -> list[str]:
-    cleaned = clean_recall_query(query)
-    low = (cleaned or query or "").lower().replace("ё", "е")
-    toks = _TOKEN_RE.findall(low)
-    filtered = [t for t in toks if len(t) >= 2 and t not in _FTS_STOPWORDS]
-    use_toks = filtered if filtered else [t for t in toks if len(t) >= 2]
+    low = clean_recall_query(query).lower().replace("ё", "е")
+    # URLs are single quoted FTS phrases, never a bag of domain fragments.
+    urls = _URL_TOKEN_RE.findall(low)
+    plain = _URL_TOKEN_RE.sub(" ", low)
+    names = re.findall(r'[«"]([^»"\n]+)[»"]', plain)
+    toks = re.findall(r"[a-zа-я0-9]{2,}|\b\d\b", plain)
+    filtered = [t for t in toks if t not in _FTS_STOPWORDS]
+    use_toks = urls + names + (filtered or toks)
     seen: list[str] = []
     for t in use_toks:
         if t not in seen:
             seen.append(t)
-        if len(t) >= 5 and any("а" <= ch <= "я" for ch in t):
+        if t not in urls and t not in names and len(t) >= 5 and any("а" <= ch <= "я" for ch in t):
             st = _RU_CASE_SUFFIX_RE.sub("", t)
             if len(st) >= 4 and st != t and st not in _FTS_STOPWORDS and st not in seen:
                 seen.append(st)
         if len(seen) >= max_terms:
             break
-    return seen
+    return seen[:max_terms]
 
 
-def _dedup_admitted_facts(facts: list[dict[str, Any]], *, jaccard_thr: float = 0.68) -> list[dict[str, Any]]:
-    """Drop near-duplicate statements in the same family so repeated records don't consume multiple recall slots."""
-    kept: list[dict[str, Any]] = []
-    kept_sigs: list[tuple[str, str, set[str]]] = []
+def _dedup_admitted_facts(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep distinct evidence, even when the wording is identical."""
+    fields = ("family", "kind", "scope_chat_id", "source_chat_id", "subject_user_id", "origin_chat_id",
+              "visibility_scope", "share_scope", "authority_tier",
+              "series_id", "version_num", "authored_at", "author_id", "speaker_user_id", "source_msg_id", "statement")
+    seen = set()
+    kept = []
     for item in facts:
-        fam = str(item.get("family") or "")
-        raw_s = str(item.get("statement") or "").lower().replace("ё", "е")
-        norm_s = re.sub(r"\s+", " ", raw_s).strip()
-        toks = {t for t in _TOKEN_RE.findall(norm_s) if len(t) >= 3 and t not in _FTS_STOPWORDS}
-        is_dup = False
-        for k_fam, k_norm, k_toks in kept_sigs:
-            if k_fam != fam:
-                continue
-            if norm_s and k_norm and (norm_s in k_norm or k_norm in norm_s):
-                is_dup = True
-                break
-            if toks and k_toks:
-                inter = len(toks & k_toks)
-                union = len(toks | k_toks)
-                if union > 0 and (inter / union) >= jaccard_thr:
-                    is_dup = True
-                    break
-        if not is_dup:
+        key = tuple(item.get(k) for k in fields) + (str(item.get("provenance")),)
+        if key not in seen:
             kept.append(item)
-            kept_sigs.append((fam, norm_s, toks))
+            seen.add(key)
     return kept
 
 
@@ -259,7 +227,7 @@ def _build_multi_scope_fts_match(chat_ids: Sequence[int], query: str) -> str:
         if len(uniq_scopes) == 1
         else f"scope:({' OR '.join(uniq_scopes)})"
     )
-    or_terms = " OR ".join(f'"{t}"*' for t in terms)
+    or_terms = " OR ".join('"' + t.replace('"', '""') + '"*' for t in terms)
     return f"{scope_expr} AND ({or_terms})"
 
 
@@ -931,19 +899,19 @@ class MemoryEngine:
                     series_id = f"{family}:{cid}:{sub_uid}:{slot_key}"
                     ver_num = 1
             else:
-                # Near-duplicate guard for slotless items (preserves original authored_at, prevents 6x copies!)
+                # Exact duplicate guard for slotless items (preserves original authored_at, prevents 6x copies!)
                 if kind == "open_loop" or family == "open_loop":
                     norm_new = _norm_alias(statement)
                     if norm_new:
                         cur_ol = await self.conn.execute(
                             """SELECT id, series_id, version_num, salience, authored_at, statement
                                FROM memory_items
-                               WHERE scope_chat_id = ? AND (kind = 'open_loop' OR family = 'open_loop')
+                               WHERE scope_chat_id = ? AND family = ? AND kind = ? AND subject_user_id = ?
                                  AND status = 'active' AND superseded_by_id IS NULL""",
-                            (cid,),
+                            (cid, family, kind, sub_uid),
                         )
                         for row_ol in await cur_ol.fetchall():
-                            if _norm_alias(row_ol["statement"]) == norm_new or _statements_near_duplicate(row_ol["statement"], statement):
+                            if _same_statement(row_ol["statement"], statement):
                                 new_sal = max(int(row_ol["salience"] or 5), max(1, min(10, int(salience))))
                                 await self.conn.execute(
                                     "UPDATE memory_items SET salience = ?, last_confirmed_at = ?, modified_at = ? WHERE id = ?",
@@ -988,7 +956,7 @@ class MemoryEngine:
                         (cid, family, kind, sub_uid),
                     )
                     for row_d in await cur_dup.fetchall():
-                        if _statements_near_duplicate(row_d["statement"], statement):
+                        if _same_statement(row_d["statement"], statement):
                             new_sal = max(int(row_d["salience"] or 5), max(1, min(10, int(salience))))
                             old_cues = [x.strip() for x in str(row_d["associative_cues"] or "").split("|") if x.strip()]
                             merged_cues = list(dict.fromkeys([*old_cues, *(str(c).strip()[:64] for c in (associative_cues or ()) if str(c).strip())]))[:10]
@@ -2615,7 +2583,7 @@ class MemoryEngine:
                 mentioned_uids.add(int(ar["user_id"]))
 
         # --- Channel 1: Facts, Situations, Culture & Lessons (Multi-scope FTS5 + optional Local Dense + Eq. 1) ---
-        search_q = clean_recall_query(query) or query
+        search_q = clean_recall_query(query)
         lex_hits: list[tuple[int, float]] = []
         fts_match = _build_multi_scope_fts_match(allowed_scopes, search_q)
         if fts_match and eligible_ids:
@@ -3632,7 +3600,7 @@ class MemoryEngine:
             )
             rows = [dict(r) for r in await cur.fetchall()]
 
-            # 1. Zero-LLM exact & near-duplicate statement dedup (archive duplicates, keep strongest/newest row)
+            # 1. Exact statement dedup (archive duplicates, keep strongest/newest row)
             kept_by_bucket: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
             kept_rows: list[dict[str, Any]] = []
             for r in rows:
@@ -3641,7 +3609,7 @@ class MemoryEngine:
                 is_dup = False
                 if not int(r.get("pinned") or 0):
                     for prev_r in prev_list:
-                        if _statements_near_duplicate(prev_r["statement"], r["statement"]):
+                        if _same_statement(prev_r["statement"], r["statement"]):
                             is_dup = True
                             break
                 if is_dup:
@@ -4002,7 +3970,7 @@ class MemoryEngine:
         return await _maint.purge_legacy_and_reset_chatter_memory(self, wipe_memory_items=wipe_memory_items)
 
     async def deduplicate_active_items(self, chat_id: Optional[int] = None) -> dict[str, Any]:
-        return await _maint.deduplicate_active_items(self, chat_id, near_dup_fn=_statements_near_duplicate)
+        return await _maint.deduplicate_active_items(self, chat_id, near_dup_fn=_same_statement)
 
     async def build_defrag_plan(self, chat_id: int) -> dict[str, Any]:
         return await _maint.build_defrag_plan(self, chat_id)

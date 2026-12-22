@@ -49,6 +49,7 @@ class DiagnosticsMonitor:
         self._helper_fails: dict[str, int] = {}
         self._helper_fail_ts: dict[str, float] = {}
         self._helper_down: dict[str, bool] = {}
+        self._helper_pending: dict[str, str] = {}
         self._helper_lock = asyncio.Lock()
 
     def record_ok(self) -> None:
@@ -91,7 +92,7 @@ class DiagnosticsMonitor:
 
     def helper_healthy(self, name: str) -> bool:
         """Cheap check for the hot path: nothing failed lately and the stored state is already known to be fine."""
-        return self._helper_down.get(name) is False and not self._helper_fails.get(name)
+        return self._helper_down.get(name) is False and not self._helper_fails.get(name) and name not in self._helper_pending
 
     async def note_helper(self, name: str, ok: bool, detail: str = "", *, alert_fn=None) -> str:
         """Tell the owner once when a helper model of Slavik stops answering, and once when it is back.
@@ -104,41 +105,50 @@ class DiagnosticsMonitor:
         async with self._helper_lock:
             for h in HELPERS:
                 if h not in self._helper_down:
-                    self._helper_down[h] = bool(str(await self.db.get_setting(f"helper_down:{h}", "") or "").strip())
+                    state = str(await self.db.get_setting(f"helper_down:{h}", "") or "").strip()
+                    self._helper_down[h] = bool(state and state != "pending:restored")
+                    if state.startswith("pending:"):
+                        self._helper_pending[h] = state.split(":")[1]
+            now = time.monotonic()
             if ok:
                 self._helper_fails.pop(name, None)
                 self._helper_fail_ts.pop(name, None)
-                if not self._helper_down[name]:
+            else:
+                self._helper_fails[name] = self._helper_fails.get(name, 0) + 1
+                self._helper_fail_ts[name] = now
+                if not self._helper_down[name] and self._helper_fails[name] < HELPER_FAILS_TO_ALERT:
                     return ""
-                self._helper_down[name] = False
-                await self.db.set_setting(f"helper_down:{name}", "")
-                await alert_fn(f"✅ Снова работает: {HELPERS[name][0]}.")
-                return "restored"
-            now_m = time.monotonic()
-            self._helper_fails[name] = self._helper_fails.get(name, 0) + 1
-            self._helper_fail_ts[name] = now_m
-            if self._helper_down[name] or self._helper_fails[name] < HELPER_FAILS_TO_ALERT:
+            event = "restored" if ok else "down"
+            if self._helper_down[name] == ok:
+                # A transient outage recovered before its first notification.
+                if self._helper_pending.get(name) == "down" and ok:
+                    await self.db.set_setting(f"helper_down:{name}", "")
+                    self._helper_pending.pop(name)
+                    self._helper_down[name] = False
+                    return ""
+                await self.db.set_setting(f"helper_down:{name}", "pending:" + event)
+                self._helper_down[name] = not ok
+                self._helper_pending[name] = event
+            if self._helper_pending.get(name) != event:
                 return ""
-            down = [
-                h for h in HELPERS
-                if h == name or (
-                    self._helper_fails.get(h)
-                    and not self._helper_down.get(h)
-                    and (now_m - float(self._helper_fail_ts.get(h, 0.0))) <= HELPER_BUNDLE_WINDOW_SEC
-                )
-            ]
-            for h in down:
-                self._helper_down[h] = True
-                await self.db.set_setting(f"helper_down:{h}", str(int(time.time())))
-            why = re.search(r'"message"\s*:\s*"([^"]{5,})', str(detail or ""))
-            reason = (why.group(1) if why else str(detail or "")).strip()[:200]
-            await alert_fn(
-                "⚠️ У Славика перестало работать:\n"
-                + "\n".join(f"• {HELPERS[h][0]}: {HELPERS[h][1]}" for h in down)
-                + (f"\nПричина: {reason}" if reason else "")
-                + "\nСообщу, когда вернётся."
-            )
-            return "down"
+            group = [name]
+            message = f"✅ Снова работает: {HELPERS[name][0]}."
+            if not ok:
+                group += [h for h, pending in self._helper_pending.items()
+                          if h != name and pending == "down" and
+                          now - self._helper_fail_ts.get(h, float("-inf")) <= HELPER_BUNDLE_WINDOW_SEC]
+                why = re.search(r'"message"\s*:\s*"([^"]{5,})', str(detail or ""))
+                reason = (why.group(1) if why else str(detail or "")).strip()[:200]
+                message = ("⚠️ У Славика перестало работать:\n"
+                           + "\n".join(f"• {HELPERS[h][0]}: {HELPERS[h][1]}" for h in group)
+                           + (f"\nПричина: {reason}" if reason else "")
+                           + "\nСообщу, когда вернётся.")
+            if await alert_fn(message) is False:
+                return ""
+            for h in group:
+                await self.db.set_setting(f"helper_down:{h}", "" if ok else str(int(time.time())))
+                self._helper_pending.pop(h, None)
+            return event
 
     async def record_sandbox_error(self, detail: str, alert_fn=None) -> None:
         now = time.time()

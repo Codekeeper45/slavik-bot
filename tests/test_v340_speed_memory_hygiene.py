@@ -64,7 +64,7 @@ def test_clean_recall_query_and_fts_terms_drop_forward_boilerplate():
     )
     cleaned = clean_recall_query(fwd)
     assert "переслано" not in cleaned.lower()
-    assert "steamnetwork" not in cleaned.lower()
+    assert "https://t.me/SteamNetwork/123" in cleaned and "#42619" not in cleaned
     assert "госдуме" in cleaned.lower() and "царицы" in cleaned.lower()
 
     terms = _fts_content_terms(fwd)
@@ -74,7 +74,7 @@ def test_clean_recall_query_and_fts_terms_drop_forward_boilerplate():
     assert any(t.startswith("цариц") for t in terms)
 
 
-def test_dedup_admitted_facts_collapses_near_duplicates_per_family():
+def test_dedup_admitted_facts_preserves_distinct_statements():
     facts = [
         {"id": 1, "family": "atomic", "statement": "Макс пересылает арты из канала UMAart228 с подписями"},
         {"id": 2, "family": "atomic", "statement": "Макс ВамНезнать регулярно пересылает арты из канала UMAart228 с подписями"},
@@ -83,7 +83,7 @@ def test_dedup_admitted_facts_collapses_near_duplicates_per_family():
     ]
     out = _dedup_admitted_facts(facts)
     ids = [x["id"] for x in out]
-    assert 1 in ids and 2 not in ids, f"Expected near-duplicate #2 dropped, got {ids}"
+    assert 1 in ids and 2 in ids
     assert 3 in ids and 4 in ids
 
 

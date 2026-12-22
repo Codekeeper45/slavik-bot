@@ -8,18 +8,32 @@ tags:
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-22T11:20:42.054Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
+  - id: openwiki-source-63c4977fd540243b21a63b19
+    resource: repo://slavik_bot/art_pipeline.py
+  - id: openwiki-source-32cf1170afa2fb5ffe3038a6
+    resource: repo://slavik_bot/art_review.py
+  - id: openwiki-source-e7d4af7b634e890f2638c8ed
+    resource: repo://slavik_bot/chat_learner.py
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
     resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
+  - id: openwiki-source-197f34535dca6388944f0f21
+    resource: repo://slavik_bot/context_threads.py
+  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
+    resource: repo://slavik_bot/db.py
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
   - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
     resource: repo://slavik_bot/history_sync.py
+  - id: openwiki-source-c15e99b82227778eb0da2241
+    resource: repo://slavik_bot/knowledge_base.py
+  - id: openwiki-source-0b68bf9afe47fbec950a92df
+    resource: repo://slavik_bot/llm.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-b0fe2a8a953563513deb7329
@@ -32,17 +46,15 @@ sources:
     resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
-  - id: openwiki-source-59dba44789b6244b32f4392a
-    resource: repo://slavik_bot/time_parser.py
-  - id: openwiki-source-5fa9b8c44980ea511d4da98f
-    resource: repo://slavik_bot/tool_domains/browser_agent.py
-  - id: openwiki-source-b682f18ea0656935c64dd889
-    resource: repo://slavik_bot/tool_domains/chat_info.py
-  - id: openwiki-source-42cc6cf7bb992f8f790da12a
-    resource: repo://slavik_bot/tool_domains/schemas.py
+  - id: openwiki-source-b68b760abb2f61ae01f3e8ae
+    resource: repo://slavik_bot/tool_domains/_shared.py
+  - id: openwiki-source-82bab34d2edb9d2cd03da419
+    resource: repo://slavik_bot/tool_domains/chat_history_digest.py
+  - id: openwiki-source-2634c28d2e6587b408b02aaa
+    resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-22T11:20:42.054Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -61,7 +73,7 @@ flowchart TB
         CP["Local CliProxy (GPT-6.1 Terra, GPT-6.2 Sol, gpt-image-2.6)"]
         OR["OpenRouter (meta/muse-ember-1.1:free, scaledown/classify-1, STT word_times)"]
         CUS["Произвольный OpenAI-совместимый провайдер (custom/*)"]
-        GG["Google GenAI (Gemini TTS / direct STT)"]
+        GG["Google GenAI (Gemini Chat / TTS / direct STT)"]
         FA["Fish Audio (s3-pro-free TTS)"]
         TA[("toster.db (RO архив шоу)")]
         WEB["Бесплатное кольцо веб-поиска (Exa / Parallel / Keenable / DDGS) + Pinterest / yt-dlp / LRCLIB"]
@@ -156,7 +168,8 @@ sequenceDiagram
 
     Main->>Tel: init_telemetry(data_dir)
     Main->>DB: db.connect() + SCHEMA_SQL + MIGRATIONS
-    Main->>LLM: LLMClient(settings) + configure_custom_provider(...)
+    Main->>LLM: LLMClient(settings)
+    Main->>LLM: restore_decisions_cooldown(db) + configure_custom_provider(...)
     Main->>Bot: SlavikUserbot(settings, db, llm) + set_usage_callback
     Main->>Bot: await bot.start() (Telethon + bootstrap + MemoryEngine schema)
     Main->>Web: create_app(settings, db, llm, bot)
@@ -168,7 +181,7 @@ sequenceDiagram
 
 ### Как компоненты соединяются внутри `SlavikUserbot.__init__`
 
-При создании `SlavikUserbot` (`slavik_bot/tg_client.py#L211-L270`) инстанцируются и связываются все доменные менеджеры:
+При создании `SlavikUserbot` (`slavik_bot/tg_client.py#L216-L270`) инстанцируются и связываются все доменные менеджеры:
 - `LLMClient` получает универсальный коллбэк учёта вызовов `self.llm.set_usage_callback(self._on_llm_usage)` для записи в `model_usage_log`.
 - `HybridVectorMemory` инициализируется с `enable_micro_batch=True, batch_delay_sec=30.0` и передаётся в `MemoryEngine`, `MemoryManager` и `ArtPipeline`.
 - `MemoryEngine` передаётся в `RefEngine` и `MemoryManager`; `MemeLifecycleTracker` и `OpenLoopCallbackTracker` подключаются для отслеживания жизненного цикла мемов и открытых веток.
@@ -176,6 +189,20 @@ sequenceDiagram
 - При создании веб-приложения `create_app()` (`slavik_bot/web_panel.py`) эти же живые инстансы передаются в `PanelContext` (`slavik_bot/panel/deps.py`) и монтируются на `/api/v2/*` через `register_panel_v2()` (`slavik_bot/panel/__init__.py`) — восемь модульных роутеров (`recall`, `participants`, `world`, `graph`, `engine`, `telemetry`, `games`, `games_sim`).
 
 ---
+
+## Сохранность контекста и результата в v34.1
+
+Ветка v34.1 меняет передачу данных между подсистемами. Конфигурация конкретного процесса и применение на сервере проверяются отдельно.
+
+| Граница | Проверяемый контракт |
+|---|---|
+| Telegram и инструменты | Наличие поля `new_text` выбирает правку. Пустая правка не может привести к удалению. Оба действия используют общую проверку прав. Историческая разметка применяется только при совпадении с текущим текстом. |
+| Память и поиск | Для разных людей, чатов, чисел и отрицаний сохраняются отдельные факты. Очистка запроса оставляет короткие номера и URL. При задержке гибридного поиска можно использовать готовую лексическую выдачу. После мутации старое чтение не может заново наполнить кэш лора. |
+| История и исследования | Дайджест различает объём выборки, успешно обработанные сообщения и уникальные сообщения с видимыми ссылками в результате. Оборванная выжимка помечается частичной. Автоматическое изучение термина допускает общий охват только при явном `is_universal_knowledge=true`. |
+| Изображения | Если исходник №1 недоступен, правка прекращается. Для остальных загруженных картинок сохраняются номера слотов. Полный заказ включает слова пользователя и текущую версию поручения. После провала визуальной проверки недоступность решения о картинке не даёт разрешения на отправку. |
+| Модели и диагностика | Для Gemini Chat клиент подбирает официальный ключ без действующей паузы. Массовое чтение `chat_digest` и `chat_scan` исключает Terra даже из основной позиции. Пауза ScaleDown при HTTP 402 восстанавливается из настроек. Сбой помощника и доставка уведомления учитываются отдельно. |
+
+Проверки описаны в [справочнике оператора](../reference/config-deployment-and-tests.md). Реализация и перечень граничных случаев собраны в `tests/test_v341_astra_fixes.py`.
 
 ## Подтверждённые факты, гипотезы и рекомендации
 

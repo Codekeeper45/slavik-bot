@@ -1425,15 +1425,16 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("AI reviewer DM check skipped: %s", e)
 
-    async def _send_owner_alert(self, text: str) -> None:
+    async def _send_owner_alert(self, text: str) -> bool:
         if not self.client or not self.authorized or not self.settings.owner_id:
-            return
+            return False
         try:
-            await self.sender.send_burst(
+            return bool(await self.sender.send_burst(
                 self.client, int(self.settings.owner_id), text, burst_enabled=False
-            )
+            ))
         except Exception as e:
             log.debug("Owner DM alert skipped: %s", e)
+            return False
 
     async def _handle_chat_access_error(self, chat_id: int, chat_title: str, exc: BaseException) -> None:
         """Gracefully handle kicks/bans/mutes (ChannelPrivateError / UserBannedInChannelError / ChatWriteForbiddenError)

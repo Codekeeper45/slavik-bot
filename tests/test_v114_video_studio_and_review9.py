@@ -130,7 +130,7 @@ def test_stray_foreign_token_sanitizer_trace_2724():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_llm_video_describe_tinsel_and_parallel_stt(tmp_path):
+async def test_llm_video_describe_legacy_tinsel_routes_to_muse_and_parallel_stt(tmp_path):
     mp4 = _make_test_mp4(tmp_path / "sample.mp4", duration=1.5, with_audio=True)
     raw_mp4 = mp4.read_bytes()
     st = Settings(openrouter_api_key="or-test-key", default_video_model="openrouter/stealth/tinsel-alpha")
@@ -159,7 +159,7 @@ async def test_llm_video_describe_tinsel_and_parallel_stt(tmp_path):
     await llm.close()
 
     assert res["ok"] is True
-    assert res["engine"] == "openrouter/stealth/tinsel-alpha"
+    assert res["engine"] == "openrouter/meta/muse-ember-1.1"
     assert "Тестовая цветная сетка" in res["visual"]
     assert "Привет, это тестовая дорожка!" in res["audio_transcript"]
     assert "Речь/аудиодорожка:" in res["text"]
@@ -167,8 +167,8 @@ async def test_llm_video_describe_tinsel_and_parallel_stt(tmp_path):
     url, hdrs, body = captured_payloads[0]
     assert url.endswith("/chat/completions")
     assert hdrs["Authorization"] == "Bearer or-test-key"
-    assert body["model"] == "stealth/tinsel-alpha"
-    assert body["max_tokens"] == 64000
+    assert body["model"] == "meta/muse-ember-1.1"
+    assert body["max_tokens"] == 8192 and body["reasoning"] == {"effort": "low"}
     assert "reasoning_effort" not in body
     content_parts = body["messages"][0]["content"]
     assert any(p.get("type") == "video_url" and p["video_url"]["url"].startswith("data:video/mp4;base64,") for p in content_parts)

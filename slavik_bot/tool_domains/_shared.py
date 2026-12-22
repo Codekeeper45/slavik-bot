@@ -287,19 +287,79 @@ def _msg_file_size(msg) -> int:
 
 
 
+async def can_modify_own(c, me, m, recent_own_context=None) -> bool:
+    from ..tools import ToolExecutor
+    now = time.time()
+
+    async def _parent_belongs_to_sender(m) -> bool:
+        pid = real_reply_to_msg_id(m)
+        if not pid:
+            return False
+        parent = await c.db.get_message_by_id(c.chat_id, pid)
+        if parent:
+            return int(parent.get("sender_id") or 0) == int(c.sender_id)
+        try:
+            p_live = await c.client.get_messages(c.chat_id, ids=pid)
+            if p_live:
+                return int(getattr(p_live, "sender_id", 0) or 0) == int(c.sender_id)
+        except Exception:
+            pass
+        return False
+
+    if not m or getattr(m, "sender_id", None) != me.id:
+        return False
+    if int(getattr(m, "id", 0) or 0) == int(c.msg_id):
+        return False
+    if c.is_owner:
+        return True
+    topic = int(getattr(c, "thread_id", 0) or 0)
+    if ToolExecutor._msg_topic_id(m) != topic:
+        return False
+    # Non-owners can ONLY modify fresh (<15 min) Slavik messages replying to them (or burst continuations right after!)
+    m_dt = getattr(m, "date", None)
+    if m_dt is not None:
+        m_ts = m_dt.timestamp()
+        if (now - m_ts) > 900:
+            return False
+    else:
+        return False
+    if getattr(c, "is_dm", False):
+        return True
+    if await _parent_belongs_to_sender(m):
+        return True
+    # Allow modifying burst continuation bubbles (reply_to=None) sent within 15s right after a reply to this user!
+    if not real_reply_to_msg_id(m) and recent_own_context is None:
+        recent_own_context = await c.client.get_messages(c.chat_id, limit=30)
+    if not real_reply_to_msg_id(m) and recent_own_context:
+        m_id = int(m.id)
+        for prev in sorted(recent_own_context, key=lambda m: getattr(m, "id", 0), reverse=True):
+            if not prev or getattr(prev, "sender_id", None) != me.id:
+                continue
+            prev_id = int(getattr(prev, "id", 0) or 0)
+            if prev_id >= m_id or (m_id - prev_id) > 8:
+                continue
+            p_dt = getattr(prev, "date", None)
+            if not p_dt or ToolExecutor._msg_topic_id(prev) != topic:
+                continue
+            p_ts = p_dt.timestamp()
+            if 0 <= (m_ts - p_ts) <= 15.0 and real_reply_to_msg_id(prev):
+                return await _parent_belongs_to_sender(prev)
+    return False
+
+
 async def edit_own_message(c: Any, msg_id: int, text: str) -> dict[str, Any]:
     """Replace the text of Slavik's own message in this chat (tool `delete_my_message(new_text=…)` and the sandbox)."""
-    mid, new_txt = int(msg_id or 0), str(text or "").strip()[:4000]
+    mid, new_txt = int(msg_id or 0), str(text or "").strip()
     if not mid or not new_txt:
         raise ValueError("Нужны msg_id и непустой text")
+    if len(new_txt) > 4000:
+        raise ValueError("Текст правки длиннее 4000 символов (лимит Telegram)")
     me = await c.client.get_me()
     if not me:
         raise RuntimeError("Не удалось определить свой аккаунт")
     m = await c.client.get_messages(c.chat_id, ids=mid)
-    if not m or getattr(m, "sender_id", None) != me.id:
-        raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
-    if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
-        raise PermissionError("Редактировать старые сообщения (>30 мин) может только Embro")
+    if not await can_modify_own(c, me, m):
+        raise PermissionError("Нет права на правку этого сообщения в текущей теме")
     edit_html, edit_pm = render_telegram_html(new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)))
     await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
     await c.db.update_message_text(c.chat_id, mid, new_txt)

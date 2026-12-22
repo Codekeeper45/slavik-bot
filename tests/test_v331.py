@@ -43,20 +43,20 @@ async def test_outage_is_told_once_and_the_return_once(tmp_path: Path):
             assert await diag.note_helper("director", False, LIMIT, alert_fn=alert) == ""
         assert said == [], "one or two failures are not an outage"
         assert await diag.note_helper("director", False, LIMIT, alert_fn=alert) == "down"
-        assert len(said) == 1 and HELPERS["director"][0] in said[0] and HELPERS["initiative"][0] in said[0]
+        assert len(said) == 1 and HELPERS["director"][0] in said[0] and HELPERS["initiative"][0] not in said[0]
         assert HELPERS["embeddings"][0] not in said[0] and "resets in 18d 17h" in said[0] and "{" not in said[0]
         for _ in range(5):
             await diag.note_helper("director", False, LIMIT, alert_fn=alert)
             await diag.note_helper("initiative", False, LIMIT, alert_fn=alert)
-        assert len(said) == 1
+        assert len(said) == 2 and HELPERS["initiative"][0] in said[1]
 
         again = DiagnosticsMonitor(db, 1)   # restart in the middle of the outage
         for _ in range(4):
             await again.note_helper("director", False, LIMIT, alert_fn=alert)
-        assert len(said) == 1
+        assert len(said) == 2
         assert await again.note_helper("director", True, alert_fn=alert) == "restored"
         assert await again.note_helper("director", True, alert_fn=alert) == ""
-        assert len(said) == 2 and HELPERS["director"][0] in said[1] and again.helper_healthy("director")
+        assert len(said) == 3 and HELPERS["director"][0] in said[2] and again.helper_healthy("director")
     finally:
         await db.close()
 
@@ -219,7 +219,9 @@ async def test_edit_changes_only_his_own_message(tmp_path: Path):
             return NS(id=999)
 
         async def get_messages(self, chat, ids=None, **kw):
-            return NS(id=ids, sender_id=999 if ids == 77 else 5, date=None)
+            from datetime import datetime, timezone
+            return NS(id=ids, sender_id=999 if ids == 77 else 5, date=datetime.now(timezone.utc),
+                      reply_to=NS(reply_to_msg_id=76, forum_topic=False))
 
         async def edit_message(self, chat, mid, text, parse_mode=None):
             edits.append((mid, text))
@@ -230,6 +232,7 @@ async def test_edit_changes_only_his_own_message(tmp_path: Path):
     try:
         cid = -100332
         await db.upsert_chat(cid, "Чат")
+        await db.save_message(cid, 76, 10, "Настя", "", None, "Меню", is_bot=False)
         await db.save_message(cid, 77, 999, "Славик", "s", None, "Меню: виски", is_bot=True)
         off = NS()
         ex = ToolExecutor(ToolContext(

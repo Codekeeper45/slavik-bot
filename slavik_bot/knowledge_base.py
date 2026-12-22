@@ -520,12 +520,16 @@ async def search_lore_in_time(db: Any, vec_mem: Any = None, *, budget_sec: float
 
     22.12: a 1.2 s limit with an empty default dropped the chat's lore in 77 turns of 99 (its median is 1.8 s).
     """
+    partial = {}
     try:
-        return await asyncio.wait_for(search_lore_hybrid(db, vec_mem, **kw), timeout=budget_sec), "ok"
+        return await asyncio.wait_for(search_lore_hybrid(db, vec_mem, _partial=partial, **kw), timeout=budget_sec), "ok"
     except Exception as exc:
+        status = "local:" + ("timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__)
+        if "lex" in partial:
+            return partial["lex"], status
         local = {k: v for k, v in kw.items() if k != "use_remote_embed"}
         rows = await db.search_lore(local.pop("query"), **local)
-        return rows, "local:" + ("timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__)
+        return rows, status
 
 
 async def search_lore_hybrid(
@@ -539,6 +543,7 @@ async def search_lore_hybrid(
     kind: str = "community",
     cooldown_slugs: Optional[set[str]] = None,
     use_remote_embed: bool = True,
+    _partial: Optional[dict] = None,
 ) -> list[dict[str, Any]]:
     """Hybrid RRF Lore Search: Exact Lexical/Acronyms + SQLite FTS5 Body BM25 + Neural 768d Cosine + Local 256d Fallback.
 
@@ -581,6 +586,9 @@ async def search_lore_hybrid(
     except TypeError:
         lex_hits = await db.search_lore(q_all, **_sl_kw)
     lex_ids = [int(r["id"]) for r in lex_hits if int(r["id"]) in visible_by_id]
+
+    if _partial is not None:
+        _partial["lex"] = [visible_by_id[i] for i in lex_ids[:limit]]
 
     # 2. Lane B: SQLite FTS5 BM25 over full article text (title + aliases + body content)
     fts_ids: list[int] = []

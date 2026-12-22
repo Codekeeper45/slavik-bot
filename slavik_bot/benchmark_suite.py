@@ -264,7 +264,12 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
                 )
                 d2 = await eng.upsert_memory_item(
                     chat_id=cid, family="culture", kind="meme",
-                    statement="В чате локальный мем про тостер и печеньки на ночной смене!",
+                    statement="В чате локальный мем про тостер и печеньки на ночной смене",
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="inferred",
+                )
+                other = await eng.upsert_memory_item(
+                    chat_id=cid, family="culture", kind="meme",
+                    statement="В чате локальный мем про тостер и печеньки на ночной смене в 19 часов",
                     authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="inferred",
                 )
                 ol = await eng.upsert_memory_item(
@@ -294,6 +299,7 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
                 ok_ag = bool(
                     d2.get("deduped") is True
                     and int(d2.get("id") or 0) == int(d1.get("id") or -1)
+                    and other.get("id") and other["id"] != d1["id"]
                     and res_ol.get("status") == "resolved"
                     and res_m.get("ok") is True
                     and int(m_b["id"]) in (res_m.get("merged_ids") or [])

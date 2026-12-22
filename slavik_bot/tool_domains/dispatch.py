@@ -501,14 +501,32 @@ class ToolDispatchMixin:
                 edit_mode_arg = bool(args.get("edit_mode", False))
 
                 if not no_refs_arg:
-                    for x in (args.get("ref_media_ids") or [])[:6]:
-                        if str(x).isdigit():
-                            m_it = await self._get_visible_media(int(x))
-                            if m_it:
-                                media_ids.append(int(x))
-                    ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
+                    raw_mids = list(args.get("ref_media_ids") or [])
+                    raw_urls = list(args.get("ref_urls") or [])
+                    raw_msg_ids = list(args.get("ref_msg_ids") or [])
+                    if len(raw_msg_ids) > 6:
+                        return "Ошибка: в ref_msg_ids можно передать не больше 6 сообщений."
+                    if len(raw_mids) > 6:
+                        return "Ошибка: в ref_media_ids можно передать не больше 6 файлов из сейфа."
+                    if len(raw_urls) > 4:
+                        return "Ошибка: в ref_urls можно передать не больше 4 ссылок."
+                    for x in raw_mids:
+                        xs = str(x).strip().lstrip("#")
+                        if xs.isdigit():
+                            m_it = await self._get_visible_media(int(xs))
+                            if not m_it:
+                                return f"Ошибка: референс из сейфа #{xs} недоступен. Заказ не запущен."
+                            media_ids.append(int(xs))
+                    ref_urls = [str(u).strip() for u in raw_urls if str(u).strip().startswith(("http://", "https://"))]
                     p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:MAX_ART_PARTICIPANTS]
-                    ref_msg_ids_clean = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
+                    ref_msg_ids_clean = [int(str(x).strip().lstrip("#")) for x in raw_msg_ids if str(x).strip().lstrip("#").isdigit()]
+                    for key, selected, raw_in in (
+                        ("ref_msg_ids", ref_msg_ids_clean, raw_msg_ids),
+                        ("ref_media_ids", media_ids, raw_mids),
+                        ("ref_urls", ref_urls, raw_urls),
+                    ):
+                        if len(selected) != len(raw_in):
+                            return f"Ошибка: проверьте список {key}, часть референсов не прошла проверку."
                     include_sender_av_arg = bool(args.get("include_sender_avatar", False))
 
                     # Respect the AI's explicit edit_mode boolean (ZERO keyword-regex overrides and ZERO self-art blocking gates!).
@@ -604,7 +622,7 @@ class ToolDispatchMixin:
                     no_refs=no_refs_arg,
                     aspect_ratio=str(args.get("aspect_ratio") or "").strip(),
                     # v15.2: the art director and the self-check read the person's own words, not only the retelling
-                    ask={"msg_id": int(c.msg_id or 0), "author": c.sender_name, "text": str(c.trigger_text or "")[:1200],
+                    ask={"msg_id": int(c.msg_id or 0), "author": c.sender_name, "text": str(c.trigger_text or ""),
                          "reply_to": int(c.reply_to_id or 0), "composition": args.get("composition"), **({"exact_caption": exact} if exact else {})},
                     engine=getattr(q, "engine", ""),
                 )
@@ -652,14 +670,30 @@ class ToolDispatchMixin:
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Не указано описание стикер-сета."
+                raw_mids_s = list(args.get("ref_media_ids") or [])
+                raw_urls_s = list(args.get("ref_urls") or [])
+                raw_msg_s = list(args.get("ref_msg_ids") or [])
+                if len(raw_msg_s) > 2 or len(raw_mids_s) > 2 or len(raw_urls_s) > 2:
+                    return "Ошибка: для стикеров можно передать не больше 2 элементов в каждом из списков ref_msg_ids/ref_media_ids/ref_urls."
                 media_ids: list[int] = []
-                for x in (args.get("ref_media_ids") or [])[:2]:
-                    if str(x).isdigit() and await self._get_visible_media(int(x)):
-                        media_ids.append(int(x))
-                ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:2]
+                for x in raw_mids_s:
+                    xs = str(x).strip().lstrip("#")
+                    if xs.isdigit() and await self._get_visible_media(int(xs)):
+                        media_ids.append(int(xs))
+                ref_urls = [str(u).strip() for u in raw_urls_s if str(u).strip().startswith(("http://", "https://"))]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
-                ref_msg_ids_s = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:2]
-                q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
+                ref_msg_ids_s = [int(str(x).strip().lstrip("#")) for x in raw_msg_s if str(x).strip().lstrip("#").isdigit()]
+                for key, selected, raw_in in (
+                    ("ref_msg_ids", ref_msg_ids_s, raw_msg_s),
+                    ("ref_media_ids", media_ids, raw_mids_s),
+                    ("ref_urls", ref_urls, raw_urls_s),
+                ):
+                    if len(selected) != len(raw_in):
+                        return f"Ошибка: неполный список {key} для стикеров."
+                from ..quotas import consume_art_when_ready
+                q = await consume_art_when_ready(lambda: c.quotas.check_and_consume(
+                    c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm))
+
                 if not q.allowed:
                     from ..quotas import format_quota_denial_reason
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
@@ -1175,13 +1209,15 @@ class ToolDispatchMixin:
                 )
                 return f"Промежуточная реплика #{len(c.progress_texts_in_turn)}/{max_prog} отправлена в чат. Продолжай задачу и обязательно дай итоговый результат!"
 
-            if name == "delete_my_message" and str(args.get("new_text") or "").strip():
+            if name == "delete_my_message" and "new_text" in args:
                 from ._shared import edit_own_message
-                ids_e = [int(x) for x in (args.get("msg_ids") or []) if str(x).lstrip("#").isdigit()]
-                if len(ids_e) != 1:
+                ids_e = args.get("msg_ids")
+                if not isinstance(args["new_text"], str) or not args["new_text"].strip():
+                    return "Ошибка: для правки нужен непустой new_text. Ничего не удалено."
+                if not isinstance(ids_e, list) or len(ids_e) != 1 or not str(ids_e[0]).removeprefix("#").isdigit():
                     return "Ошибка: new_text меняет одно сообщение, укажи его в msg_ids. Ничего не удалено и не изменено."
                 try:
-                    await edit_own_message(c, ids_e[0], str(args["new_text"]))
+                    await edit_own_message(c, int(str(ids_e[0]).removeprefix("#")), args["new_text"])
                 except (PermissionError, ValueError, RuntimeError) as e_ed:
                     return f"Ошибка: {e_ed}. Сообщение #{ids_e[0]} осталось прежним."
                 return f"Текст сообщения #{ids_e[0]} изменён в чате."

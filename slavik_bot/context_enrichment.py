@@ -309,7 +309,8 @@ def real_reply_to_msg_id(msg_or_event: Any) -> Optional[int]:
     In non-General forum topics, Telethon sets `reply_to.forum_topic=True`, `reply_to.reply_to_top_id=None`,
     and `reply_to.reply_to_msg_id=<topic_root_id>` even on plain non-reply messages.
     """
-    msg = getattr(msg_or_event, "message", None) or msg_or_event
+    nested = getattr(msg_or_event, "message", None)
+    msg = nested if hasattr(nested, "reply_to") else msg_or_event
     rt = getattr(msg, "reply_to", None)
     if rt is not None:
         if getattr(rt, "forum_topic", False) and not getattr(rt, "reply_to_top_id", None):

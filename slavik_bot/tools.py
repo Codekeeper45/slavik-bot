@@ -826,57 +826,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if not me:
             return "Не удалось определить свой аккаунт."
         max_allowed = 10 if c.is_owner else 3
-        now = time.time()
         q_clean = (query or "").strip().lower()
 
-        from .context_enrichment import real_reply_to_msg_id
+        from .tool_domains._shared import can_modify_own
 
-        async def _parent_belongs_to_sender(m) -> bool:
-            pid = real_reply_to_msg_id(m)
-            if not pid:
-                return False
-            parent = await c.db.get_message_by_id(c.chat_id, pid)
-            if parent:
-                return int(parent.get("sender_id") or 0) == int(c.sender_id)
-            try:
-                p_live = await c.client.get_messages(c.chat_id, ids=pid)
-                if p_live:
-                    return int(getattr(p_live, "sender_id", 0) or 0) == int(c.sender_id)
-            except Exception:
-                pass
-            return False
-
-        async def _can_delete_msg(m, *, recent_own_context: Optional[list[Any]] = None) -> bool:
-            if not m or getattr(m, "sender_id", None) != me.id:
-                return False
-            if int(getattr(m, "id", 0) or 0) == int(c.msg_id):
-                return False
-            if c.is_owner:
-                return True
-            # Non-owners can ONLY delete fresh (<15 min) Slavik messages replying to them (or burst continuations right after!)
-            m_dt = getattr(m, "date", None)
-            if m_dt is not None:
-                m_ts = m_dt.timestamp()
-                if (now - m_ts) > 900:
-                    return False
-            else:
-                m_ts = now
-            if await _parent_belongs_to_sender(m):
-                return True
-            # Allow deleting burst continuation bubbles (reply_to=None) sent within 15s right after a reply to this user!
-            if not real_reply_to_msg_id(m) and recent_own_context:
-                m_id = int(m.id)
-                for prev in recent_own_context:
-                    if not prev or getattr(prev, "sender_id", None) != me.id:
-                        continue
-                    prev_id = int(getattr(prev, "id", 0) or 0)
-                    if prev_id >= m_id or (m_id - prev_id) > 8:
-                        continue
-                    p_dt = getattr(prev, "date", None)
-                    p_ts = p_dt.timestamp() if p_dt is not None else m_ts
-                    if 0 <= (m_ts - p_ts) <= 15.0 and await _parent_belongs_to_sender(prev):
-                        return True
-            return False
+        async def _can_delete_msg(m, *, recent_own_context=None) -> bool:
+            return await can_modify_own(c, me, m, recent_own_context)
 
         raw_ids: list[int] = []
         explicit_ids_requested = msg_ids is not None and len(msg_ids) > 0

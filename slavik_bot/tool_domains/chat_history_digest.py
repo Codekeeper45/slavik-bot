@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from ..memory import name_match_score
 from ..telemetry import emit_event
-from ._shared import TZ_LOCAL, _sanitize_llm_msg_ids
+from ._shared import TZ_LOCAL, _sanitize_llm_msg_ids, MAX_ARCHIVE_OUTPUT_CHARS, wrap_untrusted
 
 log = logging.getLogger("slavik.tools")
 
@@ -126,7 +126,7 @@ async def run_chat_digest(
         scope_desc += f", пауз>6ч={gap_count}"
     if not focus.strip() and len(formatted) <= 85 and len(joined_all) <= 13000:
         cov_line = (
-            f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={len(formatted)}; "
+            f"[Охват: источник={cov_src}; извлечено уникальных={fetched_n}; реально обработано={len(formatted_items)}; вспомогательными моделями=0 (прямая выдача); передано с источниками={len({r['msg_id'] for r, _ in formatted_items})}; "
             f"период={first_tm} (#{rows[0]['msg_id']}) … {last_tm} (#{rows[-1]['msg_id']}); {scope_desc}"
             + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if fetched_n >= int(limit or 120) else "")
             + "]"
@@ -179,7 +179,7 @@ async def run_chat_digest(
 
     async def _summarize_chunk_now(idx_c: int, ch_txt: str) -> str:
         focus_clause = f" Особый фокус на теме: «{focus.strip()}»." if focus.strip() else ""
-        chunk_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", ch_txt)}
+        chunk_valid_ids = {int(row["msg_id"]) for row in use_entries[idx_c - 1][0]}
         p_prompt = (
             f"Сделай подробную фактическую выжимку части {idx_c}/{n_ch} реального лога Telegram-чата за «{label}».{focus_clause}\n"
             "Укажи: ключевые темы/события по хронологии, кто участвовал (точные имена), мемы, споры, арты, договорённости, интересные цитаты и #msg_id. "
@@ -208,6 +208,10 @@ async def run_chat_digest(
                         ok=False,
                         data={"tool": "get_chat_digest", "chunk": idx_c, "dropped_ids": dropped_ids[:12]},
                     )
+                finish = str(res.get("finish_reason") or "").lower()
+                if finish not in ("", "stop", "end_turn", "completed"):
+                    failed_chunks.add(idx_c - 1)
+                    return f"--- Часть {idx_c}/{n_ch} (неполная, {finish}) ---\n" + body
                 return f"--- Часть {idx_c}/{n_ch} ---\n" + body
         except Exception as e:
             log.warning("Digest chunk %d/%d failed: %s", idx_c, n_ch, e)
@@ -260,11 +264,17 @@ async def run_chat_digest(
         )
         title_line = f"Сводка реальной истории чата за «{label}»"
 
-    return (
-        f"{title_line}\n{cov_line}\n\n"
-        + "\n\n".join(partials)
-        + _cited_authors_footer("\n".join(partials), processed_rows or rows)
-    )
+    # Count only references that survive the same display cap as ToolExecutor.
+    summary = "\n\n".join(partials)
+    prefix = f"{title_line}\n{cov_line}\n[Передано с источниками={{count}}]\n\n"
+    width = len(str(fetched_n))
+    head = wrap_untrusted("реальная история чата из Telegram", prefix.format(count="0" * width))
+    available = MAX_ARCHIVE_OUTPUT_CHARS - len(head) + len("\n⟦КОНЕЦ ДАННЫХ⟧")
+    visible = summary[:max(0, available)]
+    known = {int(r["msg_id"]) for r in fetched_unique_rows}
+    cited = {int(m[1]) for m in re.finditer(r"#(\d+)", summary) if m.end() <= len(visible)} & known
+    return (prefix.format(count=str(len(cited)).ljust(width)) + summary
+            + _cited_authors_footer(summary, fetched_unique_rows))
 
 
 def _cited_authors_footer(summary: str, rows: list[dict[str, Any]], cap: int = 30) -> str:

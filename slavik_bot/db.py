@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import json
 import re
 import time
@@ -935,6 +936,8 @@ class Database:
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = _RollbackSafeWriteLock(self)
+        self._lore_cache_ver = 0
+        self._lore_load_lock = asyncio.Lock()
         self._lore_cache: Optional[list[dict[str, Any]]] = None
 
     @property
@@ -969,6 +972,7 @@ class Database:
             uri = f"{self.path.resolve().as_uri()}?mode=ro"
             pool: list[aiosqlite.Connection] = []
             for _ in range(self.RO_POOL_SIZE):
+                ro = None
                 try:
                     ro = await aiosqlite.connect(uri, uri=True, timeout=15.0)
                     ro.row_factory = aiosqlite.Row
@@ -978,7 +982,14 @@ class Database:
                     await ro.execute("PRAGMA temp_store = MEMORY")
                     await ro.execute("PRAGMA cache_size = -4000")
                     pool.append(ro)
-                except Exception:
+                except (Exception, asyncio.CancelledError) as exc:
+                    if ro is not None:
+                        await ro.close()
+                    if isinstance(exc, asyncio.CancelledError):
+                        for reader in pool:
+                            await reader.close()
+                        raise
+                    logging.getLogger(__name__).warning("RO pool reduced to %d readers: %s", len(pool), exc)
                     break
             self._ro_pool = pool
             self._ro_rr = 0
@@ -2460,15 +2471,19 @@ class Database:
                 (slug, title, aliases, content, image_path, scope, time.time()),
             )
             await self.conn.commit()
+            self._lore_cache_ver += 1
             self._lore_cache = None
 
     async def list_lore(self) -> list[dict[str, Any]]:
-        if self._lore_cache is not None:
-            return [dict(r) for r in self._lore_cache]
-        cur = await self.ro_conn.execute("SELECT * FROM lore ORDER BY title ASC")
-        rows = [dict(r) for r in await cur.fetchall()]
-        self._lore_cache = rows
-        return [dict(r) for r in rows]
+        if self._lore_cache is None:
+            async with self._lore_load_lock:
+                while self._lore_cache is None:
+                    version = self._lore_cache_ver
+                    async with self.ro_conn.execute("SELECT * FROM lore ORDER BY title ASC") as cur:
+                        rows = await cur.fetchall()
+                    if version == self._lore_cache_ver:
+                        self._lore_cache = [dict(r) for r in rows]
+        return [dict(r) for r in self._lore_cache]
 
     async def list_lore_for_chat(self, chat_id: int) -> list[dict[str, Any]]:
         """Strictly chat-scoped lore list (global + this chat only; never leaks DM or other groups)."""
@@ -2479,6 +2494,7 @@ class Database:
         async with self._write_lock:
             await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
             await self.conn.commit()
+            self._lore_cache_ver += 1
             self._lore_cache = None
 
     async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:

@@ -2,11 +2,11 @@
   "schemaVersion": 1,
   "pages": {
     "/openwiki/architecture/system-map.md": {
-      "gitHead": "93706d76a675ff2ee0cb09b5d42a1582f621180e",
-      "sourceFingerprint": "sha256:69d2139881d8168c4a99a6defa83c7f7f85a01dc64695affb8b5303ef4512124",
-      "pageVersion": "sha256:cc473638fd99019fb786aeb7986719d4152c3adee03cb7640744ab6efce3159b",
-      "completedBy": "antigravity",
-      "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
+      "pageVersion": "sha256:c91dce5c8f5512b0917a8819da18ee22cde9e987ff01bf549522edf7079189ab",
+      "completedBy": "codex",
+      "completedRunId": "5c25a17a-b411-410d-9803-6cd8e511ec82",
+      "gitHead": "dec42e4e73978f467404be56d07ecf6d4f8d5aec",
+      "sourceFingerprint": "sha256:4775ba1c6980864326dcf62ee1e920bd70d1b5afde8b0cf06f6c63b7a2bf11f2"
     },
     "/openwiki/governance/tech-debt-risks-and-roadmap.md": {
       "gitHead": "93706d76a675ff2ee0cb09b5d42a1582f621180e",
@@ -51,11 +51,11 @@
       "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
+      "gitHead": "46f939955427aa63d662d167903b4c763cb7b14f",
+      "sourceFingerprint": "sha256:067027e941f30beda8285e6102bfe9b9444b1f90cee3292ccd63e7596ddc2932",
       "pageVersion": "sha256:24f6de12f2a55443d4e295aed1470ccebd56f792151df0bc3965fd3d42c00dab",
       "completedBy": "codex",
-      "completedRunId": "d3cf8c4d-259c-4c38-8885-f25eb8a08ca8",
-      "gitHead": "46f939955427aa63d662d167903b4c763cb7b14f",
-      "sourceFingerprint": "sha256:067027e941f30beda8285e6102bfe9b9444b1f90cee3292ccd63e7596ddc2932"
+      "completedRunId": "d3cf8c4d-259c-4c38-8885-f25eb8a08ca8"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
       "gitHead": "66d3623d1a8c48780c46be41891b1010306f9781",
@@ -86,11 +86,11 @@
       "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
     },
     "/openwiki/reference/config-deployment-and-tests.md": {
-      "gitHead": "93706d76a675ff2ee0cb09b5d42a1582f621180e",
-      "sourceFingerprint": "sha256:69d2139881d8168c4a99a6defa83c7f7f85a01dc64695affb8b5303ef4512124",
-      "pageVersion": "sha256:fe5c9559fa20aaa1256efea3bb5a613192510031df5977d10be0ce8b20ec0286",
-      "completedBy": "antigravity",
-      "completedRunId": "cfaf9b19-31e3-4d81-82d8-fa176eae826c"
+      "pageVersion": "sha256:5d3c23cbcc390371eb94ce7575ddc78eb44e3913a7df6a3a09ab3eff87e5e89d",
+      "completedBy": "codex",
+      "completedRunId": "5c25a17a-b411-410d-9803-6cd8e511ec82",
+      "gitHead": "dec42e4e73978f467404be56d07ecf6d4f8d5aec",
+      "sourceFingerprint": "sha256:4775ba1c6980864326dcf62ee1e920bd70d1b5afde8b0cf06f6c63b7a2bf11f2"
     },
     "/openwiki/reference/database-and-state.md": {
       "gitHead": "93706d76a675ff2ee0cb09b5d42a1582f621180e",

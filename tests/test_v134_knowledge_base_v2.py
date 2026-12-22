@@ -253,7 +253,8 @@ async def test_study_chat_domain_full_and_refresh_live_with_erasure_fence(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_active_curiosity_learns_external_term_with_honest_provenance(tmp_path):
+@pytest.mark.parametrize("universal", [None, True, "false"])
+async def test_active_curiosity_learns_external_term_with_honest_provenance(tmp_path, universal):
     db = Database(str(tmp_path / "curiosity.db"))
     await db.connect()
     me = MemoryEngine(db)
@@ -290,13 +291,21 @@ async def test_active_curiosity_learns_external_term_with_honest_provenance(tmp_
             ]
         }, ensure_ascii=False)
         distill_json = json.dumps({
+            **({"is_universal_knowledge": universal} if universal is not None else {}),
             "worth_saving": True,
             "topic": "Zig 0.15",
             "aliases": "zig, zig 0.15, компилятор zig",
             "content": "Zig 0.15 — релиз системного языка программирования с обновлённым I/O-интерфейсом и ускоренной инкрементальной сборкой.",
         }, ensure_ascii=False)
 
-        llm = _FakeEmbedLLM([pick_json, distill_json])
+        # Other helpers also run between pick and distillation. Bind fixtures by session.
+        class CuriosityLLM(_FakeEmbedLLM):
+            async def chat_complete(self, messages, **kw):
+                key = kw.get("session_key")
+                return {"content": {f"curiosity_pick_{cid}": pick_json,
+                                    f"curiosity_distill_{cid}": distill_json}.get(key, "{}")}
+
+        llm = CuriosityLLM()
         vec_mem = HybridVectorMemory(db, llm)
 
         async def _fake_web(q: str):
@@ -311,9 +320,11 @@ async def test_active_curiosity_learns_external_term_with_honest_provenance(tmp_
         slug = res["learned"][0]["slug"]
         row = await db.get_lore(slug)
         assert row is not None
-        assert row["scope"] == f"chat_{cid}"  # strictly chat-isolated!
-        assert "изучено извне" in row["content"]
-        assert "#501" in row["content"]
+        if universal is True:
+            assert row["scope"] == "global" and "#501" not in row["content"]
+        else:
+            assert row["scope"] == f"chat_{cid}"
+            assert "изучено извне" in row["content"] and "#501" in row["content"]
     finally:
         await db.close()
 

@@ -299,6 +299,10 @@ class SandboxBridgeMixin:
             ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
             art_report: dict[str, Any] = {}
             try:
+                for key, loaded in (("refs", ref_paths), ("ref_msg_ids", ref_msg_ids),
+                                    ("ref_media_ids", ref_media_ids), ("ref_urls", ref_urls)):
+                    if len(loaded) != len(args.get(key) or []):
+                        raise ValueError(f"Список {key} неполон, позиции референсов не изменены")
                 img_bytes, mime = await c.art.generate_sync(
                     report=art_report, client=c.client, chat=c.chat, user_id=c.sender_id, user_name=c.sender_name,
                     raw_request=prompt, extra_ref_paths=ref_paths, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
@@ -316,7 +320,7 @@ class SandboxBridgeMixin:
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, img_bytes, root=self._ws_root())
-            remark = str(art_report.get("self_check") or "")
+            remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
             if method == "generate_art_to_file":
                 out_g = {"ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
                 return dict(out_g, self_check=remark) if remark else out_g

@@ -79,7 +79,7 @@ async def _run(tmp_path: Path, qa_answers: list[dict], slavik: list[dict] | None
 
 
 async def test_prompt_master_sees_refs_and_qa_gets_every_ref_and_checklist(tmp_path: Path):
-    db, cid, job, calls = await _run(tmp_path, [{"ok": True, "problems": [], "repair_hint": ""}])
+    db, cid, job, calls = await _run(tmp_path, [{"ok": True, "problems": [], "repair_hint": "", "transcribed_text": ["Привет"], "neighbor_preserved": True}])
     try:
         assert job.status == "done", job.error
         assert _images(calls["pm"][0]) == 2, "Prompt Master must see the pixels of both refs"
@@ -97,7 +97,7 @@ async def test_prompt_master_sees_refs_and_qa_gets_every_ref_and_checklist(tmp_p
 async def test_slavik_redraws_by_the_remark_and_it_is_checked_again(tmp_path: Path):
     bad = {"ok": False, "problems": ["в нижнем кадре облако пустое", "реплика сдвинута в средний кадр"],
            "repair_hint": "Fill the empty bottom balloon, move the last line back"}
-    db, cid, job, calls = await _run(tmp_path, [bad, {"ok": True, "problems": [], "repair_hint": ""}],
+    db, cid, job, calls = await _run(tmp_path, [bad, {"ok": True, "problems": [], "repair_hint": "", "transcribed_text": ["Привет"], "neighbor_preserved": True}],
                                      slavik=[{"do": "redo", "fix": "заполни пустое нижнее облако, верни реплику вниз"}])
     try:
         assert job.status == "done", job.error
@@ -126,11 +126,11 @@ async def test_still_failing_after_his_redraw_is_recorded_honestly(tmp_path: Pat
         await db.close()
 
 
-async def test_without_an_answer_from_slavik_the_picture_goes_out_as_is(tmp_path: Path):
+async def test_failed_qa_without_a_decision_is_not_delivered(tmp_path: Path):
     bad = {"ok": False, "problems": ["английский текст остался"], "repair_hint": "Replace it"}
     db, cid, job, calls = await _run(tmp_path, [bad])
     try:
-        assert job.status == "done" and len(calls["gen"]) == 1
+        assert job.status == "failed" and not job.delivered and len(calls["gen"]) == 1
         assert job.qa_verdict.startswith("НАЙДЕНО")
     finally:
         await db.close()

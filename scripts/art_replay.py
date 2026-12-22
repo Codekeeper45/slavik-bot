@@ -92,7 +92,7 @@ def invented_case(db: sqlite3.Connection, order: dict[str, Any]) -> dict[str, An
     }
 
 
-async def replay(args: argparse.Namespace) -> None:
+async def replay(args: argparse.Namespace) -> int:
     from slavik_bot import art_evidence
     from slavik_bot.art_pipeline import ArtPipeline
     from slavik_bot.config import Settings
@@ -115,7 +115,7 @@ async def replay(args: argparse.Namespace) -> None:
             await db.set_setting(k, v)
         pipe = ArtPipeline(db=db, llm=llm, sender=None, quotas=None, settings=st)  # type: ignore[arg-type]
 
-        async def one(job: str | dict[str, Any]) -> None:
+        async def one(job: str | dict[str, Any]) -> bool:
             case = invented_case(live, job) if isinstance(job, dict) else load_case(live, job)
             gen, old = case["gen"], case["old"]
             edit, refs, missing = bool(gen["edit_mode"]), [], []
@@ -149,17 +149,22 @@ async def replay(args: argparse.Namespace) -> None:
                             prompt, ref_images=refs or None, model="gpt-image-2.6", edit_mode=edit,
                             aspect_ratio=str(old.get("aspect_ratio") or plan.get("aspect_ratio") or ""), complexity="medium" if edit else "",
                         )
+                        if not img:
+                            raise RuntimeError("Пустое изображение")
                         res["image_sec"], res["image"] = round(time.monotonic() - t0, 1), f"{case['job']}.{mime.split('/')[-1]}"
                         (out / res["image"]).write_bytes(img)
                 except Exception as e:
                     res["error"] = f"{type(e).__name__}: {str(e)[:300]}"
             (out / f"{case['job']}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
             print(case["job"], res.get("error") or res.get("image") or "промпт готов", res.get("director_sec"), res.get("image_sec"), flush=True)
+            return "error" not in res
 
         try:
             orders = json.loads(Path(args.orders).read_text()) if args.orders else []
-            await asyncio.gather(*(one(j) for j in [*args.jobs, *orders]))
+            results = await asyncio.gather(*(one(j) for j in [*args.jobs, *orders]))
+            return 0 if results and all(results) else 1
         finally:
+            live.close()
             await db.close()
             await llm.close()
 
@@ -173,4 +178,4 @@ if __name__ == "__main__":
     ap.add_argument("--db", default="", help="живая база, если скрипт запущен из отдельного worktree")
     ap.add_argument("--conc", type=int, default=4)
     ap.add_argument("--panel", default="http://127.0.0.1:8790")
-    asyncio.run(replay(ap.parse_args()))
+    raise SystemExit(asyncio.run(replay(ap.parse_args())))

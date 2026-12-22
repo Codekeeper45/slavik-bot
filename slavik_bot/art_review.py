@@ -21,6 +21,8 @@ _TAG_RE = re.compile(r"\[(?:react|sticker|gif|quote|silent)\b[^\]]*\]", re.I)
 class ArtCall:
     """What Slavik decided about a picture the self-check has remarks on."""
 
+    available: bool = True
+    error: str = ""
     redo: bool = False
     original: bool = False
     repair_mode: str = "in_place"  # "in_place" (edit current render) | "redraw" (regenerate from refs)
@@ -72,7 +74,7 @@ async def ask_slavik_about_art(
     thread_id: int = 0,
     timeout: float = 45.0,
 ) -> ArtCall:
-    """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Any failure means "send as is"."""
+    """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Failure is distinct from an explicit send decision."""
     from .art_pipeline import _extract_json_obj
     from .llm import build_vision_fallback_chain, resolve_vision_model
     from .persona import DEFAULT_PERSONAS
@@ -95,10 +97,10 @@ async def ask_slavik_about_art(
         prob, _, fix_hint = (p.strip() for p in str(remark or "").partition("|| FIX:"))
         lines = [
             "[СЛУЖЕБНОЕ: этого сообщения в чате нет]",
-            f"Твоя картинка готова (она ниже), в чат ещё не ушла. Заказ от {author}: «{order[:700]}»",
+            f"Твоя картинка готова (она ниже), в чат ещё не ушла. Заказ от {author}: «{order}»",
         ]
         if str(full_order or "").strip() and str(full_order).strip() != str(order).strip():
-            lines.append(f"Что ты заказал художнику: «{str(full_order).strip()[:3000]}»")
+            lines.append(f"Что ты заказал художнику: «{str(full_order).strip()}»")
         lines.append(f"Проверка сравнила картинку с заказом и нашла (бывает неправа): «{prob[:900]}»")
         if fix_hint:
             lines.append(f"Подсказка правки от проверки: «{fix_hint[:500]}»")
@@ -131,7 +133,7 @@ async def ask_slavik_about_art(
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
         if ref_parts:
             content.append({"type": "text", "text": "Исходные референсы заказа (для сравнения сходства):"})
-            for r_lbl, r_part in ref_parts[:4]:
+            for r_lbl, r_part in ref_parts[:6]:
                 if r_lbl:
                     content.append({"type": "text", "text": str(r_lbl)[:240]})
                 if r_part:
@@ -151,9 +153,10 @@ async def ask_slavik_about_art(
             timeout=timeout,
         )
         data = _extract_json_obj(str(res.get("content") or ""))
-        if not isinstance(data, dict):
-            return ArtCall()
-        if can_redo and str(data.get("do") or "").strip().lower() == "redo":
+        action = str(data.get("do") or "").strip().lower() if isinstance(data, dict) else ""
+        if action not in ("send", "redo"):
+            return ArtCall(available=False, error="invalid_decision")
+        if can_redo and action == "redo":
             raw_mode = str(data.get("mode") or "").strip().lower()
             rmode = "in_place" if raw_mode in ("in_place", "inplace", "edit", "local", "patch") else "redraw"
             slavik_fix = re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:500]
@@ -166,4 +169,4 @@ async def ask_slavik_about_art(
         return ArtCall(original=bool(original_part and data.get("original") is True), say=clean_caption(data.get("say")) if can_say else "")
     except Exception as e:
         log.warning("Slavik's word on an art was not received: %s", e)
-        return ArtCall()
+        return ArtCall(available=False, error=type(e).__name__)

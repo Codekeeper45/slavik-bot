@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 CORE_TESTS = [
+    "tests/test_v341_astra_fixes.py",
     "tests/test_peak8.py",
     "tests/test_audit_fixes.py",
     "tests/test_v318_gemini_search_and_youtube.py",
@@ -64,9 +65,12 @@ def check_budgets() -> list[str]:
 
 
 def run_core_tests(python_bin: str) -> int:
-    present = [t for t in CORE_TESTS if (ROOT / t).exists()]
-    cmd = [python_bin, "-m", "pytest", "-q", *present]
-    print(f"[pytest] Running {len(present)} core test files...")
+    missing = [t for t in CORE_TESTS if not (ROOT / t).is_file()]
+    if missing:
+        print("[FAIL] Missing required tests:", *missing, file=sys.stderr)
+        return 2
+    cmd = [python_bin, "-m", "pytest", "-q", *CORE_TESTS]
+    print(f"[pytest] Running {len(CORE_TESTS)} core test files...")
     t0 = time.monotonic()
     res = subprocess.run(cmd, cwd=str(ROOT), env={**__import__("os").environ, "PYTHONPATH": str(ROOT)})
     print(f"[pytest] Finished in {time.monotonic() - t0:.1f}s (rc={res.returncode})")

@@ -183,7 +183,7 @@ async def test_generate_art_tool_hands_the_order_message_to_the_pipeline(tmp_pat
         )
         out = await ToolExecutor(ctx).execute("generate_art", {"prompt": "сырники на столе", "no_refs": True})
         assert "abc15200" in out
-        assert art.kw["ask"] == {"msg_id": 4242, "author": "Лур", "text": "Славик, перерисуй, чтобы на столе были сырники!!!", "reply_to": 4200}
+        assert art.kw["ask"] == {"msg_id": 4242, "author": "Лур", "text": "Славик, перерисуй, чтобы на столе были сырники!!!", "reply_to": 4200, "composition": None}
         assert art.kw["raw_request"] == "сырники на столе"
     finally:
         await db.close()

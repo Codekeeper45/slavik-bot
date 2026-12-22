@@ -4,6 +4,7 @@ import asyncio
 import copy
 import html
 import json
+import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
@@ -118,13 +119,14 @@ async def consume_art_when_ready(check: Callable[[], Awaitable[QuotaDecision]]) 
 
     On 22.12 an order was refused for 18 seconds of cooldown and nobody came back to it (turn 6575). Limits are
     not touched: any other refusal, or a pause longer than ART_COOLDOWN_WAIT_SEC in total, is returned as is."""
-    deadline = time.monotonic() + ART_COOLDOWN_WAIT_SEC
+    remaining = ART_COOLDOWN_WAIT_SEC
     while True:
         q = await check()
         wait = float(getattr(q, "retry_after", 0) or 0)
-        if q.allowed or wait <= 0 or time.monotonic() + wait > deadline:
+        if q.allowed or wait <= 0 or wait > remaining:
             return q
-        await asyncio.sleep(wait + 0.3)
+        remaining -= wait
+        await asyncio.sleep(wait)
 
 
 def format_quota_denial_reason(q: QuotaDecision) -> str:
@@ -539,7 +541,7 @@ class QuotaManager:
         if not skip_cooldown and not is_dm and cd_sec > 0 and cb.get("last_art_ts"):
             since_art = now - float(cb["last_art_ts"])
             if since_art < cd_sec:
-                rem = max(1, int(cd_sec - since_art))
+                rem = max(1, math.ceil(cd_sec - since_art))
                 return QuotaDecision(
                     allowed=False,
                     should_warn=not silent,

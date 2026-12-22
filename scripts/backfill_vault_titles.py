@@ -22,10 +22,35 @@ if str(ROOT) not in sys.path:
 from slavik_bot.persona import auto_photo_title_from_desc
 
 
-def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8) -> dict[str, int]:
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8, reset_stale_vecs: bool = False) -> dict[str, int]:
+    mode = "rw" if apply else "ro"
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
+        if reset_stale_vecs:
+            # No historical vector hash exists. Only consider exact products of the old backfill.
+            rows = conn.execute("""
+                SELECT m.*, v.id AS vid, v.text AS indexed, v.vec AS old_vec FROM media_vault m
+                JOIN vec_index v ON v.chat_id=m.chat_id AND v.ref_id=m.id AND v.kind='vault'
+                WHERE m.source_kind='auto_photo' AND m.note != '' AND m.vision_desc != ''
+                  AND v.vec IS NOT NULL AND substr(m.note, 1, length(m.title)) != m.title
+            """).fetchall()
+            targets = []
+            for row in rows:
+                title = auto_photo_title_from_desc(row["vision_desc"], row["sender_name"] or "", limit=80)
+                text = f"{title} {row['tags'] or ''} {row['vision_desc']}".strip()[:1200]
+                if title == row["title"] and text == row["indexed"]:
+                    targets.append((row["vid"], text, row["id"], title, row["old_vec"]))
+            for vid, _, mid, _, _ in targets[:sample]:
+                print(f"  vault #{mid}: vec_index #{vid}")
+            changed = len(targets)
+            if apply:
+                with conn:
+                    changed = conn.executemany("""
+                        UPDATE vec_index SET vec=NULL, dim=0 WHERE id=? AND text=?
+                        AND EXISTS (SELECT 1 FROM media_vault WHERE id=? AND title=?) AND vec=?
+                    """, targets).rowcount
+            return {"matched": len(rows), "updated": changed, "applied": int(apply and changed > 0)}
         rows = conn.execute(
             """
             SELECT id, chat_id, title, note, vision_desc, sender_name
@@ -50,10 +75,9 @@ def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8
 
         if apply and updates:
             with conn:
-                conn.executemany(
-                    "UPDATE media_vault SET title = ? WHERE id = ?",
-                    [(new_t, mid) for new_t, mid, _, _, _ in updates],
-                )
+                updates = [(new_t, mid, cid, old_t, vis) for new_t, mid, cid, old_t, vis in updates
+                           if conn.execute("UPDATE media_vault SET title=? WHERE id=? AND title=?",
+                                           (new_t, mid, old_t)).rowcount]
                 # Refresh vec_index & vec_fts via indexed (chat_id, kind, ref_id) and O(1) FTS5 rowid (= vec_index.id)
                 has_vec = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_index'"
@@ -74,7 +98,7 @@ def backfill_vault_titles(db_path: Path, *, apply: bool = False, sample: int = 8
                             ).fetchone()
                             if vr:
                                 vid_row = int(vr["id"])
-                                conn.execute("UPDATE vec_index SET text = ? WHERE id = ?", (txt, vid_row))
+                                conn.execute("UPDATE vec_index SET text = ?, vec = NULL, dim = 0 WHERE id = ?", (txt, vid_row))
                                 if has_fts:
                                     # FTS5 rowid is synchronized with vec_index.id (O(1) lookup, never full-scan vec_id!)
                                     conn.execute("DELETE FROM vec_fts WHERE rowid = ?", (vid_row,))
@@ -92,9 +116,11 @@ def main() -> int:
     ap.add_argument("--db", default=str(ROOT / "data" / "slavik.db"))
     ap.add_argument("--apply", action="store_true", help="Write changes (default is read-only dry-run)")
     ap.add_argument("--dry-run", action="store_true", help="Preview only (default)")
+    ap.add_argument("--reset-stale-vecs", action="store_true",
+                    help="Only invalidate candidate embeddings for previously renamed photos. May include already refreshed vectors.")
     ap.add_argument("--sample", type=int, default=10)
     args = ap.parse_args()
-    stats = backfill_vault_titles(Path(args.db), apply=(args.apply and not args.dry_run), sample=args.sample)
+    stats = backfill_vault_titles(Path(args.db), apply=(args.apply and not args.dry_run), sample=args.sample, reset_stale_vecs=args.reset_stale_vecs)
     mode = "APPLIED" if stats["applied"] else "DRY-RUN"
     print(f"[{mode}] matched={stats['matched']} to_update={stats['updated']}")
     return 0

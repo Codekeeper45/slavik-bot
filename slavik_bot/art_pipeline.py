@@ -430,6 +430,46 @@ async def _refund_job_quota(job: "ArtJob") -> None:
         log.debug("art quota refund for %s failed: %s", job.job_id, e)
 
 
+def _reference_gaps(count: int, slots: list[int], edit_mode: bool, *, require_any: bool = True) -> str:
+    missing = [f"#{i}" for i in range(1, count + 1) if i not in slots]
+    if not missing:
+        return ""
+    gaps = ", ".join(missing)
+    if require_any and not slots:
+        raise RuntimeError(f"Не удалось загрузить ни один из указанных референсов: {gaps}")
+    if edit_mode and 1 not in slots:
+        raise RuntimeError(f"Исходник правки #1 недоступен. Не загружены: {gaps}")
+    return f"Не загружены референсы {gaps}. Номера остальных сохранены."
+
+
+def _reference_gaps_en(count: int, slots: list[int]) -> str:
+    missing = [f"#{i}" for i in range(1, count + 1) if i not in slots]
+    if not missing:
+        return ""
+    return f"Note: Reference(s) {', '.join(missing)} failed to load; attached images keep their original slot numbers above."
+
+
+def _scene_with_cast(prompt: str, cast: list[str]) -> str:
+    """Replace legacy CAST sections with the structured roster."""
+    if not cast:
+        return prompt.strip()
+    lines: list[str] = []
+    in_cast = False
+    for line in prompt.splitlines():
+        stripped = line.strip()
+        header = stripped.lstrip("#* ").rstrip("* ").upper()
+        if header in ("CAST", "CAST:") or (header.startswith("CAST (") and header.endswith(("):", ")"))):
+            in_cast = True
+            continue
+        if in_cast:
+            if not stripped or line.lstrip().startswith(("- ", "* ")):
+                continue
+            in_cast = False
+        lines.append(line)
+    return "\n".join(lines).strip() + "\n\nCAST (who is who, not text for the picture):\n" + "\n".join(
+        f"- {member}" for member in cast)
+
+
 @dataclass
 class ArtJob:
     job_id: str
@@ -462,6 +502,12 @@ class ArtJob:
     delivery_callback: Any = field(default=None, repr=False)
     receipt_ids: list[int] = field(default_factory=list)
     qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
+
+    @property
+    def full_order(self) -> str:
+        source = str(self.ask.get("text") or "").strip()[:3000]
+        req = self.raw_request.strip()[:3000]
+        return "\n".join(dict.fromkeys(filter(None, (source, req))))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1737,7 +1783,7 @@ class ArtPipeline:
         notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:420]
         notes_block = f"УКАЗАНИЯ ПО РЕФЕРЕНСАМ (что именно брать / что игнорировать): {notes_clean}\n" if notes_clean else ""
         order_block = (
-            f"ЗАКАЗ ИЗ ЧАТА (слова человека и разговор перед заказом, это главное):\n{str(order_context).strip()[:3000]}\n"
+            f"ЗАКАЗ ИЗ ЧАТА (слова человека и разговор перед заказом, это главное):\n{str(order_context).strip()}\n"
             if str(order_context or "").strip() else ""
         )
         taste_block = f"ВКУС И ОБЛИК СЛАВИКА:\n{str(art_canon).strip()[:1600]}\n" if str(art_canon or "").strip() else ""
@@ -1772,7 +1818,7 @@ class ArtPipeline:
         )
         content: Any = user_msg
         if ref_images:
-            parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов в том порядке (`Image 1`, `Image 2`, ...), в каком их получит генератор:"}]
+            parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов с исходными номерами из подписей:"}]
             labels = list(ref_image_labels or [])
             for i, (raw_r, mime_r) in enumerate(ref_images[:6]):
                 lbl = labels[i] if i < len(labels) else f"Image #{i + 1}"
@@ -1814,16 +1860,14 @@ class ArtPipeline:
                         allow_fallback=False,
                     )
                     data = _extract_json_obj(res.get("content") or "")
-                    if data and data.get("prompt"):
+                    if data and isinstance(data.get("prompt"), str) and data["prompt"].strip():
                         for key, cap, lim in (("checklist", 20, 300), ("cast", 20, 300), ("staging", 14, 400)):
                             raw_list = data.get(key) if isinstance(data.get(key), list) else []
                             data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
                         for key in ("intent", "idea", "style"):
                             data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
-                        if data["cast"] and not edit_mode and "\nCAST (" not in str(data["prompt"]):
-                            # The look decided once reaches the painter whole: retold in the prompt, a man became "a cook" and a woman (22.12).
-                            data["prompt"] = f"{str(data['prompt']).rstrip()}\n\nCAST (who is who, not text for the picture):\n" + "\n".join(
-                                f"- {x}" for x in data["cast"])
+                        if not edit_mode:
+                            data["prompt"] = _scene_with_cast(data["prompt"], data["cast"])
                         note_helper("art_director", call_model == pm_vision_model, "" if call_model == pm_vision_model else last_err_detail)
                         return data
                     last_err_detail = f"{call_model}: no usable plan"
@@ -1860,6 +1904,7 @@ class ArtPipeline:
         checklist: Optional[list[str]] = None,
         ref_images: Optional[list[tuple[bytes, str]]] = None,
         ref_labels: Optional[list[str]] = None,
+        ref_slots: Optional[list[int]] = None,
         ref_notes: str = "",
         edit_mode: bool = False,
         expected_people: Optional[list[str]] = None,
@@ -1901,13 +1946,13 @@ class ArtPipeline:
             + (f"Дальше {len(refs)} референс(ов), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
             + "Сверь результат с запросом, со списком требований и с каждым референсом.\n"
             + (
-                f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()[:2000]}\n"
+                f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()}\n"
                 if str(order_context or "").strip() else ""
             )
             + (f"Суть заказа: {str(intent).strip()[:300]}\n" if str(intent or "").strip() else "")
-            + (f"Запрос пользователя: {raw_request[:4000]}\n" if raw_request else "")
+            + (f"Запрос пользователя: {raw_request}\n" if raw_request else "")
             + (f"Указания по референсам (что брать/игнорировать): {ref_notes_q}\n" if ref_notes_q else "")
-            + f"Промпт генератора: {prompt[:2500]}\n"
+            + f"Промпт генератора: {prompt}\n"
             + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
             + (
                 "Это ПРАВКА исходной картинки (РЕФЕРЕНС 1): ОБЯЗАТЕЛЬНО сравни РЕЗУЛЬТАТ с РЕФЕРЕНС 1 — проверь, что запрошенное изменение "
@@ -1963,7 +2008,8 @@ class ArtPipeline:
             content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1280, 90))
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
-            content.append({"type": "text", "text": f"РЕФЕРЕНС {i + 1}: {lbl[:1100]}"})
+            slot = ref_slots[i] if (ref_slots and i < len(ref_slots)) else i + 1
+            content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl[:1100]}"})
             content.append(await asyncio.to_thread(_vision_part, raw_r, mime_r, 1024, 86))
         qa_models = build_vision_fallback_chain(
             vision_model,
@@ -2149,11 +2195,13 @@ class ArtPipeline:
             job = cands[-1]
         if exact_caption is not None:
             job.ask["exact_caption"] = exact_caption
-        if clar not in job.pending_clarifications:
+        is_new = clar not in job.pending_clarifications
+        if is_new:
             job.pending_clarifications.append(clar)
         age_sec = max(0, int(now - float(job.created_at or now)))
         if not job.stage_generation_started:
-            job.raw_request = f"{job.raw_request}\nУточнение по ходу: {clar}"
+            if is_new:
+                job.raw_request = f"{job.raw_request}\nУточнение по ходу: {clar}"
             return {
                 "job_id": job.job_id,
                 "folded": True,
@@ -2413,6 +2461,9 @@ class ArtPipeline:
             ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
 
             # 1. Explicit agent-selected visual refs FIRST (NEVER evicted by auto-avatars out of the 6-image cap!)
+            slots: list[int] = []
+            slot_n = 0
+
             def _slot_directive(slot_num: int, own_art: bool = False) -> str:
                 if edit_mode and slot_num == 1:
                     return "BASE IMAGE TO EDIT — visibly apply the requested edits cleanly, redrawing affected regions/backgrounds as needed while keeping the rest consistent."
@@ -2427,6 +2478,7 @@ class ArtPipeline:
             for mid in (ref_msg_ids or [])[:6]:
                 if len(ref_images) >= 6:
                     break
+                slot_n += 1
                 try:
                     raw_m: Optional[bytes] = None
                     sniffed: Optional[str] = None
@@ -2444,46 +2496,47 @@ class ArtPipeline:
                         if m and m.media:
                             raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
                             sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
-                    if raw_m and sniffed and len(raw_m) < 16_000_000:
-                            ref_images.append((raw_m, sniffed))
-                            slot_n = len(ref_images)
-                            ref_sources.append(f"сообщ.#{int(mid)}")
-                            mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
-                            mr_db = cached_msg_rows.get(int(mid))
-                            if mr_db is None and int(mid) not in cached_msg_rows:
-                                mr_db = await self.db.get_message_by_id(job.chat_id, int(mid))
-                            ref_entries.append({
-                                "kind": "chat_msg",
-                                "msg_id": int(mid),
-                                "label": str((mr_db or {}).get("sender_name") or "")[:24],
-                            })
-                            art_gen_m = await self.db.get_art_generation(job.chat_id, int(mid))
-                            if edit_mode and slot_n == 1:
-                                if art_gen_m:
-                                    orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
-                                    orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:700]
-                                    desc_part = (
-                                        f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
-                                        f" — request: {orig_req_m} | scene: {orig_prm_m}]"
-                                    )
-                                else:
-                                    desc_part = ""
-                            elif art_gen_m:
+                    if raw_m and sniffed and sniffed.startswith("image/") and len(raw_m) < 16_000_000:
+                        mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
+                        mr_db = cached_msg_rows.get(int(mid))
+                        if mr_db is None and int(mid) not in cached_msg_rows:
+                            mr_db = await self.db.get_message_by_id(job.chat_id, int(mid))
+                        art_gen_m = await self.db.get_art_generation(job.chat_id, int(mid))
+                        if edit_mode and slot_n == 1:
+                            if art_gen_m:
                                 orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
-                                orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:520]
-                                desc_part = f" [ORIGINAL GENERATION METADATA — request: {orig_req_m} | scene: {orig_prm_m}]"
+                                orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:700]
+                                desc_part = (
+                                    f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
+                                    f" — request: {orig_req_m} | scene: {orig_prm_m}]"
+                                )
                             else:
-                                md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=360)
-                                desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
-                            dir_s = _slot_directive(slot_n, own_art=bool(art_gen_m))
-                            ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}{desc_part}) — {dir_s}")
-                            gen_ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}): {dir_s}")
+                                desc_part = ""
+                        elif art_gen_m:
+                            orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
+                            orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:520]
+                            desc_part = f" [ORIGINAL GENERATION METADATA — request: {orig_req_m} | scene: {orig_prm_m}]"
+                        else:
+                            md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=360)
+                            desc_part = f" [depicts: {md_vis}]" if md_vis else (f" [{mcap}]" if mcap else "")
+                        dir_s = _slot_directive(slot_n, own_art=bool(art_gen_m))
+                        ref_images.append((raw_m, sniffed))
+                        slots.append(slot_n)
+                        ref_sources.append(f"сообщ.#{int(mid)}")
+                        ref_entries.append({
+                            "kind": "chat_msg",
+                            "msg_id": int(mid),
+                            "label": str((mr_db or {}).get("sender_name") or "")[:24],
+                        })
+                        ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}{desc_part}) — {dir_s}")
+                        gen_ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}): {dir_s}")
                 except Exception as e:
                     log.debug("ref msg %s skipped: %s", mid, e)
 
             for mv_id in (ref_media_ids or [])[:6]:
                 if len(ref_images) >= 6:
                     break
+                slot_n += 1
                 item = cached_vault_rows.get(int(mv_id))
                 if item is None and int(mv_id) not in cached_vault_rows:
                     item = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
@@ -2491,17 +2544,17 @@ class ArtPipeline:
                     p = Path(item["file_path"])
                     raw_v = await asyncio.to_thread(p.read_bytes)
                     mime_m = _sniff_image_mime(raw_v) or item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
-                    if mime_m.startswith("image/"):
+                    if raw_v and mime_m.startswith("image/"):
                         ref_images.append((raw_v, mime_m))
-                        slot_n = len(ref_images)
+                        slots.append(slot_n)
                         v_title = re.sub(r"\s+", " ", str(item.get("title") or p.name)).strip()[:60]
                         v_vis = _clean_ref_desc(item.get("vision_desc") or "", max_len=220)
                         ref_sources.append(f"сейф#{int(mv_id)} ({v_title[:35]})")
                         ref_entries.append({
-                            "kind": "vault",
-                            "media_id": int(mv_id),
-                            "source_msg_id": int(item.get("source_msg_id") or 0),
-                            "title": v_title[:35],
+                        "kind": "vault",
+                        "media_id": int(mv_id),
+                        "source_msg_id": int(item.get("source_msg_id") or 0),
+                        "title": v_title[:35],
                         })
                         desc_part = "" if (edit_mode and slot_n == 1) else (f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]")
                         dir_s = _slot_directive(slot_n, own_art=is_bot_generated_media_item(item, bot_name=self.settings.bot_name))
@@ -2511,10 +2564,11 @@ class ArtPipeline:
             for rurl in (ref_urls or [])[:4]:
                 if len(ref_images) >= 6:
                     break
+                slot_n += 1
                 got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="explicit_ref_url")
                 if got_r:
                     ref_images.append(got_r)
-                    slot_n = len(ref_images)
+                    slots.append(slot_n)
                     ref_sources.append(f"веб-реф ({str(rurl)[:60]})")
                     ref_entries.append({"kind": "web_url", "url": str(rurl).strip()})
                     dir_s = _slot_directive(slot_n)
@@ -2528,34 +2582,26 @@ class ArtPipeline:
             for ep in (extra_ref_paths or [])[:4]:
                 if len(ref_images) >= 6:
                     break
+                slot_n += 1
                 if Path(ep).is_file():
                     p = Path(ep)
                     raw_e = await asyncio.to_thread(p.read_bytes)
                     mime_e = _sniff_image_mime(raw_e) or ("image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg"))
                     ref_images.append((raw_e, mime_e))
-                    slot_n = len(ref_images)
+                    slots.append(slot_n)
                     ref_sources.append(f"файл {p.name}")
                     ref_entries.append({"kind": "file", "name": p.name})
                     dir_s = _slot_directive(slot_n)
                     ref_labels.append(f"Reference image #{slot_n} (curated image {p.name}) — {dir_s}")
                     gen_ref_labels.append(f"Image #{slot_n}: {dir_s}")
 
-            has_explicit_visual_refs = bool(ref_images)
-            # Fail-loud guard (#2708): if caller explicitly requested visual refs without avatars/no_refs (OR in edit_mode
-            # where Image #1 MUST be the base image to edit, never silently replaced by a participant avatar!) and ZERO loaded -> abort!
-            _requested_explicit_visual = bool(
-                (ref_urls or []) or (ref_msg_ids or []) or (ref_media_ids or []) or (extra_ref_paths or [])
-            )
-            if (
-                _requested_explicit_visual
-                and not no_refs
-                and not has_explicit_visual_refs
-                and (edit_mode or (not (participant_names or []) and not include_sender_avatar))
-            ):
-                raise RuntimeError(
-                    "Не удалось скачать/загрузить ни один из указанных референсов "
-                    "(сайт референса не отдал картинку или сообщение недоступно). Попробуй другой URL или фото из чата."
-                )
+            gaps = _reference_gaps(slot_n, slots, edit_mode)
+            gaps_en = _reference_gaps_en(slot_n, slots)
+            if gaps:
+                pre_ref_context.insert(0, gaps)
+                ref_sources.append(gaps)
+            for entry, slot in zip(ref_entries, slots):
+                entry["slot"] = slot
 
             # 2 & 3. Resolve participant list cleanly (no yellow AVATAR pixel banners on individual slots; only cast-sheet when > free slots!)
             from .tool_domains.batch_helpers import layout_ref_slots, make_avatar_cast_sheet
@@ -2601,7 +2647,8 @@ class ArtPipeline:
             for sk in av_single_k:
                 nm, un_s, lbl, av = pending_avs[int(sk)]
                 ref_images.append(av)
-                slot_n = len(ref_images)
+                slot_n += 1
+                slots.append(slot_n)
                 ref_labels.append(f"Reference image #{slot_n} is the Telegram avatar/character of {nm} — preserve their recognizable appearance/face/character style from this avatar!")
                 gen_ref_labels.append(f"Image #{slot_n}: character appearance reference for {nm}")
                 ref_sources.append(f"аватар {nm}")
@@ -2612,7 +2659,8 @@ class ArtPipeline:
                     make_avatar_cast_sheet, [(nm, av[0], av[1]) for nm, _un, _lbl, av in sheet_items], tile=416
                 )
                 ref_images.append(sheet_img)
-                slot_n = len(ref_images)
+                slot_n += 1
+                slots.append(slot_n)
                 cast_list_s = ", ".join(f"{i + 1}. {nm}" for i, (nm, _, _, _) in enumerate(sheet_items))
                 ref_labels.append(
                     f"Reference image #{slot_n} is a CAST SHEET of {len(sheet_items)} chat members' Telegram avatars; each numbered "
@@ -2661,7 +2709,7 @@ class ArtPipeline:
                         ),
                     )
                 plan = await self.run_prompt_master(
-                    job.raw_request, chat, job.user_name, [r["title"] for r in lore_rows],
+                    job.full_order, chat, job.user_name, [r["title"] for r in lore_rows],
                     roster_lines=roster_lines, as_sticker=as_sticker, lore_context=pre_lore_ctx,
                     ref_context=pre_ref_context, ref_notes=ref_notes, edit_mode=edit_mode,
                     ref_images=ref_images, ref_image_labels=ref_labels,
@@ -2682,7 +2730,7 @@ class ArtPipeline:
             cropped_slots: list[int] = []
             if not edit_mode and isinstance(plan.get("crops"), dict):
                 for i, (raw, _) in enumerate(ref_images):
-                    box = plan["crops"].get(str(i + 1))
+                    box = plan["crops"].get(str(slots[i]))
                     if box and i < len(ref_entries) and ref_entries[i].get("kind") in ("chat_msg", "vault", "web_url", "file"):
                         try:
                             region = await asyncio.to_thread(art_evidence.crop, raw, box)
@@ -2691,7 +2739,7 @@ class ArtPipeline:
                                 ref_entries[i]["crop"] = box
                                 ref_labels[i] += " (cropped to selected subject)"
                                 gen_ref_labels[i] += " (cropped cleanly to isolated target subject)"
-                                cropped_slots.append(i + 1)
+                                cropped_slots.append(slots[i])
                         except Exception:
                             log.info("Invalid reference region, retaining source")
             prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
@@ -2704,6 +2752,8 @@ class ArtPipeline:
                 ] + plan_checklist[:19]
 
             # Build clean English-first generator prompt: scene FIRST, concise reference index AFTER (never front-load raw Russian lore/metadata!)
+            if gaps_en:
+                gen_ref_labels.append(gaps_en)
             if gen_ref_labels:
                 _map_hdr = (
                     "REFERENCE INDEX (EDIT MODE — Image #1 is the base image to edit cleanly):"
@@ -2733,6 +2783,7 @@ class ArtPipeline:
             if job.pending_clarifications:
                 _pre_clars = list(job.pending_clarifications)
                 prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars)
+                scene_prompt = f"{scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
                 job.applied_clarifications_count = len(_pre_clars)
             job.stage_generation_started = True
             flight.record("art.plan", dict(plan=plan, refs=ref_entries, labels=ref_labels, gen_labels=gen_ref_labels, prompt=prompt,
@@ -2762,7 +2813,7 @@ class ArtPipeline:
                 _late_edit_prompt = (
                     "EDIT MODE — Reference image #1 is the freshly rendered base image. Preserve its characters, composition, "
                     "and details, and apply ONLY these late user clarifications cleanly:\n"
-                    f"{_late_text}\n\nOriginal scene context: {scene_prompt[:900]}"
+                    f"{_late_text}\n\nCurrent order: {job.full_order}"
                 )
                 try:
                     _late_refs = [(img_bytes, mime)] + list(ref_images[:5])
@@ -2776,7 +2827,7 @@ class ArtPipeline:
                     job.qa_verdict = "Изменено после проверки, новая версия не проверена"
                     await art_evidence.variant(job, img_bytes, "clarified")
                 except Exception as le_err:
-                    log.warning("Late clarification edit pass failed for job %s (keeping base render): %s", job.job_id, le_err)
+                    raise RuntimeError(f"Не применено уточнение: {type(le_err).__name__}") from le_err
 
             await _drain_late_clarifications()
 
@@ -2786,8 +2837,8 @@ class ArtPipeline:
             if qa_on:
                 vis_model = await resolve_vision_model(self.db, chat, self.settings)
                 _qa_kw = {
-                    "raw_request": job.raw_request, "checklist": plan_checklist,
-                    "ref_images": ref_images, "ref_labels": ref_labels, "ref_notes": ref_notes_clean,
+                    "raw_request": job.full_order, "checklist": plan_checklist,
+                    "ref_images": ref_images, "ref_labels": ref_labels, "ref_slots": slots, "ref_notes": ref_notes_clean,
                     "edit_mode": bool(edit_mode),
                     "expected_people": expected_people_all, "unverified_people": unresolved_people,
                     "order_context": order_ctx, "intent": str(plan.get("intent") or ""),
@@ -2820,18 +2871,29 @@ class ArtPipeline:
                     from .art_review import ask_slavik_about_art
 
                     ref_thumbs: list[tuple[str, dict[str, Any]]] = []
-                    for idx_rt, (rb_t, rm_t) in enumerate(ref_images[:4]):
+                    for idx_rt, (rb_t, rm_t) in enumerate(ref_images[:6]):
                         lbl_t = ref_labels[idx_rt][:180] if idx_rt < len(ref_labels) else f"Ref #{idx_rt + 1}"
                         ref_thumbs.append((lbl_t, await asyncio.to_thread(_vision_part, rb_t, rm_t, 512, 82)))
 
                     async def _slavik_decides(remark: str, *, redone: bool, original=None):
-                        return await ask_slavik_about_art(
+                        decision = await ask_slavik_about_art(
                             db=self.db, llm=self.llm, settings=self.settings, chat=chat, author=job.user_name,
-                            order=(job.ask or {}).get("text") or job.raw_request, full_order=job.raw_request, remark=remark,
+                            order=(job.ask or {}).get("text") or job.raw_request, full_order=job.full_order, remark=remark,
                             image_part=await asyncio.to_thread(_vision_part, img_bytes, mime, 1280, 88),
                             original_part=original, ref_parts=ref_thumbs,
                             can_redo=not redone, can_say=not as_sticker, redone=redone, thread_id=int(thread_id or 0),
                         )
+
+                        if not decision.available:
+                            job.qa_verdict += f" Решение недоступно: {decision.error}"
+                            if job.qa_status in ("failed", "skipped"):
+                                clean_prob = str(remark or "").partition("|| FIX:")[0].strip()[:140]
+                                raise RuntimeError(
+                                    f"проверка нашла дефект ({clean_prob}), но принять решение о правке сейчас не удалось"
+                                    if clean_prob
+                                    else "не удалось проверить итоговую картинку"
+                                )
+                        return decision
 
                     call = await _slavik_decides(hint, redone=False)
                     if call.redo:
@@ -2871,7 +2933,7 @@ class ArtPipeline:
                                 verified=None if hint2 == "qa_skipped" else ok2)
                             if ok2 and hint2 != "qa_skipped":
                                 job.qa_status = "passed_with_notes" if hint2 else "passed"
-                                job.qa_verdict = f"ПЕРЕДЕЛАНО, замечания: {hint2[:240]}" if hint2 else "ПЕРЕДЕЛАНО, теперь OK"
+                                job.qa_verdict = f"ПЕРЕДЕЛАНО, замечания: {hint2[:240]}" if hint2 else f"ПЕРЕДЕЛАНО, теперь OK. Было: {hint[:240]}"
                                 if hint2:
                                     call = await _slavik_decides(hint2, redone=True)
                             else:
@@ -2890,7 +2952,7 @@ class ArtPipeline:
                     slavik_words = call.say
 
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
-            if len(job.pending_clarifications) > job.applied_clarifications_count:
+            while len(job.pending_clarifications) > job.applied_clarifications_count:
                 await _drain_late_clarifications()
                 if job.qa_status == "skipped":
                     slavik_words = ""
@@ -3489,11 +3551,16 @@ class ArtPipeline:
             sheet_ref_entries: list[dict[str, Any]] = []
             seen_uids: set[int] = set()
 
+            slots: list[int] = []
+            number = 0
+            explicit_visual_req = bool((ref_msg_ids or []) or (ref_media_ids or []) or (ref_urls or []))
             if include_sender_avatar:
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
+                    number += 1
                     ref_images.append(av)
-                    ref_labels.append(f"Reference image #{len(ref_images)} is the avatar/character of {job.user_name}")
+                    slots.append(number)
+                    ref_labels.append(f"Reference image #{number} is the avatar/character of {job.user_name}")
                     sheet_ref_entries.append({"kind": "avatar", "name": job.user_name, "username": ""})
                     seen_uids.add(job.user_id)
 
@@ -3503,14 +3570,18 @@ class ArtPipeline:
                     uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
+                        number += 1
                         ref_images.append(av)
-                        ref_labels.append(f"Reference image #{len(ref_images)} is the avatar/character of {name_r} — preserve their recognizable look!")
+                        slots.append(number)
+                        ref_labels.append(f"Reference image #{number} is the avatar/character of {name_r} — preserve their recognizable look!")
                         sheet_ref_entries.append({"kind": "avatar", "name": name_r, "username": str(uname_r or "")})
                         seen_uids.add(uid_r)
 
+            visual_start = number
             for mid in ref_msg_ids[:2]:
                 if len(ref_images) >= 5:
                     break
+                number += 1
                 try:
                     m = await client.get_messages(job.chat_id, ids=int(mid))
                     if m and m.media:
@@ -3518,7 +3589,8 @@ class ArtPipeline:
                         sn = _sniff_image_mime(raw_m or b"") or _m_mime
                         if raw_m and sn:
                             ref_images.append((raw_m, sn))
-                            ref_labels.append(f"Reference image #{len(ref_images)} is a style/character reference from this chat — match its art style!")
+                            slots.append(number)
+                            ref_labels.append(f"Reference image #{number} is a style/character reference from this chat — match its art style!")
                             sheet_ref_entries.append({"kind": "chat_msg", "msg_id": int(mid)})
                 except Exception:
                     pass
@@ -3526,13 +3598,15 @@ class ArtPipeline:
             for mv_id in ref_media_ids[:2]:
                 if len(ref_images) >= 5:
                     break
+                number += 1
                 it = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
                 if it and it.get("file_path") and Path(it["file_path"]).is_file():
                     rb = await asyncio.to_thread(Path(it["file_path"]).read_bytes)
                     sn = _sniff_image_mime(rb)
                     if sn:
                         ref_images.append((rb, sn))
-                        ref_labels.append(f"Reference image #{len(ref_images)} is from this chat's visual gallery ({it.get('title','')}).")
+                        slots.append(number)
+                        ref_labels.append(f"Reference image #{number} is from this chat's visual gallery ({it.get('title','')}).")
                         sheet_ref_entries.append({
                             "kind": "vault",
                             "media_id": int(mv_id),
@@ -3543,11 +3617,22 @@ class ArtPipeline:
             for rurl in (ref_urls or [])[:2]:
                 if len(ref_images) >= 5:
                     break
+                number += 1
                 got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="sticker_set_ref_url")
                 if got_r:
                     ref_images.append(got_r)
-                    ref_labels.append(f"Reference image #{len(ref_images)} is a Pinterest/web visual style reference — match its art style!")
+                    slots.append(number)
+                    ref_labels.append(f"Reference image #{number} is a Pinterest/web visual style reference — match its art style!")
                     sheet_ref_entries.append({"kind": "web_url", "url": str(rurl).strip()})
+
+            _vis_slots = [s for s in slots if s > visual_start]
+            if explicit_visual_req and not _vis_slots and not ref_images:
+                _reference_gaps(number, slots, False, require_any=True)
+            gaps_en = _reference_gaps_en(number, slots)
+            if gaps_en:
+                ref_labels.append(gaps_en)
+            for entry, slot in zip(sheet_ref_entries, slots):
+                entry["slot"] = slot
 
             # v4.9: Pure agency — no silent background chat ref mixing; only explicit agent-selected refs are used.
 
@@ -3585,7 +3670,7 @@ class ArtPipeline:
                             "Чистый белый фон вокруг каждого стикера",
                             "Единый узнаваемый персонаж и стиль во всех стикерах без сломанных рук/лиц",
                         ],
-                        ref_images=ref_images, ref_labels=ref_labels,
+                        ref_images=ref_images, ref_labels=ref_labels, ref_slots=slots,
                     )
                     if not ok_sh and hint_sh and hint_sh != "qa_skipped":
                         sheet_bytes, mime = await _call_generate_image(
@@ -3842,6 +3927,9 @@ class ArtPipeline:
         ref_ctx: list[str] = []
         ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
 
+        slots: list[int] = []
+        sn = 0
+
         def _sync_dir(slot_n: int) -> str:
             if edit_mode and slot_n == 1:
                 return "BASE IMAGE TO EDIT — visibly apply the requested edits cleanly, redrawing affected regions/backgrounds as needed while keeping the rest consistent."
@@ -3852,16 +3940,17 @@ class ArtPipeline:
             return "CHARACTER/STYLE REFERENCE — preserve recognizable appearance in a fresh scene."
 
         for mid in (ref_msg_ids or [])[:6]:
-            if len(ref_images) >= 6 or client is None:
+            if len(ref_images) >= 6:
                 break
+            sn += 1
+            if client is None:
+                continue
             try:
                 m = await client.get_messages(chat_id, ids=int(mid))
                 if m and m.media:
                     raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
                     sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
-                    if raw_m and sniffed:
-                        ref_images.append((raw_m, sniffed))
-                        sn = len(ref_images)
+                    if raw_m and sniffed and sniffed.startswith("image/"):
                         ds = _sync_dir(sn)
                         art_gen_s = await self.db.get_art_generation(chat_id, int(mid))
                         if art_gen_s:
@@ -3881,6 +3970,8 @@ class ArtPipeline:
                         else:
                             desc_s = ""
                             ref_ctx.append(f"сообщ.#{int(mid)}")
+                        ref_images.append((raw_m, sniffed))
+                        slots.append(sn)
                         ref_labels.append(f"Reference image #{sn} (chat msg #{int(mid)}{desc_s}) — {ds}")
                         gen_ref_labels.append(f"Image #{sn}: {ds}")
             except Exception:
@@ -3888,14 +3979,15 @@ class ArtPipeline:
         for mv_id in (ref_media_ids or [])[:6]:
             if len(ref_images) >= 6:
                 break
+            sn += 1
             item = await self.db.get_media_item_for_chat(int(mv_id), chat_id)
             if item and item.get("file_path") and Path(item["file_path"]).is_file():
                 p = Path(item["file_path"])
                 raw_v = await asyncio.to_thread(p.read_bytes)
                 mime_m = _sniff_image_mime(raw_v) or item.get("mime_type") or ("image/png" if p.suffix.lower() == ".png" else "image/jpeg")
-                if mime_m.startswith("image/"):
+                if raw_v and mime_m.startswith("image/"):
                     ref_images.append((raw_v, mime_m))
-                    sn = len(ref_images)
+                    slots.append(sn)
                     ds = _sync_dir(sn)
                     v_title = str(item.get("title") or p.name)[:50]
                     ref_labels.append(f"Reference image #{sn} (vault #{int(mv_id)}: {v_title}) — {ds}")
@@ -3904,30 +3996,37 @@ class ArtPipeline:
         for rurl in (ref_urls or [])[:4]:
             if len(ref_images) >= 6:
                 break
+            sn += 1
             got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="sync_ref_url")
             if got_r:
                 ref_images.append(got_r)
-                sn = len(ref_images)
+                slots.append(sn)
                 ds = _sync_dir(sn)
                 ref_labels.append(f"Reference image #{sn} (web visual reference) — {ds}")
                 gen_ref_labels.append(f"Image #{sn}: {ds}")
                 ref_ctx.append(f"веб-реф ({str(rurl)[:60]})")
-        for idx_e, ep in enumerate((extra_ref_paths or [])[:4], 1):
+        for ep in (extra_ref_paths or [])[:4]:
             if len(ref_images) >= 6:
                 break
+            sn += 1
             p = Path(ep)
             if p.is_file():
                 raw_e = await asyncio.to_thread(p.read_bytes)
                 mime_e = _sniff_image_mime(raw_e) or ("image/png" if p.suffix.lower() == ".png" else ("image/webp" if p.suffix.lower() == ".webp" else "image/jpeg"))
                 ref_images.append((raw_e, mime_e))
-                sn = len(ref_images)
+                slots.append(sn)
                 ds = _sync_dir(sn)
                 ref_labels.append(f"Reference image #{sn} (file {p.name}) — {ds}")
                 gen_ref_labels.append(f"Image #{sn}: {ds}")
                 ref_ctx.append(f"файл {p.name}")
-        _req_refs = bool((ref_urls or []) or (ref_msg_ids or []) or (ref_media_ids or []) or (extra_ref_paths or []))
-        if _req_refs and not ref_images:
-            raise RuntimeError("Не удалось загрузить ни один из указанных референсов для generate_art_to_file.")
+        gaps = _reference_gaps(sn, slots, edit_mode)
+        gaps_en = _reference_gaps_en(sn, slots)
+        if gaps:
+            ref_ctx.insert(0, gaps)
+            if gaps_en:
+                gen_ref_labels.append(gaps_en)
+            if report is not None:
+                report["missing_refs"] = gaps
         if use_prompt_master:
             plan = await self.run_prompt_master(
                 raw_request, chat, user_name, [r["title"] for r in lore_rows],
@@ -3939,7 +4038,7 @@ class ArtPipeline:
             plan = {"prompt": f"{style_prefix} {raw_request}".strip(), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
         if not edit_mode and isinstance(plan.get("crops"), dict):
             for i, (raw_c, _) in enumerate(ref_images):
-                box = plan["crops"].get(str(i + 1))
+                box = plan["crops"].get(str(slots[i]))
                 if box:
                     try:
                         reg = await asyncio.to_thread(art_evidence.crop, raw_c, box)
@@ -3967,7 +4066,7 @@ class ArtPipeline:
             ok, hint = await self.visual_qa_check(
                 img_bytes, mime, scene_prompt, vis_model, allow_nsfw,
                 raw_request=raw_request, checklist=list(plan.get("checklist") or []),
-                ref_images=ref_images, ref_labels=ref_labels, ref_notes=ref_notes_clean, edit_mode=edit_mode,
+                ref_images=ref_images, ref_labels=ref_labels, ref_slots=slots, ref_notes=ref_notes_clean, edit_mode=edit_mode,
             )
             if report is not None and not ok and hint:
                 report["self_check"] = hint[:700]

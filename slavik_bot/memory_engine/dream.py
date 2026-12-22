@@ -888,10 +888,13 @@ async def run_chat_dream(
         except Exception:
             pass
 
-    usage = (res or {}).get("usage") or {}
-    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    cost_usd, _ = estimate_usage_cost(model=model, input_tokens=in_tok, output_tokens=out_tok)
+    model = res.get("model") or model
+    usage = res.get("usage") or {}
+    in_tok = int(res.get("prompt_tokens", usage.get("prompt_tokens")) or usage.get("input_tokens") or 0)
+    out_tok = int(res.get("completion_tokens", usage.get("completion_tokens")) or usage.get("output_tokens") or 0)
+    cost_usd, _ = estimate_usage_cost(model=model, input_tokens=in_tok, output_tokens=out_tok,
+                                      cached_tokens=int(res.get("cached_tokens") or 0),
+                                      pricing_cfg=await db.get_pricing_config())
     summary_md = _render_dream_summary_md(verified, chat_title=chat_title, dream_date=today_s)
     stats = {
         "messages": len(kept_rows),

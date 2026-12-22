@@ -963,7 +963,7 @@ async def run_chat_curiosity_pass(
             final_content = re.sub(r"\s+", " ", str(dp.get("content") or "")).strip()[:520]
             if len(final_content) < 20:
                 continue
-            is_univ_kb = bool(dp.get("is_universal_knowledge", True))
+            is_univ_kb = dp.get("is_universal_knowledge") is True
             if is_univ_kb:
                 from .solution_kb import sanitize_global_knowledge_text
                 grounded_content = sanitize_global_knowledge_text(f"{final_content} (изучено {today_ru})")[:640]

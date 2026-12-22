@@ -557,6 +557,7 @@ class LLMClient:
         self._stt_key_idx = 0
         self._audio_proxy_cooldown_until: float = 0.0
         self._decisions_402_until = 0.0
+        self._decision_settings = None
         self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._usage_cb: Optional[Any] = None
@@ -805,12 +806,13 @@ class LLMClient:
         now = time.monotonic()
         n = len(keys)
         start = (getattr(self, "_google_key_turn", -1) + 1) % n
-        chosen = start
         for off in range(n):
             idx = (start + off) % n
             if float(cds.get((idx, wire_model), 0.0) or 0.0) <= now:
                 chosen = idx
                 break
+        else:
+            return -1, {}
         self._google_key_turn = chosen
         return chosen, {"Content-Type": "application/json", "Authorization": f"Bearer {keys[chosen]}"}
 
@@ -821,11 +823,6 @@ class LLMClient:
         self._google_key_cooldowns = cds
         dur = 86400.0 if status_code == 404 else (90.0 if status_code == 429 else 300.0)
         cds[(key_idx, wire_model)] = time.monotonic() + dur
-
-    def _google_headers(self) -> dict[str, str]:
-        """Next official Google key in turn."""
-        _, hdrs = self._pick_google_key()
-        return hdrs
 
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
         if model_spec.startswith(CUSTOM_PREFIX) and self.custom_base_url:
@@ -844,8 +841,10 @@ class LLMClient:
                 self._opencode_headers(session_key),
                 wire,
             )
-        if model_spec.startswith(("gemini-", "google/gemini-")):
-            return GOOGLE_OPENAI_URL, self._google_headers(), model_spec.rsplit("/", 1)[-1]
+        wire = model_spec.rsplit("/", 1)[-1]
+        if wire.lower().startswith("gemini-"):
+            _, headers = self._pick_google_key(wire)
+            return GOOGLE_OPENAI_URL, headers, wire
         return (
             self.settings.cliproxy_base_url,
             self._cliproxy_headers(session_key=session_key),
@@ -904,6 +903,14 @@ class LLMClient:
         )
         data.sort(key=lambda x: int(x.get("index", 0)))
         return [list(item.get("embedding") or []) for item in data]
+
+    async def restore_decisions_cooldown(self, db: Any) -> None:
+        self._decision_settings = db
+        try:
+            until = float(await db.get_setting("scaledown_402_until", "0"))
+        except (TypeError, ValueError):
+            return
+        self._decisions_402_until = time.monotonic() + max(0, min(21600, until - time.time()))
 
     async def _call_openrouter_decisions(
         self,
@@ -964,6 +971,11 @@ class LLMClient:
         if r.status_code != 200:
             if r.status_code == 402:
                 self._decisions_402_until = time.monotonic() + 21600
+                if self._decision_settings is not None:
+                    try:
+                        await self._decision_settings.set_setting("scaledown_402_until", str(time.time() + 21600))
+                    except Exception:
+                        log.warning("Could not persist ScaleDown cooldown", exc_info=True)
                 raise RuntimeError("OpenRouter Decisions HTTP 402 (нет баланса), пауза на 6 ч")
             raise RuntimeError(f"OpenRouter Decisions {model} HTTP {r.status_code}: {r.text[:240]}")
         data = r.json()
@@ -1539,6 +1551,10 @@ class LLMClient:
             )
             pool = non_terra if session_key == "chat_digest" else (non_terra + (TERRA,))
         raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
+        if session_key.startswith(("chat_digest", "chat_scan")):
+            raw_candidates = [m for m in raw_candidates if m.rsplit("/", 1)[-1] != TERRA]
+            if not raw_candidates:
+                raise RuntimeError("Terra недоступна для массового чтения без резервной модели")
         candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
         last_err: Optional[Exception] = None
         started = time.monotonic()
@@ -1556,12 +1572,10 @@ class LLMClient:
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
             g_key_idx = -1
             if base_url == GOOGLE_OPENAI_URL:
-                g_keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
-                if not g_keys:
-                    last_err = RuntimeError("GOOGLE_GENAI_API_KEYS не настроены для Gemini")
-                    log.warning("Skipping %s: no official GOOGLE_GENAI_API_KEYS configured", mdl_spec)
+                if not headers.get("Authorization"):
+                    last_err = RuntimeError("GOOGLE_GENAI_API_KEYS: нет доступных ключей для " + wire_model)
                     continue
-                g_key_idx, headers = self._pick_google_key(wire_model)
+                g_key_idx = self._google_key_turn
             payload: dict[str, Any] = {
                 "model": wire_model,
                 "messages": dialogue_messages(messages, mdl_spec) if dialogue else messages,
@@ -1607,6 +1621,8 @@ class LLMClient:
                             break
                         self._cool_google_key(g_key_idx, wire_model, r.status_code)
                         g_key_idx, headers = self._pick_google_key(wire_model)  # a spent or older key: the next one may still have the model
+                        if g_key_idx < 0:
+                            break
                         r = await chat_post(self._http.post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
@@ -2056,6 +2072,8 @@ class LLMClient:
 
         for mdl_spec in cand_specs:
             base_url, headers, wire_mdl = self._resolve_endpoint(mdl_spec, session_key="document_vision")
+            if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
+                continue
             url = f"{base_url}/chat/completions"
             payload: dict[str, Any] = {
                 "model": wire_mdl,
@@ -2525,6 +2543,8 @@ class LLMClient:
                 is_oc = mdl_spec.startswith("opencode-go/")
                 is_muse = "muse-ember" in mdl_spec.lower() or "muse-spark" in mdl_spec.lower()
                 base_url, headers, wire_mdl = self._resolve_endpoint(mdl_spec, session_key="video_vision")
+                if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
+                    continue
                 url = f"{base_url}/chat/completions"
                 if is_oc:
                     content_parts: list[dict[str, Any]] = [
@@ -3563,6 +3583,8 @@ class LLMClient:
 
         async def _call_gemini_image(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]]) -> Optional[tuple[bytes, str]]:
             base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
+            if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
+                return None
             content: list[dict[str, Any]] = [{"type": "text", "text": prm}]
             for rb, rm, _rext in refs_n[:6]:
                 b64 = base64.b64encode(rb).decode("ascii")
@@ -3639,6 +3661,8 @@ class LLMClient:
 
         async def _call_openai_edits(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]]) -> Optional[tuple[bytes, str]]:
             base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
+            if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
+                return None
             hdr_auth = {k: v for k, v in headers.items() if k.lower() != "content-type"}
             mdl_low = cand_mdl.lower()
             is_gpt_img = "gpt-image" in mdl_low
@@ -3736,6 +3760,8 @@ class LLMClient:
 
         async def _call_openai_generations(cand_mdl: str, prm: str) -> Optional[tuple[bytes, str]]:
             base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
+            if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
+                return None
             mdl_low = cand_mdl.lower()
             is_gpt_img = "gpt-image" in mdl_low
             is_gpt_img_26 = "gpt-image-2.6" in mdl_low
