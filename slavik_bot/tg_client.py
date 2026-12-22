@@ -107,6 +107,7 @@ from .persona import (
     DEFAULT_PERSONAS,
     SELF_LORE,
     SLAVIK_SELF_CORE,
+    auto_photo_title_from_desc,
     build_dynamic_context_block,
     build_static_system_prompt,
     without_bot_name,
@@ -1336,13 +1337,24 @@ class SlavikUserbot:
         return int(getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None) or 0)
 
     def _on_helper_state(self, name: str, ok: bool, detail: str = "") -> None:
-        """A helper model answered or failed (speech director, Decision-1 entries, embeddings): Embro hears of outages."""
+        """A helper layer answered or failed (director, initiative, embeddings, art, lore, memory): Embro hears of outages."""
         if not getattr(self, "client", None) or not getattr(self, "authorized", False):
             return
+        if ok and name in ("director", "initiative", "embeddings") and hasattr(self.llm, "clear_opencode_go_429"):
+            self.llm.clear_opencode_go_429()
         if ok and self.diag.helper_healthy(name):
             return
+        fallback_detail = ""
+        if (
+            not ok
+            and not detail
+            and name in ("director", "initiative", "embeddings")
+            and hasattr(self.llm, "is_opencode_go_cooled")
+            and self.llm.is_opencode_go_cooled()
+        ):
+            fallback_detail = str(getattr(self.llm, "_opencode_limit_text", "") or "")
         self._spawn_bg(self.diag.note_helper(
-            name, ok, detail or ("" if ok else str(getattr(self.llm, "_opencode_limit_text", "") or "")),
+            name, ok, detail or fallback_detail,
             alert_fn=self._send_owner_alert,
         ))
 
@@ -1813,7 +1825,7 @@ class SlavikUserbot:
             title = (
                 f"Стикер ({sender_name}{': ' + pack_short if pack_short else ''})"
                 if is_sticker else
-                (caption[:80] if caption.strip() else f"Фото от {sender_name}")
+                auto_photo_title_from_desc(desc, sender_name, limit=80)
             )
             vid = await self.db.save_media_item(
                 chat_id=chat_id,
@@ -1843,7 +1855,7 @@ class SlavikUserbot:
                     "ref_id": int(vid),
                     "ts": now,
                     "author": f"галерея #{vid} [{media_label} от {sender_name}]",
-                    "text": f"{title} {tags_str} {desc} {caption}".strip(),
+                    "text": f"{title} {tags_str} {desc}".strip(),
                 })
                 # Ref Engine 2.0: separate caption_text, local Tesseract + VLM OCR (pixels!) & visual_desc
                 ref_ocr_text = ""
@@ -4286,6 +4298,11 @@ class SlavikUserbot:
         )
         if lore_source != "ok" and gather_branch_status.get("lore_community") == "ok":
             gather_branch_status["lore_community"] = lore_source
+        _lc_status = str(gather_branch_status.get("lore_community") or "ok")
+        if _lc_status == "ok":
+            self._on_helper_state("lore", True)
+        else:
+            self._on_helper_state("lore", False, f"lore_community={_lc_status}")
         _pre_marks.append(("gather", time.monotonic()))
         # Keep the compact version map in the visible conversation. Only enrich the latest three.
         visible_ids = {m.get("msg_id") for m in recent if not m.get("_other_topic")}
@@ -4624,10 +4641,19 @@ class SlavikUserbot:
                 s1_res = await _run_s1_recall()
                 if s1_res is not None:
                     stable_world_block = s1_res.stable_world_block or ""
+                    if getattr(s1_res, "timed_out", False):
+                        self._on_helper_state(
+                            "memory",
+                            False,
+                            f"recall_system1 timeout ({round(float(getattr(s1_res, 'elapsed_ms', 0.0) or 0.0))}ms)",
+                        )
+                    else:
+                        self._on_helper_state("memory", True)
             except asyncio.CancelledError:
                 raise
             except Exception as _s1_e:
                 log.debug("Memory3 System 1 recall skipped: %s", _s1_e)
+                self._on_helper_state("memory", False, f"recall_system1: {type(_s1_e).__name__}: {str(_s1_e)[:160]}")
             # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
             if _is_slavik_persona:
                 stable_world_block = (
@@ -6419,7 +6445,26 @@ class SlavikUserbot:
                         "id": int(x["id"]),
                         "family": x["family"],
                         "tier": x.get("tier"),
-                        "score": round(float(x.get("_score") or x.get("score") or 0.0), 3),
+                        "score": round(
+                            float(
+                                x["_score"]
+                                if x.get("_score") is not None
+                                else (
+                                    x["score"]
+                                    if x.get("score") is not None
+                                    else max(
+                                        float(x.get("score_dense") or 0.0),
+                                        float(x.get("score_lex") or 0.0),
+                                    )
+                                )
+                            ),
+                            4,
+                        ),
+                        "score_lex": x.get("score_lex"),
+                        "score_dense": x.get("score_dense"),
+                        "p_lex": x.get("p_lex"),
+                        "p_dense": x.get("p_dense"),
+                        "exact": bool(x.get("exact_hit")),
                         "stmt": str(x["statement"])[:140],
                     }
                     for x in _s1_facts[:10]

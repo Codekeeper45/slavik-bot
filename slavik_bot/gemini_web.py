@@ -192,8 +192,8 @@ async def _call_gemini_v1beta(
             if _is_cooled(tag):
                 continue
             body = dict(payload)
-            # gemini-2.5-flash-lite rejects thinkingConfig
-            if isinstance(body.get("generationConfig"), dict) and "thinkingConfig" in body["generationConfig"]:
+            # gemini-2.5-flash-lite rejects thinkingConfig; keep thinkingBudget=0 on 3.x for fast YouTube analysis
+            if mdl.startswith("gemini-2.5-") and isinstance(body.get("generationConfig"), dict) and "thinkingConfig" in body["generationConfig"]:
                 gc = dict(body["generationConfig"])
                 gc.pop("thinkingConfig", None)
                 body["generationConfig"] = gc

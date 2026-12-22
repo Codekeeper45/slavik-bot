@@ -17,7 +17,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж (`ffmpeg`, `read_skill('video_studio')`), стримы (`stream_moments`), OCR, код. "
                 "Docker (1ГБ, 2CPU, /workspace 250МБ, без сети и `glob('/**')`). "
-                "Отправка: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`/`edit_my_message`. "
+                "Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`/`edit_my_message`. "
                 "SDK: `download_media`, `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, compare_records, help_api."
             ),
             "parameters": {
@@ -52,8 +52,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "КОГДА: арт/мем/стикер (as_sticker→512 WebP), до 6/ход (один альбом). "
-                "Рефы для новой сцены: оригиналы героев (find_chat_references/web_image_search), не свои прошлые арты. Правка: edit_mode=true. Идея кадра: composition."
+                "КОГДА: арт/мем/стикер (as_sticker→512 WebP), до 6/ход (альбом). "
+                "Рефы новой сцены: оригиналы героев (find_chat_references/web_image_search), не свои арты. Правка: edit_mode=true. Идея: composition."
             ),
             "parameters": {
                 "type": "object",
@@ -184,7 +184,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "КОГДА: сейф. looks: внешность query или автора. learn_look: персонаж query, либо без query если автор представился в ответе на своё фото. Черты note, message_id фото. forget_look: message_id. similar: похожие фрагменты по message_id. box=[x1,y1,x2,y2] 0..1000.",
+            "description": "КОГДА: сейф. looks: внешность query/автора. learn_look: персонаж query (или без query в ответе автора на своё фото), черты note, message_id. forget_look: message_id. similar: похожие по message_id. box=[x1,y1,x2,y2] 0..1000.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -376,15 +376,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_info",
             "description": (
-                "КОГДА: список участников/админов чата (user_id, @username, упоминание [Имя](tg://user?id=ID) без ника), "
-                "инфо о текущем или другом чате/группе (описание, число людей, закреп), профиль участника или список всех чатов/групп Славика."
+                "КОГДА: участники/админы чата (user_id, @nick, [Имя](tg://user?id=ID)), "
+                "инфо о текущей/другой группе (описание, закреп), профиль или список чатов Славика."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["info", "members", "admins", "user", "my_chats"]},
-                    "chat_query": {"type": "string", "description": "Название, @nick или chat_id другой группы (пусто = текущий чат)."},
-                    "query": {"type": "string", "description": "Поиск по имени/@nick (members/my_chats) или цель для user."},
+                    "chat_query": {"type": "string", "description": "Название/@nick/chat_id (пусто = текущий)."},
+                    "query": {"type": "string", "description": "Поиск по имени/@nick или цель user."},
                     "limit": {"type": "integer", "default": 100},
                 },
             },
@@ -629,7 +629,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: тихо запомнить факт/портрет (family='portrait'+target_user), знание/термин/ассортимент темы чата (family='domain'+title+cues), сдвиг опыта (family='self_evolution') или визуал/стикер через refs (sticker:id, vault:id, art:mid, msg:mid). research_ref=R-id: заметка только в исследование. Без отчёта.",
+            "description": "КОГДА: тихо запомнить факт/портрет (portrait+target_user), знание темы чата (domain+title+cues), опыт (self_evolution) или визуал/стикер в refs (sticker/vault/art/msg:id). research_ref=R-id: заметка в исследование.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -962,18 +962,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_sql",
             "description": (
-                "КОГДА: быстрый SQL SELECT (~10мс) по кэшу чата `chat_messages` "
+                "КОГДА: SQL SELECT (~10мс) по `chat_messages` "
                 "(msg_id, ts, date_local, hour_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id; "
-                "word_count/char_len/lower). С date_from/period пробелы дозагружаются из Telegram (`coverage`)."
+                "word_count/char_len/lower). С period/date_from дозагрузит из TG (`coverage`)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "sql": {"type": "string", "description": "Read-only SELECT/WITH по `chat_messages`."},
+                    "sql": {"type": "string", "description": "Read-only SELECT/WITH."},
                     "period": {"type": "string", "description": "today|yesterday|last_24h|last_3d|last_7d|last_30d"},
                     "date_from": {"type": "string", "description": "YYYY-MM-DD[ HH:MM]"},
                     "date_to": {"type": "string"},
-                    "params": {"type": "array", "items": {"type": "string"}, "description": "Позиционные `?`."},
+                    "params": {"type": "array", "items": {"type": "string"}, "description": "Параметры `?`."},
                     "limit": {"type": "integer", "default": 100},
                 },
                 "required": ["sql"],
@@ -1023,9 +1023,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "video_director",
             "description": (
-                "КОГДА: видеомонтаж, бит-эдит, клип в Kimo MCP, мешап (простой: toster_archive mashup) или перевод/дубляж видео "
-                "(субагент GPT 6.2 Sol сам подбирает исходники/голоса шоу, монтирует, проверяет глазами+ушами, отправляет). "
-                "Ролик выдаёт всегда; без пометок «монтаж». Синтез в brief не запрещай без просьбы."
+                "КОГДА: монтаж, бит-эдит, клип Kimo MCP, мешап (простой: toster_archive mashup) или дубляж "
+                "(субагент GPT 6.2 Sol подбирает исходники/голоса, монтирует, проверяет, шлёт). "
+                "Всегда без пометок «монтаж»; синтез не запрещай без просьбы."
             ),
             "parameters": {
                 "type": "object",

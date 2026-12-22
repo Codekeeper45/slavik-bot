@@ -470,6 +470,26 @@ def format_relationship_vector(
     return ", ".join(bits)
 
 
+def auto_photo_title_from_desc(desc: str, sender_name: str, limit: int = 80) -> str:
+    """Concise visual title for an auto-saved chat photo from its VLM description (never raw chat caption)."""
+    raw = re.sub(r"\s+", " ", str(desc or "")).strip()
+    if raw:
+        raw = re.sub(
+            r"(?i)^(?:на\s+(?:картинке|изображении|фотографии|фото|скриншоте|меме|кадре)\s*(?:изображен[аоы]?|показан[аоы]?|виден|видна|видно|находится)?\s*[:—-]*\s*)",
+            "",
+            raw,
+        ).strip()
+        first = re.split(r"(?<=[.!?])\s+|\s*\n\s*", raw, maxsplit=1)[0].strip(" .,:;—-")
+        cand = first or raw
+        if len(cand) > limit:
+            cut = cand[:limit].rsplit(" ", 1)[0].strip(" ,:;—-")
+            cand = cut if len(cut) >= 18 else cand[:limit].strip()
+        if cand:
+            return cand[0].upper() + cand[1:]
+    who = str(sender_name or "участника").strip()
+    return f"Фото от {who}"[:limit]
+
+
 def without_bot_name(text: str) -> str:
     """Words to look things up by, without calls to Slavik himself."""
     return re.sub(r"\s+", " ", re.sub(r"(?i)(?<!\w)(?:славик\w{0,2}|слав|slavik\w*)(?!\w)", " ", text or "")).strip(" ,.!?:;")

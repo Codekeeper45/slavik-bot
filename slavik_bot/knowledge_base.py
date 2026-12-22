@@ -547,15 +547,18 @@ async def search_lore_hybrid(
     if not visible_by_id:
         return []
 
-    # 1. Lane A: Exact keyword + Russian stems + 2-char domain acronyms
-    lex_hits = await db.search_lore(
-        q_all,
-        limit=max(8, int(limit) * 2),
-        chat_id=chat_id,
-        kind=kind,
-        focus_text=q_focus,
-        cooldown_slugs=cd,
-    )
+    # 1. Lane A: Exact keyword + Russian stems + 2-char domain acronyms (reuses already-fetched `all_rows`)
+    _sl_kw: dict[str, Any] = {
+        "limit": max(8, int(limit) * 2),
+        "chat_id": chat_id,
+        "kind": kind,
+        "focus_text": q_focus,
+        "cooldown_slugs": cd,
+    }
+    try:
+        lex_hits = await db.search_lore(q_all, all_rows=all_rows, **_sl_kw)
+    except TypeError:
+        lex_hits = await db.search_lore(q_all, **_sl_kw)
     lex_ids = [int(r["id"]) for r in lex_hits if int(r["id"]) in visible_by_id]
 
     # 2. Lane B: SQLite FTS5 BM25 over full article text (title + aliases + body content)
@@ -623,23 +626,27 @@ async def search_lore_hybrid(
         except Exception as _ne:
             log.debug("search_lore_hybrid neural leg skipped: %s", _ne)
 
-    # 4. Lane D: Pure-NumPy 256d subword dense fallback (0.3ms, zero network — catches paraphrased morphology offline!)
+    # 4. Lane D: Pure-NumPy 256d subword dense fallback (offloaded to thread so event loop never stalls)
     local_dense_ids: list[int] = []
     if not neural_ids and len(q_focus) >= 8:
-        try:
+        def _run_local_dense() -> list[int]:
             enc = _get_local_lore_encoder()
             q_loc = enc.encode(q_focus)
-            if q_loc is not None:
-                loc_hits: list[tuple[float, int]] = []
-                for rid, r in visible_by_id.items():
-                    doc_txt = f"{r.get('title') or ''} {r.get('aliases') or ''} {r.get('content') or ''}"
-                    dv = _article_vector(doc_txt)
-                    if dv is not None:
-                        sim = float(np.dot(q_loc, dv))
-                        if sim >= 0.34:
-                            loc_hits.append((sim, rid))
-                loc_hits.sort(key=lambda x: -x[0])
-                local_dense_ids = [rid for _, rid in loc_hits[:6]]
+            if q_loc is None:
+                return []
+            loc_hits: list[tuple[float, int]] = []
+            for rid, r in visible_by_id.items():
+                doc_txt = f"{r.get('title') or ''} {r.get('aliases') or ''} {r.get('content') or ''}"
+                dv = _article_vector(doc_txt)
+                if dv is not None:
+                    sim = float(np.dot(q_loc, dv))
+                    if sim >= 0.34:
+                        loc_hits.append((sim, rid))
+            loc_hits.sort(key=lambda x: -x[0])
+            return [rid for _, rid in loc_hits[:6]]
+
+        try:
+            local_dense_ids = await asyncio.to_thread(_run_local_dense)
         except Exception:
             pass
 

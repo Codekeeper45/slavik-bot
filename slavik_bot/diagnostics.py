@@ -17,14 +17,18 @@ from .time_parser import TZ_LOCAL, _WEEKDAY_MAP, compute_next_recurrence, parse_
 
 log = logging.getLogger("slavik.diag")
 
-# Helper models whose silence is invisible in the chat: name -> (what it is, what Slavik loses without it).
+# Helper layers whose silence is invisible in the chat: name -> (what it is, what Slavik loses without it).
 HELPERS: dict[str, tuple[str, str]] = {
     "director": ("режиссёр речи", "отвечает одна Terra, без подсказок"),
     "initiative": ("инициатива", "сам в разговор не вступает"),
     "embeddings": ("память по смыслу", "ищет только по словам"),
     "art_director": ("арт-директор картинок", "промпты для артов пишет запасная модель"),
+    "lore": ("лор чата", "отвечает без местных шуток и канона или только локальным поиском"),
+    "memory": ("память чата", "отвечает без воспоминаний из прошлых разговоров"),
 }
 HELPER_FAILS_TO_ALERT = 3
+# Only bundle a sibling helper that ALSO failed within this recent outage window (never a stale 1-off hiccup).
+HELPER_BUNDLE_WINDOW_SEC = 180.0
 
 
 class DiagnosticsMonitor:
@@ -43,6 +47,7 @@ class DiagnosticsMonitor:
         self._substitute_streak: dict[str, int] = {}
         self._substitute_lock = asyncio.Lock()
         self._helper_fails: dict[str, int] = {}
+        self._helper_fail_ts: dict[str, float] = {}
         self._helper_down: dict[str, bool] = {}
         self._helper_lock = asyncio.Lock()
 
@@ -97,20 +102,31 @@ class DiagnosticsMonitor:
         if name not in HELPERS or not callable(alert_fn):
             return ""
         async with self._helper_lock:
-            if name not in self._helper_down:
-                self._helper_down[name] = bool(str(await self.db.get_setting(f"helper_down:{name}", "") or "").strip())
+            for h in HELPERS:
+                if h not in self._helper_down:
+                    self._helper_down[h] = bool(str(await self.db.get_setting(f"helper_down:{h}", "") or "").strip())
             if ok:
                 self._helper_fails.pop(name, None)
+                self._helper_fail_ts.pop(name, None)
                 if not self._helper_down[name]:
                     return ""
                 self._helper_down[name] = False
                 await self.db.set_setting(f"helper_down:{name}", "")
                 await alert_fn(f"✅ Снова работает: {HELPERS[name][0]}.")
                 return "restored"
+            now_m = time.monotonic()
             self._helper_fails[name] = self._helper_fails.get(name, 0) + 1
+            self._helper_fail_ts[name] = now_m
             if self._helper_down[name] or self._helper_fails[name] < HELPER_FAILS_TO_ALERT:
                 return ""
-            down = [h for h in HELPERS if h == name or (self._helper_fails.get(h) and not self._helper_down.get(h))]
+            down = [
+                h for h in HELPERS
+                if h == name or (
+                    self._helper_fails.get(h)
+                    and not self._helper_down.get(h)
+                    and (now_m - float(self._helper_fail_ts.get(h, 0.0))) <= HELPER_BUNDLE_WINDOW_SEC
+                )
+            ]
             for h in down:
                 self._helper_down[h] = True
                 await self.db.set_setting(f"helper_down:{h}", str(int(time.time())))

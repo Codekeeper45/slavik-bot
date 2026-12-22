@@ -931,6 +931,7 @@ class Database:
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = _RollbackSafeWriteLock(self)
+        self._lore_cache: Optional[list[dict[str, Any]]] = None
 
     @property
     def ro_conn(self) -> aiosqlite.Connection:
@@ -2437,10 +2438,15 @@ class Database:
                 (slug, title, aliases, content, image_path, scope, time.time()),
             )
             await self.conn.commit()
+            self._lore_cache = None
 
     async def list_lore(self) -> list[dict[str, Any]]:
+        if self._lore_cache is not None:
+            return [dict(r) for r in self._lore_cache]
         cur = await self.ro_conn.execute("SELECT * FROM lore ORDER BY title ASC")
-        return [dict(r) for r in await cur.fetchall()]
+        rows = [dict(r) for r in await cur.fetchall()]
+        self._lore_cache = rows
+        return [dict(r) for r in rows]
 
     async def list_lore_for_chat(self, chat_id: int) -> list[dict[str, Any]]:
         """Strictly chat-scoped lore list (global + this chat only; never leaks DM or other groups)."""
@@ -2451,6 +2457,7 @@ class Database:
         async with self._write_lock:
             await self.conn.execute("DELETE FROM lore WHERE slug = ?", (slug,))
             await self.conn.commit()
+            self._lore_cache = None
 
     async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM lore WHERE slug = ?", (slug,))
@@ -2506,12 +2513,40 @@ class Database:
         *,
         focus_text: str = "",
         cooldown_slugs: Optional[set[str]] = None,
+        all_rows: Optional[list[dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
         """Scored keyword + Russian-stemmed lore match (trigger-weighted, word-bounded, optional cooldown).
 
         Supports 2-char domain acronyms (`nw`, `fw`, `7d`, `1m`, `3m`, `nb`, `ai`, `ии`, `рп`, `ау`) via exact
         whole-word matching while ignoring trivial 2-char stopwords, and boosts chat-local lore over global lore.
         kind: "all" | "community" (everything except Slavik's own `self_*` entries) | "self" (only those)."""
+        rows = all_rows if all_rows is not None else await self.list_lore()
+        if not rows:
+            return []
+        if len(rows) >= 24:
+            return await asyncio.to_thread(
+                self._score_lore_rows_sync,
+                rows,
+                text,
+                limit,
+                chat_id,
+                kind,
+                focus_text,
+                cooldown_slugs,
+            )
+        return self._score_lore_rows_sync(rows, text, limit, chat_id, kind, focus_text, cooldown_slugs)
+
+    @classmethod
+    def _score_lore_rows_sync(
+        cls,
+        all_rows: list[dict[str, Any]],
+        text: str,
+        limit: int,
+        chat_id: Optional[int],
+        kind: str,
+        focus_text: str,
+        cooldown_slugs: Optional[set[str]],
+    ) -> list[dict[str, Any]]:
         _STOP_2 = frozenset({
             "на", "по", "из", "от", "до", "за", "но", "да", "не", "ни", "ли", "же", "бы",
             "то", "ну", "ты", "вы", "мы", "он", "ее", "их", "им", "ей", "во", "ко", "со",
@@ -2533,13 +2568,13 @@ class Database:
             st: set[str] = set(ws)
             for w in ws:
                 if len(w) >= 3:
-                    st.update(self._lore_key_variants(w))
+                    st.update(cls._lore_key_variants(w))
             return st
 
         word_stems = _stems_of(words)
         focus_stems = _stems_of(focus_words) if focus_words else set()
         raw_tokens_stems = [
-            (self._lore_key_variants(w) | {w}) if len(w) >= 3 else {w}
+            (cls._lore_key_variants(w) | {w}) if len(w) >= 3 else {w}
             for w in raw_words
         ]
         cd = cooldown_slugs or set()
@@ -2551,7 +2586,7 @@ class Database:
             # Inflected multi-word phrase match (e.g. «пицца с ананасами» matches «пиццу с ананасами»)
             p_toks = [t for t in re.findall(r"[a-zа-я0-9]+", phrase) if len(t) >= 3]
             if len(p_toks) >= 2 and len(raw_tokens_stems) >= len(p_toks):
-                p_vars = [self._lore_key_variants(pt) | {pt} for pt in p_toks]
+                p_vars = [cls._lore_key_variants(pt) | {pt} for pt in p_toks]
                 for i in range(len(raw_tokens_stems)):
                     if not (p_vars[0] & raw_tokens_stems[i]):
                         continue
@@ -2572,11 +2607,10 @@ class Database:
                         return True
             return False
 
-        all_rows = await self.list_lore()
         local_scope = f"chat_{int(chat_id)}" if chat_id is not None else ""
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in all_rows:
-            if not self._lore_visible(r, chat_id):
+            if not cls._lore_visible(r, chat_id):
                 continue
             slug = str(r["slug"] or "")
             if slug in cd:
@@ -2605,7 +2639,7 @@ class Database:
                     elif kn in words:
                         score += 1.8
                     continue
-                kvars = self._lore_key_variants(kn)
+                kvars = cls._lore_key_variants(kn)
                 in_focus = bool(focus_words and (kn in focus_words or (kvars & focus_stems)))
                 in_all = (kn in words) or bool(kvars & word_stems)
                 if in_focus:

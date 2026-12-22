@@ -603,6 +603,10 @@ class LLMClient:
         self._opencode_429_until = max(float(getattr(self, "_opencode_429_until", 0.0) or 0.0), until)
         return dur
 
+    def clear_opencode_go_429(self) -> None:
+        """Drop stale OpenCode Go limit text once a request succeeds again."""
+        self._opencode_limit_text = ""
+
     def _mark_model_cooldown(self, mdl_spec: str, status_code: int, body_text: str = "") -> None:
         key = self._cooldown_key(mdl_spec)
         if not key:
@@ -692,8 +696,15 @@ class LLMClient:
         cb = getattr(self, "_helper_cb", None)
         if cb is None:
             return
+        if ok and name in ("director", "initiative", "embeddings"):
+            self.clear_opencode_go_429()
+        fallback_detail = (
+            getattr(self, "_opencode_limit_text", "")
+            if (not ok and name in ("director", "initiative", "embeddings") and self.is_opencode_go_cooled())
+            else ""
+        )
         try:
-            cb(name, ok, detail or ("" if ok else getattr(self, "_opencode_limit_text", "")))
+            cb(name, ok, detail or fallback_detail)
         except Exception as e:
             log.debug("Helper state callback failed: %s", e)
 
@@ -784,11 +795,37 @@ class LLMClient:
             h["Authorization"] = f"Bearer {self.custom_api_key}"
         return h
 
+    def _pick_google_key(self, wire_model: str = "") -> tuple[int, dict[str, str]]:
+        """Pick the next non-cooled official Google API key for `wire_model`."""
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not keys:
+            return -1, {"Content-Type": "application/json"}
+        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        self._google_key_cooldowns = cds
+        now = time.monotonic()
+        n = len(keys)
+        start = (getattr(self, "_google_key_turn", -1) + 1) % n
+        chosen = start
+        for off in range(n):
+            idx = (start + off) % n
+            if float(cds.get((idx, wire_model), 0.0) or 0.0) <= now:
+                chosen = idx
+                break
+        self._google_key_turn = chosen
+        return chosen, {"Content-Type": "application/json", "Authorization": f"Bearer {keys[chosen]}"}
+
+    def _cool_google_key(self, key_idx: int, wire_model: str, status_code: int) -> None:
+        if key_idx < 0:
+            return
+        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        self._google_key_cooldowns = cds
+        dur = 86400.0 if status_code == 404 else (90.0 if status_code == 429 else 300.0)
+        cds[(key_idx, wire_model)] = time.monotonic() + dur
+
     def _google_headers(self) -> dict[str, str]:
         """Next official Google key in turn."""
-        keys = self.settings.google_genai_api_keys or ("",)
-        self._google_key_turn = (getattr(self, "_google_key_turn", -1) + 1) % len(keys)
-        return {"Content-Type": "application/json", "Authorization": f"Bearer {keys[self._google_key_turn]}"}
+        _, hdrs = self._pick_google_key()
+        return hdrs
 
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
         if model_spec.startswith(CUSTOM_PREFIX) and self.custom_base_url:
@@ -850,6 +887,8 @@ class LLMClient:
             raise
         if r.status_code == 429:
             self.mark_opencode_go_429(r.text, default_sec=600.0)
+        elif r.status_code == 200:
+            self.clear_opencode_go_429()
         self._note_helper("embeddings", r.status_code == 200, "" if r.status_code == 200 else r.text[:400])
         r.raise_for_status()
         body = r.json()
@@ -1482,10 +1521,23 @@ class LLMClient:
     ) -> dict[str, Any]:
         from .flight import chat_post
         primary = model or self.settings.default_chat_model
-        dialogue = session_key.startswith(("chat_", "agenda_", "browser_bg_out_"))
+        dialogue = (
+            (session_key.startswith("chat_") and not session_key.startswith(("chat_digest", "chat_scan")))
+            or session_key.startswith(("agenda_", "browser_bg_out_"))
+        )
         pool = FALLBACK_CHAT_MODELS
         if dialogue and primary in (TERRA, FLASH):
             pool = (FLASH, "opencode-go/deepseek-v4.1-flash")
+        elif not dialogue:
+            # Background/helper calls try fast cheap models (`gpt-6-luna` first) BEFORE ever touching GPT 6.1 Terra.
+            # Bulk multi-chunk digests (`chat_digest`) never spill over onto Terra quota at all.
+            non_terra_raw = tuple(m for m in FALLBACK_CHAT_MODELS if m != TERRA)
+            non_terra = (
+                ("gpt-6-luna",) + tuple(m for m in non_terra_raw if m != "gpt-6-luna")
+                if "gpt-6-luna" in non_terra_raw
+                else non_terra_raw
+            )
+            pool = non_terra if session_key == "chat_digest" else (non_terra + (TERRA,))
         raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
         candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
         last_err: Optional[Exception] = None
@@ -1502,6 +1554,14 @@ class LLMClient:
                 log.warning("LLM fallback budget exhausted after %d candidates", idx)
                 break
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
+            g_key_idx = -1
+            if base_url == GOOGLE_OPENAI_URL:
+                g_keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+                if not g_keys:
+                    last_err = RuntimeError("GOOGLE_GENAI_API_KEYS не настроены для Gemini")
+                    log.warning("Skipping %s: no official GOOGLE_GENAI_API_KEYS configured", mdl_spec)
+                    continue
+                g_key_idx, headers = self._pick_google_key(wire_model)
             payload: dict[str, Any] = {
                 "model": wire_model,
                 "messages": dialogue_messages(messages, mdl_spec) if dialogue else messages,
@@ -1541,13 +1601,17 @@ class LLMClient:
                     f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                 )
                 if base_url == GOOGLE_OPENAI_URL:
-                    for _ in range(len(self.settings.google_genai_api_keys or ()) - 1):
+                    g_keys_n = len(tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip()))
+                    for _ in range(max(0, g_keys_n - 1)):
                         if r.status_code not in (401, 403, 404, 429):
                             break
-                        headers = self._google_headers()  # a spent or older key: the next one may still have the model
+                        self._cool_google_key(g_key_idx, wire_model, r.status_code)
+                        g_key_idx, headers = self._pick_google_key(wire_model)  # a spent or older key: the next one may still have the model
                         r = await chat_post(self._http.post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
+                    if r.status_code in (401, 403, 404, 429):
+                        self._cool_google_key(g_key_idx, wire_model, r.status_code)
                 if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key")):
                     body_low = (r.text or "").lower()
                     stripped_any = False

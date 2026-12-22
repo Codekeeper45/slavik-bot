@@ -1790,12 +1790,18 @@ class ArtPipeline:
         note_helper = getattr(self.llm, "_note_helper", None) or (lambda *_a: None)
         # One art director for every order: on the quick setting the text-only writer ran out of room on hard scenes (22.12).
         pm_effort = "medium"
+        last_err_detail = ""
         # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
         # round after a pause, then an honest failure that Slavik explains himself.
         for attempt in range(2 if ref_images else 1):
+            cands = _models()
             if attempt:
+                # Skip a useless 20s stall if every vision candidate is already in a long provider cooldown.
+                rem_fn = getattr(self.llm, "_cooldown_remaining", None)
+                if callable(rem_fn) and cands and all(float(rem_fn(m) or 0.0) > ART_DIRECTOR_RETRY_SEC + 15.0 for m in cands):
+                    break
                 await asyncio.sleep(ART_DIRECTOR_RETRY_SEC)
-            for call_model in _models():
+            for call_model in cands:
                 try:
                     res = await self.llm.chat_complete(
                         [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
@@ -1804,7 +1810,8 @@ class ArtPipeline:
                         reasoning_effort=pm_effort,
                         max_tokens=6400,
                         session_key="prompt_master",
-                        allow_fallback=not ref_images,
+                        # `_models()` already encodes the exact ordered fallback chain (both with and without refs).
+                        allow_fallback=False,
                     )
                     data = _extract_json_obj(res.get("content") or "")
                     if data and data.get("prompt"):
@@ -1813,16 +1820,18 @@ class ArtPipeline:
                             data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
                         for key in ("intent", "idea", "style"):
                             data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
-                        if data["cast"] and not edit_mode:
+                        if data["cast"] and not edit_mode and "\nCAST (" not in str(data["prompt"]):
                             # The look decided once reaches the painter whole: retold in the prompt, a man became "a cook" and a woman (22.12).
                             data["prompt"] = f"{str(data['prompt']).rstrip()}\n\nCAST (who is who, not text for the picture):\n" + "\n".join(
                                 f"- {x}" for x in data["cast"])
-                        note_helper("art_director", call_model == pm_vision_model)
+                        note_helper("art_director", call_model == pm_vision_model, "" if call_model == pm_vision_model else last_err_detail)
                         return data
+                    last_err_detail = f"{call_model}: no usable plan"
                     log.warning("Prompt master %s returned no usable plan", call_model)
                 except Exception as e:
+                    last_err_detail = f"{call_model}: {type(e).__name__}: {str(e)[:220]}"
                     log.warning("Prompt master %s (%s) failed: %s", "vision" if ref_images else "text", call_model, e)
-        note_helper("art_director", False)
+        note_helper("art_director", False, last_err_detail)
         if ref_images:
             raise RuntimeError(
                 "Рефы сейчас некому посмотреть: модели зрения не отвечают. Вслепую не рисую, иначе герои и руки выйдут наугад. "
