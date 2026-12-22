@@ -182,3 +182,27 @@ async def test_panel_gives_past_references_only_with_the_token(tmp_path):
         assert tc.get(url + "1", headers=auth).status_code == 404 and tc.get(url + "9", headers=auth).status_code == 404
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_comic_is_staged_panel_by_panel(tmp_path):
+    """v33.7: staged per hero, the masquerade comic lost its panels and the wrong guest vanished."""
+    import inspect
+    from slavik_bot.art_pipeline import ArtPipeline
+    rules = inspect.getsource(ArtPipeline.run_prompt_master)
+    assert "строка на КАДР, а не на героя" in rules and "в комиксе строка на кадр" in rules
+    assert "даже если на рефе другой момент истории" in rules
+
+
+def test_invented_order_takes_the_chat_but_not_the_old_talk(monkeypatch):
+    from scripts import art_replay
+    past = {"job": "old", "gen": {"chat_id": 5, "msg_id": 7, "raw_request": "старый заказ", "ref_notes": "x", "edit_mode": 1},
+            "old": {"refs": [{"kind": "avatar", "name": "A"}, {"kind": "avatar", "name": "B"}], "labels": ["A", "B"], "aspect_ratio": "1:1"},
+            "blocks": {"order_context": "старый разговор", "creative_ideas": "старые идеи", "art_canon": "вкус", "ref_context": ["про A", "про B"]}}
+    monkeypatch.setattr(art_replay, "load_case", lambda db, job: past)
+    case = art_replay.invented_case(None, {"id": "t1", "base": "old", "request": "двое играют на пианино", "refs": [1]})
+    assert case["ref_index"] == [1] and case["old"]["refs"] == [{"kind": "avatar", "name": "B"}] and case["old"]["labels"] == ["B"]
+    assert case["blocks"]["ref_context"] == ["про B"] and case["blocks"]["art_canon"] == "вкус" and "creative_ideas" not in case["blocks"]
+    assert "старый" not in case["blocks"]["order_context"] and case["gen"]["raw_request"] == "двое играют на пианино" and not case["gen"]["edit_mode"]
+    bare = art_replay.invented_case(None, {"id": "t2", "base": "old", "request": "гора"})
+    assert bare["old"]["refs"] == [] and bare["old"]["labels"] == [] and "ref_context" not in bare["blocks"]

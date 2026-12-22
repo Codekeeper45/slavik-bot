@@ -5,6 +5,10 @@ sends nothing to chats and does not touch anybody's limits. The base used by the
 
   python scripts/art_replay.py 4434c f88ac --out /tmp/replay            # only the art director's staging and prompt
   python scripts/art_replay.py 4434c --out /tmp/replay --draw                # and the picture (spends GPT Image)
+  python scripts/art_replay.py --orders my.json --out /tmp/replay            # invented orders inside a real chat
+
+An invented order: {"id": "t1", "base": "46d15", "request": "...", "refs": [0, 1], "aspect_ratio": "16:9"}. It takes the chat,
+its canon and the chosen references from the past art `base`; the talk and the ideas of that past order are left out.
 """
 from __future__ import annotations
 
@@ -71,6 +75,23 @@ def load_case(db: sqlite3.Connection, job: str) -> dict[str, Any]:
     return {"job": span["job_id"], "gen": gen, "old": old, "blocks": recorded_blocks(text)}
 
 
+def invented_case(db: sqlite3.Connection, order: dict[str, Any]) -> dict[str, Any]:
+    """A made-up order placed into the chat of a past art: its canon and chosen references, a new request."""
+    case = load_case(db, order["base"])
+    pick, old, blocks = list(order.get("refs") or []), case["old"], case["blocks"]
+    ref_lines = blocks.get("ref_context") or []
+    keep = {k: v for k, v in blocks.items() if k in ("art_canon", "lore_context", "recent_styles", "lessons")}
+    if pick and len(ref_lines) == len(old.get("refs") or []):
+        keep["ref_context"] = [ref_lines[i] for i in pick]
+    keep["order_context"] = f"Человек просит: {order['request']}"
+    cut = {k: [old[k][i] for i in pick] for k in ("refs", "labels", "gen_labels") if len(old.get(k) or []) > max(pick, default=-1)}
+    return {
+        "job": order["id"], "blocks": keep, "ref_index": pick,
+        "gen": {**case["gen"], "raw_request": order["request"], "ref_notes": order.get("ref_notes", ""), "edit_mode": 0},
+        "old": {"refs": [], "labels": [], **cut, "aspect_ratio": order.get("aspect_ratio", "")},
+    }
+
+
 async def replay(args: argparse.Namespace) -> None:
     from slavik_bot import art_evidence
     from slavik_bot.art_pipeline import ArtPipeline
@@ -94,12 +115,12 @@ async def replay(args: argparse.Namespace) -> None:
             await db.set_setting(k, v)
         pipe = ArtPipeline(db=db, llm=llm, sender=None, quotas=None, settings=st)  # type: ignore[arg-type]
 
-        async def one(job: str) -> None:
-            case = load_case(live, job)
+        async def one(job: str | dict[str, Any]) -> None:
+            case = invented_case(live, job) if isinstance(job, dict) else load_case(live, job)
             gen, old = case["gen"], case["old"]
             edit, refs, missing = bool(gen["edit_mode"]), [], []
             async with sem, httpx.AsyncClient(timeout=60, headers={"Authorization": f"Bearer {st.web_panel_token}"}) as http:
-                for i, e in enumerate(old.get("refs") or []):
+                for i, e in zip(case.get("ref_index") or range(99), old.get("refs") or []):
                     r = await http.get(f"{args.panel}/api/arts/{gen['chat_id']}/{gen['msg_id']}/refs/{i}")
                     if r.is_success:
                         refs.append((r.content, r.headers["content-type"].split(";")[0]))
@@ -136,7 +157,8 @@ async def replay(args: argparse.Namespace) -> None:
             print(case["job"], res.get("error") or res.get("image") or "промпт готов", res.get("director_sec"), res.get("image_sec"), flush=True)
 
         try:
-            await asyncio.gather(*(one(j) for j in args.jobs))
+            orders = json.loads(Path(args.orders).read_text()) if args.orders else []
+            await asyncio.gather(*(one(j) for j in [*args.jobs, *orders]))
         finally:
             await db.close()
             await llm.close()
@@ -144,7 +166,8 @@ async def replay(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("jobs", nargs="+", help="начало job_id прошлых артов")
+    ap.add_argument("jobs", nargs="*", help="начало job_id прошлых артов")
+    ap.add_argument("--orders", default="", help="json со списком придуманных заказов")
     ap.add_argument("--out", required=True)
     ap.add_argument("--draw", action="store_true")
     ap.add_argument("--db", default="", help="живая база, если скрипт запущен из отдельного worktree")
