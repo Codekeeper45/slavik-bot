@@ -490,10 +490,29 @@ def _get_local_lore_encoder():
     return _LOCAL_LORE_ENCODER
 
 
-@functools.lru_cache(maxsize=512)
+@functools.lru_cache(maxsize=1024)
 def _article_vector(content: str):
     # The cache only holds projections. Access checks and ranking run anew per query.
     return _get_local_lore_encoder().encode(content)
+
+
+async def warmup_lore_cache(db: Any) -> int:
+    """Pre-warm `db._lore_cache` and local 256d lore projections in background at startup (eliminates first-turn cold stall)."""
+    if db is None or not hasattr(db, "list_lore"):
+        return 0
+    rows = await db.list_lore()
+    if not rows:
+        return 0
+
+    def _encode_all(items: list[dict[str, Any]]) -> int:
+        cnt = 0
+        for r in items:
+            doc_txt = f"{r.get('title') or ''} {r.get('aliases') or ''} {r.get('content') or ''}"
+            if _article_vector(doc_txt) is not None:
+                cnt += 1
+        return cnt
+
+    return await asyncio.to_thread(_encode_all, rows)
 
 
 async def search_lore_in_time(db: Any, vec_mem: Any = None, *, budget_sec: float = 3.0, **kw: Any) -> tuple[list[dict[str, Any]], str]:
@@ -526,8 +545,10 @@ async def search_lore_hybrid(
     Strictly isolated to visible rows (`global` + `chat_{chat_id}` only) with calibrated relevance floors so
     casual chitchat never drags unrelated articles into context, while paraphrased domain questions still hit!
     """
-    q_all = (query or "").strip()
-    q_focus = (focus_text or "").strip() or q_all
+    from .memory_engine.engine import clean_recall_query
+
+    q_all = clean_recall_query(query or "") or (query or "").strip()
+    q_focus = clean_recall_query(focus_text or "") or (focus_text or "").strip() or q_all
     if not q_all and not q_focus:
         return []
 

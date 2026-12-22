@@ -963,8 +963,8 @@ class LLMClient:
         )
         if r.status_code != 200:
             if r.status_code == 402:
-                self._decisions_402_until = time.monotonic() + 900
-                raise RuntimeError("OpenRouter Decisions HTTP 402, повтор через 15 минут")
+                self._decisions_402_until = time.monotonic() + 21600
+                raise RuntimeError("OpenRouter Decisions HTTP 402 (нет баланса), пауза на 6 ч")
             raise RuntimeError(f"OpenRouter Decisions {model} HTTP {r.status_code}: {r.text[:240]}")
         data = r.json()
         if not isinstance(data, dict) or not isinstance(data.get("answers"), dict) or not data["answers"]:

@@ -924,10 +924,14 @@ class _RollbackSafeWriteLock:
 
 
 class Database:
+    RO_POOL_SIZE = 4
+
     def __init__(self, path: Path):
         self.path = Path(path)
         self.conn: Optional[aiosqlite.Connection] = None
         self._ro_conn: Optional[aiosqlite.Connection] = None
+        self._ro_pool: list[aiosqlite.Connection] = []
+        self._ro_rr: int = 0
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = _RollbackSafeWriteLock(self)
@@ -935,7 +939,11 @@ class Database:
 
     @property
     def ro_conn(self) -> aiosqlite.Connection:
-        """Dedicated WAL read-only connection so heavy write transactions never stall hot reads."""
+        """Round-robin pool of read-only WAL connections so parallel pre-turn reads never serialize on 1 thread."""
+        if self._ro_pool:
+            idx = self._ro_rr
+            self._ro_rr = (idx + 1) % len(self._ro_pool)
+            return self._ro_pool[idx]
         return self._ro_conn if self._ro_conn is not None else self.conn  # type: ignore[return-value]
 
     def register_extra_conn(self, conn: aiosqlite.Connection) -> None:
@@ -958,17 +966,23 @@ class Database:
         await self._sync_vec_fts_rowids()
         await self.conn.commit()
         if str(self.path) != ":memory:" and self.path.exists():
-            try:
-                ro = await aiosqlite.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
-                ro.row_factory = aiosqlite.Row
-                await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
-                await ro.execute("PRAGMA query_only = ON")
-                await ro.execute("PRAGMA busy_timeout = 15000")
-                await ro.execute("PRAGMA temp_store = MEMORY")
-                await ro.execute("PRAGMA cache_size = -8000")
-                self._ro_conn = ro
-            except Exception:
-                self._ro_conn = None
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
+            pool: list[aiosqlite.Connection] = []
+            for _ in range(self.RO_POOL_SIZE):
+                try:
+                    ro = await aiosqlite.connect(uri, uri=True, timeout=15.0)
+                    ro.row_factory = aiosqlite.Row
+                    await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+                    await ro.execute("PRAGMA query_only = ON")
+                    await ro.execute("PRAGMA busy_timeout = 15000")
+                    await ro.execute("PRAGMA temp_store = MEMORY")
+                    await ro.execute("PRAGMA cache_size = -4000")
+                    pool.append(ro)
+                except Exception:
+                    break
+            self._ro_pool = pool
+            self._ro_rr = 0
+            self._ro_conn = pool[0] if pool else None
 
     async def _sync_vec_fts_rowids(self) -> None:
         """One-time migration ensuring vec_fts.rowid == vec_index.id (O(log N) updates, zero duplicates)."""
@@ -1045,12 +1059,20 @@ class Database:
             except Exception:
                 pass
         self._extra_conns.clear()
-        if self._ro_conn is not None:
+        closed_ids: set[int] = set()
+        for ro in list(self._ro_pool):
+            closed_ids.add(id(ro))
+            try:
+                await ro.close()
+            except Exception:
+                pass
+        self._ro_pool.clear()
+        if self._ro_conn is not None and id(self._ro_conn) not in closed_ids:
             try:
                 await self._ro_conn.close()
             except Exception:
                 pass
-            self._ro_conn = None
+        self._ro_conn = None
         if self.conn:
             await self.conn.close()
             self.conn = None

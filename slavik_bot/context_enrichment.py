@@ -977,19 +977,26 @@ class ContextEnrichmentEngine:
             self.db.list_recent_message_edits(cid, limit=5),
             self.db.list_recent_group_calls(cid, limit=3) if not is_dm else asyncio.sleep(0, result=[]),
         )
-        # Resolve friendly display names for any role/profile entry missing display_name
+        # Resolve friendly display names in parallel for any role/profile entry missing display_name
         name_map: dict[int, str] = {}
+        missing_name_uids: list[int] = []
         for uid_n in uids:
             pr_n = (profiles or {}).get(uid_n) or {}
             if pr_n.get("display_name"):
                 name_map[uid_n] = str(pr_n["display_name"])
             elif hasattr(self.db, "resolve_known_user_name"):
+                missing_name_uids.append(uid_n)
+        if missing_name_uids:
+            async def _res_name(u_id: int) -> tuple[int, str]:
                 try:
-                    kn = await self.db.resolve_known_user_name(cid, uid_n)
-                    if kn:
-                        name_map[uid_n] = kn
+                    return u_id, str(await self.db.resolve_known_user_name(cid, u_id) or "")
                 except Exception:
-                    pass
+                    return u_id, ""
+
+            resolved = await asyncio.gather(*(_res_name(u_id) for u_id in missing_name_uids))
+            for u_id, kn in resolved:
+                if kn:
+                    name_map[u_id] = kn
         return {
             "pins": pins or [],
             "profiles": profiles or {},

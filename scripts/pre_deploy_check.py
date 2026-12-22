@@ -36,6 +36,7 @@ CORE_TESTS = [
     "tests/test_v336_gemini_official_keys.py",
     "tests/test_v338_lore_and_memes.py",
     "tests/test_v339_review_fixes.py",
+    "tests/test_v340_speed_memory_hygiene.py",
 ]
 
 SCHEMA_BUDGET = 31100

@@ -327,6 +327,8 @@ class SlavikUserbot:
 
     def _on_chat_enabled_cb(self, cid: int) -> None:
         self._kick_alerted.discard(int(cid))
+        self._write_blocked_until.pop(int(cid), None)
+        self._spawn_bg(self.db.set_setting(f"write_blocked_until:{int(cid)}", ""))
         emit_event("state_change", chat_id=int(cid), state={"enabled": True})
         self._spawn_bg(self.backfill_chat_history(int(cid), limit=150))
         self._spawn_bg(self.heal_recent_history(int(cid)))
@@ -598,12 +600,35 @@ class SlavikUserbot:
 
     async def start(self) -> None:
         await self.bootstrap_defaults()
+        # Hydrate persisted write-forbidden backoffs so restarts never re-trigger muted chats
+        try:
+            cur_wb = await self.db.ro_conn.execute(
+                "SELECT key, value FROM settings WHERE key LIKE 'write_blocked_until:%' AND value != ''"
+            )
+            now_wb = time.time()
+            for r_wb in await cur_wb.fetchall():
+                try:
+                    c_wb = int(str(r_wb["key"]).split(":", 1)[1])
+                    u_wb = float(r_wb["value"])
+                    if u_wb > now_wb:
+                        self._write_blocked_until[c_wb] = u_wb
+                    else:
+                        await self.db.set_setting(str(r_wb["key"]), "")
+                except Exception:
+                    pass
+        except Exception:
+            pass
         try:
             await self.memory_engine.ensure_schema()
             self.memory_engine._prefer_bg_cold_dense = True
             self._spawn_bg(self.memory_engine.warm_active_chats(limit=8))
         except Exception as e:
             log.warning("Memory 3.0 ensure_schema failed: %s", e)
+        try:
+            from .knowledge_base import warmup_lore_cache
+            self._spawn_bg(warmup_lore_cache(self.db))
+        except Exception as e:
+            log.debug("Lore warmup skipped: %s", e)
         try:
             pruned = await self.db.prune_old_records()
             if any(pruned.values()):
@@ -1439,8 +1464,13 @@ class SlavikUserbot:
         else:
             log.warning("Write forbidden in chat=%s (%s): %s", cid, title, ename)
             until_ts = await self._resolve_write_block_until(cid)
-            # Re-check at least hourly: an admin may lift the mute early; a still-active mute just re-blocks on next send.
-            self._write_blocked_until[cid] = min(until_ts, time.time() + 3600.0)
+            # Re-check at least hourly: an admin may lift the mute early; persist across restarts so muted chats don't burn turns.
+            block_until = min(until_ts, time.time() + 3600.0)
+            self._write_blocked_until[cid] = block_until
+            try:
+                await self.db.set_setting(f"write_blocked_until:{cid}", str(int(block_until)))
+            except Exception:
+                pass
             emit_event("write_blocked", chat_id=cid, ok=False, data={"until": until_ts, "error_type": ename})
             mute_last = getattr(self, "_mute_alert_last_ts", None)
             if mute_last is None:
@@ -1503,12 +1533,17 @@ class SlavikUserbot:
         return time.time() + fallback_sec
 
     def _is_write_blocked(self, chat_id: int) -> bool:
-        until = self._write_blocked_until.get(int(chat_id))
+        cid = int(chat_id)
+        until = self._write_blocked_until.get(cid)
         if until is None:
             return False
         if until <= time.time():
-            self._write_blocked_until.pop(int(chat_id), None)
-            self._kick_alerted.discard(int(chat_id))
+            self._write_blocked_until.pop(cid, None)
+            self._kick_alerted.discard(cid)
+            try:
+                self._spawn_bg(self.db.set_setting(f"write_blocked_until:{cid}", ""))
+            except Exception:
+                pass
             return False
         return True
 

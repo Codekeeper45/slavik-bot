@@ -359,7 +359,7 @@ def evaluate_turn_anomalies(
         score += 20 if (burn_tok < 45_000 and tot_tok < 250_000) else 30
 
     slow_thr = 45_000 if has_heavy_tool else 20_000
-    if wall >= slow_thr:
+    if str(trigger_kind or "") not in ("art_bg", "bg_task") and wall >= slow_thr:
         flags.append("slow_turn")
         score += 15 if wall < slow_thr * 2 else 25
 

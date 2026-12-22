@@ -166,24 +166,81 @@ def _scope_token(chat_id: int) -> str:
 _RU_CASE_SUFFIX_RE = re.compile(
     r"(?:ами|ями|ому|ему|ого|его|ыми|ими|ою|ею|ах|ях|ом|ем|ым|им|ой|ей|ую|юю|ов|ев|ий|ый|ая|яя|ое|ее|ые|ие|а|я|у|ю|ы|и|е|о|ь|й)$"
 )
+_FORWARD_ENVELOPE_RE = re.compile(
+    r"\[(?:переслано|репост|ответ\s+на\s+#\d+|цитата)[^\]]{0,320}\]",
+    re.I,
+)
+_URL_TOKEN_RE = re.compile(r"https?://\S+|(?:t\.me|telegram\.me)/\S+", re.I)
+_FTS_STOPWORDS = frozenset({
+    # Telegram/forward metadata boilerplate that polluted BM25 on forwarded posts (v34.0)
+    "переслано", "переслал", "переслала", "оригинал", "цитата", "канала", "канал",
+    "просм", "просмотров", "репост", "ответ", "сообщение", "http", "https", "www", "com", "org",
+    "славик", "славика", "славику", "славиком", "слав", "slavik",
+    # High-frequency Russian function words that waste the max_terms FTS budget
+    "из", "от", "на", "по", "за", "до", "для", "при", "под", "про", "над", "без", "через", "между",
+    "как", "что", "чем", "это", "этот", "эта", "эти", "этого", "этом", "вот", "так", "уже", "еще",
+    "или", "чтобы", "чтоб", "если", "когда", "где", "тут", "там", "сюда", "туда", "здесь",
+    "меня", "тебя", "мне", "тебе", "его", "ее", "их", "они", "мы", "вы", "ты", "он", "она", "оно",
+    "было", "был", "была", "были", "будет", "будут", "есть", "нет", "да", "но", "же", "бы", "ли",
+    "только", "просто", "вообще", "типа", "короче", "очень", "тоже", "даже", "теперь", "потом", "пока",
+    "надо", "нужно", "можно", "все", "всё", "вся", "весь", "всех", "всем", "сам", "сама", "сами",
+})
 
 
-def _fts_content_terms(query: str, max_terms: int = 12) -> list[str]:
-    low = (query or "").lower().replace("ё", "е")
+def clean_recall_query(query: str) -> str:
+    """Strip Telegram forward/quote envelopes, bare URLs, and #msg_id markers so recall matches topic content."""
+    s = _FORWARD_ENVELOPE_RE.sub(" ", str(query or ""))
+    s = _URL_TOKEN_RE.sub(" ", s)
+    s = re.sub(r"\[?#\d{2,}\]?", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _fts_content_terms(query: str, max_terms: int = 14) -> list[str]:
+    cleaned = clean_recall_query(query)
+    low = (cleaned or query or "").lower().replace("ё", "е")
     toks = _TOKEN_RE.findall(low)
+    filtered = [t for t in toks if len(t) >= 2 and t not in _FTS_STOPWORDS]
+    use_toks = filtered if filtered else [t for t in toks if len(t) >= 2]
     seen: list[str] = []
-    for t in toks:
-        if len(t) < 2:
-            continue
+    for t in use_toks:
         if t not in seen:
             seen.append(t)
         if len(t) >= 5 and any("а" <= ch <= "я" for ch in t):
             st = _RU_CASE_SUFFIX_RE.sub("", t)
-            if len(st) >= 4 and st != t and st not in seen:
+            if len(st) >= 4 and st != t and st not in _FTS_STOPWORDS and st not in seen:
                 seen.append(st)
         if len(seen) >= max_terms:
             break
     return seen
+
+
+def _dedup_admitted_facts(facts: list[dict[str, Any]], *, jaccard_thr: float = 0.68) -> list[dict[str, Any]]:
+    """Drop near-duplicate statements in the same family so repeated records don't consume multiple recall slots."""
+    kept: list[dict[str, Any]] = []
+    kept_sigs: list[tuple[str, str, set[str]]] = []
+    for item in facts:
+        fam = str(item.get("family") or "")
+        raw_s = str(item.get("statement") or "").lower().replace("ё", "е")
+        norm_s = re.sub(r"\s+", " ", raw_s).strip()
+        toks = {t for t in _TOKEN_RE.findall(norm_s) if len(t) >= 3 and t not in _FTS_STOPWORDS}
+        is_dup = False
+        for k_fam, k_norm, k_toks in kept_sigs:
+            if k_fam != fam:
+                continue
+            if norm_s and k_norm and (norm_s in k_norm or k_norm in norm_s):
+                is_dup = True
+                break
+            if toks and k_toks:
+                inter = len(toks & k_toks)
+                union = len(toks | k_toks)
+                if union > 0 and (inter / union) >= jaccard_thr:
+                    is_dup = True
+                    break
+        if not is_dup:
+            kept.append(item)
+            kept_sigs.append((fam, norm_s, toks))
+    return kept
 
 
 def _build_scoped_fts_match(chat_id: int, query: str) -> str:
@@ -2558,8 +2615,9 @@ class MemoryEngine:
                 mentioned_uids.add(int(ar["user_id"]))
 
         # --- Channel 1: Facts, Situations, Culture & Lessons (Multi-scope FTS5 + optional Local Dense + Eq. 1) ---
+        search_q = clean_recall_query(query) or query
         lex_hits: list[tuple[int, float]] = []
-        fts_match = _build_multi_scope_fts_match(allowed_scopes, query)
+        fts_match = _build_multi_scope_fts_match(allowed_scopes, search_q)
         if fts_match and eligible_ids:
             try:
                 cur_fts = await self.ro_conn.execute(
@@ -2598,7 +2656,7 @@ class MemoryEngine:
                 if ready_sc:
                     dense_ready = True
                     dense_merged.extend(
-                        await asyncio.to_thread(self.local_dense.score_chat, sc, query, eligible_ids=eligible_id_set, top_k=24)
+                        await asyncio.to_thread(self.local_dense.score_chat, sc, search_q, eligible_ids=eligible_id_set, top_k=24)
                     )
             dense_merged.sort(key=lambda x: (-x[1], x[0]))
             dense_hits = dense_merged[:24]
@@ -2688,6 +2746,7 @@ class MemoryEngine:
 
         # Local chat truth ALWAYS has tie-break priority over federated sibling memories!
         admitted_facts.sort(key=lambda x: (-x["rrf_key"][0], 1 if x["is_federated"] else 0, -x["rrf_key"][1], x["id"]))
+        admitted_facts = _dedup_admitted_facts(admitted_facts)
         for pos, item in enumerate(admitted_facts, 1):
             item["tier"] = assign_tier(
                 rank_pos=pos,
