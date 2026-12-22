@@ -62,6 +62,7 @@ async def ask_slavik_about_art(
     author: str,
     order: str,
     remark: str,
+    full_order: str = "",
     image_part: Optional[dict[str, Any]],
     can_redo: bool,
     original_part: Optional[dict[str, Any]] = None,
@@ -78,11 +79,12 @@ async def ask_slavik_about_art(
 
     try:
         persona = await db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
-        model = await resolve_vision_model(db, chat, settings)
-        if not model:
-            model = chat.get("model_override") or await db.get_setting("chat_model", settings.default_chat_model)
+        # The model that writes his replies decides; the vision helper only steps in when it is cooling down.
+        # On 22.12 a helper answered for him and sent a comic with a stray logo and a lost character (turn 6580).
+        model = chat.get("model_override") or await db.get_setting("chat_model", settings.default_chat_model)
         review_chain = build_vision_fallback_chain(
             model,
+            aux_model=await resolve_vision_model(db, chat, settings),
             allow_nsfw=bool(chat.get("allow_nsfw", 0)),
             settings=settings,
             llm=llm,
@@ -94,8 +96,10 @@ async def ask_slavik_about_art(
         lines = [
             "[СЛУЖЕБНОЕ: этого сообщения в чате нет]",
             f"Твоя картинка готова (она ниже), в чат ещё не ушла. Заказ от {author}: «{order[:700]}»",
-            f"Проверка сравнила картинку с заказом и нашла (бывает неправа): «{prob[:700]}»",
         ]
+        if str(full_order or "").strip() and str(full_order).strip() != str(order).strip():
+            lines.append(f"Что ты заказал художнику: «{str(full_order).strip()[:3000]}»")
+        lines.append(f"Проверка сравнила картинку с заказом и нашла (бывает неправа): «{prob[:900]}»")
         if fix_hint:
             lines.append(f"Подсказка правки от проверки: «{fix_hint[:500]}»")
         if redone:

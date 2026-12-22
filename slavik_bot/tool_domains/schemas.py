@@ -59,7 +59,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "exact_caption": {"type":"string", "maxLength":180, "description":"Дословная подпись полосой под артом (без эмодзи)."},
+                    "exact_caption": {"type":"string", "maxLength":180, "description":"Надпись полосой, если человек просил."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
                     "composition": {"type": "string", "enum": ["glm", "muse", "solo"]},
                     "as_sticker": {"type": "boolean"},
@@ -315,13 +315,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "КОГДА: удалить СВОИ сообщения (last_n/msg_ids) или перенести свои фото/арты/альбомы в другой раздел форума (move_to_topic).",
+            "description": "КОГДА: удалить СВОИ сообщения (last_n/msg_ids), заменить текст (msg_ids+new_text), перенести арты/альбомы в другой раздел (move_to_topic).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "msg_ids": {"type": "array", "items": {"type": "integer"}},
-                    "last_n": {"type": "integer", "default": 1},
+                    "last_n": {"type": "integer"},
                     "query": {"type": "string"},
+                    "new_text": {"type": "string"},
                     "move_to_topic": {"type": "integer"},
                 },
             },
@@ -559,7 +560,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": "КОГДА: «что было за вчера/неделю / дайджест» — сжимает реальную историю (до 3000 сообщ., focus, topic_ids).",
+            "description": "КОГДА: «что было за вчера/неделю / дайджест» — сжимает реальную историю (до 6000 сообщ., focus, topic_ids).",
             "parameters": {
                 "type": "object",
                 "properties": {

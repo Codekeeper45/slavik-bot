@@ -594,6 +594,8 @@ class LLMClient:
     def mark_opencode_go_429(self, body_text: str = "", *, default_sec: float = 180.0) -> float:
         global _OPENCODE_429_UNTIL
         dur = _opencode_cooldown_duration(body_text, default_sec=default_sec)
+        if body_text:
+            self._opencode_limit_text = str(body_text)[:400]
         until = time.monotonic() + dur
         if until > _OPENCODE_429_UNTIL:
             _OPENCODE_429_UNTIL = until
@@ -680,6 +682,19 @@ class LLMClient:
             "terra_quota_checks": int(getattr(self, "_quota_checks", 0) or 0),
             "cooldowns": cooldowns,
         }
+
+    def set_helper_callback(self, cb: Optional[Any]) -> None:
+        """Attach a sync callback `(name, ok, detail)` told when a helper model answers or fails."""
+        self._helper_cb = cb
+
+    def _note_helper(self, name: str, ok: bool, detail: str = "") -> None:
+        cb = getattr(self, "_helper_cb", None)
+        if cb is None:
+            return
+        try:
+            cb(name, ok, detail or ("" if ok else getattr(self, "_opencode_limit_text", "")))
+        except Exception as e:
+            log.debug("Helper state callback failed: %s", e)
 
     def set_usage_callback(self, cb: Optional[Any]) -> None:
         """Attach an async/sync callback receiving per-API-call token & latency records."""
@@ -804,6 +819,7 @@ class LLMClient:
         if not texts or not self.settings.opencode_go_api_key:
             return []
         if time.monotonic() < _OPENCODE_429_UNTIL:
+            self._note_helper("embeddings", False)
             return []
         clean_in = [str(t or "")[:3000] for t in texts]
         base_model = (model or "gemini-embedding-2").split("/", 1)[-1].strip() or "gemini-embedding-2"
@@ -813,14 +829,19 @@ class LLMClient:
             "dimensions": int(dimensions),
         }
         t0_emb = time.monotonic()
-        r = await self._http.post(
-            f"{EMBEDDINGS_BASE_URL}/embeddings",
-            headers=self._opencode_headers("embeddings"),
-            json=payload,
-            timeout=timeout,
-        )
+        try:
+            r = await self._http.post(
+                f"{EMBEDDINGS_BASE_URL}/embeddings",
+                headers=self._opencode_headers("embeddings"),
+                json=payload,
+                timeout=timeout,
+            )
+        except httpx.HTTPError as e:
+            self._note_helper("embeddings", False, f"{type(e).__name__}: {e}")
+            raise
         if r.status_code == 429:
             self.mark_opencode_go_429(r.text, default_sec=600.0)
+        self._note_helper("embeddings", r.status_code == 200, "" if r.status_code == 200 else r.text[:400])
         r.raise_for_status()
         body = r.json()
         data = body.get("data") or []

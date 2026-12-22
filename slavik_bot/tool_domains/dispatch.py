@@ -544,16 +544,16 @@ class ToolDispatchMixin:
                     )
                     if twin is not None:
                         return f"Точно такой же заказ #{twin.job_id} уже рисуется, второй раз не запускаю. Картинка придёт сама."
-                q = await c.quotas.check_and_consume(
+                from ..quotas import consume_art_when_ready, format_quota_denial_reason
+                q = await consume_art_when_ready(lambda: c.quotas.check_and_consume(
                     c.chat_id,
                     c.quota_user_id,
                     kind="art",
                     is_dm=c.is_dm,
                     skip_cooldown=(c.art_jobs_spawned_in_turn > 0),
                     allow_muse=True,
-                )
+                ))
                 if not q.allowed:
-                    from ..quotas import format_quota_denial_reason
                     return f"ОТКАЗ_ПО_ЛИМИТУ ({c.sender_name}): {format_quota_denial_reason(q)}"
                 # Same slot layout the art pipeline applies, so the reply names exactly what the generator gets.
                 from .batch_helpers import layout_ref_slots
@@ -1174,6 +1174,17 @@ class ToolDispatchMixin:
                     turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120], "count": len(c.progress_texts_in_turn)},
                 )
                 return f"Промежуточная реплика #{len(c.progress_texts_in_turn)}/{max_prog} отправлена в чат. Продолжай задачу и обязательно дай итоговый результат!"
+
+            if name == "delete_my_message" and str(args.get("new_text") or "").strip():
+                from ._shared import edit_own_message
+                ids_e = [int(x) for x in (args.get("msg_ids") or []) if str(x).lstrip("#").isdigit()]
+                if len(ids_e) != 1:
+                    return "Ошибка: new_text меняет одно сообщение, укажи его в msg_ids. Ничего не удалено и не изменено."
+                try:
+                    await edit_own_message(c, ids_e[0], str(args["new_text"]))
+                except (PermissionError, ValueError, RuntimeError) as e_ed:
+                    return f"Ошибка: {e_ed}. Сообщение #{ids_e[0]} осталось прежним."
+                return f"Текст сообщения #{ids_e[0]} изменён в чате."
 
             if name == "delete_my_message":
                 return await self._do_delete_my_messages(
@@ -2004,7 +2015,7 @@ class ToolDispatchMixin:
                 dt_ = str(args.get("date_to") or "").strip()
                 focus = str(args.get("focus") or "").strip()
                 try:
-                    lim = max(20, min(3000, int(args.get("limit") or 200)))
+                    lim = max(20, min(6000, int(args.get("limit") or 200)))
                 except (TypeError, ValueError):
                     lim = 200
                 digest = await self._do_chat_digest(

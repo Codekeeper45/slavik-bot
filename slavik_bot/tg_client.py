@@ -217,6 +217,8 @@ class SlavikUserbot:
         self.llm = llm
         if hasattr(self.llm, "set_usage_callback"):
             self.llm.set_usage_callback(self._on_llm_usage)
+        if hasattr(self.llm, "set_helper_callback"):
+            self.llm.set_helper_callback(self._on_helper_state)
         self.vec_mem = HybridVectorMemory(db, llm, enable_micro_batch=True, batch_delay_sec=30.0)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
         self.associations = AssociationEngine()
@@ -1331,6 +1333,17 @@ class SlavikUserbot:
         if not rt or not getattr(rt, "forum_topic", False):
             return 0
         return int(getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None) or 0)
+
+    def _on_helper_state(self, name: str, ok: bool, detail: str = "") -> None:
+        """A helper model answered or failed (speech director, Decision-1 entries, embeddings): Embro hears of outages."""
+        if not getattr(self, "client", None) or not getattr(self, "authorized", False):
+            return
+        if ok and self.diag.helper_healthy(name):
+            return
+        self._spawn_bg(self.diag.note_helper(
+            name, ok, detail or ("" if ok else str(getattr(self.llm, "_opencode_limit_text", "") or "")),
+            alert_fn=self._send_owner_alert,
+        ))
 
     async def _on_llm_usage(self, rec: dict[str, Any]) -> None:
         try:
@@ -2715,6 +2728,7 @@ class SlavikUserbot:
                     )
                 except Exception as e_dl:
                     log.debug("log_decision skipped: %s", e_dl)
+            self._on_helper_state("initiative", True)
             self._record_trigger_meta(
                 chat_id,
                 cur_mid,
@@ -2760,6 +2774,7 @@ class SlavikUserbot:
             dec_kind = "provider_cooldown" if is_cd_err else "provider_error"
             log.debug("Context reply decision failed chat=%s (%s, fail-closed): %s", chat_id, dec_kind, e)
             err_s = f"{type(e).__name__}: {str(e)[:200]}"
+            self._on_helper_state("initiative", False, "" if is_cd_err else str(e)[:400])
             dec_id = 0
             if hasattr(self.db, "log_decision"):
                 try:
@@ -4480,6 +4495,7 @@ class SlavikUserbot:
                     reply_to_id=int(reply_to_id),
                     tgt=tgt,
                     quote_text=quote_text,
+                    can_edit_own=bool(eff_is_owner or time.time() - float(tgt.get("ts") or 0) < 1700),
                 )
 
         # Pure AI agency: no hardcoded keyword-regex skill router; only approved custom skills & active workspace chart file
@@ -5774,6 +5790,11 @@ class SlavikUserbot:
                 except Exception as exc:
                     style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
             _sc_generated = bool(style_coach_res.get("ok") and style_coach_res.get("hint"))
+            _sc_kind = str(style_coach_res.get("error_kind") or "")
+            if _sc_kind in ("ok", "skip_coach", "empty_hint"):
+                self._on_helper_state("director", True)
+            elif _sc_kind in ("rate_limit_429", "http_error", "timeout", "error"):
+                self._on_helper_state("director", False, str(style_coach_res.get("error") or ""))
             if _sc_bg_task is not None or style_coach_res.get("error_kind"):
                 skipped = bool(style_coach_res.get("skipped"))
                 missed = _sc_generated and not _sc_delivery_stage

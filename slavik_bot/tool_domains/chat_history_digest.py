@@ -13,6 +13,8 @@ from ._shared import TZ_LOCAL, _sanitize_llm_msg_ids
 
 log = logging.getLogger("slavik.tools")
 
+DIGEST_PARALLEL = 10
+
 
 async def run_chat_digest(
     executor: Any,
@@ -135,7 +137,7 @@ async def run_chat_digest(
     cur_rows: list[dict[str, Any]] = []
     cur_buf: list[str] = []
     cur_len = 0
-    chunk_char_cap = 8000 if focus.strip() else 16000
+    chunk_char_cap = 16000
     for row_item, line in formatted_items:
         if cur_len + len(line) > chunk_char_cap and cur_buf:
             chunk_entries.append((cur_rows, "\n".join(cur_buf)))
@@ -148,25 +150,9 @@ async def run_chat_digest(
     if cur_buf:
         chunk_entries.append((cur_rows, "\n".join(cur_buf)))
 
-    chunks = [txt for _, txt in chunk_entries]
-    use_entries = chunk_entries[:6]
-    scout_note = ""
-    if focus.strip() and len(chunks) > 3:
-        try:
-            scored, smeta = await executor.ctx.llm.score_chat_chunks(
-                chunks,
-                focus.strip(),
-                model="gemini-decision-1",
-                fallback_models=await executor._search_fallback_models(),
-                allow_nsfw=bool((executor.ctx.chat or {}).get("allow_nsfw", 0)),
-            )
-            picked = [idx for idx, prob in scored if prob >= 0.25][:5] or [idx for idx, _ in scored[:3]]
-            picked.sort()
-            use_entries = [chunk_entries[i] for i in picked]
-            scout_note = f" (отбор по фокусу «{focus.strip()}» через {smeta['model']}: {len(use_entries)}/{len(chunks)} кусков)"
-        except Exception as e:
-            log.warning("Digest focus scout fallback: %s", e)
-
+    # Every chunk is read, focus or not: until 22.12 only the first 6 (5 with focus) were, and the evening of a busy day
+    # never reached the picture of that day (turns 6555 and 6579: 917 and 380 of 3000 messages).
+    use_entries = chunk_entries
     use_chunks = [txt for _, txt in use_entries]
     processed_rows: list[dict[str, Any]] = []
     processed_ids: set[int] = set()
@@ -185,8 +171,13 @@ async def run_chat_digest(
     n_ch = len(use_chunks)
 
     failed_chunks = set()
+    gate = asyncio.Semaphore(DIGEST_PARALLEL)
 
     async def _summarize_chunk(idx_c: int, ch_txt: str) -> str:
+        async with gate:
+            return await _summarize_chunk_now(idx_c, ch_txt)
+
+    async def _summarize_chunk_now(idx_c: int, ch_txt: str) -> str:
         focus_clause = f" Особый фокус на теме: «{focus.strip()}»." if focus.strip() else ""
         chunk_valid_ids = {int(x) for x in re.findall(r"\[#(\d+)\s", ch_txt)}
         p_prompt = (
@@ -258,7 +249,7 @@ async def run_chat_digest(
         )
         title_line = (
             f"Частичная сводка реальной истории чата за «{label}» "
-            f"(обработано {processed_n} из {fetched_n} извлечённых сообщ.){scout_note}"
+            f"(обработано {processed_n} из {fetched_n} извлечённых сообщ.)"
         )
     else:
         cov_line = (
@@ -267,7 +258,7 @@ async def run_chat_digest(
             + (f"; продолжить раньше: chat_read_history(before_id={rows[0]['msg_id']})" if fetched_n >= int(limit or 120) else "")
             + "]"
         )
-        title_line = f"Сводка реальной истории чата за «{label}»{scout_note}"
+        title_line = f"Сводка реальной истории чата за «{label}»"
 
     return (
         f"{title_line}\n{cov_line}\n\n"

@@ -271,9 +271,11 @@ class SandboxBridgeMixin:
             if not prompt:
                 raise ValueError("Пустой промпт для картинки")
             # Validate cheap things BEFORE consuming the art quota
-            q = await c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
+            from ..quotas import consume_art_when_ready, format_quota_denial_reason
+            q = await consume_art_when_ready(
+                lambda: c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm))
             if not q.allowed:
-                raise RuntimeError(q.warning_text or "Лимит картинок исчерпан")
+                raise RuntimeError(format_quota_denial_reason(q) or "Лимит картинок исчерпан")
             ref_paths: list[Path] = []
             tmp_refs: list[Path] = []
             for rf in (args.get("refs") or [])[:4]:
@@ -1392,25 +1394,7 @@ class SandboxBridgeMixin:
             return rows
 
         if method == "edit_my_message":
-            mid = int(args.get("msg_id") or 0)
-            new_txt = str(args.get("text") or "").strip()[:4000]
-            if not mid or not new_txt:
-                raise ValueError("Нужны msg_id и непустой text")
-            me = await c.client.get_me()
-            if not me:
-                raise RuntimeError("Не удалось определить свой аккаунт")
-            m = await c.client.get_messages(c.chat_id, ids=mid)
-            if not m or getattr(m, "sender_id", None) != me.id:
-                raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
-            if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
-                raise PermissionError("Редактировать старые сообщения (>30 мин) может только Embro")
-            edit_html, edit_pm = render_telegram_html(
-                new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1))
-            )
-            await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
-            await c.db.update_message_text(c.chat_id, mid, new_txt)
-            await c.db.log_audit("edit_own", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Edited #{mid}: {new_txt[:100]}")
-            return {"ok": True, "msg_id": mid}
+            return await edit_own_message(c, int(args.get("msg_id") or 0), str(args.get("text") or ""))
 
         if method == "send_poll":
             from telethon.tl.types import InputMediaPoll, Poll, PollAnswer, TextWithEntities

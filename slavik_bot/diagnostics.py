@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
 from typing import Any, Optional
@@ -15,6 +16,14 @@ from .db import Database
 from .time_parser import TZ_LOCAL, _WEEKDAY_MAP, compute_next_recurrence, parse_natural_when
 
 log = logging.getLogger("slavik.diag")
+
+# Helper models whose silence is invisible in the chat: name -> (what it is, what Slavik loses without it).
+HELPERS: dict[str, tuple[str, str]] = {
+    "director": ("режиссёр речи", "отвечает одна Terra, без подсказок"),
+    "initiative": ("инициатива", "сам в разговор не вступает"),
+    "embeddings": ("память по смыслу", "ищет только по словам"),
+}
+HELPER_FAILS_TO_ALERT = 3
 
 
 class DiagnosticsMonitor:
@@ -32,6 +41,9 @@ class DiagnosticsMonitor:
         self._last_ok_ts = time.time()
         self._substitute_streak: dict[str, int] = {}
         self._substitute_lock = asyncio.Lock()
+        self._helper_fails: dict[str, int] = {}
+        self._helper_down: dict[str, bool] = {}
+        self._helper_lock = asyncio.Lock()
 
     def record_ok(self) -> None:
         self._consecutive_llm_errs = 0
@@ -70,6 +82,46 @@ class DiagnosticsMonitor:
             await self.db.set_setting(key, u)
             await alert_fn(f"⚠️ {w} сейчас недоступна, за Славика пишет {u}. Сообщу, когда вернётся.")
             return "substituted"
+
+    def helper_healthy(self, name: str) -> bool:
+        """Cheap check for the hot path: nothing failed lately and the stored state is already known to be fine."""
+        return self._helper_down.get(name) is False and not self._helper_fails.get(name)
+
+    async def note_helper(self, name: str, ok: bool, detail: str = "", *, alert_fn=None) -> str:
+        """Tell the owner once when a helper model of Slavik stops answering, and once when it is back.
+
+        On 21.12 the monthly OpenCode Go limit silently took away the speech director, his own entries into talks and
+        memory by meaning. Three failures in a row raise the alert; helpers that are failing at that moment share it.
+        The state lives in settings, so a restart neither repeats nor loses it. Returns "down" / "restored" / ""."""
+        if name not in HELPERS or not callable(alert_fn):
+            return ""
+        async with self._helper_lock:
+            if name not in self._helper_down:
+                self._helper_down[name] = bool(str(await self.db.get_setting(f"helper_down:{name}", "") or "").strip())
+            if ok:
+                self._helper_fails.pop(name, None)
+                if not self._helper_down[name]:
+                    return ""
+                self._helper_down[name] = False
+                await self.db.set_setting(f"helper_down:{name}", "")
+                await alert_fn(f"✅ Снова работает: {HELPERS[name][0]}.")
+                return "restored"
+            self._helper_fails[name] = self._helper_fails.get(name, 0) + 1
+            if self._helper_down[name] or self._helper_fails[name] < HELPER_FAILS_TO_ALERT:
+                return ""
+            down = [h for h in HELPERS if h == name or (self._helper_fails.get(h) and not self._helper_down.get(h))]
+            for h in down:
+                self._helper_down[h] = True
+                await self.db.set_setting(f"helper_down:{h}", str(int(time.time())))
+            why = re.search(r'"message"\s*:\s*"([^"]{5,})', str(detail or ""))
+            reason = (why.group(1) if why else str(detail or "")).strip()[:200]
+            await alert_fn(
+                "⚠️ У Славика перестало работать:\n"
+                + "\n".join(f"• {HELPERS[h][0]}: {HELPERS[h][1]}" for h in down)
+                + (f"\nПричина: {reason}" if reason else "")
+                + "\nСообщу, когда вернётся."
+            )
+            return "down"
 
     async def record_sandbox_error(self, detail: str, alert_fn=None) -> None:
         now = time.time()

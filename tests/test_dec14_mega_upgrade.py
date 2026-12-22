@@ -151,9 +151,9 @@ async def test_generate_image_forwards_params_strips_400_and_never_drops_edit_re
         with pytest.raises(RuntimeError, match="отредактировать"):
             await llm.generate_image("fix hand", ref_images=[(good_png, "image/png")], edit_mode=True)
         assert not any("/images/generations" in u for u, _ in calls)
-        # Verify cross-provider diversity: tried BOTH gpt-image (/images/edits) AND gemini (/chat/completions)!
-        assert any("/images/edits" in u for u, _ in calls)
-        assert any("/chat/completions" in u for u, _ in calls)
+        # Several gpt-image models are tried; CLIProxy Gemini never is (Embro's Antigravity account, v33.1)
+        assert len({str((kw.get("data") or {}).get("model")) for u, kw in calls if "/images/edits" in u}) >= 2
+        assert not any("/chat/completions" in u for u, _ in calls)
     finally:
         await llm.close()
 

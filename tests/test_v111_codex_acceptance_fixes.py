@@ -211,21 +211,10 @@ async def test_p1_2_digest_honest_coverage_1000_msgs_and_first_uncovered_cursor(
         ex._fetch_tg_history = _fake_fetch  # type: ignore[method-assign]
         out = await run_chat_digest(ex, period="recent", limit=1000)
 
-        processed_n = len(seen_by_summarizer)
-        assert 0 < processed_n < 1000
-        first_uncov = max(seen_by_summarizer) + 1
-        assert first_uncov <= 1000
-
-        # Must NEVER claim «Полная сводка»! Must report exact fetched vs processed counts!
-        assert "полная сводка" not in out.lower()
-        assert "частичная сводка" in out.lower()
-        assert f"извлечено уникальных=1000" in out
-        assert f"реально обработано суммаризатором={processed_n}" in out
-        assert f"НЕ вошло в сводку={1000 - processed_n}" in out
-        # Continuation cursor must start at first uncovered message (`after_id = first_uncov - 1`), NOT `before_id=1`!
-        assert f"after_id={first_uncov - 1}" in out
-        assert f"начинается с #{first_uncov}" in out
-        assert "before_id=1" not in out
+        # v33.1: every chunk is read, so nothing is left out and nothing is claimed to be partial
+        assert seen_by_summarizer == set(range(1, 1001))
+        assert "частичная сводка" not in out.lower() and "НЕ вошло" not in out
+        assert "извлечено уникальных=1000; реально обработано=1000" in out
     finally:
         await db.close()
 

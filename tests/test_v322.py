@@ -208,7 +208,9 @@ async def test_digest_disjoint_gaps():
         async def score_chat_chunks(self, chunks, *a, **kw):
             return [(0, 1), (2, 1)], dict(model="test")
 
-        async def chat_complete(self, *a, **kw):
+        async def chat_complete(self, messages, **kw):
+            if any(f"[#{i} " in messages[0]["content"] for i in (60, 170)):
+                raise RuntimeError("model is down")
             return dict(content="сводка")
 
     ex = Executor()

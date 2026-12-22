@@ -287,4 +287,24 @@ def _msg_file_size(msg) -> int:
 
 
 
+async def edit_own_message(c: Any, msg_id: int, text: str) -> dict[str, Any]:
+    """Replace the text of Slavik's own message in this chat (tool `delete_my_message(new_text=…)` and the sandbox)."""
+    mid, new_txt = int(msg_id or 0), str(text or "").strip()[:4000]
+    if not mid or not new_txt:
+        raise ValueError("Нужны msg_id и непустой text")
+    me = await c.client.get_me()
+    if not me:
+        raise RuntimeError("Не удалось определить свой аккаунт")
+    m = await c.client.get_messages(c.chat_id, ids=mid)
+    if not m or getattr(m, "sender_id", None) != me.id:
+        raise PermissionError("Редактировать можно только собственные сообщения Славика в этом чате")
+    if not c.is_owner and getattr(m, "date", None) and (time.time() - m.date.timestamp()) > 1800:
+        raise PermissionError("Редактировать старые сообщения (>30 мин) может только Embro")
+    edit_html, edit_pm = render_telegram_html(new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)))
+    await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
+    await c.db.update_message_text(c.chat_id, mid, new_txt)
+    await c.db.log_audit("edit_own", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Edited #{mid}: {new_txt[:100]}")
+    return {"ok": True, "msg_id": mid}
+
+
 __all__ = [k for k in list(globals().keys()) if not k.startswith("__")]

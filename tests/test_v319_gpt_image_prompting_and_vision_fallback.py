@@ -48,7 +48,7 @@ def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled():
         llm=llm,
     )
     assert chain_sfw[0] == "opencode-go/muse-ember-1.1"
-    assert chain_sfw.index("gemini-3.8-flash") < chain_sfw.index("opencode-go/deepseek-v4.1-flash")
+    assert not any("gemini" in m for m in chain_sfw), "CLIProxy Gemini is Embro's Antigravity account (v33.1)"
     assert chain_sfw.index("gpt-5.6-terra") < chain_sfw.index("opencode-go/deepseek-v4.1-flash")
     assert "openrouter/meta/muse-ember-1.1" in chain_sfw
 
@@ -60,7 +60,7 @@ def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled():
         settings=settings,
         llm=llm,
     )
-    assert chain_nsfw.index("gpt-5.6-terra") < chain_nsfw.index("gemini-3.8-flash")
+    assert chain_nsfw[1] == "gpt-5.6-terra" and not any("gemini" in m for m in chain_nsfw)
 
     # Mark OpenCode Go weekly 429 cooldown -> cooled models must be deprioritized immediately!
     llm._mark_model_cooldown(

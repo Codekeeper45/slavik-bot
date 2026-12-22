@@ -11,7 +11,7 @@ Design principles:
 - Matrix packing (`windows x criteria <= 24` questions per Decision call, `K_max=12`,
   `MAX_STATE_CHARS=42000`) so scanning 7 criteria costs ~1x tokens instead of 7x.
 - Per-scan circuit breaker & pause classes + fast CliProxy JSON fallback chain
-  (`gemini-3.5-flash-lite -> gpt-6-luna -> grok-3-mini-fast`), zero `gpt-6.1-terra`
+  (`gpt-6-luna -> grok-3-mini-fast`), zero `gpt-6.1-terra`
   in chunk scoring.
 - Rank-based selection (`max(floor_abs, min(0.35, k_mult * median_run))`) — zero
   regex/keyword selection crutches.
@@ -42,10 +42,10 @@ from .tool_domains._shared import TZ_LOCAL
 
 log = logging.getLogger("slavik.chat_scan")
 
+# No CLIProxy Gemini: it runs on Embro's Antigravity account, which automatic fallbacks must not touch.
 DEFAULT_SCAN_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
     "gpt-6-luna",
-    "gemini-3.1-flash-lite",
+    "grok-3-mini-fast",
 )
 MAX_CRITERIA = 8
 MAX_QUESTIONS_PER_CALL = 24
@@ -615,7 +615,7 @@ async def _score_batch_cliproxy_fallback(
     fallback_models: list[str],
     circuit: ScanCircuitState,
 ) -> tuple[dict[tuple[int, int], float], bool]:
-    """Fast structured-JSON matrix fallback on CliProxy models (`gemini-3.5-flash-lite` -> `gpt-6-luna` -> `grok-3-mini-fast`).
+    """Fast structured-JSON matrix fallback on CliProxy models (`gpt-6-luna` -> `grok-3-mini-fast`).
     Returns (scores_map[(w_idx, c_idx) -> prob], all_refused_by_safety)."""
     crit_lines = "\n".join(f'c{ci}: {c_txt}' for ci, c_txt in enumerate(criteria))
     state_str = "\n\n".join(w.full_block for w in batch)[:MAX_STATE_CHARS]

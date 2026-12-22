@@ -7,7 +7,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from .db import Database
 
@@ -88,6 +88,8 @@ class QuotaDecision:
     # What this call actually charged, so a picture/song that never came can be given back: "user" | "chat" | ""
     charged: str = ""
     charged_day: str = ""
+    # Seconds until the same request would pass (short per-chat drawing cooldown), 0 when waiting does not help
+    retry_after: int = 0
     # "muse" when the GPT Image limit is spent and this picture goes to Muse Image 2 instead (no art charge)
     engine: str = ""
 
@@ -106,6 +108,23 @@ _REASON_FALLBACK_RU: dict[str, str] = {
     "user_daily_msg_limit": "исчерпан личный дневной лимит сообщений участника на сегодня",
     "user_5h_msg_limit": "исчерпан 5-часовой лимит сообщений участника",
 }
+
+
+ART_COOLDOWN_WAIT_SEC = 90.0
+
+
+async def consume_art_when_ready(check: Callable[[], Awaitable[QuotaDecision]]) -> QuotaDecision:
+    """Ask for a picture; when only the short drawing cooldown stands in the way, wait it out and ask again.
+
+    On 22.12 an order was refused for 18 seconds of cooldown and nobody came back to it (turn 6575). Limits are
+    not touched: any other refusal, or a pause longer than ART_COOLDOWN_WAIT_SEC in total, is returned as is."""
+    deadline = time.monotonic() + ART_COOLDOWN_WAIT_SEC
+    while True:
+        q = await check()
+        wait = float(getattr(q, "retry_after", 0) or 0)
+        if q.allowed or wait <= 0 or time.monotonic() + wait > deadline:
+            return q
+        await asyncio.sleep(wait + 0.3)
 
 
 def format_quota_denial_reason(q: QuotaDecision) -> str:
@@ -528,6 +547,7 @@ class QuotaManager:
                     reason="chat_art_cooldown",
                     tier=tier,
                     detail=f"кулдаун на рисование в чате: осталось {rem} сек",
+                    retry_after=rem,
                 )
         # The GPT Image limit (chat or personal) is spent: Muse Image 2 draws while this person's messages last.
         # This turn's own message is already counted, so "messages left" means the count is not past the cap.

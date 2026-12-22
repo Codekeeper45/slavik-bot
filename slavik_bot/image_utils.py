@@ -8,16 +8,15 @@ from typing import Any, Optional
 
 log = logging.getLogger("slavik.image")
 
-# Diverse cross-provider image fallback pools (Codex GPT-Image + Google Gemini + xAI Grok)
+# Image fallback pools (Codex GPT-Image + xAI Grok). Every Gemini on CLIProxy runs on Embro's Antigravity account, and
+# he does not use it there because the account can be banned (22.12): no automatic fallback may pick one by itself.
 FALLBACK_REF_IMAGE_MODELS = (
     "gpt-image-2.6",
-    "gemini-3.1-flash-image",
     "gpt-image-2.5",
     "gpt-image-2",
 )
 FALLBACK_TEXT_IMAGE_MODELS = (
     "gpt-image-2.6",
-    "gemini-3.1-flash-image",
     "grok-imagine-image-2.0",
     "grok-imagine-image-quality",
     "gpt-image-2.5",
@@ -103,12 +102,8 @@ def build_vision_fallback_chain(
     has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
     has_cliproxy = bool(getattr(settings, "cliproxy_api_key", "")) if settings is not None else False
 
-    pool = (
-        ("gpt-5.6-terra", "openrouter/meta/muse-ember-1.1", "gemini-3.8-flash")
-        if allow_nsfw
-        else ("gemini-3.8-flash", "gpt-5.6-terra", "openrouter/meta/muse-ember-1.1")
-    )
-    for cand in pool:
+    # No CLIProxy Gemini here: it is Embro's Antigravity account (see FALLBACK_REF_IMAGE_MODELS).
+    for cand in ("gpt-5.6-terra", "openrouter/meta/muse-ember-1.1"):
         if cand.startswith("openrouter/") and not has_openrouter:
             continue
         if not cand.startswith(("openrouter/", "opencode-go/")) and not has_cliproxy:
