@@ -106,13 +106,32 @@ async def test_a_stand_in_writes_with_the_pictures_and_is_reported(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_order_without_pictures_gets_a_second_writer_before_the_raw_order(tmp_path):
-    llm = _LLM(broken=["opencode-go/deepseek-v4.1-flash"])
+async def test_order_without_pictures_has_the_same_director_and_writers_behind_it(tmp_path):
+    """v33.7: the quick text-only writer ran out of room on hard scenes, so the main art director takes these orders too."""
+    llm = _LLM(broken=["opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"])
     db, pipe = await _pipe(tmp_path, llm)
     try:
         plan = await _plan(pipe)
         assert plan["prompt"].startswith("Scene & Framing")
-        assert [c["model"] for c in llm.calls] == ["opencode-go/deepseek-v4.1-flash", "gpt-6.1-terra"]
+        assert [c["model"] for c in llm.calls] == ["opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "gpt-6.1-terra"]
+        assert {c["reasoning_effort"] for c in llm.calls} == {"medium"} and min(c["max_tokens"] for c in llm.calls) >= 6000
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_every_hero_gets_a_look_before_the_prompt(tmp_path):
+    """v33.7: a spy without a reference came out as Gemini, a fair-haired elf took red hair from an avatar."""
+    reply = json.dumps({"cast": ["Шпион: без рефа; усатый мужчина, чёрные волосы, серый плащ", " "], "staging": ["x"],
+                        "prompt": "Scene & Framing: a shop", "checklist": ["шпион с усами"]}, ensure_ascii=False)
+    llm = _LLM(reply=reply)
+    db, pipe = await _pipe(tmp_path, llm)
+    try:
+        plan = await _plan(pipe)
+        assert plan["cast"] == ["Шпион: без рефа; усатый мужчина, чёрные волосы, серый плащ"]
+        rules = llm.calls[0]["messages"][0]["content"]
+        assert rules.index('"cast"') < rules.index('"staging"') < rules.index('"prompt"')
+        assert "одного имени и шляпы мало" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
     finally:
         await db.close()
 

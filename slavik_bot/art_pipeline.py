@@ -1621,6 +1621,7 @@ class ArtPipeline:
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
+            '"cast": ["по-русски, строка на героя: имя; облик с Image N или без рефа; волосы, одежда и ещё одна примета словами; где заказ расходится с рефом и что берём"], '
             '"staging": ["по-русски, строка на героя (в комиксе строка на кадр): место в кадре; что делает всем телом в пик момента; куда повёрнут; ближняя к камере рука; дальняя рука; опора"], '
             '"prompt": "the English prompt structured for GPT-Image-2 / 2.6 in crisp labeled sections (130-240 words; as long as needed when the order lists many episodes, panels, people or texts): '
             + (
@@ -1669,7 +1670,8 @@ class ArtPipeline:
             "бери из заказа, даже если на рефе другой момент истории. "
             "Потом проверь расстановку и исправь её, если что-то не сходится:\n"
             "  1) 3D-ориентацию ближней/дальней руки. Герой повёрнут вправо по кадру: ближе к камере его правая рука. Повёрнут влево: левая. "
-            "Стоит лицом к камере: его правая рука в кадре слева, левая справа.\n"
+            "Стоит лицом к камере: его правая рука в кадре слева, левая справа. "
+            "Зеркало за героем покажет его спину, только если сам он лицом к зрителю; кто стоит в профиль, отражается в профиль.\n"
             "  2) Расписаны ОБЕ руки. Руку, о которой промолчали, генератор придумает сам, и получится третья. Вторая рука занята простым делом "
             "или не видна, и сказано почему: за спиной партнёра, за краем кадра, в кармане, под столом. Кто наклонился, присел или лежит, "
             "у того сказано, на что он опирается.\n"
@@ -1690,9 +1692,10 @@ class ArtPipeline:
             "Укажи, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
             "Мелкие лица и толпу на фоне упрощай. Узнаваемых героев больше шести: расставь рядами, каждому дай одну-две главные приметы, "
             "лица никто не заслоняет.\n"
-            "- ТОЧНОСТЬ ЗАКАЗА: приметы, названные в заказе и `ref_notes` (цвет глаз, рога, шляпа), главнее рефа: назови их в промпте и выбери позу, "
-            "где их видно (разноцветные глаза открыты). Герою без рефа придумай и опиши свою внешность, не похожую на героев с рефов, "
-            "иначе генератор отдаст ему чужую. Число пиши словом и раскладкой ('three lit candles in a row'), при правке называй итог, а не добавку. "
+            "- ТОЧНОСТЬ ЗАКАЗА: сначала заполни `cast` на каждого, кто есть в кадре. Приметы, названные в заказе и `ref_notes` (цвет волос и глаз, рога, шляпа), "
+            "главнее рефа: просили светлые волосы, а на рефе рыжие, значит светлые. Выбери позу, где примету видно (разноцветные глаза открыты). "
+            "Герою без рефа придумай свою внешность, не похожую ни на одного героя с рефов, и впиши её в `prompt` словами (кто это, волосы, одежда): "
+            "одного имени и шляпы мало, генератор отдаст ему чужое лицо. Число пиши словом и раскладкой ('three lit candles in a row'), при правке называй итог, а не добавку. "
             "Если в кадре есть холст, экран, плакат или лист, скажи, что именно на нём, иначе туда попадёт содержимое рефа. "
             "В комиксе у каждого кадра свой состав, а пузыри стоят в порядке реплик: слева направо, сверху вниз.\n"
             "- БУКВЫ И СОСЕДИ С РЕФОВ: каждую надпись, логотип и водяной знак, видимые на рефе у нужного героя, реши явно: это часть его "
@@ -1777,15 +1780,14 @@ class ArtPipeline:
 
         def _models() -> list[str]:
             if not ref_images:
-                return list(dict.fromkeys([aux_model, "gpt-6.1-terra"]))
+                return list(dict.fromkeys([pm_vision_model, aux_model, "gpt-6.1-terra"]))
             return build_vision_fallback_chain(
                 pm_vision_model, aux_model=aux_model, allow_nsfw=allow_nsfw, settings=self.settings, llm=self.llm,
             )
 
-        main_model = pm_vision_model if ref_images else aux_model
         note_helper = getattr(self.llm, "_note_helper", None) or (lambda *_a: None)
-        # Staging needs thought; only an order without pictures stays on the quick setting.
-        pm_effort = "medium" if ref_images else "low"
+        # One art director for every order: on the quick setting the text-only writer ran out of room on hard scenes (22.12).
+        pm_effort = "medium"
         # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
         # round after a pause, then an honest failure that Slavik explains himself.
         for attempt in range(2 if ref_images else 1):
@@ -1798,18 +1800,18 @@ class ArtPipeline:
                         model=call_model,
                         temperature=0.35 if ref_images else 0.5,
                         reasoning_effort=pm_effort,
-                        max_tokens=5600 if ref_images else 4400,
+                        max_tokens=6400,
                         session_key="prompt_master",
                         allow_fallback=not ref_images,
                     )
                     data = _extract_json_obj(res.get("content") or "")
                     if data and data.get("prompt"):
-                        for key, cap, lim in (("checklist", 20, 300), ("staging", 14, 400)):
+                        for key, cap, lim in (("checklist", 20, 300), ("cast", 20, 300), ("staging", 14, 400)):
                             raw_list = data.get(key) if isinstance(data.get(key), list) else []
                             data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
                         for key in ("intent", "idea", "style"):
                             data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
-                        note_helper("art_director", call_model == main_model)
+                        note_helper("art_director", call_model == pm_vision_model)
                         return data
                     log.warning("Prompt master %s returned no usable plan", call_model)
                 except Exception as e:

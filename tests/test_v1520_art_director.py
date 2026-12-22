@@ -118,7 +118,7 @@ async def test_prompt_master_reads_order_taste_and_lessons_and_returns_intent(tm
         assert plan["intent"] == "хочет хитрую игривую Миту" and plan["style"] == "ink and gouache anime frame"
         call = llm.calls[0]
         sys_txt, user_txt = call["messages"][0]["content"], call["messages"][1]["content"]
-        assert call["reasoning_effort"] == "low"
+        assert call["reasoning_effort"] == "medium"
         assert "ЗАКАЗ ИЗ ЧАТА" in user_txt and "рисуй Миту Соблазняшку" in user_txt
         assert "ВКУС И ОБЛИК СЛАВИКА" in user_txt and "ПОСЛЕДНИЕ АРТЫ ЭТОГО ЧАТА" in user_txt
         assert "ОПЫТ ПРОШЛЫХ АРТОВ" in user_txt and "шутка не читалась" in user_txt
