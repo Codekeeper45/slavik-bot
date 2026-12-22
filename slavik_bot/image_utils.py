@@ -103,7 +103,7 @@ def build_vision_fallback_chain(
     has_cliproxy = bool(getattr(settings, "cliproxy_api_key", "")) if settings is not None else False
 
     # No CLIProxy Gemini here: it is Embro's Antigravity account (see FALLBACK_REF_IMAGE_MODELS).
-    for cand in ("gpt-5.6-terra", "openrouter/meta/muse-ember-1.1"):
+    for cand in ("gpt-6.1-terra", "openrouter/meta/muse-ember-1.1"):
         if cand.startswith("openrouter/") and not has_openrouter:
             continue
         if not cand.startswith(("openrouter/", "opencode-go/")) and not has_cliproxy:

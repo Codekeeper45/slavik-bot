@@ -49,10 +49,10 @@ def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled():
     )
     assert chain_sfw[0] == "opencode-go/muse-ember-1.1"
     assert not any("gemini" in m for m in chain_sfw), "CLIProxy Gemini is Embro's Antigravity account (v33.1)"
-    assert chain_sfw.index("gpt-5.6-terra") < chain_sfw.index("opencode-go/deepseek-v4.1-flash")
+    assert chain_sfw.index("gpt-6.1-terra") < chain_sfw.index("opencode-go/deepseek-v4.1-flash")
     assert "openrouter/meta/muse-ember-1.1" in chain_sfw
 
-    # In allow_nsfw=True chats, prefer gpt-5.6-terra / OpenRouter Muse ahead of Gemini
+    # In allow_nsfw=True chats, prefer gpt-6.1-terra / OpenRouter Muse ahead of Gemini
     chain_nsfw = build_vision_fallback_chain(
         "opencode-go/muse-ember-1.1",
         aux_model="opencode-go/deepseek-v4.1-flash",
@@ -60,7 +60,7 @@ def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled():
         settings=settings,
         llm=llm,
     )
-    assert chain_nsfw[1] == "gpt-5.6-terra" and not any("gemini" in m for m in chain_nsfw)
+    assert chain_nsfw[1] == "gpt-6.1-terra" and not any("gemini" in m for m in chain_nsfw)
 
     # Mark OpenCode Go weekly 429 cooldown -> cooled models must be deprioritized immediately!
     llm._mark_model_cooldown(
@@ -76,7 +76,7 @@ def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled():
         settings=settings,
         llm=llm,
     )
-    assert chain_after_429[0] == "gpt-5.6-terra"
+    assert chain_after_429[0] == "gpt-6.1-terra"
     assert "opencode-go/muse-ember-1.1" not in chain_after_429
 
 
@@ -135,7 +135,7 @@ async def test_prompt_master_preserves_vision_across_opencode_429_and_keeps_full
         # First call tried OpenCode Go primary with image, failed 429 -> second call MUST STILL HAVE THE IMAGE on cross-provider fallback!
         assert len(pm_calls) == 2
         assert pm_calls[0]["model"] == "opencode-go/muse-ember-1.1"
-        assert pm_calls[1]["model"] == "gpt-5.6-terra"
+        assert pm_calls[1]["model"] == "gpt-6.1-terra"
         assert pm_calls[1]["kw"]["reasoning_effort"] == "medium"
         second_user = pm_calls[1]["messages"][1]["content"]
         assert isinstance(second_user, list), "Art Director MUST NOT drop to blind text-only when cross-provider vision exists!"
@@ -208,7 +208,7 @@ async def test_edit_mode_feeds_previous_plan_to_prompt_master_but_not_to_image_g
         settings = Settings(
             db_path=tmp_path / "art_edit_plan.db",
             cliproxy_api_key="cp-key",
-            default_aux_model="gpt-5.6-terra",
+            default_aux_model="gpt-6.1-terra",
             default_image_model="gpt-image-2.6",
         )
         pipe = ArtPipeline(settings=settings, db=db, llm=_FakeLLM(), sender=_FakeSender(), quotas=None)

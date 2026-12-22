@@ -2,7 +2,7 @@
 1. Forum-topic isolation for `reply_to_message(target_user=...)` (Sharys #5594).
 2. Sandbox `SlavikSandboxAPI.read_skill` signature parity (`names=[...]`, `include_api_help=[...]`, #5580).
 3. Astral unassigned Unicode (`\U0005fb7f`, #5522) and trailing `∎` (`#5512`) EOS sanitization preserving emojis & Kazakh.
-4. `active_model` injection in `build_dynamic_context_block` (#5593) + `gpt-5.6-terra` fallback/pricing.
+4. `active_model` injection in `build_dynamic_context_block` (#5593) + GPT Terra fallback/pricing.
 5. Prompt diet & diligence-first / anti-looping rules without breaking peak-8 SHA-256 digests.
 """
 from __future__ import annotations
@@ -20,11 +20,12 @@ from slavik_bot.tg_client import SlavikUserbot
 from slavik_bot.tools import ToolContext, ToolExecutor
 
 
-def test_fallback_models_and_pricing_include_gpt56_terra():
-    assert llm.FALLBACK_CHAT_MODELS[0] == "gpt-6.1-terra"
-    assert "gpt-5.6-terra" in llm.FALLBACK_CHAT_MODELS
+def test_fallback_models_use_gpt61_terra_only():
+    # Embro, 22.12: helpers fall back to 6.1 Terra too; 5.6 stays only in the price list for old records
+    assert llm.FALLBACK_CHAT_MODELS[0] == llm.FALLBACK_VISION_MODELS[0] == "gpt-6.1-terra"
+    assert "gpt-5.6-terra" not in llm.FALLBACK_CHAT_MODELS
     assert "gpt-5.6-sol" not in llm.FALLBACK_CHAT_MODELS
-    assert "gpt-5.6-terra" in llm.FALLBACK_VISION_MODELS
+    assert "gpt-5.6-terra" not in llm.FALLBACK_VISION_MODELS
     assert "gpt-5.6-terra" in pricing.DEFAULT_MODEL_PRICING
 
 

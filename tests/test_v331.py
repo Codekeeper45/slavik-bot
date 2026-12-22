@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import httpx
 import pytest
 
 from slavik_bot import quotas
@@ -243,3 +244,24 @@ async def test_edit_changes_only_his_own_message(tmp_path: Path):
         assert len(edits) == 1 and deleted == []
     finally:
         await db.close()
+
+
+async def test_background_work_falls_back_to_terra_61(monkeypatch):
+    monkeypatch.setattr("slavik_bot.llm._OPENCODE_429_UNTIL", 0.0)   # restored after the test: the pause is module-wide
+    llm, tried = LLMClient(Settings(opencode_go_api_key="k", cliproxy_api_key="c")), []
+
+    async def post(url, **kw):
+        model = (kw.get("json") or {}).get("model")
+        tried.append(model)
+        if "terra" not in model:
+            return httpx.Response(429, text=LIMIT, request=httpx.Request("POST", url))
+        body = {"model": model, "choices": [{"message": {"content": "ок"}, "finish_reason": "stop"}], "usage": {}}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    llm._http.post = post  # type: ignore[method-assign]
+    try:
+        out = await llm.chat_complete([{"role": "user", "content": "x"}], model="opencode-go/deepseek-v4.1-flash",
+                                      session_key="memory_1")
+        assert out["content"] == "ок" and tried[-1] == "gpt-6.1-terra" and "gpt-5.6-terra" not in tried
+    finally:
+        await llm.close()

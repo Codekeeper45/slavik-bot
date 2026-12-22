@@ -409,7 +409,7 @@ async def test_shadow_panel_api_and_examiner_overlay_scoring():
 @pytest.mark.asyncio
 async def test_v95_image_safety_429_skips_opencode_and_uses_cliproxy():
     """When OpenCode Go hits 429 GoUsageLimitError, check_image_safety skips remaining opencode-go/*
-    backups and succeeds cleanly on CliProxy vision (gpt-5.6-terra), while remaining fail-closed if all fail."""
+    backups and succeeds cleanly on CliProxy vision (gpt-6.1-terra), while remaining fail-closed if all fail."""
     import io
     from PIL import Image
     from slavik_bot.llm import LLMClient
