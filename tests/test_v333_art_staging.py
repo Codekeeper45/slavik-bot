@@ -67,7 +67,8 @@ async def test_staging_comes_before_the_prompt_and_reaches_the_plan(tmp_path):
         # shadow replay 22.12: mismatched eyes and a hat lost to the reference, a hero without one got the toaster's looks
         assert "главнее рефа" in rules and "Герою без рефа" in rules and "с той же стороны, где его тело" in rules
         # calm poses are for touching hands only; everywhere else the heroes move boldly (Embro 22.12)
-        assert "Простая поза нужна только там" in rules and "двигай героев смело" in rules
+        assert "Герой никого не касается: двигай смело" in rules and "руки простые, а живость в наклоне" in rules
+        assert "второго места у неё нет" in rules  # a held sleeve plus an arm flung back made three arms
         assert "что делает всем телом в пик момента" in rules and "Один предмет держит один герой" in rules
         assert "названа форма кисти" in rules  # an empty flung arm came out as a reversed palm
         assert plan["staging"][0].startswith("Кирилл: слева")
