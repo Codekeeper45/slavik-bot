@@ -1621,7 +1621,7 @@ class ArtPipeline:
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
-            '"cast": ["in English, one line per hero: Name: look from Image N, or no reference: man / woman / creature and age; hair, clothes, one more trait; if the order disagrees with the reference, the version you chose", "..."], '
+            '"cast": ["in English, one line per hero: Name: FIRST every trait the order itself names, it beats the reference and must be visible (eyes named in the order are open, even if closed on the avatar); THEN the rest: look from Image N, or no reference: man / woman / creature and age; hair, clothes", "..."], '
             '"staging": ["по-русски, строка на героя (в комиксе строка на кадр): место в кадре; что делает всем телом в пик момента; куда повёрнут; ближняя к камере рука; дальняя рука; опора"], '
             '"prompt": "the English prompt structured for GPT-Image-2 / 2.6 in crisp labeled sections (130-240 words; as long as needed when the order lists many episodes, panels, people or texts): '
             + (

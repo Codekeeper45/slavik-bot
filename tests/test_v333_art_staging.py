@@ -134,7 +134,7 @@ async def test_every_hero_gets_a_look_before_the_prompt(tmp_path):
         assert "CAST" not in edit["prompt"]
         rules = llm.calls[0]["messages"][0]["content"]
         assert rules.index('"cast"') < rules.index('"staging"') < rules.index('"prompt"')
-        assert "одного имени и шляпы мало" in rules and "cook уже никто" in rules and "и на безымянных тоже" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
+        assert "одного имени и шляпы мало" in rules and "cook уже никто" in rules and "и на безымянных тоже" in rules and "FIRST every trait the order itself names" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
     finally:
         await db.close()
 
