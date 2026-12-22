@@ -64,6 +64,8 @@ async def test_staging_comes_before_the_prompt_and_reaches_the_plan(tmp_path):
         rules = llm.calls[0]["messages"][0]["content"]
         assert rules.index('"staging"') < rules.index('"prompt"')
         assert "Расписаны ОБЕ руки" in rules and "что именно на нём" in rules and "without quotation marks" in rules
+        # shadow replay 22.12: mismatched eyes and a hat lost to the reference, a hero without one got the toaster's looks
+        assert "главнее рефа" in rules and "Герою без рефа" in rules and "с той же стороны, где его тело" in rules
         assert plan["staging"][0].startswith("Кирилл: слева")
         assert llm.notes == [("art_director", True)]
     finally:
