@@ -1621,13 +1621,13 @@ class ArtPipeline:
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "medium and manner, 3-8 English words", '
             '"aspect_ratio": "16:9|9:16|1:1", '
-            '"cast": ["Имя: облик с Image N или без рефа (тогда мужчина/женщина/существо); волосы, одежда, ещё одна примета; в чём заказ спорит с рефом и что берём", "..."], '
+            '"cast": ["in English, one line per hero: Name: look from Image N, or no reference: man / woman / creature and age; hair, clothes, one more trait; if the order disagrees with the reference, the version you chose", "..."], '
             '"staging": ["по-русски, строка на героя (в комиксе строка на кадр): место в кадре; что делает всем телом в пик момента; куда повёрнут; ближняя к камере рука; дальняя рука; опора"], '
             '"prompt": "the English prompt structured for GPT-Image-2 / 2.6 in crisp labeled sections (130-240 words; as long as needed when the order lists many episodes, panels, people or texts): '
             + (
                 'Base Reference: ...\\nChange: ...\\nPreserve: ...\\nConstraints: ...'
                 if edit_mode
-                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ... (anyone without a reference is written as a man or a woman, never by trade alone: a young man, a cook)\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
+                else 'Scene & Framing: ...\\nReferences & Roles: ... (when refs attached)\\nSubjects & Action: ...\\nTypography: ... (only if text requested)\\nStyle & Constraints: ...'
             )
             + '", '
             '"include_sender_avatar": true/false, '
@@ -1692,7 +1692,8 @@ class ArtPipeline:
             "Укажи, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
             "Мелкие лица и толпу на фоне упрощай. Узнаваемых героев больше шести: расставь рядами, каждому дай одну-две главные приметы, "
             "лица никто не заслоняет.\n"
-            "- ТОЧНОСТЬ ЗАКАЗА: сначала заполни `cast` по-русски на каждого, кто есть в кадре, и перенеси приметы каждого в `prompt`. "
+            "- ТОЧНОСТЬ ЗАКАЗА: сначала заполни `cast` на каждого, кто есть в кадре (программа сама допишет его к `prompt`, поэтому только итоговый облик, без сомнений и «не берём»). "
+            "По-русски «повар» мужчина, по-английски cook уже никто: у героя без рефа всегда пиши man или woman. "
             "Приметы, названные в заказе и `ref_notes` (цвет волос и глаз, рога, шляпа), "
             "главнее рефа: просили светлые волосы, а на рефе рыжие, значит светлые. Выбери позу, где примету видно (разноцветные глаза открыты). "
             "Герою без рефа придумай свою внешность, не похожую ни на одного героя с рефов, и впиши её в `prompt` словами (кто это, волосы, одежда): "
@@ -1812,6 +1813,10 @@ class ArtPipeline:
                             data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
                         for key in ("intent", "idea", "style"):
                             data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:300]
+                        if data["cast"] and not edit_mode:
+                            # The look decided once reaches the painter whole: retold in the prompt, a man became "a cook" and a woman (22.12).
+                            data["prompt"] = f"{str(data['prompt']).rstrip()}\n\nCAST (who is who, not text for the picture):\n" + "\n".join(
+                                f"- {x}" for x in data["cast"])
                         note_helper("art_director", call_model == pm_vision_model)
                         return data
                     log.warning("Prompt master %s returned no usable plan", call_model)

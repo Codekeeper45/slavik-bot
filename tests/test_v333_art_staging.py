@@ -122,16 +122,19 @@ async def test_order_without_pictures_has_the_same_director_and_writers_behind_i
 @pytest.mark.asyncio
 async def test_every_hero_gets_a_look_before_the_prompt(tmp_path):
     """v33.7: a spy without a reference came out as Gemini, a fair-haired elf took red hair from an avatar."""
-    reply = json.dumps({"cast": ["Шпион: без рефа; усатый мужчина, чёрные волосы, серый плащ", " "], "staging": ["x"],
+    reply = json.dumps({"cast": ["Spy: no reference: man, 40; black hair, grey coat, moustache", " "], "staging": ["x"],
                         "prompt": "Scene & Framing: a shop", "checklist": ["шпион с усами"]}, ensure_ascii=False)
     llm = _LLM(reply=reply)
     db, pipe = await _pipe(tmp_path, llm)
     try:
         plan = await _plan(pipe)
-        assert plan["cast"] == ["Шпион: без рефа; усатый мужчина, чёрные волосы, серый плащ"]
+        assert plan["cast"] == ["Spy: no reference: man, 40; black hair, grey coat, moustache"]
+        assert plan["prompt"].startswith("Scene & Framing: a shop") and plan["prompt"].endswith("- Spy: no reference: man, 40; black hair, grey coat, moustache")
+        edit = await _plan(pipe, edit_mode=True)  # an edit keeps the looks of its base picture
+        assert "CAST" not in edit["prompt"]
         rules = llm.calls[0]["messages"][0]["content"]
         assert rules.index('"cast"') < rules.index('"staging"') < rules.index('"prompt"')
-        assert "одного имени и шляпы мало" in rules and "written as a man or a woman, never by trade alone" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
+        assert "одного имени и шляпы мало" in rules and "cook уже никто" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
     finally:
         await db.close()
 
