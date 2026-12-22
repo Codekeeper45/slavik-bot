@@ -470,10 +470,27 @@ def format_relationship_vector(
     return ", ".join(bits)
 
 
+def without_bot_name(text: str) -> str:
+    """Words to look things up by, without calls to Slavik himself."""
+    return re.sub(r"\s+", " ", re.sub(r"(?i)(?<!\w)(?:славик\w{0,2}|слав|slavik\w*)(?!\w)", " ", text or "")).strip(" ,.!?:;")
+
+
+def vault_title(v: dict[str, Any], limit: int = 80) -> str:
+    """The name of a saved picture, or the words it was posted with, marked as such.
+
+    22.12: Max posted a manga page asking «Давай, Славик»; saved as its title, it read like a cheering meme and was sent as one.
+    """
+    title = str(v.get("title") or "").strip()[:limit]
+    note = str(v.get("note") or "").strip()
+    if title and str(v.get("source_kind") or "") == "auto_photo" and note.startswith(title):
+        return f"фото из чата, прислано с подписью «{title}»"
+    return title
+
+
 def _vault_line(v: dict[str, Any], *, desc_limit: int = 110) -> str:
     from .db import is_bot_generated_media_item
 
-    title = str(v.get("title") or "").strip()[:80]
+    title = vault_title(v)
     tags = str(v.get("tags") or "").strip()[:70]
     vis = re.sub(r"\s+", " ", str(v.get("vision_desc") or "")).strip()
     kind_lbl = str(v.get("media_kind") or "photo")
@@ -648,7 +665,7 @@ def build_dynamic_context_block(
         m_lines = []
         for mv in meme_hits[:3]:
             meme_ids.add(int(mv["id"]))
-            m_lines.append(_vault_line(mv, desc_limit=125))
+            m_lines.append(_vault_line(mv, desc_limit=220))
         if m_lines:
             parts.append(
                 "\n### ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА (media_vault(action='send', media_id=...))\n"

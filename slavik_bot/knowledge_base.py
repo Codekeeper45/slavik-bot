@@ -496,6 +496,19 @@ def _article_vector(content: str):
     return _get_local_lore_encoder().encode(content)
 
 
+async def search_lore_in_time(db: Any, vec_mem: Any = None, *, budget_sec: float = 3.0, **kw: Any) -> tuple[list[dict[str, Any]], str]:
+    """Hybrid lore search within a budget; when late, the local keyword search answers instead of nothing.
+
+    22.12: a 1.2 s limit with an empty default dropped the chat's lore in 77 turns of 99 (its median is 1.8 s).
+    """
+    try:
+        return await asyncio.wait_for(search_lore_hybrid(db, vec_mem, **kw), timeout=budget_sec), "ok"
+    except Exception as exc:
+        local = {k: v for k, v in kw.items() if k != "use_remote_embed"}
+        rows = await db.search_lore(local.pop("query"), **local)
+        return rows, "local:" + ("timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__)
+
+
 async def search_lore_hybrid(
     db: Any,
     vec_mem: Any = None,

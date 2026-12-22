@@ -109,6 +109,7 @@ from .persona import (
     SLAVIK_SELF_CORE,
     build_dynamic_context_block,
     build_static_system_prompt,
+    without_bot_name,
 )
 from .quotas import QuotaManager
 from .sandbox_repl import SandboxManager
@@ -4133,6 +4134,8 @@ class SlavikUserbot:
             else ""
         )
         rel_query = " ".join(filter(None, [trigger_text, quote_text, _human_tgt_txt]))
+        # Pictures are looked up by what people said, without Slavik's name: «Давай, Славик» under a photo is not its subject.
+        meme_q = without_bot_name(rel_query)
         # Run independent read-only pre-turn DB queries together to cut round-trip overhead
         async def _empty_list() -> list[Any]:
             return []
@@ -4146,21 +4149,22 @@ class SlavikUserbot:
             if hasattr(self, "associations")
             else set()
         )
+        lore_source = "ok"
+
         async def _search_community_lore() -> list[dict[str, Any]]:
-            try:
-                from .knowledge_base import search_lore_hybrid
-                return await search_lore_hybrid(
-                    self.db,
-                    getattr(self, "vec_mem", None),
-                    query=lore_q,
-                    focus_text=trigger_text,
-                    chat_id=chat_id,
-                    limit=5,
-                    kind="community",
-                    use_remote_embed=(trigger_kind == "direct"),
-                )
-            except Exception:
-                return await self.db.search_lore(lore_q, limit=5, chat_id=chat_id, kind="community", focus_text=trigger_text)
+            nonlocal lore_source
+            from .knowledge_base import search_lore_in_time
+            rows, lore_source = await search_lore_in_time(
+                self.db,
+                getattr(self, "vec_mem", None),
+                query=lore_q,
+                focus_text=trigger_text,
+                chat_id=chat_id,
+                limit=5,
+                kind="community",
+                use_remote_embed=(trigger_kind == "direct"),
+            )
+            return rows
 
         # Stickers/GIFs by meaning: started here, beside the reads below, awaited only when the context is built
         # (20.12: done serially it was the largest pre-turn step, ~2.3 s median).
@@ -4264,10 +4268,10 @@ class SlavikUserbot:
             ),
         )
         lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, recent_art_gens, recent_react_rows, golden_replies, rel_brief = await asyncio.gather(
-            _timed_gather_branch("lore_community", _search_community_lore(), default=list, timeout_sec=1.2),
+            _timed_gather_branch("lore_community", _search_community_lore(), default=list, timeout_sec=4.5),
             _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
             _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
-            _timed_gather_branch("meme_hits", self.db.search_media_vault(recall_query[:260], limit=8, chat_id=chat_id, exclude_generated=False) if recall_query.strip() else _empty_list(), default=list),
+            _timed_gather_branch("meme_hits", self.db.search_media_vault(meme_q[:260], limit=8, chat_id=chat_id, exclude_generated=False) if meme_q else _empty_list(), default=list),
             _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list),
             _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=20) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
             _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
@@ -4280,6 +4284,8 @@ class SlavikUserbot:
                 default="",
             ),
         )
+        if lore_source != "ok" and gather_branch_status.get("lore_community") == "ok":
+            gather_branch_status["lore_community"] = lore_source
         _pre_marks.append(("gather", time.monotonic()))
         # Keep the compact version map in the visible conversation. Only enrich the latest three.
         visible_ids = {m.get("msg_id") for m in recent if not m.get("_other_topic")}

@@ -399,7 +399,11 @@ def build_style_coach_context(
         if ag_lines:
             arts.append("### НЕДАВНИЕ АРТЫ\n" + "\n".join(ag_lines))
     if meme_hits:
-        m_lines = [f"мем #{mv.get('id')}: {str(mv.get('title') or mv.get('description') or '')[:55]}" for mv in list(meme_hits)[:3]]
+        from .persona import vault_title
+        m_lines = []
+        for mv in list(meme_hits)[:3]:
+            seen = re.sub(r"\s+", " ", str(mv.get("vision_desc") or mv.get("description") or "")).strip()[:130]
+            m_lines.append(f"мем #{mv.get('id')}: {vault_title(mv, 55)}" + (f"; на картинке: {seen}" if seen else ""))
         memes.append("### ЛОКАЛЬНЫЕ МЕМЫ СЕЙФА (можно кинуть через media_vault)\n• " + "\n• ".join(m_lines))
     if isinstance(self_profile, dict) and self_profile.get("avatar_desc"):
         avatar.append(f"• Аватарка Славика (парень с аниме-артом на аве): {str(self_profile['avatar_desc']).strip()[:120]}")
