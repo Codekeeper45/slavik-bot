@@ -374,7 +374,7 @@ def test_toster_archive_heteroships_override_and_exact_timecodes(tmp_path):
     st_default = Settings()
     assert ta.chat_allowed(st_default, -1002567687026)  # Toster Script
     assert ta.chat_allowed(st_default, -1001953788663)  # Svetomafia
-    assert not ta.chat_allowed(st_default, -1003931608844)  # Embro 20.12
+    assert ta.chat_allowed(st_default, -1003931608844)  # Heteroships (Embro Toster fandom test chat, 22.12)
     assert not ta.chat_allowed(st_default, -1003090698883)  # Omni AI NOT hardcoded
     assert not ta.chat_allowed(st_default, -1003090698883, extra_chats="-1003090698883")
 

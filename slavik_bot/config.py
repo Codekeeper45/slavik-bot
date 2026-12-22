@@ -55,7 +55,7 @@ class Settings:
     fish_audio_api_key: str = os.getenv("FISH_AUDIO_API_KEY", "")
     # Archive of the Toster Script AI shows (built on the laptops and synced to Kubik, read-only here).
     toster_archive_db: str = os.getenv("TOSTER_ARCHIVE_DB", "/home/hermes/projects/toster-archive/data/toster.db")
-    toster_archive_chats: str = os.getenv("TOSTER_ARCHIVE_CHATS", "-1002567687026,-1001953788663")
+    toster_archive_chats: str = os.getenv("TOSTER_ARCHIVE_CHATS", "-1002567687026,-1001953788663,-1003931608844")
     fish_audio_model: str = os.getenv("FISH_AUDIO_MODEL", "s3-pro-free")
     google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
     gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")

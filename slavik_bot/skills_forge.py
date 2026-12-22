@@ -27,6 +27,7 @@ _SECRET_RE = re.compile(
 )
 _BUILTIN_SKILL_SLUGS = frozenset({
     "art_and_references",
+    "character_riddles",
     "chat_analytics",
     "chat_games_and_polls",
     "deep_research_and_context",

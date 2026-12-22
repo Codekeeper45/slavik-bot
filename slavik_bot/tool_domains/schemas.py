@@ -915,7 +915,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "КОГДА: скиллы, включая deep_research_and_context (дедукция, проверка версий), video_studio, art_and_references. SDK: include_api_help.",
+            "description": "КОГДА: скиллы: deep_research_and_context (дедукция), character_riddles (создать/вести угадайку), video_studio, art_and_references. SDK: include_api_help.",
             "parameters": {
                 "type": "object",
                 "properties": {

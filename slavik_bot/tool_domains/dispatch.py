@@ -1804,6 +1804,7 @@ class ToolDispatchMixin:
                     aux_model=aux_mdl,
                     chat_title=str(c.chat.get("title") or ""),
                     night_timeout_sec=int(g_data.get("night_timeout_sec") or 180),
+                    secret_label=str(g_data.get("secret") or g_data.get("answer") or g_data.get("secret_label") or "").strip(),
                     thread_id=int(c.thread_id or 0),
                 )
                 if not res.get("ok"):

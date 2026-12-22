@@ -472,3 +472,58 @@ async def test_sticker_pack_without_user_avatar_does_not_crash(db):
     )
     await asyncio.gather(*list(pipe._tasks))
     assert job.status != "failed" or "Не удалось загрузить ни один из указанных референсов" not in job.error
+
+
+@pytest.mark.asyncio
+async def test_style_coach_and_theory_strip_think_leak_and_riddle_discipline():
+    from slavik_bot.style_coach import COACH_PRINCIPLES, _strip_coach_think, generate_style_coach_hint
+    from slavik_bot.tool_domains.hypotheses import consult_theories
+    from slavik_bot.tool_domains import toster_archive as ta
+
+    assert _strip_coach_think("hidden reasoning\nGive one line.</think>Точно, копаю дальше") == "Точно, копаю дальше"
+    assert _strip_coach_think("<think>secret</think>\nЖивой заход") == "Живой заход"
+    assert "угадайк" in COACH_PRINCIPLES.lower()
+
+    llm = NS(chat_complete=AsyncMock(return_value={"content": "Give one line.</think>Живой тон без догадки", "model": "opencode-go/glm-5.3-flash"}))
+    res = await generate_style_coach_hint(
+        llm, chat_id=CID, chat_title="Чат", sender_name="Embro",
+        trigger_text="славик отгадывай", recent_msgs=[],
+    )
+    assert res["ok"] and res["hint"] == "Живой тон без догадки" and "</think>" not in res["hint"]
+
+    llm_th = NS(chat_complete=AsyncMock(return_value={"content": "draft reasoning</think>Версия 1: логотипы с животными", "model": "opencode-go/glm-5.4"}))
+    th_out = await consult_theories(llm_th, ("opencode-go/glm-5.4",), goal="найти общее", facts="5 колобков", draft="")
+    assert "логотипы с животными" in th_out and "</think>" not in th_out
+
+    st = Settings()
+    assert ta.chat_allowed(st, -1003931608844)
+    assert not ta.chat_allowed(st, -1003090698883)
+
+
+@pytest.mark.asyncio
+async def test_custom_show_secret_riddle_mode_and_character_riddles_skill(db):
+    from pathlib import Path
+    from slavik_bot.games import ChatGameManager
+    from slavik_bot.skills_forge import _BUILTIN_SKILL_SLUGS
+
+    assert "character_riddles" in _BUILTIN_SKILL_SLUGS
+    skill_txt = (Path(__file__).resolve().parent.parent / "skills" / "character_riddles.md").read_text(encoding="utf-8")
+    assert "HOST_ONLY_SECRET" in skill_txt and "toster_archive" in skill_txt and "inspect_image" in skill_txt
+
+    gm = ChatGameManager(db, llm=None)
+    started = await gm.start_game(
+        CID, "custom_show", starter_id=10, starter_name="Embro",
+        topic="Колобки и логотипы", secret_label="Лишний Грок: у остальных животное на логотипе",
+    )
+    assert started["ok"] is True
+    active = await db.get_active_game(CID)
+    assert active is not None and active["state"]["phase"] == "playing"
+    summary = gm.format_group_context_summary(active)
+    assert "HOST_ONLY_SECRET" in summary and "Лишний Грок" in summary
+
+    c1 = await gm.advance_action(CID, "add_clue", target="С Базарией не связано")
+    assert c1["ok"] is True and c1["clues_count"] == 1
+    s2 = await gm.advance_action(CID, "set_secret", data={"secret": "Раунд 2: новый секрет", "reset_clues": True})
+    assert s2["ok"] is True and s2["secret_saved"] is True
+    active2 = await db.get_active_game(CID)
+    assert active2["state"]["clues"] == [] and "Раунд 2" in gm.format_group_context_summary(active2)

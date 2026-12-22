@@ -682,14 +682,17 @@ class ChatGameManager:
                     "public_prompt": f"🔍 **Угадай картинку по кропу #{gid}** — Этап 1/4 (300 очков)!\nЧто изображено? (`/слигра дальше` — расширить кроп)",
                 }
 
-            # ---- 6. CUSTOM SHOW («Авторское шоу» — Бункер / Слабое звено / ЧГК / Прожарка) ----
+            # ---- 6. CUSTOM SHOW («Авторское шоу» — Бункер / Слабое звено / ЧГК / Прожарка / Авторская угадайка) ----
+            secret_clean = str(secret_label or "").strip()[:800]
             st_show = {
-                "phase": "lobby",
+                "phase": "playing" if secret_clean else "lobby",
                 "topic": (topic or "Авторское шоу Славика").strip(),
                 "round": 1,
                 "players": [],
                 "round_scores": {},
                 "cards": {},  # str(uid) -> secret card text
+                "secret": secret_clean,
+                "clues": [],
                 "notes": [],
                 "started_at": time.time(),
                 "starter_id": int(starter_id or 0),
@@ -704,14 +707,19 @@ class ChatGameManager:
                     elif isinstance(item, str) and item.strip():
                         st_show["players"].append({"uid": 0, "name": item.strip()[:48], "username": "", "status": "alive"})
             gid = await self.db.create_game(chat_id, gt, st_show)
+            pub_msg = (
+                f"🎯 **Угадайка «{st_show['topic']}»** (#{gid}) запущена! Секретный ответ зафиксирован — кидайте версии прямо в чат."
+                if secret_clean
+                else (
+                    f"🎬 **Шоу «{st_show['topic']}»** (#{gid}) запущено!\n"
+                    "Пишите `+` чтобы зайти в состав участников. Я веду раунды, счёт, могу раздать секретные карточки в ЛС и запускать голосования!"
+                )
+            )
             return {
                 "ok": True,
                 "game_id": gid,
                 "game_type": gt,
-                "public_prompt": (
-                    f"🎬 **Шоу «{st_show['topic']}»** (#{gid}) запущено!\n"
-                    "Пишите `+` чтобы зайти в состав участников. Я веду раунды, счёт, могу раздать секретные карточки в ЛС и запускать голосования!"
-                ),
+                "public_prompt": pub_msg,
             }
 
     async def _deal_spy(self, st: dict[str, Any], *, aux_model: str = "") -> dict[str, Any]:
@@ -1040,6 +1048,26 @@ class ChatGameManager:
                     await self.db.update_game_state(g["id"], st)
                     fails = await self._deliver_dms(dms)
                     return {"ok": True, "dealt": len(dms) - len(fails), "dm_failures": fails}
+                if act == "set_secret":
+                    new_sec = str(payload.get("secret") or payload.get("answer") or target or role or "").strip()[:800]
+                    if not new_sec:
+                        return {"ok": False, "message": "Передай секретный ответ в data={'secret': '...'} или target."}
+                    st["secret"] = new_sec
+                    st["phase"] = "playing"
+                    if payload.get("reset_clues"):
+                        st["clues"] = []
+                    await self.db.update_game_state(g["id"], st)
+                    return {"ok": True, "secret_saved": True, "round": st.get("round", 1)}
+                if act in ("add_clue", "clue", "hint"):
+                    clue_txt = str(payload.get("clue") or payload.get("hint") or target or role or "").strip()[:240]
+                    if not clue_txt:
+                        return {"ok": False, "message": "Передай текст подсказки/улики в target или data={'clue': '...'}."}
+                    clues_l = list(st.get("clues") or [])
+                    if clue_txt not in clues_l:
+                        clues_l.append(clue_txt)
+                    st["clues"] = clues_l[-20:]
+                    await self.db.update_game_state(g["id"], st)
+                    return {"ok": True, "clues_count": len(st["clues"]), "clue": clue_txt}
                 if act in ("award", "award_points", "score", "points", "give_points"):
                     pts = points if points > 0 else 100
                     tot = await self.db.add_game_score(chat_id, user_id, user_name, pts, win=bool(payload.get("win"))) if user_id else pts
@@ -1051,7 +1079,7 @@ class ChatGameManager:
                         rs[str(user_id)] = rec
                         await self.db.update_game_state(g["id"], st)
                     return {"ok": True, "awarded": pts, "total_points": tot, "winner": user_name}
-                return {"ok": False, "message": f"Неизвестное действие '{act}' для custom_show. Доступные move: join, leave, deal, deal_cards, next_round, set_status, award, finish."}
+                return {"ok": False, "message": f"Неизвестное действие '{act}' для custom_show. Доступные move: join, leave, deal, deal_cards, set_secret, add_clue, next_round, set_status, award, finish."}
 
             return {"ok": False, "message": f"Неизвестный тип игры {gt}."}
 
@@ -1797,11 +1825,19 @@ class ChatGameManager:
             pl = [f"{p['name']}({p.get('status','alive')})" if isinstance(p, dict) else str(p) for p in (st.get("players") or [])]
             rs = st.get("round_scores") or {}
             sc_s = ", ".join(f"{v['name']}:{v['points']}" for v in sorted(rs.values(), key=lambda x: -int(x.get("points") or 0))[:5]) or "пока 0"
+            clues = [str(x) for x in (st.get("clues") or []) if str(x).strip()]
+            clue_line = f"\n• Открытые подсказки/улики: {' | '.join(clues[-10:])}" if clues else ""
+            sec = str(st.get("secret") or "").strip()
+            sec_line = (
+                f"\n• [HOST_ONLY_SECRET — НЕ спойлери игрокам!]: «{sec}» "
+                "(фиксируй подсказки через move='add_clue', при верной разгадке move='award' и move='finish', новый раунд — move='set_secret')."
+                if sec else ""
+            )
             return (
                 f"Авторское шоу «{st.get('topic', '')}» #{gid} | Фаза: {st.get('phase', 'lobby')} | Раунд {st.get('round', 1)} | Счёт: {sc_s}\n"
-                f"• Игроки: {', '.join(pl)}\n"
+                f"• Игроки: {', '.join(pl)}{clue_line}{sec_line}\n"
                 f"• Ходы chat_game(action='action'): move='deal' (старт), move='deal_cards' с data={{'cards':{{'Имя':'секретная карточка'}}}} (раздать роли в ЛС), "
-                f"move='award' с user='Имя' и points=100 (начислить очки), move='next_round', move='set_status', move='finish' (завершить шоу)."
+                f"move='set_secret', move='add_clue', move='award' с user='Имя' и points=100, move='next_round', move='set_status', move='finish'."
             )
 
         return f"Игра {gt} #{gid}"

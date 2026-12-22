@@ -1419,10 +1419,10 @@ class TosterArchive:
 
 def chat_allowed(settings: Any, chat_id: int, *, extra_chats: str = "") -> bool:
     raw_base = str(getattr(settings, "toster_archive_chats", "") or "")
-    # Legacy panel overrides cannot expand the two-group data boundary.
+    # Legacy panel overrides cannot expand the TosterScript fandom boundary (Тостерчат, Светомафия, Гетерошиппы нейромафии).
     raw = raw_base
     ids = {int(x) for x in re.findall(r"-?\d+", raw)}
-    return int(chat_id) in ids & {-1002567687026, -1001953788663}
+    return int(chat_id) in ids & {-1002567687026, -1001953788663, -1003931608844}
 
 
 def offered(settings: Any, chat_id: int, *, extra_chats: str = "") -> bool:

@@ -366,7 +366,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - Память (`[M-id]`, `[O-id]`, `[P-id]`): обновляй тихо (`remember`/`memory_change`).
 
 2. **ТОЧНЫЙ ВЫБОР ТУЛА (ДЕТАЛИ В СХЕМАХ И `read_skill`):**
-   - Дедукция: `read_skill(name="deep_research_and_context")`, `recall(lane="connections")`, `media_vault(action="similar")`, `compare_records`, 2-е мнение → `style_consult(mode="theory")` (GLM 5.4).
+   - Угадайки/дедукция: разбор → `read_skill("deep_research_and_context")` + `style_consult(mode="theory")`, создать → `read_skill("character_riddles")`; `recall(lane="connections")`, `media_vault(action="similar")`, `compare_records`.
    - Плейбуки и SDK (<1мс без Docker): `read_skill(names=[...], include_api_help=[...])`.
    - Курсы/погода/время → `live_quote`; стата → `chat_analytics`/`chat_sql`; файлы → `inspect_attachment`.
    - Медиа: `[sticker: id/запрос]`, `[gif: id/запрос]`, `send_sticker`, `media_vault`, `click_bot_button`, `telegram_poll`, `chat_game`, `generate_art`, `send_voice` (`[singing]`), **`generate_music`** (Lyria 4, читай `songwriting_and_genres`/`lyria_music_studio`); mp3 → `download_audio` → `convert_media` → `send_file`.

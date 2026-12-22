@@ -430,8 +430,22 @@ def build_style_coach_context(
 
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+
+
+def _strip_coach_think(text: str) -> str:
+    """Remove <think>...</think> blocks or leaked reasoning prefixes ending with a stray </think>."""
+    raw = str(text or "")
+    cleaned = _THINK_BLOCK_RE.sub("", raw)
+    if "</think>" in cleaned.lower():
+        cleaned = re.split(r"</think>", cleaned, flags=re.I)[-1]
+    cleaned = re.sub(r"</?think>", "", cleaned, flags=re.I)
+    return cleaned.strip()
+
+
 COACH_PRINCIPLES = (
     "- Не выдумывай конкретные даты, цифры, факты, названия гифок/файлов или историю чата в примерах — давай угол реакции, тон и живые речевые заходы; не перетолковывай технические условия задачи.\n"
+    "- В загадках, угадайках и проверке версий не вбрасывай случайную шуточную догадку от балды вместо расследования — дай только тон/подачу (или `[SKIP_COACH]`), а поиск и проверку правил оставь Славику.\n"
     "- Различай авторов реплик и реплаев в ветке, не путай их между собой; при этом Славик свободен обратиться к автору, к другому участнику или ко всему чату — как просит ситуация.\n"
     "- Если последнее сообщение — короткий зов без своей темы («славик ответь», «славик», «ну?»), цепляйся за актуальный открытый вопрос в последних 2–4 репликах выше, а не за старую закрытую шутку.\n"
     "- Кризисный авто-тормоз: при реальной физической угрозе/ЧП (обстрел, дроны, ПВО, пожар, травма, паническая атака) "
@@ -534,7 +548,7 @@ async def generate_style_coach_hint(
             ),
             timeout=eff_timeout + 0.5,
         )
-        hint = str((res or {}).get("content") or "").strip()
+        hint = _strip_coach_think((res or {}).get("content") or "")
         if re.fullmatch(r"[\s`\"']*\[?(?:SKIP(?:_COACH)?|KEEP|NO_COACH)\]?[\s`\"'.!]*", hint, re.I):
             lat_ms = int((time.monotonic() - t0) * 1000)
             return {
@@ -761,7 +775,7 @@ async def generate_post_tool_style_pass(
             ),
             timeout=eff_to + 0.5,
         )
-        hint = str((res or {}).get("content") or "").strip()
+        hint = _strip_coach_think((res or {}).get("content") or "")
         if len(hint) > 1800:
             hint = hint[:1797].rstrip() + "..."
         return {
