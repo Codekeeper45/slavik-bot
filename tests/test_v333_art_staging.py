@@ -131,7 +131,7 @@ async def test_every_hero_gets_a_look_before_the_prompt(tmp_path):
         assert plan["cast"] == ["Шпион: без рефа; усатый мужчина, чёрные волосы, серый плащ"]
         rules = llm.calls[0]["messages"][0]["content"]
         assert rules.index('"cast"') < rules.index('"staging"') < rules.index('"prompt"')
-        assert "одного имени и шляпы мало" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
+        assert "одного имени и шляпы мало" in rules and "man / woman" in rules and "значит светлые" in rules and "Зеркало за героем" in rules
     finally:
         await db.close()
 
