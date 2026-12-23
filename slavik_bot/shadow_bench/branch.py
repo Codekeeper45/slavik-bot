@@ -82,6 +82,9 @@ def atomic_sqlite_backup(src_db: Path, dst_db: Path) -> None:
     try:
         dst_conn = sqlite3.connect(str(dst_db), timeout=15.0)
         try:
+            # Disposable snapshot: avoid hundreds of thousands of per-page fsyncs on eMMC.
+            dst_conn.execute("PRAGMA synchronous=OFF")
+            dst_conn.execute("PRAGMA journal_mode=OFF")
             src_conn.backup(dst_conn)
         finally:
             dst_conn.close()

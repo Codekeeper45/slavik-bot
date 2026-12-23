@@ -80,10 +80,12 @@ async def run(settings, source, root, count, modes, calls):
         atomic_sqlite_backup(source, temp)
         with closing(sqlite3.connect(temp)) as db:
             scenes = materialize(db, settings.owner_id, settings, time.time())
-            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA synchronous=OFF")
+            db.execute("PRAGMA journal_mode=OFF")
             clean_seed(db, 0)
             db.isolation_level = None
             db.execute("VACUUM")
+            db.execute("PRAGMA journal_mode=DELETE")
         temp.replace(seed)
         manifest.write_text(json.dumps(scenes, ensure_ascii=False))
     scenes = json.loads(manifest.read_text())
