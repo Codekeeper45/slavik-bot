@@ -82,6 +82,8 @@ async def run(settings, source, root, count, modes, calls):
             scenes = materialize(db, settings.owner_id, settings, time.time())
             db.execute("PRAGMA journal_mode=DELETE")
             clean_seed(db, 0)
+            db.isolation_level = None
+            db.execute("VACUUM")
         temp.replace(seed)
         manifest.write_text(json.dumps(scenes, ensure_ascii=False))
     scenes = json.loads(manifest.read_text())
