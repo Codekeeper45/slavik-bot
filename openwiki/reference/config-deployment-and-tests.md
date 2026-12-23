@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-22T11:20:42.054Z
+    at: 2026-12-23T14:31:18.189Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -33,8 +33,12 @@ sources:
     resource: repo://scripts/backfill_vault_titles.py
   - id: openwiki-source-98102ef5b50e11199f5ff580
     resource: repo://scripts/build_sandbox.sh
+  - id: openwiki-source-a3a9d00f95362495f93ac123
+    resource: repo://scripts/cleanup_solution_cards.py
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
+  - id: openwiki-source-cc7d591773d1b2af9ca25944
+    resource: repo://scripts/run_ablation_exam.py
   - id: openwiki-source-d0259806d7934bf10ae6ea3e
     resource: repo://scripts/run_omni_polygon.py
   - id: openwiki-source-1c57b0c458678a3ac6b37d6c
@@ -47,13 +51,15 @@ sources:
     resource: repo://slavik_bot/shadow_bench/suite.py
   - id: openwiki-source-df076c588ed1528ddb543772
     resource: repo://tests/test_audit_fixes.py
+  - id: openwiki-source-a8687f57c4bc3b41db0c0140
+    resource: repo://tests/test_v343_perception_and_exam.py
   - id: openwiki-source-54dfed9a2a1a6265c6d787b2
     resource: repo://tests/test_v89_openwiki_p1_fixes.py
   - id: openwiki-source-498f2316aad080cb291fdedd
     resource: repo://tests/test_v90_root_cause_upgrades.py
   - id: openwiki-source-79178aca217342780a390a85
     resource: repo://tests/test_v93_shadow_bench.py
-generated: { by: "codex", at: "2026-12-22T11:20:42.054Z" }
+generated: { by: "codex", at: "2026-12-23T14:31:18.189Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
@@ -158,6 +164,25 @@ flowchart LR
 ## Тестовая база и жёсткие архитектурные контракты (`tests/`)
 
 В `tests/` собрано **133 файла `test_*.py`** (700+ тестов), покрывающих все подсистемы бота: Память 3.0, Панель v2, RefEngine 2.0, песочницу, Fish Audio, наблюдаемость, видео-студию, архивные мешапы, Camofox `browser` (`test_browser.py`), бесплатный веб-поиск (`test_free_web_search.py`), арт-пайплайн (`test_dec14_mega_upgrade.py`, `test_v1520_art_director.py`), голос (`test_peak8.py`) и дуэт `GPT ↔ GLM` + `browser_agent` + паритет панели (`test_duet_glm_art_browser_agent.py`).
+
+### Проверка v34.3 и обслуживание карточек
+
+Сначала просмотрите предложенные пары. Автоматический режим рассматривает только активные `web_deep` в одной области. Явный диапазон означает ручное подтверждение всей группы глобальных записей, даже если тексты различаются. В примере остаётся №8, удаляется до 30 строк. До удаления скрипт создаёт отдельную закрытую копию базы рядом с оригиналом. Проверьте свободное место и каждую подпись в предварительном просмотре.
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/cleanup_solution_cards.py --db data/slavik.db --dry-run
+PYTHONPATH=. .venv/bin/python scripts/cleanup_solution_cards.py --db data/slavik.db --merge-range 8:38 --dry-run
+PYTHONPATH=. .venv/bin/python scripts/cleanup_solution_cards.py --db data/slavik.db --merge-range 8:38 --apply
+```
+
+[Теневой экзамен восприятия](../mechanisms/observability-exams-and-ai-reviewer.md) использует частную папку. В ней остаются копия данных, сценарии, результаты и HTML. Храните её вне публичного каталога. Для первой попытки укажите новую папку. Следующая команда продолжит тот же срез. Для нового среза выберите другое имя. Архив доступен только в разрешённых чатах при наличии базы шоу. Модели расходуют квоту, при ограничении маршрута код выхода 75 означает паузу.
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/run_ablation_exam.py --db data/slavik.db --out ~/exam-v343 --sample 12
+PYTHONPATH=. .venv/bin/python scripts/run_ablation_exam.py --db data/slavik.db --out ~/exam-v343 --all
+```
+
+В `tests/test_v343_perception_and_exam.py` проверяются возврат списания за управление заданием с защитой жёсткой квоты, доставка воркера, обрыв до запуска альбома, чтение фактов и видимость данных в теневой ветке. Внешние вызовы подменены.
 
 ### Проверка v34.1 перед релизом
 

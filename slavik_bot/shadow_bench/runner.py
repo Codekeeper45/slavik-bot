@@ -576,6 +576,10 @@ async def run_single_shadow_case(
         if historical and case.get("bot_user_id"):
             shadow_client.me.id = int(case["bot_user_id"])
         bot._historical_shadow = historical
+        if case.get("ablation"):
+            from .perception import install
+            await install(bot, case["ablation"], case["observed"])
+            bot._exam_cancel = True
         bot.client = shadow_client
         bot.me = shadow_client.me
         bot.connected = True
@@ -595,6 +599,8 @@ async def run_single_shadow_case(
             outbox=outbox,
             media_mode=media_mode,
         )
+        if case.get("ablation"):
+            bot.art.hold_mock_orders = True
         bot.sandbox = SandboxManager(
             branch.root_dir,
             Path(__file__).resolve().parent.parent / "sandbox_worker.py",
@@ -728,6 +734,11 @@ async def run_single_shadow_case(
                     await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=2.0)
                 except Exception:
                     pass
+            if case.get("ablation"):
+                jobs = list(bot.art._tasks)
+                for task in jobs:
+                    task.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
             try:
                 await bot.sandbox.stop_all()
             except Exception:

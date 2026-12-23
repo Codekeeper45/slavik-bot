@@ -125,7 +125,10 @@ def bind(db, thread=0, task=""):
     try:
         yield
     finally:
-        _bound.reset(token)
+        try:
+            _bound.reset(token)
+        except ValueError:  # Generator finalized in another Context
+            pass
 
 
 def record(kind, data=None, *, ms=0, ok=None, parent="", job="", artifact="", sources=()):

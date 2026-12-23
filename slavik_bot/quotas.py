@@ -91,6 +91,7 @@ class QuotaDecision:
     charged_day: str = ""
     # Seconds until the same request would pass (short per-chat drawing cooldown), 0 when waiting does not help
     retry_after: int = 0
+    msg_window_id: int = 0
 
 
 _REASON_FALLBACK_RU: dict[str, str] = {
@@ -455,7 +456,7 @@ class QuotaManager:
                     dynamic_throttled=dyn_active,
                 )
 
-            await self.db.increment_usage(day, chat_id, user_id, "msg", now)
+            msg_id = await self.db.increment_usage(day, chat_id, user_id, "msg", now)
             if usage.get("warned_msg"):
                 # The 5h window freed up again: re-arm the one-time warning for the next exhaustion
                 await self.db.clear_user_warned(day, chat_id, user_id, "msg")
@@ -463,6 +464,7 @@ class QuotaManager:
                 allowed=True,
                 tier=tier,
                 dynamic_throttled=dyn_active,
+                msg_window_id=msg_id or 0, charged_day=day,
                 remaining_daily=max(0, user_daily_cap - (usage["msg_used"] + 1)),
                 remaining_5h=max(0, user_5h_cap - (w5h_msg + 1)),
                 remaining_art=max(0, user_art_cap - usage["art_used"]),

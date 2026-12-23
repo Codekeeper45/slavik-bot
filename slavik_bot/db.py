@@ -1090,7 +1090,7 @@ class Database:
 
     # ---- Settings ----
     async def get_setting(self, key: str, default: str = "") -> str:
-        cur = await self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,))
+        cur = await self.ro_conn.execute("SELECT value FROM settings WHERE key = ?", (key,))
         row = await cur.fetchone()
         return row["value"] if row else default
 
@@ -1104,7 +1104,7 @@ class Database:
             await self.conn.commit()
 
     async def get_all_settings(self) -> dict[str, str]:
-        cur = await self.conn.execute("SELECT key, value FROM settings")
+        cur = await self.ro_conn.execute("SELECT key, value FROM settings")
         return {r["key"]: r["value"] for r in await cur.fetchall()}
 
     # ---- Chats ----
@@ -1131,12 +1131,12 @@ class Database:
         return await self.get_chat(chat_id)
 
     async def get_chat(self, chat_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+        cur = await self.ro_conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
 
     async def list_chats(self) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM chats ORDER BY enabled DESC, updated_at DESC")
+        cur = await self.ro_conn.execute("SELECT * FROM chats ORDER BY enabled DESC, updated_at DESC")
         return [dict(r) for r in await cur.fetchall()]
 
     async def update_chat(self, chat_id: int, **fields: Any) -> dict[str, Any]:
@@ -1292,12 +1292,12 @@ class Database:
         self, chat_id: int, limit: int = 80, thread_id: Optional[int] = None
     ) -> list[dict[str, Any]]:
         if thread_id is not None and int(thread_id) > 0:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND thread_id = ? ORDER BY ts DESC LIMIT ?",
                 (chat_id, int(thread_id), limit),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?",
                 (chat_id, limit),
             )
@@ -1311,7 +1311,7 @@ class Database:
         q = f"%{_escape_like((query or '').strip().lower())}%"
         if sender_filter.strip():
             sf = f"%{_escape_like(sender_filter.strip().lstrip('@').lower())}%"
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 """
                 SELECT * FROM messages
                 WHERE chat_id = ? AND lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\'
@@ -1321,7 +1321,7 @@ class Database:
                 (chat_id, q, sf, sf, limit),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 """
                 SELECT * FROM messages
                 WHERE chat_id = ? AND lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\'
@@ -1334,14 +1334,14 @@ class Database:
         return rows
 
     async def get_messages_since(self, chat_id: int, after_msg_id: int, limit: int = 500) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?",
             (chat_id, after_msg_id, limit),
         )
         return [dict(r) for r in await cur.fetchall()]
 
     async def get_messages_today(self, chat_id: int, start_ts: float, limit: int = 500) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND ts >= ? ORDER BY ts DESC LIMIT ?",
             (chat_id, start_ts, limit),
         )
@@ -1456,7 +1456,7 @@ class Database:
 
     async def get_chat_senders_cache(self, chat_id: int) -> dict[int, tuple[str, str]]:
         """Pre-seed (sender_name, sender_username) cache for a chat to skip redundant Telethon get_sender RPCs."""
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT sender_id, sender_name, sender_username FROM messages "
             "WHERE chat_id = ? AND sender_id > 0 AND sender_name != '' "
             "GROUP BY sender_id",
@@ -1481,13 +1481,13 @@ class Database:
     async def get_owner_manual_ids(self, chat_id: int, limit: int = 5000) -> set[int]:
         if self.conn is None:
             return set()
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT msg_id FROM owner_manual_msgs WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?", (int(chat_id), int(limit))
         )
         return {int(r[0]) for r in await cur.fetchall()}
 
     async def get_message_by_id(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?",
             (chat_id, msg_id),
         )
@@ -1500,7 +1500,7 @@ class Database:
         if not ids:
             return {}
         ph = ",".join("?" for _ in ids)
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             f"SELECT * FROM messages WHERE chat_id = ? AND msg_id IN ({ph})",
             [int(chat_id), *ids],
         )
@@ -1512,12 +1512,12 @@ class Database:
         """Return Slavik's recent replies in this chat (optionally thread-scoped), enriched with trigger msg context."""
         lim = max(1, min(15, int(limit or 6)))
         if thread_id is not None and int(thread_id) > 0:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND is_bot = 1 AND thread_id = ? ORDER BY ts DESC LIMIT ?",
                 (int(chat_id), int(thread_id), lim),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND is_bot = 1 ORDER BY ts DESC LIMIT ?",
                 (int(chat_id), lim),
             )
@@ -1543,7 +1543,7 @@ class Database:
         return out
 
     async def count_messages_since(self, chat_id: int, after_msg_id: int) -> int:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT count(*) AS cnt FROM messages WHERE chat_id = ? AND msg_id > ?",
             (int(chat_id), int(after_msg_id or 0)),
         )
@@ -1562,7 +1562,7 @@ class Database:
             await self.conn.commit()
 
     async def get_vault_desc_by_msg_id(self, chat_id: int, source_msg_id: int) -> str:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT vision_desc FROM media_vault WHERE chat_id=? AND source_msg_id=? AND vision_desc != '' ORDER BY id DESC LIMIT 1",
             (int(chat_id), int(source_msg_id)),
         )
@@ -1578,7 +1578,7 @@ class Database:
         for i in range(0, len(ids), 400):
             chunk = ids[i : i + 400]
             ph = ",".join("?" for _ in chunk)
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT msg_id, media_desc FROM messages WHERE chat_id = ? AND media_desc != '' AND msg_id IN ({ph})",
                 [chat_id, *chunk],
             )
@@ -1692,7 +1692,7 @@ class Database:
         return deleted
 
     async def get_recent_bot_messages(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT msg_id, reply_to_msg_id, text, ts FROM messages WHERE chat_id = ? AND is_bot = 1 ORDER BY msg_id DESC LIMIT ?",
             (chat_id, max(1, min(20, int(limit)))),
         )
@@ -1700,11 +1700,11 @@ class Database:
 
     async def count_chat_context(self, chat_id: int) -> dict[str, Any]:
         """What /славик reset would erase: archived messages (count + time span) and the rolling summary."""
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT COUNT(*), MIN(ts), MAX(ts) FROM messages WHERE chat_id = ?", (chat_id,)
         )
         n, ts_min, ts_max = await cur.fetchone()
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT LENGTH(rolling_summary) FROM chat_summaries WHERE chat_id = ?", (chat_id,)
         )
         row = await cur.fetchone()
@@ -1766,7 +1766,7 @@ class Database:
 
     # ---- Summaries & Pulse ----
     async def get_summary(self, chat_id: int) -> dict[str, Any]:
-        cur = await self.conn.execute("SELECT * FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+        cur = await self.ro_conn.execute("SELECT * FROM chat_summaries WHERE chat_id = ?", (chat_id,))
         row = await cur.fetchone()
         if row:
             return dict(row)
@@ -1806,7 +1806,7 @@ class Database:
             await self.conn.commit()
 
     async def get_user_recent_messages(self, chat_id: int, user_id: int, limit: int = 40) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND sender_id = ? ORDER BY ts DESC LIMIT ?",
             (chat_id, user_id, limit),
         )
@@ -1816,7 +1816,7 @@ class Database:
 
     # ---- Quotas & Subscriptions ----
     async def get_subscription(self, chat_id: int, user_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM subscriptions WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)
         )
         row = await cur.fetchone()
@@ -1936,7 +1936,7 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def get_user_daily_usage(self, day: str, chat_id: int, user_id: int) -> dict[str, Any]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM usage_daily WHERE day = ? AND chat_id = ? AND user_id = ?",
             (day, chat_id, user_id),
         )
@@ -1953,7 +1953,7 @@ class Database:
         }
 
     async def get_chat_budget_daily(self, day: str, chat_id: int) -> dict[str, Any]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM chat_budget_daily WHERE day = ? AND chat_id = ?", (day, chat_id)
         )
         row = await cur.fetchone()
@@ -2019,7 +2019,7 @@ class Database:
             await self.conn.commit()
 
     async def count_window_usage(self, chat_id: int, user_id: int, since_ts: float, kind: str = "msg") -> int:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT count(*) as c FROM usage_window WHERE chat_id = ? AND user_id = ? AND kind = ? AND ts >= ?",
             (chat_id, user_id, kind, since_ts),
         )
@@ -2027,7 +2027,7 @@ class Database:
         return int(row["c"]) if row else 0
 
     async def count_active_users_in_window(self, chat_id: int, since_ts: float) -> int:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT count(DISTINCT user_id) as c FROM usage_window WHERE chat_id = ? AND ts >= ?",
             (chat_id, since_ts),
         )
@@ -2084,7 +2084,7 @@ class Database:
             await self.conn.commit()
         return changed
 
-    async def increment_usage(self, day: str, chat_id: int, user_id: int, kind: str, now_ts: float) -> None:
+    async def increment_usage(self, day: str, chat_id: int, user_id: int, kind: str, now_ts: float) -> int:
         m_inc = 1 if kind == "msg" else 0
         a_inc = 1 if kind == "art" else 0
         mu_inc = 1 if kind == "music" else 0
@@ -2113,12 +2113,31 @@ class Database:
                 """,
                 (day, chat_id, m_inc, a_inc, mu_inc, last_art),
             )
-            await self.conn.execute(
+            window = await self.conn.execute(
                 "INSERT INTO usage_window(chat_id, user_id, ts, kind) VALUES(?, ?, ?, ?)",
                 (chat_id, user_id, now_ts, kind),
             )
             await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now_ts - 86400,))
             await self.conn.commit()
+            return int(window.lastrowid)
+
+    async def refund_control_message(self, day, cid, uid, window_id):
+        """Only reverse this exact charge, once. Never relax a hard group cap."""
+        async with self._write_lock:
+            try:
+                cur = await self.conn.execute(
+                    """DELETE FROM usage_window WHERE id=? AND chat_id=? AND user_id=? AND kind='msg'
+                       AND NOT EXISTS (SELECT 1 FROM chats WHERE chat_id=? AND strict_hard_limits=1)""",
+                    (window_id, cid, uid, cid))
+                if cur.rowcount:
+                    await self.conn.execute("UPDATE usage_daily SET msg_used=max(0,msg_used-1) WHERE day=? AND chat_id=? AND user_id=?", (day,cid,uid))
+                    await self.conn.execute("UPDATE chat_budget_daily SET msg_used=max(0,msg_used-1) WHERE day=? AND chat_id=?", (day,cid))
+                await self.conn.commit()
+                return bool(cur.rowcount)
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
 
     async def clear_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
         col = "warned_msg" if kind == "msg" else ("warned_music" if kind == "music" else "warned_art")
@@ -2498,7 +2517,7 @@ class Database:
             self._lore_cache = None
 
     async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM lore WHERE slug = ?", (slug,))
+        cur = await self.ro_conn.execute("SELECT * FROM lore WHERE slug = ?", (slug,))
         row = await cur.fetchone()
         return dict(row) if row else None
 
@@ -2507,7 +2526,7 @@ class Database:
         want = _norm_text(title)
         if not want:
             return None
-        cur = await self.conn.execute("SELECT * FROM lore WHERE scope = ?", (scope,))
+        cur = await self.ro_conn.execute("SELECT * FROM lore WHERE scope = ?", (scope,))
         for r in await cur.fetchall():
             if _norm_text(r["title"]) == want:
                 return dict(r)
@@ -2780,7 +2799,7 @@ class Database:
     async def find_media_by_dhash(self, chat_id: int, dhash: str, max_hamming: int = 4) -> Optional[dict[str, Any]]:
         if not dhash or len(dhash) != 16:
             return None
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM media_vault WHERE chat_id = ? AND length(dhash) = 16 ORDER BY id DESC LIMIT 400",
             (int(chat_id),),
         )
@@ -2801,7 +2820,7 @@ class Database:
         if not ps:
             return 0
         like = f"%pack:{_escape_like(ps)}%"
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT count(*) AS c FROM media_vault WHERE chat_id = ? AND source_kind = 'auto_sticker' AND lower(tags) LIKE ? ESCAPE '\\'",
             (int(chat_id), like),
         )
@@ -2889,7 +2908,7 @@ class Database:
         """Recent messages containing visual media (photos, stickers, GIFs, images) strictly within chat_id."""
         lim = max(1, int(limit))
         fetch_lim = max(lim * 2, lim + 30) if exclude_bot else lim
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """
             SELECT msg_id, sender_id, sender_name, sender_username, is_bot, text, media_type, media_desc, ts
             FROM messages
@@ -2935,7 +2954,7 @@ class Database:
             tok_groups.append(list(dict.fromkeys(tk for tk in cands if len(tk) >= 3)))
         if not tok_groups:
             return []
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """
             SELECT msg_id, sender_id, sender_name, sender_username, is_bot, text, media_type, media_desc, ts
             FROM messages
@@ -2973,7 +2992,7 @@ class Database:
         return [item[2] for item in scored[: max(1, int(limit))]]
 
     async def get_media_item(self, media_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM media_vault WHERE id = ?", (media_id,))
+        cur = await self.ro_conn.execute("SELECT * FROM media_vault WHERE id = ?", (media_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
 
@@ -2984,7 +3003,7 @@ class Database:
     )
 
     async def get_media_item_for_chat(self, media_id: int, chat_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
             f"WHERE mv.id = ? AND {self._MV_VISIBLE_SQL}",
             (media_id, chat_id),
@@ -2994,9 +3013,9 @@ class Database:
 
     async def list_media_vault(self, limit: int = 60, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
         if chat_id is None:
-            cur = await self.conn.execute("SELECT * FROM media_vault ORDER BY use_count DESC, id DESC LIMIT ?", (limit,))
+            cur = await self.ro_conn.execute("SELECT * FROM media_vault ORDER BY use_count DESC, id DESC LIMIT ?", (limit,))
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
                 f"WHERE {self._MV_VISIBLE_SQL} ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT ?",
                 (chat_id, chat_id, limit),
@@ -3145,12 +3164,12 @@ class Database:
         When `exclude_auto=True`, counts only manually saved / generated items so auto-archived
         photos/stickers never block manual saves."""
         if exclude_auto:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT file_path FROM media_vault WHERE chat_id = ? AND COALESCE(source_kind, 'manual') NOT IN ('auto_photo', 'auto_sticker')",
                 (int(chat_id),),
             )
         else:
-            cur = await self.conn.execute("SELECT file_path FROM media_vault WHERE chat_id = ?", (int(chat_id),))
+            cur = await self.ro_conn.execute("SELECT file_path FROM media_vault WHERE chat_id = ?", (int(chat_id),))
         rows = await cur.fetchall()
         total_bytes = 0
         for r in rows:
@@ -3265,21 +3284,21 @@ class Database:
             return deleted
 
     async def list_ignored_users(self) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM ignored_users ORDER BY id DESC")
+        cur = await self.ro_conn.execute("SELECT * FROM ignored_users ORDER BY id DESC")
         return [dict(r) for r in await cur.fetchall()]
 
     async def is_user_ignored(self, user_id: int = 0, username: str = "") -> bool:
         uid = int(user_id or 0)
         un = (username or "").strip().lstrip("@").lower()
         if uid > 0 and un:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT 1 FROM ignored_users WHERE user_id = ? OR LOWER(username) = ? LIMIT 1",
                 (uid, un),
             )
         elif uid > 0:
-            cur = await self.conn.execute("SELECT 1 FROM ignored_users WHERE user_id = ? LIMIT 1", (uid,))
+            cur = await self.ro_conn.execute("SELECT 1 FROM ignored_users WHERE user_id = ? LIMIT 1", (uid,))
         elif un:
-            cur = await self.conn.execute("SELECT 1 FROM ignored_users WHERE LOWER(username) = ? LIMIT 1", (un,))
+            cur = await self.ro_conn.execute("SELECT 1 FROM ignored_users WHERE LOWER(username) = ? LIMIT 1", (un,))
         else:
             return False
         return (await cur.fetchone()) is not None
@@ -3322,14 +3341,14 @@ class Database:
     ) -> bool:
         """Check whether an open promise/open_loop already has a pending/sending agenda item."""
         if int(source_event_id or 0) > 0:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT 1 FROM agenda_items WHERE chat_id = ? AND source_event_id = ? AND status IN ('pending', 'sending') LIMIT 1",
                 (int(chat_id), int(source_event_id)),
             )
             if await cur.fetchone():
                 return True
         if int(source_loop_id or 0) > 0:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT 1 FROM agenda_items WHERE chat_id = ? AND source_loop_id = ? AND status IN ('pending', 'sending') LIMIT 1",
                 (int(chat_id), int(source_loop_id)),
             )
@@ -3338,7 +3357,7 @@ class Database:
         return False
 
     async def list_chat_agenda(self, chat_id: int, status: str = "pending", limit: int = 20) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM agenda_items WHERE chat_id = ? AND status = ? ORDER BY ping_at ASC LIMIT ?",
             (int(chat_id), status, limit),
         )
@@ -3392,7 +3411,7 @@ class Database:
             await self.conn.commit()
 
     async def count_pending_agenda(self, chat_id: int) -> int:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT count(*) AS c FROM agenda_items WHERE chat_id = ? AND status = 'pending'", (chat_id,)
         )
         row = await cur.fetchone()
@@ -3421,7 +3440,7 @@ class Database:
             return int(cur.lastrowid or 0)
 
     async def list_event_subscriptions(self, chat_id: int, *, status: str = "active") -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM event_subscriptions WHERE chat_id = ? AND status = ? ORDER BY id ASC",
             (int(chat_id), str(status or "active")),
         )
@@ -3463,7 +3482,7 @@ class Database:
                 return False
 
     async def has_user_history_in_chat(self, chat_id: int, user_id: int) -> bool:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT 1 FROM messages WHERE chat_id = ? AND sender_id = ? LIMIT 1",
             (int(chat_id), int(user_id)),
         )
@@ -3591,15 +3610,11 @@ class Database:
         include_outdated: bool = True,
     ) -> list[dict[str, Any]]:
         """Word/stem-scored scoped lookup over `solution_cards` (chat-local boosted over global, zero cross-chat leaks)."""
-        low = (text or "").lower().replace("ё", "е")
-        raw_words = [w for w in re.findall(r"[a-zа-я0-9]{2,}", low) if len(w) >= 3 or w in ("4k", "kv", "vr", "ai", "tg", "dc", "ip", "v2")]
-        if not raw_words:
+        from .solution_kb import card_terms
+        query = card_terms(text)
+        if not query:
             return []
-        q_stems: set[str] = set()
-        for w in raw_words:
-            q_stems.add(w)
-            if len(w) >= 4:
-                q_stems.update(self._lore_key_variants(w))
+        groups = [{w} | self._lore_key_variants(w) for w in query]
 
         rows = await self.list_solution_cards(chat_id=chat_id, include_outdated=include_outdated, limit=200)
         scored: list[tuple[float, dict[str, Any]]] = []
@@ -3617,9 +3632,9 @@ class Database:
             for t in body_tokens:
                 if len(t) >= 4:
                     body_stems.update(self._lore_key_variants(t))
-            hits_tag = len(q_stems & tag_stems)
-            hits_body = len(q_stems & body_stems)
-            if hits_tag == 0 and hits_body < 2:
+            hits_tag = sum(bool(g & tag_stems) for g in groups)
+            hits_body = sum(bool(g & body_stems) for g in groups if not g & tag_stems)
+            if not hits_tag or hits_tag + hits_body < 2:
                 continue
             score = hits_tag * 3.0 + hits_body * 1.1
             if local_scope and r.get("scope") == local_scope:
@@ -3672,7 +3687,7 @@ class Database:
             await self.conn.commit()
 
     async def get_persona(self, pid: str) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM personas WHERE id = ?", (pid,))
+        cur = await self.ro_conn.execute("SELECT * FROM personas WHERE id = ?", (pid,))
         row = await cur.fetchone()
         return dict(row) if row else None
 
@@ -3777,21 +3792,21 @@ class Database:
     async def get_media_safety_cache(
         self, sha256: str, *, dhash: str = "", max_hamming: int = 4
     ) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM media_safety_cache WHERE sha256 = ?", (sha256,))
+        cur = await self.ro_conn.execute("SELECT * FROM media_safety_cache WHERE sha256 = ?", (sha256,))
         row = await cur.fetchone()
         if row:
             r = dict(row)
             r["safe"] = bool(r["safe"])
             return r
         if dhash and len(dhash) == 16:
-            cur2 = await self.conn.execute("SELECT * FROM media_safety_cache WHERE dhash = ? LIMIT 1", (dhash,))
+            cur2 = await self.ro_conn.execute("SELECT * FROM media_safety_cache WHERE dhash = ? LIMIT 1", (dhash,))
             row2 = await cur2.fetchone()
             if row2:
                 r = dict(row2)
                 r["safe"] = bool(r["safe"])
                 return r
             # Near-duplicate perceptual match (Hamming <= max_hamming) over recent 1000 cached items
-            cur3 = await self.conn.execute(
+            cur3 = await self.ro_conn.execute(
                 "SELECT * FROM media_safety_cache WHERE length(dhash) = 16 ORDER BY updated_at DESC LIMIT 1000"
             )
             try:
@@ -4109,7 +4124,7 @@ class Database:
         return False
 
     async def get_active_game(self, chat_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM game_sessions WHERE chat_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
             (int(chat_id),),
         )
@@ -4280,7 +4295,7 @@ class Database:
                     str(trigger_text or ""),
                     str(final_text or "")[:4000],
                     json.dumps([int(x) for x in (sent_msg_ids or ())]),
-                    json.dumps(recall_summary or {}, ensure_ascii=False, default=str)[:6000],
+                    json.dumps(recall_summary or {}, ensure_ascii=False, default=str),
                     (float(decision_score) if decision_score is not None else None),
                     str(reasoning_preview or "")[:1500],
                     str(suppressed_reason or "")[:64],
@@ -4384,7 +4399,7 @@ class Database:
         tid = str(turn_id or "").strip()
         if not tid:
             return None
-        cur = await self.conn.execute("SELECT * FROM turn_traces WHERE turn_id = ? ORDER BY id DESC LIMIT 1", (tid,))
+        cur = await self.ro_conn.execute("SELECT * FROM turn_traces WHERE turn_id = ? ORDER BY id DESC LIMIT 1", (tid,))
         r = await cur.fetchone()
         return self._hydrate_turn_trace_row(r) if r else None
 
@@ -4393,12 +4408,12 @@ class Database:
         mid = int(bot_msg_id or 0)
         if mid <= 0:
             return None
-        hit = await (await self.conn.execute("""SELECT d.turn_id,d.ts,d.thread_id,t.trigger_kind
+        hit = await (await self.ro_conn.execute("""SELECT d.turn_id,d.ts,d.thread_id,t.trigger_kind
             FROM delivery_receipts d LEFT JOIN turn_traces t ON t.turn_id=d.turn_id
             WHERE d.chat_id=? AND d.msg_id=?""",(chat_id, mid))).fetchone()
         if hit:
             return await self.get_turn_trace_by_turn_id(hit["turn_id"]) or dict(hit)
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM turn_traces WHERE chat_id = ? AND sent_msg_ids_json LIKE ? ORDER BY id DESC LIMIT 10",
             (int(chat_id), f"%{mid}%"),
         )
@@ -4779,7 +4794,7 @@ class Database:
         self, chat_id: int, user_id: int, limit: int = 24
     ) -> list[dict[str, Any]]:
         """Return chronological messages where this user spoke or Slavik replied directly to them."""
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """SELECT m.msg_id, m.sender_id, m.sender_name, m.text, m.media_desc, m.is_bot, m.reply_to_msg_id, m.ts
                FROM messages m
                WHERE m.chat_id = ?

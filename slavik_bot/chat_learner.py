@@ -810,6 +810,19 @@ async def run_chat_curiosity_pass(
         )
         rows = [dict(r) for r in await cur_m.fetchall()]
         rows.reverse()
+        key = f"chat_curiosity_meta_{cid}"
+        try:
+            meta = json.loads(await db.get_setting(key, "{}"))
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        previous = int(meta.get("last_msg_id") or 0)
+        latest = max([previous] + [int(r["msg_id"]) for r in rows])
+        meta["last_run_at"] = time.time()
+        await db.set_setting(key, json.dumps(meta, ensure_ascii=False))
+        if latest <= previous:
+            return {"ok": True, "skipped": "no_new_messages", "chat_id": cid}
         valid_mids: set[int] = set()
         msg_lines: list[str] = []
         for r in rows:
@@ -824,6 +837,8 @@ async def run_chat_curiosity_pass(
             msg_lines.append(f"[#{mid}] {who}: {txt}")
 
         if len(msg_lines) < 6:
+            meta["last_msg_id"] = latest
+            await db.set_setting(key, json.dumps(meta, ensure_ascii=False))
             return {"ok": True, "skipped": "too_few_recent_messages", "chat_id": cid}
 
         visible_lore = [
@@ -881,9 +896,11 @@ async def run_chat_curiosity_pass(
         if safe_rows:
             try:
                 from .solution_kb import harvest_chat_solutions, scout_unsolved_problems
-                sol_harvest = await harvest_chat_solutions(
-                    db, llm, chat_id=cid, recent_msgs=safe_rows[-40:], aux_model=model
-                )
+                if latest > int(meta.get("harvest_msg_id") or 0):
+                    sol_harvest = await harvest_chat_solutions(
+                        db, llm, chat_id=cid, recent_msgs=safe_rows[-40:], aux_model=model
+                    )
+                    meta.update(last_harvest_at=time.time(), harvest_msg_id=latest)
 
                 async def _scout_ws(q: str) -> str:
                     hits = (
@@ -903,6 +920,8 @@ async def run_chat_curiosity_pass(
             except Exception as _sol_e:
                 log.debug("Solution harvest/scout skipped chat=%s: %s", cid, _sol_e)
 
+        meta["last_msg_id"] = latest
+        await db.set_setting(key, json.dumps(meta, ensure_ascii=False))
         if not verified_cands:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             return {
@@ -993,7 +1012,7 @@ async def run_chat_curiosity_pass(
         await db.set_setting(
             f"chat_curiosity_meta_{cid}",
             json.dumps(
-                {"last_run_at": time.time(), "learned_count": len(learned), "learned": learned, "cost_usd": round(cost_usd, 6)},
+                {**meta, "last_run_at": time.time(), "learned_count": len(learned), "learned": learned, "cost_usd": round(cost_usd, 6)},
                 ensure_ascii=False,
             ),
         )

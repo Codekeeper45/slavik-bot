@@ -50,6 +50,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
 7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы/волнующие истории конкретного человека (`user_id > 0`).
 8. В `visual_memories` сохраняй картинку/арт/стикер ТОЛЬКО если он реально зацепил Славика или стал локальной шуткой с человеком (НЕ технические скриншоты командной строки!).
 9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
+Для used_in_reply ищи конкретную деталь показанного воспоминания в доставленной реплике. Одной общей темы, имени или повтора вопроса мало. Если связи нет, верни [].
 10. В `self_reflections` — максимум 1 живая запись о самом Славике (`category`: `taste|view|pet_peeve|habit`, `topic`, `statement`, `msg_id`), ТОЛЬКО если в этом разговоре у Славика реально оформился вкус, личная позиция, привязанность или то, что его зацепило (НЕ бытовые мелочи вроде часового пояса или «подтвердил, что помнит»!). Иначе `[]`.
 
 Верни СТРОГО валидный JSON:
@@ -69,6 +70,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
   "lessons": [
     {"statement": "короткий практический вывод от 1-го лица", "msg_id": 30345, "salience": 7}
   ],
+  "used_in_reply": [{"reply_id": 123, "memory_id": 456, "quote": "дословный фрагмент ответа с уникальной деталью памяти"}],
   "self_reflections": [
     {"category": "taste", "topic": "короткая тема", "statement": "живое мнение, вкус или личная зацепка Славика от 1-го лица", "msg_id": 30345, "salience": 7}
   ]
@@ -438,6 +440,7 @@ async def run_chat_afterthought(
         groups.setdefault(gkey, []).append(r)
 
     ep_blocks: list[str] = []
+    evidence = {}
     for gkey, items in list(groups.items())[:8]:
         first = items[0]
         bmid = int(first.get("bot_msg_id") or 0)
@@ -454,6 +457,19 @@ async def run_chat_afterthought(
             lines_g.append(
                 f"Запрос (#{t_mid}, uid={t_uid}): «{str(tr.get('trigger_text') or '')[:180]}»"
             )
+            if bm and bm.get("is_bot") and bm.get("text") and bmid in (tr.get("sent_msg_ids") or ()):
+                refs = (tr.get("recall") or {}).get("shown_refs") or []
+                ids = [int(r[2:]) for r in refs if re.fullmatch(r"[MPOSL]-\d+", r)]
+                if ids and tr.get("turn_id"):
+                    marks = ",".join("?" for _ in ids)
+                    rows = await memory_engine.ro_conn.execute(
+                        f"SELECT id, statement FROM memory_items WHERE (scope_chat_id=? OR scope_chat_id=0) AND id IN ({marks}) "
+                        "AND status IN ('active','cooling') AND superseded_by_id IS NULL", (cid, *ids))
+                    reply = bm["text"][:500]
+                    lines_g.append(f"Доставлено #{bmid}: {reply}")
+                    for iid, statement in await rows.fetchall():
+                        evidence[bmid, iid] = (tr["turn_id"], reply)
+                        lines_g.append(f"Показано для #{bmid} M-{iid}: {statement[:120]}")
             if tr.get("final_text"):
                 lines_g.append(f"Ответ Славика: «{str(tr['final_text'])[:240]}»")
         elif bm:
@@ -560,6 +576,7 @@ async def run_chat_afterthought(
     )
 
     applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0}
+    applied["used_in_reply"] = await _credit_replies(memory_engine, parsed, evidence)
     for ep in verified["episodes"]:
         try:
             r_ep = await memory_engine.add_relationship_event(
@@ -732,3 +749,19 @@ async def run_chat_afterthought(
         "verify": vstats,
         "applied": applied,
     }
+
+async def _credit_replies(engine, parsed, evidence):
+    def _norm(s: str) -> str:
+        return " ".join(str(s or "").casefold().replace("ё", "е").split())
+    credited = 0
+    if not isinstance(parsed.get("used_in_reply"), list):
+        return 0
+    for use in parsed.get("used_in_reply") or ():
+        if not isinstance(use, dict):
+            continue
+        key = _to_int(use.get("reply_id")), _to_int(use.get("memory_id"))
+        quote = _norm(use.get("quote") or "")
+        if key in evidence and len(quote) >= 6 and quote in _norm(evidence[key][1]):
+            credited += int(await engine.record_verified_use(
+                turn_id=evidence[key][0], item_version_id=key[1], use_kind="used_in_reply"))
+    return credited

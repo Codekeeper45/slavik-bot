@@ -715,6 +715,13 @@ class ShadowArtPipeline(ArtPipeline):
             finished_at=time.time(),
         )
         self.jobs.append(job)
+        if getattr(self, "hold_mock_orders", False):
+            job.status = "running"
+            task = asyncio.create_task(asyncio.Event().wait())
+            self._tasks.add(task)
+            self._task_specs[task] = (job, {"kind": "art"})
+            task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(lambda t: self._task_specs.pop(t, None))
         self.outbox.art_jobs.append({
             "job_id": jid,
             "mocked": True,

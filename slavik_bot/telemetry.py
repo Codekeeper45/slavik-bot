@@ -71,7 +71,10 @@ def telemetry_scope(
         yield
     finally:
         for var, tok in reversed(tokens):
-            var.reset(tok)
+            try:
+                var.reset(tok)
+            except ValueError:  # Generator finalized in another Context
+                pass
 
 
 def current_turn_id() -> str:

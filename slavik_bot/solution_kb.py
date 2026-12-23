@@ -249,6 +249,56 @@ async def sync_stock_solution_cards(db: Any) -> int:
     return synced
 
 
+_STOP = frozenset("""
+как дела что там где кто когда какой какая это этот для вот было есть уже или нет тут ещё еще пока
+просто можно так при если мне нас про она они спасибо привет the and how are you this that can with
+for from have what does where when who why was your about not
+фото стикер гифка видео переслано сообщение цитата автор оригинал канала photo sticker gif
+""".split())
+
+
+def card_terms(text):
+    return set(re.findall(r"[a-zа-я0-9]{3,}|\b(?:4k|kv|vr|ai|tg|dc|ip|v2)\b",
+                          text.casefold().replace("ё", "е"))) - _STOP
+
+
+def card_query(trigger, tail):
+    # Only user-visible prose. Strip serialized history headers, timestamps and attachment types.
+    if not card_terms(trigger or ""):
+        return ""
+    lines = [trigger]
+    for row in tail[-3:]:
+        if isinstance(row, dict):
+            lines.append(row.get("text") or "")
+    return " ".join(lines)
+
+
+def same_solution(a, b):
+    if a["scope"] != b["scope"] or a.get("source_kind") != b.get("source_kind"):
+        return False
+    for field in ("problem_signature", "non_obvious_fix"):
+        x, y = a[field].casefold(), b[field].casefold()
+        if x == y:
+            continue
+        if re.findall(r"[+-]?\d+|\b(?:не|not)\b", x) != re.findall(r"[+-]?\d+|\b(?:не|not)\b", y):
+            return False
+        u, v = card_terms(x), card_terms(y)
+        if not u or len(u & v) < .85 * len(u | v):
+            return False
+    return True
+
+
+async def _save_unique(db, **card):
+    scope = card["scope"]
+    cid = None if scope == "global" else int(scope.removeprefix("chat_"))
+    for old in await db.list_solution_cards(chat_id=cid, include_outdated=False, limit=200):
+        if same_solution(old, card):
+            return int(old["id"]), False
+        if old["slug"] == card["slug"]:
+            card["slug"] += "_" + hashlib.sha1(str(card).encode()).hexdigest()[:10]
+    return await db.upsert_solution_card(**card), True
+
+
 def format_solution_cards_block(cards: Sequence[dict[str, Any]], *, max_chars: int = 950) -> str:
     """Format matched active & outdated solution cards for prompt injection (strictly anonymized for global cards)."""
     if not cards:
@@ -328,7 +378,7 @@ async def harvest_chat_solutions(
     for item in (data.get("new_cards") or [])[:3]:
         if not isinstance(item, dict):
             continue
-        is_univ = bool(item.get("is_universal", True))
+        is_univ = item.get("is_universal") is True
         raw_prob = str(item.get("problem_signature") or "").strip()
         raw_fix = str(item.get("non_obvious_fix") or "").strip()
         prob = sanitize_global_knowledge_text(raw_prob) if is_univ else raw_prob
@@ -353,7 +403,7 @@ async def harvest_chat_solutions(
             why = str(item.get("why_it_works") or "").strip()
             got = str(item.get("gotchas") or "").strip()
             tags = str(item.get("tags") or "").strip()
-        await db.upsert_solution_card(
+        _, inserted = await _save_unique(db,
             slug=card_slug,
             scope=card_scope,
             problem_signature=prob,
@@ -364,17 +414,18 @@ async def harvest_chat_solutions(
             source_kind="chat_proven",
             source_ref=card_ref,
         )
-        added += 1
+        added += int(inserted)
 
+    allowed = {int(r["id"]) for r in existing[:20]}
     for od in (data.get("outdated_ids") or [])[:5]:
         if isinstance(od, dict) and od.get("id"):
             clean_reason = sanitize_global_knowledge_text(str(od.get("reason") or "опровергнуто практикой"))
-            if await db.mark_solution_card_outdated(int(od["id"]), clean_reason, chat_id=chat_id):
+            if int(od["id"]) in allowed and await db.mark_solution_card_outdated(int(od["id"]), clean_reason, chat_id=chat_id):
                 outdated += 1
 
     for cid_ok in (data.get("confirmed_ids") or [])[:5]:
         try:
-            if await db.confirm_solution_card(int(cid_ok)):
+            if int(cid_ok) in allowed and await db.confirm_solution_card(int(cid_ok)):
                 confirmed += 1
         except Exception:
             pass
@@ -451,7 +502,7 @@ async def scout_unsolved_problems(
     src_u = str(card.get("source_url") or "").strip()[:240]
     if "t.me/" in src_u.lower() or "telegram.me/" in src_u.lower():
         src_u = ""
-    card_id = await db.upsert_solution_card(
+    card_id, inserted = await _save_unique(db,
         slug=f"sol_web_{sh}",
         scope="global",
         problem_signature=prob_s,
@@ -462,4 +513,4 @@ async def scout_unsolved_problems(
         source_kind="web_deep",
         source_ref=src_u or "web_docs",
     )
-    return {"ok": True, "saved": 1, "card_id": card_id, "problem": prob_s, "scope": "global"}
+    return {"ok": True, "saved": int(inserted), "card_id": card_id, "problem": prob_s, "scope": "global"}

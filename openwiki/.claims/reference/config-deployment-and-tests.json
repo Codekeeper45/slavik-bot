@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:5d3c23cbcc390371eb94ce7575ddc78eb44e3913a7df6a3a09ab3eff87e5e89d",
+  "pageVersion": "sha256:9fa3d7cb8ef47f36025175303fe29089b2ba3b594bc1791e4ea6c6d8bbdee238",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
@@ -149,10 +149,44 @@
           "version": "repo-lines-v1:sha256:a8494809cd49f2ea7c23eb8e16f1ec1e4e20c24f1d695c950fe8f86d75a6292e:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0YjYwOWE0NjMyZmVjYmI4MjIwNzJhYzBlNjNkZmRhNjM1NTEzZGMxZTQwMDI1ZTY4ZTg1YWZjYTY4OGQ5NTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZiNjRlOTIwMDBhMTljYTM4NTkzYTRlNmEwYmFjNzcwOTZkMWU5ODY5NDlhM2I2MjgyNmI3Y2VhNGY3M2Q5ZTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU3NjVjOTJlYTIyYjVjMWU3OWI4MDFiNjA0NDUxODU3ZDdlZTAwYzA4MDIwMjEwOTk5MWI0ZmJjYjdhOTgxMTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
+    },
+    {
+      "id": "claim_d35cddd03d1648bfa2adec13c4ac16d9",
+      "statement": "Очистка web_deep выполняет предварительный просмотр или удаляет дубли после резервного копирования. Явный диапазон оставляет первую глобальную карточку.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/cleanup_solution_cards.py#L10-L56",
+          "version": "repo-lines-v1:sha256:bb41582f531bf542c74fcf57f4f07c290a5fd7d13e4fb769f74621981577378e:eyJzZWxlY3RlZExpbmVDb3VudCI6NDcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE1ODcwZDZiZmExZTVlNDA3ZDJkZTEwNDA2NmNjOGI0OTQ1MTNmODI0MWE0MDZlMmFiZDVlYmIyMzI3NjVjOGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkMDA0NGFhZDFlYjI5Njg4Zjc4NGQ0N2VkYTE2ZDBiZTQ1MzJlYWJlZDAxMWU5NjA1ZTRjZGU4NmVjYzU3NzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ5ZDMxNmI1MGZjMTBmMjgwNjNjNmMwNWM2ZDMxNmFkZjMwMDZjNmJhZDhjZGRkYzcwZjMxNjEzMTMwMTQ0NmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9d0a139a674f4355b084e513c1f2b48d",
+      "statement": "CLI сравнивает режимы на общем срезе, продолжает прогон из частного каталога, при 429 или 503 возвращает 75.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/run_ablation_exam.py#L70-L141",
+          "version": "repo-lines-v1:sha256:e40b69af4d35dfd954f7320b810a933a0a087ca602ff2d0730269fa704d19a04:eyJzZWxlY3RlZExpbmVDb3VudCI6NzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkZGMzMGFlNjAxYWQyNDVlOThkNDViMjUzODlmMmMwODljZmU2YjM5MzQ2NmU5NjEzYTBjODI1NzExMDQ2MDAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZkMWM1ZDBkY2ZmYzkxYzZiZWU2OTVhOGFhNGJiNzllOGY2OTc1OWMyNTQ2ODE0OTQ0NmUzYjkxNDBjZmIzNTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJiZTM3MDYzYjVkYzQyZWRmYTA3NWE2Yjc3YjFkZjEyODBlMjdiYTA0Yzg0YzA0ODNiMzhkYTUwMzdmNDlkNmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_33f0cc1a033f4a4eb5b64865c8e171f4",
+      "statement": "Регрессии проверяют технические границы на временной базе и имитируют модели в изолированном дочернем процессе.",
+      "evidence": [
+        {
+          "resource": "repo://tests/test_v343_perception_and_exam.py#L107-L221",
+          "version": "repo-lines-v1:sha256:c9aa7d26f7d96ea1ba2e509fc3c261363f7edfa0b4a3caa8c97dcc798ad79420:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwZDZiMjA4MDc4OGQ2NDRmZjY5NjEzZDdmNDE5MDMyYzQxZWY0YjY4NzM1MGJmMDQ3NDc4NzI4NjY1NGEyY2YyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIzYjAzM2NjZjIxN2M4MzhkMzRiZGQyNWVlNDFlODU4MGM5YmE3MTQ0NmE4YjZhYmVjZGJiNTYxODUzZDQzOGIxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI1YWI3YjI3MmFiNGUyNTE3NWI1ZmQyNGMxM2NmZTU2MzQyNTE0YzAyNzk0NmYwM2I1MzA1ZGYyMDMzNzg3OWY5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI5ODdjZGY1OTIyNWVjZTAyY2M0YTA0NzdmZjZmOGU2ODFmOTY4MzAzNzcwOWU2YmQ5Njk3YzU5NTQ2MGQxOGQwIn0"
+        },
+        {
+          "resource": "repo://tests/test_v343_perception_and_exam.py#L232-L293",
+          "version": "repo-lines-v1:sha256:798180e4808c4b9c651c8ab2c31490a7dc1a351408f8b38ec9f466127d6450bb:eyJzZWxlY3RlZExpbmVDb3VudCI6NjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhjZDI0OGQyNDdlMjUzNzVlOWYyZGEwZjBlZmJjZjU1YWMzYzdhMDRiZTdhMzJmYjEyNTZlMTA2MWZmNTUwNjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgwZTQ2MzFmNThjZDkyNjc2OGNlZGM2OTZlNGE5NTI2M2QyZDg5NzAxZTg1N2JjMTMyMmYyYTM0MWEwNjE2Y2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM2M2RjMDFjYTFmNmU4YjE3YzcyYTNjODdlMTExZGZiNzEwZjEzNzZhN2FjYTgyYWRmODRiMTNmM2MyNzUxMGUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-22T11:20:42.054Z"
+    "at": "2026-12-23T14:31:18.189Z"
   }
 }

@@ -212,6 +212,58 @@ def _classify_feedback_sentiment(text: str, default: str = "engaged") -> str:
     return default
 
 
+def _is_silent_token(text):
+    import unicodedata
+    token = "".join(c for c in text or "" if unicodedata.category(c) != "Cf" and c not in "\ufe0f\ufe0e\u034f")
+    return bool(re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", token, flags=re.I))
+
+
+def _permissions_allow_send(permissions: Any, chat_entity: Any = None) -> Optional[bool]:
+    """Evaluate real Telethon ParticipantPermissions (+ optional chat default_banned_rights)."""
+    if permissions is None:
+        return None
+    if getattr(permissions, "is_creator", False) or getattr(permissions, "is_admin", False):
+        if getattr(chat_entity, "broadcast", False):
+            return bool(getattr(permissions, "post_messages", False))
+        return True
+    if getattr(permissions, "has_left", False):
+        return False
+    participant = getattr(permissions, "participant", None)
+    br = getattr(participant, "banned_rights", None)
+    if getattr(permissions, "is_banned", False) or br is not None:
+        if br is not None and (getattr(br, "send_messages", False) or getattr(br, "view_messages", False)):
+            until = getattr(br, "until_date", None)
+            if until is not None:
+                ts = until.timestamp() if hasattr(until, "timestamp") else float(until)
+                if not (ts > 0 and ts <= time.time()):
+                    return False
+            else:
+                return False
+    dbr = getattr(chat_entity, "default_banned_rights", None)
+    if dbr is not None and getattr(dbr, "send_messages", False):
+        return False
+    if getattr(permissions, "has_default_permissions", False) or getattr(permissions, "is_banned", False):
+        return True
+    return None
+
+
+def _track_turn(fn):
+    from functools import wraps
+
+    @wraps(fn)
+    async def tracked(self, *args, **kwargs):
+        if getattr(self, "_draining", False):
+            return
+        active = self.__dict__.setdefault("_turn_tasks", set())
+        task = asyncio.current_task()
+        active.add(task)
+        try:
+            return await fn(self, *args, **kwargs)
+        finally:
+            active.discard(task)
+    return tracked
+
+
 class SlavikUserbot:
     def __init__(self, settings: Settings, db: Database, llm: LLMClient):
         self.settings = settings
@@ -761,6 +813,15 @@ class SlavikUserbot:
                 log.debug("pts keepalive error: %s", e)
 
     async def stop(self) -> None:
+        self._draining = True
+        pending = set(getattr(self, "_turn_tasks", ())) - {asyncio.current_task()}
+        if pending:
+            _, late = await asyncio.wait(pending, timeout=18)
+            for turn in late:
+                turn.cancel()
+            if late:
+                log.warning("Turn drain timeout: %d", len(late))
+                await asyncio.wait(late, timeout=2)
         # 1. Gracefully drain active art/sticker jobs while Telegram client & LLM are still live!
         if hasattr(self.art, "drain_active_jobs"):
             try:
@@ -1465,7 +1526,8 @@ class SlavikUserbot:
             log.warning("Write forbidden in chat=%s (%s): %s", cid, title, ename)
             until_ts = await self._resolve_write_block_until(cid)
             # Re-check at least hourly: an admin may lift the mute early; persist across restarts so muted chats don't burn turns.
-            block_until = min(until_ts, time.time() + 3600.0)
+            block_until = until_ts
+            self.__dict__.setdefault("_rights_retry", {})[cid] = time.time() + 3600
             self._write_blocked_until[cid] = block_until
             try:
                 await self.db.set_setting(f"write_blocked_until:{cid}", str(int(block_until)))
@@ -1531,6 +1593,28 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("write block resolve failed chat=%s: %s", chat_id, e)
         return time.time() + fallback_sec
+
+    async def _blocked_for_turn(self, cid):
+        if not self._is_write_blocked(cid):
+            return False
+        if not self.client or not self.me:
+            return True
+        retry = self.__dict__.setdefault("_rights_retry", {})
+        if retry.get(cid, 0) <= time.time():
+            retry[cid] = time.time() + 3600
+            try:
+                permissions = await asyncio.wait_for(self.client.get_permissions(cid, self.me.id), 3)
+                chat_entity = None
+                if not (getattr(permissions, "is_creator", False) or getattr(permissions, "is_admin", False)):
+                    if hasattr(self.client, "get_entity"):
+                        chat_entity = await asyncio.wait_for(self.client.get_entity(cid), 3)
+                if _permissions_allow_send(permissions, chat_entity) is True:
+                    self._write_blocked_until.pop(cid, None)
+                    await self.db.set_setting(f"write_blocked_until:{cid}", "")
+                    return False
+            except Exception as exc:
+                log.debug("Mute recheck failed: %s", exc)
+        return True
 
     def _is_write_blocked(self, chat_id: int) -> bool:
         cid = int(chat_id)
@@ -2301,7 +2385,7 @@ class SlavikUserbot:
             self._record_trigger_meta(cid, mid, reason="dm_disabled")
             return None
 
-        if self._is_write_blocked(cid):
+        if await self._blocked_for_turn(cid):
             # Muted/restricted: Telegram rejects any send, so a turn would only burn tokens and time.
             self._record_trigger_meta(cid, mid, reason="write_blocked")
             return None
@@ -3318,6 +3402,8 @@ class SlavikUserbot:
         return f"[переслано (цитата, оригинал от {src_label})] {raw_text}".strip()
 
     async def _handle_incoming(self, event) -> None:
+        if getattr(self, "_draining", False):
+            return
         if not self.me:
             return
         chat_id = event.chat_id
@@ -3826,6 +3912,8 @@ class SlavikUserbot:
                         data={"answered_by_turn": str(_sc.get("turn") or ""), "trigger_kind": trigger_kind or "direct"},
                     )
                     return
+                if getattr(self, "_draining", False) or self._is_write_blocked(chat_id):
+                    return
                 q = await self.quotas.check_and_consume(
                     chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
                 )
@@ -3958,6 +4046,7 @@ class SlavikUserbot:
                     decision_log_id=decision_log_id,
                     trigger_reason=trigger_reason,
                     repeat_note=repeat_note,
+                    message_charge=q if quota_uid == sender_id else None,
                     forwarded=bool(getattr(event.message, "fwd_from", None)),
                 )
         finally:
@@ -4049,6 +4138,7 @@ class SlavikUserbot:
             except Exception:
                 pass
 
+    @_track_turn
     async def _generate_and_send_reply(
         self,
         chat: dict[str, Any],
@@ -4069,6 +4159,7 @@ class SlavikUserbot:
         trigger_reason: str = "",
         repeat_note: str = "",
         forwarded: bool = False,
+        message_charge=None,
     ) -> None:
         from . import flight
         from .telemetry import current_scope
@@ -4292,8 +4383,7 @@ class SlavikUserbot:
             finally:
                 gather_branch_ms[bname] = int((time.monotonic() - bt0) * 1000)
 
-        # Keep Terra-only reads off the coach's critical path. Cached pins/edits are
-        # shared inputs, so join enrichment just before building the coach context.
+        # The coach uses pins and edits already in hand. Terra always joins the full enrichment.
         _terra_inputs = asyncio.gather(
             _timed_gather_branch("active_game", (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)), default=None),
             _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list),
@@ -4349,6 +4439,7 @@ class SlavikUserbot:
             except Exception as exc:
                 log.debug("art originals unavailable: %s", exc)
         sticker_packs_summary = ""
+        _pre_marks.append(("art_originals", time.monotonic()))
         if chat.get("allow_stickers", 1) and stickers:
             from .sticker_gif_engine import format_all_sticker_packs_summary
             sticker_packs_summary = format_all_sticker_packs_summary(stickers, max_chars=480)
@@ -4396,6 +4487,7 @@ class SlavikUserbot:
             dl = await self.living.get_or_generate_daily_life()
             dl_hint = self.living.format_daily_life_hint(dl)
 
+        _pre_marks.append(("gallery_and_life", time.monotonic()))
         live_tail_ids = {int(m.get("msg_id") or 0) for m in recent if m.get("msg_id")}
         visible_bot_lines = sum(1 for m in recent if m.get("is_bot"))
         recent_bot_turns: list[dict[str, Any]] = []
@@ -4406,6 +4498,7 @@ class SlavikUserbot:
             # Never double-inject Slavik turns that are ALREADY in the live multi-turn assistant tail!
             recent_bot_turns = [bt for bt in raw_bt if int(bt.get("msg_id") or 0) not in live_tail_ids][:6]
 
+        _pre_marks.append(("recent_bot_turns", time.monotonic()))
         # v9.6 Speed Engine: defer Daily Sleep Cycle to idle scheduler (never fight live turns for DB/LLM!)
         # Shadow benchmark runs also stay 100% deterministic with zero surprise background consolidation storms.
         if not str(trigger_reason or "").startswith("shadow_bench:"):
@@ -4435,6 +4528,7 @@ class SlavikUserbot:
             matches = await search_self_entries(self.db, chat_id, trigger_text)
             existing = {item.get("content") for item in self_lore_hits or ()}
             self_lore_hits = list(self_lore_hits or ()) + [m for m in matches if m["content"] not in existing]
+        _pre_marks.append(("self_lore", time.monotonic()))
         matched_stickers: list[dict[str, Any]] = []
         matched_gifs: list[dict[str, Any]] = []
         recent_media_note = ""
@@ -4446,7 +4540,7 @@ class SlavikUserbot:
             if not stickers:
                 matched_stickers = []
             matched_stickers, matched_gifs = list(matched_stickers), list(matched_gifs)
-            _pre_marks.append(("stickers", time.monotonic()))
+            _pre_marks.append(("media_match", time.monotonic()))
             if stickers and len(matched_stickers) < 5:
                 # Few meaning hits: show described stickers he has used least, one per pack, so the choice stays varied.
                 seen_ms = {int(x["doc_id"]) for x in matched_stickers}
@@ -4763,7 +4857,11 @@ class SlavikUserbot:
                 )
                 if origin_note:
                     dyn_ctx += "\n\nИсточники воспоминаний\n" + origin_note
-            enrichment_bundle = await _enrichment
+            enrichment_bundle = (
+                _enrichment.result()
+                if (_enrichment.done() and not _enrichment.cancelled() and _enrichment.exception() is None)
+                else {}
+            )
             if _sc_enabled and not _skip_sc and hasattr(self.llm, "chat_complete"):
                 try:
                     _cap_bits: list[str] = []
@@ -4856,31 +4954,6 @@ class SlavikUserbot:
         # dynamic blocks, including recall deduplication against the base context.
         _memory_tail = dyn_ctx
         try:
-            active_game, raw_traces, recent_music_tracks = await _terra_inputs
-            enrichment_bundle = await _enrichment
-            gather_slow_branches = {k: v for k, v in gather_branch_ms.items() if v >= 5000}
-            gather_unavailable = {k: v for k, v in gather_branch_status.items() if v != "ok"}
-            if gather_slow_branches or gather_unavailable:
-                emit_event(
-                    "gather_profile",
-                    chat_id=chat_id,
-                    user_id=sender_id,
-                    msg_id=msg_id,
-                    turn_id=turn_id,
-                    ms=max(gather_branch_ms.values(), default=0),
-                    ok=not bool(gather_unavailable),
-                    echo_info=False,
-                    data={
-                        "branch_ms": gather_branch_ms,
-                        "slow_branches": gather_slow_branches,
-                        "unavailable": gather_unavailable,
-                    },
-                )
-            active_art_jobs = self.art.get_active_jobs(chat_id)
-            recent_actions = [
-                tr for tr in raw_traces
-                if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
-            ][:5]
             async def _load_topics():
                 # Fetch cached supergroup forum topics (if this chat is a forum) so Slavik knows all sections upfront
                 forum_topics: list[dict[str, Any]] = []
@@ -4914,18 +4987,49 @@ class SlavikUserbot:
                         forum_topics = []
                 return forum_topics
 
-            try:
-                forum_topics = await asyncio.wait_for(_load_topics(), 3.0)
-            except asyncio.TimeoutError:
-                forum_topics = []
-                gather_unavailable["forum_topics"] = "timeout"
-            _search_nb_blk = ""
-            try:
-                from .search_notebook import format_search_notebook_block, list_recent_findings
-                _recent_finds = await list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=5)
-                _search_nb_blk = format_search_notebook_block(_recent_finds, max_chars=900)
-            except Exception:
-                _search_nb_blk = ""
+            from .search_notebook import format_search_notebook_block, list_recent_findings
+            from .solution_kb import card_query, format_solution_cards_block
+
+            async def solutions():
+                if hasattr(self.db, "search_solution_cards"):
+                    return await self.db.search_solution_cards(card_query(trigger_text, recent), chat_id=chat_id, limit=3)
+                return []
+
+            auxiliary = asyncio.gather(
+                asyncio.wait_for(_load_topics(), 3.0),
+                list_recent_findings(self.db, chat_id, max_age_sec=10800.0, limit=5),
+                solutions(), return_exceptions=True)
+            active_game, raw_traces, recent_music_tracks = await _terra_inputs
+            enrichment_bundle = await _enrichment
+            gather_slow_branches = {k: v for k, v in gather_branch_ms.items() if v >= 5000}
+            gather_unavailable = {k: v for k, v in gather_branch_status.items() if v != "ok"}
+            if gather_slow_branches or gather_unavailable:
+                emit_event(
+                    "gather_profile",
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    msg_id=msg_id,
+                    turn_id=turn_id,
+                    ms=max(gather_branch_ms.values(), default=0),
+                    ok=not bool(gather_unavailable),
+                    echo_info=False,
+                    data={
+                        "branch_ms": gather_branch_ms,
+                        "slow_branches": gather_slow_branches,
+                        "unavailable": gather_unavailable,
+                    },
+                )
+            active_art_jobs = self.art.get_active_jobs(chat_id)
+            recent_actions = [
+                tr for tr in raw_traces
+                if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
+            ][:5]
+            forum_topics, finds, cards = await auxiliary
+            for key, value in (("forum_topics", forum_topics), ("search_notebook", finds), ("solutions", cards)):
+                if isinstance(value, BaseException):
+                    gather_unavailable[key] = type(value).__name__
+            forum_topics = forum_topics if isinstance(forum_topics, list) else []
+            _search_nb_blk = format_search_notebook_block(finds, max_chars=900) if isinstance(finds, list) else ""
             dyn_ctx = build_dynamic_context_block(
                 chat=chat,
                 owner_id=self.settings.owner_id,
@@ -4979,11 +5083,8 @@ class SlavikUserbot:
             # v31: Practical Solution Cards (verified non-obvious workarounds + outdated warnings)
             _sol_block = ""
             try:
-                if hasattr(self.db, "search_solution_cards"):
-                    from .solution_kb import format_solution_cards_block
-                    _sol_q = f"{trigger_text or ''} {' '.join(tail_hist_lines[-3:])}"
-                    _sol_hits = await self.db.search_solution_cards(_sol_q, chat_id=chat_id, limit=3, include_outdated=True)
-                    _sol_block = format_solution_cards_block(_sol_hits, max_chars=950)
+                if isinstance(cards, list):
+                    _sol_block = format_solution_cards_block(cards, max_chars=950)
                     if _sol_block:
                         dyn_ctx = (
                             dyn_ctx
@@ -5007,6 +5108,8 @@ class SlavikUserbot:
                     _sc_hint_txt = str(style_coach_res["hint"])
                     _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
                     style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                    if getattr(self, "_historical_shadow", False) and getattr(self, "_shadow_compact", False):
+                        style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
         except BaseException:
             if _sc_bg_task is not None and not _sc_bg_task.done():
@@ -5266,6 +5369,11 @@ class SlavikUserbot:
                 tctx.bg_turn_tools = list(turn_tools)
                 extras.append(BG_TASK_SCHEMA)
             turn_tools = list(turn_tools) + [t for t in extras if t["function"]["name"] not in _hidden_tools]
+        if getattr(self, "_historical_shadow", False) and getattr(self, "_exam_cancel", False) and live_direct:
+            import copy
+            cancel = copy.deepcopy(BG_TASK_SCHEMA)
+            cancel["function"]["parameters"]["properties"]["action"]["enum"] = ["status", "cancel"]
+            turn_tools = [*turn_tools, cancel]
         consec_dups = 0
         progress_nudged = False
         budget_time_nudged = False
@@ -6057,7 +6165,7 @@ class SlavikUserbot:
                     data={"reason": suppressed_reason, "trigger_kind": trigger_kind, "error": err_txt[:160]},
                 )
         _is_silent_opt_out = False
-        if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+        if _is_silent_token(final_text):
             # Never leak the literal tag into the chat
             final_text = ""
             if not _already_answered():
@@ -6353,7 +6461,7 @@ class SlavikUserbot:
                     f"[СБОЙ]: {'GIF' if im_kind == 'gif' else 'стикер'} по запросу «{im_val[:60]}» не нашёлся и не отправлен, "
                     f"это был весь твой ответ на #{msg_id}. Ответь иначе: текстом, реакцией или `[SILENT]`, без тегов стикеров."
                 )
-                if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_text or "", flags=re.I):
+                if _is_silent_token(final_text):
                     final_text = ""
                 if final_text:
                     try:
@@ -6444,6 +6552,13 @@ class SlavikUserbot:
             if evidence["ok"] is False:
                 _failed_steps.append(trace_steps[-1])
                 tool_errors_count += 1
+        if (getattr(message_charge, "msg_window_id", 0) and getattr(tctx, "managed_own_work", False)
+                and not chat.get("strict_hard_limits") and bool(tool_names)
+                and set(tool_names) <= {"background_task", "delete_my_message"} and not tctx.art_jobs_spawned_in_turn):
+            try:
+                await self.db.refund_control_message(message_charge.charged_day, chat_id, sender_id, message_charge.msg_window_id)
+            except Exception:
+                log.exception("Control message refund failed")
         flight.record("ledger",dict(read=tctx.ledger.read_refs,shown=tctx.ledger.prompt_shown_refs,
                written=tctx.ledger.written_refs,reactions=tctx.ledger.reactions_sent,
                effects=[dict(tool=o.tool,call_id=o.call_id,ok=o.ok,status=o.status,effects=o.side_effects) for o in tctx.ledger.outcomes]))
@@ -6474,6 +6589,8 @@ class SlavikUserbot:
                 "mode": str(getattr(s1_res, "mode", "") or ""),
                 "elapsed_ms": round(float(getattr(s1_res, "elapsed_ms", 0.0) or 0.0), 2),
                 "timed_out": bool(getattr(s1_res, "timed_out", False)),
+                "graph_skipped_deadline": bool(_s1_tr.get("graph_skipped_deadline")),
+                "shown_refs": sorted(tctx.ledger.prompt_shown_refs),
                 "admitted_ids": [int(x["id"]) for x in _s1_facts],
                 "admitted_previews": [
                     {

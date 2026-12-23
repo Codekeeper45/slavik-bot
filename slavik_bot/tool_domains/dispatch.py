@@ -629,7 +629,7 @@ class ToolDispatchMixin:
                 if getattr(job, "job_id", "") and job.job_id not in c.spawned_art_job_ids:
                     c.spawned_art_job_ids.append(str(job.job_id))
                 refs_note = (
-                    f" | Рефы (только эти, других не будет): [{', '.join(refs_planned)}]"
+                    f" | Рефы запрошены (загрузка в фоне, фактические avatars в background_task status): [{', '.join(refs_planned)}]"
                     if refs_planned
                     else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото")
                 )
@@ -652,7 +652,7 @@ class ToolDispatchMixin:
                 return (
                     f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{miss_note}{prm_echo}.{batch_note} "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
-                    "(называй ТОЛЬКО тех, кто реально в списке рефов выше!). О рефах и результате верно только написанное здесь и в art_delivered — "
+                    "(загрузка аватаров ещё не подтверждена). О рефах и результате верно только написанное здесь и в art_delivered — "
                     "свои прошлые сообщения о прошлых генерациях не повторяй."
                 )
 

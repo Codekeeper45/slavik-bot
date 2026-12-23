@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик"
-description: "Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v12.0 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, биллинг pricing.py (вкл. gpt-6.2-sol и stealth/tinsel-alpha), KV-кэш по моделям, 20/20 детерминированный Экзамен, 252-кейсовый каталог Shadow Bench (вкл. toster_archive_exam и mashup_exam), scripts/mashup_bench.py и ИИ-Экзаменатор."
+title: "Наблюдаемость, 6-фазный Waterfall, Экзамен 21/21, Shadow Bench и ИИ-Оценщик"
+description: "Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v12.0 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, биллинг pricing.py (вкл. gpt-6.2-sol и stealth/tinsel-alpha), KV-кэш по моделям, 21/21 детерминированный Экзамен, 252-кейсовый каталог Shadow Bench (вкл. toster_archive_exam и mashup_exam), scripts/mashup_bench.py и ИИ-Экзаменатор."
 tags:
   - telemetry
   - observability
@@ -14,10 +14,12 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-13T17:51:33.161Z
+    at: 2026-12-23T14:31:18.189Z
 sources:
   - id: openwiki-source-927eaccff3bc027aa54a7618
     resource: repo://scripts/replay_history.py
+  - id: openwiki-source-cc7d591773d1b2af9ca25944
+    resource: repo://scripts/run_ablation_exam.py
   - id: openwiki-source-d0259806d7934bf10ae6ea3e
     resource: repo://scripts/run_omni_polygon.py
   - id: openwiki-source-2f38195307cd9aaac1f44bd6
@@ -36,6 +38,10 @@ sources:
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
+  - id: openwiki-source-d7f4de37015be62d8e76a0fe
+    resource: repo://slavik_bot/memory_engine/afterthought.py
+  - id: openwiki-source-6737f2fd205ac68413a78e92
+    resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-14dd0837986d7a4e59cd6960
     resource: repo://slavik_bot/omni_polygon.py
   - id: openwiki-source-86ded913ea398d770e1ad6b0
@@ -50,6 +56,8 @@ sources:
     resource: repo://slavik_bot/shadow_bench/branch.py
   - id: openwiki-source-07c6dfd4e03298974c8eed0d
     resource: repo://slavik_bot/shadow_bench/mocks.py
+  - id: openwiki-source-6254541335def5bd58c6051b
+    resource: repo://slavik_bot/shadow_bench/perception.py
   - id: openwiki-source-8f458e211b92e3071a158fbc
     resource: repo://slavik_bot/shadow_bench/runner.py
   - id: openwiki-source-9e76a01d47630142af327136
@@ -58,16 +66,31 @@ sources:
     resource: repo://slavik_bot/telemetry_analytics.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-  - id: openwiki-source-59dba44789b6244b32f4392a
-    resource: repo://slavik_bot/time_parser.py
-generated: { by: "codex", at: "2026-12-13T17:50:08.976Z" }
+generated: { by: "codex", at: "2026-12-23T14:31:18.189Z" }
 ---
 
-# Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик
+# Наблюдаемость, 6-фазный Waterfall, Экзамен 21/21, Shadow Bench и ИИ-Оценщик
 
 > **Аналогия:** бортовой самописец с разложением каждого полёта по 6 фазам времени, счётчиком топлива (₽/$), детектором «холостых кругов» (лишних небатченных вызовов), испытательным полигоном на **252** кейса (включая архив Тостера и мешапы `mashup_exam` / `scripts/mashup_bench.py`, с автоматической инспекцией сгенерированных картинок/документов/войсов) и главным ИИ-Экзаменатором (Antigravity), задающим честный потолок оценки.
 
 ---
+
+
+## Теневой экзамен восприятия v34.3
+
+`scripts/run_ablation_exam.py` воспроизводит одну сцену на одинаковом срезе базы в десяти режимах. Программа открывает исходную БД только для чтения. В частной копии она убирает будущие сообщения, отменяет поздние правки и срезает память по времени. Клиент Telegram и отправки медиа заменены имитацией. Внешние запросы ограничены разрешёнными маршрутами моделей. Проверка расходует их квоту.
+
+```mermaid
+flowchart LR
+  Backup["SQLite backup"] --> Cut["Срез до реплики"]
+  Cut --> Copy["Копия на режим"]
+  Copy --> Chain["Ходы и уточнения"]
+  Chain --> Review["JSON и слепое сравнение HTML"]
+```
+
+В каталоге 120 сцен. Сравнивайте `full` с одним изменением за раз. Метка `probe (history unavailable)` означает замену отсутствующего эпизода контрольной задачей. При отсутствии векторов или архива вариант помечается `unavailable`. Успешная техническая проверка не оценивает остроумие, правильность ответа или фактическую отправку. Эталонные реплики и названия вариантов скрыты под раскрывающейся секцией отчёта. Команды приведены в [руководстве по проверке](../reference/config-deployment-and-tests.md).
+
+В обычном ходе `shown_refs` учитывает попавшие в контекст визуальные и графовые ссылки. Фоновое послевкусие проверяет связь с доставленным текстом и дословную выдержку перед учётом `used_in_reply`. Охват ограничен эпизодами с обратной связью. Пропуск графа по дедлайну выделен в `graph_skipped_deadline`.
 
 ## Слепой экзамен и проверка последовательных диалогов
 
@@ -158,17 +181,17 @@ flowchart TB
 ### 5-столповая эволюция (`slavik_bot/evolution_scoring.py:1-406`)
 Отслеживает эволюцию по пяти честным столпам (`0..100`):
 1. **ИИ-Экзаменатор (`/30`)** — из `ai_reviews.overall_score`;
-2. **Полигон и Тесты (`/25`)** — `10` от детерминированного Экзамена 20/20 + `15` от `shadow_bench`/`polygon`/`live` (с пропорциональным масштабированием покрытия для прогонов <10 кейсов);
+2. **Полигон и Тесты (`/25`)** — `10` от детерминированного Экзамена 21/21 + `15` от `shadow_bench`/`polygon`/`live` (с пропорциональным масштабированием покрытия для прогонов <10 кейсов);
 3. **Память / Поиск (`/15`)** — живой `memory_graph`;
 4. **Архитектура (`/15`)** — динамический скан `inspect_codebase_architecture()` (в `v12.0`: **`11.6/15`**, `71` тестовый файл, `45` модульных файлов);
 5. **Надёжность / Опс (`/15`)** — живые `0.65 * core_llm + 0.35 * tools_grounding`.
 
 ---
 
-## Слой 4: «Экзамен Славика» (20/20) и Shadow Bench (252 кейса)
+## Слой 4: «Экзамен Славика» (21/21) и Shadow Bench (252 кейса)
 
 ### Детерминированный Экзамен (`benchmark_suite.py#L76-L860` + `scripts/run_slavik_exam.py`)
-Выполняет **20** нуль-токеновых проверок (плюс 6 опциональных `--live`) в изолированной временной SQLite:
+Выполняет **21** нуль-токеновых проверок (плюс 6 опциональных `--live`) в изолированной временной SQLite:
 1. `v96_50_tools_and_host_read_skill` — арсенал глобальных инструментов, классификация read-only и хостовый `read_skill` `<250мс` без Docker;
 2. `v96_chat_sql_redteam_isolation` — строгий read-only `SELECT` по текущему чату и блокировка 4/4 атак (`settings`, `ATTACH`, `PRAGMA`, `WITH RECURSIVE`);
 3. `v96_concurrent_wal_ro_recall_sla` — lock-free `recall_system1` через RO WAL-пул под конкурентной записью (`<80мс`);

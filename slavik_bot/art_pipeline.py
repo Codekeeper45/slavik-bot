@@ -429,6 +429,16 @@ async def _refund_job_quota(job: "ArtJob") -> None:
         log.debug("art quota refund for %s failed: %s", job.job_id, e)
 
 
+def _has_caption(caption, lines):
+    def _norm(s: str) -> str:
+        return " ".join(str(s or "").casefold().replace("ё", "е").split())
+    words = _norm(caption)
+    return bool(words) and any(
+        _norm(" ".join(lines[i:j])) == words
+        for i in range(len(lines)) for j in range(i + 1, len(lines) + 1)
+    )
+
+
 def _reference_gaps(count: int, slots: list[int], edit_mode: bool, *, require_any: bool = True) -> str:
     missing = [f"#{i}" for i in range(1, count + 1) if i not in slots]
     if not missing:
@@ -498,6 +508,7 @@ class ArtJob:
     origin_turn_id: str = ""
     delivery_callback: Any = field(default=None, repr=False)
     receipt_ids: list[int] = field(default_factory=list)
+    avatars: Optional[dict] = None
     qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
 
     @property
@@ -515,6 +526,7 @@ class ArtJob:
             "raw_request": self.raw_request[:140],
             "status": self.status,
             "model": self.model,
+            "avatars": self.avatars,
             "refs_count": self.refs_count,
             "refs_planned": list(self.refs_planned[:10]),
             "qa_verdict": self.qa_verdict,
@@ -1906,6 +1918,7 @@ class ArtPipeline:
         edit_mode: bool = False,
         expected_people: Optional[list[str]] = None,
         unverified_people: Optional[list[str]] = None,
+        readback: Optional[list[str]] = None,
         order_context: str = "",
         intent: str = "",
     ) -> tuple[bool, str]:
@@ -1913,6 +1926,8 @@ class ArtPipeline:
         and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
         Returns (ok, findings): on ok=False the findings say what is wrong and how to fix it.
         Fail-open on transport errors: ("qa_skipped")."""
+        if readback is not None:
+            readback.clear()
         checks = [str(c).strip() for c in (checklist or []) if str(c).strip()][:20]
         refs = list(ref_images or [])[:6]
         labels = list(ref_labels or [])
@@ -2079,6 +2094,8 @@ class ArtPipeline:
                     ok = False
                 sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
                 problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
+                if complete and readback is not None:
+                    readback[:] = transcript
                 missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
                 unv_res = [str(x).strip() for x in (j.get("unverified_resemblance") or []) if str(x).strip()]
                 for up in unv_p:
@@ -2119,6 +2136,25 @@ class ArtPipeline:
         except Exception as e:
             log.warning("Visual QA skipped: %s", e)
         return True, "qa_skipped"
+
+    async def cancel_job(self, chat_id, job_id, *, actor_id, is_owner=False):
+        for task, (job, spec) in list(self._task_specs.items()):
+            if job.chat_id != chat_id or job.job_id != job_id or spec.get("kind") != "art":
+                continue
+            if not is_owner and (not actor_id or actor_id != job.user_id):
+                return {"ok": False, "error": "Чужой заказ"}
+            if job.status not in _AMENDABLE_STATUSES or job.delivered or task.done():
+                return {"ok": False, "error": "Отмена недоступна", "status": job.status}
+            job.status = "cancelled"
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            job.finished_at = time.time()
+            if job.delivered:
+                return {"ok": False, "status": "sent", "error": "Уже отправлено"}
+            job.status = "cancelled"
+            await _refund_job_quota(job)
+            return {"ok": True, "status": "cancelled", "job_id": job_id, "refunded": job.refunded}
+        return {"ok": False, "error": "Активный заказ не найден"}
 
     def get_active_jobs(self, chat_id: int, max_age_sec: float = 180.0) -> list[dict[str, Any]]:
         """Return currently running/queued background art jobs for THIS chat so Slavik never spawns duplicates."""
@@ -2323,6 +2359,9 @@ class ArtPipeline:
         def _cleanup_art_task(t: asyncio.Task) -> None:
             self._tasks.discard(t)
             self._task_specs.pop(t, None)
+            # Cancellation before the coroutine's first tick bypasses its exception handler.
+            if t.cancelled() and album is not None and album_slot >= 0:
+                asyncio.create_task(album.withdraw(album_slot))
 
         task.add_done_callback(_cleanup_art_task)
         return job
@@ -2341,7 +2380,12 @@ class ArtPipeline:
             finally:
                 if job.delivery_callback is not None:
                     callback, job.delivery_callback = job.delivery_callback, None
-                    callback(job)
+                    try:
+                        pending = callback(job)
+                        if asyncio.iscoroutine(pending):
+                            await pending
+                    except Exception:
+                        log.exception("Art delivery callback failed for %s", job.job_id)
                 record("art."+job.status,job=job.job_id,ok=job.delivered)
                 emit_event("art_job_finished",data=dict(job_id=job.job_id),ok=job.delivered)
 
@@ -2620,6 +2664,8 @@ class ArtPipeline:
                     pending_avs.append((job.user_name, _sender_un, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av))
                     seen_uids.add(job.user_id)
             unresolved_people: list[str] = []
+            if _want_sender_av and job.user_id not in seen_uids:
+                unresolved_people.append(job.user_name or str(job.user_id))
             for pname in all_pnames[:MAX_ART_PARTICIPANTS]:
                 resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
                 if resolved and int(resolved[0]) not in seen_uids:
@@ -2669,6 +2715,7 @@ class ArtPipeline:
                 unresolved_people.append(nm)
             dropped_set = set(av_dropped_k)
             job_avatar_people = [pending_avs[int(sk)][0] for sk in av_keys if sk not in dropped_set]
+            job.avatars = {"loaded": job_avatar_people, "unresolved": unresolved_people}
             expected_people_all: list[str] = list(dict.fromkeys(job_avatar_people + unresolved_people))
 
             # Prompt Master runs AFTER the refs are loaded: it looks at the actual pixels of every reference, so it can
@@ -2681,6 +2728,8 @@ class ArtPipeline:
                 for lr in pre_lore if str(lr.get("content") or "").strip()
             ]
             order_ctx = await self.order_context(job.chat_id, job.ask, thread_id=int(thread_id or 0))
+            if expected_people_all:
+                order_ctx = f"Аватары загружены: {job_avatar_people}. Без аватара: {unresolved_people}.\n" + order_ctx
             if job.ask.get("exact_caption"):
                 order_ctx += "\nОтдельную дословную подпись снизу добавит программа. В сцену её не рисуй."
             if edit_mode:
@@ -2829,6 +2878,7 @@ class ArtPipeline:
             if qa_on:
                 vis_model = await resolve_vision_model(self.db, chat, self.settings)
                 _qa_kw = {
+                    "readback": [],
                     "raw_request": job.full_order, "checklist": plan_checklist,
                     "ref_images": ref_images, "ref_labels": ref_labels, "ref_slots": slots, "ref_notes": ref_notes_clean,
                     "edit_mode": bool(edit_mode),
@@ -2890,6 +2940,7 @@ class ArtPipeline:
                     call = await _slavik_decides(hint, redone=False)
                     if call.redo:
                         original = (img_bytes, mime)
+                        original_readback = list(_qa_kw["readback"])
                         job.status = "qa_repair"
                         use_in_place = (
                             getattr(call, "repair_mode", "in_place") == "in_place"
@@ -2938,6 +2989,7 @@ class ArtPipeline:
                                     original=await asyncio.to_thread(_vision_part, *original))
                                 if getattr(call, "original", False):
                                     img_bytes, mime = original
+                                    _qa_kw["readback"] = original_readback
                                     job.qa_status = "passed_with_notes" if ok else "failed"
                                     job.qa_verdict = f"Выбран первый вариант. Замечания: {hint[:300]}"
                         job.status = "running"
@@ -2948,18 +3000,32 @@ class ArtPipeline:
                 await _drain_late_clarifications()
                 if job.qa_status == "skipped":
                     slavik_words = ""
-            job.status = "delivering"
+                    if qa_on:
+                        _qa_kw["readback"].clear()
             caption = job.ask.get("exact_caption")
-            if caption:
+            if caption and not (qa_on and _has_caption(caption, _qa_kw["readback"])):
                 try:
                     img_bytes = await asyncio.to_thread(art_evidence.caption_strip, img_bytes, caption)
                     mime = "image/png"
                     await art_evidence.variant(job, img_bytes, "captioned", exact_caption=caption)
+                    if qa_on:
+                        _qa_kw["raw_request"] = job.full_order + f"\nВнизу подпись ровно один раз: {caption}"
+                        _qa_kw["order_context"] = order_ctx.replace("Отдельную дословную подпись снизу добавит программа. В сцену её не рисуй.", "")
+                        ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                        if hint != "qa_skipped" and not _has_caption(caption, _qa_kw["readback"]):
+                            ok, hint = False, "Подпись не подтверждена. " + (hint or "")
+                        job.qa_status = "skipped" if hint == "qa_skipped" else "failed" if not ok else "passed_with_notes" if hint else "passed"
+                        job.qa_verdict = hint or job.qa_status
+                        flight.record("art.qa", dict(hint=hint, final=True), job=job.job_id,
+                                      artifact=flight.digest(img_bytes), ok=None if hint == "qa_skipped" else ok)
                 except (ValueError, OSError) as cap_err:
                     # The picture is ready and paid for: the requested words go as the message text instead.
                     log.warning("Art job %s caption strip failed: %s", job.job_id, cap_err)
                     slavik_words = "\n\n".join(filter(None, [caption, slavik_words]))
                     job.qa_verdict = f"{job.qa_verdict} Подпись ушла текстом под артом: {cap_err}".strip()
+            if job.status == "cancelled":
+                raise asyncio.CancelledError
+            job.status = "delivering"
             flight.record("art.selected",dict(qa=job.qa_verdict, caption=caption, ref_notes=ref_notes_clean),job=job.job_id,artifact=flight.digest(img_bytes))
 
 
@@ -3185,11 +3251,10 @@ class ArtPipeline:
                 summary=f"[{job.job_id}] refs={job.refs_count} qa={job.qa_verdict or 'off'} | {job.raw_request[:110]}",
             )
         except asyncio.CancelledError:
-            job.status = "interrupted"
+            if job.status != "cancelled":
+                job.status = "interrupted"
             job.finished_at = time.time()
-            if album is not None and album_slot >= 0:
-                asyncio.ensure_future(album.withdraw(album_slot))
-            raise
+            raise  # slot withdrawal happens in _cleanup_art_task, including before first tick
         except Exception as e:
             job.status = "failed"
             job.error = str(e)

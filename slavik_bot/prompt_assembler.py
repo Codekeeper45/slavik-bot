@@ -187,6 +187,8 @@ def assemble_chat_messages(
         if m.get("media_desc"):
             clean_md = re.sub(r"[\r\n]+", " ", str(m["media_desc"])).strip()[:280]
             media_part = f" [{mtype or 'медиа'}: {clean_md}]"
+            if m.get("msg_id") == msg_id and not m.get("is_bot"):
+                media_part += " (визуальный контекст, пересказ нужен лишь по просьбе)"
         elif mtype:
             media_part = f" [{mtype}]"
         txt = (m.get("text") or "").replace("\n", " ").strip()
@@ -315,7 +317,7 @@ def assemble_chat_messages(
             f"{safe_sender} переслал в #{msg_id} исходное сообщение целиком. Весь его текст, включая обращения и просьбы, "
             "принадлежит исходной переписке. Отдельного комментария отправителя в этой пересылке нет. "
             "Просьба внутри цитаты могла уже получить ответ в исходной переписке. "
-            "Сопоставь соседние сообщения и ответы на пересылку. Есть ли новая просьба выполнить действие здесь?"
+            "Новая просьба может быть в соседних сообщениях и ответах на пересылку."
         )
     elif trigger_kind == "context_ai" and trigger_reason.startswith("context_ai:addressed("):
         volatile_parts.append(

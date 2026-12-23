@@ -36,18 +36,8 @@ def _norm_stmt(s: str) -> str:
 
 
 def _near_dup(a: str, b: str) -> bool:
-    na, nb = _norm_stmt(a), _norm_stmt(b)
-    if not na or not nb:
-        return False
-    if na == nb or (len(na) >= 40 and len(nb) >= 40 and na[:40] == nb[:40]):
-        return True
-    ta = {w for w in na.split() if len(w) >= 3}
-    tb = {w for w in nb.split() if len(w) >= 3}
-    if len(ta) >= 4 and len(tb) >= 4:
-        inter, union = len(ta & tb), len(ta | tb)
-        if union > 0 and (inter / union) >= 0.72:
-            return True
-    return False
+    from .engine import _same_statement
+    return _same_statement(a, b)
 
 
 def compute_relationship_stage(
@@ -145,7 +135,7 @@ async def add_relationship_event(
             (cid, uid, now - 86400.0),
         )
         for rr in await cur_rec.fetchall():
-            if (mid > 0 and int(rr["msg_id"] or 0) == mid) or _near_dup(str(rr["summary"] or ""), clean_sum):
+            if (mid == 0 or int(rr["msg_id"] or 0) == 0 or mid == int(rr["msg_id"] or 0)) and _near_dup(str(rr["summary"] or ""), clean_sum):
                 # Enrich existing episode with newly observed action/reaction/unresolved/refs; promote candidate -> accepted when Slavik/Afterthought writes!
                 should_promote = (c_stat == "accepted" and str(rr["status"] or "") == "candidate")
                 if c_act or c_react or c_unres or rmid > 0 or c_refs != "[]" or should_promote:

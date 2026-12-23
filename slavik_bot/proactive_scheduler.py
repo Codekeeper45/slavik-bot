@@ -149,7 +149,11 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                 from .chat_learner import run_chat_curiosity_pass, study_chat_domain
                 now_kb = time.time()
                 all_chats_kb = await bot.db.list_chats()
-                for ch_kb in all_chats_kb:
+                if all_chats_kb:
+                    start = getattr(bot, "_kb_next", 0) % len(all_chats_kb)
+                    all_chats_kb = all_chats_kb[start:] + all_chats_kb[:start]
+                for pos, ch_kb in enumerate(all_chats_kb):
+                    bot._kb_next = start + pos + 1
                     if bot._active_turns_count > 0:
                         break
                     cid_kb = int(ch_kb["chat_id"])
@@ -220,7 +224,8 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         try:
                             from .solution_kb import harvest_chat_solutions
                             recent_for_harv = await bot.db.get_recent_messages(cid_kb, limit=45)
-                            if len(recent_for_harv) >= 6:
+                            latest = max((int(r["msg_id"]) for r in recent_for_harv), default=0)
+                            if len(recent_for_harv) >= 6 and latest > int(cmeta.get("harvest_msg_id") or 0):
                                 aux_h = (
                                     str(ch_kb.get("aux_model_override") or "").strip()
                                     or str(await bot.db.get_setting("aux_model", bot.settings.default_aux_model) or "").strip()
@@ -233,13 +238,11 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                                     recent_msgs=recent_for_harv,
                                     aux_model=aux_h,
                                 )
-                                cmeta["last_harvest_at"] = now_kb
-                                await bot.db.set_setting(
-                                    f"chat_curiosity_meta_{cid_kb}",
-                                    json.dumps(cmeta, ensure_ascii=False),
-                                )
+                                cmeta["harvest_msg_id"] = latest
                                 if hr_res.get("added") or hr_res.get("outdated") or hr_res.get("confirmed"):
                                     log.info("Idle solution harvest chat=%s res=%s", cid_kb, hr_res)
+                            cmeta["last_harvest_at"] = now_kb
+                            await bot.db.set_setting(f"chat_curiosity_meta_{cid_kb}", json.dumps(cmeta, ensure_ascii=False))
                         except Exception as hre:
                             log.debug("Idle solution harvest failed chat=%s: %s", cid_kb, hre)
                         break  # at most 1 harvest pass per idle tick

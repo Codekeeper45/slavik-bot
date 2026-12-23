@@ -970,10 +970,10 @@ class BackgroundTaskManager:
         j = self._jobs.get(jid)
         if not j or j.chat_id != int(chat_id):
             return {"ok": False, "error": f"Фоновая задача `{jid or '?'}` в этом чате не найдена."}
-        if not is_owner and actor_id and int(actor_id) != int(j.sender_id):
+        if not is_owner and (not actor_id or int(actor_id) != int(j.sender_id)):
             return {"ok": False, "error": "Отменить чужую фоновую задачу может только её автор или владелец."}
-        if j.status not in ("running", "delivering"):
-            return {"ok": True, "job_id": jid, "status": j.status, "note": "Задача уже завершена."}
+        if j.status != "running":
+            return {"ok": False, "job_id": jid, "status": j.status, "note": "Задача уже завершена."}
         j.status = "cancelled"
         j.finished_at = time.time()
         if j._asyncio_task and not j._asyncio_task.done():
@@ -1165,6 +1165,11 @@ class BackgroundTaskManager:
                     job.finished_at = time.time()
                     await self._deliver_failure_notice(ctx, job)
                 finally:
+                    if job.sent_msg_ids and job.origin_turn_id:
+                        try:
+                            await _save_worker_receipts(ctx.db, job)
+                        except Exception:
+                            log.exception("Worker delivery receipts %s", jid)
                     if not job.finished_at:
                         job.finished_at = time.time()
                     emit_event(
@@ -1264,6 +1269,7 @@ class BackgroundTaskManager:
 
         sys_prompt = _build_worker_system_prompt(bg_ctx.persona, focus=job.focus)
         user_parts = [
+            "Доступные инструменты этого чата: " + ", ".join(t["function"]["name"] for t in worker_tools),
             f"Автор запроса: {job.sender_name}" + (f" (@{job.sender_username})" if job.sender_username else ""),
             f"Сообщение #{job.msg_id}" + (f" (ответ на #{bg_ctx.reply_to_id})" if bg_ctx.reply_to_id else ""),
             f"Исходный текст сообщения автора:\n{(bg_ctx.trigger_text or '').strip()[:1800]}",
@@ -1526,7 +1532,11 @@ class BackgroundTaskManager:
                     continue
                 job.update_art(aj)
                 if job.art_delivery[cid] == "pending":
-                    aj.delivery_callback = job.update_art
+                    def completed(art):
+                        job.update_art(art)
+                        if job.origin_turn_id and getattr(art, "receipt_ids", None):
+                            return _save_worker_receipts(bg_ctx.db, job)
+                    aj.delivery_callback = completed
                 st = str(getattr(aj, "status", "") or "").lower()
                 info = {
                     "job_id": str(aj.job_id),
@@ -1698,6 +1708,9 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
         jid = str(args.get("job_id") or "").strip()
         if jid:
             jobs = [j for j in jobs if j["job_id"] == jid]
+            for order in getattr(getattr(ctx, "art", None), "jobs", ()):
+                if order.job_id == jid and order.chat_id == ctx.chat_id and (ctx.is_owner or order.user_id == ctx.sender_id):
+                    jobs.append(order.to_dict())
         return json.dumps({"ok": True, "jobs": jobs}, ensure_ascii=False)
 
     if act == "note":
@@ -1718,10 +1731,15 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
         return json.dumps(res, ensure_ascii=False)
 
     if act == "cancel":
-        if mgr is None:
-            return json.dumps({"ok": False, "error": "Менеджер фоновых задач недоступен."}, ensure_ascii=False)
         jid = str(args.get("job_id") or "").strip()
-        res = mgr.cancel_job(ctx.chat_id, jid, actor_id=ctx.sender_id, is_owner=ctx.is_owner)
+        if mgr is not None and jid in mgr._jobs:
+            res = mgr.cancel_job(ctx.chat_id, jid, actor_id=ctx.sender_id, is_owner=ctx.is_owner)
+        elif hasattr(getattr(ctx, "art", None), "cancel_job"):
+            res = await ctx.art.cancel_job(ctx.chat_id, jid, actor_id=ctx.sender_id, is_owner=ctx.is_owner)
+        else:
+            res = {"ok": False, "error": "Задание не найдено"}
+        if res.get("ok") and res.get("status") == "cancelled":
+            ctx.managed_own_work = True
         return json.dumps(res, ensure_ascii=False)
 
     if act == "start":
@@ -1736,3 +1754,13 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
         return json.dumps(res, ensure_ascii=False)
 
     return json.dumps({"ok": False, "error": f"Неизвестное действие background_task: {act}"}, ensure_ascii=False)
+
+async def _save_worker_receipts(db, job):
+    from .flight import save_receipts
+    async with db._write_lock:
+        try:
+            await save_receipts(db.conn, job.chat_id, job.origin_turn_id, job.sent_msg_ids, [])
+            await db.conn.commit()
+        except BaseException:
+            await db.conn.rollback()
+            raise

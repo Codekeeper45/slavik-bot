@@ -124,8 +124,8 @@ def _norm_alias(s: str) -> str:
 def _same_statement(a: str, b: str) -> bool:
     """Exact normalized match within a scoped bucket: ignores only case, ё/е, whitespace, and punctuation.
     Strictly preserves every word (including 'не') and every number ('18' vs '19')."""
-    na = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", str(a or "").lower().replace("ё", "е"))).strip()
-    nb = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", str(b or "").lower().replace("ё", "е"))).strip()
+    na = re.sub(r"\s+", " ", re.sub(r"[^\w\s+±−-]+", " ", str(a or "").lower().replace("ё", "е"))).strip()
+    nb = re.sub(r"\s+", " ", re.sub(r"[^\w\s+±−-]+", " ", str(b or "").lower().replace("ё", "е"))).strip()
     return bool(na) and na == nb
 
 
@@ -2606,6 +2606,7 @@ class MemoryEngine:
         dense_hits: list[tuple[int, float]] = []
         deadline_ms = max(20.0, float(pol.get("system1_deadline_ms", 50)))
         timed_out = False
+        graph_skipped_deadline = False
         use_dense = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_local_dense")))
         dense_ready = False
         if use_dense and eligible_ids:
@@ -2928,6 +2929,8 @@ class MemoryEngine:
             key=lambda x: (0 if x["user_id"] == int(sender_id) else 1, 1 if x.get("is_federated") else 0, -int(x.get("id") or 0)),
         )[:6]
 
+        if getattr(self, "_shadow_without_portraits", False):
+            portraits_out = []
         for p in portraits_out:
             uid_p = int(p["user_id"])
             is_own_p = bool(owner_id and uid_p == int(owner_id))
@@ -2978,7 +2981,7 @@ class MemoryEngine:
             # Soft deadline check only on live non-override runs when already far past budget
             elapsed_pre_graph = (time.monotonic() - t0) * 1000.0
             if (not dry_run) and (mode_override is None) and elapsed_pre_graph > max(deadline_ms * 4.0, 250.0):
-                timed_out = True
+                graph_skipped_deadline = True
             else:
                 seed_ids = [x["id"] for x in admitted_facts[:8]]
                 now_eg = time.time()
@@ -3123,7 +3126,12 @@ class MemoryEngine:
                 used_p += len(ln)
                 if p.get("statement") and int(p.get("id") or 0) > 0:
                     shown_refs.append(f"P-{int(p['id'])}")
-                for fid_r in (p.get("fact_ids") or []):
+                visible = []
+                if is_primary and p.get("visual_memories"):
+                    visible.extend(vm["id"] for vm in p["visual_memories"][:2])
+                if p.get("facts"):
+                    visible.extend(f_ids[:min(f_cap, len(p["facts"]))])
+                for fid_r in visible:
                     already_rendered_ids.add(int(fid_r))
                     shown_refs.append(f"M-{int(fid_r)}")
             if p_lines:
@@ -3182,11 +3190,16 @@ class MemoryEngine:
             dyn_sections.append("### ОТКРЫТЫЕ ВЕТКИ И ОБЕЩАНИЯ\n" + "\n".join(o_lines))
 
         if graph_pointers:
-            g_lines = [
-                f"• [M-{g['id']} via {'→'.join(g['edge_types'])} A={g['activation']:.2f}] {g['preview']}"
-                for g in graph_pointers[:4]
-                if int(g["id"]) not in already_rendered_ids
-            ]
+            g_lines = []
+            for g in graph_pointers:
+                gid = int(g["id"])
+                if gid in already_rendered_ids:
+                    continue
+                g_lines.append(f"• [M-{gid} via {'→'.join(g['edge_types'])} A={g['activation']:.2f}] {g['preview']}")
+                shown_refs.append(f"M-{gid}")
+                already_rendered_ids.add(gid)
+                if len(g_lines) == 4:
+                    break
             if g_lines:
                 dyn_sections.append("### АССОЦИАТИВНЫЕ СВЯЗИ (memory_open для деталей)\n" + "\n".join(g_lines))
 
@@ -3206,7 +3219,7 @@ class MemoryEngine:
                     "elapsed_ms": round(elapsed_ms, 2),
                     "timed_out": timed_out,
                     "alpha": alpha,
-                    "graph_enabled": use_graph,
+                    "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                     "dense_enabled": use_dense,
                     "eligible_count": len(eligible_ids),
                     "lex_candidates": len(lex_hits),
@@ -3268,7 +3281,7 @@ class MemoryEngine:
                 "rejected_sample": rejected_trace[:12],
                 "encoder_id": self.local_dense.encoder_id if use_dense else None,
                 "alpha": alpha,
-                "graph_enabled": use_graph,
+                "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                 "dense_enabled": use_dense,
                 "federated_peers": fed_peers,
             },
@@ -3419,6 +3432,12 @@ class MemoryEngine:
         await self.ensure_schema()
         now = time.time()
         async with self.db._write_lock:
+            if use_kind == "used_in_reply":
+                seen = await self.conn.execute(
+                    "SELECT 1 FROM memory_verified_uses WHERE turn_id=? AND item_version_id=?",
+                    (turn_id, item_version_id))
+                if await seen.fetchone():
+                    return False
             cur = await self.conn.execute(
                 "INSERT OR IGNORE INTO memory_verified_uses(turn_id, item_version_id, use_kind, created_at) VALUES(?, ?, ?, ?)",
                 (str(turn_id), int(item_version_id), str(use_kind), now),
