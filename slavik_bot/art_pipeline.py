@@ -32,7 +32,6 @@ from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
 from .llm import (
-    MUSE_IMAGE_SPEC,
     ImageModelSafetyRefusal,
     LLMClient,
     build_vision_fallback_chain,
@@ -496,8 +495,6 @@ class ArtJob:
     refunded: bool = False
     # v15.2: the order as the person wrote it: {"msg_id", "author", "text", "reply_to"}
     ask: dict[str, Any] = field(default_factory=dict)
-    # "muse" when the person's GPT Image limit was spent and Muse Image 2 draws this picture (quotas.QuotaDecision.engine)
-    engine: str = ""
     origin_turn_id: str = ""
     delivery_callback: Any = field(default=None, repr=False)
     receipt_ids: list[int] = field(default_factory=list)
@@ -2220,9 +2217,7 @@ class ArtPipeline:
         }
 
     async def _image_model_for(self, job: Any, chat: dict[str, Any]) -> str:
-        """Muse Image 2 once the person's GPT Image limit is spent (job.engine), otherwise the chat/global image model."""
-        if getattr(job, "engine", "") == "muse":
-            return MUSE_IMAGE_SPEC
+        """The chat's own image model, otherwise the global one. A spent limit is a refusal, never another model."""
         return chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
 
     def spawn_background_art(
@@ -2254,7 +2249,6 @@ class ArtPipeline:
         album: Any = None,
         album_slot: int = -1,
         ask: Optional[dict[str, Any]] = None,
-        engine: str = "",
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -2265,7 +2259,6 @@ class ArtPipeline:
             refs_planned=list(refs_planned or [])[:16],
             reply_to_msg_id=int(reply_to_msg_id or 0),
             ask={k: v for k, v in dict(ask or {}).items() if k in ("msg_id", "author", "text", "reply_to", "exact_caption")},
-            engine=str(engine or ""),
         )
         self.jobs.append(job)
         if len(self.jobs) > 60:
@@ -2324,7 +2317,6 @@ class ArtPipeline:
                 "no_refs": bool(no_refs),
                 "aspect_ratio": str(aspect_ratio or "").strip(),
                 "ask": dict(job.ask),
-                "engine": job.engine,
             },
         )
 
@@ -3491,7 +3483,6 @@ class ArtPipeline:
                         no_refs=bool(sp.get("no_refs", False)),
                         aspect_ratio=str(sp.get("aspect_ratio") or ""),
                         ask=sp.get("ask") if isinstance(sp.get("ask"), dict) else None,
-                        engine=str(sp.get("engine") or ""),
                     )
                 resumed += 1
             except Exception as e:

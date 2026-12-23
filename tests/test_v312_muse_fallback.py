@@ -20,7 +20,7 @@ from slavik_bot.config import Settings
 from slavik_bot.db import Database
 from slavik_bot.llm import MUSE_IMAGE_SPEC, LLMClient
 from slavik_bot.pricing import evaluate_turn_anomalies
-from slavik_bot.quotas import QuotaManager, today_str
+from slavik_bot.quotas import QuotaManager
 
 OWNER = 1529155574
 CHAT = -1001
@@ -51,62 +51,32 @@ async def _msgs(qm, uid: int, n: int):
         assert (await qm.check_and_consume(CHAT, uid, "msg")).allowed
 
 
-def test_muse_after_personal_limit_while_messages_last():
+def test_spent_art_limit_is_a_refusal_not_another_model():
+    """23.12: Muse answered with text instead of pictures, Embro removed the fallback. Key set, limits spent -> refusal."""
     async def run():
         with tempfile.TemporaryDirectory() as td:
-            db, qm = await _quota_env(td, user_art=1, user_msg=3)
-            qm.muse_image_ready = True
+            db, qm = await _quota_env(td, user_art=3, user_msg=3, chat_art=4)
             await _msgs(qm, 7, 1)
-            first = await qm.check_and_consume(CHAT, 7, "art", allow_muse=True)
-            assert first.allowed and first.engine == ""
-            second = await qm.check_and_consume(CHAT, 7, "art", allow_muse=True)
-            assert second.allowed and second.engine == "muse", second
-            assert "Muse Image 2" in second.detail and "осталось 2" in second.detail
-            usage = await db.get_user_daily_usage(today_str(), CHAT, 7)
-            assert usage["art_used"] == 1 and usage["msg_used"] == 1  # Muse spends neither limit
-            hint = await qm.format_compact_quota_hint(CHAT, 7)
-            assert "арты 1/1 (дальше рисует Muse Image 2)" in hint, hint
-            status = await qm.format_user_status_plain(CHAT, 7, "Вася") if hasattr(qm, "format_user_status_plain") else ""
-            assert not status or "Muse Image 2" in str(status)
-            # The turn that spends the last message may still draw (its own message is already counted)
-            await _msgs(qm, 7, 2)
-            last = await qm.check_and_consume(CHAT, 7, "art", allow_muse=True)
-            assert last.allowed and last.engine == "muse" and "осталось 0" in last.detail
-            # Past the message cap (Embro lowered it): no Muse, a refusal that names only this person's limit
-            await db.update_chat(CHAT, user_daily_msg_limit=2)
-            third = await qm.check_and_consume(CHAT, 7, "art", allow_muse=True)
-            assert not third.allowed and third.engine == "" and third.reason == "user_daily_art_limit"
-            assert "у этого человека" in third.detail
+            for _ in range(3):
+                assert (await qm.check_and_consume(CHAT, 7, "art")).allowed
+            q = await qm.check_and_consume(CHAT, 7, "art")
+            assert not q.allowed and q.reason == "user_daily_art_limit" and "у этого человека" in q.detail
+            assert (await qm.check_and_consume(CHAT, 8, "art")).allowed
+            q = await qm.check_and_consume(CHAT, 8, "art")
+            assert not q.allowed and q.reason == "chat_daily_art_limit"
+            for text in (await qm.format_compact_quota_hint(CHAT, 7), await qm.format_user_status(CHAT, 7),
+                         await qm.format_user_status_plain(CHAT, 7)):
+                assert "3/3" in text and "Muse" not in text, text
             await db.close()
     asyncio.run(run())
 
 
-def test_muse_after_chat_limit_and_off_without_key_or_permission():
-    async def run():
-        with tempfile.TemporaryDirectory() as td:
-            db, qm = await _quota_env(td, user_art=5, user_msg=5, chat_art=1)
-            qm.muse_image_ready = True
-            await _msgs(qm, 8, 1)
-            assert (await qm.check_and_consume(CHAT, 8, "art", allow_muse=True)).engine == ""
-            q = await qm.check_and_consume(CHAT, 9, "art", allow_muse=True)
-            assert q.allowed and q.engine == "muse" and "по чату" in q.detail
-            # Sticker packs, sandbox and commands do not ask for Muse
-            assert not (await qm.check_and_consume(CHAT, 9, "art")).allowed
-            qm.muse_image_ready = False
-            q2 = await qm.check_and_consume(CHAT, 9, "art", allow_muse=True)
-            assert not q2.allowed and q2.reason == "chat_daily_art_limit"
-            assert "Muse" not in await qm.format_compact_quota_hint(CHAT, 8)
-            await db.close()
-    asyncio.run(run())
-
-
-def test_muse_engine_reaches_image_model_and_gateway():
+def test_image_model_choice_and_muse_gateway():
     async def run():
         pipe = SimpleNamespace(db=SimpleNamespace(get_setting=lambda *a: asyncio.sleep(0, result="gpt-image-2.6")),
                                settings=SimpleNamespace(default_image_model="gpt-image-2.6"))
-        assert await ArtPipeline._image_model_for(pipe, SimpleNamespace(engine="muse"), {}) == MUSE_IMAGE_SPEC
-        assert await ArtPipeline._image_model_for(pipe, SimpleNamespace(engine=""), {}) == "gpt-image-2.6"
-        assert "engine" in ArtJob.__dataclass_fields__
+        assert await ArtPipeline._image_model_for(pipe, SimpleNamespace(), {}) == "gpt-image-2.6"
+        assert "engine" not in ArtJob.__dataclass_fields__
 
         png = _png()
         seen: dict = {}

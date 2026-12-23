@@ -230,7 +230,6 @@ class SlavikUserbot:
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
         self.quotas = QuotaManager(db, settings.owner_id)
-        self.quotas.muse_image_ready = bool(getattr(settings, "muse_image_api_key", ""))
         self.sender = AntiBanSender(
             max_msgs_per_min=settings.global_max_msgs_per_min,
             min_cross_chat_gap_sec=settings.min_cross_chat_gap_sec,

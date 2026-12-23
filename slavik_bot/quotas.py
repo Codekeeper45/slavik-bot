@@ -91,12 +91,7 @@ class QuotaDecision:
     charged_day: str = ""
     # Seconds until the same request would pass (short per-chat drawing cooldown), 0 when waiting does not help
     retry_after: int = 0
-    # "muse" when the GPT Image limit is spent and this picture goes to Muse Image 2 instead (no art charge)
-    engine: str = ""
 
-
-MUSE_STATUS_LINE = "• Когда лимит картинок GPT Image кончится, рисует Muse Image 2, пока остаются сообщения"
-MUSE_STATUS_LINE_HTML = "\n" + MUSE_STATUS_LINE
 
 _REASON_FALLBACK_RU: dict[str, str] = {
     "chat_daily_art_limit": "исчерпан общий дневной лимит картинок по чату на сегодня",
@@ -145,8 +140,6 @@ class QuotaManager:
     def __init__(self, db: Database, owner_id: int):
         self.db = db
         self.owner_id = owner_id
-        # Set by the client when Embro's muse2api gateway is configured (settings.muse_image_api_key)
-        self.muse_image_ready = False
         # check-then-consume must be atomic: otherwise parallel requests (direct tool + sandbox RPC,
         # or two handlers) both read "1 left" and both pass.
         self._lock = asyncio.Lock()
@@ -285,7 +278,6 @@ class QuotaManager:
         *,
         skip_cooldown: bool = False,
         active_game_unlimited: bool = False,
-        allow_muse: bool = False,
     ) -> QuotaDecision:
         if active_game_unlimited and kind == "msg":
             # Never bypass `strict_hard_limits` chat daily caps in group chats!
@@ -293,8 +285,7 @@ class QuotaManager:
                 chat_g = await self.db.get_chat(chat_id)
                 if chat_g and bool(chat_g.get("strict_hard_limits")):
                     async with self._lock:
-                        return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown,
-                                                                    allow_muse=allow_muse)
+                        return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
             return QuotaDecision(
                 allowed=True,
                 reason="active_game_unlimited",
@@ -309,8 +300,7 @@ class QuotaManager:
                 remaining_daily=9999, remaining_5h=9999, remaining_art=9999, remaining_music=9999,
             )
         async with self._lock:
-            return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown,
-                                                        allow_muse=allow_muse)
+            return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
 
     async def refund_art(self, chat_id: int, user_id: int, q: QuotaDecision) -> bool:
         """Give back the one picture `q` charged when that picture never came (11.12: two failed jobs ate a chat's day)."""
@@ -326,18 +316,8 @@ class QuotaManager:
         async with self._lock:
             return await self.db.refund_music_usage(q.charged_day, int(chat_id), int(user_id), scope=q.charged)
 
-    def _muse_instead(self, *, why: str, msgs_left: int, tier: str) -> QuotaDecision:
-        """The GPT Image limit is spent but messages are not: this picture is drawn by Muse Image 2 (Embro, 20.12)."""
-        left = "сообщения не ограничены" if msgs_left >= 9999 else f"сообщений на сегодня осталось {max(0, msgs_left)}"
-        return QuotaDecision(
-            allowed=True, tier=tier, engine="muse", remaining_art=0, remaining_daily=max(0, msgs_left),
-            detail=(f"{why}; эту картинку рисует Muse Image 2 — он работает после лимита GPT Image, "
-                    f"пока у человека есть сообщения ({left})"),
-        )
-
     async def _check_and_consume_locked(
         self, chat_id: int, user_id: int, kind: str, is_dm: bool, *, skip_cooldown: bool = False,
-        allow_muse: bool = False,
     ) -> QuotaDecision:
         day = today_str()
         now = time.time()
@@ -399,12 +379,6 @@ class QuotaManager:
             raw_ca = int((chat or {}).get("daily_art_limit") or 0)
             cap_ca = (raw_ca + int(cb_o["extra_art"])) if raw_ca > 0 else 0
             if cap_ca > 0 and cb_o["art_used"] >= cap_ca:
-                raw_cm_o = int((chat or {}).get("daily_msg_limit") or 0)
-                cap_cm_o = (raw_cm_o + int(cb_o["extra_msg"])) if raw_cm_o > 0 else 0
-                if allow_muse and self.muse_image_ready and (cap_cm_o <= 0 or cb_o["msg_used"] <= cap_cm_o):
-                    return self._muse_instead(
-                        why=f"общий дневной лимит картинок GPT Image по чату исчерпан ({cb_o['art_used']}/{cap_ca})",
-                        msgs_left=(cap_cm_o - cb_o["msg_used"]) if cap_cm_o > 0 else 9999, tier="owner")
                 return QuotaDecision(
                     allowed=False,
                     should_warn=False,
@@ -551,17 +525,7 @@ class QuotaManager:
                     detail=f"кулдаун на рисование в чате: осталось {rem} сек",
                     retry_after=rem,
                 )
-        # The GPT Image limit (chat or personal) is spent: Muse Image 2 draws while this person's messages last.
-        # This turn's own message is already counted, so "messages left" means the count is not past the cap.
-        muse_ok = bool(allow_muse and self.muse_image_ready
-                       and (is_dm or chat_msg_cap <= 0 or cb["msg_used"] <= chat_msg_cap)
-                       and usage["msg_used"] <= user_daily_cap and w5h_msg <= user_5h_cap)
-        msgs_left = min(user_daily_cap - usage["msg_used"], user_5h_cap - w5h_msg)
         if not is_dm and chat_art_cap > 0 and cb["art_used"] >= chat_art_cap:
-            if muse_ok:
-                return self._muse_instead(
-                    why=f"общий дневной лимит картинок GPT Image по чату исчерпан ({cb['art_used']}/{chat_art_cap})",
-                    msgs_left=msgs_left, tier=tier)
             warn = (not silent) and (not bool(usage["warned_art"]))
             if warn:
                 await self.db.mark_user_warned(day, chat_id, user_id, "art")
@@ -574,10 +538,6 @@ class QuotaManager:
                 detail=f"общий дневной лимит картинок по чату исчерпан ({cb['art_used']}/{chat_art_cap})",
             )
         if usage["art_used"] >= user_art_cap:
-            if muse_ok:
-                return self._muse_instead(
-                    why=f"личный дневной лимит картинок GPT Image у этого человека исчерпан ({usage['art_used']}/{user_art_cap})",
-                    msgs_left=msgs_left, tier=tier)
             warn = (not silent) and (not bool(usage["warned_art"]))
             if warn:
                 await self.db.mark_user_warned(day, chat_id, user_id, "art")
@@ -636,7 +596,6 @@ class QuotaManager:
             f"• Сообщения (день): <b>{usage['msg_used']}/{d_cap}</b> (осталось {max(0, d_cap - usage['msg_used'])})\n"
             f"• Сообщения (5ч окно): <b>{w5h_msg}/{w_cap}</b>\n"
             f"• Картинки (день): <b>{usage['art_used']}/{a_cap}</b> (осталось {max(0, a_cap - usage['art_used'])})"
-            f"{MUSE_STATUS_LINE_HTML if self.muse_image_ready else ''}"
             f"{music_line}"
             f"{dyn_line}"
         )
@@ -679,8 +638,6 @@ class QuotaManager:
             if not strict_hard or w_cap != d_cap:
                 lines.append(f"• Сообщения (5ч окно): {w5h_msg}/{w_cap} (осталось {max(0, w_cap - w5h_msg)})")
             lines.append(f"• Картинки/арты (сутки): {usage['art_used']}/{a_cap} (осталось {max(0, a_cap - usage['art_used'])})")
-            if self.muse_image_ready:
-                lines.append(MUSE_STATUS_LINE)
             if allow_music:
                 lines.append(f"• Песни Lyria (сутки, отдельный лимит): {mu_used}/{mu_cap} (осталось {max(0, mu_cap - mu_used)})")
             else:
@@ -809,7 +766,6 @@ class QuotaManager:
             return (
                 f"тариф {tier.upper()}, сообщ {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
                 f"{w_part}. Отдельно арты {usage['art_used']}/{a_cap}"
-                f"{' (дальше рисует Muse Image 2)' if self.muse_image_ready and (usage['art_used'] >= a_cap or ca and int(cb.get('art_used') or 0)>=ca) else ''}"
                 f" (личный остаток GPT Image {max(0, a_cap-usage['art_used'])}){mu_part}{chat_part}"
             )
         except Exception:
