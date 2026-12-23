@@ -30,12 +30,12 @@ def clone(source, target):
         shutil.copyfile(source, target)
 
 
-async def evaluate(settings, root, frozen, spec, case, mode):
+async def evaluate(settings, scratch, frozen, spec, case, mode):
     row = dict(spec, mode=mode, status="unavailable", observed={})
     if not case:
         row["error"] = "Нет разрешённого чата архива"
         return row
-    with tempfile.TemporaryDirectory(dir=root) as directory:
+    with tempfile.TemporaryDirectory(dir=scratch) as directory:
         tmp = Path(directory)
         db = tmp / "case.db"
         clone(frozen, db)
@@ -64,13 +64,18 @@ async def evaluate(settings, root, frozen, spec, case, mode):
     return row
 
 
-async def run(settings, source, root, count, modes, calls):
+async def run(settings, source, root, count, modes, calls, scratch=None):
     from slavik_bot.tools import ToolExecutor
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if source.resolve().is_relative_to(root.resolve()) or any(p.is_symlink() for p in root.iterdir()):
         raise ValueError("Use a separate exam directory without symlinks")
     if root.is_symlink() or root.stat().st_mode & 0o077:
         raise ValueError("Use private output directory (0700)")
+    work = Path(scratch).resolve() if scratch else root
+    if work != root:
+        work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if source.resolve().is_relative_to(work) or work.is_symlink() or work.stat().st_mode & 0o077:
+            raise ValueError("Use private scratch directory (0700) separate from source DB")
     seed = root / "seed.db"
     manifest = root / "scenes.json"
     if not manifest.exists():
@@ -97,7 +102,7 @@ async def run(settings, source, root, count, modes, calls):
         wanted = [m for m in modes if (spec["key"],m) not in done]
         if not wanted:
             continue
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
             frozen = Path(tmp) / "frozen.db"
             if case:
                 clone(seed, frozen)
@@ -108,7 +113,7 @@ async def run(settings, source, root, count, modes, calls):
                 if case:
                     replay_history.set_clock(case["origin_ts"])
                 try:
-                    row = await evaluate(settings, root, frozen, spec, case, mode)
+                    row = await evaluate(settings, work, frozen, spec, case, mode)
                 except Exception as exc:
                     row = dict(spec, mode=mode, status="error", error=f"{type(exc).__name__}: {exc}"[:280])
                 if any(status in (429,503) for _,status in calls):
@@ -130,6 +135,7 @@ if __name__ == "__main__":
     group.add_argument("--all", action="store_true")
     parser.add_argument("--db", type=Path, default=settings.db_path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--scratch-dir", type=Path, default=None, help="Optional fast tmpfs dir for per-case copies")
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
     args = parser.parse_args()
     root = args.out.resolve()
@@ -142,4 +148,4 @@ if __name__ == "__main__":
         openrouter_api_key="", tavily_api_key="", fish_audio_api_key="", google_genai_api_keys=(),
         web_panel_token="", cliproxy_management_password="", db_path=root/"seed.db", cache_dir=root/"cache")
     replay_history.network(safe, calls)
-    sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, args.modes, calls)))
+    sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, args.modes, calls, scratch=args.scratch_dir)))
