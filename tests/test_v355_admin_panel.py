@@ -179,3 +179,51 @@ async def test_v355_admin_panel_endpoints_and_static_assets(tmp_path: Path):
         assert saved_lore is not None and saved_lore["title"] == "Фильтр-кофе утром"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_tailscale_passwordless_auth_with_whois_and_csrf_guard(tmp_path: Path, monkeypatch):
+    from slavik_bot import web_panel as wp
+
+    db = Database(tmp_path / "ts.db")
+    await db.connect()
+    try:
+        llm = SimpleNamespace(chat_complete=AsyncMock(return_value={"content": "{}"}), provider_health=lambda: {})
+        bot = _make_stub_bot(db, llm, tmp_path)
+        settings = Settings(
+            db_path=tmp_path / "ts.db",
+            web_panel_token="tok-ts-355",
+            web_trust_tailscale=True,
+            web_tailscale_allowed_user="yapparov.emir@gmail.com",
+            owner_id=777,
+        )
+        app = create_app(settings, db, llm, bot)
+        monkeypatch.setattr(wp.shutil, "which", lambda name: "/usr/bin/tailscale")
+
+        def _fake_run(cmd, **kw):
+            ip = cmd[-1]
+            login = "yapparov.emir@gmail.com" if ip == "100.114.64.52" else "stranger@example.com"
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"UserProfile": {"LoginName": login}}))
+
+        monkeypatch.setattr(wp.subprocess, "run", _fake_run)
+
+        # 1. Non-Tailscale client IP -> still 401 without token
+        c_local = TestClient(app, client=("127.0.0.1", 50000))
+        assert c_local.get("/api/v2/facets/meta").status_code == 401
+
+        # 2. Wrong Tailscale user -> 401
+        c_other = TestClient(app, client=("100.99.1.2", 50000))
+        assert c_other.get("/api/v2/facets/meta").status_code == 401
+
+        # 3. Verified Embro Tailscale peer -> 200 OK without token!
+        c_ts = TestClient(app, client=("100.114.64.52", 50000))
+        assert c_ts.get("/api/v2/facets/meta").status_code == 200
+
+        # 4. Cross-origin CSRF POST from Tailscale peer -> blocked (403)!
+        r_csrf = c_ts.post(
+            "/api/v2/evolution_proposals/scan",
+            headers={"Origin": "https://evil.example", "Host": "100.85.202.124:8790"},
+        )
+        assert r_csrf.status_code == 403
+    finally:
+        await db.close()

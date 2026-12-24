@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
+import json
 import re
 import secrets
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -228,8 +232,55 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     # Revocable server-side sessions (cookie never stores the raw master WEB_PANEL_TOKEN!) + thread-safe login rate limit
     _active_sessions: dict[str, float] = {}
     _login_failures: dict[str, list[float]] = {}
+    _tailscale_whois_cache: dict[str, tuple[str, float]] = {}
     _auth_lock = threading.Lock()
     SESSION_TTL_SEC = 86400 * 30
+    _TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+    def _tailscale_login_for_ip(ip: str) -> str:
+        """Query local `tailscale whois --json <ip>` (cached 5 min) to verify the peer's Tailnet login."""
+        now = time.time()
+        with _auth_lock:
+            cached = _tailscale_whois_cache.get(ip)
+            if cached and cached[1] > now:
+                return cached[0]
+        ts_bin = shutil.which("tailscale")
+        if not ts_bin:
+            return ""
+        login = ""
+        try:
+            proc = subprocess.run(
+                [ts_bin, "whois", "--json", ip],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                login = str((data.get("UserProfile") or {}).get("LoginName") or "").strip().lower()
+        except Exception:
+            login = ""
+        with _auth_lock:
+            _tailscale_whois_cache[ip] = (login, now + (300.0 if login else 15.0))
+        return login
+
+    def _is_trusted_tailscale_peer(ip: str) -> bool:
+        """True only when `WEB_TRUST_TAILSCALE=1`, direct TCP peer IP is inside Tailscale CGNAT 100.64.0.0/10,
+        and (if `WEB_TAILSCALE_ALLOWED_USER` is set) `tailscale whois` confirms the exact Tailnet account."""
+        if not getattr(settings, "web_trust_tailscale", False):
+            return False
+        try:
+            addr = ipaddress.ip_address((ip or "").strip())
+        except ValueError:
+            return False
+        if addr.version != 4 or addr not in _TAILSCALE_NET:
+            return False
+        allowed_user = str(getattr(settings, "web_tailscale_allowed_user", "") or "").strip().lower()
+        if not allowed_user:
+            return True
+        peer_login = _tailscale_login_for_ip(str(addr))
+        return bool(peer_login and _const_eq(peer_login, allowed_user))
 
     def _const_eq(a: str, b: str) -> bool:
         return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
@@ -276,13 +327,16 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     def require_auth(request: Request) -> None:
         expected = settings.web_panel_token
-        if not expected:
+        trust_ts = bool(getattr(settings, "web_trust_tailscale", False))
+        if not expected and not trust_ts:
             # Fail closed: an empty WEB_PANEL_TOKEN used to leave the whole admin API open
             raise HTTPException(status_code=401, detail="WEB_PANEL_TOKEN не настроен — панель заблокирована")
         auth_h = request.headers.get("authorization", "")
         bearer = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
         cookie = request.cookies.get("slavik_token", "")
         if bearer:
+            if not expected:
+                raise HTTPException(status_code=401, detail="Unauthorized")
             ip = _client_ip(request)
             _check_auth_rate(ip)
             if _const_eq(bearer, expected):
@@ -291,6 +345,9 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             _record_auth_fail(ip)
             raise HTTPException(status_code=401, detail="Unauthorized")
         if cookie and _is_valid_session(cookie):
+            verify_same_origin(request)
+            return
+        if trust_ts and _is_trusted_tailscale_peer(_client_ip(request)):
             verify_same_origin(request)
             return
         raise HTTPException(status_code=401, detail="Unauthorized")

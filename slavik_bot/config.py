@@ -64,6 +64,8 @@ class Settings:
     web_host: str = os.getenv("WEB_HOST", "100.85.202.124")
     web_port: int = int(os.getenv("WEB_PORT", "8790"))
     web_panel_token: str = os.getenv("WEB_PANEL_TOKEN", "")
+    web_trust_tailscale: bool = os.getenv("WEB_TRUST_TAILSCALE", "0").strip().lower() in ("1", "true", "yes")
+    web_tailscale_allowed_user: str = os.getenv("WEB_TAILSCALE_ALLOWED_USER", "").strip().lower()
 
     db_path: Path = BASE_DIR / "data" / "slavik.db"
     cache_dir: Path = BASE_DIR / "data" / "cache"
