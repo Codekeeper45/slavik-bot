@@ -100,6 +100,40 @@ class ToolDispatchMixin:
                         set_call_ok(False)
                         return "Совет Muse не получен."
                     return wrap_untrusted("Идея Muse, факты не проверены", idea)
+                if args.get("mode") == "creative":
+                    from ..style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, generate_creative_advice
+                    cr_mdl = (
+                        str(await c.db.get_setting("creative_consult_model", DEFAULT_CREATIVE_ADVISOR_MODEL) or "").strip()
+                        or DEFAULT_CREATIVE_ADVISOR_MODEL
+                    )
+                    cr_fb = (
+                        str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
+                        or str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
+                        or DEFAULT_STYLE_COACH_MODEL
+                    )
+                    recent_cr = await c.db.get_recent_messages(
+                        c.chat_id, limit=10, thread_id=(int(c.thread_id) if c.thread_id else None)
+                    )
+                    res_cr = await generate_creative_advice(
+                        c.llm,
+                        chat_id=c.chat_id,
+                        chat_title=str(c.chat.get("title") or c.chat_id),
+                        goal=goal_sc,
+                        facts=facts_sc,
+                        draft=draft_sc,
+                        recent_msgs=recent_cr,
+                        model=cr_mdl,
+                        fallback_model=cr_fb,
+                        allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
+                        owner_id=int(c.settings.owner_id or 0),
+                    )
+                    if not res_cr.get("ok") or not res_cr.get("idea"):
+                        set_call_ok(False)
+                        return f"Творческий совет не получен ({res_cr.get('error') or 'unavailable'})."
+                    return wrap_untrusted(
+                        f"Творческий совет ({res_cr.get('model') or cr_mdl}), факты не проверены",
+                        str(res_cr["idea"]),
+                    )
                 mdl_sc = (
                     str(c.chat.get("style_coach_model_override") or "").strip()
                     or str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()

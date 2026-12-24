@@ -944,11 +944,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "КОГДА: GLM style — подача, theory — гипотезы и контрпримеры. muse — творческая идея, образ, подтекст. Дай goal и facts.",
+            "description": "КОГДА: style (GLM подача), theory (гипотезы/контрпримеры), creative (Gemini 4 Helium — боковой ход, абсурд, байка, угадайка), muse (образ Muse). Дай goal и facts.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["style", "theory", "muse"]},
+                    "mode": {"type": "string", "enum": ["style", "theory", "creative", "muse"]},
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
                     "goal": {"type": "string"},

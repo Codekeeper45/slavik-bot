@@ -4821,11 +4821,32 @@ class SlavikUserbot:
             _sc_started_t0 = 0.0
             _pre_marks.append(("reply_visual_series", time.monotonic()))
             _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+            _sc_chat_override = str(chat.get("style_coach_model_override") or "").strip()
             _sc_mdl = (
-                str(chat.get("style_coach_model_override") or "").strip()
+                _sc_chat_override
                 or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
                 or DEFAULT_STYLE_COACH_MODEL
             )
+            if _sc_enabled and not _sc_chat_override:
+                from .style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, pick_style_coach_model
+                _sc_h_ratio_s = str(await self.db.get_setting("style_coach_helium_ratio", "0") or "0").strip()
+                _sc_h_mdl = (
+                    str(await self.db.get_setting("style_coach_helium_model", DEFAULT_CREATIVE_ADVISOR_MODEL) or "").strip()
+                    or DEFAULT_CREATIVE_ADVISOR_MODEL
+                )
+                try:
+                    _sc_h_ratio = float(_sc_h_ratio_s)
+                except ValueError:
+                    _sc_h_ratio = 0.0
+                _sc_mdl = pick_style_coach_model(
+                    _sc_mdl,
+                    self.llm,
+                    helium_model=_sc_h_mdl,
+                    helium_ratio=_sc_h_ratio,
+                    has_chat_override=bool(_sc_chat_override),
+                    allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                    is_shadow=str(trigger_reason or "").startswith("shadow_bench:"),
+                )
             _sc_int = (
                 str(chat.get("style_coach_intensity_override") or "").strip()
                 or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
