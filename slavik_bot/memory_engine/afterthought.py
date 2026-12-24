@@ -50,8 +50,8 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
 7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы/волнующие истории конкретного человека (`user_id > 0`).
 8. В `visual_memories` сохраняй картинку/арт/стикер ТОЛЬКО если он реально зацепил Славика или стал локальной шуткой с человеком (НЕ технические скриншоты командной строки!).
 9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
-Для used_in_reply ищи конкретную деталь показанного воспоминания в доставленной реплике. Одной общей темы, имени или повтора вопроса мало. Если связи нет, верни [].
-10. В `self_reflections` — максимум 1 живая запись о самом Славике (`category`: `taste|view|pet_peeve|habit`, `topic`, `statement`, `msg_id`), ТОЛЬКО если в этом разговоре у Славика реально оформился вкус, личная позиция, привязанность или то, что его зацепило (НЕ бытовые мелочи вроде часового пояса или «подтвердил, что помнит»!). Иначе `[]`.
+10. В `used_in_reply` (если во входном эпизоде есть строки `Показано для #reply_id M-memory_id`) укажи те показанные воспоминания, чья конкретная деталь реально использована в доставленной реплике Славика: `reply_id` и `memory_id` — целые числа, `quote` — дословный фрагмент из доставленной реплики длиной от 6 символов с этой деталью. Одной общей темы, имени или повтора вопроса мало; если совпадений нет, верни `[]`.
+11. В `self_reflections` — максимум 1 живая запись о самом Славике (`category`: `taste|view|pet_peeve|habit`, `topic`, `statement`, `msg_id`), ТОЛЬКО если в этом разговоре у Славика реально оформился вкус, личная позиция, привязанность или то, что его зацепило (НЕ бытовые мелочи вроде часового пояса или «подтвердил, что помнит»!). Иначе `[]`.
 
 Верни СТРОГО валидный JSON:
 {
@@ -361,7 +361,7 @@ async def run_chat_afterthought(
     # Fetch matching turn_traces
     traces_by_tid: dict[str, dict[str, Any]] = {}
     traces_by_sent_mid: dict[int, dict[str, Any]] = {}
-    recent_traces = await db.list_turn_traces(limit=35, chat_id=cid) if hasattr(db, "list_turn_traces") else []
+    recent_traces = await db.list_turn_traces(limit=60, chat_id=cid) if hasattr(db, "list_turn_traces") else []
     for tr in recent_traces:
         ttid = str(tr.get("turn_id") or "").strip()
         sent_l = [int(x) for x in (tr.get("sent_msg_ids") or ()) if str(x).isdigit()]
@@ -457,7 +457,7 @@ async def run_chat_afterthought(
             lines_g.append(
                 f"Запрос (#{t_mid}, uid={t_uid}): «{str(tr.get('trigger_text') or '')[:180]}»"
             )
-            if bm and bm.get("is_bot") and bm.get("text") and bmid in (tr.get("sent_msg_ids") or ()):
+            if bm and bm.get("is_bot") and bm.get("text") and (not tr.get("sent_msg_ids") or bmid in (tr.get("sent_msg_ids") or ())):
                 refs = (tr.get("recall") or {}).get("shown_refs") or []
                 ids = [int(r[2:]) for r in refs if re.fullmatch(r"[MPOSL]-\d+", r)]
                 if ids and tr.get("turn_id"):
@@ -466,9 +466,10 @@ async def run_chat_afterthought(
                         f"SELECT id, statement FROM memory_items WHERE (scope_chat_id=? OR scope_chat_id=0) AND id IN ({marks}) "
                         "AND status IN ('active','cooling') AND superseded_by_id IS NULL", (cid, *ids))
                     reply = bm["text"][:500]
+                    fallback_reply = str(tr.get("final_text") or "")[:500]
                     lines_g.append(f"Доставлено #{bmid}: {reply}")
                     for iid, statement in await rows.fetchall():
-                        evidence[bmid, iid] = (tr["turn_id"], reply)
+                        evidence[bmid, iid] = (tr["turn_id"], reply, fallback_reply)
                         lines_g.append(f"Показано для #{bmid} M-{iid}: {statement[:120]}")
             if tr.get("final_text"):
                 lines_g.append(f"Ответ Славика: «{str(tr['final_text'])[:240]}»")
@@ -576,6 +577,8 @@ async def run_chat_afterthought(
     )
 
     applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0}
+    raw_uir = parsed.get("used_in_reply")
+    applied["used_in_reply_raw"] = len(raw_uir) if isinstance(raw_uir, list) else 0
     applied["used_in_reply"] = await _credit_replies(memory_engine, parsed, evidence)
     for ep in verified["episodes"]:
         try:
@@ -750,18 +753,34 @@ async def run_chat_afterthought(
         "applied": applied,
     }
 
+def _parse_ref_int(v: Any) -> int:
+    """Extract numeric ID from plain ints or prefixed tags like 'M-15195', '#43895', 'P-42'."""
+    if isinstance(v, bool):
+        return 0
+    if isinstance(v, int):
+        return v
+    m = re.search(r"\d+", str(v or ""))
+    return int(m.group(0)) if m else 0
+
+
 async def _credit_replies(engine, parsed, evidence):
     def _norm(s: str) -> str:
-        return " ".join(str(s or "").casefold().replace("ё", "е").split())
+        cleaned = re.sub(r"[^\w\s]", " ", str(s or "").casefold().replace("ё", "е"))
+        return " ".join(cleaned.split())
     credited = 0
     if not isinstance(parsed.get("used_in_reply"), list):
         return 0
     for use in parsed.get("used_in_reply") or ():
         if not isinstance(use, dict):
             continue
-        key = _to_int(use.get("reply_id")), _to_int(use.get("memory_id"))
+        key = _parse_ref_int(use.get("reply_id")), _parse_ref_int(use.get("memory_id"))
         quote = _norm(use.get("quote") or "")
-        if key in evidence and len(quote) >= 6 and quote in _norm(evidence[key][1]):
+        if key not in evidence or len(quote) < 6:
+            continue
+        ev = evidence[key]
+        turn_id = ev[0]
+        reply_texts = [ev[1]] + ([ev[2]] if len(ev) > 2 and ev[2] else [])
+        if any(quote in _norm(rt) for rt in reply_texts):
             credited += int(await engine.record_verified_use(
-                turn_id=evidence[key][0], item_version_id=key[1], use_kind="used_in_reply"))
+                turn_id=turn_id, item_version_id=key[1], use_kind="used_in_reply"))
     return credited

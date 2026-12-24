@@ -2517,6 +2517,82 @@ class MemoryEngine:
         res_map, _, _ = await self._load_eligible_bundle(chat_id, peer_chat_ids=peer_chat_ids)
         return dict(res_map)
 
+    async def _supplement_vec_semantic(
+        self,
+        cid: int,
+        query: str,
+        eligible_map: dict[int, dict[str, Any]],
+        already_rendered_ids: set[int],
+        *,
+        limit: int = 4,
+        min_sim: float = 0.38,
+        timeout_sec: float = 1.2,
+    ) -> list[tuple[int, float, dict[str, Any]]]:
+        """Fast fail-open cosine recall over local-chat memory_item vectors (768d float16)."""
+        vec_mem = getattr(self, "vec_mem", None)
+        if vec_mem is None or not hasattr(vec_mem, "_get_query_vector"):
+            return []
+        q_clean = (query or "").strip()
+        if len(q_clean) < 4:
+            return []
+        # Skip live network embedding when OpenCode Go is in cooldown unless already cached.
+        llm_ref = getattr(vec_mem, "llm", None)
+        if llm_ref is not None and hasattr(llm_ref, "is_opencode_go_cooled") and llm_ref.is_opencode_go_cooled():
+            norm_q = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", q_clean.lower().replace("ё", "е"))).strip()[:240]
+            if norm_q not in getattr(vec_mem, "_query_embed_cache", {}):
+                return []
+        try:
+            import numpy as np
+            from ..vector_memory import EMBED_DIM
+            q_vec = await asyncio.wait_for(vec_mem._get_query_vector(q_clean), timeout=timeout_sec)
+            if q_vec is None:
+                return []
+            cur = await self.ro_conn.execute(
+                "SELECT ref_id, vec FROM vec_index WHERE chat_id=? AND kind='memory_item' AND dim=? AND vec IS NOT NULL",
+                (cid, EMBED_DIM),
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return []
+            cand_ids: list[int] = []
+            bufs: list[bytes] = []
+            want_bytes = 2 * EMBED_DIM
+            for r in rows:
+                iid = int(r[0])
+                blob = r[1]
+                if iid in already_rendered_ids or not blob or len(blob) != want_bytes:
+                    continue
+                item = eligible_map.get(iid)
+                if not item or int(item.get("scope_chat_id") or 0) != cid:
+                    continue
+                if item.get("family") not in ("atomic", "experience", "culture", "situation"):
+                    continue
+                cand_ids.append(iid)
+                bufs.append(blob)
+            if not cand_ids:
+                return []
+            mat = np.frombuffer(b"".join(bufs), dtype=np.float16).reshape(len(cand_ids), EMBED_DIM).astype(np.float32)
+            norms = np.linalg.norm(mat, axis=1)
+            valid = np.isfinite(norms) & (norms > 1e-8)
+            if not np.any(valid):
+                return []
+            sims = np.full(len(cand_ids), -1.0, dtype=np.float32)
+            sims[valid] = (mat[valid] @ q_vec) / norms[valid]
+            order = np.argsort(sims)[::-1]
+            out: list[tuple[int, float, dict[str, Any]]] = []
+            for idx in order:
+                s = float(sims[idx])
+                if not np.isfinite(s) or s < min_sim:
+                    break
+                iid = cand_ids[int(idx)]
+                out.append((iid, s, eligible_map[iid]))
+                if len(out) >= limit:
+                    break
+            return out
+        except Exception as exc:
+            log.debug("vec_semantic recall skipped: %s", exc)
+            return []
+
     async def recall_system1(
         self,
         *,
@@ -3203,6 +3279,21 @@ class MemoryEngine:
             if g_lines:
                 dyn_sections.append("### АССОЦИАТИВНЫЕ СВЯЗИ (memory_open для деталей)\n" + "\n".join(g_lines))
 
+        vec_semantic_ids: list[int] = []
+        if mode != "lite" and not timed_out and not getattr(self, "_disable_vec_semantic", False):
+            sem_hits = await self._supplement_vec_semantic(
+                cid, query, eligible_map, already_rendered_ids, limit=4, min_sim=0.38, timeout_sec=1.2
+            )
+            if sem_hits:
+                s_lines = []
+                for sid_m, sim_v, item_m in sem_hits:
+                    s_lines.append(f"• [M-{sid_m}] {str(item_m.get('statement') or '')[:180]}")
+                    shown_refs.append(f"M-{sid_m}")
+                    already_rendered_ids.add(sid_m)
+                    vec_semantic_ids.append(sid_m)
+                if s_lines:
+                    dyn_sections.append("### СЕМАНТИЧЕСКАЯ ПАМЯТЬ (по смыслу)\n" + "\n".join(s_lines))
+
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         rendered_dyn = "\n\n".join(dyn_sections)
         if not dry_run:
@@ -3221,6 +3312,7 @@ class MemoryEngine:
                     "alpha": alpha,
                     "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                     "dense_enabled": use_dense,
+                    "vec_semantic_added": len(vec_semantic_ids),
                     "eligible_count": len(eligible_ids),
                     "lex_candidates": len(lex_hits),
                     "dense_candidates": len(dense_hits),
@@ -3283,6 +3375,7 @@ class MemoryEngine:
                 "alpha": alpha,
                 "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                 "dense_enabled": use_dense,
+                "vec_semantic_ids": vec_semantic_ids,
                 "federated_peers": fed_peers,
             },
         )
