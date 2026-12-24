@@ -107,13 +107,23 @@ def _split_burst_outside_code(raw: str) -> list[str]:
     return parts or [raw]
 
 
-def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) -> list[str]:
+_STRUCTURED_PARA_RE = re.compile(r"^(?:\d+[.)]\s|[-•*—–]\s|\||#{1,6}\s|\[expand\])", re.I)
+
+
+def split_into_burst(
+    text: str,
+    burst_enabled: bool = True,
+    max_burst: int = 3,
+    *,
+    is_dm: bool = False,
+) -> list[str]:
     """Split a Slavik response into 1..max_burst natural short Telegram messages."""
     raw = (text or "").strip()
     if not raw:
         return []
+    raw_len_cap = 1100 if is_dm else 900
     # Never split if it contains fenced code blocks or long structured reports
-    if not burst_enabled or "```" in raw or len(raw) > 900:
+    if not burst_enabled or "```" in raw or len(raw) > raw_len_cap:
         # Clean stray burst separators (||) outside fenced and inline code spans
         segs = re.split(r"(```.*?```|`[^`\n]+`)", raw, flags=re.S)
         raw = "".join(
@@ -126,7 +136,9 @@ def split_into_burst(text: str, burst_enabled: bool = True, max_burst: int = 3) 
         parts = _split_burst_outside_code(raw)
     else:
         paras = [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
-        if 2 <= len(paras) <= max_burst and all(len(p) <= 180 for p in paras):
+        para_cap = 340 if is_dm else 180
+        structured_list = is_dm and any(_STRUCTURED_PARA_RE.match(p) for p in paras)
+        if 2 <= len(paras) <= max_burst and all(len(p) <= para_cap for p in paras) and not structured_list:
             parts = paras
         else:
             parts = [raw]
@@ -959,11 +971,12 @@ class AntiBanSender:
         return_receipts: bool = False,
         valid_msg_ids: Optional[set[int]] = None,
         already_typed_ms: int = 0,
+        is_dm: bool = False,
     ) -> list:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
         else:
-            parts = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst)
+            parts = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst, is_dm=is_dm)
         if not parts:
             return []
         sent_ids: list[int] = []

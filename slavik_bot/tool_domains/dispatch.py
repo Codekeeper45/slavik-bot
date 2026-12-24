@@ -167,6 +167,10 @@ class ToolDispatchMixin:
                     + (f"Черновик Славика:\n{draft_sc[:800]}\n" if draft_sc else "")
                     + (f"Вопрос / неясность / цель:\n{goal_sc[:450]}\n" if goal_sc else "")
                 )
+                _sc_is_dm = bool(
+                    getattr(c, "is_dm", False)
+                    or str((c.chat or {}).get("chat_type") or "").strip().lower() in ("dm", "private")
+                )
                 res_sc = await generate_style_coach_hint(
                     c.llm,
                     chat_id=c.chat_id,
@@ -181,6 +185,7 @@ class ToolDispatchMixin:
                     allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
                     allow_reactions=bool(c.chat.get("allow_reactions", 1)),
                     is_owner=bool(c.is_owner_verified),
+                    is_dm=_sc_is_dm,
                     owner_id=int(c.settings.owner_id or 0),
                     timeout=22.0,
                     consult_request=req_sc, extra_context=card,
@@ -203,6 +208,7 @@ class ToolDispatchMixin:
                             allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
                             allow_reactions=bool(c.chat.get("allow_reactions", 1)),
                             is_owner=bool(c.is_owner_verified),
+                            is_dm=_sc_is_dm,
                             owner_id=int(c.settings.owner_id or 0),
                             timeout=12.0,
                             consult_request=req_sc, extra_context=card,

@@ -5245,6 +5245,7 @@ class SlavikUserbot:
                             allow_nsfw=bool(chat.get("allow_nsfw", 0)),
                             allow_reactions=bool(chat.get("allow_reactions", 1)),
                             is_owner=eff_is_owner,
+                            is_dm=is_dm,
                             owner_id=int(self.settings.owner_id or 0),
                             reply_to_msg_id=int(reply_to_id or 0),
                             reply_preview=reply_block or "",
@@ -5437,7 +5438,7 @@ class SlavikUserbot:
                     _sc_generated = True
                     _sc_hint_txt = str(style_coach_res["hint"])
                     _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                    style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
+                    style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int, is_dm=is_dm)
                     if getattr(self, "_historical_shadow", False) and getattr(self, "_shadow_compact", False):
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
@@ -5905,6 +5906,7 @@ class SlavikUserbot:
                                                if s.get("out") and s.get("tool") not in ("chat_update", "delivery_target")],
                                 gpt_draft=draft_text, affect_card=affect.coach, model=_sc_mdl, intensity=_sc_int, custom_prompt=_sc_prm,
                                 allow_nsfw=bool(chat.get("allow_nsfw", 0)), is_owner=eff_is_owner,
+                                is_dm=is_dm,
                                 owner_id=int(self.settings.owner_id or 0), timeout=9.0,
                             )
                             if _pt["decision"] == "rewrite":
@@ -6717,6 +6719,7 @@ class SlavikUserbot:
                     return_receipts=True,
                     valid_msg_ids=(valid_link_ids if cand_link_ids else None),
                     already_typed_ms=_already_typed_ms,
+                    is_dm=is_dm,
                 )
             except TypeError:
                 # Backwards-compat for unit-test monkeypatches of send_burst without already_typed_ms
@@ -6823,7 +6826,7 @@ class SlavikUserbot:
                             burst_enabled=bool(persona.get("burst_enabled", 1)),
                             max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
                             thread_id=delivery_thread, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
-                            return_receipts=True,
+                            return_receipts=True, is_dm=is_dm,
                         ):
                             sent_receipts.append(rc)
                             await self._save_bot_message(

@@ -609,11 +609,13 @@ class ShadowAntiBanSender(AntiBanSender):
         auto_collapse: bool = False,
         allow_tg_links: bool = True,
         thread_id: int = 0,
+        msg_thread_map: Optional[dict[int, int]] = None,
         return_receipts: bool = False,
         valid_msg_ids: Optional[set[int]] = None,
         already_typed_ms: int = 0,
+        is_dm: bool = False,
     ) -> list:
-        chunks = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst)
+        chunks = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst, is_dm=is_dm)
         sent_ids: list[int] = []
         receipts: list[dict[str, Any]] = []
         for idx, ch in enumerate(chunks):

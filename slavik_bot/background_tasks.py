@@ -406,6 +406,7 @@ async def slavik_finalize_work_reply(
                     or DEFAULT_STYLE_COACH_INTENSITY
                 )
                 sc_prm = str(await db.get_setting("style_coach_prompt", "") or "").strip()
+                _bg_is_dm = str(eff_chat.get("chat_type") or "").strip().lower() in ("dm", "private") or int(chat_id) > 0
                 sc_res = await generate_style_coach_hint(
                     bot.llm,
                     chat_id=int(chat_id),
@@ -419,12 +420,13 @@ async def slavik_finalize_work_reply(
                     allow_nsfw=bool(eff_chat.get("allow_nsfw", 0)),
                     allow_reactions=bool(eff_chat.get("allow_reactions", 1)),
                     is_owner=bool(is_owner or (owner_id and int(sender_id or 0) == owner_id)),
+                    is_dm=_bg_is_dm,
                     owner_id=owner_id,
                     reply_preview=(raw or str(ws_files[:3]))[:500],
                     timeout=9.0,
                 )
                 if sc_res.get("ok") and sc_res.get("hint"):
-                    sc_tail = format_style_coach_tail_block(sc_res["hint"], intensity=sc_int)
+                    sc_tail = format_style_coach_tail_block(sc_res["hint"], intensity=sc_int, is_dm=_bg_is_dm)
         except Exception as sc_e:
             log.debug("finalize_work StyleCoach skipped: %s", sc_e)
 
