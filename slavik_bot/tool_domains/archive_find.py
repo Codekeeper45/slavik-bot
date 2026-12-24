@@ -402,6 +402,25 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
             "shown": f"{offset + 1}-{offset + len(shown)} из {len(hits)}" if hits else "0",
             "rows": out_rows,
         }
+        # Resilient title-mismatch fallback: if `video` filter matched no episodes or yielded 0 hits,
+        # probe the full archive for the same query/speaker so an approximate episode title never dead-ends.
+        if video and not hits and offset == 0:
+            fb = find(
+                arch, query, qvec=None, speaker=speaker, video="",
+                date_from=date_from, date_to=date_to, exact_only=exact_only,
+                offset=0, show=min(show, 12), link_fn=link_fn, clock_fn=clock_fn, date_fn=date_fn,
+            )
+            if isinstance(fb, dict) and fb.get("total_lines", 0) > 0:
+                res["video_filter_note"] = (
+                    f"В выпуске с фильтром «{video}» совпадений нет (выпусков по фильтру: {len(allowed)}; "
+                    f"возможно, название другое). Ниже совпадения по всему архиву ({fb['total_lines']} строк):"
+                )
+                res["fallback_other_videos"] = {
+                    "total_lines": fb["total_lines"],
+                    "videos": fb.get("videos", 0),
+                    "by_speaker": fb.get("by_speaker", [])[:6],
+                    "rows": fb.get("rows", [])[:12],
+                }
         if offset + len(shown) < len(hits):
             res["next_offset"] = offset + len(shown)
             res["next"] = f"следующие строки: offset={offset + len(shown)}"

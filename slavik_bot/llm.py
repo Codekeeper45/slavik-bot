@@ -621,6 +621,9 @@ class LLMClient:
         elif key.endswith(":free") and status_code in (502, 503, 504):
             dur = 300.0
             reason = "free_5xx"
+        elif status_code == 402:
+            dur = 3600.0
+            reason = "insufficient_credits_402"
         elif status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low):
             dur = 600.0
             reason = "model_not_found"
@@ -1686,7 +1689,7 @@ class LLMClient:
                             err_code = int(err_obj.get("code") or 0)
                         except (TypeError, ValueError):
                             err_code = 0
-                    if err_code in (404, 429, 502, 503, 504):
+                    if err_code in (402, 404, 429, 502, 503, 504):
                         self._mark_model_cooldown(mdl_spec, err_code, str(err_obj)[:400])
                     log.warning("Model %s returned error payload: %s", mdl_spec, str(data)[:160])
                     if idx + 1 < len(candidates):

@@ -20,6 +20,15 @@ from slavik_bot.shadow_bench.perception import MODES, freeze, materialize, repor
 from slavik_bot.shadow_bench.runner import run_single_shadow_case
 
 
+PRESETS = {
+    "golden15": [
+        "01-13", "02-01", "03-01", "03-15", "04-01",
+        "04-05", "05-04", "05-08", "06-08", "07-02",
+        "07-13", "08-08", "09-07", "09-09", "10-04",
+    ],
+}
+
+
 def clone(source, target):
     # Copy-on-write when supported. The target must always be an independent file.
     try:
@@ -127,7 +136,9 @@ async def run(settings, source, root, count, modes, calls, scratch=None, keys=No
                     row = await evaluate(settings, work, frozen, spec, case, mode)
                 except Exception as exc:
                     row = dict(spec, mode=mode, status="error", error=f"{type(exc).__name__}: {exc}"[:280])
-                if any(status in (429,503) for _,status in calls):
+                if any(status == 429 for _, status in calls) or (
+                    any(status == 503 for _, status in calls) and row["status"] == "error"
+                ):
                     report(root, rows)
                     print("Route limited. Resume with the same command after cooldown.")
                     return 75
@@ -144,13 +155,16 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--sample", type=int, choices=range(1,121), metavar="N")
     group.add_argument("--all", action="store_true")
+    group.add_argument("--preset", choices=sorted(PRESETS.keys()), help="Fast regression preset (e.g. golden15)")
     parser.add_argument("--db", type=Path, default=settings.db_path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--scratch-dir", type=Path, default=None, help="Optional fast tmpfs dir for per-case copies")
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=None)
     parser.add_argument("--keys", nargs="+", default=None, help="Run only these scene keys (e.g. 06-08 09-07)")
     parser.add_argument("--style-model", default="", help="Override style_coach_model on frozen case DB")
     args = parser.parse_args()
+    eff_keys = list(args.keys) if args.keys else (list(PRESETS[args.preset]) if args.preset else None)
+    eff_modes = list(args.modes) if args.modes else (["full"] if args.preset else list(MODES))
     root = args.out.resolve()
     if args.db.resolve().is_relative_to(root):
         parser.error("Keep --out separate from source DB")
@@ -161,5 +175,5 @@ if __name__ == "__main__":
         openrouter_api_key="", tavily_api_key="", fish_audio_api_key="", google_genai_api_keys=(),
         web_panel_token="", cliproxy_management_password="", db_path=root/"seed.db", cache_dir=root/"cache")
     replay_history.network(safe, calls)
-    sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, args.modes, calls,
-                             scratch=args.scratch_dir, keys=args.keys, style_model=args.style_model)))
+    sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, eff_modes, calls,
+                             scratch=args.scratch_dir, keys=eff_keys, style_model=args.style_model)))

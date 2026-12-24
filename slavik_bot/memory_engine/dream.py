@@ -33,6 +33,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
 В `self_notes` записывай ТОЛЬКО те новые/пересмотренные мнения или вкусы, которые САМ Славик (строки «Славик (ты)») чётко сформулировал за день.
 Если сегодня были НАХОДКИ ИЗ ПОИСКА/ВЕБА/ВИДЕО (`[F-id]`), можешь (строго по делу, не мусор!) перенести 1–3 реально ценных факта/лора/вклада участника в `discoveries` (с ссылкой `finding_id`) и/или зафиксировать в `self_evolution` (макс. 2, иначе `[]`), как этот опыт реально сдвинул взгляд/привычку/вкус/зацепку (`pet_peeve`) или оставил личную зарубку интереса (`curiosity`) Славика.
 Если за день в чате всплыли НОВЫЕ устойчивые доменные знания (ассортимент/цены/методы, локальный жаргон/сокращения, ключевые боты, темы или негласные нормы именно этого чата), сохрани 0–2 записи в `domain_lore` с опорой на реальные `#id` (пустой массив `[]`, если ничего нового по теме чата не появилось!).
+Если в чате тянется живой многодневный сюжет/арка (общий проект, турнир, сериал, эпопея с сервисом/банами, локальный челлендж), зафиксируй 0–3 записи в `storylines` (`state`: `active` или `resolved`, когда сюжет закрылся) с опорой на `#id` (пустой массив `[]`, если ярких арок нет).
 
 Верни СТРОГО JSON:
 {
@@ -42,6 +43,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
  "experiential_shifts": [{"kind": "opinion_shift|closed_question|resolved_misunderstanding|shared_interest", "topic": "тема", "before": "как было раньше (если применимо)", "after": "как стало теперь", "user_id": 0, "src": [id]}],
  "discoveries": [{"topic": "короткая тема", "statement": "что ценного Славик сам раскопал в поиске/истории", "finding_id": 12, "src_msg_id": 0}],
  "domain_lore": [{"topic": "термин/продукт/тема чата", "aliases": "синоним1, синоним2, аббревиатура", "content": "чёткое инсайдерское знание для этого чата (1-2 фразы)", "src": [id]}],
+ "storylines": [{"topic": "короткое название активной арки чата", "summary": "1 живая фраза: что сейчас происходит по этому сюжету", "state": "active|resolved", "src": [id]}],
  "self_evolution": [{"category": "view|habit|community_note|lesson|taste|pet_peeve|curiosity", "topic": "тема", "statement": "реальный сдвиг взгляда/вкуса/зацепки/интереса Славика (1 фраза)", "src": [id], "finding_id": 0}],
  "cleanup": {
    "resolved_loops": [{"item_id": 1, "state": "open|in_progress|uncertain|resolved|cancelled|superseded", "how": "что изменилось, по чьим словам. При сомнении uncertain. Шутка, цитата и план не подтверждают исполнение", "src": [id]}],
@@ -117,6 +119,7 @@ def verify_dream_output(
         "experiential_shifts": [],
         "discoveries": [],
         "domain_lore": [],
+        "storylines": [],
         "self_evolution": [],
         "cleanup": {"resolved_loops": [], "duplicates": [], "cool_down": []},
         "self_notes": [],
@@ -361,6 +364,25 @@ def verify_dream_output(
         else:
             dropped += 1
 
+    for st in (data.get("storylines") or [])[:3]:
+        if not isinstance(st, dict):
+            dropped += 1
+            continue
+        topic_st = str(st.get("topic") or "").strip()[:80]
+        sum_st = str(st.get("summary") or "").strip()[:240]
+        state_st = str(st.get("state") or "active").strip().lower()
+        vs_st = _valid_src(st.get("src"))
+        if len(topic_st) >= 3 and len(sum_st) >= 10 and state_st in ("active", "resolved") and vs_st:
+            out["storylines"].append({
+                "topic": topic_st,
+                "summary": sum_st,
+                "state": state_st,
+                "src": vs_st,
+            })
+            kept += 1
+        else:
+            dropped += 1
+
     return out, {"kept": kept, "dropped": dropped}
 
 
@@ -416,6 +438,10 @@ def _render_dream_summary_md(verified: dict[str, Any], *, chat_title: str, dream
         for ev in verified["self_evolution"]:
             ref_e = f"F-{ev['finding_id']}" if ev.get("finding_id") else ", ".join(f"#{i}" for i in ev.get("src") or ())
             lines.append(f"- [{ev['category']}] **{ev['topic']}**: {ev['statement']} ({ref_e})")
+    if verified.get("storylines"):
+        lines.append("\n## Активные арки чата")
+        for st in verified["storylines"]:
+            lines.append(f"- [{st['state']}] **{st['topic']}**: {st['summary']} ({', '.join(f'#{i}' for i in st['src'])})")
     sd = verified.get("self_day") or {}
     if sd:
         lines.append("\n## День глазами Славика")
@@ -603,11 +629,13 @@ async def run_chat_dream(
         "experiential_shifts": 0,
         "discoveries": 0,
         "domain_lore": 0,
+        "storylines": 0,
         "self_evolution": 0,
         "no_shift_today": not bool(verified.get("experiential_shifts") or verified.get("self_evolution")),
         "resolved_loops": 0,
         "dedup_archived": 0,
         "cooled_down": 0,
+        "stale_zero_use_cooled": 0,
         "self_notes": 0,
         "self_day_saved": 0,
     }
@@ -786,6 +814,50 @@ async def run_chat_dream(
         except Exception as e:
             log.debug("Dream domain_lore save skipped: %s", e)
 
+    # 2f. Active multi-day chat storylines -> L2 situation items (rendered into KV-cached world snapshot)
+    for st in verified.get("storylines") or ():
+        try:
+            slug_st = re.sub(r"[^a-zа-я0-9]+", "_", str(st["topic"]).lower().replace("ё", "е")).strip("_")[:48]
+            if not slug_st:
+                continue
+            slot_st = f"storyline:{slug_st}"
+            if st["state"] == "resolved":
+                cur_ex = await memory_engine.ro_conn.execute(
+                    """SELECT id FROM memory_items
+                       WHERE scope_chat_id = ? AND family = 'situation' AND slot_key = ?
+                         AND status = 'active' AND superseded_by_id IS NULL""",
+                    (cid, slot_st),
+                )
+                for rx in await cur_ex.fetchall():
+                    r_cd_st = await memory_engine.cool_down_item(
+                        chat_id=cid, item_id=int(rx["id"]), reason=f"storyline_resolved #{st['src'][0]}"
+                    )
+                    if r_cd_st.get("ok"):
+                        applied["storylines"] += 1
+                        mutated_items = True
+            else:
+                r_st = await memory_engine.upsert_memory_item(
+                    chat_id=cid,
+                    family="situation",
+                    kind="storyline",
+                    subject_user_id=0,
+                    title=str(st["topic"])[:80],
+                    slot_key=slot_st,
+                    statement=f"{st['topic']}: {st['summary']}"[:260],
+                    provenance="inferred",
+                    authority_tier=int(AuthorityTier.PEER_ASSERTION),
+                    salience=7,
+                    source_msg_id=int(st["src"][0]),
+                    source_event_key=f"dream:{today_s}:storyline:{slug_st}",
+                    snippet=f"dream storyline src={st['src']}",
+                    share_scope="local",
+                )
+                if r_st.get("ok"):
+                    applied["storylines"] += 1
+                    mutated_items = True
+        except Exception as e:
+            log.debug("Dream storyline save skipped: %s", e)
+
     # 3. Close verified resolved open_loops
     for lp in verified["cleanup"]["resolved_loops"]:
         try:
@@ -835,6 +907,29 @@ async def run_chat_dream(
                 mutated_items = True
         except Exception as e:
             log.debug("Dream cool_down skipped: %s", e)
+
+    # 5b. Deterministic zero-use noise hygiene: gently cool old (>21d) low-salience unpinned atomic items
+    # that have never earned a verified use (`used_in_reply` / `opened_and_delivered`), capped at 15/night.
+    try:
+        stale_cutoff = time.time() - 21.0 * 86400.0
+        cur_stale = await memory_engine.ro_conn.execute(
+            """SELECT id FROM memory_items
+               WHERE scope_chat_id = ? AND family = 'atomic' AND status = 'active'
+                 AND superseded_by_id IS NULL AND COALESCE(pinned, 0) = 0
+                 AND COALESCE(authority_tier, 0) <= 1 AND COALESCE(salience, 5) <= 5
+                 AND COALESCE(verified_use_count, 0) = 0 AND authored_at < ?
+               ORDER BY authored_at ASC LIMIT 15""",
+            (cid, stale_cutoff),
+        )
+        for rs in await cur_stale.fetchall():
+            r_sc = await memory_engine.cool_down_item(
+                chat_id=cid, item_id=int(rs["id"]), reason="dream_stale_zero_use"
+            )
+            if r_sc.get("ok"):
+                applied["stale_zero_use_cooled"] += 1
+                mutated_items = True
+    except Exception as e:
+        log.debug("Dream zero-use hygiene skipped: %s", e)
 
     # 6. Save verified self_notes directly into unified `memory_items(family='self')` (v13: NO legacy `self_note_*` lore duplicates!)
     is_pub_slavik = _is_public_sfw_slavik_chat(cid, chat)

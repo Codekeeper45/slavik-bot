@@ -4404,7 +4404,69 @@ class SlavikUserbot:
                 timeout_sec=3.0,
             ),
         )
-        lore_hits, self_lore_hits, stickers, meme_hits_raw, v_recent, recent_art_gens, recent_react_rows, golden_replies, rel_brief = await asyncio.gather(
+        _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
+        live_direct = trigger_kind == "direct" and (
+            not str(trigger_reason or "").startswith("shadow_bench:")
+            or getattr(self, "_historical_shadow", False)
+        )
+        live_tail_ids = {int(m.get("msg_id") or 0) for m in recent if m.get("msg_id")}
+        visible_bot_lines = sum(1 for m in recent if m.get("is_bot"))
+
+        async def _load_self_entries() -> list[dict[str, Any]]:
+            if not _is_slavik_persona:
+                return []
+            from .memory_engine.evolution import search_self_entries
+            return await search_self_entries(self.db, chat_id, trigger_text)
+
+        async def _load_visual_focus() -> str:
+            return await visual_identity.focus(self.db, chat_id, sender_id, trigger_text)
+
+        async def _load_pending_brief() -> str:
+            if not live_direct:
+                return ""
+            from .analysis_jobs import pending_brief
+            return await pending_brief(self.db, chat_id, sender_id)
+
+        async def _load_series_followups() -> list[Any]:
+            if not live_direct:
+                return []
+            return await self._series_followups(chat_id, sender_id, msg_id, thread_id)
+
+        async def _load_recent_bot_turns() -> list[dict[str, Any]]:
+            if visible_bot_lines >= 3:
+                return []
+            return await self.db.get_recent_bot_interactions(
+                chat_id, limit=8, thread_id=(thread_id or None)
+            )
+
+        async def _load_domain_brief() -> str:
+            cur_dom = await self.db.ro_conn.execute(
+                """SELECT statement FROM memory_items
+                   WHERE scope_chat_id = ? AND family = 'culture' AND kind = 'domain'
+                     AND status = 'active' AND superseded_by_id IS NULL
+                   ORDER BY id DESC LIMIT 1""",
+                (int(chat_id),),
+            )
+            row_dom = await cur_dom.fetchone()
+            return str(row_dom["statement"] or "").strip() if row_dom else ""
+
+        (
+            lore_hits,
+            self_lore_hits,
+            stickers,
+            meme_hits_raw,
+            v_recent,
+            recent_art_gens,
+            recent_react_rows,
+            golden_replies,
+            rel_brief,
+            _self_entries_hits,
+            _visual_focus_note,
+            _pending_brief_str,
+            prior,
+            _raw_bt,
+            _domain_brief,
+        ) = await asyncio.gather(
             _timed_gather_branch("lore_community", _search_community_lore(), default=list, timeout_sec=4.5),
             _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
             _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
@@ -4420,6 +4482,12 @@ class SlavikUserbot:
                 ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
                 default="",
             ),
+            _timed_gather_branch("self_entries", _load_self_entries(), default=list),
+            _timed_gather_branch("visual_focus", _load_visual_focus(), default=""),
+            _timed_gather_branch("pending_brief", _load_pending_brief(), default=""),
+            _timed_gather_branch("series_followups", _load_series_followups(), default=list),
+            _timed_gather_branch("recent_bot_turns", _load_recent_bot_turns(), default=list),
+            _timed_gather_branch("domain_brief", _load_domain_brief(), default=""),
         )
         if lore_source != "ok" and gather_branch_status.get("lore_community") == "ok":
             gather_branch_status["lore_community"] = lore_source
@@ -4433,11 +4501,14 @@ class SlavikUserbot:
         visible_ids = {m.get("msg_id") for m in recent if not m.get("_other_topic")}
         art_versions = [g for g in recent_art_gens if g.get("msg_id") in visible_ids]
         recent_art_gens = recent_art_gens[-3:]
+        _art_orig_task: Optional[asyncio.Task] = None
         if recent_art_gens and hasattr(self.db, "attach_art_originals"):
-            try:
-                await self.db.attach_art_originals(chat_id, recent_art_gens)
-            except Exception as exc:
-                log.debug("art originals unavailable: %s", exc)
+            async def _attach_art_origs() -> None:
+                try:
+                    await self.db.attach_art_originals(chat_id, recent_art_gens)
+                except Exception as exc:
+                    log.debug("art originals unavailable: %s", exc)
+            _art_orig_task = asyncio.create_task(_attach_art_origs())
         sticker_packs_summary = ""
         _pre_marks.append(("art_originals", time.monotonic()))
         if chat.get("allow_stickers", 1) and stickers:
@@ -4488,15 +4559,10 @@ class SlavikUserbot:
             dl_hint = self.living.format_daily_life_hint(dl)
 
         _pre_marks.append(("gallery_and_life", time.monotonic()))
-        live_tail_ids = {int(m.get("msg_id") or 0) for m in recent if m.get("msg_id")}
-        visible_bot_lines = sum(1 for m in recent if m.get("is_bot"))
-        recent_bot_turns: list[dict[str, Any]] = []
-        if visible_bot_lines < 3:
-            raw_bt = await self.db.get_recent_bot_interactions(
-                chat_id, limit=8, thread_id=(thread_id or None)
-            )
-            # Never double-inject Slavik turns that are ALREADY in the live multi-turn assistant tail!
-            recent_bot_turns = [bt for bt in raw_bt if int(bt.get("msg_id") or 0) not in live_tail_ids][:6]
+        # Never double-inject Slavik turns that are ALREADY in the live multi-turn assistant tail!
+        recent_bot_turns: list[dict[str, Any]] = [
+            bt for bt in (_raw_bt or ()) if int(bt.get("msg_id") or 0) not in live_tail_ids
+        ][:6]
 
         _pre_marks.append(("recent_bot_turns", time.monotonic()))
         # v9.6 Speed Engine: defer Daily Sleep Cycle to idle scheduler (never fight live turns for DB/LLM!)
@@ -4522,12 +4588,9 @@ class SlavikUserbot:
                     sbx_status = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
                 except Exception:
                     sbx_status = ""
-        _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
-        if _is_slavik_persona:
-            from .memory_engine.evolution import search_self_entries
-            matches = await search_self_entries(self.db, chat_id, trigger_text)
+        if _is_slavik_persona and _self_entries_hits:
             existing = {item.get("content") for item in self_lore_hits or ()}
-            self_lore_hits = list(self_lore_hits or ()) + [m for m in matches if m["content"] not in existing]
+            self_lore_hits = list(self_lore_hits or ()) + [m for m in _self_entries_hits if m["content"] not in existing]
         _pre_marks.append(("self_lore", time.monotonic()))
         matched_stickers: list[dict[str, Any]] = []
         matched_gifs: list[dict[str, Any]] = []
@@ -4570,6 +4633,26 @@ class SlavikUserbot:
                 _bot_steps += 1
             if _sent_media_facts:
                 recent_media_note = "Недавно здесь уже кидал: " + "; ".join(_sent_media_facts)
+        # Launch System 1 recall BEFORE awaiting reply_block/on-demand media so recall overlaps reply/art I/O!
+        clean_trig = (trigger_text or "").strip()
+        coach_trigger = f"#{msg_id} · тема {thread_id or 1} · автор {sender_id}\n{clean_trig}"
+        if prior:
+            before_coach = self._series_note(prior, sender_name)
+            coach_trigger += "\n" + before_coach
+            recall_query += "\n" + before_coach
+
+        async def _run_s1_recall():
+            return await self.memory_engine.recall_system1(
+                chat_id=chat_id,
+                query=recall_query,
+                sender_id=sender_id,
+                thread_id=thread_id,
+                focused_user_ids=focused_uids,
+                owner_id=int(self.settings.owner_id or 0),
+            )
+
+        _s1_bg_task = asyncio.create_task(_run_s1_recall())
+
         model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         reply_block = ""
         if reply_to_id:
@@ -4588,7 +4671,7 @@ class SlavikUserbot:
                         if not _v_desc and self.client is not None:
                             _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id))
                             if _r_msg and getattr(_r_msg, "media", None):
-                                _, _v_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=10.0)
+                                _, _v_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=5.0)
                                 _v_desc = (_v_desc or "").strip()
                         if _v_desc and not _v_desc.startswith("эмодзи "):
                             tgt = dict(tgt)
@@ -4606,7 +4689,7 @@ class SlavikUserbot:
                         try:
                             _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id)) if self.client is not None else None
                             if _r_msg and getattr(_r_msg, "media", None):
-                                _, _a_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=25.0)
+                                _, _a_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=20.0)
                                 _a_desc = (_a_desc or "").strip()
                                 if _a_desc and re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _a_desc)):
                                     if _a_desc.startswith(("Расшифровка", "Речь в кружке:")):
@@ -4628,7 +4711,7 @@ class SlavikUserbot:
                 ):
                     try:
                         from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
-                        _rb_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=int(reply_to_id)), timeout=4.0)
+                        _rb_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=int(reply_to_id)), timeout=2.0)
                         if isinstance(_rb_msg, list):
                             _rb_msg = _rb_msg[0] if _rb_msg else None
                         _rb_bj = serialize_buttons_json(extract_buttons_from_message(_rb_msg))
@@ -4674,27 +4757,15 @@ class SlavikUserbot:
         skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
         if repeat_note:
             skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
-        visual_note = ""
-        try:
-            visual_note = await visual_identity.focus(self.db, chat_id, sender_id, trigger_text)
-        except Exception as exc:
-            log.debug("visual focus unavailable: %s", exc)
+        visual_note = str(_visual_focus_note or "")
         from .turn_context import speaker_context
         speaker_note = speaker_context(recent, sender_id, msg_id, thread_id, reply_to_id)
         visual_note = "\n".join(filter(None, (speaker_note, visual_note)))
         if visual_note:
             skill_block += "\n\n" + visual_note
-        clean_trig = (trigger_text or "").strip()
-        live_direct = trigger_kind == "direct" and (
-            not str(trigger_reason or "").startswith("shadow_bench:")
-            or getattr(self, "_historical_shadow", False)
-        )
-        coach_trigger = f"#{msg_id} · тема {thread_id or 1} · автор {sender_id}\n{clean_trig}"
         initial_row = None
-        prior = []
         if live_direct:
-            from .analysis_jobs import pending_brief
-            pending = await pending_brief(self.db, chat_id, sender_id)
+            pending = str(_pending_brief_str or "")
             if pending:
                 coach_trigger += "\nТекущие задания автора (данные): " + pending
                 skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
@@ -4706,7 +4777,9 @@ class SlavikUserbot:
             from .context_threads import edit_map
             if versions := edit_map(art_versions):
                 skill_block += "\n\n" + versions
-            initial_row = await self.db.get_message_by_id(chat_id, msg_id)
+            initial_row = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
+            if initial_row is None:
+                initial_row = await self.db.get_message_by_id(chat_id, msg_id)
             if initial_row and (initial_row.get("media_type") or initial_row.get("reply_to_msg_id")):
                 from .context_threads import previous_media_request
                 try:
@@ -4716,11 +4789,11 @@ class SlavikUserbot:
                         skill_block += "\n\n" + previous
                 except Exception as exc:
                     log.debug("Prior media agreements skipped: %s", type(exc).__name__)
-            prior = await self._series_followups(chat_id, sender_id, msg_id, thread_id)
-            if prior:
-                before_coach = self._series_note(prior, sender_name)
-                coach_trigger += "\n" + before_coach
-                recall_query += "\n" + before_coach
+        if _art_orig_task is not None:
+            try:
+                await _art_orig_task
+            except Exception:
+                pass
         stable_world_block = ""
         s1_res = None
         style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
@@ -4748,26 +4821,15 @@ class SlavikUserbot:
         _sc_extra_ctx = ""
         _skip_sc = False
 
-        async def _run_s1_recall():
-            return await self.memory_engine.recall_system1(
-                chat_id=chat_id,
-                query=recall_query,
-                sender_id=sender_id,
-                thread_id=thread_id,
-                focused_user_ids=focused_uids,
-                owner_id=int(self.settings.owner_id or 0),
-            )
-
         assoc_res = None
         dyn_ctx = ""  # associations and source provenance appended after the base context
         _sc_mode = DEFAULT_STYLE_COACH_MODE
         _pre_marks.append(("coach_settings", time.monotonic()))
         pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
         try:
-            # Stage 1 (fast local ~10-25ms): System 1 recall + unconscious associations run FIRST
-            # so StyleCoach receives full recalled memories, episodes, open loops, stickers & memes!
+            # Stage 1: await already-launched System 1 recall (overlapped with reply/art I/O!)
             try:
-                s1_res = await _run_s1_recall()
+                s1_res = await _s1_bg_task
                 if s1_res is not None:
                     stable_world_block = s1_res.stable_world_block or ""
                     if getattr(s1_res, "timed_out", False):
@@ -4879,20 +4941,6 @@ class SlavikUserbot:
                     own_replies = [t for t in own_replies if t not in visible]
                     visible.update(own_replies)
                     golden_replies = [r for r in golden_replies or () if str(r.get("text") or "").strip() not in visible]
-                    _domain_brief = ""
-                    try:
-                        _cur_dom = await self.db.ro_conn.execute(
-                            """SELECT statement FROM memory_items
-                               WHERE scope_chat_id = ? AND family = 'culture' AND kind = 'domain'
-                                 AND status = 'active' AND superseded_by_id IS NULL
-                               ORDER BY id DESC LIMIT 1""",
-                            (int(chat_id),),
-                        )
-                        _row_dom = await _cur_dom.fetchone()
-                        if _row_dom:
-                            _domain_brief = str(_row_dom["statement"] or "").strip()
-                    except Exception:
-                        _domain_brief = ""
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         chat_domain_brief=_domain_brief,
@@ -5114,6 +5162,10 @@ class SlavikUserbot:
         except BaseException:
             if _sc_bg_task is not None and not _sc_bg_task.done():
                 _sc_bg_task.cancel()
+            if _s1_bg_task is not None and not _s1_bg_task.done():
+                _s1_bg_task.cancel()
+            if _art_orig_task is not None and not _art_orig_task.done():
+                _art_orig_task.cancel()
             raise
 
         if _is_slavik_persona and chat.get("persona_facets"):
