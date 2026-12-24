@@ -2532,6 +2532,7 @@ class MemoryEngine:
         min_sim: float = 0.38,
         timeout_sec: float = 0.45,
         admitted_count: int = 0,
+        strong_s1_hits: Optional[int] = None,
         force: bool = False,
     ) -> tuple[list[tuple[int, float, dict[str, Any]]], dict[str, Any]]:
         """Fast fail-open cosine recall over local-chat memory_item vectors (768d float16) with RAM cache & smart gating."""
@@ -2565,10 +2566,11 @@ class MemoryEngine:
         cached_q = q_cache.get(norm_q) if isinstance(q_cache, dict) else None
         is_q_cached = bool(cached_q is not None and (time.monotonic() - float(cached_q[0] or 0.0)) < 3600.0)
         st["cache_hit"] = is_q_cached
-        # Smart gating: avoid remote embedding RTT when lexical+local-dense S1 already found solid facts,
-        # unless the query vector is already hot in RAM cache or explicitly forced (e.g. ablation exam).
+        # Smart gating: skip remote embed only when S1 already found strong focus-aligned hits
+        # (not merely 4 weak single-word background matches), unless query vector is hot in RAM or forced.
         if not is_q_cached and not force:
-            if admitted_count >= 4:
+            eff_strong = admitted_count if strong_s1_hits is None else int(strong_s1_hits)
+            if eff_strong >= 2 or (admitted_count >= 5 and eff_strong >= 1):
                 st["skipped_reason"] = "sufficient_s1"
                 return [], st
             llm_ref = getattr(vec_mem, "llm", None)
@@ -2795,6 +2797,29 @@ class MemoryEngine:
         dense_by_id = {iid: (rank, sc) for rank, (iid, sc) in enumerate(dense_hits, 1)}
         cand_ids = list(dict.fromkeys([iid for iid, _ in lex_hits] + [iid for iid, _ in dense_hits]))
 
+        # Focus-aware discrimination (v34.5): extract specific content stems from the actual trigger/quote
+        # (ignoring generic chat/media container words like "гифка/скинь/славик") so topic-aligned memories
+        # outrank generic single-word background noise and quality-based vec_semantic gating stays accurate.
+        _GENERIC_FOCUS_STOP = frozenset({
+            "гифк", "гифка", "гифку", "стикер", "картинк", "фото", "видео", "скин", "скинь",
+            "найд", "найди", "покаж", "скаж", "славик", "слава", "привет", "давай", "можно",
+            "нужно", "просто", "вообще", "короче", "походу", "кстати", "реально", "через",
+            "потому", "почему", "когда", "будет", "может", "ладно", "вроде", "кажется",
+        })
+        focus_src = (semantic_query or "").strip() or re.split(r"\s+\[#\d+|\s+\[msg\s+#\d+|\n", query or "", maxsplit=1)[0].strip()
+        focus_clean = clean_recall_query(focus_src)
+        focus_stems: set[str] = set()
+        for ftok in _TOKEN_RE.findall(_norm_alias(focus_clean)):
+            if ftok.isdigit():
+                if len(ftok) >= 2:
+                    focus_stems.add(ftok)
+                continue
+            if len(ftok) < 4 or ftok in _GENERIC_FOCUS_STOP:
+                continue
+            fstem = ftok[:5] if len(ftok) >= 6 else ftok[:4]
+            if fstem not in _GENERIC_FOCUS_STOP:
+                focus_stems.add(fstem)
+
         query_is_code_related = bool(_CODE_QUERY_RE.search(query or ""))
         admitted_facts: list[dict[str, Any]] = []
         rejected_trace: list[dict[str, Any]] = []
@@ -2834,6 +2859,15 @@ class MemoryEngine:
             rkey = rrf_rank_key(
                 exact_hit=exact_hit, rank_lex=r_l, p_lex=p_l, rank_dense=r_d, p_dense=p_d, alpha=alpha
             )
+            item_blob = _norm_alias(f"{row.get('statement') or ''} {row.get('associative_cues') or ''}")
+            focus_overlap = sum(1 for fs in focus_stems if fs in item_blob) if focus_stems else 0
+            sub_uid_i = int(row["subject_user_id"] or 0)
+            if sub_uid_i > 0 and sub_uid_i in mentioned_uids:
+                focus_overlap += 1
+            dual_support = bool(p_l <= alpha and use_dense and p_d <= alpha)
+            is_strong_hit = bool(exact_hit or dual_support or focus_overlap >= 2)
+            # Mild focus-alignment boost so memories matching specific focus terms outrank generic background hits.
+            boosted_rkey = (rkey[0], rkey[1] + 0.008 * min(3, focus_overlap))
             src_cid = int(row["scope_chat_id"])
             is_fed = src_cid != cid
             admitted_facts.append({
@@ -2842,7 +2876,7 @@ class MemoryEngine:
                 "series_id": row["series_id"],
                 "family": row["family"],
                 "kind": row["kind"],
-                "subject_user_id": int(row["subject_user_id"]),
+                "subject_user_id": sub_uid_i,
                 "statement": row["statement"],
                 "provenance": row["provenance"],
                 "authority_tier": int(row["authority_tier"]),
@@ -2854,13 +2888,15 @@ class MemoryEngine:
                 "source_chat_title": peer_titles.get(src_cid, "") if is_fed else "",
                 "is_federated": is_fed,
                 "exact_hit": exact_hit,
+                "focus_overlap": focus_overlap,
+                "is_strong_hit": is_strong_hit,
                 "rank_lex": r_l,
                 "score_lex": round(s_l, 4) if s_l is not None else None,
                 "p_lex": round(p_l, 4),
                 "rank_dense": r_d,
                 "score_dense": round(s_d, 4) if s_d is not None else None,
                 "p_dense": round(p_d, 4),
-                "rrf_key": rkey,
+                "rrf_key": boosted_rkey,
             })
 
         # Local chat truth ALWAYS has tie-break priority over federated sibling memories!
@@ -3355,6 +3391,7 @@ class MemoryEngine:
 
         vec_semantic_ids: list[int] = []
         vec_sem_stats: dict[str, Any] = {}
+        strong_s1_hits = sum(1 for x in admitted_facts if x.get("is_strong_hit"))
         if mode != "lite" and not timed_out and not getattr(self, "_disable_vec_semantic", False):
             _force_sem = bool(getattr(self, "_force_vec_semantic", False))
             sem_hits, vec_sem_stats = await self._supplement_vec_semantic(
@@ -3366,6 +3403,7 @@ class MemoryEngine:
                 min_sim=0.38,
                 timeout_sec=(1.2 if _force_sem else 0.45),
                 admitted_count=len(admitted_facts),
+                strong_s1_hits=strong_s1_hits,
                 force=_force_sem,
             )
             if sem_hits:
@@ -3396,6 +3434,7 @@ class MemoryEngine:
                     "alpha": alpha,
                     "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                     "dense_enabled": use_dense,
+                    "strong_s1_hits": strong_s1_hits,
                     "vec_semantic_added": len(vec_semantic_ids),
                     "vec_sem_embed_ms": vec_sem_stats.get("embed_ms", 0.0),
                     "vec_sem_db_ms": vec_sem_stats.get("db_ms", 0.0),
@@ -3465,6 +3504,7 @@ class MemoryEngine:
                 "alpha": alpha,
                 "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                 "dense_enabled": use_dense,
+                "strong_s1_hits": strong_s1_hits,
                 "vec_semantic_ids": vec_semantic_ids,
                 "vec_sem_stats": vec_sem_stats,
                 "federated_peers": fed_peers,

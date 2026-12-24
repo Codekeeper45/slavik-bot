@@ -4898,6 +4898,7 @@ class SlavikUserbot:
                         sender_id=sender_id,
                         already_shown_ids=_shown_ids,
                         already_shown_self_slugs=_shown_self_slugs,
+                        visible_msg_ids=live_tail_ids,
                         include_self_lore=_is_slavik_persona,
                         toster_archive_path=_ta_assoc_path,
                         max_items=4,
@@ -4955,11 +4956,24 @@ class SlavikUserbot:
                     if sandbox_allowed:
                         _cap_bits.append("стата/график (`chat_sql`/`python_repl`)")
                     _cap_bits.append("опрос (`telegram_poll`)")
-                    own_replies = peak8_recent_replies(recent_bot_turns, recent)
+                    from .style_coach import detect_overused_bot_motifs
+                    # Compute gag/motif repeats on FULL recent Slavik replies in this topic BEFORE removing `visible` duplicates!
+                    _topic_recent = [row for row in (recent or ()) if not row.get("_other_topic")]
+                    _all_own_replies = peak8_recent_replies(recent_bot_turns, _topic_recent or recent)
+                    _overused_motifs = detect_overused_bot_motifs(_all_own_replies)
                     visible = {str(row.get("text") or "").strip() for row in recent if row.get("is_bot")}
-                    own_replies = [t for t in own_replies if t not in visible]
+                    own_replies = [t for t in _all_own_replies if t not in visible]
                     visible.update(own_replies)
                     golden_replies = [r for r in golden_replies or () if str(r.get("text") or "").strip() not in visible]
+                    _assoc_txt = assoc_res.block_text if assoc_res else ""
+                    _seen_mem_blob = f"{shared_recall or ''}\n{_assoc_txt}".lower()
+                    _sc_lore_hits = [
+                        lr for lr in (lore_hits or ())
+                        if not (
+                            len(str(lr.get("content") or "").strip()) >= 24
+                            and str(lr.get("content") or "").strip()[:48].lower() in _seen_mem_blob
+                        )
+                    ]
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         chat_domain_brief=_domain_brief,
@@ -4970,14 +4984,15 @@ class SlavikUserbot:
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
                         recent_bot_replies=own_replies,
+                        overused_motifs=_overused_motifs,
                         summary_row=summary_row,
-                        matched_lore=lore_hits,
+                        matched_lore=_sc_lore_hits,
                         enrichment_bundle=enrichment_bundle,
                         recent_art_generations=recent_art_gens,
                         recent_reactions=recent_react_rows,
                         meme_hits=meme_hits,
                         recalled_memory=shared_recall,
-                        associations_text=(assoc_res.block_text if assoc_res else ""),
+                        associations_text=_assoc_txt,
                         matched_stickers=matched_stickers,
                         matched_gifs=matched_gifs,
                         recent_media_note=recent_media_note,
@@ -5006,6 +5021,7 @@ class SlavikUserbot:
                             allow_reactions=bool(chat.get("allow_reactions", 1)),
                             is_owner=eff_is_owner,
                             owner_id=int(self.settings.owner_id or 0),
+                            reply_to_msg_id=int(reply_to_id or 0),
                             reply_preview=reply_block or "",
                             extra_context=_sc_extra_ctx,
                             timeout=15.0,

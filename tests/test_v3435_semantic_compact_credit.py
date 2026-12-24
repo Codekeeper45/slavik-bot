@@ -18,8 +18,7 @@ def test_compact_director_tail_and_rhythm_have_no_guillemets():
     assert "«" not in sc.CHAT_RHYTHM and "»" not in sc.CHAT_RHYTHM
     assert "«" not in tail and "»" not in tail
     assert "прямо из роли" in tail
-    assert sc.CHAT_RHYTHM in tail
-    assert sc.FACT_FOCUS in tail
+    assert "Поручение доведи до результата" in tail
     assert "### Совет по подаче" in tail
 
 

@@ -389,6 +389,7 @@ class AssociationEngine:
         sender_id: int = 0,
         already_shown_ids: Optional[set[int]] = None,
         already_shown_self_slugs: Optional[set[str]] = None,
+        visible_msg_ids: Optional[set[int]] = None,
         include_self_lore: bool = True,
         toster_archive_path: str = "",
         max_items: int = 4,
@@ -400,6 +401,7 @@ class AssociationEngine:
         cur_ts = float(now if now is not None else time.time())
         shown_ids = set(already_shown_ids or set())
         shown_slugs = set(already_shown_self_slugs or set())
+        vis_mids = {int(x) for x in (visible_msg_ids or ()) if int(x or 0) > 0}
         cooldowns = self._active_cooldown_map(cid, cur_ts)
 
         # Build weighted focus vector: current trigger (1.0) + decaying chat focus (0.55x) + recent tail (0.35x)
@@ -629,6 +631,8 @@ class AssociationEngine:
                     if sc > 0 and is_cur_sp:
                         sc *= 1.30
                     mid = int(ep["msg_id"] or 0)
+                    if mid > 0 and mid in vis_mids:
+                        continue
                     s_clean = re.sub(r"\s+", " ", str(ep["summary"] or "")).strip()[:135]
                     tail = f" (#{mid})" if mid > 0 else ""
                     if sc >= 0.85 and s_clean:

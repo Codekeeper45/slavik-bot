@@ -126,10 +126,9 @@ def test_short_chat_guidance_reaches_both_models_without_editing_content():
     hint = " ".join(["Собеседник объясняет разницу между X и Y."] * 5)
     tail = sc.format_style_coach_tail_block(hint)
     assert hint in tail
-    for prompt in (sc.DEFAULT_STYLE_COACH_PROMPT, tail):
-        assert sc.CHAT_RHYTHM in prompt
-        assert "это не просто X" in prompt and "ты не X" in prompt
-        assert "по существу и полностью" in prompt
+    assert sc.CHAT_RHYTHM in sc.DEFAULT_STYLE_COACH_PROMPT
+    assert "прямо из роли" in tail and "Поручение доведи до результата" in tail
+    assert "это не просто X" not in tail and len(tail) - len(hint) <= 360
     assert sc.CHAT_RHYTHM not in sc.format_style_coach_post_tool_echo(hint)
     assert sc.format_style_coach_tail_block("") == ""
 
@@ -250,6 +249,7 @@ def test_interleaved_call_is_distinct_from_current_reply():
 def test_fact_focus_survives_a_numbered_director_hint():
     hint = "**Заход 1 (коротко):**\nВниз.\n**Заход 2:**\nВниз, проверяли."
     assert sc.FACT_FOCUS in sc.DEFAULT_STYLE_COACH_PROMPT
-    assert sc.FACT_FOCUS in sc.format_style_coach_tail_block(hint)
+    tail = sc.format_style_coach_tail_block(hint)
+    assert hint in tail and "Поручение доведи до результата" in tail
     echo = sc.format_style_coach_post_tool_echo(hint)
     assert "Вниз." in echo and "Заход 1" not in echo

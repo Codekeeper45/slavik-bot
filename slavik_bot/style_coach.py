@@ -106,6 +106,35 @@ DEFAULT_STYLE_COACH_PROMPT = (
 )
 
 
+def _select_focused_recent(
+    recent_msgs: Sequence[dict[str, Any]],
+    *,
+    reply_to_msg_id: int = 0,
+    max_items: int = 16,
+) -> list[dict[str, Any]]:
+    """Keep the last `max_items` messages plus up to 4 direct reply-chain ancestors from the wider window."""
+    msgs = list(recent_msgs or ())
+    if len(msgs) <= max_items:
+        return msgs
+    tail = msgs[-max_items:]
+    tail_ids = {int(m.get("msg_id") or 0) for m in tail if m.get("msg_id")}
+    by_id = {int(m.get("msg_id") or 0): m for m in msgs if m.get("msg_id")}
+    chain: list[dict[str, Any]] = []
+    cur = int(reply_to_msg_id or 0)
+    hops = 0
+    while cur > 0 and hops < 4:
+        m = by_id.get(cur)
+        if not m:
+            break
+        if cur not in tail_ids:
+            chain.append(m)
+            tail_ids.add(cur)
+        cur = int(m.get("reply_to_msg_id") or 0)
+        hops += 1
+    chain.reverse()
+    return chain + tail
+
+
 def _compact_recent_dialogue(
     recent_msgs: Sequence[dict[str, Any]],
     max_items: int = 28,
@@ -245,6 +274,7 @@ def build_style_coach_context(
     relationship_brief: str = "",
     golden_replies: Optional[Sequence[dict[str, Any]]] = None,
     recent_bot_replies: Optional[Sequence[str]] = None,
+    overused_motifs: Optional[Sequence[tuple[str, int]]] = None,
     summary_row: Optional[dict[str, Any]] = None,
     matched_lore: Optional[Sequence[dict[str, Any]]] = None,
     enrichment_bundle: Optional[dict[str, Any]] = None,
@@ -287,21 +317,24 @@ def build_style_coach_context(
         lead.append(f"• Настрой дня Славика: {str(daily_vibe).strip()[:160]}")
     if relationship_brief and str(relationship_brief).strip():
         lead.append(f"### ОТНОШЕНИЯ С СОБЕСЕДНИКОМ\n{str(relationship_brief).strip()[:450]}")
-    if recent_bot_replies:
-        rb_clean = [re.sub(r"\s+", " ", str(x or "")).strip()[:130] for x in list(recent_bot_replies)[-8:] if str(x or "").strip()]
+    rb_raw = [re.sub(r"\s+", " ", str(x or "")).strip() for x in list(recent_bot_replies or [])[-10:] if str(x or "").strip()]
+    ov_items = list(overused_motifs) if overused_motifs is not None else (detect_overused_bot_motifs(rb_raw) if rb_raw else [])
+    rb_clean = [r[:130] for r in rb_raw[-8:]]
+    if rb_clean or ov_items:
+        ov_warn = (
+            "Повторяющиеся слова Славика за несколько реплик: "
+            + ", ".join(f"{w} ({n}x)" for w, n in ov_items)
+            if ov_items
+            else ""
+        )
         if rb_clean:
-            overused = detect_overused_bot_motifs(rb_clean)
-            ov_warn = (
-                "\nПовторяющиеся слова Славика за несколько реплик (частота): "
-                + ", ".join(f"«{w}» ({n}x)" for w, n in overused)
-                if overused
-                else ""
-            )
             own.append(
                 "### НЕДАВНИЕ РЕПЛИКИ СЛАВИКА В ЭТОМ ЧАТЕ\n"
                 + "\n".join(f"• {r}" for r in rb_clean[-6:])
-                + ov_warn
+                + (f"\n{ov_warn}" if ov_warn else "")
             )
+        elif ov_warn:
+            own.append(f"### ПОВТОРЫ В РЕПЛИКАХ СЛАВИКА\n{ov_warn}")
     if golden_replies:
         g_lines: list[str] = []
         for gr in list(golden_replies)[:3]:
@@ -563,6 +596,7 @@ async def generate_style_coach_hint(
     allow_reactions: bool = True,
     is_owner: bool = False,
     owner_id: int = 0,
+    reply_to_msg_id: int = 0,
     reply_preview: str = "",
     extra_context: str = "",
     timeout: float = 12.0,
@@ -593,7 +627,8 @@ async def generate_style_coach_hint(
     )
     from .prompt_assembler import _safe_display_name
 
-    ctx_lines = _compact_recent_dialogue(recent_msgs, max_items=28, owner_id=owner_id)
+    focused_recent = _select_focused_recent(recent_msgs, reply_to_msg_id=reply_to_msg_id, max_items=16)
+    ctx_lines = _compact_recent_dialogue(focused_recent, max_items=max(16, len(focused_recent)), owner_id=owner_id)
     nsfw_tag = "18+ / свободный чат (допустим жёстче юмор/мат по делу)" if allow_nsfw else "обычный чат (остро и дерзко, но без перебора жести)"
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
@@ -729,14 +764,16 @@ def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_C
 
 
 def _director_tail(hint: str, intensity: str) -> str:
-    """Compact hidden director's note injected at the end of `volatile_tail` (v34.3.5: trimmed boilerplate & guillemets)."""
+    """Compact positive director's note injected at the end of `volatile_tail` (v34.5: drops 1.8k prohibition wall)."""
     h = (hint or "").strip()
     if not h:
         return ""
     return (
-        f"### Совет по подаче (градус={intensity}; не цитируй, решение и инструменты твои)\n"
+        f"### Совет по подаче (градус={intensity}; решение, факты и инструменты твои)\n"
         f"{h}\n"
-        f"[Бери угол и ритм, формулируй САМ; позвали в игру — отвечай прямо из роли; не подходит — спокойно отбрось его. {CHAT_RHYTHM}]"
+        "[Возьми отсюда то, что тебя самого зацепило. Скажи по-своему, прямо из роли — без лишних вступлений, "
+        "покаяний и кавычек-ёлочек. Собеседник уже знает сцену; на смешном месте можно остановиться. "
+        "Поручение доведи до результата.]"
     )
 
 
