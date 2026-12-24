@@ -295,6 +295,7 @@ class MemoryEngine:
         self.local_dense = local_dense or LocalStaticDenseIndex()
         self.vec_mem = vec_mem
         self._corpus_revs: dict[int, int] = {}
+        self._vec_sem_cache: dict[int, tuple[int, int, int, float, list[int], Any]] = {}
         self._null_cache: dict[tuple[str, str], tuple[int, float, int, list[float]]] = {}
         self._fed_peers_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self._eligible_refresh_inflight: set[tuple[int, tuple[int, ...]]] = set()
@@ -1639,7 +1640,10 @@ class MemoryEngine:
                 )
                 await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (int(item_id),))
                 if row["family"] == "situation":
-                    await self.conn.execute("UPDATE situation_details SET stage = 'archived' WHERE item_version_id = ?", (int(item_id),))
+                    await self.conn.execute(
+                        "UPDATE situation_details SET stage = 'archived', heat = 0.0 WHERE item_version_id = ?",
+                        (int(item_id),),
+                    )
                 await self.conn.commit()
                 self._bump_corpus_rev(cid)
                 vec_del_ids.append(int(item_id))
@@ -2526,78 +2530,148 @@ class MemoryEngine:
         *,
         limit: int = 4,
         min_sim: float = 0.38,
-        timeout_sec: float = 1.2,
-    ) -> list[tuple[int, float, dict[str, Any]]]:
-        """Fast fail-open cosine recall over local-chat memory_item vectors (768d float16)."""
+        timeout_sec: float = 0.45,
+        admitted_count: int = 0,
+        force: bool = False,
+    ) -> tuple[list[tuple[int, float, dict[str, Any]]], dict[str, Any]]:
+        """Fast fail-open cosine recall over local-chat memory_item vectors (768d float16) with RAM cache & smart gating."""
+        st: dict[str, Any] = {
+            "embed_ms": 0.0,
+            "db_ms": 0.0,
+            "score_ms": 0.0,
+            "cache_hit": False,
+            "ram_hit": False,
+            "candidates": 0,
+            "available": False,
+            "skipped_reason": "",
+        }
         vec_mem = getattr(self, "vec_mem", None)
         if vec_mem is None or not hasattr(vec_mem, "_get_query_vector"):
-            return []
-        q_clean = (query or "").strip()
-        if len(q_clean) < 4:
-            return []
-        # Skip live network embedding when OpenCode Go is in cooldown unless already cached.
-        llm_ref = getattr(vec_mem, "llm", None)
-        if llm_ref is not None and hasattr(llm_ref, "is_opencode_go_cooled") and llm_ref.is_opencode_go_cooled():
-            norm_q = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", q_clean.lower().replace("ё", "е"))).strip()[:240]
-            if norm_q not in getattr(vec_mem, "_query_embed_cache", {}):
-                return []
+            st["skipped_reason"] = "no_vec_mem"
+            return [], st
+        q_raw = (query or "").strip()
+        q_focus = re.split(r"\s+\[#\d+|\s+\[msg\s+#\d+|\n", q_raw, maxsplit=1)[0].strip()
+        if len(q_focus) < 8:
+            q_focus = q_raw
+        q_focus = q_focus[:200]
+        if len(q_focus) < 4:
+            st["skipped_reason"] = "short_query"
+            return [], st
+        norm_q = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", q_focus.lower().replace("ё", "е"))).strip()[:240]
+        if len(norm_q) < 4:
+            st["skipped_reason"] = "short_norm_query"
+            return [], st
+        q_cache = getattr(vec_mem, "_query_embed_cache", None)
+        cached_q = q_cache.get(norm_q) if isinstance(q_cache, dict) else None
+        is_q_cached = bool(cached_q is not None and (time.monotonic() - float(cached_q[0] or 0.0)) < 3600.0)
+        st["cache_hit"] = is_q_cached
+        # Smart gating: avoid remote embedding RTT when lexical+local-dense S1 already found solid facts,
+        # unless the query vector is already hot in RAM cache or explicitly forced (e.g. ablation exam).
+        if not is_q_cached and not force:
+            if admitted_count >= 4:
+                st["skipped_reason"] = "sufficient_s1"
+                return [], st
+            llm_ref = getattr(vec_mem, "llm", None)
+            if llm_ref is not None and hasattr(llm_ref, "is_opencode_go_cooled") and llm_ref.is_opencode_go_cooled():
+                st["skipped_reason"] = "opencode_cooled"
+                return [], st
         try:
             import numpy as np
             from ..vector_memory import EMBED_DIM
-            q_vec = await asyncio.wait_for(vec_mem._get_query_vector(q_clean), timeout=timeout_sec)
+            t_emb0 = time.monotonic()
+            q_vec = await asyncio.wait_for(vec_mem._get_query_vector(q_focus), timeout=timeout_sec)
+            st["embed_ms"] = round((time.monotonic() - t_emb0) * 1000.0, 2)
             if q_vec is None:
-                return []
-            cur = await self.ro_conn.execute(
-                "SELECT ref_id, vec FROM vec_index WHERE chat_id=? AND kind='memory_item' AND dim=? AND vec IS NOT NULL",
+                st["skipped_reason"] = "embed_none"
+                return [], st
+            t_db0 = time.monotonic()
+            cur_sig = await self.ro_conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(ref_id), 0) FROM vec_index WHERE chat_id=? AND kind='memory_item' AND dim=? AND vec IS NOT NULL",
                 (cid, EMBED_DIM),
             )
-            rows = await cur.fetchall()
-            if not rows:
-                return []
-            cand_ids: list[int] = []
-            bufs: list[bytes] = []
-            want_bytes = 2 * EMBED_DIM
-            for r in rows:
-                iid = int(r[0])
-                blob = r[1]
-                if iid in already_rendered_ids or not blob or len(blob) != want_bytes:
-                    continue
+            sig_row = await cur_sig.fetchone()
+            row_cnt = int(sig_row[0] or 0) if sig_row else 0
+            max_rid = int(sig_row[1] or 0) if sig_row else 0
+            if row_cnt == 0:
+                st["db_ms"] = round((time.monotonic() - t_db0) * 1000.0, 2)
+                st["skipped_reason"] = "no_vectors"
+                return [], st
+            rev = self._corpus_revs.get(cid, 0)
+            cached_mat = self._vec_sem_cache.get(cid)
+            if (
+                cached_mat is not None
+                and cached_mat[0] == rev
+                and cached_mat[1] == row_cnt
+                and cached_mat[2] == max_rid
+                and (time.monotonic() - cached_mat[3]) < 300.0
+            ):
+                st["ram_hit"] = True
+                all_ids, mat_unit = cached_mat[4], cached_mat[5]
+                st["db_ms"] = round((time.monotonic() - t_db0) * 1000.0, 2)
+            else:
+                cur = await self.ro_conn.execute(
+                    "SELECT ref_id, vec FROM vec_index WHERE chat_id=? AND kind='memory_item' AND dim=? AND vec IS NOT NULL",
+                    (cid, EMBED_DIM),
+                )
+                rows = await cur.fetchall()
+                st["db_ms"] = round((time.monotonic() - t_db0) * 1000.0, 2)
+                want_bytes = 2 * EMBED_DIM
+                all_ids_tmp: list[int] = []
+                bufs: list[bytes] = []
+                for r in rows:
+                    blob = r[1]
+                    if blob and len(blob) == want_bytes:
+                        all_ids_tmp.append(int(r[0]))
+                        bufs.append(blob)
+                if not all_ids_tmp:
+                    st["skipped_reason"] = "empty_blobs"
+                    return [], st
+                mat = np.frombuffer(b"".join(bufs), dtype=np.float16).reshape(len(all_ids_tmp), EMBED_DIM).astype(np.float32)
+                norms = np.linalg.norm(mat, axis=1)
+                valid = np.isfinite(norms) & (norms > 1e-8)
+                if not np.any(valid):
+                    st["skipped_reason"] = "zero_norms"
+                    return [], st
+                valid_idx = np.flatnonzero(valid)
+                all_ids = [all_ids_tmp[int(i)] for i in valid_idx]
+                mat_unit = mat[valid_idx] / norms[valid_idx, None]
+                self._vec_sem_cache[cid] = (rev, row_cnt, max_rid, time.monotonic(), all_ids, mat_unit)
+            t_sc0 = time.monotonic()
+            sims = mat_unit @ q_vec
+            order = np.argsort(sims)[::-1]
+            out: list[tuple[int, float, dict[str, Any]]] = []
+            eligible_cands = 0
+            for idx in order:
+                iid = all_ids[int(idx)]
                 item = eligible_map.get(iid)
                 if not item or int(item.get("scope_chat_id") or 0) != cid:
                     continue
                 if item.get("family") not in ("atomic", "experience", "culture", "situation"):
                     continue
-                cand_ids.append(iid)
-                bufs.append(blob)
-            if not cand_ids:
-                return []
-            mat = np.frombuffer(b"".join(bufs), dtype=np.float16).reshape(len(cand_ids), EMBED_DIM).astype(np.float32)
-            norms = np.linalg.norm(mat, axis=1)
-            valid = np.isfinite(norms) & (norms > 1e-8)
-            if not np.any(valid):
-                return []
-            sims = np.full(len(cand_ids), -1.0, dtype=np.float32)
-            sims[valid] = (mat[valid] @ q_vec) / norms[valid]
-            order = np.argsort(sims)[::-1]
-            out: list[tuple[int, float, dict[str, Any]]] = []
-            for idx in order:
+                eligible_cands += 1
+                if len(out) >= limit or iid in already_rendered_ids:
+                    continue
                 s = float(sims[idx])
-                if not np.isfinite(s) or s < min_sim:
-                    break
-                iid = cand_ids[int(idx)]
-                out.append((iid, s, eligible_map[iid]))
-                if len(out) >= limit:
-                    break
-            return out
+                if np.isfinite(s) and s >= min_sim:
+                    out.append((iid, s, item))
+            st["candidates"] = eligible_cands
+            st["available"] = eligible_cands > 0
+            st["score_ms"] = round((time.monotonic() - t_sc0) * 1000.0, 2)
+            return out, st
+        except asyncio.TimeoutError:
+            st["skipped_reason"] = "embed_timeout"
+            return [], st
         except Exception as exc:
+            st["skipped_reason"] = f"err:{type(exc).__name__}"
             log.debug("vec_semantic recall skipped: %s", exc)
-            return []
+            return [], st
 
     async def recall_system1(
         self,
         *,
         chat_id: int,
         query: str,
+        semantic_query: str = "",
         sender_id: int = 0,
         thread_id: int = 0,
         mode_override: Optional[str] = None,
@@ -3280,9 +3354,19 @@ class MemoryEngine:
                 dyn_sections.append("### АССОЦИАТИВНЫЕ СВЯЗИ (memory_open для деталей)\n" + "\n".join(g_lines))
 
         vec_semantic_ids: list[int] = []
+        vec_sem_stats: dict[str, Any] = {}
         if mode != "lite" and not timed_out and not getattr(self, "_disable_vec_semantic", False):
-            sem_hits = await self._supplement_vec_semantic(
-                cid, query, eligible_map, already_rendered_ids, limit=4, min_sim=0.38, timeout_sec=1.2
+            _force_sem = bool(getattr(self, "_force_vec_semantic", False))
+            sem_hits, vec_sem_stats = await self._supplement_vec_semantic(
+                cid,
+                (semantic_query or query),
+                eligible_map,
+                already_rendered_ids,
+                limit=4,
+                min_sim=0.38,
+                timeout_sec=(1.2 if _force_sem else 0.45),
+                admitted_count=len(admitted_facts),
+                force=_force_sem,
             )
             if sem_hits:
                 s_lines = []
@@ -3313,6 +3397,12 @@ class MemoryEngine:
                     "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                     "dense_enabled": use_dense,
                     "vec_semantic_added": len(vec_semantic_ids),
+                    "vec_sem_embed_ms": vec_sem_stats.get("embed_ms", 0.0),
+                    "vec_sem_db_ms": vec_sem_stats.get("db_ms", 0.0),
+                    "vec_sem_score_ms": vec_sem_stats.get("score_ms", 0.0),
+                    "vec_sem_cache_hit": bool(vec_sem_stats.get("cache_hit", False)),
+                    "vec_sem_ram_hit": bool(vec_sem_stats.get("ram_hit", False)),
+                    "vec_sem_skipped_reason": str(vec_sem_stats.get("skipped_reason") or ""),
                     "eligible_count": len(eligible_ids),
                     "lex_candidates": len(lex_hits),
                     "dense_candidates": len(dense_hits),
@@ -3376,6 +3466,7 @@ class MemoryEngine:
                 "graph_enabled": use_graph, "graph_skipped_deadline": graph_skipped_deadline,
                 "dense_enabled": use_dense,
                 "vec_semantic_ids": vec_semantic_ids,
+                "vec_sem_stats": vec_sem_stats,
                 "federated_peers": fed_peers,
             },
         )
@@ -3856,7 +3947,7 @@ class MemoryEngine:
                    FROM memory_items m
                    JOIN situation_details s ON s.item_version_id = m.id
                    WHERE m.scope_chat_id = ? AND m.family = 'situation' AND m.superseded_by_id IS NULL
-                     AND m.status NOT IN ('erased', 'quarantined', 'superseded')""",
+                     AND m.status NOT IN ('erased', 'quarantined', 'superseded', 'archived')""",
                 (cid,),
             )
             active_sits: list[tuple[float, int, str, str]] = []

@@ -109,15 +109,37 @@ async def test_dream_applies_storylines_and_cools_stale_zero_use_items(tmp_path)
         res = await run_chat_dream(db, engine, FakeDreamLLM(), -777, force=True)
         assert res["ok"]
         assert res["applied"]["storylines"] == 1
-        assert res["applied"]["stale_zero_use_cooled"] == 1
+        # v34.4.1: zero-use auto-cooling is dry-run only until `used_in_reply` telemetry is verified live.
+        assert res["applied"]["stale_zero_use_cooled"] == 0
+        assert res["applied"]["stale_zero_use_candidates"] == 1
 
         st_stale = (await (await db.conn.execute("SELECT status FROM memory_items WHERE id=?", (r_stale["id"],))).fetchone())[0]
         st_used = (await (await db.conn.execute("SELECT status FROM memory_items WHERE id=?", (r_used["id"],))).fetchone())[0]
-        assert st_stale == "cooling"
+        assert st_stale == "active"
         assert st_used == "active"
 
         snap = await (await db.conn.execute("SELECT world_text FROM memory_snapshots WHERE chat_id=-777")).fetchone()
         assert snap and "Баны Claude" in snap[0]
+
+        # Now resolve the storyline in Dream and verify publish_world_snapshot NEVER resurrects it!
+        class FakeResolveLLM:
+            async def chat_complete(self, *a, **kw):
+                return {
+                    "model": "fake",
+                    "content": '{"storylines": [{"topic": "Баны Claude", "summary": "Поддержка разбанила аккаунт.", "state": "resolved", "src": [501, 502]}]}',
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+                }
+
+        res2 = await run_chat_dream(db, engine, FakeResolveLLM(), -777, force=True)
+        assert res2["ok"]
+        assert res2["applied"]["storylines"] == 1
+        await engine.publish_world_snapshot(-777, force=True)
+        sit_row = await (await db.conn.execute(
+            "SELECT m.status, s.stage, s.heat FROM memory_items m JOIN situation_details s ON s.item_version_id=m.id WHERE m.scope_chat_id=-777 AND m.family='situation'"
+        )).fetchone()
+        assert sit_row is not None and sit_row[0] == "archived" and sit_row[1] == "archived" and float(sit_row[2]) == 0.0
+        snap2 = await (await db.conn.execute("SELECT world_text FROM memory_snapshots WHERE chat_id=-777")).fetchone()
+        assert not snap2 or "Баны Claude" not in snap2[0]
     finally:
         await db.close()
 

@@ -484,7 +484,16 @@ async def _call_style_llm(
     session_key: str,
     timeout: float,
 ) -> dict[str, Any]:
-    """Call primary StyleCoach model with one fast fail-over between custom/ and opencode-go/ GLM."""
+    """Call primary StyleCoach model with one fast fail-over between custom/ and opencode-go/ GLM.
+
+    When a cross-provider fallback is configured, caps primary timeout so fail-over still completes
+    within Terra's 8s step-1 join window instead of timing out as `late_cancelled`.
+    """
+    fb = _style_coach_fallback_model(mdl, llm)
+    has_fb = bool(fb and fb != mdl)
+    eff_total = max(2.0, float(timeout))
+    primary_strong = mdl.lower().endswith("/glm-5.4") or mdl.lower() == "glm-5.4"
+    primary_to = min(eff_total, 8.0 if primary_strong else 4.0) if (has_fb and eff_total > 4.5) else eff_total
     try:
         return await asyncio.wait_for(
             llm.chat_complete(
@@ -500,20 +509,19 @@ async def _call_style_llm(
                 session_key=session_key,
                 allow_fallback=False,
                 allow_empty=True,
-                timeout=timeout,
+                timeout=primary_to,
             ),
-            timeout=timeout + 0.5,
+            timeout=primary_to + 0.35,
         )
     except asyncio.CancelledError:
         raise
     except Exception as first_err:
-        fb = _style_coach_fallback_model(mdl, llm)
-        if not fb or fb == mdl:
+        if not has_fb:
             raise
         log.warning("StyleCoach %s failed (%s); falling back to %s", mdl, str(first_err)[:120], fb)
         fb_strong = fb.lower().endswith("/glm-5.4") or fb.lower() == "glm-5.4"
-        fb_to = min(max(2.0, timeout), 10.0)
-        return await asyncio.wait_for(
+        fb_to = min(max(2.0, eff_total - primary_to), 8.0 if fb_strong else 3.8)
+        res_fb = await asyncio.wait_for(
             llm.chat_complete(
                 messages=[
                     {"role": "system", "content": sys_msg},
@@ -529,8 +537,14 @@ async def _call_style_llm(
                 allow_empty=True,
                 timeout=fb_to,
             ),
-            timeout=fb_to + 0.5,
+            timeout=fb_to + 0.35,
         )
+        if isinstance(res_fb, dict):
+            res_fb = dict(res_fb)
+            res_fb["_fallback_used"] = True
+            res_fb["_primary_model"] = mdl
+            res_fb["_primary_error"] = f"{type(first_err).__name__}: {str(first_err)[:100]}"
+        return res_fb
 
 
 async def generate_style_coach_hint(
@@ -630,6 +644,8 @@ async def generate_style_coach_hint(
                 "skipped": True,
                 "error_kind": "skip_coach",
                 "model": str((res or {}).get("model") or mdl),
+                "fallback_used": bool((res or {}).get("_fallback_used", False)),
+                "primary_error": str((res or {}).get("_primary_error") or ""),
                 "intensity": lvl,
                 "latency_ms": lat_ms,
                 "error": "",
@@ -643,6 +659,8 @@ async def generate_style_coach_hint(
             "skipped": False,
             "error_kind": "ok" if hint else "empty_hint",
             "model": str((res or {}).get("model") or mdl),
+            "fallback_used": bool((res or {}).get("_fallback_used", False)),
+            "primary_error": str((res or {}).get("_primary_error") or ""),
             "intensity": lvl,
             "latency_ms": lat_ms,
             "error": "" if hint else "empty_hint",

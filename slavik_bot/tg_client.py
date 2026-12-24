@@ -231,7 +231,11 @@ def _permissions_allow_send(permissions: Any, chat_entity: Any = None) -> Option
     participant = getattr(permissions, "participant", None)
     br = getattr(participant, "banned_rights", None)
     if getattr(permissions, "is_banned", False) or br is not None:
-        if br is not None and (getattr(br, "send_messages", False) or getattr(br, "view_messages", False)):
+        if br is not None and (
+            getattr(br, "send_messages", False)
+            or getattr(br, "send_plain", False)
+            or getattr(br, "view_messages", False)
+        ):
             until = getattr(br, "until_date", None)
             if until is not None:
                 ts = until.timestamp() if hasattr(until, "timestamp") else float(until)
@@ -240,7 +244,7 @@ def _permissions_allow_send(permissions: Any, chat_entity: Any = None) -> Option
             else:
                 return False
     dbr = getattr(chat_entity, "default_banned_rights", None)
-    if dbr is not None and getattr(dbr, "send_messages", False):
+    if dbr is not None and (getattr(dbr, "send_messages", False) or getattr(dbr, "send_plain", False)):
         return False
     if getattr(permissions, "has_default_permissions", False) or getattr(permissions, "is_banned", False):
         return True
@@ -4595,10 +4599,16 @@ class SlavikUserbot:
         matched_stickers: list[dict[str, Any]] = []
         matched_gifs: list[dict[str, Any]] = []
         recent_media_note = ""
+        _s1_bg_task: Optional[asyncio.Task] = None
         if _media_task is not None:
             try:
                 matched_stickers, matched_gifs = await _media_task
-            except Exception:
+            except BaseException as _me:
+                if not isinstance(_me, Exception):
+                    for _t in (_art_orig_task, _terra_inputs, _enrichment):
+                        if _t is not None and not _t.done():
+                            _t.cancel()
+                    raise
                 matched_stickers, matched_gifs = [], []
             if not stickers:
                 matched_stickers = []
@@ -4641,10 +4651,13 @@ class SlavikUserbot:
             coach_trigger += "\n" + before_coach
             recall_query += "\n" + before_coach
 
+        _sem_focus_q = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip()]))[:200]
+
         async def _run_s1_recall():
             return await self.memory_engine.recall_system1(
                 chat_id=chat_id,
                 query=recall_query,
+                semantic_query=_sem_focus_q,
                 sender_id=sender_id,
                 thread_id=thread_id,
                 focused_user_ids=focused_uids,
@@ -4653,173 +4666,179 @@ class SlavikUserbot:
 
         _s1_bg_task = asyncio.create_task(_run_s1_recall())
 
-        model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
-        reply_block = ""
-        if reply_to_id:
-            tgt = tgt_for_recall or await self.db.get_message_by_id(chat_id, int(reply_to_id))
-            if tgt:
-                _tgt_mt = str(tgt.get("media_type") or "").strip().lower()
-                _tgt_md = str(tgt.get("media_desc") or "").strip()
-                if _tgt_mt in ("фото", "картинка-файл", "стикер", "photo", "sticker") and (
-                    not _tgt_md
-                    or _tgt_md.startswith("эмодзи ")
-                    or (_tgt_mt in ("стикер", "sticker") and _tgt_md.startswith("пак ") and " | " not in _tgt_md)
-                    or len(_tgt_md) < 18
-                ):
-                    try:
-                        _v_desc = await self.db.get_vault_desc_by_msg_id(chat_id, int(reply_to_id))
-                        if not _v_desc and self.client is not None:
-                            _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id))
-                            if _r_msg and getattr(_r_msg, "media", None):
-                                _, _v_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=5.0)
-                                _v_desc = (_v_desc or "").strip()
-                        if _v_desc and not _v_desc.startswith("эмодзи "):
-                            tgt = dict(tgt)
-                            tgt["media_desc"] = _v_desc[:500]
-                            await self.db.update_message_media_desc(chat_id, int(reply_to_id), _v_desc[:500])
-                    except Exception as _ve:
-                        log.debug("On-demand reply vision skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ve)
-                elif _tgt_mt in ("голосовое", "кружок", "аудио", "voice", "audio", "video_note"):
-                    _audio_meta_re = re.compile(
-                        r"длительность|duration|Расшифровка|кружок|голосовое|аудио|Трек|Исполнитель|файл|Речь в кружке",
-                        flags=re.I,
-                    )
-                    if not re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _tgt_md)):
-                        # Review #1561: transcribe the reply target on demand (bounded) so Slavik actually hears it.
-                        try:
-                            _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id)) if self.client is not None else None
-                            if _r_msg and getattr(_r_msg, "media", None):
-                                _, _a_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=20.0)
-                                _a_desc = (_a_desc or "").strip()
-                                if _a_desc and re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _a_desc)):
-                                    if _a_desc.startswith(("Расшифровка", "Речь в кружке:")):
-                                        _a_saved = _a_desc[:700]
-                                    else:
-                                        _a_saved = f"Расшифровка ({_tgt_mt}): {_a_desc}"[:700]
-                                    tgt = dict(tgt)
-                                    tgt["media_desc"] = _a_saved
-                                    await self.db.update_message_media_desc(chat_id, int(reply_to_id), _a_saved)
-                        except Exception as _ae:
-                            log.debug("On-demand reply STT skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ae)
-                # On-demand button refresh when replying to an older bot message whose buttons_json wasn't stored yet
-                _tgt_sn = str(tgt.get("sender_name") or "")
-                _tgt_su = str(tgt.get("sender_username") or "").lower()
-                if (
-                    not tgt.get("buttons_json")
-                    and self.client is not None
-                    and ("[бот]" in _tgt_sn or _tgt_su.endswith("bot"))
-                ):
-                    try:
-                        from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
-                        _rb_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=int(reply_to_id)), timeout=2.0)
-                        if isinstance(_rb_msg, list):
-                            _rb_msg = _rb_msg[0] if _rb_msg else None
-                        _rb_bj = serialize_buttons_json(extract_buttons_from_message(_rb_msg))
-                        if _rb_bj:
-                            tgt = dict(tgt)
-                            tgt["buttons_json"] = _rb_bj
-                            if hasattr(self.db, "update_message_buttons"):
-                                await self.db.update_message_buttons(chat_id, int(reply_to_id), _rb_bj)
-                    except Exception:
-                        pass
-                from .context_threads import build_reply_thread_and_artifact_block
-                reply_block = await build_reply_thread_and_artifact_block(
-                    self.db,
-                    chat_id=chat_id,
-                    sender_name=sender_name,
-                    reply_to_id=int(reply_to_id),
-                    tgt=tgt,
-                    quote_text=quote_text,
-                    can_edit_own=bool(eff_is_owner or time.time() - float(tgt.get("ts") or 0) < 1700),
-                )
-
-        # Pure AI agency: no hardcoded keyword-regex skill router; only approved custom skills & active workspace chart file
-        skill_hint = self.skills_forge.match_approved_custom_skill(trigger_text)
         try:
-            _lc_path = self.sandbox.workspace_for(chat_id, is_owner=eff_is_owner) / ".last_chart.py"
-            _lc_in_sb = "/workspace/.last_chart.py"
-            if not _lc_path.is_file() and eff_is_owner:
-                _alt_lc = self.sandbox.workspace_for(chat_id, is_owner=False) / ".last_chart.py"
-                if _alt_lc.is_file():
-                    _lc_path = _alt_lc
-                    _lc_in_sb = "/chat_workspace/.last_chart.py"
-            if _lc_path.is_file() and (time.time() - _lc_path.stat().st_mtime) < 5400 and (
-                "создано в python_repl (" in (reply_block or "").lower()
-                or (time.time() - _lc_path.stat().st_mtime) < 900
-            ):
-                _lc_note = (
-                    f"В песочнице сохранён код недавнего графика `{_lc_in_sb}` "
-                    "(при необходимости доработать прошлый график его можно прочитать и поправить; для новой темы рисуй свободно с нуля)."
-                )
-                skill_hint = f"{skill_hint}\n{_lc_note}" if skill_hint else _lc_note
-        except Exception:
-            pass
-        skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
-        if repeat_note:
-            skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
-        visual_note = str(_visual_focus_note or "")
-        from .turn_context import speaker_context
-        speaker_note = speaker_context(recent, sender_id, msg_id, thread_id, reply_to_id)
-        visual_note = "\n".join(filter(None, (speaker_note, visual_note)))
-        if visual_note:
-            skill_block += "\n\n" + visual_note
-        initial_row = None
-        if live_direct:
-            pending = str(_pending_brief_str or "")
-            if pending:
-                coach_trigger += "\nТекущие задания автора (данные): " + pending
-                skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
-            if getattr(self, "bg_tasks", None) is not None:
-                bg_pending = self.bg_tasks.pending_brief(chat_id)
-                if bg_pending:
-                    coach_trigger += "\nАктивные фоновые задачи чата: " + bg_pending
-                    skill_block += "\n\n### Активные фоновые задачи в этом чате\n" + bg_pending
-            from .context_threads import edit_map
-            if versions := edit_map(art_versions):
-                skill_block += "\n\n" + versions
-            initial_row = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
-            if initial_row is None:
-                initial_row = await self.db.get_message_by_id(chat_id, msg_id)
-            if initial_row and (initial_row.get("media_type") or initial_row.get("reply_to_msg_id")):
-                from .context_threads import previous_media_request
-                try:
-                    previous = await asyncio.wait_for(previous_media_request(
-                        self.db, chat_id, sender_id, thread_id, initial_row), timeout=1.0)
-                    if previous:
-                        skill_block += "\n\n" + previous
-                except Exception as exc:
-                    log.debug("Prior media agreements skipped: %s", type(exc).__name__)
-        if _art_orig_task is not None:
+            model = chat.get("model_override") or await self.db.get_setting("chat_model", self.settings.default_chat_model)
+            reply_block = ""
+            if reply_to_id:
+                tgt = tgt_for_recall or await self.db.get_message_by_id(chat_id, int(reply_to_id))
+                if tgt:
+                    _tgt_mt = str(tgt.get("media_type") or "").strip().lower()
+                    _tgt_md = str(tgt.get("media_desc") or "").strip()
+                    if _tgt_mt in ("фото", "картинка-файл", "стикер", "photo", "sticker") and (
+                        not _tgt_md
+                        or _tgt_md.startswith("эмодзи ")
+                        or (_tgt_mt in ("стикер", "sticker") and _tgt_md.startswith("пак ") and " | " not in _tgt_md)
+                        or len(_tgt_md) < 18
+                    ):
+                        try:
+                            _v_desc = await self.db.get_vault_desc_by_msg_id(chat_id, int(reply_to_id))
+                            if not _v_desc and self.client is not None:
+                                _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id))
+                                if _r_msg and getattr(_r_msg, "media", None):
+                                    _, _v_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=5.0)
+                                    _v_desc = (_v_desc or "").strip()
+                            if _v_desc and not _v_desc.startswith("эмодзи "):
+                                tgt = dict(tgt)
+                                tgt["media_desc"] = _v_desc[:500]
+                                await self.db.update_message_media_desc(chat_id, int(reply_to_id), _v_desc[:500])
+                        except Exception as _ve:
+                            log.debug("On-demand reply vision skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ve)
+                    elif _tgt_mt in ("голосовое", "кружок", "аудио", "voice", "audio", "video_note"):
+                        _audio_meta_re = re.compile(
+                            r"длительность|duration|Расшифровка|кружок|голосовое|аудио|Трек|Исполнитель|файл|Речь в кружке",
+                            flags=re.I,
+                        )
+                        if not re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _tgt_md)):
+                            # Review #1561: transcribe the reply target on demand (bounded) so Slavik actually hears it.
+                            try:
+                                _r_msg = await self.client.get_messages(chat_id, ids=int(reply_to_id)) if self.client is not None else None
+                                if _r_msg and getattr(_r_msg, "media", None):
+                                    _, _a_desc = await asyncio.wait_for(self._describe_incoming_media(_r_msg, chat), timeout=20.0)
+                                    _a_desc = (_a_desc or "").strip()
+                                    if _a_desc and re.search(r"[А-Яа-яЁёA-Za-z]{3,}", _audio_meta_re.sub("", _a_desc)):
+                                        if _a_desc.startswith(("Расшифровка", "Речь в кружке:")):
+                                            _a_saved = _a_desc[:700]
+                                        else:
+                                            _a_saved = f"Расшифровка ({_tgt_mt}): {_a_desc}"[:700]
+                                        tgt = dict(tgt)
+                                        tgt["media_desc"] = _a_saved
+                                        await self.db.update_message_media_desc(chat_id, int(reply_to_id), _a_saved)
+                            except Exception as _ae:
+                                log.debug("On-demand reply STT skipped chat=%s msg=%s: %s", chat_id, reply_to_id, _ae)
+                    # On-demand button refresh when replying to an older bot message whose buttons_json wasn't stored yet
+                    _tgt_sn = str(tgt.get("sender_name") or "")
+                    _tgt_su = str(tgt.get("sender_username") or "").lower()
+                    if (
+                        not tgt.get("buttons_json")
+                        and self.client is not None
+                        and ("[бот]" in _tgt_sn or _tgt_su.endswith("bot"))
+                    ):
+                        try:
+                            from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
+                            _rb_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=int(reply_to_id)), timeout=2.0)
+                            if isinstance(_rb_msg, list):
+                                _rb_msg = _rb_msg[0] if _rb_msg else None
+                            _rb_bj = serialize_buttons_json(extract_buttons_from_message(_rb_msg))
+                            if _rb_bj:
+                                tgt = dict(tgt)
+                                tgt["buttons_json"] = _rb_bj
+                                if hasattr(self.db, "update_message_buttons"):
+                                    await self.db.update_message_buttons(chat_id, int(reply_to_id), _rb_bj)
+                        except Exception:
+                            pass
+                    from .context_threads import build_reply_thread_and_artifact_block
+                    reply_block = await build_reply_thread_and_artifact_block(
+                        self.db,
+                        chat_id=chat_id,
+                        sender_name=sender_name,
+                        reply_to_id=int(reply_to_id),
+                        tgt=tgt,
+                        quote_text=quote_text,
+                        can_edit_own=bool(eff_is_owner or time.time() - float(tgt.get("ts") or 0) < 1700),
+                    )
+
+            # Pure AI agency: no hardcoded keyword-regex skill router; only approved custom skills & active workspace chart file
+            skill_hint = self.skills_forge.match_approved_custom_skill(trigger_text)
             try:
-                await _art_orig_task
+                _lc_path = self.sandbox.workspace_for(chat_id, is_owner=eff_is_owner) / ".last_chart.py"
+                _lc_in_sb = "/workspace/.last_chart.py"
+                if not _lc_path.is_file() and eff_is_owner:
+                    _alt_lc = self.sandbox.workspace_for(chat_id, is_owner=False) / ".last_chart.py"
+                    if _alt_lc.is_file():
+                        _lc_path = _alt_lc
+                        _lc_in_sb = "/chat_workspace/.last_chart.py"
+                if _lc_path.is_file() and (time.time() - _lc_path.stat().st_mtime) < 5400 and (
+                    "создано в python_repl (" in (reply_block or "").lower()
+                    or (time.time() - _lc_path.stat().st_mtime) < 900
+                ):
+                    _lc_note = (
+                        f"В песочнице сохранён код недавнего графика `{_lc_in_sb}` "
+                        "(при необходимости доработать прошлый график его можно прочитать и поправить; для новой темы рисуй свободно с нуля)."
+                    )
+                    skill_hint = f"{skill_hint}\n{_lc_note}" if skill_hint else _lc_note
             except Exception:
                 pass
-        stable_world_block = ""
-        s1_res = None
-        style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
-        style_coach_block = ""
-        style_coach_echo = ""
-        _sc_bg_task: Optional[asyncio.Task] = None
-        _sc_delivery_stage = ""
-        _sc_generated = False
-        _sc_overlap_ms = 0
-        _sc_ctx_chars = 0
-        _sc_started_t0 = 0.0
-        _pre_marks.append(("reply_visual_series", time.monotonic()))
-        _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
-        _sc_mdl = (
-            str(chat.get("style_coach_model_override") or "").strip()
-            or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
-            or DEFAULT_STYLE_COACH_MODEL
-        )
-        _sc_int = (
-            str(chat.get("style_coach_intensity_override") or "").strip()
-            or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
-            or DEFAULT_STYLE_COACH_INTENSITY
-        )
-        _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
-        _sc_extra_ctx = ""
-        _skip_sc = False
+            skill_block = f"\n\n### ПОДСКАЗКА ИНСТРУМЕНТА\n{skill_hint}" if skill_hint else ""
+            if repeat_note:
+                skill_block += f"\n\n### ПОВТОР ПРОСЬБЫ\n{repeat_note}"
+            visual_note = str(_visual_focus_note or "")
+            from .turn_context import speaker_context
+            speaker_note = speaker_context(recent, sender_id, msg_id, thread_id, reply_to_id)
+            visual_note = "\n".join(filter(None, (speaker_note, visual_note)))
+            if visual_note:
+                skill_block += "\n\n" + visual_note
+            initial_row = None
+            if live_direct:
+                pending = str(_pending_brief_str or "")
+                if pending:
+                    coach_trigger += "\nТекущие задания автора (данные): " + pending
+                    skill_block += "\n\n### Уже запущенные разборы этого автора в этом чате\n" + pending
+                if getattr(self, "bg_tasks", None) is not None:
+                    bg_pending = self.bg_tasks.pending_brief(chat_id)
+                    if bg_pending:
+                        coach_trigger += "\nАктивные фоновые задачи чата: " + bg_pending
+                        skill_block += "\n\n### Активные фоновые задачи в этом чате\n" + bg_pending
+                from .context_threads import edit_map
+                if versions := edit_map(art_versions):
+                    skill_block += "\n\n" + versions
+                initial_row = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
+                if initial_row is None:
+                    initial_row = await self.db.get_message_by_id(chat_id, msg_id)
+                if initial_row and (initial_row.get("media_type") or initial_row.get("reply_to_msg_id")):
+                    from .context_threads import previous_media_request
+                    try:
+                        previous = await asyncio.wait_for(previous_media_request(
+                            self.db, chat_id, sender_id, thread_id, initial_row), timeout=1.0)
+                        if previous:
+                            skill_block += "\n\n" + previous
+                    except Exception as exc:
+                        log.debug("Prior media agreements skipped: %s", type(exc).__name__)
+            if _art_orig_task is not None:
+                try:
+                    await _art_orig_task
+                except Exception:
+                    pass
+            stable_world_block = ""
+            s1_res = None
+            style_coach_res: dict[str, Any] = {"ok": False, "hint": "", "latency_ms": 0, "model": "", "intensity": ""}
+            style_coach_block = ""
+            style_coach_echo = ""
+            _sc_bg_task: Optional[asyncio.Task] = None
+            _sc_delivery_stage = ""
+            _sc_generated = False
+            _sc_overlap_ms = 0
+            _sc_ctx_chars = 0
+            _sc_started_t0 = 0.0
+            _pre_marks.append(("reply_visual_series", time.monotonic()))
+            _sc_enabled = str(await self.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
+            _sc_mdl = (
+                str(chat.get("style_coach_model_override") or "").strip()
+                or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
+                or DEFAULT_STYLE_COACH_MODEL
+            )
+            _sc_int = (
+                str(chat.get("style_coach_intensity_override") or "").strip()
+                or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
+                or DEFAULT_STYLE_COACH_INTENSITY
+            )
+            _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
+            _sc_extra_ctx = ""
+            _skip_sc = False
+        except BaseException:
+            for _t in (_s1_bg_task, _art_orig_task, _terra_inputs, _enrichment):
+                if _t is not None and not _t.done():
+                    _t.cancel()
+            raise
 
         assoc_res = None
         dyn_ctx = ""  # associations and source provenance appended after the base context
@@ -5160,12 +5179,9 @@ class SlavikUserbot:
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
         except BaseException:
-            if _sc_bg_task is not None and not _sc_bg_task.done():
-                _sc_bg_task.cancel()
-            if _s1_bg_task is not None and not _s1_bg_task.done():
-                _s1_bg_task.cancel()
-            if _art_orig_task is not None and not _art_orig_task.done():
-                _art_orig_task.cancel()
+            for _t in (_sc_bg_task, _s1_bg_task, _art_orig_task, _terra_inputs, _enrichment):
+                if _t is not None and not _t.done():
+                    _t.cancel()
             raise
 
         if _is_slavik_persona and chat.get("persona_facets"):
@@ -6013,9 +6029,22 @@ class SlavikUserbot:
                 try:
                     style_coach_res = await _sc_bg_task
                 except asyncio.CancelledError:
-                    style_coach_res = {"ok": False, "error_kind": "late_cancelled"}
+                    _late_ms = int((time.monotonic() - _sc_started_t0) * 1000) if _sc_started_t0 > 0 else 0
+                    style_coach_res = {
+                        "ok": False,
+                        "error_kind": "late_cancelled",
+                        "latency_ms": _late_ms,
+                        "model": _sc_mdl,
+                        "intensity": _sc_int,
+                    }
                 except Exception as exc:
-                    style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
+                    _err_ms = int((time.monotonic() - _sc_started_t0) * 1000) if _sc_started_t0 > 0 else 0
+                    style_coach_res = {
+                        "ok": False,
+                        "error_kind": "error",
+                        "error": type(exc).__name__,
+                        "latency_ms": _err_ms,
+                    }
             _sc_generated = bool(style_coach_res.get("ok") and style_coach_res.get("hint"))
             _sc_kind = str(style_coach_res.get("error_kind") or "")
             if _sc_kind in ("ok", "skip_coach", "empty_hint"):
@@ -6030,6 +6059,9 @@ class SlavikUserbot:
                     ms=int(style_coach_res.get("latency_ms") or 0), ok=bool(_sc_delivery_stage or skipped),
                     echo_info=False, data={
                         "model": style_coach_res.get("model") or _sc_mdl,
+                        "requested_model": _sc_mdl,
+                        "fallback_used": bool(style_coach_res.get("fallback_used", False)),
+                        "primary_error": str(style_coach_res.get("primary_error") or "")[:140],
                         "intensity": style_coach_res.get("intensity") or _sc_int,
                         "error": style_coach_res.get("error") or ("missed_step1_window" if missed else ""),
                         "error_kind": "missed_step1" if missed else style_coach_res.get("error_kind", ""),
@@ -6605,6 +6637,7 @@ class SlavikUserbot:
                 _failed_steps.append(trace_steps[-1])
                 tool_errors_count += 1
         if (getattr(message_charge, "msg_window_id", 0) and getattr(tctx, "managed_own_work", False)
+                and not getattr(tctx, "non_control_work_in_turn", False)
                 and not chat.get("strict_hard_limits") and bool(tool_names)
                 and set(tool_names) <= {"background_task", "delete_my_message"} and not tctx.art_jobs_spawned_in_turn):
             try:

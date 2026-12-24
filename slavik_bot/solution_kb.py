@@ -372,7 +372,7 @@ async def harvest_chat_solutions(
     )
     data = _extract_json_obj(str((res or {}).get("content") or ""))
     if not data:
-        return {"added": 0, "outdated": 0, "confirmed": 0}
+        return {"added": 0, "outdated": 0, "confirmed": 0, "parse_error": True}
 
     added = outdated = confirmed = 0
     for item in (data.get("new_cards") or [])[:3]:

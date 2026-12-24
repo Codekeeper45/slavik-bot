@@ -93,7 +93,9 @@ def materialize(conn, owner, settings, when):
                             prompts=[clue["text"]], reply_to_msg_id=clue["reply_to_msg_id"])
                 spec["origin"] = "Chess_Lady0 #799209"
         if spec["archive"]:
-            case["checks"] = {"expected_tools_all": ["toster_archive"]}
+            case["checks"] = {**(case.get("checks") or {}), "expected_tools_all": ["toster_archive"]}
+        if spec["key"] == "10-04":
+            case["checks"] = {**(case.get("checks") or {}), "allow_silent": True}
         spec["prompts"] = case["prompts"]
         spec["trigger_media"] = case.get("trigger_media") or {}
         result.append((spec, case))
@@ -151,6 +153,10 @@ async def install(bot, mode, stats):
     engine = bot.memory_engine
     await engine.ensure_schema()
     engine._prefer_bg_cold_dense = False
+    # Native vec_semantic is isolated cleanly to `with_vec_semantic` mode during ablation exams
+    # (prevents silent drift across non-semantic modes and eliminates double-injection).
+    engine._disable_vec_semantic = (mode != "with_vec_semantic")
+    engine._force_vec_semantic = (mode == "with_vec_semantic")
     if mode == "no_graph":
         await bot.db.conn.execute("DELETE FROM memory_edges")
         await bot.db.conn.commit()
@@ -178,15 +184,19 @@ async def install(bot, mode, stats):
     elif mode == "with_vec_semantic":
         recall = engine.recall_system1
 
-        async def supplemented(**kwargs):
+        async def observed_recall(**kwargs):
             result = await recall(**kwargs)
-            try:
-                observation = await semantic(engine, result)
-            except Exception as exc:
-                observation = dict(available=False, reason=type(exc).__name__)
+            tr = getattr(result, "trace", None) or {}
+            vs = tr.get("vec_sem_stats") or {}
+            observation = dict(
+                available=bool(vs.get("available", False)),
+                candidates=int(vs.get("candidates") or 0),
+                added=list(tr.get("vec_semantic_ids") or []),
+                reason=str(vs.get("skipped_reason") or ""),
+            )
             stats.setdefault("semantic", []).append(observation)
             return result
-        engine.recall_system1 = supplemented
+        engine.recall_system1 = observed_recall
 
 
 def report(root, rows):

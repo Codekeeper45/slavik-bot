@@ -441,6 +441,7 @@ async def run_chat_afterthought(
 
     ep_blocks: list[str] = []
     evidence = {}
+    traces_matched = 0
     for gkey, items in list(groups.items())[:8]:
         first = items[0]
         bmid = int(first.get("bot_msg_id") or 0)
@@ -452,6 +453,7 @@ async def run_chat_afterthought(
 
         lines_g = [f"--- Эпизод ({gkey}) ---"]
         if tr:
+            traces_matched += 1
             t_uid = int(tr.get("user_id") or 0)
             t_mid = int(tr.get("trigger_msg_id") or 0)
             lines_g.append(
@@ -466,10 +468,9 @@ async def run_chat_afterthought(
                         f"SELECT id, statement FROM memory_items WHERE (scope_chat_id=? OR scope_chat_id=0) AND id IN ({marks}) "
                         "AND status IN ('active','cooling') AND superseded_by_id IS NULL", (cid, *ids))
                     reply = bm["text"][:500]
-                    fallback_reply = str(tr.get("final_text") or "")[:500]
                     lines_g.append(f"Доставлено #{bmid}: {reply}")
                     for iid, statement in await rows.fetchall():
-                        evidence[bmid, iid] = (tr["turn_id"], reply, fallback_reply)
+                        evidence[bmid, iid] = (tr["turn_id"], reply)
                         lines_g.append(f"Показано для #{bmid} M-{iid}: {statement[:120]}")
             if tr.get("final_text"):
                 lines_g.append(f"Ответ Славика: «{str(tr['final_text'])[:240]}»")
@@ -727,6 +728,12 @@ async def run_chat_afterthought(
             )
         except Exception:
             pass
+    uir_funnel = {
+        "traces_matched": traces_matched,
+        "pairs_shown": len(evidence),
+        "raw": applied["used_in_reply_raw"],
+        "credited": applied["used_in_reply"],
+    }
     emit_event(
         "afterthought_run",
         chat_id=cid,
@@ -740,6 +747,7 @@ async def run_chat_afterthought(
             "cost_usd": round(cost_usd, 6),
             "verify": vstats,
             "applied": applied,
+            "uir_funnel": uir_funnel,
         },
     )
     return {
@@ -751,6 +759,7 @@ async def run_chat_afterthought(
         "cost_usd": round(cost_usd, 6),
         "verify": vstats,
         "applied": applied,
+        "uir_funnel": uir_funnel,
     }
 
 def _parse_ref_int(v: Any) -> int:
@@ -765,7 +774,8 @@ def _parse_ref_int(v: Any) -> int:
 
 async def _credit_replies(engine, parsed, evidence):
     def _norm(s: str) -> str:
-        cleaned = re.sub(r"[^\w\s]", " ", str(s or "").casefold().replace("ё", "е"))
+        t = str(s or "").casefold().replace("ё", "е").replace("−", "-").replace("–", "-")
+        cleaned = re.sub(r"[^\w\s+\-%]", " ", t)
         return " ".join(cleaned.split())
     credited = 0
     if not isinstance(parsed.get("used_in_reply"), list):
@@ -779,8 +789,9 @@ async def _credit_replies(engine, parsed, evidence):
             continue
         ev = evidence[key]
         turn_id = ev[0]
-        reply_texts = [ev[1]] + ([ev[2]] if len(ev) > 2 and ev[2] else [])
-        if any(quote in _norm(rt) for rt in reply_texts):
+        # Verify strictly against the actually delivered message text (ev[1]); only fall back if ev[1] is absent.
+        delivered_text = ev[1] if len(ev) > 1 and ev[1] else (ev[2] if len(ev) > 2 else "")
+        if delivered_text and quote in _norm(delivered_text):
             credited += int(await engine.record_verified_use(
                 turn_id=turn_id, item_version_id=key[1], use_kind="used_in_reply"))
     return credited

@@ -469,7 +469,7 @@ async def cool_down_item(engine: Any, *, chat_id: int, item_id: int, reason: str
     cid, iid, now = int(chat_id), int(item_id), time.time()
     async with engine.db._write_lock:
         cur = await engine.conn.execute(
-            "SELECT id, scope_chat_id, status, pinned, authority_tier FROM memory_items WHERE id = ?",
+            "SELECT id, scope_chat_id, family, status, pinned, authority_tier FROM memory_items WHERE id = ?",
             (iid,),
         )
         row = await cur.fetchone()
@@ -481,6 +481,11 @@ async def cool_down_item(engine: Any, *, chat_id: int, item_id: int, reason: str
             "UPDATE memory_items SET status = 'cooling', modified_at = ? WHERE id = ?",
             (now, iid),
         )
+        if str(row["family"] or "") == "situation":
+            await engine.conn.execute(
+                "UPDATE situation_details SET stage = 'cooling' WHERE item_version_id = ?",
+                (iid,),
+            )
         await engine.conn.commit()
     engine._bump_corpus_rev(cid)
     return {"ok": True, "id": iid, "status": "cooling", "reason": reason}

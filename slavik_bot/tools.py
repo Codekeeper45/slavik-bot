@@ -114,6 +114,7 @@ class ToolContext:
     updates: Any = None
     jobs_enabled: bool = False
     managed_own_work: bool = False
+    non_control_work_in_turn: bool = False
     bg_tasks_enabled: bool = False
     bg_tasks: Any = None
     bg_turn_tools: list[dict[str, Any]] = field(default_factory=list)
@@ -929,6 +930,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         await c.db.delete_messages_by_ids(c.chat_id, verified)
         if not move_to_topic:
             c.managed_own_work = True
+        else:
+            c.non_control_work_in_turn = True
         await c.db.log_audit(
             "delete_own",
             chat_id=c.chat_id,

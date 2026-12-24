@@ -475,12 +475,22 @@ class ToolDispatchMixin:
                 # A correction of a picture that is still being drawn, when Slavik says so (he sees the running orders).
                 amend_id = str(args.get("amend_job_id") or "").strip().lstrip("#")
                 if amend_id:
-                    res_am = c.art.attach_clarification_to_active_job(c.chat_id, prompt, target_job_id=amend_id,
-                        **({"exact_caption": exact} if "exact_caption" in args else {}))
+                    res_am = c.art.attach_clarification_to_active_job(
+                        c.chat_id,
+                        prompt,
+                        user_id=int(c.sender_id or 0),
+                        is_owner=bool(c.is_owner),
+                        target_job_id=amend_id,
+                        **({"exact_caption": exact} if "exact_caption" in args else {}),
+                    )
                     if not res_am:
                         return (
                             f"Ошибка: заказ #{amend_id} сейчас не рисуется (уже готов, уходит в чат или такого нет), поправить на ходу нельзя. "
                             "Готовую картинку правят новым вызовом: edit_mode=true и её сообщение в ref_msg_ids."
+                        )
+                    if res_am.get("denied") or res_am.get("ok") is False:
+                        return (
+                            f"Ошибка: заказ #{amend_id} чужой — править чужой идущий арт на ходу нельзя (только автор заказа или владелец)."
                         )
                     when = "учтётся сразу" if res_am.get("folded") else "ляжет на готовый кадр перед отправкой"
                     has_new_refs = any(args.get(k) for k in ("ref_msg_ids", "ref_media_ids", "ref_urls", "participant_names", "include_sender_avatar"))

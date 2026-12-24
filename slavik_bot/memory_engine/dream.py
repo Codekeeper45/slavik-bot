@@ -825,14 +825,18 @@ async def run_chat_dream(
                 cur_ex = await memory_engine.ro_conn.execute(
                     """SELECT id FROM memory_items
                        WHERE scope_chat_id = ? AND family = 'situation' AND slot_key = ?
-                         AND status = 'active' AND superseded_by_id IS NULL""",
+                         AND status IN ('active', 'cooling') AND superseded_by_id IS NULL""",
                     (cid, slot_st),
                 )
                 for rx in await cur_ex.fetchall():
-                    r_cd_st = await memory_engine.cool_down_item(
-                        chat_id=cid, item_id=int(rx["id"]), reason=f"storyline_resolved #{st['src'][0]}"
+                    r_arch_st = await memory_engine.change_item(
+                        item_id=int(rx["id"]),
+                        op="archive",
+                        authority_tier=int(AuthorityTier.ADMIN_POLICY),
+                        reason=f"storyline_resolved #{st['src'][0]}",
+                        expected_chat_id=cid,
                     )
-                    if r_cd_st.get("ok"):
+                    if r_arch_st.get("ok"):
                         applied["storylines"] += 1
                         mutated_items = True
             else:
@@ -908,28 +912,22 @@ async def run_chat_dream(
         except Exception as e:
             log.debug("Dream cool_down skipped: %s", e)
 
-    # 5b. Deterministic zero-use noise hygiene: gently cool old (>21d) low-salience unpinned atomic items
-    # that have never earned a verified use (`used_in_reply` / `opened_and_delivered`), capped at 15/night.
+    # 5b. Zero-use hygiene (v34.4.1 DRY-RUN ONLY): measure stale (>21d) low-salience zero-use candidates
+    # without auto-cooling until `used_in_reply` attribution telemetry is verified live in production.
     try:
         stale_cutoff = time.time() - 21.0 * 86400.0
         cur_stale = await memory_engine.ro_conn.execute(
-            """SELECT id FROM memory_items
+            """SELECT COUNT(*) FROM memory_items
                WHERE scope_chat_id = ? AND family = 'atomic' AND status = 'active'
                  AND superseded_by_id IS NULL AND COALESCE(pinned, 0) = 0
                  AND COALESCE(authority_tier, 0) <= 1 AND COALESCE(salience, 5) <= 5
-                 AND COALESCE(verified_use_count, 0) = 0 AND authored_at < ?
-               ORDER BY authored_at ASC LIMIT 15""",
+                 AND COALESCE(verified_use_count, 0) = 0 AND authored_at < ?""",
             (cid, stale_cutoff),
         )
-        for rs in await cur_stale.fetchall():
-            r_sc = await memory_engine.cool_down_item(
-                chat_id=cid, item_id=int(rs["id"]), reason="dream_stale_zero_use"
-            )
-            if r_sc.get("ok"):
-                applied["stale_zero_use_cooled"] += 1
-                mutated_items = True
+        r_cnt = await cur_stale.fetchone()
+        applied["stale_zero_use_candidates"] = int(r_cnt[0] or 0) if r_cnt else 0
     except Exception as e:
-        log.debug("Dream zero-use hygiene skipped: %s", e)
+        log.debug("Dream zero-use hygiene dry-run skipped: %s", e)
 
     # 6. Save verified self_notes directly into unified `memory_items(family='self')` (v13: NO legacy `self_note_*` lore duplicates!)
     is_pub_slavik = _is_public_sfw_slavik_chat(cid, chat)

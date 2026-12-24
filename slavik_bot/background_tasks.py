@@ -930,10 +930,11 @@ class BackgroundTaskManager:
 
         art_forwarded = []
         if target and (is_author or is_owner) and hasattr(art, "attach_clarification_to_active_job"):
-            am = art.attach_clarification_to_active_job(
-                job.chat_id, clean_note, user_id=int(actor_id or 0), target_job_id=target
-            )
-            if am:
+            am_kw: dict[str, Any] = {"user_id": int(actor_id or 0), "target_job_id": target}
+            if is_owner:
+                am_kw["is_owner"] = True
+            am = art.attach_clarification_to_active_job(job.chat_id, clean_note, **am_kw)
+            if am and not am.get("denied") and am.get("ok", True) is not False:
                 art_forwarded.append(am)
                 entry["forwarded"] = True
 
@@ -1751,6 +1752,8 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
         task = str(args.get("task") or "").strip()
         focus = str(args.get("focus") or "auto").strip().lower()
         res = mgr.spawn(ctx, task=task, focus=focus)
+        if res.get("ok"):
+            ctx.non_control_work_in_turn = True
         return json.dumps(res, ensure_ascii=False)
 
     return json.dumps({"ok": False, "error": f"Неизвестное действие background_task: {act}"}, ensure_ascii=False)

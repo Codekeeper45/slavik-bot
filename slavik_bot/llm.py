@@ -557,6 +557,7 @@ class LLMClient:
         self._stt_key_idx = 0
         self._audio_proxy_cooldown_until: float = 0.0
         self._decisions_402_until = 0.0
+        self._openrouter_402_until: float = 0.0
         self._decision_settings = None
         self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
@@ -577,15 +578,20 @@ class LLMClient:
         return s[len("openrouter/"):] if s.startswith("openrouter/") else s
 
     def _cooldown_remaining(self, mdl_spec: str) -> float:
+        rem = 0.0
+        if str(mdl_spec or "").strip().lower().startswith("openrouter/"):
+            or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - time.monotonic()
+            if or_rem > rem:
+                rem = or_rem
         key = self._cooldown_key(mdl_spec)
         entry = getattr(self, "_model_cooldowns", {}).get(key)
         if not entry:
-            return 0.0
-        rem = float(entry[0]) - time.monotonic()
-        if rem <= 0.0:
+            return rem
+        m_rem = float(entry[0]) - time.monotonic()
+        if m_rem <= 0.0:
             self._model_cooldowns.pop(key, None)
-            return 0.0
-        return rem
+            return rem
+        return max(rem, m_rem)
 
     def is_opencode_go_cooled(self) -> bool:
         return time.monotonic() < max(
@@ -624,6 +630,11 @@ class LLMClient:
         elif status_code == 402:
             dur = 3600.0
             reason = "insufficient_credits_402"
+            if str(mdl_spec or "").strip().lower().startswith("openrouter/"):
+                self._openrouter_402_until = max(
+                    float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
+                    time.monotonic() + dur,
+                )
         elif status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low):
             dur = 600.0
             reason = "model_not_found"
@@ -1573,6 +1584,11 @@ class LLMClient:
                 log.warning("LLM fallback budget exhausted after %d candidates", idx)
                 break
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
+            if base_url == self.settings.openrouter_base_url:
+                or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - time.monotonic()
+                if or_rem > 0.0:
+                    last_err = RuntimeError(f"OpenRouter 402 cooldown active ({int(or_rem)}s left) for {mdl_spec}")
+                    continue
             g_key_idx = -1
             if base_url == GOOGLE_OPENAI_URL:
                 if not headers.get("Authorization"):
@@ -1647,6 +1663,11 @@ class LLMClient:
                 if r.status_code >= 400:
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
+                    if r.status_code == 402 and base_url == self.settings.openrouter_base_url:
+                        self._openrouter_402_until = max(
+                            float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
+                            time.monotonic() + 3600.0,
+                        )
                     self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:3000])
                     log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
                     if idx + 1 < len(candidates):
@@ -1690,6 +1711,11 @@ class LLMClient:
                         except (TypeError, ValueError):
                             err_code = 0
                     if err_code in (402, 404, 429, 502, 503, 504):
+                        if err_code == 402 and base_url == self.settings.openrouter_base_url:
+                            self._openrouter_402_until = max(
+                                float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
+                                time.monotonic() + 3600.0,
+                            )
                         self._mark_model_cooldown(mdl_spec, err_code, str(err_obj)[:400])
                     log.warning("Model %s returned error payload: %s", mdl_spec, str(data)[:160])
                     if idx + 1 < len(candidates):

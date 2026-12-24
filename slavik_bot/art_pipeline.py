@@ -2191,6 +2191,7 @@ class ArtPipeline:
         clarification: str,
         *,
         user_id: int = 0,
+        is_owner: bool = False,
         target_job_id: str = "",
         reply_to_msg_id: int = 0,
         exact_caption: Optional[str] = None,
@@ -2198,6 +2199,8 @@ class ArtPipeline:
     ) -> Optional[dict[str, Any]]:
         """Attach a mid-generation user clarification to a specific active in-flight ArtJob (#2112).
 
+        - Enforces author/owner authorization (same boundary as `cancel_job`): a non-owner cannot
+          amend another user's active art order.
         - Pre-render (`stage_generation_started=False`): folds straight into `job.raw_request` (`folded=True`).
         - Post-render-start (`stage_generation_started=True`): queues a real follow-up `clarification_edit`
           pass executed automatically right after the first render finishes (`queued_late_edit=True`), so
@@ -2207,6 +2210,7 @@ class ArtPipeline:
         if not clar:
             return None
         now = time.time()
+        uid_i = int(user_id or 0)
         cands = [
             j for j in self.jobs
             if int(j.chat_id) == int(chat_id)
@@ -2220,12 +2224,21 @@ class ArtPipeline:
             job = next((j for j in reversed(cands) if j.job_id == target_job_id), None)
             if job is None:
                 return None  # that very order is finished or unknown: never amend somebody else's instead
-        if job is None and reply_to_msg_id:
-            job = next((j for j in reversed(cands) if int(j.reply_to_msg_id or 0) == int(reply_to_msg_id)), None)
-        if job is None and user_id:
-            job = next((j for j in reversed(cands) if int(j.user_id) == int(user_id)), None)
-        if job is None:
-            job = cands[-1]
+            if not is_owner and (not uid_i or int(job.user_id) != uid_i):
+                return {"ok": False, "denied": True, "job_id": job.job_id, "error": "Чужой заказ"}
+        else:
+            if not is_owner:
+                if not uid_i:
+                    return None
+                cands = [j for j in cands if int(j.user_id) == uid_i]
+                if not cands:
+                    return None
+            if reply_to_msg_id:
+                job = next((j for j in reversed(cands) if int(j.reply_to_msg_id or 0) == int(reply_to_msg_id)), None)
+            if job is None and uid_i:
+                job = next((j for j in reversed(cands) if int(j.user_id) == uid_i), None)
+            if job is None:
+                job = cands[-1]
         if exact_caption is not None:
             job.ask["exact_caption"] = exact_caption
         is_new = clar not in job.pending_clarifications
@@ -2236,6 +2249,7 @@ class ArtPipeline:
             if is_new:
                 job.raw_request = f"{job.raw_request}\nУточнение по ходу: {clar}"
             return {
+                "ok": True,
                 "job_id": job.job_id,
                 "folded": True,
                 "queued_late_edit": False,
@@ -2244,6 +2258,7 @@ class ArtPipeline:
                 "raw_request": job.raw_request[:140],
             }
         return {
+            "ok": True,
             "job_id": job.job_id,
             "folded": False,
             "queued_late_edit": True,

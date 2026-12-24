@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -27,6 +28,19 @@ PRESETS = {
         "07-13", "08-08", "09-07", "09-09", "10-04",
     ],
 }
+
+
+def _current_git_head() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return out.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
 
 
 def clone(source, target):
@@ -111,6 +125,7 @@ async def run(settings, source, root, count, modes, calls, scratch=None, keys=No
     if keys:
         key_set = set(keys)
         selected = [(spec, case) for spec, case in selected if spec["key"] in key_set]
+    git_head = _current_git_head()
     for spec, case in selected:
         wanted = [m for m in modes if (spec["key"],m) not in done]
         if not wanted:
@@ -143,6 +158,8 @@ async def run(settings, source, root, count, modes, calls, scratch=None, keys=No
                     print("Route limited. Resume with the same command after cooldown.")
                     return 75
                 row["calls"] = list(calls)
+                row["git_head"] = git_head
+                row["style_model"] = style_model or ""
                 rows.append(row)
                 print(spec["key"], mode, row["status"], flush=True)
             report(root, rows)

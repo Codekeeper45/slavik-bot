@@ -900,7 +900,8 @@ async def run_chat_curiosity_pass(
                     sol_harvest = await harvest_chat_solutions(
                         db, llm, chat_id=cid, recent_msgs=safe_rows[-40:], aux_model=model
                     )
-                    meta.update(last_harvest_at=time.time(), harvest_msg_id=latest)
+                    if not sol_harvest.get("parse_error"):
+                        meta.update(last_harvest_at=time.time(), harvest_msg_id=latest)
 
                 async def _scout_ws(q: str) -> str:
                     hits = (

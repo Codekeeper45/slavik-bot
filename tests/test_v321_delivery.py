@@ -301,6 +301,7 @@ async def test_coach_parallel_and_model_input(tmp_path, monkeypatch, late):
         assert phases["style_coach_delivery_stage"] == (
             "step2_late_join" if late else "step1"
         )
-        assert len(phases["gather_branch_status"]) == 13
+        assert len(phases["gather_branch_status"]) == 19
+        assert {"lore_community", "rel_brief", "self_entries", "domain_brief"} <= set(phases["gather_branch_status"])
     finally:
         await db.close()

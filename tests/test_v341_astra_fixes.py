@@ -383,7 +383,7 @@ async def test_clarification_reaches_generator_and_review(db):
     pipe.visual_qa_check = AsyncMock(return_value=(True, ""))
     async def plan(*args, **kw):
         assert "исходный заказ" in args[0]
-        assert pipe.attach_clarification_to_active_job(CID, "добавь шарф", target_job_id=job.job_id)
+        assert pipe.attach_clarification_to_active_job(CID, "добавь шарф", user_id=8, target_job_id=job.job_id)
         return {"prompt":"scene"}
     pipe.run_prompt_master = plan
     job = pipe.spawn_background_art(chat_id=CID, chat=await db.get_chat(CID), reply_to_msg_id=14,
