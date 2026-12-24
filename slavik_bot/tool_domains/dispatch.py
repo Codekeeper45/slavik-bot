@@ -545,7 +545,7 @@ class ToolDispatchMixin:
                 p_raw: list[str] = []
                 ref_msg_ids_clean: list[int] = []
                 include_sender_av_arg = False
-                ref_notes = str(args.get("ref_notes") or "").strip()[:500]
+                ref_notes = str(args.get("ref_notes") or "").strip()[:1400]
                 edit_mode_arg = bool(args.get("edit_mode", False))
 
                 if not no_refs_arg:
@@ -558,6 +558,12 @@ class ToolDispatchMixin:
                         return "Ошибка: в ref_media_ids можно передать не больше 6 файлов из сейфа."
                     if len(raw_urls) > 4:
                         return "Ошибка: в ref_urls можно передать не больше 4 ссылок."
+                    if len(raw_msg_ids) + len(raw_mids) + len(raw_urls) > 6:
+                        return (
+                            f"Ошибка: всего передано {len(raw_msg_ids) + len(raw_mids) + len(raw_urls)} явных рефов "
+                            "(ref_msg_ids + ref_media_ids + ref_urls), но генератор принимает максимум 6 картинок. "
+                            "Оставь до 6 лучших оригиналов (включая нужные веб-рефы), чтобы важные рефы не выпали."
+                        )
                     for x in raw_mids:
                         xs = str(x).strip().lstrip("#")
                         if xs.isdigit():
@@ -1091,7 +1097,8 @@ class ToolDispatchMixin:
                     lines.append(f"• p={h['prob']:.2f} | [src={_prov_kind}] | {id_tag} | {_lbl_s}{_unv_warn}")
                 lines.append(
                     "ПОДСКАЗКА: сверь «ЧТО НА КАРТИНКЕ» с задачей (если описание пустое/сомнительное — осмотри chat_inspect_image; для сейфа передавай media_id). "
-                    "В generate_art обязательно укажи в ref_notes, что именно брать с рефа, а какой старый фон/сюжет игнорировать."
+                    "Для известных фандомов и знаменитостей сравни чат-находки с чистыми оригиналами из web_image_search(prefer_canon=true), особенно если в чате мем-скрины с текстом или обрезки. "
+                    "В generate_art подробно пропиши в ref_notes роль каждого рефа, позу и конкретное выражение лица."
                 )
                 if c.quotas is not None and hasattr(c.quotas, "peek_art_remaining"):
                     rem_a, cap_a, why_a = await c.quotas.peek_art_remaining(c.chat_id, c.sender_id)

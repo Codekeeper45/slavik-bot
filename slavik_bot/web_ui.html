@@ -509,11 +509,11 @@
           <section class="ax-surface set-card" data-setcard>
             <h2 class="ax-surface-title">Арты</h2>
             <div class="ax-field"><label class="ax-label" for="setImgModel">Кто рисует</label><select id="setImgModel" class="ax-select" data-key="image_model" data-kind="image" data-fallback="gpt-image-2.6"></select></div>
-            <div class="ax-field"><label class="ax-label" for="setArtConceptsModel">Креатив и сцены (идеи кадра)</label><select id="setArtConceptsModel" class="ax-select" data-key="art_concepts_model" data-kind="chat" data-empty="Авто (Gemini 4 Helium)"></select></div>
+            <div class="ax-field"><label class="ax-label" for="setArtConceptsModel">Модель для идей</label><select id="setArtConceptsModel" class="ax-select" data-key="art_concepts_model" data-kind="chat" data-empty="По умолчанию (Helium / GLM)"></select></div>
             <div class="ax-field"><label class="ax-label" for="setArtDirectorModel">Арт-директор и QA (логика, рефы, анатомия)</label><select id="setArtDirectorModel" class="ax-select" data-key="art_director_model" data-kind="vision" data-empty="Как зрение (Смотрит картинки)"></select></div>
             <div class="ax-field"><label class="ax-label" for="setArtStyle">Стиль по умолчанию</label><input id="setArtStyle" class="ax-input" data-key="art_style_prefix" placeholder="expressive anime illustration, clean lines"></div>
             <label class="sw-row"><span>Проверять арт и чинить ошибки</span><input type="checkbox" role="switch" class="ax-switch" id="setVqa" data-key="visual_qa_enabled" data-fallback="1"></label>
-            <label class="sw-row"><span>Креативный бриф сцены перед артом</span><input type="checkbox" role="switch" class="ax-switch" id="setArtConceptsEnabled" data-key="art_concepts_enabled" data-fallback="1"></label>
+            <label class="sw-row"><span>Разрешить творческого советника</span><input type="checkbox" role="switch" class="ax-switch" id="setArtConceptsEnabled" data-key="art_concepts_enabled" data-fallback="1"></label>
             <label class="sw-row"><span>Ночью разбирать удачные и неудачные арты</span><input type="checkbox" role="switch" class="ax-switch" id="setArtLessonsEnabled" data-key="art_lessons_enabled" data-fallback="0"></label>
           </section>
 
@@ -1724,7 +1724,7 @@ function chatBodyHtml(c, name, ctxOn, ctxThrPct) {
         <div class="chat-inline-field"><label for="caux_${cid}">Служебная</label><select id="caux_${cid}" class="ax-select sm">${modelOptionsHtml(c.aux_model_override || '', { kind: 'chat', emptyLabel: inherit('aux_model') })}</select></div>
         <div class="chat-inline-field"><label for="cvis_${cid}">Зрение</label><select id="cvis_${cid}" class="ax-select sm">${modelOptionsHtml(c.vision_model_override || '', { kind: 'vision', emptyLabel: 'Общая' })}</select></div>
         <div class="chat-inline-field"><label for="caud_${cid}">Слух</label><select id="caud_${cid}" class="ax-select sm">${modelOptionsHtml(c.audio_model_override || '', { kind: 'audio', emptyLabel: 'Общая' })}</select></div>
-        <div class="chat-inline-field"><label for="csup_${cid}">Промпт артов</label><select id="csup_${cid}" class="ax-select sm">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: 'Общая' })}</select></div>
+        <div class="chat-inline-field"><label for="csup_${cid}">Промпт-мастер артов</label><select id="csup_${cid}" class="ax-select sm">${modelOptionsHtml(c.supervisor_model_override || '', { kind: 'chat', emptyLabel: 'Общая' })}</select></div>
       </div>
       <div class="chat-cube-col">
         <div class="chat-inline-field"><label for="cimg_${cid}">Арты</label><select id="cimg_${cid}" class="ax-select sm">${modelOptionsHtml(c.image_model_override || '', { kind: 'image', emptyLabel: inherit('image_model') })}</select></div>

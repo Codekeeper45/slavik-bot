@@ -121,14 +121,15 @@ async def test_prompt_master_uses_art_director_model_and_first_shot_hand_rules(t
             ref_images=[(_png_bytes(128, 128), "image/png")],
             ref_image_labels=["Image 1: Famm Sul"],
             creative_ideas="1. Кадр через стол с тёплой свечой и ярким розовым окном.",
+            creative_source="Gemini",
         )
         assert plan["aspect_ratio"] == "16:9"
         assert seen[0]["model"] == "gpt-6.1-terra"
-        assert "АНАТОМИЧЕСКИ ЧИСТОЙ С ПЕРВОГО РАЗА" in seen[0]["sys"]
-        assert "ПЕРЕДАЧА КАК ЕСТЬ" in seen[0]["sys"]
+        assert "С ПЕРВОГО РАЗА" in seen[0]["sys"]
+        assert "окклюзии" in seen[0]["sys"].lower()
         assert "положение большого пальца" in seen[0]["sys"]
         usr_txt = seen[0]["usr"][0]["text"] if isinstance(seen[0]["usr"], list) else seen[0]["usr"]
-        assert "КРЕАТИВНЫЕ ИДЕИ СЦЕНЫ ОТ ГЕМИНИ" in usr_txt
+        assert "КРЕАТИВНЫЕ ИДЕИ СЦЕНЫ ОТ СОВЕТНИКА (Gemini)" in usr_txt
     finally:
         await db.close()
 

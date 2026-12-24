@@ -94,7 +94,7 @@ def test_style_coach_dm_prompt_and_tail():
     usr_dm = llm_dm.calls[0]["messages"][1]["content"]
     assert DM_STYLE_COACH_NOTE in sys_dm
     assert "Формат: ЛИЧНЫЙ ДИАЛОГ 1-на-1 (ЛС)" in usr_dm
-    assert "2–3 коротким неравным пузырям через `||`" in usr_dm
+    assert "DM-режиссуру 1-на-1" in usr_dm
 
     llm_grp = _CaptureLLM()
     asyncio.run(
@@ -115,9 +115,10 @@ def test_style_coach_dm_prompt_and_tail():
 
     tail_grp = format_style_coach_tail_block("короткий заход", intensity="sharp", is_dm=False)
     tail_dm = format_style_coach_tail_block("короткий заход", intensity="sharp", is_dm=True)
+    tail_dm_single = format_style_coach_tail_block("короткий заход", intensity="sharp", is_dm=True, allow_burst=False)
     assert "Это ЛС 1-на-1" not in tail_grp
     assert "Это ЛС 1-на-1" in tail_dm
-    assert "||" in tail_dm
+    assert "Пиши одним сообщением без `||`" in tail_dm_single
 
 
 def test_post_tool_style_pass_dm_flag():
@@ -171,7 +172,7 @@ def test_persona_dynamic_context_dm_vs_group_and_static_budget():
         matched_lore=[],
     )
     assert "### ФОРМАТ: ЛИЧНЫЙ ДИАЛОГ 1-НА-1 (ЛС)" in dyn_dm
-    assert "через `||`" in dyn_dm
+    assert "используй `||`" in dyn_dm
 
     # Respect max_burst_override == 1 even in DM
     dm_single = dict(dm_chat, max_burst_override=1)
@@ -186,7 +187,7 @@ def test_persona_dynamic_context_dm_vs_group_and_static_budget():
         matched_lore=[],
     )
     assert "### ФОРМАТ: ЛИЧНЫЙ ДИАЛОГ 1-НА-1 (ЛС)" in dyn_dm_single
-    assert "дроби мысль на 2–3 коротких неравных пузыря" not in dyn_dm_single
+    assert "используй `||`" not in dyn_dm_single
 
     # Explicit group chat never gets DM block (even with synthetic positive chat_id)
     grp_chat = {"chat_id": 42, "title": "Test Group", "chat_type": "group", "allow_nsfw": 1}

@@ -3625,6 +3625,7 @@ class LLMClient:
         complexity: str = "",
         edit_mode: bool = False,
         transparent_bg: bool = False,
+        meta_out: Optional[dict[str, Any]] = None,
     ) -> tuple[bytes, str]:
         mdl = (model or self.settings.default_image_model or "gpt-image-2.6").strip()
         # Rely strictly on the image-generation model's own built-in safety filters (no local regex/suffix gate).
@@ -3649,8 +3650,16 @@ class LLMClient:
                 continue
             norm_refs.append(await asyncio.to_thread(_normalize_ref_image, raw_bytes, mime or "image/jpeg"))
 
+        def _record_meta(actual_model: str, *, used_refs: bool, degraded_no_refs: bool = False) -> None:
+            if isinstance(meta_out, dict):
+                meta_out["actual_model"] = str(actual_model or mdl)
+                meta_out["used_refs"] = bool(used_refs)
+                meta_out["degraded_no_refs"] = bool(degraded_no_refs)
+
         if mdl.startswith("muse/"):
-            return await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img)
+            res_m = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img)
+            _record_meta(mdl, used_refs=bool(norm_refs))
+            return res_m
 
         def _is_retryable_status(code: int) -> bool:
             return code in (500, 502, 503, 504)
@@ -3931,11 +3940,13 @@ class LLMClient:
                     tried_ref_models.add(cand)
                     res = await _call_gemini_image(cand, safe_prompt, norm_refs)
                     if res:
+                        _record_meta(cand, used_refs=True)
                         return res
                 elif "gpt-image" in low_c:
                     tried_ref_models.add(cand)
                     res = await _call_openai_edits(cand, safe_prompt, norm_refs)
                     if res:
+                        _record_meta(cand, used_refs=True)
                         return res
 
             # NEVER silently destroy an explicit edit by dropping the base image and falling back to text-to-image!
@@ -3971,10 +3982,12 @@ class LLMClient:
             if "gemini" in imdl.lower():
                 res = await _call_gemini_image(imdl, safe_prompt, [])
                 if res:
+                    _record_meta(imdl, used_refs=False, degraded_no_refs=bool(norm_refs))
                     return res
             else:
                 res = await _call_openai_generations(imdl, safe_prompt)
                 if res:
+                    _record_meta(imdl, used_refs=False, degraded_no_refs=bool(norm_refs))
                     return res
 
         self._dispatch_usage(

@@ -65,11 +65,19 @@ async def resolve_art_director_model(
     settings: Any,
     *,
     fallback: str = "",
+    include_chat_override: bool = True,
 ) -> str:
-    """Resolve the model for Art Director & Art QA (`art_director_model`), falling back to `resolve_vision_model`.
+    """Resolve the model for Art Director (`include_chat_override=True`) or Art QA (`False`):
+    - Art Director: per-chat `supervisor_model_override` -> global `art_director_model` -> `resolve_vision_model(...)`.
+    - Art QA: global `art_director_model` -> `resolve_vision_model(...)`.
 
     Keeps fast/cheap incoming media & video parsing (`vision_model`, e.g. `custom/muse-ember-1.1`) decoupled from
-    high-precision art staging, reference mapping, hand geometry, and visual QA (e.g. `gpt-6.1-terra`)."""
+    high-precision art staging, reference mapping, spatial logic, and visual QA (e.g. `gpt-6.1-terra`)."""
+    ch = chat if isinstance(chat, dict) else {}
+    if include_chat_override:
+        s_ovr = str(ch.get("supervisor_model_override") or "").strip()
+        if s_ovr:
+            return s_ovr
     if db is not None:
         try:
             g_art = str(await db.get_setting("art_director_model", "") or "").strip()
@@ -77,7 +85,7 @@ async def resolve_art_director_model(
                 return g_art
         except Exception:
             pass
-    return await resolve_vision_model(db, chat, settings, fallback=fallback)
+    return await resolve_vision_model(db, ch, settings, fallback=fallback)
 
 
 def _provider_bucket(model_spec: str) -> str:

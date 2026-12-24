@@ -137,7 +137,12 @@ def split_into_burst(
     else:
         paras = [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
         para_cap = 340 if is_dm else 180
-        structured_list = is_dm and any(_STRUCTURED_PARA_RE.match(p) for p in paras)
+        structured_list = is_dm and any(
+            _STRUCTURED_PARA_RE.match(ln.strip())
+            for p in paras
+            for ln in p.splitlines()
+            if ln.strip()
+        )
         if 2 <= len(paras) <= max_burst and all(len(p) <= para_cap for p in paras) and not structured_list:
             parts = paras
         else:

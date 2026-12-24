@@ -5246,6 +5246,7 @@ class SlavikUserbot:
                             allow_reactions=bool(chat.get("allow_reactions", 1)),
                             is_owner=eff_is_owner,
                             is_dm=is_dm,
+                            allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
                             owner_id=int(self.settings.owner_id or 0),
                             reply_to_msg_id=int(reply_to_id or 0),
                             reply_preview=reply_block or "",
@@ -5438,7 +5439,10 @@ class SlavikUserbot:
                     _sc_generated = True
                     _sc_hint_txt = str(style_coach_res["hint"])
                     _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
-                    style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int, is_dm=is_dm)
+                    style_coach_block = format_style_coach_tail_block(
+                        _sc_hint_txt, intensity=_sc_eff_int, is_dm=is_dm,
+                        allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
+                    )
                     if getattr(self, "_historical_shadow", False) and getattr(self, "_shadow_compact", False):
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
@@ -6821,11 +6825,16 @@ class SlavikUserbot:
                     final_text = ""
                 if final_text:
                     try:
+                        _fb_chat = tctx.chat or chat
+                        _fb_cap = int(_fb_chat.get("max_burst_override") or 0)
+                        _fb_max = int(persona.get("max_burst") or self.settings.max_burst_messages)
+                        if _fb_cap > 0:
+                            _fb_max = min(_fb_max, _fb_cap)
                         for rc in await self.sender.send_burst(
                             self.client, chat_id, final_text, reply_to=reply_anchor,
-                            burst_enabled=bool(persona.get("burst_enabled", 1)),
-                            max_burst=int(persona.get("max_burst") or self.settings.max_burst_messages),
-                            thread_id=delivery_thread, allow_tg_links=bool((tctx.chat or chat).get("allow_tg_links", 1)),
+                            burst_enabled=(bool(persona.get("burst_enabled", 1)) and _fb_max > 1),
+                            max_burst=_fb_max,
+                            thread_id=delivery_thread, allow_tg_links=bool(_fb_chat.get("allow_tg_links", 1)),
                             return_receipts=True, is_dm=is_dm,
                         ):
                             sent_receipts.append(rc)

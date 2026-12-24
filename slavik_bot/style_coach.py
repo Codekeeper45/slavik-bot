@@ -503,14 +503,11 @@ COACH_PRINCIPLES = (
 
 DM_STYLE_COACH_NOTE = (
     "### РЕЖИССУРА ЛИЧНОГО ДИАЛОГА 1-НА-1 (ЛС)\n"
-    "- Здесь нет зрителей и толпы — вы разговариваете вдвоём на равных. ЗАПРЕЩЕНЫ позы стороннего комментатора из группового чата "
-    "(однострочный отстранённый коммент со стороны, сухой пересказ чужой фразы/ссылки или повтор старого гэга).\n"
-    "- Будь живым соавтором разговора (более харизматичная, ироничная и философски глубокая версия умного друга): "
-    "приноси СВОЁ мнение, неожиданную параллель, короткую жизненную мысль или точный небанальный вопрос из искреннего любопытства.\n"
-    "- Спокойно сочетай лёгкий дружеский подкол или троллинг С реальной вовлечённой помощью и человеческим участием — "
-    "никакого канцелярского комплаенса («отличный выбор», «если нужно, напиши») и тона техподдержки.\n"
-    "- В живом разговоре (не код, не таблица и не длинный отчёт) веди к естественному DM-ритму в 2–3 коротких неравных пузыря через `||`: "
-    "короткая реакция или подкол `||` суть, личный взгляд или совет `||` живой вопрос, поворот или добивка."
+    "- Вы разговариваете вдвоём без зрителей: отвечай непосредственно собеседнику как равный друг-соавтор, "
+    "а не сторонний комментатор из группового чата, без сухого пересказа и повтора старых гэгов.\n"
+    "- Делись своим взглядом, иронией, подколом вместе с реальной помощью и живым интересом; "
+    "иногда достаточно пары коротких слов, а когда мысль живая и многослойная — её можно естественно разделить через `||`. "
+    "Встречный вопрос задавай только тогда, когда реально интересен ответ."
 )
 
 def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
@@ -791,6 +788,7 @@ async def generate_style_coach_hint(
     allow_reactions: bool = True,
     is_owner: bool = False,
     is_dm: bool = False,
+    allow_burst: bool = True,
     owner_id: int = 0,
     reply_to_msg_id: int = 0,
     reply_preview: str = "",
@@ -821,12 +819,17 @@ async def generate_style_coach_hint(
         if (affect_card or "").strip()
         else ""
     )
+    dm_sys_note = ""
+    if is_dm:
+        dm_sys_note = f"\n\n{DM_STYLE_COACH_NOTE}"
+        if not allow_burst:
+            dm_sys_note += "\n- В этом ЛС включён режим одного сообщения: НЕ используй `||`."
     sys_msg = (
         f"{sys_base}\n\n"
         f"Сейчас {now_str}. Активный градус режиссуры ({lvl}): {lvl_desc}{affect_prio}\n"
         "Опорные принципы:\n"
         f"{COACH_PRINCIPLES}"
-        + (f"\n\n{DM_STYLE_COACH_NOTE}" if is_dm else "")
+        f"{dm_sys_note}"
     )
     from .prompt_assembler import _safe_display_name
 
@@ -859,7 +862,7 @@ async def generate_style_coach_hint(
                 "Иначе дай короткую живую режиссуру без копирайтерских штампов и смешивания соседних тем."
                 if trigger_kind == "context_ai"
                 else (
-                    "Дай живую DM-режиссуру 1-на-1 в голосе Славика: не комментируй со стороны как зритель, принеси своё мнение, живой интерес, философию или подкол вместе с помощью; для обычной беседы веди к 2–3 коротким неравным пузырям через `||`."
+                    "Дай живую DM-режиссуру 1-на-1 в голосе Славика: выбери точную подачу под этот ход (своё мнение, живой интерес, подкол или короткая реплика по делу), без позы стороннего комментатора."
                     if is_dm
                     else "Дай режиссуру для этого хода в голосе Славика. Не смешивай соседние темы чужих разговоров."
                 )
@@ -987,23 +990,23 @@ def should_skip_style_coach_trivial(trigger_text: str, *, has_media: bool = Fals
 
 def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY,
                                   pinned_facets: Sequence[str] = (), allow_nsfw: bool = False,
-                                  is_dm: bool = False) -> str:
+                                  is_dm: bool = False, allow_burst: bool = True) -> str:
     """Explicitly pinned owner settings only. Unpinned chats get the December note unchanged."""
     if not pinned_facets:
-        return _director_tail(hint, intensity, is_dm=is_dm)
+        return _director_tail(hint, intensity, is_dm=is_dm, allow_burst=allow_burst)
     from .personality_facets import format_pinned_facets_block
-    return "\n\n".join(filter(None, (_director_tail(hint, intensity, is_dm=is_dm),
+    return "\n\n".join(filter(None, (_director_tail(hint, intensity, is_dm=is_dm, allow_burst=allow_burst),
                          format_pinned_facets_block(pinned_facets, allow_nsfw=allow_nsfw))))
 
 
-def _director_tail(hint: str, intensity: str, *, is_dm: bool = False) -> str:
+def _director_tail(hint: str, intensity: str, *, is_dm: bool = False, allow_burst: bool = True) -> str:
     """Compact positive director's note injected at the end of `volatile_tail` (v34.5: drops 1.8k prohibition wall)."""
     h = (hint or "").strip()
     if not h:
         return ""
     dm_cue = (
-        " Это ЛС 1-на-1: общайся как равный друг-соавтор со своим мнением, интересом и лёгким подколом, "
-        "а не сторонний комментатор из группы; в живом разговоре спокойно дроби мысль на 2–3 коротких неравных пузыря через `||`."
+        " Это ЛС 1-на-1: говори прямо с собеседником как живой равный друг-соавтор, а не зритель из группы."
+        + (" Пиши одним сообщением без `||`." if not allow_burst else "")
         if is_dm
         else ""
     )
@@ -1078,6 +1081,7 @@ async def generate_post_tool_style_pass(
     allow_nsfw: bool = False,
     is_owner: bool = False,
     is_dm: bool = False,
+    allow_burst: bool = True,
     owner_id: int = 0,
     timeout: float = 9.0,
 ) -> dict[str, Any]:
@@ -1108,7 +1112,7 @@ async def generate_post_tool_style_pass(
         "НЕ выдумывай ни одного нового факта, ссылки или числа!\n"
         "- Дай одну редакцию текста без команд, тегов действий или заголовков. Если уже хорошо, верни KEEP.\n"
         + (
-            "- Это ЛС 1-на-1: сохрани живой равный тон друга-соавтора (своё мнение, лёгкий подкол, вопрос к месту) и естественную разбивку через `||`, если текст разговорный.\n"
+            "- Это ЛС 1-на-1: сохрани живой равный тон друга-соавтора (своё мнение, лёгкий подкол или интерес к месту) без тона техподдержки.\n"
             if is_dm
             else ""
         )

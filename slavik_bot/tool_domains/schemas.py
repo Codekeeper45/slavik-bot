@@ -52,8 +52,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_art",
             "description": (
-                "КОГДА: арт/мем/стикер (as_sticker→512 WebP), до 6/ход (альбом). "
-                "Рефы новой сцены: оригиналы героев (find_chat_references/web_image_search), не свои арты. Правка: edit_mode=true. Идея: composition."
+                "КОГДА: арт/мем/стикер (as_sticker→WebP), ≤6/ход. "
+                "Рефы: для фандомов/знаменитостей бери оригиналы из web_image_search + find_chat_references. Правка: edit_mode. Идея: composition."
             ),
             "parameters": {
                 "type": "object",
@@ -61,7 +61,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prompt": {"type": "string"},
                     "exact_caption": {"type":"string", "maxLength":180, "description":"Надпись полосой, если человек просил."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
-                    "composition": {"type": "string", "enum": ["glm", "muse", "solo"]},
+                    "composition": {"type": "string", "enum": ["solo", "creative", "muse", "glm"]},
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
                     "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},
@@ -105,8 +105,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "find_chat_references",
             "description": (
-                "КОГДА: найти рефы ИЗ ЭТОГО ЧАТА и стикерпаков по имени/внешности (история + транслит). "
-                "Несколько персонажей: queries=['Имя1','Имя2']; verify_canon=true осматривает кандидатов глазами."
+                "КОГДА: рефы ИЗ ЧАТА/паков; для фандомов/знаменитостей сверяй с web_image_search. "
+                "queries=['Имя1','Имя2']; verify_canon=true осматривает глазами."
             ),
             "parameters": {
                 "type": "object",
