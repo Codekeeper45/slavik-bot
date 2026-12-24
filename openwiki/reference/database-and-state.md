@@ -12,32 +12,25 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
-  - id: openwiki-source-67bbe13aa75b1f5c45c860fe
-    resource: repo://slavik_bot/art_lessons.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
-  - id: openwiki-source-83494e55345253327c7f048d
-    resource: repo://slavik_bot/flight.py
   - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
     resource: repo://slavik_bot/history_sync.py
-  - id: openwiki-source-6737f2fd205ac68413a78e92
-    resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-5663e8e12a27a81f1d3e77c6
     resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-95400467329b6672a78443a9
     resource: repo://slavik_bot/memory_engine/visual_memory.py
-  - id: openwiki-source-dfd9270c3c67733eef9cdb15
-    resource: repo://slavik_bot/stream_moments.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-  - id: openwiki-source-d13c129048288b0b1d570c33
-    resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
+
+Горячие чтения настроек и недавней переписки используют `ro_conn`. При разборе задержек отдельно учитывайте ожидание подключения, поиск и время сетевого эмбеддинга S1. Одно значение `recall_ms` не разделяет эти составляющие.
+
 
 > **Аналогия:** вся долговременная память, настройки, квоты, медиа-индекс и телеметрия Slavik Bot живут в одном файле `data/slavik.db` в режиме `WAL` (Write-Ahead Logging) — как единый защищённый журнал-реестр с отдельным окошком для быстрых чтений и очередью с одним окном для записей (`_write_lock`). Рядом на диске лежат только тяжёлые файлы: бинарники Медиа-сейфа, сжатые JSONL-архивы событий, дневная повестка и рабочие каталоги Docker-песочницы.
 

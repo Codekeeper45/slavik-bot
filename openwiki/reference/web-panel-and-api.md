@@ -11,10 +11,8 @@ tags:
   - frontend
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
-  - id: openwiki-source-ca9eabc24825e6ff0edc2967
-    resource: repo://DESIGN.md
   - id: openwiki-source-2eb541d46bb544ba6f513638
     resource: repo://slavik_bot/evolution_scoring.py
   - id: openwiki-source-b0fe2a8a953563513deb7329
@@ -29,36 +27,21 @@ sources:
     resource: repo://slavik_bot/panel/routers/games.py
   - id: openwiki-source-86ded913ea398d770e1ad6b0
     resource: repo://slavik_bot/panel/routers/telemetry.py
-  - id: openwiki-source-f06a85792b1b4065435c6587
-    resource: repo://slavik_bot/providers_health.py
-  - id: openwiki-source-4c7484a82c3fd798959c62a5
-    resource: repo://slavik_bot/static/panel/api.js
   - id: openwiki-source-cd66c3543cebf9750da1249a
     resource: repo://slavik_bot/static/panel/app.js
-  - id: openwiki-source-510c8fd0d66bdcabc33f7c45
-    resource: repo://slavik_bot/static/panel/base.css
-  - id: openwiki-source-2fd8818ae9f001f511333b44
-    resource: repo://slavik_bot/static/panel/panel.css
-  - id: openwiki-source-87a39c0af39502535a6010e5
-    resource: repo://slavik_bot/static/panel/views/games.js
-  - id: openwiki-source-f674d47bb97177e3137baa90
-    resource: repo://slavik_bot/static/panel/views/telemetry_charts.js
-  - id: openwiki-source-5d9127706effcd3d2c360529
-    resource: repo://slavik_bot/static/panel/views/telemetry_exams.js
-  - id: openwiki-source-3a6861cf875c94ce09a1c014
-    resource: repo://slavik_bot/static/panel/views/telemetry_reviewer.js
-  - id: openwiki-source-f64958aa25211e3167496b43
-    resource: repo://slavik_bot/static/panel/views/telemetry.js
+  - id: openwiki-source-aff942a1f1a815aa6626d740
+    resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-ce0a64f38957502ff6155fe3
     resource: repo://slavik_bot/web_ui.html
-  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
-    resource: repo://tests/test_duet_glm_art_browser_agent.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Веб-панель управления и REST API
+
+Проверяйте глобальную модель советника и переопределение в карточке чата отдельно. Настроенная модель показывает исходный выбор. Для установления фактического маршрута нужна трасса запроса с учётом резервной попытки.
+
 
 > **Аналогия:** Slavik Control Panel — это приборная доска, прикрученная прямо к двигателю внутри того же процесса Python. Здесь нет отдельного фронтенд-сервера, Node-сборщика или микросервисов: FastAPI отдаёт HTML-каркас `web_ui.html`, вынесенный дизайн-слой `static/panel/base.css` + `panel.css` и нативные ES-модули из `static/panel/`, а все кнопки и графики обращаются напрямую к `Database`, `MemoryEngine`, `ChatGameManager`, `QuotaManager` и `SlavikUserbot` по закрытой сети Tailscale (`http://100.85.202.124:8790`).
 

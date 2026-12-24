@@ -8,7 +8,7 @@ tags:
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-22T11:20:42.054Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -22,8 +22,6 @@ sources:
     resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
-  - id: openwiki-source-197f34535dca6388944f0f21
-    resource: repo://slavik_bot/context_threads.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-8403c7daf208164e60a83afc

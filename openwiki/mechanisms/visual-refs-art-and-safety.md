@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T07:42:31.587Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -25,8 +25,6 @@ sources:
     resource: repo://slavik_bot/media_gate.py
   - id: openwiki-source-c03cb24f0b2abc71c7fdd229
     resource: repo://slavik_bot/media_utils.py
-  - id: openwiki-source-5663e8e12a27a81f1d3e77c6
-    resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-fa414a7570aa2169b5f8beba
     resource: repo://slavik_bot/ref_engine.py
   - id: openwiki-source-df37e768100836f89312588f
@@ -37,14 +35,13 @@ sources:
     resource: repo://slavik_bot/visual_fragments.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
-  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
-    resource: repo://tests/test_duet_glm_art_browser_agent.py
-  - id: openwiki-source-542c033c61e265f6faa761ac
-    resource: repo://tests/test_universal_investigation.py
-generated: { by: "codex", at: "2026-12-20T07:42:31.587Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
+
+В v34.4 при совпадении подписи с расшифровкой QA отдельная полоса не нужна. Если полоса не сформирована, возможна отправка текста отдельно. Отмена и уточнение используют разные пути проверки адресата. Для проверки прав тестируйте оба пути в одном чате от разных участников.
+
 
 Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 

@@ -10,28 +10,29 @@ tags:
   - telegram-userbot
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
   - id: openwiki-source-0612ff143250c43ebbfbb3ba
     resource: repo://PRODUCT.md
+  - id: openwiki-source-63c4977fd540243b21a63b19
+    resource: repo://slavik_bot/art_pipeline.py
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
-  - id: openwiki-source-0d397c96fd7841323d21bfac
-    resource: repo://slavik_bot/config.py
-  - id: openwiki-source-6737f2fd205ac68413a78e92
-    resource: repo://slavik_bot/memory_engine/engine.py
-  - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
-    resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
+    resource: repo://slavik_bot/db.py
+  - id: openwiki-source-6073f7d77755812a5dc07983
+    resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-b682f18ea0656935c64dd889
     resource: repo://slavik_bot/tool_domains/chat_info.py
-  - id: openwiki-source-d13c129048288b0b1d570c33
-    resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Продукт Slavik Bot: назначение, возможности и сценарии
+
+При проверке сценария с фоновым артом различайте постановку в очередь, формирование файла и получение сообщения в Telegram. Для управления чужим заданием проверяйте адресата каждого действия.
+
 
 > **Аналогия:** обычный Telegram-бот — это автоответчик в колл-центре: ждёт строгого `/command`, забывает контекст и говорит канцелярскими штампами. **Slavik Bot (`@slavik_sweet`)** — это «свой парень» в групповых чатах, работающий от полноценного юзербот-аккаунта MTProto с характером, долгосрочной памятью, зрением, голосом, собственной лабораторией Python и художественной мастерской. А **Slavik Control Panel** — это его приватный пульт управления в браузере (по Tailscale), с которого владелец **Embro** за секунды крутит режимы чатов, квоты, память, навыки и телеметрию.
 

@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "Технический долг, архитектурные риски и дорожная карта"
-description: "Уровень 5: актуальный аудит монолитов Slavik Bot (arch score 11.3/15, 7 монолитов свыше 2 000 строк, tools.py 1 886 строк и 23 доменных файла), инварианты тестов и Конституции AGENTS.md, закрытые риски и приоритеты развития."
+description: "Уровень 5: актуальный аудит монолитов Slavik Bot (arch score 11.3/15, 7 монолитов свыше 2 000 строк, tools.py 1 922 строк и набора доменных файла), инварианты тестов и Конституции AGENTS.md, закрытые риски и приоритеты развития."
 tags:
   - governance
   - tech-debt
@@ -10,7 +10,7 @@ tags:
   - architecture-audit
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -34,7 +34,7 @@ sources:
     resource: repo://tests/test_v78_perf_and_timeouts.py
   - id: openwiki-source-54dfed9a2a1a6265c6d787b2
     resource: repo://tests/test_v89_openwiki_p1_fixes.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Технический долг, архитектурные риски и дорожная карта
@@ -45,7 +45,7 @@ generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
 
 ## 1. Подтверждённые факты: аудит монолитов (`arch score 11.3 / 15`)
 
-По замеру `inspect_codebase_architecture()` (`slavik_bot/evolution_scoring.py`) фасад `slavik_bot/tools.py` (**`1 886` строк**) удерживается ниже порога монолита `2 000` строк за счёт **23 модулей** в `slavik_bot/tool_domains/` (включая `browser.py`, `browser_agent.py`, `browser_files.py`, `web_suite.py`, `web_dispatch.py`, `sandbox_bridge.py`, `toster_archive.py`, `archive_find.py`, `archive_mashup.py`, `dispatch.py`, `schemas.py` и др.), а новые крупные подсистемы (`free_web_search.py`, `image_utils.py`, `art_evidence.py`, `art_lessons.py`, `forum_delivery.py`, `flight.py`, `scenes.py`) выделены в отдельные файлы.
+По замеру `inspect_codebase_architecture()` (`slavik_bot/evolution_scoring.py`) фасад `slavik_bot/tools.py` (**`1 922` строк**) удерживается ниже порога монолита `2 000` строк за счёт **набора модулей** в `slavik_bot/tool_domains/` (включая `browser.py`, `browser_agent.py`, `browser_files.py`, `web_suite.py`, `web_dispatch.py`, `sandbox_bridge.py`, `toster_archive.py`, `archive_find.py`, `archive_mashup.py`, `dispatch.py`, `schemas.py` и др.), а новые крупные подсистемы (`free_web_search.py`, `image_utils.py`, `art_evidence.py`, `art_lessons.py`, `forum_delivery.py`, `flight.py`, `scenes.py`) выделены в отдельные файлы.
 
 Текущие **7 монолитов свыше 2 000 строк**:
 

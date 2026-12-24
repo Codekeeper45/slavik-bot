@@ -9,7 +9,7 @@ tags:
   - telegram-polls
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-07T04:04:00.416Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-bba8c5042614b57e1ec901da
     resource: repo://slavik_bot/clocktower/board_render.py

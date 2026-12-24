@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:fe7a97793467af43858d854fb3f30b269d8a21e15f7fa7425f7c46ab85fadcf4",
+  "pageVersion": "sha256:8dc53b4c5870963028360bf0942b58d211ff00b3d0c0efdbdd6b01f98b0008ec",
   "claims": [
     {
       "id": "claim_958d2dde29c34c008250d51ea63f4b35",
@@ -43,12 +43,12 @@
           "version": "repo-file-v1:sha256:e8a797a4c4d7a5377b1118daef213417c426bc415940a8110753982ac2f69680"
         },
         {
-          "resource": "repo://slavik_bot/commands.py#L1680-L1875",
+          "resource": "repo://slavik_bot/commands.py#L1808-L2003",
           "version": "repo-lines-v1:sha256:41a6893ecb92475e1b27d1c2693d84379c393f271c365b9d71dbf50617fec693:eyJzZWxlY3RlZExpbmVDb3VudCI6MTk2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIxNGJmM2E2NWFlMmI1YTNjNGU2MTQxZDBiZjkyYzYyNDE2MzlkYjlhNDExYjA4ZDk1ODgwNjE2YTk3NzI5NjMxIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI5MzRhZGU0OWMxZGYwOWNhMWViYWU1YzJhYmQ1NzFkYjdhMjgwNzVhOGJmNmQ5YzM0YTkzZmFhZjFkNjU2ZTg2IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIxNzYzOWE5Yzg2ZjhlYWY1YmYyM2QxODdlMDU0Mjk2NTM1YmY2ZGQ1NzI1MWY2ZTZjY2M5ZDRjNzcyZjkxMWU5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIwNTUzNDUxZTg2OGU0ZDI3NWU3MDI1MjkwNjk5Nzg2NmQyMWQ0YTc5ZTE5OGRlMzdiNjU1Y2U3OGI4MzAxNzkyIn0"
         },
         {
           "resource": "repo://slavik_bot/games.py",
-          "version": "repo-file-v1:sha256:a18fd843b477a2c4748212625692bac1f4b864eef98c2ee850430dbe0c9cbcd2"
+          "version": "repo-file-v1:sha256:f55b88ad9bc070b0972761d457fe8d1df49b0ebf55a5c4a73d029331b57a23c7"
         }
       ]
     },
@@ -65,7 +65,7 @@
           "version": "repo-file-v1:sha256:30d9c917da3f7740f3b684ef9a91743050ee79bd340bb6fef352e63cc11327e0"
         },
         {
-          "resource": "repo://slavik_bot/tool_domains/dispatch.py#L1700-L1765",
+          "resource": "repo://slavik_bot/tool_domains/dispatch.py#L1816-L1881",
           "version": "repo-lines-v1:sha256:2e873f62579e707742ab826abb376e1d66a533df43581c8510e81fba7fbb866c:eyJzZWxlY3RlZExpbmVDb3VudCI6NjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVjN2Y4MWVmYmNkM2FhN2NjYWNmMTJhZGY2NDZhY2U4MzBmZTU4YmJjYzQ5MTc3ZmFlMjc5MzdiNDMwMjAwNGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIxNTdkNjNlMmJiNjNhNTQxYTZiMDQ1ZGQ0NWM2MGE5NDczYjAzZmM0M2FhZDRkODU4N2E2OTRlZGE2OGFmM2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVkYmRhZTBiODA1ZTM5NWViZjQ3YWNiNzkzMDNjZWVjYTY4M2Q3YWU4ZGE2ZGZhYWNmYzg5OTYwZTY1YzhlMTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZkYzRiNDk4MDY0ZWQ3YzhjNzIxODM5ZGI2MjU1MzhiOTlhZjZlZmU3N2MxMWJmOWUzZmQ3NTA5MWFhZGYyMmYifQ"
         }
       ]
@@ -73,6 +73,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-07T04:04:00.416Z"
+    "at": "2026-12-24T04:14:59.557Z"
   }
 }

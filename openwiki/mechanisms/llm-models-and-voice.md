@@ -14,8 +14,10 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T07:42:31.587Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
+  - id: openwiki-source-49d7f243b2f8cc493553bb43
+    resource: repo://scripts/pre_deploy_check.py
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
@@ -42,14 +44,15 @@ sources:
     resource: repo://slavik_bot/tool_domains/hypotheses.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
-  - id: openwiki-source-2b3f6a44327d47401dd93be0
-    resource: repo://tests/test_archive_compare_and_theories.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-20T07:42:31.587Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
+
+На v34.4 фоновый GLM 5.3 Flash при исключении может повторить запрос через второй настроенный маршрут. Совет приходит до первого ответа либо на продолжении после инструмента. Длительность генерации и факт передачи различаются.
+
 
 Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 
@@ -113,7 +116,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    IN["Сообщение в чате"] --> PRE["Pre-Turn: GLM 5.3 Flash (reasoning=none, ~1-2с)"]
+    IN["Сообщение в чате"] --> PRE["Pre-Turn: GLM 5.3 Flash (reasoning=none, ожидание совета до 8 с на первом шаге)"]
     IN --> S1["System 1 Recall + контекст"]
     PRE --> GPT["GPT-6.1 Terra (SLAVIK_DEEP_PROMPT + тулы)"]
     S1 --> GPT
@@ -126,7 +129,7 @@ flowchart TD
 
 ### Как разделена ответственность в дуэте
 1. **Ядро характера (`SLAVIK_DEEP_PROMPT` в `slavik_bot/persona.py#L14-L50`):**
-   - Сохраняет живую, острую и некабинетную манеру (без `!`, `...`, длинных тире ` — `, скобочек `))`, канцелярита и серий извинений) в пределах бюджета `static_sys ≤ 18 500` символов.
+   - Сохраняет живую, острую и некабинетную манеру (без `!`, `...`, длинных тире ` — `, скобочек `))`, канцелярита и серий извинений) в пределах бюджета `static_sys ≤ 15 600` символов.
    - В п. 4 Славик сопоставляет версии с фактами и ищет противоречия перед ответом. Он может высказать догадку с конкретной зацепкой или спросить `style_consult`. Выбор принадлежит модели.
    - Контрольные суммы `SLAVIK_DEEP_PROMPT`, `SLAVIK_SELF_CORE` и `format_style_coach_post_tool_echo` закреплены в `tests/test_peak8.py#L20-L56`, при этом пользовательские промпты персон в БД не перезаписываются.
    - В общей инструкции `AUTONOMOUS_SKILLS_RULES` есть подсказки по [связям реплик](./memory-3-and-graph.md), сравнению групп и проверке исключений. Модель сама выбирает источники и формулирует ставку по итогам проверки.

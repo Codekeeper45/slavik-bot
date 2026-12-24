@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-21T17:54:29.502Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -25,8 +25,6 @@ sources:
     resource: repo://scripts/restart_guard.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
-  - id: openwiki-source-73ed4738415567742ecde264
-    resource: repo://slavik_bot/art_evidence.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
   - id: openwiki-source-db86aa7217494ed65a80064f
@@ -35,8 +33,6 @@ sources:
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
-  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
-    resource: repo://slavik_bot/db.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
@@ -47,8 +43,6 @@ sources:
     resource: repo://slavik_bot/media_outbox.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
     resource: repo://slavik_bot/memory_engine/evolution.py
-  - id: openwiki-source-68c14829009aaec6235aa31c
-    resource: repo://slavik_bot/memory_sources.py
   - id: openwiki-source-3c63c6b5722604aabe07fb0d
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
@@ -63,8 +57,6 @@ sources:
     resource: repo://slavik_bot/quotas.py
   - id: openwiki-source-330d820bd083c517b1d00e1c
     resource: repo://slavik_bot/scenes.py
-  - id: openwiki-source-4b77d081b02565af33617f42
-    resource: repo://slavik_bot/static/panel/views/scene.js
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
@@ -89,18 +81,19 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
-  - id: openwiki-source-ce0a64f38957502ff6155fe3
-    resource: repo://slavik_bot/web_ui.html
   - id: openwiki-source-a5db67fc5abfe6cc8e4ada55
     resource: repo://tests/test_browser.py
   - id: openwiki-source-299b8dc67fe754676c3813d6
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-21T17:54:29.502Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
+
+В v34.4 часть подготовки идёт параллельно. После сбора исходных данных задачи S1 и оригиналов артов перекрывают обработку локального контекста. GLM ждёт память и ассоциации, затем пересекается со сборкой контекста Terra. Для оценки эффекта смотрите время до первого шага и факт доставки совета отдельно. Длительность фоновой задачи может выходить за пределы ожидания первого шага.
+
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
 

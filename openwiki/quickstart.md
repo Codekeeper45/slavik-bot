@@ -9,26 +9,23 @@ tags:
   - openwiki
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-14T12:52:29.429Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
-  - id: openwiki-source-8037e2358a2c4f9b2c722a11
-    resource: repo://AGENTS.md
-  - id: openwiki-source-0612ff143250c43ebbfbb3ba
-    resource: repo://PRODUCT.md
-  - id: openwiki-source-98102ef5b50e11199f5ff580
-    resource: repo://scripts/build_sandbox.sh
-  - id: openwiki-source-0d397c96fd7841323d21bfac
-    resource: repo://slavik_bot/config.py
+  - id: openwiki-source-cc7d591773d1b2af9ca25944
+    resource: repo://scripts/run_ablation_exam.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-14T12:52:29.429Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Быстрый старт и карта документации Slavik Bot
+
+Для разбора v34.4 начните с [подготовки хода](./mechanisms/telegram-turn-lifecycle.md), [памяти](./mechanisms/memory-3-and-graph.md) и [условий теневого сравнения](./mechanisms/observability-exams-and-ai-reviewer.md). При сравнении ревизий храните результаты и срез каждой ревизии раздельно.
+
 
 > **Для Embro:** эта база знаний собрана и поддерживается штатным движком **OpenWiki** поверх актуального исходного кода `slavik_bot`. Она построена **сверху вниз — от смысла продукта к таблицам, эндпоинтам и рискам**, чтобы ты мог быстро восстановить картину системы и безопасно контролировать изменения ИИ-агентов.
 

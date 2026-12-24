@@ -19,7 +19,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-20T07:37:42.158Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -45,8 +45,6 @@ sources:
     resource: repo://slavik_bot/sandbox_project.py
   - id: openwiki-source-8372b41612c87ae7b7b48d22
     resource: repo://slavik_bot/sandbox_repl.py
-  - id: openwiki-source-6079c2f5eedcf5ab8eef56ee
-    resource: repo://slavik_bot/sandbox_video_helpers.py
   - id: openwiki-source-fd23a0d85dfac9153b640bcc
     resource: repo://slavik_bot/sandbox_worker.py
   - id: openwiki-source-9f18f5d7b03eda47b7a18054
@@ -65,8 +63,6 @@ sources:
     resource: repo://slavik_bot/tool_domains/archive_compare.py
   - id: openwiki-source-25bffe99442b7ee89d637565
     resource: repo://slavik_bot/tool_domains/archive_find.py
-  - id: openwiki-source-28113640c0eaab9d2758cb47
-    resource: repo://slavik_bot/tool_domains/archive_games.py
   - id: openwiki-source-89318d78ddc685cc8a521d01
     resource: repo://slavik_bot/tool_domains/archive_mashup.py
   - id: openwiki-source-a15d7d8782d58b9fed38dba0
@@ -77,16 +73,10 @@ sources:
     resource: repo://slavik_bot/tool_domains/browser_agent.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
     resource: repo://slavik_bot/tool_domains/chat_history_digest.py
-  - id: openwiki-source-c685f0d87c0d861ff3e94aec
-    resource: repo://slavik_bot/tool_domains/chat_history_dispatch.py
-  - id: openwiki-source-62640df9a45a30d950616eae
-    resource: repo://slavik_bot/tool_domains/chat_history.py
   - id: openwiki-source-b682f18ea0656935c64dd889
     resource: repo://slavik_bot/tool_domains/chat_info.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-  - id: openwiki-source-cc53dd4c12905bfddec161cd
-    resource: repo://slavik_bot/tool_domains/memory_agency.py
   - id: openwiki-source-6bbdc3fa820fa766b14341f8
     resource: repo://slavik_bot/tool_domains/primitives.py
   - id: openwiki-source-5991afdf43173334a9887ae8
@@ -109,20 +99,17 @@ sources:
     resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-b0a58ea0de3a85502a963947
     resource: repo://slavik_bot/word_splice.py
-  - id: openwiki-source-2b3f6a44327d47401dd93be0
-    resource: repo://tests/test_archive_compare_and_theories.py
-  - id: openwiki-source-8c6fb5b9ea176e7e4d27102f
-    resource: repo://tests/test_duet_glm_art_browser_agent.py
-  - id: openwiki-source-7158a33e244f76e08b2906b5
-    resource: repo://tests/test_free_web_search.py
   - id: openwiki-source-542c033c61e265f6faa761ac
     resource: repo://tests/test_universal_investigation.py
   - id: openwiki-source-e06f20449499f205205ba5c4
     resource: repo://tests/test_v314_recall.py
-generated: { by: "codex", at: "2026-12-20T07:37:42.158Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
+
+Для `find` с фильтром выпуска и пустой первой страницей v34.4 повторяет поиск по остальным выпускам без вектора запроса. Сохраняются даты, говорящий и режим точного совпадения. До 12 строк приходят в `fallback_other_videos`. Для подсчёта по запрошенному выпуску используйте основную выдачу.
+
 
 Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 

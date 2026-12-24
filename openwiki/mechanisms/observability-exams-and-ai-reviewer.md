@@ -14,7 +14,7 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-23T14:31:18.189Z
+    at: 2026-12-24T04:14:59.557Z
 sources:
   - id: openwiki-source-927eaccff3bc027aa54a7618
     resource: repo://scripts/replay_history.py
@@ -40,8 +40,6 @@ sources:
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-d7f4de37015be62d8e76a0fe
     resource: repo://slavik_bot/memory_engine/afterthought.py
-  - id: openwiki-source-6737f2fd205ac68413a78e92
-    resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-14dd0837986d7a4e59cd6960
     resource: repo://slavik_bot/omni_polygon.py
   - id: openwiki-source-86ded913ea398d770e1ad6b0
@@ -50,26 +48,21 @@ sources:
     resource: repo://slavik_bot/pricing.py
   - id: openwiki-source-330d820bd083c517b1d00e1c
     resource: repo://slavik_bot/scenes.py
-  - id: openwiki-source-bed99598145e0a378b9fdab2
-    resource: repo://slavik_bot/shadow_bench/artifact_qa.py
   - id: openwiki-source-c67887ae62397db95336ddd0
     resource: repo://slavik_bot/shadow_bench/branch.py
-  - id: openwiki-source-07c6dfd4e03298974c8eed0d
-    resource: repo://slavik_bot/shadow_bench/mocks.py
   - id: openwiki-source-6254541335def5bd58c6051b
     resource: repo://slavik_bot/shadow_bench/perception.py
-  - id: openwiki-source-8f458e211b92e3071a158fbc
-    resource: repo://slavik_bot/shadow_bench/runner.py
-  - id: openwiki-source-9e76a01d47630142af327136
-    resource: repo://slavik_bot/shadow_bench/suite.py
   - id: openwiki-source-c931d4e63a59c66a03d40b2a
     resource: repo://slavik_bot/telemetry_analytics.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "codex", at: "2026-12-23T14:31:18.189Z" }
+generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
 ---
 
 # Наблюдаемость, 6-фазный Waterfall, Экзамен 21/21, Shadow Bench и ИИ-Оценщик
+
+На v34.4 `golden15` задаёт выборку. У исторических сцен проверяйте наличие условия задачи, у медиа — доступность файла. Для паузы проверяйте намерение автора и реакцию отдельно от длины текста. Смена SHA, модели или пресета требует отдельного каталога результатов, поскольку возобновление сопоставляет ключ сцены и режим. В `full` уже доступен семантический поиск, поэтому `with_vec_semantic` проверяет дополнительную выдачу.
+
 
 > **Аналогия:** бортовой самописец с разложением каждого полёта по 6 фазам времени, счётчиком топлива (₽/$), детектором «холостых кругов» (лишних небатченных вызовов), испытательным полигоном на **252** кейса (включая архив Тостера и мешапы `mashup_exam` / `scripts/mashup_bench.py`, с автоматической инспекцией сгенерированных картинок/документов/войсов) и главным ИИ-Экзаменатором (Antigravity), задающим честный потолок оценки.
 
@@ -209,7 +202,7 @@ flowchart TB
 ---
 
 ## Связанные страницы
-- [Агентные инструменты (52), батчинг, StreamMoments и песочница](./tools-sandbox-and-skills.md)
+- [Агентные инструменты (54), батчинг, StreamMoments и песочница](./tools-sandbox-and-skills.md)
 - [Жизненный цикл хода в Telegram, контекст и антибан-доставка](./telegram-turn-lifecycle.md)
 - [Веб-панель управления и REST API](../reference/web-panel-and-api.md)
 - [Технический долг, архитектурные риски и дорожная карта](../governance/tech-debt-risks-and-roadmap.md)
