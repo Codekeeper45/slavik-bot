@@ -1,5 +1,5 @@
 /** Screen 3: Chat World, Knowledge Base 2.0 (L3 Passport, Live Status, Local/Auto/Global Lore), L2 Situations & Visual Entities. */
-import { apiFetch, el, makeSwitchRow, toast } from "../api.js?v=109";
+import { apiFetch, el, makeSwitchRow, toast } from "../api.js?v=355";
 
 function stageBadge(stage) {
   const s = String(stage || "active");
@@ -22,15 +22,15 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
   const cmeta = kb.curiosity_meta || {};
   const src = meta.sources || {};
   const srcLine = meta.last_live_refresh_at
-    ? `Изучен: ${fmtAge(meta.last_studied_at || meta.last_live_refresh_at)} · Live-сводка: ${fmtAge(meta.last_live_refresh_at)} · Источники: канал(${src.linked_channel_posts || 0}+${src.db_channel_posts || 0}), закрепы(${src.pins || 0}), сообщ.(${src.recent_msgs || 0}), Telegra.ph(${src.telegraph_docs || 0})`
-    : "Авто-изучение этого чата ещё не запускалось (используется ручной/сид-лор).";
+    ? `Изучен: ${fmtAge(meta.last_studied_at || meta.last_live_refresh_at)} · Сводка: ${fmtAge(meta.last_live_refresh_at)} · Источники: постов канала ${(src.linked_channel_posts || 0) + (src.db_channel_posts || 0)}, закрепов ${src.pins || 0}, сообщений ${src.recent_msgs || 0}, статей ${src.telegraph_docs || 0}`
+    : "Славик ещё не изучал этот чат сам, работает записанный вручную лор.";
   const curLine = cmeta.last_run_at
-    ? `Curiosity: ${fmtAge(cmeta.last_run_at)} · изучено извне: ${cmeta.learned_count || 0}`
-    : "Curiosity (внешнее доучивание): ещё не запускалось";
+    ? `Искал в сети: ${fmtAge(cmeta.last_run_at)} · новых тем: ${cmeta.learned_count || 0}`
+    : "В сети ещё ничего не искал";
 
   const btnStudyFull = el("button", { class: "btn primary sm", text: kb.study_inflight ? "Изучаю..." : "Изучить чат полностью" });
   const btnStudyLive = el("button", { class: "btn sm", text: "Обновить живой статус" });
-  const btnCuriosity = el("button", { class: "btn sm", text: kb.curiosity_inflight ? "Ищу извне..." : "Доучить извне (Curiosity)" });
+  const btnCuriosity = el("button", { class: "btn sm", text: kb.curiosity_inflight ? "Ищу…" : "Поискать в сети" });
   if (kb.study_inflight) {
     btnStudyFull.disabled = true;
     btnStudyLive.disabled = true;
@@ -52,7 +52,7 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
       if (r.study && r.study.skipped) {
         toast(`Пропущено: ${r.study.skipped}`, "warn");
       } else {
-        toast(`Готово (${mode}): паспорт=${ap.passport || "—"}, статей=${ap.articles_saved || 0}, live=${ap.live_status || "—"}`);
+        toast(`Готово, новых статей: ${ap.articles_saved || 0}`);
       }
       reload();
     } catch (e) {
@@ -70,13 +70,13 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
     btnCuriosity.textContent = "Анализирую и ищу в сети...";
     try {
       const r = await apiFetch(`/api/v2/chats/${cid}/knowledge/curiosity`, { method: "POST" });
-      if (r.skipped) toast(`Curiosity: ${r.skipped}`, "warn");
-      else toast(`Curiosity: изучено новых тем — ${(r.learned || []).length}`);
+      if (r.skipped) toast(`Искал в сети: ${r.skipped}`, "warn");
+      else toast(`Изучил новых тем: ${(r.learned || []).length}`);
       reload();
     } catch (e) {
       toast(e.message, "danger");
       btnCuriosity.disabled = false;
-      btnCuriosity.textContent = "Доучить извне (Curiosity)";
+      btnCuriosity.textContent = "Поискать в сети";
     }
   });
 
@@ -108,7 +108,7 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
     ? el("div", { class: "item-row col", style: "border-left:3px solid var(--ok, #4ade80);padding-left:10px" },
         el("div", { class: "row", style: "justify-content:space-between" },
           el("div", { class: "row" },
-            el("span", { class: "badge ok", text: "LIVE STATUS" }),
+            el("span", { class: "badge ok", text: "Сейчас" }),
             el("strong", { text: kb.live_status.title || "Живой статус" }),
             el("span", { class: "muted mono", text: fmtAge(kb.live_status.updated_at) }),
           ),
@@ -127,15 +127,15 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
     : el("div", { class: "muted", text: "Живая сводка (цены/техработы/свежие события) пока не создана — нажми «Обновить живой статус»." });
 
   // Inline Lore Editor + Tabbed Lists (Curated Chat / Auto-Learned / Global Culture)
-  const lSlug = el("input", { class: "inp mono", placeholder: "slug (пусто = авто)" });
+  const lSlug = el("input", { class: "inp mono", placeholder: "Код (можно не заполнять)" });
   const lTitle = el("input", { class: "inp", placeholder: "Заголовок статьи лора..." });
-  const lAliases = el("input", { class: "inp", placeholder: "Алиасы / термины через запятую (включая 2-букв: NW, FW, 7D)..." });
+  const lAliases = el("input", { class: "inp", placeholder: "По каким словам вспоминать, через запятую" });
   const lScope = el("select", { class: "sel" },
-    el("option", { value: "chat", text: `Только этот чат (chat_${cid})` }),
-    el("option", { value: "global", text: "Глобальная ТГ-культура (global)" }),
+    el("option", { value: "chat", text: "Только этот чат" }),
+    el("option", { value: "global", text: "Все чаты" }),
   );
-  const lContent = el("textarea", { class: "inp", rows: 3, placeholder: "Плотная инсайдерская выжимка (без воды и морализаторства)..." });
-  const lSaveBtn = el("button", { class: "btn primary sm", text: "Сохранить статью в KB" });
+  const lContent = el("textarea", { class: "inp", rows: 3, placeholder: "Что Славик должен знать" });
+  const lSaveBtn = el("button", { class: "btn primary sm", text: "Сохранить статью" });
   lSaveBtn.addEventListener("click", async () => {
     if (!lTitle.value.trim() || !lContent.value.trim()) return toast("Нужны заголовок и содержание", "warn");
     try {
@@ -149,7 +149,7 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
           scope: lScope.value,
         },
       });
-      toast(`Сохранено в KB и проиндексировано (${r.slug})`);
+      toast("Статья сохранена");
       reload();
     } catch (e) {
       toast(e.message, "danger");
@@ -160,9 +160,9 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
   const tabBar = el("div", { class: "row", style: "gap:6px;flex-wrap:wrap" });
   const listWrap = el("div", { class: "item-list" });
   const tabs = [
-    { key: "curated", label: `Локальный лор (${(kb.chat_curated_lore || []).length})`, badge: "CURATED", cls: "accent", items: kb.chat_curated_lore || [] },
-    { key: "auto", label: `Авто-выученное (${(kb.chat_auto_lore || []).length})`, badge: "AUTO", cls: "warn", items: kb.chat_auto_lore || [] },
-    { key: "global", label: `Глобальная ТГ-культура (${(kb.global_culture_lore || []).length})`, badge: "GLOBAL", cls: "ok", items: kb.global_culture_lore || [] },
+    { key: "curated", label: `Лор чата (${(kb.chat_curated_lore || []).length})`, badge: "Вручную", cls: "accent", items: kb.chat_curated_lore || [] },
+    { key: "auto", label: `Узнал сам (${(kb.chat_auto_lore || []).length})`, badge: "Сам узнал", cls: "warn", items: kb.chat_auto_lore || [] },
+    { key: "global", label: `Общая культура (${(kb.global_culture_lore || []).length})`, badge: "Общее", cls: "ok", items: kb.global_culture_lore || [] },
   ];
 
   function renderKbTab() {
@@ -229,7 +229,7 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
   return el("div", { class: "card col", style: "gap:10px" },
     el("div", { class: "card-head", style: "flex-wrap:wrap;gap:8px" },
       el("div", {},
-        el("h2", { class: "card-title", text: "База знаний чата (KB 2.0 · Гибридный поиск + Авто-изучение)" }),
+        el("h2", { class: "card-title", text: "Что Славик знает о чате" }),
         el("div", { class: "muted mono", style: "font-size:12px", text: srcLine }),
         el("div", { class: "muted mono", style: "font-size:11px", text: curLine }),
       ),
@@ -237,7 +237,7 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
     ),
     el("div", { class: "col", style: "gap:6px" },
       el("div", { class: "row", style: "justify-content:space-between" },
-        el("strong", { text: "L3-паспорт чата (всегда в KV-кэше с 1-го сообщения)" }),
+        el("strong", { text: "Паспорт чата: Славик помнит его всегда" }),
         passSaveBtn,
       ),
       passInp,
@@ -246,7 +246,7 @@ function buildKnowledgeBaseCard(cid, kb, reload) {
     tabBar,
     listWrap,
     el("details", {},
-      el("summary", { class: "muted", style: "cursor:pointer;font-weight:600", text: "+ Добавить / отредактировать статью в Базе знаний (сразу индексируется в FTS5 + вектора)" }),
+      el("summary", { class: "muted", style: "cursor:pointer;font-weight:600", text: "Добавить или исправить статью" }),
       el("div", { class: "col", style: "gap:8px;margin-top:8px" },
         el("div", { class: "grid-2" }, lTitle, lScope),
         el("div", { class: "grid-2" }, lAliases, lSlug),
@@ -280,7 +280,7 @@ export async function renderWorld(root, state) {
   pubBtn.addEventListener("click", async () => {
     try {
       const r = await apiFetch(`/api/v2/chats/${cid}/culture/publish`, { method: "POST" });
-      toast(`Снапшот опубликован · hash=${r.content_hash || "—"}`);
+      toast("Снимок обновлён");
       reload();
     } catch (e) {
       toast(e.message, "danger");
@@ -289,11 +289,11 @@ export async function renderWorld(root, state) {
   const snapCard = el("div", { class: "card col", style: "gap:8px" },
     el("div", { class: "card-head" },
       el("div", {},
-        el("h2", { class: "card-title", text: "Cache-Stable World Snapshot (идёт в KV-prefix)" }),
+        el("h2", { class: "card-title", text: "Снимок мира, который видит Славик" }),
         el("div", {
           class: "muted mono",
           text: snap
-            ? `hash=${snap.content_hash} · items=${(snap.included_ids || []).length} · published=${new Date(((snap.published_at || snap.updated_at || 0)) * 1000).toLocaleString("ru-RU")}`
+            ? `записей: ${(snap.included_ids || []).length} · обновлён ${new Date(((snap.published_at || snap.updated_at || 0)) * 1000).toLocaleString("ru-RU")}`
             : "Снапшот ещё не публиковался",
         }),
       ),
@@ -319,7 +319,7 @@ export async function renderWorld(root, state) {
           pinned: Boolean(cultPin.checked),
         },
       });
-      toast("Добавлено в L3 Culture & снапшот обновлён");
+      toast("Добавлено, снимок обновлён");
       reload();
     } catch (e) {
       toast(e.message, "danger");
@@ -333,13 +333,13 @@ export async function renderWorld(root, state) {
         el("div", { class: "col", style: "flex:1" },
           el("div", { class: "row" },
             el("span", { class: "badge mono", text: `#${c.id}` }),
-            c.pinned ? el("span", { class: "badge warn", text: "PINNED" }) : null,
+            c.pinned ? el("span", { class: "badge warn", text: "Закреплено" }) : null,
           ),
           el("div", { text: c.statement }),
         ),
         el("button", {
           class: "btn danger sm",
-          text: "Archive",
+          text: "В архив",
           onclick: async () => {
             try {
               await apiFetch(`/api/v2/memory/${c.id}/changes`, {
@@ -356,7 +356,7 @@ export async function renderWorld(root, state) {
       ),
     );
   }
-  if (!(data.culture || []).length) cultList.appendChild(el("div", { class: "muted", text: "Пока нет записей L3 Culture." }));
+  if (!(data.culture || []).length) cultList.appendChild(el("div", { class: "muted", text: "Записей о культуре чата пока нет." }));
 
   const sitTitle = el("input", { class: "inp", placeholder: "Заголовок ситуации..." });
   const sitStmt = el("input", { class: "inp", placeholder: "Суть развивающейся ситуации..." });
@@ -389,11 +389,11 @@ export async function renderWorld(root, state) {
           el("div", { class: "row" },
             el("strong", { text: s.title || `#${s.id}` }),
             stageBadge(s.stage),
-            el("span", { class: "mono muted", text: `heat=${heat.toFixed(2)}` }),
+            el("span", { class: "mono muted", text: `живость ${Math.round(heat * 100)}%` }),
           ),
           el("button", {
             class: "btn danger sm",
-            text: "Archive",
+            text: "В архив",
             onclick: async () => {
               try {
                 await apiFetch(`/api/v2/memory/${s.id}/changes`, {
@@ -428,7 +428,7 @@ export async function renderWorld(root, state) {
         cultList,
       ),
       el("div", { class: "card col", style: "gap:10px" },
-        el("h3", { class: "card-title", text: `L2 Ситуации (Eq. 3 Heat) (${(data.situations || []).length})` }),
+        el("h3", { class: "card-title", text: `Ситуации (${(data.situations || []).length})` }),
         el("div", { class: "grid-2" }, sitTitle, sitCues),
         el("div", { class: "row" }, el("div", { style: "flex:1" }, sitStmt), sitBtn),
         sitList,
@@ -437,21 +437,21 @@ export async function renderWorld(root, state) {
   );
 
   // --- 3. Visual Entities Registry (Ref Engine 2.0) ---
-  const veSlug = el("input", { class: "inp", placeholder: "slug (напр. zaya, gemma, mistral)" });
+  const veSlug = el("input", { class: "inp", placeholder: "Код, например zaya" });
   const veName = el("input", { class: "inp", placeholder: "Имя персонажа / сущности" });
   const veAliases = el("input", { class: "inp", placeholder: "Алиасы (через запятую)" });
   const veNs = el("select", { class: "sel" },
-    el("option", { value: "community_oc", text: "community_oc (OC чата / сообщества)" }),
-    el("option", { value: "public_canon", text: "public_canon (канон фандома — сверка с вебом)" }),
-    el("option", { value: "real_person", text: "real_person (реальный человек / участник)" }),
+    el("option", { value: "community_oc", text: "Персонаж чата" }),
+    el("option", { value: "public_canon", text: "Известный персонаж, сверять с сетью" }),
+    el("option", { value: "real_person", text: "Реальный человек" }),
   );
-  const veAnchors = el("input", { class: "inp mono", placeholder: "anchor_media_ids (напр. 101, 205)" });
-  const veMust = el("input", { class: "inp", placeholder: "must_have (обязательные визуальные признаки)" });
-  const veNot = el("input", { class: "inp", placeholder: "not_to_confuse_with (с кем НЕ путать)" });
-  const veUrl = el("input", { class: "inp", placeholder: "canon_source_url (опционально)" });
-  const veBtn = el("button", { class: "btn primary sm", text: "Сохранить Visual Entity" });
+  const veAnchors = el("input", { class: "inp mono", placeholder: "Номера эталонных картинок, например 101, 205" });
+  const veMust = el("input", { class: "inp", placeholder: "Что обязательно должно быть видно" });
+  const veNot = el("input", { class: "inp", placeholder: "С кем не путать" });
+  const veUrl = el("input", { class: "inp", placeholder: "Ссылка на источник (не обязательно)" });
+  const veBtn = el("button", { class: "btn primary sm", text: "Сохранить образ" });
   veBtn.addEventListener("click", async () => {
-    if (!veSlug.value.trim() || !veName.value.trim()) return toast("Нужны slug и имя", "warn");
+    if (!veSlug.value.trim() || !veName.value.trim()) return toast("Нужны код и имя", "warn");
     const ids = veAnchors.value.split(",").map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n > 0);
     try {
       await apiFetch(`/api/v2/chats/${cid}/visual-entities`, {
@@ -467,7 +467,7 @@ export async function renderWorld(root, state) {
           canon_source_url: veUrl.value.trim(),
         },
       });
-      toast("Visual Entity сохранена");
+      toast("Образ сохранён");
       reload();
     } catch (e) {
       toast(e.message, "danger");
@@ -483,7 +483,7 @@ export async function renderWorld(root, state) {
           el("div", { class: "row" },
             el("strong", { text: `${v.name} (${v.slug})` }),
             el("span", { class: `badge ${nsCls}`, text: v.namespace }),
-            v.aliases ? el("span", { class: "muted", text: `aliases: ${v.aliases}` }) : null,
+            v.aliases ? el("span", { class: "muted", text: `Другие имена: ${v.aliases}` }) : null,
           ),
           el("div", { class: "row" },
             el("button", {
@@ -515,18 +515,18 @@ export async function renderWorld(root, state) {
             }),
           ),
         ),
-        el("div", { class: "muted", style: "margin-top:4px", text: `anchors: [${(v.anchor_media_ids || []).join(", ")}] · must_have: ${v.must_have || "—"} · NOT: ${v.not_to_confuse_with || "—"}` }),
+        el("div", { class: "muted", style: "margin-top:4px", text: `Эталоны: ${(v.anchor_media_ids || []).join(", ") || "нет"} · обязательно: ${v.must_have || "—"} · не путать с: ${v.not_to_confuse_with || "—"}` }),
       ),
     );
   }
   if (!(data.visual_entities || []).length) {
-    veList.appendChild(el("div", { class: "muted", text: "Карточек Visual Entities пока нет — добавь эталоны OC или канона для Ref Engine 2.0." }));
+    veList.appendChild(el("div", { class: "muted", text: "Образов пока нет. Добавь персонажа, чтобы Славик рисовал его узнаваемо." }));
   }
 
   root.appendChild(
     el("div", { class: "card col", style: "gap:10px" },
       el("div", { class: "card-head" },
-        el("h3", { class: "card-title", text: `Visual Entities Registry — Ref Engine 2.0 (${(data.visual_entities || []).length})` }),
+        el("h3", { class: "card-title", text: `Образы для артов (${(data.visual_entities || []).length})` }),
         veBtn,
       ),
       el("div", { class: "grid-4" }, veSlug, veName, veAliases, veNs),

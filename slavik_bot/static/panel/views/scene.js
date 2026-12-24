@@ -1,4 +1,4 @@
-import {apiFetch, el, toast} from "../api.js?v=109";
+import {apiFetch, el, toast} from "../api.js?v=355";
 
 const base="/api/v2/telemetry";
 const row=(...nodes)=>el("div",{class:"row",style:"flex-wrap:wrap;gap:8px"},...nodes);
@@ -13,7 +13,7 @@ function download(name, obj){
 }
 
 export function inspector(host,chatId=0,initial=""){
-  const input=el("input",{placeholder:"Ссылка Telegram, #ход, msg:123 или turn_id",value:initial,
+  const input=el("input",{placeholder:"Ссылка на сообщение или номер ответа",value:initial,
     "aria-label":"Сцена",style:"flex:1;min-width:min(250px,100%)"});
   const body=el("div",{class:"col",style:"gap:10px;min-width:0"});
   const panel=el("section",{class:"col",style:"gap:12px;min-width:0"},
@@ -76,7 +76,7 @@ export function inspector(host,chatId=0,initial=""){
           el("p",{text:s.review.stages.map(x=>x.kind+(x.status?" ("+x.status+")":"")).join(" → ")}),
           json("Поручение, поправки и сигналы для ревью", {requirements:s.review.requirements,
             signals:s.review.signals,queued_without_receipt:s.review.queued_without_receipt}),
-          json("Черновик, редактура и решение Terra",{edits:s.review.edits,final:s.review.final}),
+          json("Черновик, правка и итог",{edits:s.review.edits,final:s.review.final}),
           json("Этапы и время",s.review.stages),json("Модели по всей задаче",s.usage_by_model)
         ]:[]),
         json("Задачи и доставка",{tasks:s.tasks,delivery:s.delivery,outcome:s.outcome,elapsed_ms:s.elapsed_ms,recorder:s.recorder}),
@@ -91,7 +91,7 @@ export function inspector(host,chatId=0,initial=""){
           fields[name]=el("input",{type:"number",min:0,max:10,style:"width:58px","aria-label":name});
           grades.append(el("label",{},text(name+" "),fields[name]));
         }
-        const evidence=el("textarea",{placeholder:"Что произошло, номера сообщений, вклад GLM и Terra"});
+        const evidence=el("textarea",{placeholder:"Что произошло и что не так"});
         const alternative=el("input",{placeholder:"Другое возможное объяснение"});
         const confidence=el("select",{},...["низкая","средняя","высокая"].map(x=>el("option",{text:x})));
         const save=button("Сохранить оценку",async()=>{

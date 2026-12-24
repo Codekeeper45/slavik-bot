@@ -119,6 +119,26 @@ class ShadowExaminerOverlayReq(BaseModel):
     examiner: str = "antigravity"
 
 
+def split_decision_scores(row: dict[str, Any]) -> dict[str, Any]:
+    """Decision-1 v2 asks three questions at once. Their scores sit in `meta`; private chats and rows written
+    before v2 have none, and then every field is `None` instead of a made-up zero."""
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    if row.get("subsystem") != "context_ai" or "interject_score" not in meta:
+        return {"addressed": None, "other_1on1": None, "reply_score": None, "veto": None, "brake": None}
+    veto = "other_1on1" if meta.get("other_veto") else "reply_to_other" if meta.get("addressed_reply_other_veto") else ""
+    return {
+        "addressed": meta.get("addressed_score"),
+        "other_1on1": meta.get("other_score"),
+        "reply_score": meta.get("interject_score"),
+        "veto": veto,
+        "brake": {
+            "active": bool(meta.get("interject_in_cooldown")),
+            "cooldown_sec": int(meta.get("eff_interject_cd") or meta.get("cooldown_sec") or 0),
+            "ignored_in_row": int(meta.get("consecutive_ignored") or 0),
+        },
+    }
+
+
 def build_router(pctx: PanelContext) -> APIRouter:
     router = APIRouter(prefix="/telemetry", tags=["telemetry"])
     data_dir = Path(pctx.settings.db_path).parent if getattr(pctx, "settings", None) and getattr(pctx.settings, "db_path", None) else Path("data")
@@ -293,6 +313,9 @@ def build_router(pctx: PanelContext) -> APIRouter:
             since_ts=since_ts,
             limit=max(1, min(300, int(limit or 50))),
         )
+        titles = {int(c["chat_id"]): str(c.get("title") or "") for c in await pctx.db.list_chats()}
+        for r in rows:
+            r.update(split_decision_scores(r), chat_title=titles.get(int(r.get("chat_id") or 0), ""))
         return {"count": len(rows), "decisions": rows}
 
     @router.get("/feedback")

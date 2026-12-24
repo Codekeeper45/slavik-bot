@@ -5,7 +5,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -16,6 +16,7 @@ from .config import Settings
 from .db import Database
 from .llm import LLMClient
 from .netguard import SSRFError, safe_get
+from .panel import slava_state
 from .quotas import DEFAULT_TIER_SPECS, TIER_SPECS, today_str
 from .style_coach import (
     DEFAULT_CONTEXT_AI_CONDITION,
@@ -155,6 +156,19 @@ class LoreUpsertReq(BaseModel):
     content: str
     image_url: str = ""
     scope: Optional[str] = None
+
+
+class ArcPatchReq(BaseModel):
+    level: Literal["day", "week"]
+    key: str
+    summary: Optional[str] = None
+    key_details: Optional[list[str]] = None
+
+
+class ProposalPatchReq(BaseModel):
+    title: Optional[str] = None
+    aliases: Optional[str] = None
+    content: Optional[str] = None
 
 
 class MediaVaultUpdateReq(BaseModel):
@@ -338,6 +352,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         response.delete_cookie("slavik_token")
         return {"ok": True}
 
+    async def public_settings() -> dict[str, str]:
+        # Per-chat memory blobs share the table; they are not settings and this answer is polled.
+        return {
+            k: v for k, v in (await db.get_all_settings()).items()
+            if k not in SECRET_SETTINGS and not k.startswith(("chat_day_arcs_", "chat_week_arcs_", "card_evolution_"))
+        }
+
     @app.get("/api/status", dependencies=[Depends(require_auth)])
     async def status():
         from .emotion_engine import active_emotions
@@ -372,11 +393,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 else (getattr(bot.living, "_cached_daily", None) or {})
             ),
             "agenda": await db.list_agenda(limit=15),
-            "settings": {
-                k: v for k, v in (await db.get_all_settings()).items()
-                # Per-chat memory blobs share the table; they are not settings and this answer is polled.
-                if k not in SECRET_SETTINGS and not k.startswith(("chat_day_arcs_", "chat_week_arcs_", "card_evolution_"))
-            },
+            "settings": await public_settings(),
             "default_chat_model": getattr(settings, "default_chat_model", "gpt-6.1-terra"),
             "default_aux_model": getattr(settings, "default_aux_model", "gpt-6.1-terra"),
             "default_video_model": getattr(settings, "default_video_model", "opencode-go/muse-ember-1.1"),
@@ -654,12 +671,15 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 await db.get_setting("custom_llm_api_key", ""),
                 await db.get_setting("custom_llm_models", ""),
             )
-        return {"ok": True, "settings": {k: v for k, v in (await db.get_all_settings()).items() if k not in SECRET_SETTINGS}}
+        return {"ok": True, "settings": await public_settings()}
 
     # ---- Chats & Today Activity Table ----
     @app.get("/api/chats", dependencies=[Depends(require_auth)])
-    async def list_chats():
+    async def list_chats(lite: int = 0):
+        """`lite=1` skips summaries and per-person usage: enough for selectors and titles."""
         chats = await db.list_chats()
+        if lite:
+            return {"chats": chats}
         active_by_cid = {}
         try:
             for ag in await db.list_active_games():
@@ -1015,13 +1035,28 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.get("/api/v2/evolution_proposals", dependencies=[Depends(require_auth)])
     async def api_list_evolution_proposals(status: str = ""):
         from .marinara_craft import list_evolution_proposals
-        return {"items": await list_evolution_proposals(db, status=status.strip())}
+        items = await list_evolution_proposals(db, status=status.strip())
+        for it in items:
+            # «Было» for the review: the card as it is stored now, or None when the proposal adds a new one.
+            row = await db.get_lore(str(it.get("slug") or ""), raw=True) if it.get("status") == "pending" else None
+            it["current"] = {k: row.get(k) or "" for k in ("title", "aliases", "content")} if row else None
+        return {"items": items}
 
     @app.post("/api/v2/evolution_proposals/scan", dependencies=[Depends(require_auth)])
     async def api_scan_evolution_proposals(chat_id: int = 0):
         from .marinara_craft import run_card_evolution_auditor
         aux_m = str(await db.get_setting("aux_model", settings.default_aux_model) or settings.default_aux_model)
         return await run_card_evolution_auditor(db, bot.llm, aux_model=aux_m, chat_id=int(chat_id or 0))
+
+    @app.patch("/api/v2/evolution_proposals/{proposal_id}", dependencies=[Depends(require_auth)])
+    async def api_edit_evolution_proposal(proposal_id: str, req: ProposalPatchReq):
+        from .marinara_craft import edit_evolution_proposal
+        res = await edit_evolution_proposal(db, proposal_id, title=req.title, aliases=req.aliases, content=req.content)
+        if not res.get("ok"):
+            err = str(res.get("error"))
+            detail = "Нужен заголовок и текст не короче 16 знаков" if err == "too_short" else err
+            raise HTTPException(status_code=404 if err == "not_found" else 400, detail=detail)
+        return res
 
     @app.post("/api/v2/evolution_proposals/{proposal_id}/approve", dependencies=[Depends(require_auth)])
     async def api_approve_evolution_proposal(proposal_id: str):
@@ -1039,6 +1074,76 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             raise HTTPException(status_code=404 if res.get("error") == "not_found" else 400, detail=str(res.get("error")))
         return res
 
+    # ---- v35.5: attention queue, «Слава сейчас», Day->Week arcs & facet map (read models in panel/slava_state.py) ----
+    @app.get("/api/v2/attention", dependencies=[Depends(require_auth)])
+    async def api_attention():
+        return await slava_state.attention(bot, db)
+
+    @app.get("/api/v2/slavik_now", dependencies=[Depends(require_auth)])
+    async def api_slavik_now():
+        return await slava_state.slavik_now(bot, db, settings)
+
+    @app.get("/api/v2/self_evolution", dependencies=[Depends(require_auth)])
+    async def api_self_evolution(limit: int = 60):
+        return {"items": await slava_state.self_evolution(db, max(1, min(200, limit)))}
+
+    @app.get("/api/v2/facets/meta", dependencies=[Depends(require_auth)])
+    async def api_facets_meta():
+        return slava_state.facets_meta(db.v35_mode)
+
+    @app.post("/api/v2/living/regenerate", dependencies=[Depends(require_auth)])
+    async def api_regenerate_day():
+        if db.v35_mode == "off":
+            raise HTTPException(status_code=409, detail="Пересборка дня работает только в режимах v35")
+        if llm is None:
+            raise HTTPException(status_code=503, detail="Модель недоступна")
+        if not await bot.living.regenerate_today():
+            raise HTTPException(status_code=502, detail="Модель не собрала день, прежний план остался")
+        return {"ok": True, "day": bot.living.panel_day_plan()}
+
+    async def _arcs_payload(chat_id: int) -> dict[str, Any]:
+        from .marinara_craft import format_day_week_memory_block, load_chat_day_week_arcs, logical_week_key
+        chat = await db.get_chat(chat_id)
+        if not chat:
+            raise HTTPException(status_code=404, detail="Такого чата нет")
+        days, weeks = await load_chat_day_week_arcs(db, chat_id)
+
+        def rows(store: dict[str, Any]) -> list[dict[str, Any]]:
+            return [{"key": k, **store[k]} for k in sorted(store, reverse=True) if not store[k].get("deleted")]
+
+        return {
+            "chat_id": chat_id,
+            "title": chat.get("title") or "",
+            "days": [{**d, "folded": logical_week_key(d["key"]) in weeks} for d in rows(days)],
+            "weeks": rows(weeks),
+            # Exactly what Slavik reads on his next turn in this chat.
+            "in_context": await format_day_week_memory_block(db, chat_id),
+        }
+
+    @app.get("/api/v2/chats/{chat_id}/arcs", dependencies=[Depends(require_auth)])
+    async def api_get_arcs(chat_id: int):
+        return await _arcs_payload(chat_id)
+
+    @app.patch("/api/v2/chats/{chat_id}/arcs", dependencies=[Depends(require_auth)])
+    async def api_patch_arc(chat_id: int, req: ArcPatchReq):
+        from .marinara_craft import edit_chat_arc
+        res = await edit_chat_arc(db, chat_id, req.level, req.key, summary=req.summary, key_details=req.key_details)
+        if not res["ok"]:
+            if res["error"] == "not_found":
+                raise HTTPException(status_code=404, detail="Такой записи нет")
+            raise HTTPException(status_code=400, detail="Пустую запись сохранить нельзя, её можно удалить")
+        return {"ok": True, **await _arcs_payload(chat_id)}
+
+    @app.delete("/api/v2/chats/{chat_id}/arcs", dependencies=[Depends(require_auth)])
+    async def api_delete_arcs(chat_id: int, level: Literal["", "day", "week"] = "", key: str = ""):
+        from .marinara_craft import delete_chat_arcs
+        if key and not level:
+            raise HTTPException(status_code=400, detail="Для одной записи нужен level: day или week")
+        await _arcs_payload(chat_id)
+        res = await delete_chat_arcs(db, chat_id, level=level, key=key.strip())
+        if key and not res["removed"]:
+            raise HTTPException(status_code=404, detail="Такой записи нет")
+        return {**res, **await _arcs_payload(chat_id)}
 
     # ---- Universal Per-Chat Visual Gallery (Media Vault) & Sandbox REPL Control ----
     @app.get("/api/media_vault", dependencies=[Depends(require_auth)])

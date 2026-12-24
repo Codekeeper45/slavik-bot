@@ -147,6 +147,54 @@ class LivingEngine:
             out["_is_fallback"] = True
         return out
 
+    def panel_day_plan(self) -> dict[str, Any]:
+        """The whole day for Embro's panel, future blocks included. PANEL ONLY: Slavik, coaches and proactive
+        prompts read `get_cached_daily_life()`, which hides everything that has not happened yet."""
+        day, hour, weekday = self._today_local()
+        v35 = getattr(self.db, "v35_mode", "off") != "off"
+        if v35:
+            saved = self._day_v35(day)
+            plan, is_fallback = saved or self._fallback_v35_day(day, weekday, {}), not saved
+        else:
+            plan = self.get_cached_daily_life()
+            is_fallback = plan is self._fallback_daily or not plan.get("blocks")
+
+        def hour_of(value: Any, default: int) -> int:
+            try:  # cached day files from older versions may contain "9:00"-style hours
+                return int(str(value).split(":")[0])
+            except (TypeError, ValueError):
+                return default
+
+        def phase(start: int, end: int) -> str:
+            if start > end:  # a legacy block over midnight
+                return "current" if hour >= start or hour < end else "future"
+            return "past" if end <= hour else "future" if start > hour else "current"
+
+        blocks = []
+        for b in plan.get("blocks") or []:
+            start, end = hour_of(b.get("from_hour"), 0), hour_of(b.get("to_hour"), 24)
+            blocks.append({"from_hour": start, "to_hour": end, "activity": str(b.get("activity") or ""),
+                           "mood": str(b.get("mood") or ""), "status": str(b.get("status") or ""), "phase": phase(start, end)})
+        events = []
+        for e in plan.get("events") or []:
+            at = hour_of(e.get("hour"), 0) if isinstance(e, dict) else None
+            events.append({"hour": at, "detail": str(e.get("detail") or "") if isinstance(e, dict) else str(e),
+                           "phase": "future" if at is not None and at > hour else "past"})
+        arc = dict(plan.get("arc") or {})
+        if arc:
+            arc["phase"] = "future" if hour_of(arc.get("hour"), 0) > hour else "past"
+        return {
+            "schema": 2 if v35 else 1, "date": day, "weekday": weekday, "hour": hour, "is_fallback": bool(is_fallback),
+            "vibe": str(plan.get("vibe") or ""), "sleep": str(plan.get("sleep") or ""), "blocks": blocks, "events": events,
+            "arc": arc, "wants": [str(w) for w in plan.get("wants") or []], "topics": [str(t) for t in plan.get("topics") or []],
+        }
+
+    async def regenerate_today(self) -> bool:
+        """Rebuild today's v35 plan on Embro's order. A failed attempt leaves the current plan in place."""
+        before = self._day_v35(self._today_local()[0])
+        await self._generate_v35(force=True)
+        return bool(self._v35_cached) and self._v35_cached is not before
+
     @staticmethod
     def _trim_word(text: str, limit: int) -> str:
         s = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -208,11 +256,11 @@ class LivingEngine:
                     previous_arc=prior, wants=wants, sleep=LivingEngine._trim_word(str(data.get("sleep", "")), 90),
                     vibe=LivingEngine._trim_word(data["vibe"], 55))
 
-    async def _generate_v35(self):
+    async def _generate_v35(self, *, force: bool = False):
         from .persona import SLAVIK_SELF_CORE_V35
         async with self._daily_lock:
             day, _, weekday = self._today_local()
-            if self._day_v35(day) or time.monotonic() < self._v35_retry:
+            if not force and (self._day_v35(day) or time.monotonic() < self._v35_retry):
                 return self._visible_day()
             folder = self.daily_dir / "v35"
             today = datetime.fromisoformat(day)

@@ -1,5 +1,5 @@
 /** Screen 7: Live Chat Games & «Башня» (Blood on the Clocktower: Sects & Violets) Operator Console. */
-import { apiFetch, el, makeNumRow, openModalConfirm, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { apiFetch, el, makeNumRow, openModalConfirm, toast, wrapResponsiveTable } from "../api.js?v=355";
 
 const GAME_LABELS = {
   clocktower: "Башня · Секты и Фиалки",
@@ -93,7 +93,7 @@ export async function renderGames(root, state) {
             el("h3", { class: "card-title", style: "margin:0", text: `${GAME_LABELS[sum.game_type] || sum.game_type} · ${sum.chat_title || targetCid}` }),
             el("div", {
               class: "muted mono",
-              text: `chat:${targetCid} · phase:${sum.phase} · players:${sum.alive_count}/${sum.players_count}${sum.thread_id ? ` · topic:${sum.thread_id}` : ""} · idle:${fmtDur(sum.idle_sec)}`,
+              text: `Этап: ${sum.phase} · живых ${sum.alive_count} из ${sum.players_count} · простой ${fmtDur(sum.idle_sec)}`,
             }),
           ),
           el("div", { class: "row" }, ...headBtns),
@@ -102,7 +102,7 @@ export async function renderGames(root, state) {
 
       if (isBtC) {
         // Timeout control + PNG Board Preview buttons
-        const { row: timeoutRow, input: timeoutInp } = makeNumRow("Ночной таймер AFK", {
+        const { row: timeoutRow, input: timeoutInp } = makeNumRow("Ждать молчащих ночью", {
           value: Number(sum.night_timeout_sec || 240),
           min: 60,
           max: 600,
@@ -137,8 +137,8 @@ export async function renderGames(root, state) {
               el(
                 "div",
                 { class: "row", style: "justify-content:space-between" },
-                el("span", { class: `badge ${reveal ? "danger" : "accent"}`, text: reveal ? "ГРИМУАР PNG (СПОЙЛЕР РОЛЕЙ)" : "ГОРОДСКАЯ ПЛОЩАДЬ PNG (ПУБЛИЧНАЯ)" }),
-                el("button", { type: "button", class: "btn sm", text: "Скрыть PNG", onclick: () => imgSlot.classList.add("hidden") }),
+                el("span", { class: `badge ${reveal ? "danger" : "accent"}`, text: reveal ? "Гримуар: видны роли" : "Городская площадь: видна всем" }),
+                el("button", { type: "button", class: "btn sm", text: "Скрыть картинку", onclick: () => imgSlot.classList.add("hidden") }),
               ),
               el("img", { src: url, alt: reveal ? "Гримуар Башни" : "Городская площадь Башни", class: "game-board-img" }),
             ),
@@ -154,8 +154,8 @@ export async function renderGames(root, state) {
               "div",
               { class: "row" },
               saveToBtn,
-              el("button", { type: "button", class: "btn sm", text: "Площадь PNG", onclick: () => loadBoardPng(false) }),
-              el("button", { type: "button", class: "btn danger sm", text: "Гримуар PNG (спойлер)", onclick: () => loadBoardPng(true) }),
+              el("button", { type: "button", class: "btn sm", text: "Показать площадь", onclick: () => loadBoardPng(false) }),
+              el("button", { type: "button", class: "btn danger sm", text: "Показать гримуар с ролями", onclick: () => loadBoardPng(true) }),
             ),
           ),
         );
@@ -220,7 +220,7 @@ export async function renderGames(root, state) {
           el(
             "details",
             { class: "list-item" },
-            el("summary", { style: "cursor:pointer; font-weight:600", text: "Раскрыть скрытое состояние ведущего (host_state — спойлер)" }),
+            el("summary", { style: "cursor:pointer; font-weight:600", text: "Показать тайны ведущего" }),
             el("pre", { class: "code-box", style: "margin-top:8px", text: JSON.stringify(data.host_state || {}, null, 2) }),
           ),
         );
@@ -258,7 +258,7 @@ export async function renderGames(root, state) {
             "div",
             {},
             el("h2", { class: "card-title", style: "margin:0", text: `Активные игры сейчас (${activeGames.length})` }),
-            el("div", { class: "muted", text: "Оперативный пульт: стоп-кран, таймеры AFK и живой Гримуар «Башни»" }),
+            el("div", { class: "muted", text: "Остановить игру, поправить таймеры, заглянуть в гримуар «Башни»" }),
           ),
           el("button", { type: "button", class: "btn sm", text: "Обновить статус", onclick: loadAllGames }),
         ),
@@ -276,7 +276,7 @@ export async function renderGames(root, state) {
           const inspectBtn = el("button", {
             type: "button",
             class: "btn primary sm",
-            text: isBtC ? "Гримуар и PNG" : "Инспектор",
+            text: isBtC ? "Открыть" : "Инспектор",
             onclick: () => loadGrimoire(g.chat_id),
           });
           const stopBtn = el("button", {
@@ -315,17 +315,17 @@ export async function renderGames(root, state) {
                 el(
                   "div",
                   { class: "row" },
-                  el("strong", { text: g.chat_title || `chat ${g.chat_id}` }),
+                  el("strong", { text: g.chat_title || "Чат без названия" }),
                   el("span", { class: `badge ${isBtC ? "accent" : "ok"}`, text: GAME_LABELS[g.game_type] || g.game_type }),
-                  el("span", { class: "badge", text: `phase: ${g.phase}` }),
-                  isBtC ? el("span", { class: `badge ${g.watchdog_running ? "ok" : "warn"} mono`, text: `watchdog:${g.watchdog_running ? "ON" : "off"}` }) : null,
-                  g.thread_id ? el("span", { class: "badge mono", text: `topic:${g.thread_id}` }) : null,
+                  el("span", { class: "badge", text: `этап: ${g.phase}` }),
+                  isBtC ? el("span", { class: `badge ${g.watchdog_running ? "ok" : "warn"} mono`, text: `${g.watchdog_running ? "таймер идёт" : "таймер стоит"}` }) : null,
+                  g.thread_id ? el("span", { class: "badge mono", text: `тема №${g.thread_id}` }) : null,
                 ),
                 el("div", { class: "row" }, inspectBtn, stopBtn),
               ),
               el("div", {
                 class: "muted mono tabular",
-                text: `chat:${g.chat_id} · игроков: ${g.alive_count}/${g.players_count}${isBtC ? ` · день ${g.day_num} / ночь ${g.night_num}` : ""} · простой: ${fmtDur(g.idle_sec)} · идёт: ${fmtDur(g.age_sec)}`,
+                text: `живых ${g.alive_count} из ${g.players_count}${isBtC ? ` · день ${g.day_num} / ночь ${g.night_num}` : ""} · простой: ${fmtDur(g.idle_sec)} · идёт: ${fmtDur(g.age_sec)}`,
               }),
               awaitTxt ? el("div", { class: "badge warn", style: "align-self:flex-start", text: awaitTxt }) : null,
               g.topic ? el("div", { class: "muted", text: `Тема: ${g.topic}` }) : null,

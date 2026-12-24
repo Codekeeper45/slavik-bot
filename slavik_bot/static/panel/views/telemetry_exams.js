@@ -1,5 +1,5 @@
 /** Exams & Shadow Branch Benchmark Tab (extracted modular view for Telemetry v9.3). */
-import { apiFetch, el, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { apiFetch, el, toast, wrapResponsiveTable } from "../api.js?v=355";
 import {
   copyJson,
   copyText,
@@ -8,7 +8,7 @@ import {
   fmtShortTs,
   scoreStatus,
   toneClass,
-} from "./telemetry_charts.js?v=109";
+} from "./telemetry_charts.js?v=355";
 
 let _pollTimer = null;
 
@@ -64,10 +64,10 @@ export async function renderExamsTab(container, uiState) {
   const suiteSel = el("select", { class: "sel", style: "width:auto; min-width:230px" });
   const suiteCounts = catalog?.suite_counts || {};
   const suiteLabels = catalog?.suite_profiles || {
-    smoke: "Smoke · Быстрый срез",
-    regressions: "Исторические регрессии (Tier A)",
-    field: "Полевые испытания (Tier F)",
-    gauntlet: "Omni-Gauntlet v2 (Tier G)",
+    smoke: "Быстрая проверка",
+    regressions: "Прошлые ошибки",
+    field: "Полевые задачи",
+    gauntlet: "Большое испытание",
     implicit: "Косвенные тулы (11 групп)",
     frontier: "Аналоги + Сложные (B+C)",
     full: "Полный прогон",
@@ -88,18 +88,18 @@ export async function renderExamsTab(container, uiState) {
 
   const mediaSel = el(
     "select", { class: "sel", style: "width:auto" },
-    el("option", { value: "mock", text: "Арт/TTS: Mock (быстро · 0₽)" }),
-    el("option", { value: "real", text: "Арт/TTS: Real (перед релизом)" }),
+    el("option", { value: "mock", text: "Арты и голос понарошку: быстро, 0 ₽" }),
+    el("option", { value: "real", text: "Арты и голос по-настоящему: перед релизом" }),
   );
   mediaSel.value = uiState.shadowMediaMode || "mock";
   mediaSel.addEventListener("change", () => { uiState.shadowMediaMode = mediaSel.value; });
 
   const replaySel = el(
     "select", { class: "sel", style: "width:auto" },
-    el("option", { value: "case", text: "Контекст: по кейсу (hist / tip)" }),
+    el("option", { value: "case", text: "Контекст: как задано в задаче" }),
     el("option", { value: "both", text: "Оба среза (История + Хвост)" }),
-    el("option", { value: "at_tip", text: "Только живой хвост (at_tip)" }),
-    el("option", { value: "at_msg_id", text: "Только исторический (at_msg_id)" }),
+    el("option", { value: "at_tip", text: "Только свежий разговор" }),
+    el("option", { value: "at_msg_id", text: "Только момент из прошлого" }),
   );
   replaySel.value = uiState.shadowReplayMode || "case";
   replaySel.addEventListener("change", () => { uiState.shadowReplayMode = replaySel.value; });
@@ -107,7 +107,7 @@ export async function renderExamsTab(container, uiState) {
   const runShadowBtn = el("button", {
     type: "button",
     class: "btn primary sm",
-    text: activeJob ? "Идёт Shadow-прогон..." : "Запустить Shadow-бенчмарк",
+    text: activeJob ? "Идёт прогон…" : "Запустить прогон",
     disabled: Boolean(activeJob),
   });
   runShadowBtn.addEventListener("click", async () => {
@@ -123,12 +123,12 @@ export async function renderExamsTab(container, uiState) {
           replay_mode: replaySel.value,
         },
       });
-      toast(`Shadow-ветка ${r.job?.run_id || ""} запущена в тихом режиме`, "ok");
+      toast(`Прогон запущен, в чаты ничего не уйдёт`, "ok");
       await renderExamsTab(container, uiState);
     } catch (e) {
       toast(`Ошибка запуска: ${e.message}`, "danger");
       runShadowBtn.disabled = false;
-      runShadowBtn.textContent = "Запустить Shadow-бенчмарк";
+      runShadowBtn.textContent = "Запустить прогон";
     }
   });
 
@@ -138,11 +138,11 @@ export async function renderExamsTab(container, uiState) {
       "div", { class: "row", style: "justify-content:space-between; flex-wrap:wrap" },
       el(
         "div", { class: "col", style: "gap:2px" },
-        el("strong", { text: `Shadow Branch Бенчмарк · Тихий прогон в реальных чатах (${catalog?.total_cases || 60} кейсов)` }),
+        el("strong", { text: `Прогон на копии чатов, задач: ${catalog?.total_cases || 60}` }),
         el("span", {
           class: "muted",
           style: "font-size:12px",
-          text: "Клонирует БД и песочницу в изолированную ветку (0 сообщений в Telegram, 0 следов в памяти, автоудаление через 24ч).",
+          text: "Работает на копии базы: в Telegram и в память ничего не попадает, копия удаляется через сутки.",
         }),
       ),
       el(
@@ -163,7 +163,7 @@ export async function renderExamsTab(container, uiState) {
     cancelBtn.addEventListener("click", async () => {
       try {
         await apiFetch(`/api/v2/telemetry/shadow/jobs/${encodeURIComponent(activeJob.job_id)}/cancel`, { method: "POST" });
-        toast("Shadow-прогон отменён", "ok");
+        toast("Прогон отменён", "ok");
         await renderExamsTab(container, uiState);
       } catch (e) {
         toast(`Ошибка отмены: ${e.message}`, "danger");
@@ -199,12 +199,12 @@ export async function renderExamsTab(container, uiState) {
 
   // --- 2. Quick Classic Exams row ---
   const runDetBtn = el("button", { type: "button", class: "btn sm", text: "Быстрый экзамен (16 кейсов · 0 ток.)" });
-  const runLiveBtn = el("button", { type: "button", class: "btn sm", text: "Live-экзамен (LLM + Decision-1)" });
+  const runLiveBtn = el("button", { type: "button", class: "btn sm", text: "Быстрый экзамен" });
   const launchExam = async (mode, btn) => {
     runDetBtn.disabled = true;
     runLiveBtn.disabled = true;
     const orig = btn.textContent;
-    btn.textContent = mode === "live" ? "Прогоняю Live-экзамен..." : "Прогоняю экзамен...";
+    btn.textContent = mode === "live" ? "Идёт экзамен…" : "Прогоняю экзамен...";
     try {
       const r = await apiFetch("/api/v2/telemetry/evals/run", { method: "POST", body: { mode } });
       uiState.selectedExamId = r.run?.id || 0;
@@ -288,7 +288,7 @@ export async function renderExamsTab(container, uiState) {
       "details", { class: "dossier-box" },
       el(
         "summary", { style: "cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px" },
-        el("strong", { text: `Изолированные 24ч Shadow-ветки на диске (${branches.length})` }),
+        el("strong", { text: `Копии на диске (${branches.length})` }),
         gcBtn,
       ),
       el("div", { style: "margin-top:8px" }, listWrap),
@@ -298,7 +298,7 @@ export async function renderExamsTab(container, uiState) {
   const out = el("div", { class: "col", style: "gap:12px" }, shadowHeader, quickRow, branchesBox);
 
   if (!runs.length) {
-    out.appendChild(el("div", { class: "muted", text: "Прогонов экзамена ещё нет — запусти Shadow-бенчмарк или быстрый экзамен выше!" }));
+    out.appendChild(el("div", { class: "muted", text: "Прогонов экзамена ещё нет — запусти прогон или быстрый экзамен выше." }));
     container.replaceChildren(out);
     return;
   }
@@ -420,7 +420,7 @@ async function loadExamDetail(host, runId, allRuns = [], baselineId = null) {
     const toolsStr = Array.isArray(c.tools) && c.tools.length ? c.tools.join(", ") : "0 тулов";
     const bodyBits = [];
     if (rich) {
-      bodyBits.push(el("div", { class: "muted mono", style: "font-size:12px", text: `Чат: ${rich.chat_title} (${rich.chat_id}) · Контекст: ${rich.context_mode} · Media: ${rich.media_mode} · Раунды: ${rich.llm_rounds} · Recall: ${rich.recall_ms}ms / LLM: ${rich.llm_ms}ms / Tools: ${rich.tools_ms}ms` }));
+      bodyBits.push(el("div", { class: "muted mono", style: "font-size:12px", text: `Чат: ${rich.chat_title} · Контекст: ${rich.context_mode} · медиа: ${rich.media_mode} · Раунды: ${rich.llm_rounds} · память ${rich.recall_ms} мс / модель ${rich.llm_ms} мс / инструменты ${rich.tools_ms}ms` }));
       if (rich.prompts?.length) {
         bodyBits.push(el("div", { style: "font-size:12.5px", text: `Запрос(ы): ${rich.prompts.join(" → ")}` }));
       }
@@ -456,7 +456,7 @@ async function loadExamDetail(host, runId, allRuns = [], baselineId = null) {
         bodyBits.push(el("pre", { class: "code-box", style: "max-height:140px", text: "Art Jobs:\n" + JSON.stringify(rich.outbox.art_jobs, null, 2) }));
       }
       if (rich.state_diff?.total_mutations > 0) {
-        bodyBits.push(el("pre", { class: "code-box", style: "max-height:180px", text: `DB State Diff (${rich.state_diff.total_mutations} мутаций):\n` + JSON.stringify(rich.state_diff, null, 2) }));
+        bodyBits.push(el("pre", { class: "code-box", style: "max-height:180px", text: `Изменения в базе (${rich.state_diff.total_mutations}):\n` + JSON.stringify(rich.state_diff, null, 2) }));
       }
     }
     bodyBits.push(
@@ -464,8 +464,8 @@ async function loadExamDetail(host, runId, allRuns = [], baselineId = null) {
         class: "code-box",
         style: "max-height:200px",
         text: [
-          c.error ? `ERROR: ${c.error}` : "",
-          c.detail ? `DETAIL: ${c.detail}` : "",
+          c.error ? `Ошибка: ${c.error}` : "",
+          c.detail ? `Подробнее: ${c.detail}` : "",
           c.output_preview ? `OUTBOX:\n${c.output_preview}` : "",
         ].filter(Boolean).join("\n\n") || "(нет деталей)",
       }),

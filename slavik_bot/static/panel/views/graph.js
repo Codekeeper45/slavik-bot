@@ -1,5 +1,5 @@
 /** Screen 4: Associative Graph Explorer (Eq. 2 Neighborhood SVG + Edge Inspector & Admin Suppression). */
-import { apiFetch, el, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { apiFetch, el, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=355";
 
 const EDGE_TYPES = [
   "explicit_reference",
@@ -42,8 +42,8 @@ export async function renderGraph(root, state) {
 
   const refInp = el("input", { class: "inp tabular", value: String(refId), placeholder: "0 (все свежие рёбра)" });
   const depthSel = el("select", { class: "sel" },
-    el("option", { value: "1", text: "depth = 1" }),
-    el("option", { value: "2", text: "depth = 2" }),
+    el("option", { value: "1", text: "Прямые связи" }),
+    el("option", { value: "2", text: "Связи через одного" }),
   );
   depthSel.value = String(depth);
   const { row: supRow, input: supChk } = makeSwitchRow("Показывать подавленные", includeSup, { compact: true });
@@ -75,13 +75,13 @@ export async function renderGraph(root, state) {
   function showEdgeInspector(edge) {
     inspectorHost.innerHTML = "";
     if (!edge) {
-      inspectorHost.appendChild(el("div", { class: "muted", text: "Кликни на любое ребро графа (или строку таблицы), чтобы увидеть его вес Eq. 2, основание и подавить/восстановить связь." }));
+      inspectorHost.appendChild(el("div", { class: "muted", text: "Нажми на линию или строку таблицы, чтобы увидеть, откуда взялась связь." }));
       return;
     }
     const reasonInp = el("input", { class: "inp", value: edge.suppress_reason || "noisy_link", placeholder: "Причина подавления..." });
     const supBtn = el("button", {
       class: "btn danger sm",
-      text: "Suppress Edge (навсегда)",
+      text: "Убрать связь",
       onclick: async () => {
         try {
           await apiFetch(`/api/v2/edges/${edge.id}/suppress`, { method: "POST", body: { reason: reasonInp.value.trim() || "noisy_link" } });
@@ -94,7 +94,7 @@ export async function renderGraph(root, state) {
     });
     const resBtn = el("button", {
       class: "btn primary sm",
-      text: "Restore Edge",
+      text: "Вернуть связь",
       onclick: async () => {
         try {
           await apiFetch(`/api/v2/edges/${edge.id}/restore`, { method: "POST" });
@@ -108,14 +108,14 @@ export async function renderGraph(root, state) {
     inspectorHost.appendChild(
       el("div", { class: "col", style: "gap:8px" },
         el("div", { class: "row", style: "justify-content:space-between" },
-          el("strong", { class: "mono", text: `Edge #${edge.id}: #${edge.src_version} → #${edge.dst_version}` }),
+          el("strong", { class: "mono", text: `Связь №${edge.id}: запись ${edge.src_version} → ${edge.dst_version}` }),
           edge.suppressed_by_admin
-            ? el("span", { class: "badge danger", text: "SUPPRESSED" })
-            : el("span", { class: "badge ok", text: "ACTIVE" }),
+            ? el("span", { class: "badge danger", text: "Убрана" })
+            : el("span", { class: "badge ok", text: "Работает" }),
         ),
-        el("div", { class: "mono muted", text: `type=${edge.edge_type} · weight=${edge.weight} · dir=${edge.direction} · basis=${edge.basis || "—"}` }),
+        el("div", { class: "mono muted", text: `Вид: ${edge.edge_type} · сила ${edge.weight} · основание: ${edge.basis || "—"}` }),
         edge.suppressed_by_admin
-          ? el("div", { class: "row" }, el("span", { class: "muted", text: `reason: ${edge.suppress_reason || "—"}` }), resBtn)
+          ? el("div", { class: "row" }, el("span", { class: "muted", text: `Почему убрана: ${edge.suppress_reason || "—"}` }), resBtn)
           : el("div", { class: "row" }, el("div", { style: "flex:1" }, reasonInp), supBtn),
       ),
     );
@@ -130,7 +130,7 @@ export async function renderGraph(root, state) {
 
     if (!nodes.length) {
       tableHost.classList.add("hidden");
-      svgHost.appendChild(el("div", { class: "card muted", text: "Связей в графе пока нет — создай верифицированное ребро ниже или включи режим ultra." }));
+      svgHost.appendChild(el("div", { class: "card muted", text: "Связей пока нет. Их можно добавить ниже." }));
       return;
     }
     tableHost.classList.remove("hidden");
@@ -216,7 +216,7 @@ export async function renderGraph(root, state) {
         el("td", { class: "mono", text: e.edge_type }),
         el("td", { class: "tabular", text: Number(e.weight || 0).toFixed(2) }),
         el("td", { text: e.basis || "—" }),
-        el("td", {}, e.suppressed_by_admin ? el("span", { class: "badge danger", text: "suppressed" }) : el("span", { class: "badge ok", text: "active" })),
+        el("td", {}, e.suppressed_by_admin ? el("span", { class: "badge danger", text: "убрана" }) : el("span", { class: "badge ok", text: "работает" })),
       );
       tbody.appendChild(tr);
     }
@@ -238,15 +238,15 @@ export async function renderGraph(root, state) {
   loadBtn.addEventListener("click", refresh);
 
   // Create Edge form
-  const srcInp = el("input", { class: "inp tabular", placeholder: "src_version ID" });
-  const dstInp = el("input", { class: "inp tabular", placeholder: "dst_version ID" });
+  const srcInp = el("input", { class: "inp tabular", placeholder: "ID первой записи" });
+  const dstInp = el("input", { class: "inp tabular", placeholder: "ID второй записи" });
   const typeSel = el("select", { class: "sel" }, ...EDGE_TYPES.map((t) => el("option", { value: t, text: t })));
-  const basisInp = el("input", { class: "inp", value: "admin_manual", placeholder: "Основание (basis)" });
+  const basisInp = el("input", { class: "inp", value: "admin_manual", placeholder: "Основание" });
   const createBtn = el("button", { class: "btn primary sm", text: "Создать ребро" });
   createBtn.addEventListener("click", async () => {
     const s = Number(srcInp.value || 0);
     const d = Number(dstInp.value || 0);
-    if (!s || !d || s === d) return toast("Укажи разные ID src и dst", "warn");
+    if (!s || !d || s === d) return toast("Нужны две разные записи", "warn");
     try {
       await apiFetch("/api/v2/edges", {
         method: "POST",
@@ -262,7 +262,7 @@ export async function renderGraph(root, state) {
   root.appendChild(
     el("div", { class: "card row", style: "justify-content:space-between" },
       el("div", { class: "row" },
-        el("label", { class: "lbl", style: "margin:0", text: "Центр #id:" }),
+        el("label", { class: "lbl", style: "margin:0", text: "ID записи в центре" }),
         el("div", { style: "width:110px" }, refInp),
         el("div", { style: "width:120px" }, depthSel),
         supRow,

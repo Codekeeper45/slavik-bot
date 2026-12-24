@@ -1,48 +1,50 @@
-/** Unified Memory 3.0 Orchestrator embedded natively inside the single Astryx Admin Panel (`/`). */
-import { abortAllInFlight, apiFetch, el, toast } from "./api.js?v=109";
-import { renderWorkbench } from "./views/workbench.js?v=109";
-import { renderParticipants } from "./views/participants.js?v=109";
-import { renderWorld } from "./views/world.js?v=110";
-import { renderGraph } from "./views/graph.js?v=109";
-import { renderPolicy } from "./views/policy.js?v=109";
-import { renderTelemetry } from "./views/telemetry.js?v=128";
-import { renderGames } from "./views/games.js?v=109";
+/** Экраны-модули панели. Каждый модуль скачивается, когда его экран открыли впервые. */
+import { abortAllInFlight, apiFetch, el, toast } from "./api.js?v=355";
 
+const V = "?v=355";
 const VIEWS = {
   telemetry: {
-    title: "Телеметрия и Бенчмарк Славика",
-    sub: "Общий индекс качества (0–100), оценки 6 подсистем, Decision-1, реакции чата и сырые логи JSONL",
-    render: renderTelemetry,
+    sub: "Качество ответов, решения Decision-1, инструменты и расход",
+    load: async () => (await import(`./views/telemetry.js${V}`)).renderTelemetry,
   },
   workbench: {
-    title: "Recall Workbench (System 1 & KV-кэш)",
-    sub: "Живой разбор System 1, Eq. 1–4, 50-сообщенного окна и KV-кэша (0 побочных эффектов)",
-    render: renderWorkbench,
+    sub: "Что Славик вспомнит в ответ на вопрос и почему. Проверка ничего не меняет.",
+    load: async () => (await import(`./views/workbench.js${V}`)).renderWorkbench,
   },
   participants: {
-    title: "Участники 360° (Портреты и факты)",
-    sub: "Единая карточка участника: псевдонимы, живой портрет, факты с #msg_id, версии и forget_me",
-    render: renderParticipants,
+    sub: "Портреты, факты и отношения. Здесь же человека можно забыть.",
+    load: async () => (await import(`./views/participants.js${V}`)).renderParticipants,
   },
   world: {
-    title: "Мир чата, База знаний 2.0 и Visual Entities",
-    sub: "База знаний чата (L3-паспорт, живой статус, авто-изучение, Curiosity), ситуации Eq. 3 и Ref Engine",
-    render: renderWorld,
+    sub: "Что Славик знает о самом чате: паспорт, традиции, текущие ситуации и облик персонажей",
+    load: async () => (await import(`./views/world.js${V}`)).renderWorld,
   },
   graph: {
-    title: "Граф связей памяти (Eq. 2)",
-    sub: "Интерактивная окрестность ассоциативных связей с просмотром оснований и подавлением шума",
-    render: renderGraph,
+    sub: "Как связаны записи памяти. Лишнюю связь можно подавить.",
+    load: async () => (await import(`./views/graph.js${V}`)).renderGraph,
   },
   policy: {
-    title: "Политика памяти, Федерация и Бэкапы",
-    sub: "Режимы lite / pro / ultra, межчатовая федерация Eq. 5, Ночной Сон, джобы обслуживания и WAL-бэкапы",
-    render: renderPolicy,
+    sub: "Режим памяти, ночной сон, общие чаты и резервные копии",
+    load: async () => (await import(`./views/policy.js${V}`)).renderPolicy,
   },
   games: {
-    title: "Игры и «Башня» (Секты и Фиалки)",
-    sub: "Активные партии во всех чатах, стоп-кран, ночной таймер AFK, секретный Гримуар Ведущего, PNG-стол и лидерборд",
-    render: renderGames,
+    sub: "Партии во всех чатах, таймеры и таблица очков",
+    load: async () => (await import(`./views/games.js${V}`)).renderGames,
+  },
+};
+
+/** Экраны разделов «Пульт» и «Слава»: их открывает оболочка в web_ui.html. */
+const SHELL_VIEWS = {
+  pult: async () => (await import(`./views/pult.js${V}`)).renderPult,
+  now: async () => (await import(`./views/slava.js${V}`)).renderNow,
+  arcs: async () => (await import(`./views/slava.js${V}`)).renderArcs,
+  chat_memory: async () => (await import(`./views/slava.js${V}`)).renderChatMemory,
+  evolution: async () => (await import(`./views/slava.js${V}`)).renderEvolution,
+  facet_map: async () => (await import(`./views/slava.js${V}`)).renderFacetMap,
+};
+window.SlavikViews = {
+  async render(name, host, opts = {}) {
+    return (await SHELL_VIEWS[name]())(host, opts);
   },
 };
 
@@ -74,7 +76,7 @@ function populateChatSelect(chats) {
   for (const c of sorted) {
     const opt = document.createElement("option");
     opt.value = String(c.chat_id);
-    opt.textContent = `${c.enabled ? "● " : "○ "}${c.title || c.chat_id} (${c.chat_id})`;
+    opt.textContent = `${c.title || (c.chat_id > 0 ? "Личный чат" : "Чат без названия")}${c.enabled ? "" : " (на паузе)"}`;
     chatSel.appendChild(opt);
   }
   if (prevId && sorted.some((c) => Number(c.chat_id) === prevId)) {
@@ -90,7 +92,7 @@ function populateChatSelect(chats) {
 async function ensureChatsLoaded() {
   if (state.chats.length) return;
   try {
-    const res = await apiFetch("/api/chats", { abortKey: "mem_chats" });
+    const res = await apiFetch("/api/chats?lite=1", { abortKey: "mem_chats" });
     populateChatSelect(res.chats || []);
   } catch (e) {
     if (e.name !== "AbortError") toast(e.message, "danger");
@@ -101,15 +103,16 @@ async function updatePolicyBadge() {
   const { badge } = _els();
   if (!badge) return;
   if (!state.chatId) {
-    badge.textContent = "mode: —";
+    badge.textContent = "";
     return;
   }
   try {
     const p = await apiFetch(`/api/v2/policy/${state.chatId}`, { abortKey: "pol_badge" });
     const eff = p.effective || {};
-    badge.textContent = `mode: ${eff.mode || "pro"} · win:${eff.dialogue_window_size || 50} · fed:${eff.federation_mode || "auto_overlap"} · graph:${eff.enable_graph ? "ON" : "off"}`;
+    const mode = { lite: "лёгкая", pro: "полная", ultra: "полная со связями" }[eff.mode || "pro"] || eff.mode;
+    badge.textContent = `Память ${mode}, окно ${eff.dialogue_window_size || 50} сообщений`;
   } catch {
-    badge.textContent = "mode: —";
+    badge.textContent = "";
   }
 }
 
@@ -123,16 +126,18 @@ async function renderActiveView() {
   const meta = VIEWS[state.view] || VIEWS.workbench;
   if (sub) sub.textContent = meta.sub;
   const stage = el("div", { class: "col", style: "gap:14px" });
-  stage.appendChild(el("div", { class: "muted", text: "Загрузка..." }));
+  stage.appendChild(el("div", { class: "muted", text: "Загружаю…" }));
   root.replaceChildren(stage);
   await ensureChatsLoaded();
   if (gen !== renderGen) return;
   updatePolicyBadge();
   try {
-    await meta.render(stage, state);
+    const render = await meta.load();
+    if (gen !== renderGen) return;
+    await render(stage, state);
   } catch (e) {
     if (e.name === "AbortError" || gen !== renderGen) return;
-    stage.replaceChildren(el("div", { class: "card err-text", text: `Ошибка загрузки экрана: ${e.message}` }));
+    stage.replaceChildren(el("div", { class: "card err-text", text: `Экран не загрузился: ${e.message}` }));
   }
 }
 
@@ -148,10 +153,6 @@ function bindOnce() {
   if (refreshBtn) {
     refreshBtn.addEventListener("click", () => renderActiveView());
   }
-  window.addEventListener("slavik:auth_required", () => {
-    const dlg = document.getElementById("loginDialog");
-    if (dlg && !dlg.open) dlg.showModal();
-  });
   state.mounted = true;
 }
 
@@ -172,6 +173,7 @@ export const SlavikMemoryUI = {
   },
   refresh() {
     bindOnce();
+    state.chats = [];
     return renderActiveView();
   },
 };

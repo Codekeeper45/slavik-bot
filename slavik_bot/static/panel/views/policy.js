@@ -1,5 +1,5 @@
 /** Screen 5: Policy & Engine Controls (Dirty-Only Inheritance Patch, Reset, Dreams, Federation, Jobs, Backups). */
-import { apiFetch, el, makeNumRow, makeSwitchRow, openModalConfirm, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { apiFetch, el, makeNumRow, makeSwitchRow, openModalConfirm, toast, wrapResponsiveTable } from "../api.js?v=355";
 
 function downloadText(filename, content, mime = "application/json") {
   const blob = new Blob([content], { type: mime });
@@ -14,24 +14,24 @@ function downloadText(filename, content, mime = "application/json") {
 }
 
 const NUM_SPECS = [
-  { key: "alpha", label: "Eq. 1 alpha (FDR)", min: 0.001, max: 0.5, step: 0.005, decimals: 3 },
-  { key: "system1_deadline_ms", label: "System 1 deadline", min: 50, max: 5000, step: 50, unit: "ms" },
-  { key: "snapshot_interval_hours", label: "Snapshot interval", min: 1, max: 168, step: 1, unit: "ч" },
-  { key: "l1_char_budget", label: "L1 Facts budget", min: 200, max: 8000, step: 100, unit: "ch" },
-  { key: "l2_char_budget", label: "L2 Situations budget", min: 200, max: 6000, step: 100, unit: "ch" },
-  { key: "l2_index_char_budget", label: "L2 Index budget", min: 100, max: 4000, step: 100, unit: "ch" },
-  { key: "open_loops_char_budget", label: "Open Loops budget", min: 100, max: 4000, step: 100, unit: "ch" },
-  { key: "l3_portrait_char_budget", label: "L3 Portraits budget", min: 200, max: 8000, step: 100, unit: "ch" },
-  { key: "l3_culture_char_budget", label: "L3 Culture budget", min: 200, max: 6000, step: 100, unit: "ch" },
-  { key: "dialogue_window_size", label: "Dialogue Window", min: 10, max: 150, step: 5, unit: "сообщ" },
-  { key: "dialogue_window_stride", label: "Window Stride", min: 1, max: 50, step: 1 },
-  { key: "dialogue_window_char_budget", label: "Window Char Budget", min: 2000, max: 32000, step: 500, unit: "ch" },
-  { key: "federation_min_shared", label: "Min общих людей", min: 1, max: 50, step: 1 },
-  { key: "federation_min_overlap", label: "Min Overlap", min: 0.05, max: 1, step: 0.05, decimals: 2 },
-  { key: "federation_min_jaccard", label: "Min Jaccard", min: 0.05, max: 1, step: 0.05, decimals: 2 },
+  { key: "alpha", label: "Строгость отбора фактов", min: 0.001, max: 0.5, step: 0.005, decimals: 3 },
+  { key: "system1_deadline_ms", label: "Время на вспоминание", min: 50, max: 5000, step: 50, unit: "мс" },
+  { key: "snapshot_interval_hours", label: "Снимок мира раз в", min: 1, max: 168, step: 1, unit: "ч" },
+  { key: "l1_char_budget", label: "Места под факты", min: 200, max: 8000, step: 100, unit: "зн." },
+  { key: "l2_char_budget", label: "Места под ситуации", min: 200, max: 6000, step: 100, unit: "зн." },
+  { key: "l2_index_char_budget", label: "Места под список ситуаций", min: 100, max: 4000, step: 100, unit: "зн." },
+  { key: "open_loops_char_budget", label: "Места под обещания", min: 100, max: 4000, step: 100, unit: "зн." },
+  { key: "l3_portrait_char_budget", label: "Места под портреты", min: 200, max: 8000, step: 100, unit: "зн." },
+  { key: "l3_culture_char_budget", label: "Места под культуру чата", min: 200, max: 6000, step: 100, unit: "зн." },
+  { key: "dialogue_window_size", label: "Сообщений в окне", min: 10, max: 150, step: 5, unit: "сообщ" },
+  { key: "dialogue_window_stride", label: "Шаг сдвига окна", min: 1, max: 50, step: 1 },
+  { key: "dialogue_window_char_budget", label: "Размер окна", min: 2000, max: 32000, step: 500, unit: "зн." },
+  { key: "federation_min_shared", label: "Общих людей от", min: 1, max: 50, step: 1 },
+  { key: "federation_min_overlap", label: "Доля общих людей от", min: 0.05, max: 1, step: 0.05, decimals: 2 },
+  { key: "federation_min_jaccard", label: "Сходство составов от", min: 0.05, max: 1, step: 0.05, decimals: 2 },
   { key: "federation_window_days", label: "Окно федерации", min: 7, max: 365, step: 5, unit: "д" },
-  { key: "federation_min_active_each", label: "Min активных/чат", min: 1, max: 50, step: 1 },
-  { key: "federation_max_peers", label: "Max пиров чата", min: 1, max: 20, step: 1 },
+  { key: "federation_min_active_each", label: "Активных в чате от", min: 1, max: 50, step: 1 },
+  { key: "federation_max_peers", label: "Связанных чатов до", min: 1, max: 20, step: 1 },
 ];
 
 export async function renderPolicy(root, state) {
@@ -39,13 +39,14 @@ export async function renderPolicy(root, state) {
   const cid = state.chatId;
   let editGlobal = Boolean(state.policyEditGlobal);
   const scopeId = editGlobal ? 0 : (cid || 0);
+  const chatTitle = (id) => (state.chats || []).find((c) => String(c.chat_id) === String(id))?.title || (Number(id) > 0 ? "Личный чат" : "Чат без названия");
 
   const scopeToggle = el("div", { class: "seg-group", role: "tablist", "aria-label": "Область политики" },
     el("button", {
       type: "button",
       class: `seg-btn ${!editGlobal ? "active" : ""}`,
       "aria-selected": String(!editGlobal),
-      text: cid ? `Политика чата (${cid})` : "Чат не выбран",
+      text: cid ? chatTitle(cid) : "Чат не выбран",
       onclick: () => {
         if (!cid) return;
         state.policyEditGlobal = false;
@@ -56,7 +57,7 @@ export async function renderPolicy(root, state) {
       type: "button",
       class: `seg-btn ${editGlobal ? "active" : ""}`,
       "aria-selected": String(editGlobal),
-      text: "Глобальные дефолты (scope=0)",
+      text: "Для всех чатов",
       onclick: () => {
         state.policyEditGlobal = true;
         renderPolicy(root, state);
@@ -72,22 +73,22 @@ export async function renderPolicy(root, state) {
   function srcBadge(key) {
     const s = src[key] || "default";
     const sCls = s === "default" ? "" : s === "global" ? "accent" : "ok";
-    return el("span", { class: `badge ${sCls} mono`, style: "font-size:10px", text: s });
+    return el("span", { class: `badge ${sCls}`, style: "font-size:11px", text: { default: "по умолчанию", global: "общее", chat: "свой" }[s] || s });
   }
 
   const origMode = (eff.mode && eff.mode !== "legacy") ? eff.mode : "pro";
   const modeSel = el("select", { class: "sel" },
-    el("option", { value: "lite", text: "lite (минимальная: FTS + портреты)" }),
-    el("option", { value: "pro", text: "pro (L0–L3 + Eq.1/3/4, рекомендуемый)" }),
-    el("option", { value: "ultra", text: "ultra (Eq.2 граф + Pure-NumPy dense по умолч.)" }),
+    el("option", { value: "lite", text: "Простая: поиск по словам и портреты" }),
+    el("option", { value: "pro", text: "Полная: факты, ситуации и культура (рекомендуется)" }),
+    el("option", { value: "ultra", text: "Максимум: ещё связи и поиск по смыслу" }),
   );
   modeSel.value = origMode;
 
   const origFedMode = eff.federation_mode || "auto_overlap";
   const fedModeSel = el("select", { class: "sel" },
-    el("option", { value: "auto_overlap", text: "auto_overlap (автообъединение по общим участникам)" }),
-    el("option", { value: "manual_only", text: "manual_only (только ручные связи админа)" }),
-    el("option", { value: "isolated", text: "isolated (полная изоляция чата)" }),
+    el("option", { value: "auto_overlap", text: "Автоматически, если много общих людей" }),
+    el("option", { value: "manual_only", text: "Только связи, заданные вручную" }),
+    el("option", { value: "isolated", text: "Чат живёт отдельно" }),
   );
   fedModeSel.value = origFedMode;
 
@@ -112,16 +113,16 @@ export async function renderPolicy(root, state) {
 
   const origGraph = Boolean(eff.enable_graph);
   const origDense = Boolean(eff.enable_local_dense);
-  const { row: graphRow, input: graphChk } = makeSwitchRow("Eq. 2 Associative Graph", origGraph, {
+  const { row: graphRow, input: graphChk } = makeSwitchRow("Вспоминать по связям", origGraph, {
     badge: srcBadge("enable_graph"),
-    hint: "Ассоциативные переходы (можно переопределить даже в ultra)",
+    hint: "От одного факта к соседним",
   });
-  const { row: denseRow, input: denseChk } = makeSwitchRow("Pure-NumPy Local Dense", origDense, {
+  const { row: denseRow, input: denseChk } = makeSwitchRow("Поиск по смыслу", origDense, {
     badge: srcBadge("enable_local_dense"),
-    hint: "Локальный dense-поиск поверх токенов",
+    hint: "Находит факты, даже если слова другие",
   });
 
-  const savePolBtn = el("button", { class: "btn primary sm", text: `Сохранить изменения (scope=${scopeId})` });
+  const savePolBtn = el("button", { class: "btn primary sm", text: "Сохранить" });
   savePolBtn.addEventListener("click", async () => {
     const patch = {};
     const modeChanged = modeSel.value !== origMode;
@@ -135,7 +136,7 @@ export async function renderPolicy(root, state) {
       }
     }
     if (!modeChanged && !Object.keys(patch).length) {
-      toast("Нет изменённых полей — наследование сохранено", "warn");
+      toast("Ничего не изменилось", "warn");
       return;
     }
     try {
@@ -146,7 +147,7 @@ export async function renderPolicy(root, state) {
           patch: Object.keys(patch).length ? patch : null,
         },
       });
-      toast(`Политика scope=${scopeId} обновлена (${Object.keys(patch).length + (modeChanged ? 1 : 0)} изм.)`, "ok");
+      toast(`Сохранено, изменений: ${Object.keys(patch).length + (modeChanged ? 1 : 0)}`, "ok");
       renderPolicy(root, state);
     } catch (e) {
       toast(e.message, "danger");
@@ -157,18 +158,18 @@ export async function renderPolicy(root, state) {
     ? el("button", {
         type: "button",
         class: "btn danger sm",
-        text: "Сбросить к глобальным",
+        text: "Вернуть общие",
         onclick: async () => {
           const ok = await openModalConfirm({
-            title: "Сбросить политику чата?",
-            message: `Удалить локальные переопределения для чата ${scopeId} и наследовать глобальные настройки (scope=0)?`,
+            title: "Вернуть общие правила?",
+            message: `У чата «${chatTitle(scopeId)}» пропадут свои правила памяти, будут действовать общие.`,
             confirmText: "Сбросить",
             danger: true,
           });
           if (!ok) return;
           try {
             await apiFetch(`/api/v2/policy/${scopeId}`, { method: "DELETE" });
-            toast(`Политика чата ${scopeId} сброшена к глобальной`, "ok");
+            toast("Теперь действуют общие правила", "ok");
             renderPolicy(root, state);
           } catch (e) {
             toast(e.message, "danger");
@@ -193,10 +194,10 @@ export async function renderPolicy(root, state) {
         scopeToggle,
         el("div", { class: "row" }, resetPolBtn, savePolBtn),
       ),
-      el("div", { class: "muted", style: "font-size:12.5px", text: "Сохраняются только изменённые вами поля — нетронутые продолжают автоматически наследовать глобальную политику." }),
+      el("div", { class: "muted", style: "font-size:12.5px", text: "Сохраняются только изменённые поля. Остальные берутся из общих правил." }),
       el("div", { class: "grid-2" },
-        selWrap("Режим памяти (mode)", "mode", modeSel),
-        selWrap("Межчатовая федерация", "federation_mode", fedModeSel),
+        selWrap("Режим памяти", "mode", modeSel),
+        selWrap("Память из соседних чатов", "federation_mode", fedModeSel),
       ),
       el("div", { class: "grid-3" },
         numRows.alpha,
@@ -229,7 +230,7 @@ export async function renderPolicy(root, state) {
   const dryDreamBtn = el("button", {
     type: "button",
     class: "btn sm",
-    text: "Dry-run Сна",
+    text: "Пробный сон",
     onclick: async () => {
       if (!cid) return toast("Выбери чат вверху", "warn");
       dryDreamBtn.disabled = true;
@@ -237,7 +238,7 @@ export async function renderPolicy(root, state) {
         const res = await apiFetch(`/api/v2/dreams/${cid}/run?dry_run=1`, { method: "POST" });
         dreamOut.classList.remove("hidden");
         dreamOut.textContent = JSON.stringify(res, null, 2);
-        toast("Dry-run Ночного Сна выполнен (без записи)", "ok");
+        toast("Пробный сон прошёл, в память ничего не записано", "ok");
       } catch (e) {
         toast(e.message, "danger");
       } finally {
@@ -248,12 +249,12 @@ export async function renderPolicy(root, state) {
   const realDreamBtn = el("button", {
     type: "button",
     class: "btn primary sm",
-    text: "Запустить Сон",
+    text: "Запустить сон",
     onclick: async () => {
       if (!cid) return toast("Выбери чат вверху", "warn");
       const ok = await openModalConfirm({
-        title: "Запустить Ночной Сон сейчас?",
-        message: `Запустить реальный цикл консолидации (Dream) для чата ${cid}? Обновит портреты/связи и запишет dream_log.`,
+        title: "Запустить сон сейчас?",
+        message: `Славик разберёт день в чате «${chatTitle(cid)}» и обновит портреты и связи.`,
         confirmText: "Запустить",
         danger: false,
       });
@@ -263,7 +264,7 @@ export async function renderPolicy(root, state) {
         const res = await apiFetch(`/api/v2/dreams/${cid}/run?dry_run=0`, { method: "POST" });
         dreamOut.classList.remove("hidden");
         dreamOut.textContent = JSON.stringify(res, null, 2);
-        toast("Ночной Сон завершён", "ok");
+        toast("Сон завершён", "ok");
         loadDreamLogs();
       } catch (e) {
         toast(e.message, "danger");
@@ -275,8 +276,8 @@ export async function renderPolicy(root, state) {
   dreamCard.append(
     el("div", { class: "card-head" },
       el("div", {},
-        el("h3", { class: "card-title", style: "margin:0", text: "Ночной Сон памяти (Dream logs)" }),
-        el("div", { class: "muted", text: "История ночной консолидации, инсайтов и ручной dry-run для выбранного чата" }),
+        el("h3", { class: "card-title", style: "margin:0", text: "Ночной сон" }),
+        el("div", { class: "muted", text: "Что Славик понял и изменил в памяти за ночь" }),
       ),
       el("div", { class: "row" }, dryDreamBtn, realDreamBtn),
     ),
@@ -292,7 +293,7 @@ export async function renderPolicy(root, state) {
       const res = await apiFetch(`/api/v2/dreams${qs}`, { abortKey: "pol_dreams" });
       const dreams = res.dreams || [];
       if (!dreams.length) {
-        dreamListHost.appendChild(el("div", { class: "muted", text: "Записей Ночного Сна пока нет." }));
+        dreamListHost.appendChild(el("div", { class: "muted", text: "Снов пока не было." }));
         return;
       }
       const list = el("div", { class: "item-list" });
@@ -305,8 +306,8 @@ export async function renderPolicy(root, state) {
             el("summary", { style: "cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap" },
               el("span", { class: "row" },
                 el("span", { class: "mono muted", text: dt }),
-                el("span", { class: "badge accent mono", text: `chat:${d.chat_id}` }),
-                el("span", { class: "badge ok tabular", text: `инсайтов: ${insights.length} · мутаций: ${mutations.length}` }),
+                el("span", { class: "badge accent", text: chatTitle(d.chat_id) }),
+                el("span", { class: "badge ok tabular", text: `выводов: ${insights.length} · изменений: ${mutations.length}` }),
               ),
               el("span", { class: "muted", style: "font-size:12.5px", text: String(d.summary || insights[0] || "—").slice(0, 96) }),
             ),
@@ -339,8 +340,8 @@ export async function renderPolicy(root, state) {
   fedCard.appendChild(
     el("div", { class: "card-head" },
       el("div", {},
-        el("h3", { class: "card-title", text: "Межчатовая федерация памяти (Eq. 5 Overlap Gate)" }),
-        el("div", { class: "muted", text: "ЛС (DM) и isolated-чаты никогда не объединяются. 1-hop без транзитивных утечек." }),
+        el("h3", { class: "card-title", text: "Память из соседних чатов" }),
+        el("div", { class: "muted", text: "Личные и отдельные чаты не объединяются никогда. Память чата видна только прямым соседям." }),
       ),
       recompBtn,
     ),
@@ -357,12 +358,12 @@ export async function renderPolicy(root, state) {
     try {
       const fd = await apiFetch(`/api/v2/chats/${cid}/federation`, { abortKey: "pol_fed" });
       if (fd.is_dm) {
-        fedBody.appendChild(el("div", { class: "badge warn", text: "Личные сообщения (DM) всегда строго изолированы от межчатовой памяти." }));
+        fedBody.appendChild(el("div", { class: "badge warn", text: "Личная переписка в другие чаты не попадает." }));
         return;
       }
       const cands = fd.candidates || [];
       fedBody.appendChild(
-        el("div", { class: "muted mono", style: "margin-bottom:8px", text: `Режим чата: ${fd.federation_mode} · активных участников (60д): ${fd.active_humans_self} · активных пиров: ${(fd.active_peers || []).length}` }),
+        el("div", { class: "muted mono", style: "margin-bottom:8px", text: `Активных людей: ${fd.active_humans_self} · связанных чатов: ${(fd.active_peers || []).length}` }),
       );
       if (!cands.length) {
         fedBody.appendChild(el("div", { class: "muted", text: "Других групповых чатов пока нет." }));
@@ -376,28 +377,28 @@ export async function renderPolicy(root, state) {
               method: "POST",
               body: { chat_a: cid, chat_b: c.chat_id, status },
             });
-            toast(`Связь с «${c.title}» → ${status}`);
+            toast(`«${c.title}»: ${{ linked: "связан", auto: "решается автоматически", blocked: "связь запрещена" }[status]}`);
             loadFederationMatrix();
           } catch (e) {
             toast(e.message, "danger");
           }
         };
         const stBadge = c.effective_federated
-          ? el("span", { class: "badge ok", text: `FEDERATED (${c.link_status})` })
+          ? el("span", { class: "badge ok", text: "Связан" })
           : c.link_status === "blocked"
-            ? el("span", { class: "badge danger", text: "BLOCKED" })
-            : el("span", { class: "badge", text: c.auto_reason || "isolated" });
+            ? el("span", { class: "badge danger", text: "Запрещён" })
+            : el("span", { class: "badge", text: c.auto_reason || "Не связан" });
         tbody.appendChild(
           el("tr", {},
-            el("td", {}, el("strong", { text: c.title }), el("div", { class: "mono muted", text: `${c.chat_id} · ${c.peer_mode}` })),
-            el("td", { class: "tabular mono", text: `${c.shared_users} / min(${c.active_humans_self},${c.active_humans_peer})` }),
-            el("td", { class: "tabular mono", text: `${Math.round((c.overlap_ratio || 0) * 100)}% / J=${Number(c.jaccard || 0).toFixed(2)}` }),
+            el("td", {}, el("strong", { text: c.title }), el("div", { class: "muted", text: { lite: "простая память", pro: "полная память", ultra: "максимум памяти" }[c.peer_mode] || "" })),
+            el("td", { class: "tabular mono", text: `${c.shared_users} из ${Math.min(c.active_humans_self, c.active_humans_peer)}` }),
+            el("td", { class: "tabular mono", text: `${Math.round((c.overlap_ratio || 0) * 100)}% · ${Math.round((c.jaccard || 0) * 100)}%` }),
             el("td", {}, stBadge),
             el("td", {},
               el("div", { class: "row" },
                 el("button", { class: "btn sm", text: "Связать", onclick: () => setLink("linked") }),
                 el("button", { class: "btn sm", text: "Авто", onclick: () => setLink("auto") }),
-                el("button", { class: "btn danger sm", text: "Блок", onclick: () => setLink("blocked") }),
+                el("button", { class: "btn danger sm", text: "Запретить", onclick: () => setLink("blocked") }),
               ),
             ),
           ),
@@ -407,7 +408,7 @@ export async function renderPolicy(root, state) {
         el("thead", {}, el("tr", {},
           el("th", { text: "Соседний чат" }),
           el("th", { text: "Общие люди" }),
-          el("th", { text: "Overlap / Jaccard" }),
+          el("th", { text: "Пересечение · сходство" }),
           el("th", { text: "Статус" }),
           el("th", { text: "Управление" }),
         )),
@@ -471,9 +472,9 @@ export async function renderPolicy(root, state) {
       }
       const jTbl = el("table", { class: "tbl" },
         el("thead", {}, el("tr", {},
-          el("th", { text: "Job ID" }),
+          el("th", { text: "Задача" }),
           el("th", { text: "Тип" }),
-          el("th", { text: "Chat" }),
+          el("th", { text: "Чат" }),
           el("th", { text: "Статус" }),
           el("th", { text: "Результат" }),
         )),
@@ -487,7 +488,7 @@ export async function renderPolicy(root, state) {
 
   root.appendChild(
     el("div", { class: "card col", style: "gap:10px" },
-      el("h3", { class: "card-title", text: "Движок обслуживания (Jobs)" }),
+      el("h3", { class: "card-title", text: "Фоновые задачи памяти" }),
       el("div", { class: "row" }, ...jobBtns),
       jobsOut,
       jobsTblHost,
@@ -498,7 +499,7 @@ export async function renderPolicy(root, state) {
   const utilOut = el("div", { class: "code-box hidden" });
   const expJsonBtn = el("button", {
     class: "btn sm",
-    text: "Экспорт чата (JSON)",
+    text: "Скачать JSON",
     onclick: async () => {
       if (!cid) return toast("Выбери чат", "warn");
       try {
@@ -507,7 +508,7 @@ export async function renderPolicy(root, state) {
         utilOut.classList.remove("hidden");
         utilOut.textContent = txt.slice(0, 4000);
         downloadText(`slavik_memory_${cid}.json`, txt, "application/json");
-        toast("JSON-экспорт готов");
+        toast("Файл JSON готов");
       } catch (e) {
         toast(e.message, "danger");
       }
@@ -515,7 +516,7 @@ export async function renderPolicy(root, state) {
   });
   const expMdBtn = el("button", {
     class: "btn sm",
-    text: "Экспорт чата (Markdown)",
+    text: "Скачать Markdown",
     onclick: async () => {
       if (!cid) return toast("Выбери чат", "warn");
       try {
@@ -524,7 +525,7 @@ export async function renderPolicy(root, state) {
         utilOut.classList.remove("hidden");
         utilOut.textContent = txt.slice(0, 4000);
         downloadText(`slavik_memory_${cid}.md`, txt, "text/markdown");
-        toast("Markdown-экспорт готов");
+        toast("Файл Markdown готов");
       } catch (e) {
         toast(e.message, "danger");
       }
@@ -532,13 +533,13 @@ export async function renderPolicy(root, state) {
   });
   const bakBtn = el("button", {
     class: "btn primary sm",
-    text: "Создать WAL-бэкап + PRAGMA integrity_check",
+    text: "Сделать резервную копию",
     onclick: async () => {
       try {
         const res = await apiFetch("/api/v2/backups", { method: "POST" });
         utilOut.classList.remove("hidden");
         utilOut.textContent = JSON.stringify(res, null, 2);
-        toast(`Бэкап создан: integrity=${res.integrity_check}`);
+        toast(`Копия готова, проверка целостности: ${res.integrity_check}`);
       } catch (e) {
         toast(e.message, "danger");
       }
@@ -547,7 +548,7 @@ export async function renderPolicy(root, state) {
 
   root.appendChild(
     el("div", { class: "card col", style: "gap:10px" },
-      el("h3", { class: "card-title", text: "Экспорт памяти & Верифицированный Online WAL Backup" }),
+      el("h3", { class: "card-title", text: "Выгрузка и резервная копия" }),
       el("div", { class: "row" }, expJsonBtn, expMdBtn, bakBtn),
       utilOut,
     ),
@@ -555,7 +556,7 @@ export async function renderPolicy(root, state) {
 
   // --- Chat Artifacts (artifact_versions) ---
   const artCard = el("div", { class: "card col", style: "gap:8px" },
-    el("h3", { class: "card-title", text: "Сохранённые артефакты чата (artifact_versions)" }),
+    el("h3", { class: "card-title", text: "Сохранённые файлы чата" }),
   );
   if (cid) {
     try {
@@ -577,8 +578,8 @@ export async function renderPolicy(root, state) {
         }
         const aTbl = el("table", { class: "tbl" },
           el("thead", {}, el("tr", {},
-            el("th", { text: "Key" }),
-            el("th", { text: "Msg" }),
+            el("th", { text: "Имя" }),
+            el("th", { text: "Сообщение" }),
             el("th", { text: "Файл" }),
             el("th", { text: "Код (превью)" }),
           )),

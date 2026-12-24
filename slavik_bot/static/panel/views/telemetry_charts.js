@@ -1,5 +1,5 @@
 /** Shared SVG charts, formatters & theme-adaptive series tokens for Screen 6 Telemetry (v9.0). */
-import { el, toast } from "../api.js?v=109";
+import { el, toast } from "../api.js?v=355";
 
 export const SERIES_COLORS = [
   "var(--series-1)",
@@ -13,7 +13,7 @@ export const SERIES_COLORS = [
 ];
 
 export const SUB_TREND_META = [
-  { key: "core_llm", label: "Ядро/LLM", color: "var(--series-2)" },
+  { key: "core_llm", label: "Ответы", color: "var(--series-2)" },
   { key: "memory_graph", label: "Память/Граф", color: "var(--series-8)" },
   { key: "tools_grounding", label: "Тулы/Ссылки", color: "var(--series-4)" },
   { key: "decision_engine", label: "Decision-1", color: "var(--series-5)" },
@@ -164,7 +164,7 @@ export function buildTimelineChart(timeline) {
       "div",
       {
         class: "bench-spark-col",
-        title: `${b.label} · ходы: ${tCnt} (аномалий: ${aCnt}, ошибок: ${eCnt}), кэш: ${b.cache_pct}%, dec reply/skip: ${b.decisions_reply}/${sCnt}`,
+        title: `${b.label} · ходы: ${tCnt} (аномалий: ${aCnt}, ошибок: ${eCnt}), кэш: ${b.cache_pct}%, ответил/промолчал: ${b.decisions_reply}/${sCnt}`,
       },
       el(
         "div",
@@ -276,7 +276,7 @@ export function buildUsageSvgChart(usage, uiState) {
           fill: SERIES_COLORS[si % SERIES_COLORS.length],
         });
         const ttl = svgEl("title");
-        ttl.textContent = `${b.label} · ${sn}: ${metric === "rub" ? `${v} ₽` : fmtNum(v)}\nИтого бакет: ${b.cost_rub} ₽ · ${fmtNum(b.tokens)} ток. · ${b.requests} запр.`;
+        ttl.textContent = `${b.label} · ${sn}: ${metric === "rub" ? `${v} ₽` : fmtNum(v)}\nИтого: ${b.cost_rub} ₽ · ${fmtNum(b.tokens)} ток. · ${b.requests} запр.`;
         rect.appendChild(ttl);
         svg.appendChild(rect);
       });
@@ -683,7 +683,7 @@ export function buildTrendSvgChart(snapData, uiState) {
       "stroke-width": 1.5,
     });
     const ttl = svgEl("title");
-    ttl.textContent = `ИИ-Оценщик (Antigravity) #${ap.id} · ${fmtShortTs(ap.ts)} (${ap.bot_version}): AI-Score ${ap.overall_score}/100 (Авто-Индекс тогда: ${ap.auto_index ?? "—"})`;
+    ttl.textContent = `ИИ-оценщик №${ap.id} · ${fmtShortTs(ap.ts)} (${ap.bot_version}): оценка ИИ ${ap.overall_score}/100 (Авто-Индекс тогда: ${ap.auto_index ?? "—"})`;
     diamond.appendChild(ttl);
     svg.appendChild(diamond);
   }
@@ -708,23 +708,23 @@ export function formatSubsystemChips(sub) {
     chips.push(`p50: ${m.p50_ms ?? 0}ms · p95: ${m.p95_ms ?? 0}ms · KV-кэш: ${m.cache_hit_pct ?? 0}%`);
     chips.push(`ср. раундов: ${m.avg_rounds ?? 0} · тулов/ход: ${m.avg_tools ?? 0}` + (m.dup_tools ? ` · дублей: ${m.dup_tools}` : ""));
     if (m.prompt_tokens || m.completion_tokens) {
-      chips.push(`токены: in ${fmtNum(m.prompt_tokens)} / out ${fmtNum(m.completion_tokens)}` + (m.reasoning_tokens ? ` / reas ${fmtNum(m.reasoning_tokens)}` : ""));
+      chips.push(`токены: вход ${fmtNum(m.prompt_tokens)} / выход ${fmtNum(m.completion_tokens)}` + (m.reasoning_tokens ? ` / рассуждения ${fmtNum(m.reasoning_tokens)}` : ""));
     }
-    if (m.fallbacks) chips.push(`fallback: ${m.fallbacks}`);
+    if (m.fallbacks) chips.push(`запасная модель: ${m.fallbacks}`);
   } else if (sub.key === "memory_graph") {
-    chips.push(`recall: ${m.recalls ?? 0} (p95: ${m.p95_ms ?? 0}ms)`);
-    if (m.hit_rate_pct !== null && m.hit_rate_pct !== undefined) chips.push(`hit-rate: ${m.hit_rate_pct}%`);
-    chips.push(`admitted Ø: ${m.avg_admitted ?? 0} · near-miss Ø: ${m.avg_near_miss ?? 0}`);
-    chips.push(`записи: ${m.writes ?? 0} · verified: ${m.verified_uses ?? 0}`);
+    chips.push(`вспоминал: ${m.recalls ?? 0} (p95 ${m.p95_ms ?? 0} мс)`);
+    if (m.hit_rate_pct !== null && m.hit_rate_pct !== undefined) chips.push(`попаданий: ${m.hit_rate_pct}%`);
+    chips.push(`взято в среднем ${m.avg_admitted ?? 0} · отсеяно ${m.avg_near_miss ?? 0}`);
+    chips.push(`записи: ${m.writes ?? 0} · подтверждено: ${m.verified_uses ?? 0}`);
     chips.push(`база: ${m.active_items ?? 0} узл. / ${m.active_edges ?? 0} рёбер`);
   } else if (sub.key === "tools_grounding") {
     chips.push(`вызовов: ${m.tool_calls ?? 0} (ошибок: ${m.tool_errors ?? 0}, дублей: ${m.dup_tool_calls ?? 0})`);
     if (m.tool_ok_pct !== null && m.tool_ok_pct !== undefined) chips.push(`точность: ${m.tool_ok_pct}%`);
     chips.push(`ссылки #id: ${m.link_integrity_pct ?? 100}% (битых: ${m.unlinked_broken ?? 0}/${m.candidate_links ?? 0})`);
-    if (m.grounding_retries) chips.push(`grounding retry: ${m.grounding_retries}`);
+    if (m.grounding_retries) chips.push(`перепроверок: ${m.grounding_retries}`);
   } else if (sub.key === "decision_engine") {
-    chips.push(`оценок: ${m.evaluated ?? 0} (reply ${m.replies ?? 0} / skip ${m.skips ?? 0} / err ${m.errors ?? 0})`);
-    chips.push(`ср. время: ${m.avg_ms ?? 0}ms · [SILENT]: ${m.silent_opt_outs ?? 0}`);
+    chips.push(`оценок: ${m.evaluated ?? 0} (ответил ${m.replies ?? 0} / промолчал ${m.skips ?? 0} / ошибок ${m.errors ?? 0})`);
+    chips.push(`ср. время: ${m.avg_ms ?? 0} мс · передумал: ${m.silent_opt_outs ?? 0}`);
     if (m.autonomous_engaged_pct !== null && m.autonomous_engaged_pct !== undefined) {
       chips.push(`отклик авто-ходов: ${m.autonomous_engaged_pct}%`);
     }
@@ -733,10 +733,10 @@ export function formatSubsystemChips(sub) {
     chips.push(`реакции +/${m.positive_funny ?? 0} · −/${m.negative ?? 0} · ~/${m.neutral ?? 0}`);
     chips.push(`реплаев боту: ${m.replies_to_bot ?? 0} · удал.: ${m.self_deletes ?? 0}`);
   } else if (sub.key === "visual_search") {
-    chips.push(`vector: ${m.vector_searches ?? 0}` + (m.vector_hit_pct != null ? ` (${m.vector_hit_pct}% hits)` : ""));
+    chips.push(`по смыслу: ${m.vector_searches ?? 0}` + (m.vector_hit_pct != null ? ` (${m.vector_hit_pct}% попаданий)` : ""));
     chips.push(`арты: ${m.art_ok ?? 0}/${m.art_jobs ?? 0} ok`);
-    chips.push(`RefEngine: ${m.ref_searches ?? 0} (ловушек: ${m.caption_traps_caught ?? 0})`);
-    chips.push(`safety: ${m.image_safety_checks ?? 0} · vec: ${m.vec_indexed_rows ?? 0}`);
+    chips.push(`поисков рефов: ${m.ref_searches ?? 0} (ложных: ${m.caption_traps_caught ?? 0})`);
+    chips.push(`проверок модели: ${m.image_safety_checks ?? 0} · в индексе: ${m.vec_indexed_rows ?? 0}`);
   }
   return chips;
 }

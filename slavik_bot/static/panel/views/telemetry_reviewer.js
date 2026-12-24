@@ -1,6 +1,6 @@
 /** Antigravity AI Reviewer banner & tab submodule for Screen 6 Telemetry (v9.0). */
-import { apiFetch, el, makeNumRow, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=109";
-import { copyJson, copyText, fmtShortTs, fmtTs, scoreStatus, toneClass, toneColor } from "./telemetry_charts.js?v=109";
+import { apiFetch, el, makeNumRow, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=355";
+import { copyJson, copyText, fmtShortTs, fmtTs, scoreStatus, toneClass, toneColor } from "./telemetry_charts.js?v=355";
 
 export const AI_CRITERIA_LABELS = {
   tool_rationality: "Рациональность тулов",
@@ -22,7 +22,7 @@ export function renderReviewerBanner(host, rev, chatId, openTabAndTurn, reloadFn
   const copyPromptBtn = el("button", {
     type: "button",
     class: ready ? "btn primary sm" : "btn sm",
-    text: "Скопировать команду для Antigravity",
+    text: "Скопировать команду",
   });
   copyPromptBtn.addEventListener("click", () => copyText(rev.prompt_for_antigravity || "Проведи ИИ-ревью Славика", "Команда для Antigravity"));
 
@@ -54,7 +54,7 @@ export function renderReviewerBanner(host, rev, chatId, openTabAndTurn, reloadFn
     if (!uiState.showReviewerCfg) return;
     const { row: rowT, input: inT } = makeNumRow("Порог ходов", { value: thrT, min: 5, max: 500, step: 5 });
     const { row: rowA, input: inA } = makeNumRow("Порог аномалий", { value: thrA, min: 1, max: 100, step: 1 });
-    const { row: rowDm, input: chkDm } = makeSwitchRow("Тихий DM в Telegram (1/сут)", Boolean(rev.dm_enabled), { compact: true });
+    const { row: rowDm, input: chkDm } = makeSwitchRow("Напоминать в Telegram раз в сутки", Boolean(rev.dm_enabled), { compact: true });
     const saveB = el("button", { type: "button", class: "btn primary sm", text: "Сохранить пороги" });
     saveB.addEventListener("click", async () => {
       try {
@@ -83,8 +83,8 @@ export function renderReviewerBanner(host, rev, chatId, openTabAndTurn, reloadFn
   renderCfg();
 
   const headline = ready
-    ? `Пора позвать ИИ-Оценщика (Antigravity): ${(rev.reasons || []).join(" · ")}`
-    : `ИИ-Оценщик (Antigravity) · до следующего ревью: ${turns}/${thrT} ходов · аномалий: ${anom}/${thrA}`;
+    ? `Пора позвать ИИ-оценщика: ${(rev.reasons || []).join(" · ")}`
+    : `ИИ-оценщик · до проверки: ходов ${turns} из ${thrT}, странностей ${anom} из ${thrA}`;
 
   host.appendChild(
     el(
@@ -110,7 +110,7 @@ export function renderReviewerBanner(host, rev, chatId, openTabAndTurn, reloadFn
           style: "font-size:12px",
           text: rev.last_review
             ? `Последняя оценка Antigravity: ${rev.last_review.overall_score}/100 (${fmtShortTs(rev.last_review.ts)})`
-            : "Ревью Antigravity ещё не проводилось",
+            : "Проверок ещё не было",
         }),
       ),
       cfgHost,
@@ -144,13 +144,13 @@ export async function renderReviewerTab(container, benchmark, chatId, openTabAnd
       toast(e.message, "danger");
     }
   });
-  const copyCmdBtn = el("button", { type: "button", class: "btn primary sm", text: "Скопировать команду для Antigravity" });
+  const copyCmdBtn = el("button", { type: "button", class: "btn primary sm", text: "Скопировать команду" });
   copyCmdBtn.addEventListener("click", () => copyText(st.prompt_for_antigravity || "Проведи ИИ-ревью Славика", "Команда Antigravity"));
 
   out.appendChild(
     el(
       "div", { class: "row", style: "justify-content:space-between" },
-      el("span", { class: "muted", text: `Неотревьюено: ${st.unreviewed_turns ?? 0} ходов (аномалий: ${st.unreviewed_anomalies ?? 0}, watermark #${st.watermark_trace_id ?? 0})` }),
+      el("span", { class: "muted", text: `Не проверено ходов: ${st.unreviewed_turns ?? 0}, странностей: ${st.unreviewed_anomalies ?? 0}` }),
       el("div", { class: "row" }, copyCmdBtn, copyPackJsonBtn),
     ),
   );
@@ -159,8 +159,8 @@ export async function renderReviewerTab(container, benchmark, chatId, openTabAnd
     out.appendChild(
       el(
         "div", { class: "dossier-box col", style: "gap:8px" },
-        el("strong", { text: "Качественных ревью от Antigravity пока нет" }),
-        el("div", { class: "muted", text: "Когда накопится достаточно ходов (или прямо сейчас), нажми «Скопировать команду для Antigravity» и отправь её в чат — Antigravity заберёт пакет, разберёт скрытую нерациональность (лишние тулы, жор токенов, память, Decision-1) и запишет структурированный вердикт сюда." }),
+        el("strong", { text: "Проверок пока не было" }),
+        el("div", { class: "muted", text: "Когда накопится достаточно ходов (или прямо сейчас), нажми «Скопировать команду» и отправь её в чат — Antigravity заберёт пакет, разберёт скрытую нерациональность (лишние тулы, жор токенов, память, Decision-1) и запишет структурированный вердикт сюда." }),
       ),
     );
     container.replaceChildren(out);
@@ -192,7 +192,7 @@ export async function renderReviewerTab(container, benchmark, chatId, openTabAnd
           "div", { class: "row" },
           el("strong", { text: `Последнее ревью #${latest.id} (${latest.reviewer})` }),
           el("span", { class: "badge mono", text: latest.bot_version || "—" }),
-          el("span", { class: `badge ${toneClass(scoreStatus(latest.overall_score))}`, text: `AI-Score: ${latest.overall_score}/100` }),
+          el("span", { class: `badge ${toneClass(scoreStatus(latest.overall_score))}`, text: `Оценка ИИ: ${latest.overall_score}/100` }),
           latest.auto_index_at_review != null ? el("span", { class: "badge", text: `Авто-Индекс тогда: ${latest.auto_index_at_review}` }) : null,
         ),
         el("span", { class: "muted tabular", style: "font-size:12px", text: `${fmtTs(latest.ts)} · ходов: ${latest.turns_reviewed} (аном: ${latest.anomalies_reviewed})` }),
@@ -230,7 +230,7 @@ export async function renderReviewerTab(container, benchmark, chatId, openTabAnd
   if (reviews.length > 1) {
     const hTbl = el(
       "table", { class: "tbl" },
-      el("thead", {}, el("tr", {}, el("th", { text: "Дата" }), el("th", { text: "Версия" }), el("th", { text: "AI-Score" }), el("th", { text: "Авто-Индекс" }), el("th", { text: "Ходов" }), el("th", { text: "Вердикт" }))),
+      el("thead", {}, el("tr", {}, el("th", { text: "Дата" }), el("th", { text: "Версия" }), el("th", { text: "Оценка ИИ" }), el("th", { text: "Авто-Индекс" }), el("th", { text: "Ходов" }), el("th", { text: "Вердикт" }))),
       el(
         "tbody", {},
         ...reviews.map((r) =>

@@ -1,5 +1,5 @@
 /** Screen 1: Recall Workbench (Live System 1 + Eq. 1-4 + KV-cache Turn Traces, 0 side-effects). */
-import { apiFetch, el, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { apiFetch, el, toast, wrapResponsiveTable } from "../api.js?v=355";
 
 function fmtNum(v, digits = 3) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
@@ -8,7 +8,7 @@ function fmtNum(v, digits = 3) {
 
 function tierBadge(tier) {
   const t = String(tier || "COLD").toUpperCase();
-  const cls = t === "HOT" ? "ok" : t === "WARM" ? "accent" : "";
+  const cls = t === "HOT" ? "ok" : t === "Тёплая" ? "accent" : "";
   return el("span", { class: `badge ${cls}`, text: t });
 }
 
@@ -31,22 +31,22 @@ export async function renderWorkbench(root, state) {
   const queryInp = el("input", {
     class: "inp",
     id: "wbQuery",
-    placeholder: "Например: кто такой Пётр, что решили по серверу или бессмыслица для проверки honest-zero...",
+    placeholder: "Например: что решили по серверу",
     value: "",
   });
   const senderInp = el("input", {
     class: "inp tabular",
     id: "wbSenderId",
-    placeholder: "0 (по умолч. owner)",
+    placeholder: "от имени Embro",
     value: "0",
   });
   const modeSel = el("select", { class: "sel", id: "wbMode" },
     el("option", { value: "", text: "Политикой чата" }),
-    el("option", { value: "lite", text: "lite (только FTS + портреты)" }),
-    el("option", { value: "pro", text: "pro (Eq.1 + L0-L3)" }),
-    el("option", { value: "ultra", text: "ultra (Eq.1 + Eq.2 Graph + Local Dense)" }),
+    el("option", { value: "lite", text: "Простая" }),
+    el("option", { value: "pro", text: "Полная" }),
+    el("option", { value: "ultra", text: "Максимум" }),
   );
-  const runBtn = el("button", { class: "btn primary", id: "wbRunBtn", text: "Запустить Recall Preview (0 side-effects)" });
+  const runBtn = el("button", { class: "btn primary", id: "wbRunBtn", text: "Проверить" });
   const resultHost = el("div", { class: "col", style: "gap:14px" });
 
   async function runPreview() {
@@ -70,7 +70,7 @@ export async function renderWorkbench(root, state) {
       if (e.name !== "AbortError") toast(e.message, "danger");
     } finally {
       runBtn.disabled = false;
-      runBtn.textContent = "Запустить Recall Preview (0 side-effects)";
+      runBtn.textContent = "Проверить";
     }
   }
 
@@ -81,8 +81,8 @@ export async function renderWorkbench(root, state) {
 
   const formCard = el("div", { class: "card" },
     el("div", { class: "card-head" },
-      el("h2", { class: "card-title", text: "Dry-Run System 1 & Prompt Assembly" }),
-      el("span", { class: "badge ok", text: "side_effects = 0" }),
+      el("h2", { class: "card-title", text: "Что Славик вспомнит" }),
+      el("span", { class: "badge ok", text: "ничего не записывает" }),
     ),
     el("div", { class: "grid-3" },
       el("div", { style: "grid-column: span 2" },
@@ -109,7 +109,7 @@ export async function renderWorkbench(root, state) {
   // --- Recent Turn Traces Card ---
   const tracesCard = el("div", { class: "card" },
     el("div", { class: "card-head" },
-      el("h2", { class: "card-title", text: "Последние ходы чата & KV-Cache Telemetry" }),
+      el("h2", { class: "card-title", text: "Последние ответы в чате" }),
       el("span", { class: "muted", text: "Клик по строке открывает детали шагов" }),
     ),
   );
@@ -118,7 +118,7 @@ export async function renderWorkbench(root, state) {
     const tr = await apiFetch(`/api/v2/turns?chat_id=${cid}&limit=20`, { abortKey: "wb_turns" });
     const turns = tr.turns || [];
     if (!turns.length) {
-      tracesCard.appendChild(el("div", { class: "muted", text: "Пока нет записанных turn_traces для этого чата." }));
+      tracesCard.appendChild(el("div", { class: "muted", text: "Ответов в этом чате пока не было." }));
     } else {
       const tbody = el("tbody");
       for (const t of turns) {
@@ -128,25 +128,25 @@ export async function renderWorkbench(root, state) {
           el("td", { class: "mono", text: (t.model || "").split("/").pop() || "—" }),
           el("td", { class: "tabular", style: "white-space:nowrap", text: `${t.cached_tokens || 0} / ${t.prompt_tokens || 0}` }),
           el("td", {}, cacheBadge(t.cache_hit_pct)),
-          el("td", { class: "tabular", style: "white-space:nowrap", text: `${t.latency_ms || 0} ms` }),
+          el("td", { class: "tabular", style: "white-space:nowrap", text: `${t.latency_ms || 0} мс` }),
           el("td", { class: "muted", text: t.trigger_preview || "—" }),
         );
         row.addEventListener("click", async () => {
           traceDetailBox.classList.remove("hidden");
           traceDetailBox.innerHTML = "";
-          traceDetailBox.appendChild(el("div", { class: "muted", text: `Загрузка trace #${t.id}...` }));
+          traceDetailBox.appendChild(el("div", { class: "muted", text: `Загружаю ответ…` }));
           try {
             const det = await apiFetch(`/api/v2/turns/${t.id}/recall`, { abortKey: "wb_trace_det" });
             traceDetailBox.innerHTML = "";
             traceDetailBox.appendChild(
               el("div", { class: "item-row col" },
                 el("div", { class: "row", style: "justify-content:space-between" },
-                  el("strong", { text: `Trace #${det.id} · msg #${det.trigger_msg_id} · ${det.sender_name}` }),
+                  el("strong", { text: `Ответ №${det.id} на сообщение №${det.trigger_msg_id}${det.sender_name ? ` · ${det.sender_name}` : ""}` }),
                   el("button", { class: "btn ghost sm", text: "Закрыть", onclick: () => traceDetailBox.classList.add("hidden") }),
                 ),
                 el("div", { class: "muted", text: det.note || "" }),
-                el("div", { class: "mono", text: `Trigger: ${det.trigger_text || "—"}` }),
-                el("div", { class: "code-box", text: `Steps (${(det.steps || []).length}):\n${JSON.stringify(det.steps || [], null, 2)}\n\nFinal preview:\n${det.final_preview || ""}` }),
+                el("div", { class: "mono", text: `Запрос: ${det.trigger_text || "—"}` }),
+                el("div", { class: "code-box", text: `Шаги (${(det.steps || []).length}):\n${JSON.stringify(det.steps || [], null, 2)}\n\nОтвет:\n${det.final_preview || ""}` }),
               ),
             );
           } catch (e) {
@@ -161,9 +161,9 @@ export async function renderWorkbench(root, state) {
             el("th", { text: "ID" }),
             el("th", { text: "Кто" }),
             el("th", { text: "Модель" }),
-            el("th", { text: "Cached / Prompt" }),
-            el("th", { text: "Hit %" }),
-            el("th", { text: "Latency" }),
+            el("th", { text: "Из кэша / всего" }),
+            el("th", { text: "Кэш" }),
+            el("th", { text: "Время" }),
             el("th", { text: "Триггер" }),
           ),
         ),
@@ -195,20 +195,20 @@ function renderPreviewResult(host, data) {
   host.appendChild(
     el("div", { class: "grid-4" },
       el("div", { class: "kpi" },
-        el("div", { class: "kpi-val", text: `${data.elapsed_ms ?? rec.elapsed_ms ?? 0} ms` }),
-        el("div", { class: "kpi-lbl", text: `System 1 Latency (${rec.mode || "pro"}) · peers:${fedPeers.length}` }),
+        el("div", { class: "kpi-val", text: `${data.elapsed_ms ?? rec.elapsed_ms ?? 0} мс` }),
+        el("div", { class: "kpi-lbl", text: `Время вспоминания · соседних чатов: ${fedPeers.length}` }),
       ),
       el("div", { class: "kpi" },
         el("div", { class: "kpi-val", text: `${facts.length} / ${pointers.length}` }),
-        el("div", { class: "kpi-lbl", text: "Admitted Facts / Graph Pointers" }),
+        el("div", { class: "kpi-lbl", text: "Факты / связи" }),
       ),
       el("div", { class: "kpi" },
         el("div", { class: "kpi-val", text: win ? `${win.window_count ?? win.count ?? 0} (+${win.earlier_count ?? 0} архив)` : `${portraits.length} / ${loops.length}` }),
-        el("div", { class: "kpi-lbl", text: win ? `Dialogue Window #${win.first_msg_id || 0}..#${win.last_msg_id || 0} (anchor:#${win.anchor_msg_id || 0})` : "Portraits / Open Loops" }),
+        el("div", { class: "kpi-lbl", text: win ? `Сообщения №${win.first_msg_id || 0}–${win.last_msg_id || 0}` : "Портреты / обещания" }),
       ),
       el("div", { class: "kpi" },
         el("div", { class: "kpi-val mono", style: "font-size:13px", text: `${ps.prefix_hash || "—"}` }),
-        el("div", { class: "kpi-lbl", text: `Prefix Hash · dyn:${ps.dynamic_hash || "—"} · ~${ps.est_total_tokens || ps.total_est_tokens || 0} tok` }),
+        el("div", { class: "kpi-lbl", text: `Отпечаток начала запроса · около ${ps.est_total_tokens || ps.total_est_tokens || 0} токенов` }),
       ),
     ),
   );
@@ -216,7 +216,7 @@ function renderPreviewResult(host, data) {
   if (fedPeers.length) {
     host.appendChild(
       el("div", { class: "card row", style: "gap:8px" },
-        el("span", { class: "muted", text: "Активная межчатовая федерация (1-hop):" }),
+        el("span", { class: "muted", text: "Память взята и из чатов:" }),
         ...fedPeers.map((p) =>
           el("span", {
             class: "badge accent",
@@ -230,12 +230,12 @@ function renderPreviewResult(host, data) {
   // Admitted table
   const admCard = el("div", { class: "card" },
     el("div", { class: "card-head" },
-      el("h3", { class: "card-title", text: `Прошедшие Eq. 1 Admission (${facts.length})` }),
-      facts.length === 0 ? el("span", { class: "badge ok", text: "Honest-Zero []" }) : null,
+      el("h3", { class: "card-title", text: `Взял в ответ (${facts.length})` }),
+      facts.length === 0 ? el("span", { class: "badge ok", text: "Ничего не вспомнил" }) : null,
     ),
   );
   if (!facts.length) {
-    admCard.appendChild(el("div", { class: "muted", text: "Ни один кандидат не прошёл порог Eq. 1 (p <= alpha) — честный пустой отбор без галлюцинаций." }));
+    admCard.appendChild(el("div", { class: "muted", text: "Подходящих фактов нет, и Славик не станет их выдумывать." }));
   } else {
     const tbody = el("tbody");
     for (const f of facts) {
@@ -244,7 +244,7 @@ function renderPreviewResult(host, data) {
           el("td", { class: "mono", text: `#${f.id}` }),
           el("td", {}, tierBadge(f.tier)),
           el("td", { class: "mono", text: `${f.family}/${f.kind}` }),
-          el("td", { class: "mono tabular", text: `pL=${fmtNum(f.p_lex, 4)} · pD=${fmtNum(f.p_dense, 4)}${f.exact_hit ? " · EXACT" : ""}` }),
+          el("td", { class: "mono tabular", text: `pL=${fmtNum(f.p_lex, 4)} · pD=${fmtNum(f.p_dense, 4)}${f.exact_hit ? " · точное совпадение" : ""}` }),
           el("td", { class: "mono", text: `T${f.authority_tier}` }),
           el("td", {},
             f.is_federated
@@ -259,16 +259,16 @@ function renderPreviewResult(host, data) {
       el("thead", {},
         el("tr", {},
           el("th", { text: "ID" }),
-          el("th", { text: "Tier" }),
+          el("th", { text: "Источник" }),
           el("th", { text: "Тип" }),
-          el("th", { text: "Eq. 1 p-values" }),
-          el("th", { text: "Auth" }),
+          el("th", { text: "Вероятность случайности" }),
+          el("th", { text: "Доверие" }),
           el("th", { text: "Утверждение" }),
         ),
       ),
       tbody,
     );
-    admCard.appendChild(wrapResponsiveTable(admTbl, "Прошедшие Eq. 1 Admission"));
+    admCard.appendChild(wrapResponsiveTable(admTbl, "Взятые факты"));
   }
   host.appendChild(admCard);
 
@@ -276,10 +276,10 @@ function renderPreviewResult(host, data) {
   if (pointers.length || rejected.length) {
     const row2 = el("div", { class: "grid-2" });
     const gCard = el("div", { class: "card" },
-      el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Eq. 2 Graph Pointers (${pointers.length})` }),
+      el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Вспомнил по связям (${pointers.length})` }),
     );
     if (!pointers.length) {
-      gCard.appendChild(el("div", { class: "muted", text: "Нет графовых переходов (включи Eq. 2 Associative Graph в Политике или режим ultra)." }));
+      gCard.appendChild(el("div", { class: "muted", text: "По связям ничего не нашлось. Включается в «Правила и сон»." }));
     } else {
       const list = el("div", { class: "item-list" });
       for (const p of pointers) {
@@ -287,7 +287,7 @@ function renderPreviewResult(host, data) {
           el("div", { class: "item-row" },
             el("div", { class: "row" },
               el("span", { class: "badge accent mono", text: `#${p.id} · ${p.role}` }),
-              el("span", { class: "mono muted", text: `act=${fmtNum(p.activation, 3)} · path=${(p.path || []).join("→")} (${(p.edge_types || []).join(",")})` }),
+              el("span", { class: "mono muted", text: `сила ${fmtNum(p.activation, 3)} · путь ${(p.path || []).join("→")} (${(p.edge_types || []).join(",")})` }),
             ),
             el("div", { style: "margin-top:4px", text: p.preview || p.statement || "" }),
           ),
@@ -296,7 +296,7 @@ function renderPreviewResult(host, data) {
       gCard.appendChild(list);
     }
     const rCard = el("div", { class: "card" },
-      el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Отсеяно конформным гейтом Eq. 1 (${rejected.length})` }),
+      el("h3", { class: "card-title", style: "margin-bottom:8px", text: `Отсеял как неподходящее (${rejected.length})` }),
     );
     if (!rejected.length) {
       rCard.appendChild(el("div", { class: "muted", text: "Отклонённых кандидатов не было." }));
@@ -319,15 +319,15 @@ function renderPreviewResult(host, data) {
     el("div", { class: "grid-2" },
       el("div", { class: "card" },
         el("div", { class: "card-head" },
-          el("h3", { class: "card-title", text: "Cache-Stable World Block (идёт в prefix)" }),
-          el("span", { class: "badge ok mono", text: `${(rb.stable_world || "").length} chars` }),
+          el("h3", { class: "card-title", text: "Постоянная часть: мир чата" }),
+          el("span", { class: "badge ok mono", text: `${(rb.stable_world || "").length} зн.` }),
         ),
         el("div", { class: "code-box", text: rb.stable_world || "(пусто — опубликуй снапшот во вкладке «Мир и Рефы»)" }),
       ),
       el("div", { class: "card" },
         el("div", { class: "card-head" },
-          el("h3", { class: "card-title", text: "Dynamic Tail Context (конец промпта, НЕ ломает KV-кэш)" }),
-          el("span", { class: "badge accent mono", text: `${(rb.dynamic_ctx || "").length} chars` }),
+          el("h3", { class: "card-title", text: "Меняется каждый ход" }),
+          el("span", { class: "badge accent mono", text: `${(rb.dynamic_ctx || "").length} зн.` }),
         ),
         el("div", { class: "code-box", text: rb.dynamic_ctx || "(пусто)" }),
       ),

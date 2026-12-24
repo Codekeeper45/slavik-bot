@@ -133,6 +133,64 @@ async def load_chat_day_week_arcs(db: Any, chat_id: int) -> tuple[dict[str, dict
     return days, weeks
 
 
+def _arcs_lock(db: Any) -> asyncio.Lock:
+    """Arcs live in two settings rows per chat: the nightly merge and the panel edits go through this lock."""
+    lock = getattr(db, "_chat_arcs_lock", None)
+    if lock is None:
+        lock = db._chat_arcs_lock = asyncio.Lock()
+    return lock
+
+
+async def _store_arcs(db: Any, chat_id: int, days: dict[str, Any], weeks: dict[str, Any]) -> None:
+    await db.set_setting(f"chat_day_arcs_{int(chat_id)}", json.dumps(days, ensure_ascii=False))
+    await db.set_setting(f"chat_week_arcs_{int(chat_id)}", json.dumps(weeks, ensure_ascii=False))
+
+
+async def edit_chat_arc(
+    db: Any,
+    chat_id: int,
+    level: str,
+    key: str,
+    *,
+    summary: Optional[str] = None,
+    key_details: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    """Embro's correction of one stored day or week. Omitted fields stay as they are."""
+    async with _arcs_lock(db):
+        days, weeks = await load_chat_day_week_arcs(db, chat_id)
+        entry = (weeks if level == "week" else days).get(str(key))
+        if not isinstance(entry, dict) or entry.get("deleted"):
+            return {"ok": False, "error": "not_found"}
+        if summary is not None:
+            entry["summary"] = re.sub(r"\s+", " ", str(summary)).strip()[: 520 if level == "week" else 420]
+        if key_details is not None:
+            entry["key_details"] = _clean_details_list(list(key_details), cap=10 if level == "week" else 8)
+        if not entry.get("summary") and not entry.get("key_details"):
+            return {"ok": False, "error": "empty"}
+        entry["edited_at"] = time.time()
+        await _store_arcs(db, chat_id, days, weeks)
+    return {"ok": True, "entry": entry}
+
+
+async def delete_chat_arcs(db: Any, chat_id: int, *, level: str = "", key: str = "") -> dict[str, Any]:
+    """Forget one entry, one level or everything. An empty marker stays behind: without it the nightly pass
+    would summarize the same messages again and bring the deleted entry back."""
+    removed = 0
+    async with _arcs_lock(db):
+        days, weeks = await load_chat_day_week_arcs(db, chat_id)
+        for name, store in (("day", days), ("week", weeks)):
+            if level and level != name:
+                continue
+            for k, entry in store.items():
+                if (key and k != key) or (isinstance(entry, dict) and entry.get("deleted")):
+                    continue
+                store[k] = {("week" if name == "week" else "date"): k, "summary": "", "key_details": [], "deleted": True}
+                removed += 1
+        if removed:
+            await _store_arcs(db, chat_id, days, weeks)
+    return {"ok": True, "removed": removed}
+
+
 async def _erasure_fences(db: Any, chat_id: int) -> dict[int, float]:
     """`user_id -> cutoff_ts` of people who asked to be forgotten (the table appears with the memory engine)."""
     async with db.ro_conn.execute(
@@ -233,6 +291,8 @@ async def update_chat_day_week_arcs(
     by_week: dict[str, list[dict[str, Any]]] = {}
     for dk, entry in days.items():
         wk = logical_week_key(dk)
+        if entry.get("deleted"):
+            continue
         if oldest_week <= wk < cur_week and wk not in weeks and wk not in failed_weeks:
             by_week.setdefault(wk, []).append(entry)
 
@@ -272,13 +332,13 @@ async def update_chat_day_week_arcs(
     if fresh_days or fresh_weeks:
         # The LLM calls take a while: merge into what is stored now, so a chat reset or a "forget me" that
         # happened meanwhile is not undone by the older copy.
-        days, weeks = await load_chat_day_week_arcs(db, cid)
-        days.update(fresh_days)
-        weeks.update(fresh_weeks)
-        days = {k: days[k] for k in sorted(days)[-_KEEP_DAYS:]}
-        weeks = {k: weeks[k] for k in sorted(weeks)[-_KEEP_WEEKS:]}
-        await db.set_setting(f"chat_day_arcs_{cid}", json.dumps(days, ensure_ascii=False))
-        await db.set_setting(f"chat_week_arcs_{cid}", json.dumps(weeks, ensure_ascii=False))
+        async with _arcs_lock(db):
+            days, weeks = await load_chat_day_week_arcs(db, cid)
+            days.update(fresh_days)
+            weeks.update(fresh_weeks)
+            days = {k: days[k] for k in sorted(days)[-_KEEP_DAYS:]}
+            weeks = {k: weeks[k] for k in sorted(weeks)[-_KEEP_WEEKS:]}
+            await _store_arcs(db, cid, days, weeks)
     return {
         "ok": True,
         "new_days": len(fresh_days),
@@ -307,9 +367,10 @@ async def format_day_week_memory_block(
     week_ago = (datetime.fromisoformat(today_k) - timedelta(days=7)).date().isoformat()
     open_days = [
         days[k] for k in sorted(days)
-        if logical_week_key(k) >= cur_week or (k >= week_ago and logical_week_key(k) not in weeks)
+        if not days[k].get("deleted")
+        and (logical_week_key(k) >= cur_week or (k >= week_ago and logical_week_key(k) not in weeks))
     ][-3:]
-    last_weeks = [weeks[k] for k in sorted(weeks, reverse=True)[:2]]
+    last_weeks = [weeks[k] for k in sorted(weeks, reverse=True) if not weeks[k].get("deleted")][:2]
 
     # Promises go first and in whole items; atmosphere fills what is left of the budget.
     details: list[str] = []
@@ -1098,6 +1159,33 @@ async def run_card_evolution_auditor(
             await _save_evolution_proposals(db, existing)
         pending_total = sum(1 for i in existing if i.get("status") == "pending")
     return {"ok": True, "added": added, "pending_total": pending_total}
+
+
+async def edit_evolution_proposal(
+    db: Any,
+    proposal_id: str,
+    *,
+    title: Optional[str] = None,
+    aliases: Optional[str] = None,
+    content: Optional[str] = None,
+) -> dict[str, Any]:
+    """Embro's wording of a pending proposal before the decision. The slug, and so the card it updates, is fixed."""
+    pid = str(proposal_id or "").strip()
+    async with _proposals_lock(db):
+        items = await list_evolution_proposals(db)
+        target = next((i for i in items if str(i.get("id") or "") == pid), None)
+        if not target:
+            return {"ok": False, "error": "not_found"}
+        if target.get("status") != "pending":
+            return {"ok": False, "error": f"already_{target.get('status')}"}
+        for name, value, cap in (("title", title, 64), ("aliases", aliases, 160), ("content", content, 480)):
+            if value is not None:
+                target[name] = re.sub(r"\s+", " ", str(value)).strip()[:cap]
+        if not target.get("title") or len(str(target.get("content") or "")) < 16:
+            return {"ok": False, "error": "too_short"}
+        target["edited_at"] = time.time()
+        await _save_evolution_proposals(db, items)
+    return {"ok": True, "proposal": target}
 
 
 async def resolve_evolution_proposal(db: Any, proposal_id: str, *, approve: bool, vec_mem: Any = None) -> dict[str, Any]:

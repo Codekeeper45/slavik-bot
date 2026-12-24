@@ -1,5 +1,5 @@
 /** Screen 2: Participants 360° (Aliases, Portrait, Eq. 4 Facts, Optimistic Concurrency, forget_me). */
-import { apiFetch, el, makeNumRow, makeSwitchRow, openModalConfirm, openModalPrompt, toast } from "../api.js?v=109";
+import { apiFetch, el, makeNumRow, makeSwitchRow, openModalConfirm, openModalPrompt, toast } from "../api.js?v=355";
 
 const REL_KIND_LABELS = {
   moment: "Момент",
@@ -11,11 +11,11 @@ const REL_KIND_LABELS = {
 };
 
 const TIER_LABELS = {
-  0: "T0 Inferred/Joke",
-  1: "T1 Peer Assertion",
-  2: "T2 Auth Self",
-  3: "T3 Explicit Self",
-  4: "T4 Admin Policy",
+  0: "Догадка или шутка",
+  1: "Со слов других",
+  2: "Сказал о себе",
+  3: "Просил запомнить",
+  4: "Записал Embro",
 };
 
 export async function renderParticipants(root, state) {
@@ -27,8 +27,8 @@ export async function renderParticipants(root, state) {
   }
 
   let selectedUid = state.selectedUid || 0;
-  const searchInp = el("input", { class: "inp", placeholder: "Поиск по имени, @username, user_id..." });
-  const directUidInp = el("input", { class: "inp tabular", placeholder: "Открыть user_id..." });
+  const searchInp = el("input", { class: "inp", placeholder: "Имя или @username" });
+  const directUidInp = el("input", { class: "inp tabular", placeholder: "ID участника" });
   const openUidBtn = el("button", { class: "btn sm", text: "Открыть" });
   const listHost = el("div", { class: "item-list", style: "max-height:620px; overflow:auto" });
   const detailHost = el("div", { class: "col", style: "gap:14px" });
@@ -41,7 +41,7 @@ export async function renderParticipants(root, state) {
       const people = res.people || [];
       listHost.innerHTML = "";
       if (!people.length) {
-        listHost.appendChild(el("div", { class: "muted", text: "Участников в памяти этого чата пока нет — они появляются автоматически по ходу общения (или введи user_id вручную)." }));
+        listHost.appendChild(el("div", { class: "muted", text: "Участников пока нет. Они появятся по ходу общения." }));
         return;
       }
       if (!selectedUid && people.length) {
@@ -65,7 +65,7 @@ export async function renderParticipants(root, state) {
             el("strong", { text: p.display_name || (p.username ? `@${p.username}` : `user_${p.user_id}`) }),
             el("div", { class: "row", style: "gap:5px" },
               p.stage_label ? el("span", { class: "badge accent", text: p.stage_label }) : null,
-              el("span", { class: "badge mono", text: `${p.fact_count || 0} facts` }),
+              el("span", { class: "badge mono", text: `фактов: ${p.fact_count || 0}` }),
             ),
           ),
           el("div", { class: "muted mono", text: `id:${p.user_id}${p.username ? ` · @${p.username}` : ""} · R:${p.respect} T:${p.trust} F:${p.friction}` }),
@@ -84,7 +84,7 @@ export async function renderParticipants(root, state) {
       detailHost.appendChild(el("div", { class: "card muted", text: "Выбери участника слева." }));
       return;
     }
-    detailHost.appendChild(el("div", { class: "card muted", text: `Загрузка карточки user_id=${uid}...` }));
+    detailHost.appendChild(el("div", { class: "card muted", text: `Загружаю карточку…` }));
     try {
       const data = await apiFetch(`/api/v2/chats/${cid}/people/${uid}`, { abortKey: "ppl_360" });
       renderPersonCard(detailHost, cid, data, () => loadPerson360(uid), () => loadPeopleList(searchInp.value.trim()));
@@ -103,7 +103,7 @@ export async function renderParticipants(root, state) {
   });
   openUidBtn.addEventListener("click", () => {
     const uid = Number(directUidInp.value.trim());
-    if (!uid) return toast("Укажи числовой user_id", "warn");
+    if (!uid) return toast("Нужен числовой ID", "warn");
     selectedUid = uid;
     state.selectedUid = uid;
     loadPerson360(uid);
@@ -139,15 +139,15 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
   const ep = data.epochs || { global: 0, chat: 0 };
 
   // Header + forget_me
-  const forgetChatBtn = el("button", { class: "btn danger sm", text: "Forget в этом чате" });
-  const forgetAllBtn = el("button", { class: "btn danger sm", text: "Forget везде" });
+  const forgetChatBtn = el("button", { class: "btn danger sm", text: "Забыть в этом чате" });
+  const forgetAllBtn = el("button", { class: "btn danger sm", text: "Забыть везде" });
   const receiptBox = el("div", { class: "code-box hidden", style: "margin-top:8px" });
 
   async function doForget(allChats) {
     const label = allChats ? `ВО ВСЕХ ЧАТАХ` : `в чате ${cid}`;
     const ok = await openModalConfirm({
       title: "Стереть память об участнике?",
-      message: `Точно стереть память и поставить erasure fence для user_id=${uid} ${label}? Это также очистит relationship_events.`,
+      message: `Славик забудет этого человека ${label}, включая историю отношений. Вернуть память не получится.`,
       confirmText: "Стереть",
       danger: true,
     });
@@ -157,7 +157,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
         method: "POST",
         body: { all_chats: allChats },
       });
-      toast(`forget_me выполнен (all_chats=${allChats})`, "ok");
+      toast(allChats ? "Забыл во всех чатах" : "Забыл в этом чате", "ok");
       receiptBox.classList.remove("hidden");
       receiptBox.textContent = JSON.stringify(res.receipt || res, null, 2);
       reloadList();
@@ -176,7 +176,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
             el("h2", { class: "card-title", style: "margin:0", text: `${port.display_name || `user_${uid}`} ${port.username ? `(@${port.username})` : ""}` }),
             relStageLbl ? el("span", { class: "badge ok", text: relStageLbl }) : null,
           ),
-          el("div", { class: "muted mono", style: "margin-top:4px", text: `user_id=${uid} · global_epoch=${ep.global} · chat_epoch=${ep.chat} · events=${relEvents.length}` }),
+          el("div", { class: "muted mono", style: "margin-top:4px", text: `ID ${uid} · событий в отношениях: ${relEvents.length}` }),
         ),
         el("div", { class: "row" }, forgetChatBtn, forgetAllBtn),
       ),
@@ -223,7 +223,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
   const { row: rRow, input: rInp } = makeNumRow("Respect", { value: port.respect ?? 0, min: -10, max: 10, step: 1, hint: "-10..10" });
   const { row: tRow, input: tInp } = makeNumRow("Trust", { value: port.trust ?? 0, min: -10, max: 10, step: 1, hint: "-10..10" });
   const { row: fRow, input: fInp } = makeNumRow("Friction", { value: port.friction ?? 0, min: 0, max: 10, step: 1, hint: "0..10" });
-  const savePortBtn = el("button", { class: "btn primary sm", text: "Сохранить портрет (Admin Policy T4)" });
+  const savePortBtn = el("button", { class: "btn primary sm", text: "Сохранить портрет" });
   savePortBtn.addEventListener("click", async () => {
     try {
       await apiFetch(`/api/v2/chats/${cid}/people/${uid}/portrait`, {
@@ -253,8 +253,8 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
         savePortBtn,
       ),
       el("div", { class: "grid-2" },
-        el("div", {}, el("label", { class: "lbl", text: "Display Name" }), dnInp),
-        el("div", {}, el("label", { class: "lbl", text: "Username (без @)" }), unInp),
+        el("div", {}, el("label", { class: "lbl", text: "Имя" }), dnInp),
+        el("div", {}, el("label", { class: "lbl", text: "Username без @" }), unInp),
       ),
       el("div", {}, el("label", { class: "lbl", text: "Портрет участника" }), ptTa),
       el("div", { class: "grid-2" },
@@ -295,7 +295,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
 
   const relList = el("div", { class: "item-list" });
   if (!relEvents.length) {
-    relList.appendChild(el("div", { class: "muted", text: "Общих вех отношений (relationship_events) пока нет — они записываются автоматически или вручную выше." }));
+    relList.appendChild(el("div", { class: "muted", text: "Важных событий пока нет. Славик записывает их сам, можно добавить и вручную." }));
   } else {
     for (const ev of relEvents) {
       const kCls = ev.kind === "conflict" ? "danger" : ev.kind === "help" || ev.kind === "milestone" ? "ok" : "accent";
@@ -311,7 +311,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
               "div",
               { class: "row" },
               el("span", { class: `badge ${kCls}`, text: REL_KIND_LABELS[ev.kind] || ev.kind || "moment" }),
-              el("span", { class: "badge mono tabular", text: `salience:${ev.salience ?? 6}` }),
+              el("span", { class: "badge mono tabular", text: `важность ${ev.salience ?? 6}` }),
               el("span", { class: "muted mono", style: "font-size:11.5px", text: `${evDate}${ev.msg_id ? ` · #msg:${ev.msg_id}` : ""}` }),
             ),
             el("div", { text: ev.summary || "" }),
@@ -359,8 +359,8 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
 
   // Add Fact + Facts List
   const fStmt = el("input", { class: "inp", placeholder: "Новый факт об участнике..." });
-  const fSlot = el("input", { class: "inp", placeholder: "slot_key (напр. city, job, pet — опционально)" });
-  const fCues = el("input", { class: "inp", placeholder: "cues через запятую..." });
+  const fSlot = el("input", { class: "inp", placeholder: "О чём: city, job, pet (не обязательно)" });
+  const fCues = el("input", { class: "inp", placeholder: "По каким словам вспоминать" });
   const fTier = el("select", { class: "sel" },
     ...Object.entries(TIER_LABELS).map(([k, lbl]) => {
       const o = el("option", { value: k, text: lbl });
@@ -368,7 +368,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       return o;
     }),
   );
-  const { row: fPinRow, input: fPin } = makeSwitchRow("Pin", false, { compact: true });
+  const { row: fPinRow, input: fPin } = makeSwitchRow("Закрепить", false, { compact: true });
   const { row: fLocalRow, input: fLocal } = makeSwitchRow("Только локально", false, { compact: true });
   const addFactBtn = el("button", { class: "btn primary sm", text: "Добавить факт" });
   addFactBtn.addEventListener("click", async () => {
@@ -412,7 +412,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
           reloadSelf();
         } catch (e) {
           if (e.status === 409) {
-            toast("409 Conflict (stale_ref): запись изменилась — обновляю карточку", "warn");
+            toast("Запись уже изменилась, обновляю карточку", "warn");
             reloadSelf();
           } else {
             toast(e.message, "danger");
@@ -421,16 +421,16 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       }
       const pinBtn = el("button", {
         class: "btn sm",
-        text: f.pinned ? "Unpin" : "Pin",
+        text: f.pinned ? "Открепить" : "Закрепить",
         onclick: () => mutate(f.pinned ? "unpin" : "pin"),
       });
       const supBtn = el("button", {
         class: "btn sm",
-        text: "Supersede",
+        text: "Исправить",
         onclick: async () => {
           const next = await openModalPrompt({
             title: `Обновить факт #${f.id}`,
-            label: "Новая формулировка факта (создаст новую версию с проверкой expected_version):",
+            label: "Как правильно? Прежняя версия останется в истории.",
             value: f.statement || "",
             confirmText: "Сохранить версию",
             multiline: true,
@@ -442,7 +442,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       });
       const arcBtn = el("button", {
         class: "btn danger sm",
-        text: "Archive",
+        text: "В архив",
         onclick: () => mutate("archive", { reason: "panel_archive" }),
       });
 
@@ -451,10 +451,10 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
           el("div", { class: "row", style: "justify-content:space-between" },
             el("div", { class: "row" },
               el("span", { class: `badge ${statusCls}`, text: f.status }),
-              el("span", { class: "badge accent mono", text: `v${f.version_num || 1} · ${TIER_LABELS[f.authority_tier] || `T${f.authority_tier}`}` }),
-              f.slot_key ? el("span", { class: "badge mono", text: `slot:${f.slot_key}` }) : null,
-              f.share_scope === "local" ? el("span", { class: "badge danger", text: "LOCAL ONLY" }) : null,
-              f.pinned ? el("span", { class: "badge warn", text: "PINNED" }) : null,
+              el("span", { class: "badge accent mono", text: `версия ${f.version_num || 1} · ${TIER_LABELS[f.authority_tier] || `T${f.authority_tier}`}` }),
+              f.slot_key ? el("span", { class: "badge mono", text: `${f.slot_key}` }) : null,
+              f.share_scope === "local" ? el("span", { class: "badge danger", text: "только здесь" }) : null,
+              f.pinned ? el("span", { class: "badge warn", text: "закреплён" }) : null,
             ),
             el("div", { class: "row" }, pinBtn, supBtn, arcBtn),
           ),
@@ -490,7 +490,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
             el("div", { class: "item-row" },
               el("div", { class: "row" },
                 el("strong", { text: s.title || `#${s.id}` }),
-                el("span", { class: "badge accent", text: `${s.stage} · heat=${Number(s.heat || 0).toFixed(2)}` }),
+                el("span", { class: "badge accent", text: `${s.stage} · живость ${Math.round(Number(s.heat || 0) * 100)}%` }),
               ),
               el("div", { class: "muted", text: s.statement || "" }),
             ),

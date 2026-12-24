@@ -1,5 +1,5 @@
 /** Screen 6: Full-Stack Telemetry, Cost & Trend Charts, Slavik Exam Suite & Antigravity AI Reviewer (v8.8). */
-import { apiFetch, el, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=109";
+import { apiFetch, el, makeSwitchRow, toast, wrapResponsiveTable } from "../api.js?v=355";
 import {
   SUB_TREND_META,
   buildEvolutionPillarsStrip,
@@ -20,11 +20,11 @@ import {
   statusLabel,
   toneClass,
   toneColor,
-} from "./telemetry_charts.js?v=109";
-import { renderExamsTab } from "./telemetry_exams.js?v=109";
-import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=109";
+} from "./telemetry_charts.js?v=355";
+import { renderExamsTab } from "./telemetry_exams.js?v=355";
+import { renderReviewerBanner, renderReviewerTab } from "./telemetry_reviewer.js?v=355";
 
-import { inspector } from "./scene.js?v=28";
+import { inspector } from "./scene.js?v=355";
 const HOURS_OPTIONS = [
   { h: 6, label: "6ч" },
   { h: 24, label: "24ч" },
@@ -40,7 +40,7 @@ const RAW_TABS = [
   { key: "decisions", label: "Decision-1" },
   { key: "tools", label: "Инструменты" },
   { key: "feedback", label: "Реакции и Отклик" },
-  { key: "events", label: "Сырые JSONL" },
+  { key: "events", label: "Сырой журнал" },
 ];
 
 const EVENT_FILTERS = [
@@ -150,9 +150,9 @@ export async function renderTelemetry(root, state) {
   let latestSnaps = null;
 
   const snapBtn = el("button", { type: "button", class: "btn sm", text: "Снять снапшот" });
-  const exportBtn = el("button", { type: "button", class: "btn sm", text: "Экспорт JSON" });
+  const exportBtn = el("button", { type: "button", class: "btn sm", text: "Скачать JSON" });
   exportBtn.addEventListener("click", () => {
-    if (latestBenchmark) copyJson({ benchmark: latestBenchmark, usage: latestUsage }, "Бенчмарк+Расход JSON");
+    if (latestBenchmark) copyJson({ benchmark: latestBenchmark, usage: latestUsage }, "Качество и расход");
   });
 
   const ctrlBar = el(
@@ -250,7 +250,7 @@ function renderTrendHeroSection(host, snapData) {
       const deltaNum = Number(evo.delta_from_start || 0);
       const deltaStr = `${deltaNum >= 0 ? "+" : ""}${deltaNum.toFixed(1)} от ${evo.first_version || "v2.1"}`;
       const adj = Array.isArray(cur.live_adjustments) && cur.live_adjustments.length
-        ? ` · live-поправка: ${cur.live_adjustments.join(", ")}`
+        ? ` · поправка по живым данным: ${cur.live_adjustments.join(", ")}`
         : "";
 
       const topRow = el(
@@ -287,7 +287,7 @@ function renderTrendHeroSection(host, snapData) {
         type: "button",
         class: "btn sm",
         text: uiState.trendAutoScale ? "Масштаб: авто" : "Масштаб: 0–100",
-        title: "Переключить авто-масштаб оси Y (чтобы график не лип к потолку)",
+        title: "Переключить масштаб подобран (чтобы график не лип к потолку)",
       });
       const chartHolder = el("div");
       scaleBtn.addEventListener("click", () => {
@@ -298,7 +298,7 @@ function renderTrendHeroSection(host, snapData) {
 
       const legBar = el("div", { class: "chart-legend" });
       legBar.appendChild(
-        el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--mem-accent)" }), el("strong", { text: "Live Slavik Index" })),
+        el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--mem-accent)" }), el("strong", { text: "Индекс вживую" })),
       );
       legBar.appendChild(
         el("span", { class: "chart-legend-item" }, el("span", { class: "chart-dot", style: "background:var(--series-4); transform:rotate(45deg)" }), el("span", { text: "Оценки Antigravity" })),
@@ -324,8 +324,8 @@ function renderTrendHeroSection(host, snapData) {
         { class: "card-head" },
         el(
           "div", {},
-          el("h2", { class: "card-title", style: "margin:0", text: "Живые замеры Slavik Index" }),
-          el("div", { class: "muted", style: "font-size:12px; margin-top:2px", text: `снапшотов с трафиком: ${snapData?.count ?? 0} · оценок Antigravity: ${(snapData?.ai_reviews_points || []).length} · авто-масштаб оси Y` }),
+          el("h2", { class: "card-title", style: "margin:0", text: "Живые замеры индекса" }),
+          el("div", { class: "muted", style: "font-size:12px; margin-top:2px", text: `снапшотов с трафиком: ${snapData?.count ?? 0} · оценок Antigravity: ${(snapData?.ai_reviews_points || []).length} · масштаб подобран` }),
         ),
         el("div", { class: "row" }, scaleBtn, modeSeg),
       );
@@ -352,7 +352,7 @@ function renderBenchmarkSection(host, b, usage) {
   const autoGauge = el(
     "div",
     { class: "bench-gauge-wrap" },
-    buildRadialGauge(b.overall_index, `GRADE ${b.grade || "—"}`, b.status),
+    buildRadialGauge(b.overall_index, `Оценка ${b.grade || "—"}`, b.status),
     el(
       "div",
       { class: "col", style: "gap:4px; align-items:center" },
@@ -361,7 +361,7 @@ function renderBenchmarkSection(host, b, usage) {
         class: "muted tabular",
         style: "font-size:11.5px",
         text: b.runtime_index != null && b.examiner_score != null
-          ? `Runtime: ${b.runtime_index} · ${b.active_subsystems || 0}/6`
+          ? `В работе: ${b.runtime_index} · подсистем ${b.active_subsystems || 0} из 6`
           : `${b.active_subsystems || 0}/6 · ${confLabel(b.confidence)}`,
       }),
     ),
@@ -406,13 +406,13 @@ function renderBenchmarkSection(host, b, usage) {
       "div", { class: "kpi" },
       el("div", { class: "k", text: "KV-кэш / Фазы" }),
       el("div", { class: "v", text: `${coreM.cache_hit_pct ?? 0}%` }),
-      el("div", { class: "muted tabular", style: "font-size:12px", text: `rec ${eff.avg_recall_ms ?? 0} · llm ${eff.avg_llm_ms ?? 0} · tool ${eff.avg_tools_ms ?? 0}ms` }),
+      el("div", { class: "muted tabular", style: "font-size:12px", text: `память ${eff.avg_recall_ms ?? 0} · модель ${eff.avg_llm_ms ?? 0} · инструменты ${eff.avg_tools_ms ?? 0} мс` }),
     ),
     el(
       "div", { class: "kpi" },
       el("div", { class: "k", text: "Decision-1" }),
       el("div", { class: "v", text: `${decM.replies ?? 0} / ${decM.evaluated ?? 0}` }),
-      el("div", { class: "muted tabular", style: "font-size:12px", text: `skip: ${decM.skips ?? 0} · [SILENT]: ${decM.silent_opt_outs ?? 0}` }),
+      el("div", { class: "muted tabular", style: "font-size:12px", text: `пропустил ${decM.skips ?? 0} · передумал ${decM.silent_opt_outs ?? 0}` }),
     ),
     el(
       "div", { class: "kpi" },
@@ -422,7 +422,7 @@ function renderBenchmarkSection(host, b, usage) {
     ),
     el(
       "div", { class: "kpi" },
-      el("div", { class: "k", text: "Версия и JSONL" }),
+      el("div", { class: "k", text: "Версия и журнал" }),
       el("div", { class: "v mono", style: "font-size:18px", text: b.bot_version || "v8.8" }),
       el("div", { class: "muted tabular", style: "font-size:12px", text: `${fmtBytes(b.storage?.total_bytes || 0)} · узлов: ${b.corpus?.active_memory_items ?? 0}` }),
     ),
@@ -435,7 +435,7 @@ function renderBenchmarkSection(host, b, usage) {
       "div",
       { class: "card-head" },
       el("h2", { class: "card-title", style: "margin:0", text: "Общий индекс работы Славика" }),
-      el("span", { class: "muted tabular", text: `окно: ${b.hours}ч · скоуп: ${b.chat_id ? `чат ${b.chat_id}` : "все чаты"}` }),
+      el("span", { class: "muted tabular", text: `окно: ${b.hours}ч · охват: ${b.chat_id ? `чат ${b.chat_id}` : "все чаты"}` }),
     ),
     el("div", { class: "bench-hero", style: "margin-top:12px" }, autoGauge, aiGauge, kpiGrid),
   );
@@ -444,7 +444,7 @@ function renderBenchmarkSection(host, b, usage) {
     el(
       "div",
       { style: "margin-top:16px" },
-      el("span", { class: "lbl", style: "margin:0 0 6px; display:block", text: "Активность по интервалам (синий — чистые ходы, жёлтый — есть аномалии, красный — ошибки, серый — skip Decision-1)" }),
+      el("span", { class: "lbl", style: "margin:0 0 6px; display:block", text: "Активность по интервалам (синий — чистые ходы, жёлтый — есть аномалии, красный — ошибки, серый — промолчал)" }),
       buildTimelineChart(b.timeline),
     ),
   );
@@ -509,8 +509,8 @@ function renderBenchmarkSection(host, b, usage) {
   slaCard.appendChild(
     el(
       "div", { class: "row", style: "justify-content:space-between" },
-      el("strong", { text: "SLA скорости по типам ходов (p50 / p90 / p95)" }),
-      el("span", { class: "badge ok tabular", text: `Batching ${batchPct}` }),
+      el("strong", { text: "Скорость ответов (p50 / p90 / p95)" }),
+      el("span", { class: "badge ok tabular", text: `Пачками ${batchPct}` }),
     ),
   );
   const wf = b.waterfall_avg_ms || {};
@@ -518,7 +518,7 @@ function renderBenchmarkSection(host, b, usage) {
     el("div", {
       class: "muted tabular",
       style: "font-size:12px",
-      text: `Средний Waterfall: PreDB ${wf.pre_turn_db_ms || 0}ms · Recall ${wf.recall_ms || 0}ms · Coach ${wf.style_coach_ms || 0}ms · LLM ${wf.llm_ms || 0}ms · Tools ${wf.tools_ms || 0}ms · SandboxBoot ${wf.sandbox_boot_ms || 0}ms · Sender ${wf.sender_pacing_ms || 0}ms`,
+      text: `Средний ход, мс: база ${wf.pre_turn_db_ms || 0} · память ${wf.recall_ms || 0} · коуч ${wf.style_coach_ms || 0} · модель ${wf.llm_ms || 0} · инструменты ${wf.tools_ms || 0} · запуск песочницы ${wf.sandbox_boot_ms || 0}ms · Sender ${wf.sender_pacing_ms || 0}ms`,
     }),
   );
   for (const tier of b.sla_tiers || []) {
@@ -535,11 +535,11 @@ function renderBenchmarkSection(host, b, usage) {
 
   // Card 2: KV-Cache Hit Rate by Model + Live SandboxWarmPool / Disk Health
   const cacheCard = el("div", { class: "card col", style: "gap:8px" });
-  const healthBadge = el("span", { class: "badge mono", text: "WarmPool: загрузка…" });
+  const healthBadge = el("span", { class: "badge mono", text: "Песочницы: загрузка…" });
   cacheCard.appendChild(
     el(
       "div", { class: "row", style: "justify-content:space-between" },
-      el("strong", { text: "KV-Cache по моделям & Среда" }),
+      el("strong", { text: "Кэш по моделям и сервер" }),
       healthBadge,
     ),
   );
@@ -550,7 +550,7 @@ function renderBenchmarkSection(host, b, usage) {
         el(
           "div", { class: "row", style: "justify-content:space-between; font-size:12.5px" },
           el("span", { class: "mono", text: `${cm.model} (${cm.turns})` }),
-          el("span", { class: "tabular muted", text: `cache ${cm.cache_hit_pct}% · LLM ${cm.avg_llm_ms}ms · ${cm.cost_rub}₽` }),
+          el("span", { class: "tabular muted", text: `кэш ${cm.cache_hit_pct}% · ${cm.avg_llm_ms} мс · ${cm.cost_rub}₽` }),
         ),
       );
     }
@@ -560,7 +560,7 @@ function renderBenchmarkSection(host, b, usage) {
   const vibeList = b.chat_vibe || [];
   if (vibeList.length) {
     const vSum = vibeList.slice(0, 3).map((v) => `${v.chat_id}: ${v.vibe_score}% (+${v.pos}/💬${v.replies}/-${v.neg})`).join(" · ");
-    cacheCard.appendChild(el("div", { class: "muted tabular", style: "font-size:11.5px; margin-top:4px", text: `Chat Vibe: ${vSum}` }));
+    cacheCard.appendChild(el("div", { class: "muted tabular", style: "font-size:11.5px; margin-top:4px", text: `Настроение чатов: ${vSum}` }));
   }
   const runtimeHealthBox = el("div", { class: "col", style: "gap:5px; margin-top:4px" });
   cacheCard.appendChild(runtimeHealthBox);
@@ -571,7 +571,7 @@ function renderBenchmarkSection(host, b, usage) {
       const sq = rh.sqlite || {};
       const rt = rh.runtime || {};
       const ta = rh.toster_archive || {};
-      healthBadge.textContent = `WarmPool ${sb.warm_ready ?? 0}/${sb.warm_target ?? 0} (boot ${sb.avg_boot_ms ?? 0}ms) · Disk ${dk.free_gb ?? "?"}GB (${dk.used_pct ?? "?"}%)`;
+      healthBadge.textContent = `Песочниц готово ${sb.warm_ready ?? 0} из ${sb.warm_target ?? 0} (запуск ${sb.avg_boot_ms ?? 0} мс) · на диске свободно ${dk.free_gb ?? "?"} ГБ`;
       healthBadge.className = `badge ${Number(dk.used_pct || 0) >= 88 || sq.write_lock_locked ? "warn" : "ok"} mono`;
       const taTxt = !ta.configured
         ? "не настроен"
@@ -584,11 +584,11 @@ function renderBenchmarkSection(host, b, usage) {
           { class: "row", style: "gap:6px; flex-wrap:wrap" },
           el("span", {
             class: `badge ${Number(sq.wal_mb || 0) >= 64 || sq.write_lock_locked ? "warn" : "ok"} mono tabular`,
-            text: `SQLite ${sq.db_mb ?? 0}MB · WAL ${sq.wal_mb ?? 0}MB · ro:${sq.ro_conn_active ? "ON" : "off"}${sq.write_lock_locked ? " · LOCKED" : ""}`,
+            text: `База ${sq.db_mb ?? 0} МБ · журнал ${sq.wal_mb ?? 0} МБ${sq.write_lock_locked ? " · идёт запись" : ""}`,
           }),
           el("span", {
             class: "badge mono tabular",
-            text: `Runtime: turns:${rt.active_turns_count ?? 0} · bg:${rt.bg_tasks_count ?? 0} · games:${rt.active_games_count ?? 0} (timers:${rt.active_night_timers ?? 0})`,
+            text: `Сейчас: ответов ${rt.active_turns_count ?? 0} · фоновых задач ${rt.bg_tasks_count ?? 0} · игр ${rt.active_games_count ?? 0}`,
           }),
           el("span", {
             class: `badge ${ta.available ? "ok" : ta.configured ? "warn" : ""} mono`,
@@ -597,7 +597,7 @@ function renderBenchmarkSection(host, b, usage) {
         ),
       );
     })
-    .catch(() => { healthBadge.textContent = "WarmPool: n/a"; });
+    .catch(() => { healthBadge.textContent = "Песочницы: нет данных"; });
   v96Grid.appendChild(cacheCard);
   host.appendChild(v96Grid);
 }
@@ -662,7 +662,7 @@ function renderChartsSection(host, usage, reloadFn) {
         "div",
         { class: "dossier-box col", style: "gap:8px" },
         el("div", { class: "row", style: "justify-content:space-between" }, el("div", { class: "row" }, el("span", { class: "lbl", style: "margin:0", text: "Курс USD → RUB:" }), rateIn), saveP),
-        el("div", { class: "muted", style: "font-size:12px", text: "Цены в USD за 1M токенов (in, cached_in, out) и per_image для арт-моделей:" }),
+        el("div", { class: "muted", style: "font-size:12px", text: "Цены в USD за 1 млн токенов (in, cached_in, out) и за картинку (per_image):" }),
         ta,
       ),
     );
@@ -675,7 +675,7 @@ function renderChartsSection(host, usage, reloadFn) {
       el(
         "div", {},
         el("h2", { class: "card-title", style: "margin:0", text: "Расход токенов, запросов и стоимости по моделям" }),
-        el("div", { class: "muted", style: "font-size:12px; margin-top:2px", text: `источник: ${usage?.source || "—"} · кэш-экономия: ${uSum.cache_hit_pct ?? 0}% · reasoning: ${fmtNum(uSum.reasoning_tokens ?? 0)} ток.` }),
+        el("div", { class: "muted", style: "font-size:12px; margin-top:2px", text: `источник: ${usage?.source || "—"} · кэш-экономия: ${uSum.cache_hit_pct ?? 0}% · рассуждения: ${fmtNum(uSum.reasoning_tokens ?? 0)} ток.` }),
       ),
       el(
         "div",
@@ -694,10 +694,10 @@ function renderChartsSection(host, usage, reloadFn) {
       { class: "kpi-strip-6" },
       el("div", { class: "kpi" }, el("div", { class: "k", text: "Всего запросов" }), el("div", { class: "v", text: fmtNum(uSum.total_requests ?? 0) }), el("div", { class: "muted tabular", style: "font-size:11.5px", text: `ошибок: ${uSum.total_errors ?? 0}` })),
       el("div", { class: "kpi" }, el("div", { class: "k", text: "Общий расход" }), el("div", { class: "v", style: "color:var(--mem-ok)", text: `${uSum.total_cost_rub ?? 0} ₽` }), el("div", { class: "muted tabular", style: "font-size:11.5px", text: `$${uSum.total_cost_usd ?? 0}` })),
-      el("div", { class: "kpi" }, el("div", { class: "k", text: "Всего токенов" }), el("div", { class: "v", text: fmtNum(uSum.total_tokens ?? 0) }), el("div", { class: "muted tabular", style: "font-size:11.5px", text: `in ${fmtNum(uSum.input_tokens ?? 0)} / out ${fmtNum(uSum.output_tokens ?? 0)}` })),
-      el("div", { class: "kpi" }, el("div", { class: "k", text: "Запросов / мин" }), el("div", { class: "v", text: String(uSum.rpm ?? 0) }), el("div", { class: "muted", style: "font-size:11.5px", text: "RPM за окно" })),
-      el("div", { class: "kpi" }, el("div", { class: "k", text: "Токенов / мин" }), el("div", { class: "v", text: fmtNum(uSum.tpm ?? 0) }), el("div", { class: "muted", style: "font-size:11.5px", text: "TPM за окно" })),
-      el("div", { class: "kpi" }, el("div", { class: "k", text: "Ср. main-запрос" }), el("div", { class: "v", text: `${uSum.avg_rub_per_main_call ?? 0} ₽` }), el("div", { class: "muted tabular", style: "font-size:11.5px", text: `артов: ${uSum.images_count ?? 0}` })),
+      el("div", { class: "kpi" }, el("div", { class: "k", text: "Всего токенов" }), el("div", { class: "v", text: fmtNum(uSum.total_tokens ?? 0) }), el("div", { class: "muted tabular", style: "font-size:11.5px", text: `вход ${fmtNum(uSum.input_tokens ?? 0)} / выход ${fmtNum(uSum.output_tokens ?? 0)}` })),
+      el("div", { class: "kpi" }, el("div", { class: "k", text: "Запросов / мин" }), el("div", { class: "v", text: String(uSum.rpm ?? 0) }), el("div", { class: "muted", style: "font-size:11.5px", text: "Запросов в минуту" })),
+      el("div", { class: "kpi" }, el("div", { class: "k", text: "Токенов / мин" }), el("div", { class: "v", text: fmtNum(uSum.tpm ?? 0) }), el("div", { class: "muted", style: "font-size:11.5px", text: "Токенов в минуту" })),
+      el("div", { class: "kpi" }, el("div", { class: "k", text: "Средний запрос" }), el("div", { class: "v", text: `${uSum.avg_rub_per_main_call ?? 0} ₽` }), el("div", { class: "muted tabular", style: "font-size:11.5px", text: `артов: ${uSum.images_count ?? 0}` })),
     ),
   );
 
@@ -711,7 +711,7 @@ function renderChartsSection(host, usage, reloadFn) {
     const tbl = el(
       "table",
       { class: "tbl" },
-      el("thead", {}, el("tr", {}, el("th", { text: "Модель" }), el("th", { text: "Запр." }), el("th", { text: "Вход (кэш%)" }), el("th", { text: "Выход / Reas" }), el("th", { text: "Ср. ms" }), el("th", { text: "Расход ₽" }), el("th", { text: "₽ / запр." }))),
+      el("thead", {}, el("tr", {}, el("th", { text: "Модель" }), el("th", { text: "Запр." }), el("th", { text: "Вход (кэш%)" }), el("th", { text: "Выход / рассуждения" }), el("th", { text: "Ср. ms" }), el("th", { text: "Расход ₽" }), el("th", { text: "₽ / запр." }))),
       el(
         "tbody",
         {},
@@ -719,7 +719,7 @@ function renderChartsSection(host, usage, reloadFn) {
           el(
             "tr", {},
             el("td", { class: "mono", style: "font-weight:600", text: m.name }),
-            el("td", { class: "tabular", text: `${m.requests}` + (m.errors ? ` (${m.errors} err)` : "") }),
+            el("td", { class: "tabular", text: `${m.requests}` + (m.errors ? ` (ошибок: ${m.errors})` : "") }),
             el("td", { class: "tabular", text: `${fmtNum(m.input_tokens)} (${m.cache_pct}%)` }),
             el("td", { class: "tabular", text: `${fmtNum(m.output_tokens)}` + (m.reasoning_tokens ? ` / ${fmtNum(m.reasoning_tokens)}` : "") }),
             el("td", { class: "tabular", text: `${m.avg_ms} ms` }),
@@ -796,9 +796,9 @@ async function renderTurnsTab(container, chatId) {
     "select",
     { class: "sel", style: "width:auto; min-width:190px" },
     el("option", { value: "", text: "Все триггеры" }),
-    el("option", { value: "direct", text: "direct (упоминания/ЛС)" }),
-    el("option", { value: "context_ai", text: "context_ai (Decision-1)" }),
-    el("option", { value: "spontaneous", text: "spontaneous (случайные)" }),
+    el("option", { value: "direct", text: "Позвали или написали лично" }),
+    el("option", { value: "context_ai", text: "Решил влезть сам" }),
+    el("option", { value: "spontaneous", text: "Случайные (раньше)" }),
   );
   filterSel.value = uiState.triggerFilter;
 
@@ -885,17 +885,17 @@ async function renderTurnsTab(container, chatId) {
       el(
         "td", { style: "max-width:300px" },
         el("div", { style: "font-size:13px; font-weight:500", text: (t.trigger_text || `#${t.trigger_msg_id}`).slice(0, 88) }),
-        el("div", { class: "muted", style: "font-size:12px", text: (t.final_text || (t.error ? `ERR: ${t.error}` : "—")).slice(0, 100) }),
+        el("div", { class: "muted", style: "font-size:12px", text: (t.final_text || (t.error ? `Ошибка: ${t.error}` : "—")).slice(0, 100) }),
       ),
       el(
         "td", { class: "tabular" },
-        el("div", { style: "font-size:12px", text: `r:${rounds || "?"} · tools:${tcalls}` + (dups ? ` (dup:${dups})` : "") + ` · mem:${admN}` }),
+        el("div", { style: "font-size:12px", text: `шагов ${rounds || "?"} · инструментов ${tcalls}` + (dups ? ` (повторов ${dups})` : "") + ` · фактов ${admN}` }),
         steps.length ? el("div", { class: "muted mono", style: "font-size:11px", text: steps.map((s) => s.tool).slice(0, 3).join(", ") }) : null,
       ),
       el(
         "td", { class: "tabular", style: "white-space:nowrap" },
         el("div", { style: "font-size:12.5px", text: `${fmtNum(pt + ct)} (кэш ${cpct})` }),
-        el("div", { class: "muted", style: "font-size:11.5px", text: `in ${fmtNum(pt)} / out ${fmtNum(ct)}` + (t.cost_rub ? ` · ${t.cost_rub}₽` : "") }),
+        el("div", { class: "muted", style: "font-size:11.5px", text: `вход ${fmtNum(pt)} / выход ${fmtNum(ct)}` + (t.cost_rub ? ` · ${t.cost_rub}₽` : "") }),
       ),
       el(
         "td", { class: "tabular", style: "white-space:nowrap" },
@@ -925,7 +925,7 @@ async function renderTurnsTab(container, chatId) {
         filterSel,
         anomRow,
       ),
-      el("span", { class: "muted", text: `Ходов: ${turns.length}. Клик открывает досье (аргументы тулов, факты памяти, фазы, токены, JSONL)` }),
+      el("span", { class: "muted", text: `Ходов: ${turns.length}. Нажми, чтобы увидеть ход целиком` }),
     ),
     turns.length ? wrapResponsiveTable(tbl, "Ходы и досье") : el("div", { class: "muted", text: "Ходов по этому фильтру пока нет." }),
     dossierHost,
@@ -947,14 +947,14 @@ async function loadTurnDossier(host, turnRef) {
   }
 
   const tr = dos.trace || {};
-  const copyBtn = el("button", { type: "button", class: "btn sm", text: "Копировать досье JSON" });
+  const copyBtn = el("button", { type: "button", class: "btn sm", text: "Копировать JSON" });
   copyBtn.addEventListener("click", () => copyJson(dos, `Досье ${dos.turn_id}`));
   const promoteBtn = el("button", { type: "button", class: "btn sm", text: "В кейс бенчмарка" });
   promoteBtn.addEventListener("click", async () => {
     try {
       const res = await apiFetch(`/api/v2/telemetry/traces/${encodeURIComponent(dos.turn_id)}/promote-case`, { method: "POST" });
       await copyJson(res.case_draft || res, `Черновик кейса ${dos.turn_id}`);
-      toast("Черновик кейса скопирован в буфер (готов для benchmarks/cases/)", "ok");
+      toast("Черновик проверки скопирован", "ok");
     } catch (e) {
       toast(`Ошибка экспорта кейса: ${e.message}`, "danger");
     }
@@ -969,12 +969,12 @@ async function loadTurnDossier(host, turnRef) {
       { class: "row", style: "justify-content:space-between" },
       el(
         "div", { class: "row" },
-        el("strong", { class: "mono", text: `Turn ${dos.turn_id}` }),
+        el("strong", { class: "mono", text: `Ход ${dos.turn_id}` }),
         el("span", { class: "badge accent", text: tr.trigger_kind || "direct" }),
         el("span", { class: "badge", text: tr.model || "—" }),
         tr.bot_version ? el("span", { class: "badge mono", text: tr.bot_version }) : null,
-        (tr.phases && tr.phases.effort) ? el("span", { class: "badge mono", text: `effort:${tr.phases.effort}` }) : null,
-        tr.anomaly_score ? el("span", { class: `badge ${tr.anomaly_score >= 40 ? "danger" : "warn"}`, text: `anomaly ${tr.anomaly_score}/100` }) : el("span", { class: "badge ok", text: "clean" }),
+        (tr.phases && tr.phases.effort) ? el("span", { class: "badge mono", text: `глубина: ${tr.phases.effort}` }) : null,
+        tr.anomaly_score ? el("span", { class: `badge ${tr.anomaly_score >= 40 ? "danger" : "warn"}`, text: `странность ${tr.anomaly_score}/100` }) : el("span", { class: "badge ok", text: "без проблем" }),
         tr.decision_score != null ? el("span", { class: "badge ok", text: `Decision-1: ${Number(tr.decision_score).toFixed(3)}` }) : null,
       ),
       el("div", { class: "row", style: "gap:6px" }, promoteBtn, copyBtn),
@@ -1006,11 +1006,11 @@ async function loadTurnDossier(host, turnRef) {
       "div", { class: "col", style: "gap:6px" },
       el(
         "div", { class: "row", style: "justify-content:space-between; font-size:12.5px" },
-        el("span", { class: "tabular", text: `Токены: in ${fmtNum(tr.prompt_tokens)} (cache ${fmtNum(tr.cached_tokens)}) · out ${fmtNum(tr.completion_tokens)} · reas ${fmtNum(tr.reasoning_tokens)} · ${tr.cost_rub || 0} ₽` }),
+        el("span", { class: "tabular", text: `Токены: вход ${fmtNum(tr.prompt_tokens)} (из кэша ${fmtNum(tr.cached_tokens)}) · выход ${fmtNum(tr.completion_tokens)} · рассуждения ${fmtNum(tr.reasoning_tokens)} · ${tr.cost_rub || 0} ₽` }),
         el("span", { class: "tabular muted", text: `Раундов: ${tr.llm_rounds || 0} · Тулов: ${tr.tool_calls_count || 0} (ошибок ${tr.tool_errors_count || 0}, дублей ${tr.duplicate_tool_calls || 0}) · Всего: ${tr.total_ms || 0}ms` }),
       ),
       el(
-        "div", { class: "phase-bar", title: `PreDB ${msPre}ms · Recall ${msRec}ms · StyleCoach ${msCoach}ms · LLM ${msLlm}ms · Boot ${msBoot}ms · Tools ${msTools}ms · Sender ${msSend}ms · Прочее ${pOther}%` },
+        "div", { class: "phase-bar", title: `база ${msPre} мс · память ${msRec} мс · коуч ${msCoach} мс · модель ${msLlm} мс · песочница ${msBoot} мс · инструменты ${msTools} мс · отправка ${msSend} мс · Прочее ${pOther}%` },
         el("span", { style: `width:${pPre}%; background:var(--series-5)` }),
         el("span", { style: `width:${pRec}%; background:var(--series-8)` }),
         el("span", { style: `width:${pCoach}%; background:var(--series-1)` }),
@@ -1029,7 +1029,7 @@ async function loadTurnDossier(host, turnRef) {
       el(
         "div", { class: "grid-2" },
         el("div", {}, el("div", { class: "lbl", text: `Входящий триггер (#${tr.trigger_msg_id || 0})` }), el("div", { class: "code-box", style: "max-height:140px", text: tr.trigger_text || "—" })),
-        el("div", {}, el("div", { class: "lbl", text: `Финальный ответ (sent: ${(tr.sent_msg_ids || []).join(", ") || "—"})` }), el("div", { class: "code-box", style: "max-height:140px", text: tr.final_text || (tr.error ? `ERR: ${tr.error}` : tr.suppressed_reason || "—") })),
+        el("div", {}, el("div", { class: "lbl", text: `Ответ (сообщения: ${(tr.sent_msg_ids || []).join(", ") || "—"})` }), el("div", { class: "code-box", style: "max-height:140px", text: tr.final_text || (tr.error ? `Ошибка: ${tr.error}` : tr.suppressed_reason || "—") })),
       ),
     );
   }
@@ -1042,12 +1042,12 @@ async function loadTurnDossier(host, turnRef) {
     box.appendChild(
       el(
         "div", { class: "col", style: "gap:6px" },
-        el("div", { class: "lbl", style: "margin:0", text: `Память System 1 (${rec.elapsed_ms ?? 0}ms · admitted: ${admPrev.length} · отсеяно near-miss: ${rec.rejected_count ?? rejSamp.length} · graph: ${(rec.graph_pointer_ids || []).length})` }),
+        el("div", { class: "lbl", style: "margin:0", text: `Память (${rec.elapsed_ms ?? 0} мс · взято: ${admPrev.length} · отсеяно: ${rec.rejected_count ?? rejSamp.length} · по связям: ${(rec.graph_pointer_ids || []).length})` }),
         admPrev.length
           ? el("div", { class: "code-box", style: "max-height:150px", text: admPrev.map((x) => `[#${x.id} ${x.family}/${x.tier || "?"}${x.score ? ` sc=${x.score}` : ""}] ${x.stmt}`).join("\n") })
           : null,
         rejSamp.length
-          ? el("details", { class: "list-item" }, el("summary", { style: "cursor:pointer; font-size:12.5px", text: `Показать отсеянные кандидаты near-miss (${rejSamp.length})` }), el("pre", { class: "code-box", style: "margin-top:6px; max-height:150px", text: JSON.stringify(rejSamp, null, 2) }))
+          ? el("details", { class: "list-item" }, el("summary", { style: "cursor:pointer; font-size:12.5px", text: `Показать отсеянное (${rejSamp.length})` }), el("pre", { class: "code-box", style: "margin-top:6px; max-height:150px", text: JSON.stringify(rejSamp, null, 2) }))
           : null,
       ),
     );
@@ -1072,7 +1072,7 @@ async function loadTurnDossier(host, turnRef) {
               el("span", { class: "muted tabular", text: `${st.ms || 0}ms · ${st.out_len || 0}ch` }),
             ),
           ),
-          el("div", { class: "code-box mono", style: "margin-top:6px; max-height:110px; font-size:12px", text: `args: ${st.args || "{}"}\n→ ${st.out || "(пусто)"}` }),
+          el("div", { class: "code-box mono", style: "margin-top:6px; max-height:110px; font-size:12px", text: `Запрос: ${st.args || "{}"}\n→ ${st.out || "(пусто)"}` }),
         ),
       );
     }
@@ -1080,7 +1080,7 @@ async function loadTurnDossier(host, turnRef) {
   }
 
   if (tr.reasoning_preview) {
-    box.appendChild(el("div", {}, el("div", { class: "lbl", text: "Рассуждения модели (reasoning)" }), el("div", { class: "code-box", style: "max-height:170px", text: tr.reasoning_preview })));
+    box.appendChild(el("div", {}, el("div", { class: "lbl", text: "Рассуждения модели" }), el("div", { class: "code-box", style: "max-height:170px", text: tr.reasoning_preview })));
   }
 
   if (Array.isArray(dos.decisions) && dos.decisions.length) {
@@ -1089,12 +1089,12 @@ async function loadTurnDossier(host, turnRef) {
       dList.appendChild(
         el(
           "div", { class: "item-row" },
-          el("div", { class: "row", style: "justify-content:space-between" }, el("span", { text: `${d.subsystem} → ${d.decision} (score=${d.score ?? "—"}, thr=${d.threshold ?? "—"}, ${d.latency_ms || 0}ms)` }), el("span", { class: "muted", text: d.reason || "" })),
+          el("div", { class: "row", style: "justify-content:space-between" }, el("span", { text: `${d.subsystem} → ${d.decision} (оценка ${d.score ?? "—"}, порог ${d.threshold ?? "—"}, ${d.latency_ms || 0} мс)` }), el("span", { class: "muted", text: d.reason || "" })),
           d.input_state ? el("div", { class: "code-box", style: "max-height:150px; margin-top:6px", text: d.input_state }) : null,
         ),
       );
     }
-    box.appendChild(el("div", {}, el("div", { class: "lbl", text: `Связанные решения Decision (${dos.decisions.length})` }), dList));
+    box.appendChild(el("div", {}, el("div", { class: "lbl", text: `Решения по этому ходу (${dos.decisions.length})` }), dList));
   }
 
   if (Array.isArray(dos.feedback) && dos.feedback.length) {
@@ -1131,9 +1131,32 @@ async function loadTurnDossier(host, turnRef) {
     );
   }
   box.appendChild(
-    el("div", {}, el("div", { class: "lbl", text: `Хронологическая лента JSONL (${evs.length})` }), evs.length ? evWrap : el("div", { class: "muted", text: "JSONL-событий для этого turn_id не найдено." })),
+    el("div", {}, el("div", { class: "lbl", text: `События по порядку (${evs.length})` }), evs.length ? evWrap : el("div", { class: "muted", text: "Событий для этого хода нет." })),
   );
   host.replaceChildren(box);
+}
+
+const pct100 = (v) => (v === null || v === undefined ? "—" : `${Math.round(Number(v) * 100)}%`);
+const DECISION_LABEL = { reply: "Ответил", skip: "Промолчал", error: "Ошибка" };
+const VETO_LABEL = { other_1on1: "Вето: говорят между собой", reply_to_other: "Вето: ответ не ему" };
+
+/** Три оценки Decision-1 и то, что его остановило. null — оценки нет (личка или старая запись), это не ноль. */
+function decisionScores(d) {
+  const parts = [["ко мне", d.addressed], ["другому", d.other_1on1], ["влезть", d.reply_score]];
+  if (parts.every(([, v]) => v === null || v === undefined)) return null;
+  return el("div", { class: "dec-scores" }, parts.map(([label, v]) => {
+    const has = v !== null && v !== undefined;
+    return el("div", { class: "dec-score" },
+      el("span", { class: "muted", text: label }),
+      el("span", { class: "bench-meter" }, el("span", { style: `width:${has ? Math.round(Number(v) * 100) : 0}%` })),
+      el("span", { class: "tabular", text: has ? `${Math.round(Number(v) * 100)}%` : "нет" }));
+  }));
+}
+
+function brakeText(brake) {
+  if (!brake?.active) return "";
+  const mins = Math.max(1, Math.round(Number(brake.cooldown_sec || 0) / 60));
+  return `Пауза ${mins} мин${brake.ignored_in_row ? `, без ответа подряд: ${brake.ignored_in_row}` : ""}`;
 }
 
 async function renderDecisionsTab(container, benchmark, chatId) {
@@ -1143,9 +1166,9 @@ async function renderDecisionsTab(container, benchmark, chatId) {
   const sel = el(
     "select", { class: "sel", style: "width:auto; min-width:170px" },
     el("option", { value: "", text: "Все решения" }),
-    el("option", { value: "reply", text: "reply (ответил)" }),
-    el("option", { value: "skip", text: "skip (промолчал)" }),
-    el("option", { value: "error", text: "error (ошибка API)" }),
+    el("option", { value: "reply", text: "Ответил" }),
+    el("option", { value: "skip", text: "Промолчал" }),
+    el("option", { value: "error", text: "Ошибка" }),
   );
   sel.value = uiState.decFilter;
   sel.addEventListener("change", () => {
@@ -1191,17 +1214,18 @@ async function renderDecisionsTab(container, benchmark, chatId) {
           el(
             "span", { class: "row" },
             el("span", { class: "mono muted", text: fmtTs(d.ts) }),
-            el("span", { class: `badge ${cls}`, text: d.decision }),
-            el("span", { class: "badge accent tabular", text: `score=${d.score !== null && d.score !== undefined ? Number(d.score).toFixed(3) : "—"} / thr=${d.threshold ?? "—"}` }),
-            el("span", { class: "muted tabular", text: `${d.latency_ms || 0}ms` }),
-            d.turn_id ? el("span", { class: "mono muted", text: `turn:${d.turn_id}` }) : null,
+            el("span", { class: `badge ${cls}`, text: DECISION_LABEL[d.decision] || d.decision }),
+            chatId === null && d.chat_title ? el("span", { text: d.chat_title }) : null,
+            VETO_LABEL[d.veto] ? el("span", { class: "badge warn", text: VETO_LABEL[d.veto] }) : null,
+            brakeText(d.brake) ? el("span", { class: "badge", text: brakeText(d.brake) }) : null,
           ),
+          decisionScores(d) || el("span", { class: "muted tabular", text: `оценка ${pct100(d.score)}, порог ${pct100(d.threshold)}` }),
           el("span", { class: "muted", style: "font-size:12.5px", text: (d.input_state || "").split("\n").slice(-1)[0]?.slice(0, 95) || d.reason || "" }),
         ),
         el(
           "div", { class: "col", style: "gap:8px; margin-top:8px" },
-          el("div", { class: "muted", text: `Модель: ${d.model || "—"} · Причина: ${d.reason || "—"} · msg #${d.msg_id || 0}` }),
-          el("div", { class: "lbl", style: "margin:0", text: "Точный контекст Decision-1 (input_state):" }),
+          el("div", { class: "muted", text: `Сообщение №${d.msg_id || 0} · оценка ${pct100(d.score)}, порог ${pct100(d.threshold)} · ${d.latency_ms || 0} мс · ${d.model || "модель неизвестна"} · ${d.reason || "без пояснения"}` }),
+          el("div", { class: "lbl", style: "margin:0", text: "Что видел Decision-1" }),
           el("pre", { class: "code-box", text: d.input_state || "(пусто)" }),
         ),
       ),
@@ -1210,7 +1234,7 @@ async function renderDecisionsTab(container, benchmark, chatId) {
 
   container.replaceChildren(
     histBox,
-    el("div", { class: "row", style: "justify-content:space-between" }, sel, el("span", { class: "muted", text: `Записей: ${(data.decisions || []).length}. Раскрой строку, чтобы увидеть точный input_state` })),
+    el("div", { class: "row", style: "justify-content:space-between" }, sel, el("span", { class: "muted", text: `Записей: ${(data.decisions || []).length}. Нажми на строку, чтобы увидеть, что видел Decision-1` })),
     list.children.length ? list : el("div", { class: "muted", text: "Решений Decision-1 за этот период нет." }),
   );
 }
@@ -1244,7 +1268,7 @@ function renderToolsTab(container, benchmark) {
   const chipsWrap = el("div", { class: "row", style: "margin-top:10px" }, ...evPairs.map(([k, v]) => el("span", { class: "badge tabular", text: `${k}: ${v}` })));
   container.replaceChildren(
     wrapResponsiveTable(tbl, "Статистика инструментов"),
-    evPairs.length ? el("div", {}, el("div", { class: "lbl", style: "margin-top:8px", text: "Частота всех типов событий JSONL" }), chipsWrap) : null,
+    evPairs.length ? el("div", {}, el("div", { class: "lbl", style: "margin-top:8px", text: "Какие события бывают чаще" }), chipsWrap) : null,
   );
 }
 
@@ -1265,7 +1289,7 @@ async function renderFeedbackTab(container, chatId) {
   }
   const tbl = el(
     "table", { class: "tbl" },
-    el("thead", {}, el("tr", {}, el("th", { text: "Время" }), el("th", { text: "Сигнал" }), el("th", { text: "Тон / Эмодзи" }), el("th", { text: "Триггер / Turn" }), el("th", { text: "Задержка" }), el("th", { text: "Кто / Превью" }))),
+    el("thead", {}, el("tr", {}, el("th", { text: "Время" }), el("th", { text: "Сигнал" }), el("th", { text: "Тон / Эмодзи" }), el("th", { text: "Ход" }), el("th", { text: "Задержка" }), el("th", { text: "Кто / Превью" }))),
     el(
       "tbody", {},
       ...rows.map((f) => {
@@ -1292,11 +1316,11 @@ async function renderEventsTab(container, chatId) {
   );
   evSel.value = uiState.evTypeFilter;
 
-  const turnIn = el("input", { class: "inp mono", placeholder: "Фильтр по turn_id...", value: uiState.evTurnFilter, style: "width:170px" });
+  const turnIn = el("input", { class: "inp mono", placeholder: "Номер хода", value: uiState.evTurnFilter, style: "width:170px" });
   const srcSel = el(
     "select", { class: "sel", style: "width:auto" },
-    el("option", { value: "jsonl", text: "Диск JSONL" }),
-    el("option", { value: "ring", text: "RAM Ring-буфер" }),
+    el("option", { value: "jsonl", text: "На диске" }),
+    el("option", { value: "ring", text: "В памяти" }),
   );
   srcSel.value = uiState.evSource;
 
@@ -1329,7 +1353,7 @@ async function renderEventsTab(container, chatId) {
 
   const events = data.events || [];
   const copyAllBtn = el("button", { type: "button", class: "btn sm", text: `Копировать (${events.length})` });
-  copyAllBtn.addEventListener("click", () => copyJson(events, "Сырые события JSONL"));
+  copyAllBtn.addEventListener("click", () => copyJson(events, "Сырой журнал"));
 
   const list = el("div", { class: "col", style: "gap:6px" });
   for (const e of events) {
