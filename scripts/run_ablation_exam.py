@@ -64,7 +64,7 @@ async def evaluate(settings, scratch, frozen, spec, case, mode):
     return row
 
 
-async def run(settings, source, root, count, modes, calls, scratch=None):
+async def run(settings, source, root, count, modes, calls, scratch=None, keys=None, style_model=""):
     from slavik_bot.tools import ToolExecutor
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if source.resolve().is_relative_to(root.resolve()) or any(p.is_symlink() for p in root.iterdir()):
@@ -98,7 +98,11 @@ async def run(settings, source, root, count, modes, calls, scratch=None):
     rows = json.loads(results.read_text()) if results.exists() else []
     rows = [r for r in rows if not (r["status"] == "error" and r["mode"] in modes)]
     done = {(r["key"], r["mode"]) for r in rows}
-    for spec, case in scenes[:count]:
+    selected = scenes[:count]
+    if keys:
+        key_set = set(keys)
+        selected = [(spec, case) for spec, case in selected if spec["key"] in key_set]
+    for spec, case in selected:
         wanted = [m for m in modes if (spec["key"],m) not in done]
         if not wanted:
             continue
@@ -107,6 +111,13 @@ async def run(settings, source, root, count, modes, calls, scratch=None):
             if case:
                 clone(seed, frozen)
                 freeze(frozen, case)
+                if style_model:
+                    with closing(sqlite3.connect(frozen)) as db:
+                        db.execute(
+                            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('style_coach_model', ?, 0)",
+                            (style_model,),
+                        )
+                        db.commit()
             for mode in wanted:
                 calls.clear()
                 ToolExecutor._topics_cache.clear()
@@ -137,6 +148,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--scratch-dir", type=Path, default=None, help="Optional fast tmpfs dir for per-case copies")
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    parser.add_argument("--keys", nargs="+", default=None, help="Run only these scene keys (e.g. 06-08 09-07)")
+    parser.add_argument("--style-model", default="", help="Override style_coach_model on frozen case DB")
     args = parser.parse_args()
     root = args.out.resolve()
     if args.db.resolve().is_relative_to(root):
@@ -148,4 +161,5 @@ if __name__ == "__main__":
         openrouter_api_key="", tavily_api_key="", fish_audio_api_key="", google_genai_api_keys=(),
         web_panel_token="", cliproxy_management_password="", db_path=root/"seed.db", cache_dir=root/"cache")
     replay_history.network(safe, calls)
-    sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, args.modes, calls, scratch=args.scratch_dir)))
+    sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, args.modes, calls,
+                             scratch=args.scratch_dir, keys=args.keys, style_model=args.style_model)))

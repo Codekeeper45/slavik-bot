@@ -103,6 +103,10 @@ def network(settings, calls, voice=None):
         EMBEDDINGS_BASE_URL + "/embeddings": {"gemini-embedding-2"},
         SYSTEMONE_BASE_URL + "/systemone": {"gemini-decision-1", "gpt-6-luna-decision"},
     }
+    if getattr(settings, "custom_llm_base_url", ""):
+        allowed[settings.custom_llm_base_url.rstrip("/") + "/chat/completions"] = {
+            "glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4", "kimi-k3",
+        }
     permit = contextvars.ContextVar("model_route", default=False)
 
     def guard(event, args):
