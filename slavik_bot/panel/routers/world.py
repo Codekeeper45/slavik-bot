@@ -230,7 +230,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         p_row = await cur_p.fetchone()
         passport = dict(p_row) if p_row else None
 
-        all_lore = await pctx.db.list_lore()
+        all_lore = await pctx.db.list_lore(raw=True)
         live_status = None
         chat_curated: list[dict[str, Any]] = []
         chat_auto: list[dict[str, Any]] = []
@@ -349,7 +349,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug or "")
         if not safe or safe != slug or safe.startswith("self_"):
             raise HTTPException(status_code=400, detail="Некорректный slug")
-        row = await pctx.db.get_lore(safe)
+        row = await pctx.db.get_lore(safe, raw=True)
         if not row:
             raise HTTPException(status_code=404, detail="Запись не найдена")
         await pctx.db.delete_lore(safe)

@@ -912,9 +912,20 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         return _rpc_call("get_user_info", target=target)
 
     # --- Files, Audio, Stickers, Memory Palace & Agenda ---
-    def fetch_file(self, url: str, filename: str = "") -> str:
-        """SSRF-safe download of a public image/PDF/CSV/JSON file (up to 15 MB) straight into /workspace."""
-        return _rpc_call("fetch_file", url=str(url), filename=str(filename or ""))
+    def fetch_file(self, url: str, filename: str = "", referer: str = "", allow_html: bool = False) -> str:
+        """SSRF-safe download of ANY public file from the internet (PDF, ZIP, APK, MP3, DOCX, GitHub release,
+        images, etc., up to 48 MB, auto-detects filename from Content-Disposition/URL) straight into /workspace."""
+        return _rpc_call(
+            "fetch_file",
+            url=str(url),
+            filename=str(filename or ""),
+            referer=str(referer or ""),
+            allow_html=bool(allow_html),
+        )
+
+    def download_file(self, url: str, filename: str = "", referer: str = "", allow_html: bool = False) -> str:
+        """Alias for fetch_file(): download ANY public file from the internet (up to 48 MB) into /workspace."""
+        return self.fetch_file(url=url, filename=filename, referer=referer, allow_html=allow_html)
 
     def transcribe_audio(self, path_or_msg_id: str | int) -> str:
         """Transcribe a voice/audio message #msg_id in THIS chat or an audio file in /workspace."""
@@ -1967,7 +1978,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "llm(prompt, model='') / transcribe_audio(path_or_msg_id) / clean_plot_label(name, max_len=32)",
             "media_index(url_or_msg_id) → media_status(key) → media_find(key, query) → media_clip(key, start, end): моменты из стримов/длинных видео (скилл stream_moments)",
             "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / tavily.* / web_digest_link(url)",
-            "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='')",
+            "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='', referer='') [алиас download_file — скачать ЛЮБОЙ публичный файл до 48МБ в /workspace → send_file(path)]",
             "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",
             "compare_records(rows, entity=..., feature=...) -> сравнение групп по периодам с источниками, пробелами и противоречиями",
             "chat_sql(sql, params=None, limit=200) -> мгновенный SELECT по всей локальной истории chat_messages (~10мс вместо chat_recent!) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7) -> живые курсы с UTC-меткой!",
@@ -2087,7 +2098,7 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "compare_records", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "check_project", "send_file", "send_video", "download_media", "search_music", "download_audio", "detect_beats",
+            "check_project", "send_file", "send_video", "fetch_file", "download_file", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",
             "mark_bad_archive_clip", "verify_mashup_speakers", "load_mashup_clips",
             "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "dub_video",

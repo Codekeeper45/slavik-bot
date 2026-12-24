@@ -315,7 +315,7 @@ async def slavik_finalize_work_reply(
     from .memory import format_history_lines
     from .persona import (
         DEFAULT_PERSONAS,
-        SLAVIK_SELF_CORE,
+        self_core_for,
         build_static_system_prompt,
     )
     from .style_coach import (
@@ -449,7 +449,7 @@ async def slavik_finalize_work_reply(
 
     ctx_parts: list[str] = []
     if str(persona.get("id") or "slavik") == "slavik":
-        ctx_parts.append(SLAVIK_SELF_CORE.strip())
+        ctx_parts.append(self_core_for(db).strip())
     if summary_row.get("rolling_summary"):
         ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
     if recent:

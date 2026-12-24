@@ -106,7 +106,7 @@ from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
     SELF_LORE,
-    SLAVIK_SELF_CORE,
+    self_core_for,
     auto_photo_title_from_desc,
     build_dynamic_context_block,
     build_static_system_prompt,
@@ -583,7 +583,7 @@ class SlavikUserbot:
                     )
                     await self.db.set_setting(hash_key, code_hash)
                     log.info("Auto-synced stock persona 'slavik' to latest HuntYourMind prompt (%s)", code_hash)
-        existing_lore_rows = await self.db.list_lore()
+        existing_lore_rows = await self.db.list_lore(raw=True)
         existing_lore_by_slug = {str(r["slug"]): r for r in existing_lore_rows}
         for item in DEFAULT_LORE:
             if item["slug"] not in existing_lore_by_slug:
@@ -613,8 +613,8 @@ class SlavikUserbot:
                     f"{cur_row.get('title') or ''}\n{cur_row.get('aliases') or ''}\n{cur_row.get('content') or ''}".encode()
                 ).hexdigest()[:16]
                 prev_stock_h = str(prev_item_hashes.get(sl) or "")
-                # Update only if the row was untouched since previous stock sync (or first-time migration before per-item tracking)
-                if (not prev_stock_h) or cur_h == prev_stock_h or cur_h == code_h:
+                # Keep unknown and hand-edited stock rows intact.
+                if (not prev_stock_h and self.db.v35_mode == "off") or cur_h == prev_stock_h or cur_h == code_h:
                     if cur_h != code_h:
                         await self.db.upsert_lore(sl, item["title"], item["aliases"], item["content"], "", "global")
                         synced_n += 1
@@ -2530,6 +2530,90 @@ class SlavikUserbot:
         items = [f"{str(r[0] or 'участник')[:30]}: «{str(r[1] or '')[:120]}»" for r in rows]
         return "Как чат отвечал на недавние самостоятельные реплики Славика: " + "; ".join(items)
 
+    async def _ctx_decision_saturation_note(self, chat_id: int, thread_id: int = 0) -> tuple[str, int, int]:
+        """Count recent uninvited replies in the last 10m and consecutive ignored autonomous turns in the last 20m."""
+        conn = getattr(self.db, "ro_conn", None) or getattr(self.db, "conn", None)
+        if conn is None:
+            return "", 0, 0
+        now = time.time()
+        try:
+            cur = await conn.execute(
+                """SELECT id, ts, trigger_msg_id, sent_msg_ids_json
+                   FROM turn_traces
+                   WHERE chat_id = ? AND ts >= ?
+                     AND trigger_kind IN ('context_ai', 'spontaneous')
+                     AND COALESCE(suppressed_reason, '') = ''
+                   ORDER BY id DESC LIMIT 4""",
+                (int(chat_id), now - 1200.0),
+            )
+            rows = await cur.fetchall()
+        except Exception:
+            return "", 0, 0
+        if not rows:
+            return "", 0, 0
+        recent_10m = sum(1 for r in rows if (now - float(r[1] or 0.0)) <= 600.0)
+        consecutive_ignored = 0
+        for r in rows:
+            age_s = now - float(r[1] or 0.0)
+            if age_s < 25.0:
+                # Give humans at least 25s to read and respond before counting a turn as ignored.
+                continue
+            trig_mid = int(r[2] or 0)
+            sent_ids: set[int] = set()
+            try:
+                raw_ids = json.loads(str(r[3] or "[]"))
+                if isinstance(raw_ids, list):
+                    sent_ids = {int(x) for x in raw_ids if str(x).isdigit()}
+            except Exception:
+                sent_ids = set()
+            engaged = False
+            try:
+                cur_m = await conn.execute(
+                    """SELECT msg_id, is_bot, reply_to_msg_id, text
+                       FROM messages
+                       WHERE chat_id = ? AND msg_id > ?
+                       ORDER BY msg_id ASC LIMIT 6""",
+                    (int(chat_id), trig_mid),
+                )
+                after_rows = await cur_m.fetchall()
+                for ar in after_rows:
+                    if ar[1]:
+                        sent_ids.add(int(ar[0] or 0))
+                        continue
+                    rep_id = int(ar[2] or 0)
+                    txt_l = str(ar[3] or "").lower()
+                    if (rep_id and rep_id in sent_ids) or ("славик" in txt_l):
+                        engaged = True
+                        break
+                if not engaged and sent_ids:
+                    ph = ",".join("?" for _ in sent_ids)
+                    cur_rx = await conn.execute(
+                        f"SELECT 1 FROM message_reactions WHERE chat_id = ? AND is_bot_self = 0 AND msg_id IN ({ph}) LIMIT 1",
+                        (int(chat_id), *sent_ids),
+                    )
+                    if await cur_rx.fetchone():
+                        engaged = True
+            except Exception:
+                break
+            if engaged:
+                break
+            consecutive_ignored += 1
+        note = ""
+        if recent_10m > 0:
+            if consecutive_ignored >= 2:
+                note = (
+                    f"Активность Славика: за последние 10 мин он сам вклинивался {recent_10m} раз(а), "
+                    f"и последние {consecutive_ignored} реплики чат проигнорировал — сейчас стоит говорить только если повод реально яркий."
+                )
+            elif consecutive_ignored == 1:
+                note = (
+                    f"Активность Славика: за последние 10 мин он сам вклинивался {recent_10m} раз(а) "
+                    "(последнюю реплику чат проигнорировал — не части с комментариями)."
+                )
+            elif recent_10m >= 2:
+                note = f"Активность Славика: за последние 10 мин он уже сам вклинивался {recent_10m} раз(а) — не перегружай чат."
+        return note, recent_10m, consecutive_ignored
+
     async def _decide_context_reply(self, event, text: str, chat: dict[str, Any]) -> bool:
         """Context-aware trigger powered by Gemini Decision-1 (`decision_evaluate`).
         Evaluates recent chat context to decide whether Славик should naturally join the conversation.
@@ -2642,8 +2726,18 @@ class SlavikUserbot:
                     active_slavik_dialogue = True
                     break
 
-        interject_in_cooldown = elapsed_cd < cooldown_sec
-        eff_min_cd = 3.0 if active_slavik_dialogue else float(cooldown_sec)
+        sat_note, recent_auto_10m, consecutive_ignored = await self._ctx_decision_saturation_note(chat_id, thread_id)
+        if consecutive_ignored >= 2:
+            eff_interject_cd = min(240, max(cooldown_sec * 4, 150))
+        elif consecutive_ignored == 1:
+            eff_interject_cd = min(180, max(int(cooldown_sec * 2.5), 75))
+        elif recent_auto_10m >= 3:
+            eff_interject_cd = min(180, max(int(cooldown_sec * 2.0), 90))
+        else:
+            eff_interject_cd = cooldown_sec
+
+        interject_in_cooldown = elapsed_cd < eff_interject_cd
+        eff_min_cd = 3.0 if active_slavik_dialogue else float(eff_interject_cd)
         if elapsed_cd < eff_min_cd:
             rem_cd = round(eff_min_cd - elapsed_cd, 1)
             self._record_trigger_meta(chat_id, cur_mid, reason=f"ctx_skip:cooldown({rem_cd}s)")
@@ -2654,7 +2748,15 @@ class SlavikUserbot:
                 msg_id=cur_mid,
                 ok=True,
                 echo_info=False,
-                data={"reason": "cooldown", "remaining_sec": rem_cd, "cooldown_sec": cooldown_sec, "thread_id": thread_id},
+                data={
+                    "reason": "cooldown",
+                    "remaining_sec": rem_cd,
+                    "cooldown_sec": cooldown_sec,
+                    "eff_interject_cd": eff_interject_cd,
+                    "consecutive_ignored": consecutive_ignored,
+                    "recent_auto_10m": recent_auto_10m,
+                    "thread_id": thread_id,
+                },
             )
             return False
 
@@ -2670,6 +2772,8 @@ class SlavikUserbot:
         try:
             reply_note = await self._ctx_decision_reply_note(event, chat_id)
             feedback_note = await self._ctx_decision_feedback_note(chat_id)
+            if sat_note:
+                feedback_note = f"{sat_note}\n{feedback_note}" if feedback_note else sat_note
             cur_media_desc = ""
             if not raw_txt and has_media:
                 for r in recent:
@@ -2735,57 +2839,64 @@ class SlavikUserbot:
                     "addressed_to_slavik": {
                         "type": "noul",
                         "instructions": (
-                            "Обращается ли автор [НОВОЕ СООБЩЕНИЕ] прямо к Славику (продолжает активный диалог со Славиком, "
-                            "даёт новую задачу, просьбу, уточнение или правку к его недавнему ответу, либо задаёт ему прямой вопрос — "
-                            "даже без слова «Славик» и без кнопки Reply)?"
+                            "Обращается ли автор [НОВОЕ СООБЩЕНИЕ] прямо к Славику (отвечает на недавний вопрос/реплику Славика, "
+                            "продолжает активный диалог именно с ним или даёт ему задачу/уточнение без слова «Славик» и без кнопки Reply)?"
                         ),
                         "criteria": {
                             "true": (
                                 "По контексту последних сообщений в этой ветке автор явно пишет именно Славику: "
-                                "отвечает на его недавнюю реплику по существу, уточняет задачу/поиск/арт/перевод "
-                                "(например «другой стиль», «убери ватермарку», «были ещё варианты», «вместо X изобрази Y», "
-                                "«следующая задача»), просит продолжить или задаёт вопрос по его ответу — даже если Славик только что говорил."
+                                "отвечает на его недавнюю реплику по существу, продолжает рассказ ему или уточняет задачу/поиск/арт "
+                                "(например «другой стиль», «убери ватермарку», «следующая задача») — даже если Славик только что говорил."
                             ),
                             "false": (
-                                "Реплика адресована другому человеку или другому боту (по имени/реплаю), это разговор участников "
-                                "между собой, чисто эмоциональное междометие или закрывающая реакция без новой мысли/просьбы "
-                                "(«ок», «спасибо», «хехе», «круто», «ахах», «понятно»), либо вброс не к Славику."
+                                "Реплика адресована другому человеку или другому боту (по имени/реплаю), это общий вброс в чат "
+                                "или короткая закрывающая реакция без новой мысли/просьбы («ок», «спасибо», «хехе», «круто», «ахах», «понятно»)."
+                            ),
+                        },
+                    },
+                    "other_dialogue_or_target": {
+                        "type": "noul",
+                        "instructions": (
+                            "Адресовано ли [НОВОЕ СООБЩЕНИЕ] конкретному другому участнику (личный вопрос ему, разборка/спор двоих, "
+                            "ответ внутри чужого диалога 1-на-1, где третьему влезать неловко или лишне)?"
+                        ),
+                        "criteria": {
+                            "true": (
+                                "Сообщение — прямой вопрос, наезд, ответ или реплика внутри чужого разговора 1-на-1 между другими участниками "
+                                "(например «И чо как?», «Это рофл?», личный спор двоих, перепалка без участия Славика)."
+                            ),
+                            "false": (
+                                "Это открытый вброс в общий чат, общая тема для всех, прямое продолжение разговора со Славиком "
+                                "или ситуация, где знакомому человеку реально плохо и уместно поддержать."
                             ),
                         },
                     },
                     "should_reply": {
                         "type": "noul",
                         "instructions": (
-                            "Учти собственный интерес Славика: есть ли полезная находка, опыт, связь с незакрытой историей или повод подыграть? "
-                            "Есть ли в [НОВОЕ СООБЩЕНИЕ] и контексте живой повод свободному участнику Славику "
-                            "вклиниться в беседу прямо сейчас — либо потому что своему человеку плохо / на него наехали / угрожают и Славик может встать рядом по-свойски, "
-                            "либо чтобы усилить момент новой мыслью, фактом, подыгрыванием, историей, острой/чёрной шуткой, воспоминанием или стикером/мемом? "
-                            "Заметь возможность продолжить общую затею, вернуться с обещанным результатом или вовлечь ещё кого-то. Учитывай, чем закончился прошлый обмен."
+                            "Если живой друг Славик молча читает чат: стоит ли ему вклиниться именно сейчас на [НОВОЕ СООБЩЕНИЕ], "
+                            "потому что момент реально яркий/открытый и есть свежий ход, или лучше промолчать и не комментировать всё подряд?"
                         ),
                         "criteria": {
                             "true": (
-                                "Новое сообщение поднимает предметную тему, спор, открытый вопрос, новость, смешную/абсурдную "
-                                "ситуацию — ИЛИ знакомому участнику чата реально плохо, на него наехали/угрожают и Славик может встать рядом "
-                                "и поддержать по-свойски, либо реально усилить момент новой мыслью, фактом, подыгрыванием, историей, "
-                                "острой/чёрной шуткой, мемом/стикером или неожиданным углом."
+                                "Открытая яркая история, абсурдный поворот, общий вопрос в зал, свежая новость/мем без чужого спора 1-на-1 "
+                                "или живому знакомому реально плохо/на него наехали — реплика Славика здесь попадёт в кассу, а не прозвучит как дежурный комментарий."
                             ),
                             "false": (
-                                "Участники спокойно общаются строго 1-на-1 между собой (кроме случаев, когда своему человеку реально тяжело, "
-                                "на него наехали/угрожают и уместно поддержать), по контексту непонятно, о чём речь, чат недавно был недоволен "
-                                "вмешательствами Славика, это разорванный фрагмент мысли из серии коротких сообщений подряд, "
-                                "односложная реакция / хэштег-арт-дамп без темы для развития, Славик только что говорил в общей беседе или "
-                                "единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
+                                "Обычный поток чужого разговора, обрывок мысли из серии коротких сообщений, спор/разборка других людей, "
+                                "реплика на которую можно только поддакнуть, пересказать слова автора, прочитать непрошеную лекцию/фактчек "
+                                "или вставить дежурный комментарий; либо Славик уже недавно влезал в чат и его проигнорировали."
                             ),
                         },
                     },
                 }
             _dec_allow_nsfw = bool(chat.get("allow_nsfw", 0))
-            _dec_to = 12.0 if _dec_allow_nsfw else 8.0
+            _dec_to = 10.0 if _dec_allow_nsfw else 8.0
             res = await asyncio.wait_for(
                 self.llm.decision_evaluate(
                     state=state_str,
                     questions=q_map,
-                    model="gemini-decision-1",
+                    model="gemini-decision-2",
                     session_key=f"ctx_reply_{chat_id}",
                     timeout=_dec_to,
                     allow_nsfw=_dec_allow_nsfw,
@@ -2796,20 +2907,40 @@ class SlavikUserbot:
             answers_all = res.get("answers") or {}
             ans = answers_all.get("should_reply") or {}
             ans_addr = answers_all.get("addressed_to_slavik") or {}
+            ans_other = answers_all.get("other_dialogue_or_target") or {}
             interject_score = float(ans.get("noul") or 0.0)
             addr_score = float(ans_addr.get("noul") or 0.0) if ans_addr else 0.0
-            used_mdl = str(res.get("model") or "gemini-decision-1")
-            # v13.5.2: ScaleDown classify-1 probabilities calibrate ~0.06 lower than gemini-decision-1
-            # (live noise sits at 0.50-0.61; genuinely engaging moments sit at 0.62-0.68+).
-            is_scaledown_mdl = ("scaledown" in used_mdl.lower()) or ("classify-1" in used_mdl.lower())
-            eff_threshold = max(0.54, round(threshold - 0.06, 3)) if is_scaledown_mdl else threshold
+            other_score = float(ans_other.get("noul") or 0.0) if ans_other else 0.0
+            used_mdl = str(res.get("model") or "gemini-decision-2")
+            low_used_mdl = used_mdl.lower()
+            is_scaledown_mdl = ("scaledown" in low_used_mdl) or ("classify-1" in low_used_mdl)
+            is_d2_mdl = "decision-2" in low_used_mdl
+            is_luna_mdl = "luna-decision" in low_used_mdl
+            if use_custom_cond:
+                eff_threshold = max(0.54, round(threshold - 0.06, 3)) if is_scaledown_mdl else threshold
+            elif is_d2_mdl:
+                # Calibrated on 27 real Kubik slices: bad butt-ins 0.06-0.43, vivid open moments 0.66-0.86.
+                eff_threshold = max(0.46, round(threshold - 0.14, 3))
+            elif is_luna_mdl:
+                # On the strict 3-question rubric, luna scores bad butt-ins 0.08-0.20 and open moments 0.48-0.73.
+                eff_threshold = max(0.42, round(threshold - 0.20, 3))
+            elif is_scaledown_mdl:
+                eff_threshold = max(0.54, round(threshold - 0.06, 3))
+            else:
+                eff_threshold = threshold
             # "It was meant for Slavik" without his name or a reply is only a guess, so it needs to be a sure one.
             addr_threshold = 0.62 if is_scaledown_mdl else 0.72
             _reply_to_other_text = bool(cur_reply_to_id != 0 and not _rep_is_media_target)
             eff_addr_threshold = (0.74 if is_scaledown_mdl else 0.82) if _reply_to_other_text else addr_threshold
             addr_reply_other_veto = bool(ans_addr) and _reply_to_other_text and (addr_threshold <= addr_score < eff_addr_threshold)
             addr_ok = bool(ans_addr) and (addr_score >= eff_addr_threshold)
-            interject_score_ok = interject_score >= eff_threshold
+            other_veto = bool(ans_other) and (other_score >= 0.60)
+            eff_interject_threshold = (
+                min(0.92, round(eff_threshold + 0.10, 3))
+                if (_reply_to_other_text and other_score >= 0.40)
+                else eff_threshold
+            )
+            interject_score_ok = (not other_veto) and (interject_score >= eff_interject_threshold)
             interject_ok = (not interject_in_cooldown) and interject_score_ok
             ok = addr_ok or interject_ok
             score = max(addr_score, interject_score) if addr_ok else interject_score
@@ -2819,18 +2950,19 @@ class SlavikUserbot:
                 last_ts_map[cd_key] = time.time()
             else:
                 skip_cd = min(8.0, cooldown_sec * 0.25)
-                last_ts_map[cd_key] = time.time() - max(0.0, cooldown_sec - skip_cd)
+                last_ts_map[cd_key] = time.time() - max(0.0, eff_interject_cd - skip_cd)
             if addr_ok:
-                reason_s = f"addressed={addr_score:.3f} >= {eff_addr_threshold:.2f} (interject={interject_score:.3f}/{eff_threshold:.2f})"
+                reason_s = f"addressed={addr_score:.3f} >= {eff_addr_threshold:.2f} (interject={interject_score:.3f}/{eff_interject_threshold:.2f}, other={other_score:.3f})"
                 trig_reason = f"context_ai:addressed({addr_score:.3f}>={eff_addr_threshold:.2f})"
             else:
                 veto_note = f" [veto:reply_to_other<{eff_addr_threshold:.2f}]" if addr_reply_other_veto else ""
-                cd_note = " [cooldown]" if (interject_in_cooldown and interject_score_ok) else ""
+                other_note = f" [veto:other_1on1={other_score:.2f}]" if other_veto else ""
+                cd_note = f" [cooldown:{eff_interject_cd}s]" if (interject_in_cooldown and interject_score_ok) else ""
                 reason_s = (
-                    f"score={interject_score:.3f} {'>=' if interject_score_ok else '<'} threshold={eff_threshold:.2f}{cd_note}"
+                    f"score={interject_score:.3f} {'>=' if interject_score_ok else '<'} threshold={eff_interject_threshold:.2f}{other_note}{cd_note}"
                     + (f" (addressed={addr_score:.3f}/{eff_addr_threshold:.2f}{veto_note})" if ans_addr else "")
                 )
-                trig_reason = f"context_ai({interject_score:.3f}{'>=' if interject_score_ok else '<'}{eff_threshold:.2f}{cd_note})"
+                trig_reason = f"context_ai({interject_score:.3f}{'>=' if interject_score_ok else '<'}{eff_interject_threshold:.2f}{other_note}{cd_note})"
             dec_id = 0
             if hasattr(self.db, "log_decision"):
                 try:
@@ -2842,7 +2974,7 @@ class SlavikUserbot:
                         msg_id=cur_mid,
                         user_id=sender_uid,
                         score=round(score, 4),
-                        threshold=round(eff_addr_threshold if addr_ok else threshold, 4),
+                        threshold=round(eff_addr_threshold if addr_ok else eff_interject_threshold, 4),
                         model=used_mdl,
                         latency_ms=lat_ms,
                         reason=reason_s,
@@ -2850,9 +2982,14 @@ class SlavikUserbot:
                         meta={
                             "recent_msg_ids": recent_mids[-10:],
                             "cooldown_sec": cooldown_sec,
+                            "eff_interject_cd": eff_interject_cd,
+                            "recent_auto_10m": recent_auto_10m,
+                            "consecutive_ignored": consecutive_ignored,
                             "sender_name": sender_name[:60],
                             "raw_ans": ans,
                             "addressed_score": round(addr_score, 4) if ans_addr else None,
+                            "other_score": round(other_score, 4) if ans_other else None,
+                            "other_veto": other_veto,
                             "interject_score": round(interject_score, 4),
                             "addressed_triggered": addr_ok,
                             "addressed_reply_other_veto": addr_reply_other_veto,
@@ -4454,6 +4591,26 @@ class SlavikUserbot:
             row_dom = await cur_dom.fetchone()
             return str(row_dom["statement"] or "").strip() if row_dom else ""
 
+        from .emotion_engine import Appraisal, TurnAffect
+        from .style_coach import post_tool_echo_v35
+
+        mode = getattr(self.db, "v35_mode", "off")
+        self_core = self_core_for(self.db)
+        automatic = mode != "off" and persona.get("id") == "slavik"
+        echo_for_turn = post_tool_echo_v35 if automatic else format_style_coach_post_tool_echo
+        relation = asyncio.create_task(_timed_gather_branch(
+            "rel_brief",
+            self.memory_engine.get_relationship_brief(
+                chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
+            ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
+            default="",
+        ))
+        appraisal = None
+        if automatic and sender_id > 0 and msg_id > 0 and trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous"):
+            appraisal = Appraisal(self.db, self.llm, chat, sender_id, msg_id, thread_id, recent,
+                                  trigger_text or "", relation, self.living.get_cached_daily_life().get("vibe", ""), reply_to_id)
+            self._bg_tasks.add(appraisal.task)
+            appraisal.task.add_done_callback(self._bg_tasks.discard)
         (
             lore_hits,
             self_lore_hits,
@@ -4479,13 +4636,7 @@ class SlavikUserbot:
             _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=20) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
             _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
             _timed_gather_branch("golden_replies", self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(), default=list),
-            _timed_gather_branch(
-                "rel_brief",
-                self.memory_engine.get_relationship_brief(
-                    chat_id, sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=rel_query
-                ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
-                default="",
-            ),
+            relation,
             _timed_gather_branch("self_entries", _load_self_entries(), default=list),
             _timed_gather_branch("visual_focus", _load_visual_focus(), default=""),
             _timed_gather_branch("pending_brief", _load_pending_brief(), default=""),
@@ -4579,7 +4730,7 @@ class SlavikUserbot:
         from .memory_sources import origins
         voice_sources = []
         if getattr(self, "_historical_shadow", False):
-            self._historical_voice = {"profile": "peak8"}
+            self._historical_voice = {"profile": mode if automatic else "peak8"}
         static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=account_stickers)
         sandbox_allowed = bool(chat.get("allow_sandbox", 1)) and (
             eff_is_owner or not bool(chat.get("sandbox_owner_only", 0))
@@ -4827,26 +4978,8 @@ class SlavikUserbot:
                 or str(await self.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
                 or DEFAULT_STYLE_COACH_MODEL
             )
-            if _sc_enabled and not _sc_chat_override:
-                from .style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, pick_style_coach_model
-                _sc_h_ratio_s = str(await self.db.get_setting("style_coach_helium_ratio", "0") or "0").strip()
-                _sc_h_mdl = (
-                    str(await self.db.get_setting("style_coach_helium_model", DEFAULT_CREATIVE_ADVISOR_MODEL) or "").strip()
-                    or DEFAULT_CREATIVE_ADVISOR_MODEL
-                )
-                try:
-                    _sc_h_ratio = float(_sc_h_ratio_s)
-                except ValueError:
-                    _sc_h_ratio = 0.0
-                _sc_mdl = pick_style_coach_model(
-                    _sc_mdl,
-                    self.llm,
-                    helium_model=_sc_h_mdl,
-                    helium_ratio=_sc_h_ratio,
-                    has_chat_override=bool(_sc_chat_override),
-                    allow_nsfw=bool(chat.get("allow_nsfw", 0)),
-                    is_shadow=str(trigger_reason or "").startswith("shadow_bench:"),
-                )
+            _sc_h_ratio_s = str(await self.db.get_setting("style_coach_helium_ratio", "0") or "0").strip()
+            _sc_h_mdl = str(await self.db.get_setting("style_coach_helium_model", "") or "").strip()
             _sc_int = (
                 str(chat.get("style_coach_intensity_override") or "").strip()
                 or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
@@ -4863,6 +4996,7 @@ class SlavikUserbot:
 
         assoc_res = None
         dyn_ctx = ""  # associations and source provenance appended after the base context
+        affect = TurnAffect()
         _sc_mode = DEFAULT_STYLE_COACH_MODE
         _pre_marks.append(("coach_settings", time.monotonic()))
         pre_turn_db_only_ms = int((time.monotonic() - _pre_t0) * 1000)
@@ -4888,9 +5022,9 @@ class SlavikUserbot:
             # Place byte-stable SLAVIK_SELF_CORE in prefix-cached stable_world_block ONLY for 'slavik' persona!
             if _is_slavik_persona:
                 stable_world_block = (
-                    SLAVIK_SELF_CORE + "\n\n" + stable_world_block
+                    self_core + "\n\n" + stable_world_block
                     if stable_world_block.strip()
-                    else SLAVIK_SELF_CORE
+                    else self_core
                 )
             # Phase 4+: Fast local unconscious associations (focus + local dense + 1-2 hop graph + episodes + lore + optional Toster archive)
             if hasattr(self, "associations"):
@@ -4933,6 +5067,34 @@ class SlavikUserbot:
                 except Exception as _as_e:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
+            affect = await appraisal.snapshot() if appraisal else TurnAffect()
+            if appraisal and getattr(self, "_historical_shadow", False):
+                self._historical_voice["affect"] = appraisal.metrics
+                self._historical_voice["anchor_chars"] = len(affect.anchor)
+                self._historical_voice["card_chars"] = len(affect.coach)
+            if _sc_enabled and not _sc_chat_override:
+                from .style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, pick_style_coach_model
+                _eff_h_mdl = _sc_h_mdl or DEFAULT_CREATIVE_ADVISOR_MODEL
+                if _sc_h_ratio_s.lower() == "auto":
+                    _sc_h_ratio = 0.30
+                else:
+                    try:
+                        _sc_h_ratio = float(_sc_h_ratio_s)
+                    except ValueError:
+                        _sc_h_ratio = 0.0
+                _sc_mdl = pick_style_coach_model(
+                    _sc_mdl,
+                    self.llm,
+                    helium_model=_eff_h_mdl,
+                    helium_ratio=_sc_h_ratio,
+                    has_chat_override=bool(_sc_chat_override),
+                    allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                    is_shadow=str(trigger_reason or "").startswith("shadow_bench:"),
+                    affect_levels=affect.levels,
+                    affect_stop=affect.stop,
+                    chat_id=chat_id,
+                    smart_balance=True,
+                )
             _sc_mode = str(await self.db.get_setting("style_coach_mode", DEFAULT_STYLE_COACH_MODE) or DEFAULT_STYLE_COACH_MODE).strip().lower()
             _trig_row_m = next((m for m in reversed(recent or ()) if int(m.get("msg_id") or 0) == int(msg_id or 0)), None)
             _tgt_has_media = bool(tgt_for_recall and (tgt_for_recall.get("media_type") or tgt_for_recall.get("media_desc")))
@@ -4999,9 +5161,10 @@ class SlavikUserbot:
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         chat_domain_brief=_domain_brief,
                         self_profile=self_prof,
-                        self_core=(SLAVIK_SELF_CORE if _is_slavik_persona else ""),
+                        self_core=(self_core if _is_slavik_persona else ""),
                         self_lore=(self_lore_hits if _is_slavik_persona else None),
                         daily_vibe=str((dl or {}).get("vibe") or ""),
+                        daily_hint_v35=dl_hint if automatic else "", affect_card=affect.coach,
                         relationship_brief=str(rel_brief or ""),
                         golden_replies=golden_replies,
                         recent_bot_replies=own_replies,
@@ -5045,6 +5208,7 @@ class SlavikUserbot:
                             reply_to_msg_id=int(reply_to_id or 0),
                             reply_preview=reply_block or "",
                             extra_context=_sc_extra_ctx,
+                            affect_card=affect.coach,
                             timeout=15.0,
                         )
                     )
@@ -5207,26 +5371,37 @@ class SlavikUserbot:
                     pass
                 except Exception as exc:
                     style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
-                if style_coach_res.get("ok") and style_coach_res.get("hint"):
+                if style_coach_res.get("ok") and style_coach_res.get("silent_recommend") and trigger_kind == "context_ai" and not str(trigger_reason or "").startswith("context_ai:addressed("):
+                    _sc_generated = True
+                    style_coach_block = (
+                        "### Совет по подаче\n"
+                        "Момент проходной или чужой диалог 1-на-1, лезть с текстом сюда лишне — "
+                        "лучше промолчи (`[SILENT]`) или ограничься одной подходящей реакцией (`react_to_message`) без текста."
+                    )
+                elif style_coach_res.get("ok") and style_coach_res.get("hint"):
                     _sc_generated = True
                     _sc_hint_txt = str(style_coach_res["hint"])
                     _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
                     style_coach_block = format_style_coach_tail_block(_sc_hint_txt, intensity=_sc_eff_int)
                     if getattr(self, "_historical_shadow", False) and getattr(self, "_shadow_compact", False):
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
-                    style_coach_echo = format_style_coach_post_tool_echo(_sc_hint_txt, intensity=_sc_eff_int)
+                    style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
         except BaseException:
             for _t in (_sc_bg_task, _s1_bg_task, _art_orig_task, _terra_inputs, _enrichment):
                 if _t is not None and not _t.done():
                     _t.cancel()
             raise
 
-        if _is_slavik_persona and chat.get("persona_facets"):
-            from .personality_facets import normalize_facet_list
-            pinned = format_style_coach_tail_block("", pinned_facets=normalize_facet_list(chat["persona_facets"]),
-                                                  allow_nsfw=bool(chat.get("allow_nsfw", 0)))
-            if pinned:
-                style_coach_block = "\n\n".join(filter(None, (style_coach_block, pinned)))
+        # Manual pins remain effective even in coach-only mode with SKIP_COACH (never re-inject on stop/crisis).
+        if _is_slavik_persona and chat.get("persona_facets") and not affect.stop:
+            if not appraisal:
+                from .personality_facets import normalize_facet_list
+                pinned = format_style_coach_tail_block("", pinned_facets=normalize_facet_list(chat["persona_facets"]),
+                                                      allow_nsfw=bool(chat.get("allow_nsfw", 0)))
+                if pinned:
+                    style_coach_block = "\n\n".join(filter(None, (style_coach_block, pinned)))
+            elif mode == "coach" and not _sc_generated and appraisal.pins and affect.coach:
+                style_coach_block = "\n\n".join(filter(None, (style_coach_block, affect.coach[:240])))
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
@@ -5245,14 +5420,14 @@ class SlavikUserbot:
             pure_dialogue_window=bool(win_meta),
             trigger_kind=trigger_kind,
             trigger_reason=trigger_reason,
-            style_coach_block=style_coach_block,
+            style_coach_block=style_coach_block, affect_anchor=affect.anchor,
             forwarded=forwarded,
         )
         messages = assembled.messages
         flight.record("context", dict(tail=sorted(assembled.tail_ids),
                 candidates=[m.get("msg_id") for m in recent], prefix=assembled.prefix_hash,
                 dynamic=assembled.dynamic_hash, memory=list(getattr(s1_res,"shown_refs",()) or ()),
-                coach=style_coach_block, voice_profile="peak8"), sources=[m.get("msg_id") for m in recent] + voice_sources)
+                coach=style_coach_block, voice_profile="peak8" if not automatic else mode), sources=[m.get("msg_id") for m in recent] + voice_sources)
         series_rows: list[dict[str, Any]] = []
         if trigger_kind in ("direct", "context_ai") and not str(trigger_reason or "").startswith("shadow_bench:"):
             try:
@@ -5344,6 +5519,7 @@ class SlavikUserbot:
         )
 
         tctx = ToolContext(
+            affect_card=affect.coach,
             client=self.client,
             db=self.db,
             llm=self.llm,
@@ -5542,8 +5718,9 @@ class SlavikUserbot:
                 last_effort_chosen = step_effort
                 # Join at the model boundary, independent of which tool ended the
                 # batch, even when it already sent media or queued work.
-                if step == 0 and _sc_generated and any(
-                    style_coach_res["hint"] in str(m.get("content") or "") for m in messages
+                if step == 0 and _sc_generated and (
+                    (style_coach_res.get("hint") and any(style_coach_res["hint"] in str(m.get("content") or "") for m in messages))
+                    or style_coach_res.get("silent_recommend")
                 ):
                     _sc_delivery_stage = "step1"
                 if not _sc_generated and _sc_bg_task is not None and _sc_bg_task.done() and not _sc_bg_task.cancelled():
@@ -5551,7 +5728,7 @@ class SlavikUserbot:
                         style_coach_res = _sc_bg_task.result()
                         if style_coach_res.get("ok") and style_coach_res.get("hint"):
                             _sc_generated = True
-                            style_coach_echo = format_style_coach_post_tool_echo(
+                            style_coach_echo = echo_for_turn(
                                 str(style_coach_res["hint"]), intensity=style_coach_res.get("intensity") or _sc_int
                             )
                 if style_coach_echo and (step > 0 or not _sc_delivery_stage):
@@ -5671,7 +5848,7 @@ class SlavikUserbot:
                                 sender_name=sender_name, trigger_text=trigger_text, recent_msgs=recent,
                                 tool_evidence=[f"{s['tool']}: {s['out']}" for s in trace_steps
                                                if s.get("out") and s.get("tool") not in ("chat_update", "delivery_target")],
-                                gpt_draft=draft_text, model=_sc_mdl, intensity=_sc_int, custom_prompt=_sc_prm,
+                                gpt_draft=draft_text, affect_card=affect.coach, model=_sc_mdl, intensity=_sc_int, custom_prompt=_sc_prm,
                                 allow_nsfw=bool(chat.get("allow_nsfw", 0)), is_owner=eff_is_owner,
                                 owner_id=int(self.settings.owner_id or 0), timeout=9.0,
                             )
@@ -6765,6 +6942,7 @@ class SlavikUserbot:
             "gather_slow_branches": gather_slow_branches,
             "gather_unavailable": gather_unavailable,
             "recall_ms": recall_ms_int,
+            **({"emotion_v35": appraisal.metrics} if appraisal else {}),
             "style_coach_ms": int(style_coach_res.get("latency_ms") or 0),
             "style_coach_ok": bool(_sc_delivery_stage),
             "style_coach_generated": _sc_generated,
@@ -7135,7 +7313,7 @@ class SlavikUserbot:
 
         static_sys = build_static_system_prompt(persona=persona, chat=fake_chat, stickers=stickers)
         dyn_ctx = build_dynamic_context_block(
-            chat=fake_chat,
+            chat=fake_chat, self_core=self_core_for(self.db),
             owner_id=self.settings.owner_id,
             owner_username=self.settings.owner_username,
             sender_id=sender_id,

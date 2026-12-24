@@ -1054,6 +1054,8 @@ class LLMClient:
         allow_fallback: bool = True,
         allow_nsfw: bool = False,
         excluded_models: Optional[set[str]] = None,
+        allow_short_timeout: bool = False,
+        redact_telemetry: bool = False,
     ) -> dict[str, Any]:
         """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions.
         - When `allow_nsfw=True` (text state & OpenRouter key present): uses uncensored `scaledown/classify-1` FIRST,
@@ -1062,6 +1064,8 @@ class LLMClient:
           `gpt-6-luna-decision` and `scaledown/classify-1` on Google safety/censorship HTTP 400 or OpenCode Go HTTP 429!
         """
         excl = {str(x).strip().lower() for x in (excluded_models or set()) if x}
+        if allow_short_timeout:
+            excl.add("scaledown")
         can_scaledown = bool(
             self.settings.openrouter_api_key
             and isinstance(state, str)
@@ -1080,13 +1084,16 @@ class LLMClient:
         t0_dec = time.monotonic()
         base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
         q_keys = list(questions.keys())[:24]
-        total_budget = max(2.5, float(timeout))
-        deadline_mono = t0_dec + total_budget + 1.0
+        total_budget = float(timeout) if allow_short_timeout else max(2.5, float(timeout))
+        deadline_mono = t0_dec + total_budget + (0 if allow_short_timeout else 1.0)
         last_err: Optional[Exception] = None
 
-        # Route 1: Direct uncensored `scaledown/classify-1` primary when allow_nsfw=True OR explicit scaledown model OR OpenCode Go unavailable/cooled
+        # Route 1: Direct uncensored `scaledown/classify-1` primary when allow_nsfw=True (for legacy decision-1)
+        # OR explicit scaledown model OR OpenCode Go unavailable/cooled.
+        # Note: `gemini-decision-2` passes spicy Russian chat cleanly without HTTP 400 and calibrates much sharper;
+        # when explicitly requested, try it first and fall back to gpt-6-luna-decision only on real errors.
         sd_first = can_scaledown and (
-            allow_nsfw
+            (allow_nsfw and base_model != "gemini-decision-2")
             or "scaledown" in str(model or "").lower()
             or "classify-1" in str(model or "").lower()
             or (not opencode_avail)
@@ -1134,10 +1141,12 @@ class LLMClient:
         saw_censorship_400 = False
         for idx_c, cand in enumerate(candidates):
             rem_s = deadline_mono - time.monotonic()
-            if rem_s <= 0.4:
+            if rem_s <= (0 if allow_short_timeout else 0.4):
                 last_err = asyncio.TimeoutError(f"SystemOne total timeout >{total_budget:.1f}s")
                 break
             per_try_s = min(rem_s, max(2.5, total_budget * (0.65 if idx_c == 0 and len(candidates) > 1 else 1.0)))
+            if allow_short_timeout:
+                per_try_s = min(rem_s, 1.20) if idx_c == 0 else rem_s
             hdrs = self._opencode_headers(session_key)
             payload = {
                 "model": cand,
@@ -1152,7 +1161,7 @@ class LLMClient:
                         json=payload,
                         timeout=per_try_s,
                     ),
-                    timeout=per_try_s + 0.5,
+                    timeout=per_try_s + (0 if allow_short_timeout else 0.5),
                 )
                 if r.status_code == 200:
                     data = r.json()
@@ -1177,7 +1186,7 @@ class LLMClient:
                                 "model": dec_mdl,
                                 "session_key": session_key,
                                 "question_keys": q_keys,
-                                "answers": ans_compact,
+                                **({} if redact_telemetry else {"answers": ans_compact}),
                                 "input_tokens": dec_in_tok,
                             },
                         )
@@ -1190,7 +1199,7 @@ class LLMClient:
                             ok=True,
                         )
                         return data
-                last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240]}")
+                last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240] if not redact_telemetry else 'redacted'}")
                 log.warning("%s", last_err)
                 if r.status_code == 400:
                     _b400 = (r.text or "").lower()
@@ -1237,8 +1246,8 @@ class LLMClient:
                     # Try fallback candidate before triggering global cooldown!
                     continue
             except Exception as e:
-                last_err = e
-                log.warning("SystemOne %s failed: %s", cand, e)
+                last_err = RuntimeError(type(e).__name__) if redact_telemetry else e
+                log.warning("SystemOne %s failed: %s", cand, last_err)
         if n_429 > 0 and n_429 >= len(candidates):
             self.mark_opencode_go_429(last_429_body, default_sec=180.0)
         # Fallback to ScaleDown Classify-1 ONLY on rate-limit 429 or explicit censorship 400 (never unrelated SFW bad-request 400!)

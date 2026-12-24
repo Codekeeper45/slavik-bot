@@ -340,6 +340,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
 
     @app.get("/api/status", dependencies=[Depends(require_auth)])
     async def status():
+        from .emotion_engine import active_emotions
         st = await db.get_stats_summary()
         me_info = None
         if bot.me:
@@ -364,6 +365,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             ),
             "browser_available": browser_mod.available(),
             "sandbox_sessions": bot.sandbox.list_sessions(),
+            "active_emotions": await active_emotions(db),
             "daily_life": (
                 bot.living.get_cached_daily_life()
                 if hasattr(bot.living, "get_cached_daily_life")
@@ -562,6 +564,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             return {"items": [], "available": False}
         return {"items": await fish_cat.search(query=(q or "")[:120], language=(lang or "ru")[:16], limit=12), "available": True}
 
+    @app.post("/api/emotions/{chat_id}/{user_id}/reset", dependencies=[Depends(require_auth)])
+    async def reset_emotion(chat_id: int, user_id: int):
+        await db.reset_emotion(chat_id, user_id)
+        return {"ok": True}
+
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
     async def update_settings(req: SettingsUpdateReq):
         allowed = {
@@ -571,7 +578,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "visual_qa_enabled", "art_lessons_enabled", "art_concepts_enabled", "self_growth_enabled",
             "history_keep_days", "toster_archive_chats",
             # Hidden second-layer LLM style-director (GPT ↔ GLM duet) & autonomous browser subagent settings
-            "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model",
+            "slavik_v35_mode", "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model",
             "style_post_tool_enabled", "style_coach_intensity", "style_coach_prompt", "browser_agent_model",
             # OpenAI-compatible provider: an empty key keeps the stored one, "-" clears it
             "custom_llm_base_url", "custom_llm_api_key", "custom_llm_models",
@@ -584,10 +591,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "style_coach_enabled",
             "style_post_tool_enabled",
         }
+        to_save: list[tuple[str, str]] = []
         for k, v in req.values.items():
             if k not in allowed:
                 continue
             sv = str(v).strip()
+            if k == "slavik_v35_mode" and sv not in ("off", "coach", "hybrid"):
+                raise HTTPException(status_code=400, detail=f"Некорректный slavik_v35_mode: {sv}")
             if k == "tts_provider" and sv and sv.lower() not in ("fish", "gemini", "edge", "grok"):
                 raise HTTPException(status_code=400, detail=f"Некорректный tts_provider: {sv}")
             if k == "reasoning_effort" and sv and sv.lower() not in ("auto", "none", "minimal", "low", "medium", "high"):
@@ -618,7 +628,14 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             elif k == "style_coach_prompt":
                 sv_clean = sv.strip()
                 v = "" if sv_clean == DEFAULT_STYLE_COACH_PROMPT.strip() else sv_clean[:4000]
-            await db.set_setting(k, str(v))
+            to_save.append((k, str(v)))
+        # Apply slavik_v35_mode first so pin validation fails before mutating other settings.
+        to_save.sort(key=lambda kv: 0 if kv[0] == "slavik_v35_mode" else 1)
+        for k, v in to_save:
+            try:
+                await db.set_setting(k, v)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
         if llm is not None and any(k.startswith("custom_llm_") for k in req.values):
             llm.configure_custom_provider(
                 await db.get_setting("custom_llm_base_url", ""),
@@ -692,7 +709,10 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             if ah_s and not re.fullmatch(r"\d{1,2}(?::\d{2})?-\d{1,2}(?::\d{2})?", ah_s):
                 raise HTTPException(status_code=400, detail=f"Некорректный формат active_hours (ожидается HH-HH или HH:MM-HH:MM): {ah_s}")
             fields["active_hours"] = ah_s
-        updated = await db.update_chat(chat_id, **fields)
+        try:
+            updated = await db.update_chat(chat_id, **fields)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if fields.get("enabled") == 1 and not (prev and prev.get("enabled")):
             if hasattr(bot, "heal_recent_history"):
                 bot._spawn_bg(bot.heal_recent_history(chat_id))
@@ -910,12 +930,12 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     # ---- Lore / Fandom (with local image download!) ----
     @app.get("/api/lore", dependencies=[Depends(require_auth)])
     async def list_lore():
-        return {"lore": await db.list_lore()}
+        return {"lore": await db.list_lore(raw=True)}
 
     @app.get("/api/lore/{slug}/image", dependencies=[Depends(require_auth)])
     async def lore_image(slug: str):
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
-        if not safe or not await db.get_lore(safe):
+        if not safe or not await db.get_lore(safe, raw=True):
             raise HTTPException(status_code=404, detail="No image")
         for ext in ("jpg", "png", "webp"):
             fp = fandom_dir / f"{safe}.{ext}"
@@ -968,7 +988,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", slug)
         if not safe or safe != slug:
             raise HTTPException(status_code=400, detail="Некорректный slug")
-        existing_del = await db.get_lore(safe)
+        existing_del = await db.get_lore(safe, raw=True)
         await db.delete_lore(safe)
         try:
             from .knowledge_base import delete_lore_from_vector_index

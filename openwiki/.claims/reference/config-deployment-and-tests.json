@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:2013bd789d7bacb502ec6061ff204dc6ec26cd0ad28211db65bee6d29d1da49c",
+  "pageVersion": "sha256:dc5324400dabc4ac284cd6ed97b65937bb2cd33ee951f7517515188763a9c8fb",
   "claims": [
     {
       "id": "claim_4bc7b2ec74b54f00a172565acb459d6c",
@@ -165,8 +165,8 @@
       "statement": "Продолжение использует ключ сцены и режим. Для кода 503 дополнительно проверяется ошибка результата.",
       "evidence": [
         {
-          "resource": "repo://scripts/run_ablation_exam.py#L76-L179",
-          "version": "repo-lines-v1:sha256:b425375ebf6e8f8904a98dfdf88633f93b8bbf6c628e4399685e901688c82027:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI1NGFjZDA4N2ZiNjIwMThkYTZiOWZiOGI2NDJjYWI5ZWI4MjIyNWUyMjUzYzY3YWU2ZmJlNTI0ODcwZTg1MGFjIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJiNGVhMDIxYmIwZjg1NjMwMjRiNTRlNTA1YTE1ZjgxMDA0N2RhNDIzNmUyZjcxZDc2MjU5MDI2ZDAxNjU3ZjNmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJhY2I3OGUxMGU2MDVkYjFkMjYxNTM5MDM3Y2E1ZTU0MGVjYWJmYWY1YzQxYWY1ZDUyNDBhZjIzY2U5MzYzOWY1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
+          "resource": "repo://scripts/run_ablation_exam.py#L92-L205",
+          "version": "repo-lines-v1:sha256:f202a673c8ea53ac2a5d087cd3f94d11e42eeae56016c90267ca4a33ec4135c0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIzYzFlNTBhYzhjNjNlYTNlYWNlMjIyZWY3ZjBhNmMyOGExYmZmYTMyYTc3OWY2MzA2NDYxZGZjYzQ5YjViZTUyIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJiNGVhMDIxYmIwZjg1NjMwMjRiNTRlNTA1YTE1ZjgxMDA0N2RhNDIzNmUyZjcxZDc2MjU5MDI2ZDAxNjU3ZjNmIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjZjFmYWMyNDM4M2Y1NjM1YWNlNzM3ODU5ZTE0YjM0YThkYzgxNjUxZDFkYmJiYzgwOTYxYjcwMDQwMzY1ZDlmIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MCwiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1In0"
         }
       ]
     },
@@ -183,10 +183,24 @@
           "version": "repo-lines-v1:sha256:23696d8077307f718224472e91565dca67e1c936929c97e149522e1f92a0269c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQyLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJiZDk5NDJkZWI3ZGJhYmMxMTRiMWM0OGQwMmRhNDYzODZlOWFjYTUxNWE1MmZiN2IzYzQxMmRjNjI3OTIxYjA4IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIyODVmMGEzOWU0MWVkM2MzZGY4YTk5OTY5Yzg0OWI3NTI2NGM0OWI1MzNlNWM1YTU1MGIwMjhiNWMwODdlOTJkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJmMDYxMjhhM2VkN2ZiMzFiNzZkZjA3ZGU3NDU4ZmM0MTQxZmI1YzBhOTIwOGEyNGQxNDhlOGM2YzU0YzIwNjA2IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI5ZGU4MzU2NGQzNjRlYTQzMGJjMjk2YTgyNDdlN2JlZWExYjRkMWNmMzkzZjcxNDNiMzRiYTlmMGM3YzczOWY4In0"
         }
       ]
+    },
+    {
+      "id": "claim_9c680117ee024bcbbc506a2e8922445e",
+      "statement": "Для автономной проверки выполните `PYTHONPATH=. .venv/bin/python scripts/run_ablation_exam.py --preset v35_24 --dry-run --out \"$(mktemp -d)\"`. Для сравнения настоящих моделей уберите --dry-run, укажите --db и новый пустой приватный каталог. Из исходной БД читаются только настройки.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/run_ablation_exam.py#L176-L205",
+          "version": "repo-lines-v1:sha256:39372d0ac42a546dfcb346b76956490d965df0e03861daa07ef9bcfe99d7e8c0:eyJzZWxlY3RlZExpbmVDb3VudCI6MzAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY1YTYxMGQxODE1OTU2OTE5N2RlYTk5ZDA5ZmM2Yjg1MjY3YTdiZmIwZjJjZjg4NDg1MWQyZmMwZWNmYmEyNGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI0ZWEwMjFiYjBmODU2MzAyNGI1NGU1MDVhMTVmODEwMDQ3ZGE0MjM2ZTJmNzFkNzYyNTkwMjZkMDE2NTdmM2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlhNWYwNTdhYTdkMjdhNDkwMzEyNmJiYTZkMTdiZmFkYTdhMThhOWYzMDE3MTA4NjJjZTUxMmU2YTg0Yjc0ODgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/shadow_bench/v35.py#L240-L267",
+          "version": "repo-lines-v1:sha256:f8ebf712f3c1865a492152788726c677a8350ca35e040b8b1c4261db67d60366:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM3NmQzMmQ3YWZiMjZkNzEzMTFjZGE2MjdlZTA0Y2UzZTc0MmMzYzdiMjNiZDJlY2Q0YWU5ZDIyMmQ2ZGZjM2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRmMDY5OWNlMzBjZTZmMWEwOTYzNmFjODZlNzExOGU4Zjg3ZWZlMGRmODg1OGI3MTI1YmNmYjc5NWZiODQ5N2IiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBmNTkxMWJlYWUwOTZkOTJlNTIxMTY4NTk1MjBmNmFlMzUzYmRmMjVhNTZmZDFhODEzYzE1YzkyMzFkZmVlODkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg1ZTJjZWY3MmQzNzRiYTcxMTVlNzU4YmY2MDI2MWIyNzYzNDg4YTIyYzM4N2UxZmJlOTcxOTUyNWY4MTgzZmUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-24T04:14:59.557Z"
+    "at": "2026-12-24T08:51:57.445Z"
   }
 }

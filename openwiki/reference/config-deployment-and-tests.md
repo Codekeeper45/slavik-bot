@@ -11,7 +11,7 @@ tags:
   - cli
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
@@ -49,6 +49,8 @@ sources:
     resource: repo://slavik_bot/config.py
   - id: openwiki-source-9e76a01d47630142af327136
     resource: repo://slavik_bot/shadow_bench/suite.py
+  - id: openwiki-source-aeb163aedc3d672259fcb117
+    resource: repo://slavik_bot/shadow_bench/v35.py
   - id: openwiki-source-df076c588ed1528ddb543772
     resource: repo://tests/test_audit_fixes.py
   - id: openwiki-source-a8687f57c4bc3b41db0c0140
@@ -59,10 +61,12 @@ sources:
     resource: repo://tests/test_v90_root_cause_upgrades.py
   - id: openwiki-source-79178aca217342780a390a85
     resource: repo://tests/test_v93_shadow_bench.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Конфигурация, структура репозитория, тесты и словарь терминов
+
+Для автономной проверки выполните `PYTHONPATH=. .venv/bin/python scripts/run_ablation_exam.py --preset v35_24 --dry-run --out "$(mktemp -d)"`. Для сравнения настоящих моделей уберите --dry-run, укажите --db и новый пустой приватный каталог. Из исходной БД читаются только настройки.
 
 Для быстрой проверки доступен `--preset golden15`. Выбирайте отдельный `--out` на каждую ревизию и конфигурацию. Под `--scratch-dir` выделите собственный каталог с правами 0700 и запасом места для копий базы. Сохраните исходный JSON перед выборочным повтором, поскольку обработка старых ошибок учитывает режим до отбора ключей.
 

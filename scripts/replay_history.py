@@ -91,7 +91,7 @@ def init(settings, day, days):
     print("snapshot", n, "cases", sum("case" in p for p in pairs), flush=True)
 
 
-def network(settings, calls, voice=None):
+def network(settings, calls, voice=None, *, offline=False):
     from slavik_bot.llm import EMBEDDINGS_BASE_URL, SYSTEMONE_BASE_URL
 
     allowed = {
@@ -101,12 +101,14 @@ def network(settings, calls, voice=None):
         },
         settings.opencode_go_base_url + "/chat/completions": {"glm-5.3-flash", "glm-5.4"},
         EMBEDDINGS_BASE_URL + "/embeddings": {"gemini-embedding-2"},
-        SYSTEMONE_BASE_URL + "/systemone": {"gemini-decision-1", "gpt-6-luna-decision"},
+        SYSTEMONE_BASE_URL + "/systemone": {"gemini-decision-1", "gemini-decision-2", "gpt-6-luna-decision"},
     }
     if getattr(settings, "custom_llm_base_url", ""):
         allowed[settings.custom_llm_base_url.rstrip("/") + "/chat/completions"] = {
-            "glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4", "kimi-k3",
+            "gemini-4-helium", "glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4", "kimi-k3",
         }
+    if offline:
+        allowed.clear()
     permit = contextvars.ContextVar("model_route", default=False)
 
     def guard(event, args):

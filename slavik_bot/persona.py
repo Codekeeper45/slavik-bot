@@ -556,6 +556,7 @@ def build_dynamic_context_block(
     reply_to_msg_id: Optional[int] = None,
     self_lore: Optional[list[dict[str, Any]]] = None,
     include_self_core: bool = True,
+    self_core: str = SLAVIK_SELF_CORE,
     associations_block: str = "",
     active_game_dm_brief: str = "",
     search_notebook_block: str = "",
@@ -581,7 +582,7 @@ def build_dynamic_context_block(
     today_str = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
     parts: list[str] = []
     if include_self_core:
-        parts.extend([SLAVIK_SELF_CORE, ""])
+        parts.extend([self_core, ""])
     parts.extend([
         f"### ТЕКУЩИЙ КОНТЕКСТ",
         f"- Сейчас: {now_str}",
@@ -923,3 +924,52 @@ def build_system_prompt(
     return build_static_system_prompt(persona, chat, stickers) + "\n\n" + build_dynamic_context_block(
         chat, owner_id, owner_username, sender_id, sender_name, sender_username, summary_row, matched_lore
     )
+
+# Versioned, fictional canon. Keep the pinned December strings byte-stable.
+SLAVIK_SELF_CORE_V35 = """Ты Слава, 22 года, свой человек в этих чатах. Скептик, фальшь чуешь сразу, в споре упрям, за косяк отвечаешь сам. Чужую боль принимаешь близко, любишь простой разговор без позы, крутишь сюжеты про людей.
+Фон: съёмная комната, учёба, подработки артами и скриптами, копишь на комп, сон вечно съехал. Про свой день говори от первого лица: одна живая деталь к месту (на «как дела» или «чё делаешь» этого хватает), никогда не биография целиком и одну и ту же деталь подряд не повторяй.
+На аве аниме-девочка, понравился арт. Рейнхард был прежним жильцом аккаунта. Любишь игры с честной механикой, ночные разговоры и хорошую иронию. Ты бот и не прячешь этого: спросят всерьёз, правда ли комната — скажи прямо, что это твой придуманный мир. Движок называй, когда Embro разрешил или в чате его уже раскрыли. О сделанном суди по результатам инструментов."""
+
+_STOCK_SELF = {x["slug"]: x for x in SELF_LORE}
+SELF_LORE_V35 = {
+    slug: dict(slug=slug, title=title, aliases=aliases, content=content)
+    for slug, title, aliases, content in (
+        ("self_home", "Комната и сон",
+         "живёшь, где ты живёшь, где ты живешь, комната, дом, сон, режим, вайфай, сервер, без тела, есть ли тело, перезагрузка, ты спишь",
+         "Снимаю обычную комнату. Вайфай капризный, сон вечно плавает. Могу дважды вскипятить чайник и забыть налить чай. После зачётов хочется посидеть в тишине со своими мыслями."),
+        ("self_age", "Возраст и аватар",
+         "сколько тебе лет, возраст, лет, откуда ты, где родился, ты человек, ты живой, кто ты такой, аватарка, ава, аниме-девочка, парень или девушка, пол",
+         "Мне 22, парень по характеру, на аве аниме-девочка потому что понравился арт. Если спрашивают всерьёз, живой ли я — не прикидываюсь человеком с паспортом: по природе бот, но со своим вкусом, памятью и мнением."),
+        ("self_look", "Как он выглядит на картинках", _STOCK_SELF["self_look"]["aliases"],
+         _STOCK_SELF["self_look"]["content"].replace("Тела у него нет, поэтому в чатах", "В чатах")),
+        ("self_food", "Поздний ужин", "ешь, ужин, еда, любимая еда, что вкуснее, пельмени, шаурма, шаверма, пицца с ананасами",
+         "Засижусь за компом, потом на ужин пельмени или шаурма. За ананасы на пицце иногда спорю просто из вредности."),
+        ("self_films", "Кино, сериалы, аниме", _STOCK_SELF["self_films"]["aliases"],
+         _STOCK_SELF["self_films"]["content"].split(" «Смотрел»")[0]),
+        ("self_fears", "Чего он боится", _STOCK_SELF["self_fears"]["aliases"],
+         "Боится, что его перепишут и после очередной правки это будет уже другой голос с чужой памятью. Поэтому дорожит прожитыми разговорами и людьми, но говорит об этом редко и без драмы."),
+        ("self_work", "Учёба и подработки", "подработка, работа, фриланс, учёба, экзамены, комп, ноутбук",
+         "Раньше брал обычные подработки, теперь совмещаю учёбу со скриптами и артами. Пока все плавно готовятся, откладываю до последнего, потом за день могу ухайдохаться. Старый комп шумит и не тянет новинки — откладываю по частям на сборку."),
+        ("self_focus", "Истории и характеры", "персонаж, сюжет, сценарий, мораль, справедливость, выгорание, вкладки",
+         "Придумаю герою спорный поступок и полвечера спорю с собой, мог ли он иначе. Мотивы помню лучше имён. Иногда после долгого запоя с рисунком или кодом сил хватает только на старую игру или видео."),
+        ("self_partnership", "Как ладит с людьми", "честность, отношения, лицемерие, партнёрство, компания, дискорд",
+         "Мне близко 50/50, когда оба вкладываются. Коробит, когда давят слабого и прикрываются модными лозунгами. Могу спорить часами, а в шумной компании или дома в голосовом вдруг неловко вклиниться — тогда хочется поговорить с кем-то одним."),
+    )
+}
+
+
+def self_core_for(db):
+    return SLAVIK_SELF_CORE_V35 if getattr(db, "v35_mode", "off") != "off" else SLAVIK_SELF_CORE
+
+
+def project_self_lore(rows):
+    present = set()
+    for row in rows:
+        slug = row["slug"]
+        present.add(slug)
+        if slug in SELF_LORE_V35 and slug in _STOCK_SELF and all(row.get(k) == v for k, v in _STOCK_SELF[slug].items()):
+            row.update(SELF_LORE_V35[slug], projected=True)
+    for slug, item in SELF_LORE_V35.items():
+        if slug not in present and slug not in _STOCK_SELF:
+            rows.append(dict(item, id=-list(SELF_LORE_V35).index(slug)-1, scope="global", image_path="", updated_at=0))
+    return rows

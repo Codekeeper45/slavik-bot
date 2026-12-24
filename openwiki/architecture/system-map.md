@@ -1,14 +1,14 @@
 ---
 type: "Справочник"
 title: "Глобальная архитектура и карта подсистем Slavik Bot"
-description: "Уровень 2: общая карта 9 подсистем Slavik Bot внутри единого процесса Python — дуэт GPT ↔ GLM (@HuntYourMind+), 54 базовых инструмента + динамические browser и автономный DeepSeek browser_agent над Camofox, бесплатное кольцо веб-поиска, оптимизированная Память 3.0, видео-режиссёр и веб-панель с 32 глобальными настройками."
+description: "Уровень 2: общая карта 9 подсистем Slavik Bot внутри единого процесса Python — дуэт GPT ↔ GLM (@HuntYourMind+), 54 базовых инструмента + динамические browser и автономный DeepSeek browser_agent над Camofox, бесплатное кольцо веб-поиска, оптимизированная Память 3.0, видео-режиссёр и веб-панель с 35 глобальными настройками."
 tags:
   - architecture
   - system-map
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -24,6 +24,8 @@ sources:
     resource: repo://slavik_bot/config.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-1064d04439b23cf047f17fd5
+    resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-8403c7daf208164e60a83afc
     resource: repo://slavik_bot/games.py
   - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
@@ -52,10 +54,12 @@ sources:
     resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "codex", at: "2026-12-22T11:20:42.054Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
+
+Профиль v35 выключен по умолчанию. Включённый профиль связывает фон дня с адресной оценкой эмоций. На ход фиксируется один снимок для режиссёра и консультаций. Только hybrid добавляет короткий эмоциональный ориентир в запрос Terra.
 
 > **Аналогия:** представь Slavik Bot как единый командный пункт внутри одного Python-процесса (`asyncio`). В одном здании сидят оператор связи с Telegram (`SlavikUserbot`), пульт управления для владельца (`FastAPI` + `web_ui.html`), архивариус-аналитик (`MemoryEngine` + `HybridVectorMemory` + `SQLite` + `history_sync`), мастерская инструментов с изолированным браузером Camofox, DeepSeek-разведчиком и Docker-песочницей (`ToolExecutor` + `BrowserAgentManager` + `StreamMoments`), фотостудия с альбомным конвейером (`ArtPipeline` + `TurnAlbum`) и чёрный ящик телеметрии (`telemetry.py`). Все они делят общую память и базу данных без брокеров очередей и микросервисного зоопарка.
 
@@ -146,7 +150,7 @@ flowchart TB
 | 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `art_evidence.py`, `art_lessons.py`, `art_review.py`, `image_utils.py`, `album_batch.py`, `media_gate.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы, ведёт визуальную память концептов (`art_evidence.py`) и опциональные ночные уроки (`art_lessons.py`), генерирует арты с lock стиля/плана и геометрией рук, проверяет хиральность кистей в Visual QA и собирает альбомы через `TurnAlbum`. | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели; см. [Визуальный контур: референсы, арты и безопасность медиа](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты, управление активностью и анти-абьюз** | `quotas.py`, `_do_be_quieter` в `tools.py`, кэши в `tg_client.py` | Ограничивает расход сообщений и артов по 5-часовым и суточным окнам (`skip_cooldown` внутри батча артов одного хода при сохранении суточных лимитов), регулирует `context_ai` и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот блокирует чат или снимает лимиты; см. [Квоты, тарифы и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
 | 8 | **Наблюдаемость, Flight/Scenes, Shadow Bench и ИИ-Оценщик** | `telemetry.py`, `flight.py`, `scenes.py`, `pricing.py`, `telemetry_analytics.py`, `benchmark_suite.py`, `shadow_bench/*`, `diagnostics.py`, `scripts/*` | Пишет структурированные события в JSONL и SQLite, прогоняет изолированные теневые ветки и экзамены на копии БД без отправки в Telegram. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |
-| 9 | **Веб-панель управления и здоровье провайдеров** | `web_panel.py`, `providers_health.py`, `panel/*` (8 роутеров), `web_ui.html`, `static/panel/*` | Единый интерфейс оператора (Embro) поверх Tailscale: все 32 глобальные настройки, по-чатовые квоты/тарифы/режимы, статус Camofox и фоновых задач `browser_agent`, консоль игр, инспектор Памяти 3.0 и виджет здоровья провайдеров (`/api/v2/providers/health`). | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient`, `MemoryEngine` и `CliProxy` через `PanelContext`. | Секреты (`cliproxy_management_password`, `custom_llm_api_key`) фильтруются через `SECRET_SETTINGS`; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
+| 9 | **Веб-панель управления и здоровье провайдеров** | `web_panel.py`, `providers_health.py`, `panel/*` (8 роутеров), `web_ui.html`, `static/panel/*` | Единый интерфейс оператора (Embro) поверх Tailscale: все 35 глобальные настройки, по-чатовые квоты/тарифы/режимы, статус Camofox и фоновых задач `browser_agent`, консоль игр, инспектор Памяти 3.0 и виджет здоровья провайдеров (`/api/v2/providers/health`). | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient`, `MemoryEngine` и `CliProxy` через `PanelContext`. | Секреты (`cliproxy_management_password`, `custom_llm_api_key`) фильтруются через `SECRET_SETTINGS`; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |
 
 ---
 

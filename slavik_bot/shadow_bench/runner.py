@@ -599,7 +599,7 @@ async def run_single_shadow_case(
             outbox=outbox,
             media_mode=media_mode,
         )
-        if case.get("ablation"):
+        if case.get("ablation") or case.get("v35"):
             bot.art.hold_mock_orders = True
         bot.sandbox = SandboxManager(
             branch.root_dir,
@@ -632,6 +632,10 @@ async def run_single_shadow_case(
                     next_user_mid += 1
 
                 current = chain[turn_idx] if chain else case
+                if case.get("v35"):
+                    from .v35 import prepare_turn
+                    await prepare_turn(bot, case, turn_idx)
+                    before = {k:len(v) for k,v in outbox.to_dict().items() if isinstance(v,list)}
                 if chain:
                     sender_id = current["sender_id"]
                     sender_name = current.get("sender_name") or "Участник"
@@ -701,6 +705,10 @@ async def run_single_shadow_case(
                     ),
                     timeout=case_timeout_sec,
                 )
+                if case.get("v35"):
+                    case["routes"].append(dict(bot._historical_voice))
+                    case["deliveries"].append({k:v[before[k]:] for k,v in outbox.to_dict().items()
+                                              if k in before and len(v) > before[k]})
                 if chain:
                     remap.update(zip(current["old_ids"], range(first_bot_id, outbox.next_msg_id)))
                 if media_mode == "real":
@@ -734,7 +742,7 @@ async def run_single_shadow_case(
                     await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=2.0)
                 except Exception:
                     pass
-            if case.get("ablation"):
+            if case.get("ablation") or case.get("v35"):
                 jobs = list(bot.art._tasks)
                 for task in jobs:
                     task.cancel()

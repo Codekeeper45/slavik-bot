@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:0d5a3f13a74f7d9ddba2dbab62d42c1508a6e49d8ef9176189e54fe4b51516b3",
+  "pageVersion": "sha256:40156eca0f4334c9f81b07b7534dbf6cca44d0b58024ca5251ac153e4c9f3285",
   "claims": [
     {
       "id": "claim_2b3a222f35484f9ea2f4f20e3bb7c697",
@@ -21,8 +21,8 @@
       "statement": "Справка описывает шесть режимов и их переключение.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/commands.py#L1726-L1790",
-          "version": "repo-lines-v1:sha256:20691a2b1485dd1da7f0eb630b5b51cf5dff105e2097e5ac8d3044aa99f96565:eyJzZWxlY3RlZExpbmVDb3VudCI6NjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBhNGEzZjg0YjhjMzAzNmVlMDdhODg3Nzk2OGIwZGUwNjcxZGJjODEyMTkyYmJmYjMxMGZmZGFjYmRkZmM0NDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwM2Y0NjFjNDA4NmU3NDRkMGYxYzYyMTM0NmQ4MTgxOTkxYmZmYWY1MDY2NjM3NmMyM2ExY2NkNDAyMWZiZTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYwMDE4MDdhMjMxZTJhNTgwMDM3ZmVlOTZkODMxYzc5NjIwY2M3M2JhNjFlMDdjZDEwMzhjNDZiNjcyZGM4NjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJhMDJjNTQ5YTI4YWEzYTQ2MGMyN2I3ZmI5NTAzMmM3ODBkMGZkZmI4MTRhMGUwMDNlODk5MTk2MjJlZDQyMzYifQ"
+          "resource": "repo://slavik_bot/commands.py#L1726-L1798",
+          "version": "repo-lines-v1:sha256:5aab848761e6512d7da642d67a15a077df1e3d430ec63fcdb65853698639e903:eyJzZWxlY3RlZExpbmVDb3VudCI6NzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBhNGEzZjg0YjhjMzAzNmVlMDdhODg3Nzk2OGIwZGUwNjcxZGJjODEyMTkyYmJmYjMxMGZmZGFjYmRkZmM0NDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwM2Y0NjFjNDA4NmU3NDRkMGYxYzYyMTM0NmQ4MTgxOTkxYmZmYWY1MDY2NjM3NmMyM2ExY2NkNDAyMWZiZTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYwMDE4MDdhMjMxZTJhNTgwMDM3ZmVlOTZkODMxYzc5NjIwY2M3M2JhNjFlMDdjZDEwMzhjNDZiNjcyZGM4NjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJhMDJjNTQ5YTI4YWEzYTQ2MGMyN2I3ZmI5NTAzMmM3ODBkMGZkZmI4MTRhMGUwMDNlODk5MTk2MjJlZDQyMzYifQ"
         },
         {
           "resource": "repo://slavik_bot/commands.py#L53-L115",
@@ -35,11 +35,11 @@
       "statement": "Триггеры и строгие ограничения задаются на уровне чата.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/db.py#L780-L810",
+          "resource": "repo://slavik_bot/db.py#L786-L816",
           "version": "repo-lines-v1:sha256:eb0c56e51567d97bef9852faffee9713f39a100ceeff38ea080981769702e504:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE1ZDc2YTczNjk0YWQ3ZTc1MjVkYmNiYTE4NWVmYmQxNGU3ODlhYTUyMWVkYzI5YjE5NjA2YjMzZmM0MTgxYjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2OGIzOTU4MWVhYjM0YzFiOGRkZjU3Mjk4MTAxOTE0Y2JmNTBhNWNkNGZjZmE2NzJiZWE5NDIyOGQ2MGRmM2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZhNmJmZWRhY2ZmZTgzZjgxZTJkOTNjMTQyOTZkOGIyZmIyOTQ2MGNmNDE3YTVhMTQ1YTA4YzQ2OTJjZDM4ZTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVlODc4NjI5ZDkwNTZiNjZiYjU1NWNmNTA3ZDgwODA5NzFhN2RiM2Y3OGZhMjFlYzZkYjhkMDc5ZjJlNTE4MzYifQ"
         },
         {
-          "resource": "repo://slavik_bot/tg_client.py#L2363-L2466",
+          "resource": "repo://slavik_bot/tg_client.py#L2367-L2470",
           "version": "repo-lines-v1:sha256:cff3305d52866fa4ab35de5afed6e38cc04a525b1aa2249f422221d444f97d64:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIzYWY5ZjdjYmQ0MzhiYzlmNWFjNTg0MTFmNGJkZDJkOGY1Nzc5N2MwZDEzZTMzOTJlZTlmZmM3MTlhOGI3NmE2IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4YjExOTZmZDY3YTg4OTA4YjYxYWRkZTdkYjc0ZjIxNGZmYTU1ZWFmNmZlMDNjYmEwMDExYmU5YTg4NzY0ZGYxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIxNWEzMzA0MjM2NTBiOWZmMWFhOGJkNzU5OTUxODhiOGJlMTQ4NGMzYjhhMmJmMWZkYjFmMDJhZmM2YTcwNWZhIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJjNGYyMTE0MDI0MzVhOWMxMzVjM2M4MmZhNDlmM2M3MjlhZDZkODRmMGY3OGJiZGE4MzUzZGMyYTk3ZGYzNzQ0In0"
         }
       ]
@@ -63,7 +63,7 @@
       "statement": "Owner chat reset (/славик сброс) requires a 2-minute confirmation code, rejects stray codes when no reset is pending, writes a private 0600 gzip backup via export_chat_context before clearing DB, and exposes only backup.name; meanwhile chat_info gives Slavik direct zero-Docker visibility into chat participants, admins, and group directories with DM privacy gating.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/commands.py#L2413-L2473",
+          "resource": "repo://slavik_bot/commands.py#L2421-L2481",
           "version": "repo-lines-v1:sha256:118b4828ad8158765677d8d10902b9e65b5d6a13fd715b422c4cdfdff7a539a6:eyJzZWxlY3RlZExpbmVDb3VudCI6NjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0ZmY0YTFjYTM1ZjZkZDAxZTU2YmEwZGYzOGNmZWU2NGNhY2VjNWI5MzNiNGI2Mjk2ODdhZWRkMTQ4ZWI3YzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVlYTc3NjE1Mzc5YzdjNzliMzRjMjMzZGRmN2U1MDkwMThmY2RkMDNhODBhMzRkOWJiYWYwNGI5YTQ1MWQyNjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY2ODNjMDM2N2RlYWZhMGZmNWQ1NzJkZjI5YmQ0ZGM1ZTdkN2IzNmRlNjRmODg2Yzk2MzE2ZTE2YzE0YmZhYjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJlM2IyNmVmMTdiYjlkOWUxMDg5MjZmOWNhMDdlNDI3MjkxNTMwYWY1YjExZDgzNDcxYzhmMTEzYTdlYjBhOTQifQ"
         },
         {
@@ -77,14 +77,32 @@
       "statement": "Состояние доставки арта выделяется после проверки результата.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/art_pipeline.py#L3006-L3040",
+          "resource": "repo://slavik_bot/art_pipeline.py#L3033-L3067",
           "version": "repo-lines-v1:sha256:e39bda749df762979b8c0705815f56413c7d3a0e5ccf0653f445483dfecc9442:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5OGIyMmJmMjUzMzRmNWIxOTIwMDYxOTUxMjQzNzllNjIxYjBiZjE0ZWZmZmE2YzE5YWE5ODlkY2ZjZDg2ZDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMzE1ZmE2ZGY2NjE4ZjNkNzExNTczYTc4Mzk0MTljNGMyMTY1OWI2Y2RkNTUyOTFlYzA0NDU1NDE3ZmRhZDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjAyZDFlMjIyOTg0YzBmYmI0YWI2YTdhMjJmNTgxZjFkYWNkNDM3M2U2MTVkNzU4OTAzNmI1MWZjMjFiYmFiOTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImMyMWM0NjU1NGNiMzMwMGUzZDJlMTk3YTI1NTIzMzExODliMTY3ODA1OTNiNDYzNmMzOWQ4YmNmMTZlOGJlMzcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b8fabdfe15784decaeb7301c07862011",
+      "statement": "В v35 у Славы появляется художественный бытовой канон. Фон дня показывает занятие текущего часа и уже наступившие события. В ответе о делах коучу предлагается выбрать одну конкретную деталь.",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/living_engine.py#L110-L152",
+          "version": "repo-lines-v1:sha256:0ac76ba092146157fa50fbd6a487021f722d4fba20cdc297fd2b0694178c510b:eyJzZWxlY3RlZExpbmVDb3VudCI6NDMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhmMjhlMTA2Y2I3M2E4NDJmZjhlMDg4MzA4MzdkNTIwZjk1NWI0YzA5NGE5NzBkMGU2M2Y0MDUyNWMxOGZjMjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE4ZDYxZTMxZTNhYTlmYmI5NDhkYTRmMGE4YTM4ZTM2NGNiYzBhZDE2MjIyMTBiZTcxMGUyNjEzNzA3ZmE3MzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdjMDdiY2YxYTQzZmM5ZWJjYzYyNmFkODNlZmFjNWQ3MTdiYzRjZGE5ZTI2ZmZhM2I3YWFkOWQyZDU1NDkzNTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImM1ZmU5N2ZmMzZmZGI3YWMxNGUxYzkyNGFjYmQ2ZjJkMDNhODM2MGEwYjA2N2Q1Y2FjNWVmOWI3NjM1OGYxNjQifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/persona.py#L930-L958",
+          "version": "repo-lines-v1:sha256:81604f0bc78304c76685b337aa6836a4866ea077d83129d278e09f10f6f09674:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA1OTkwYjk2MDIxNGQ3MjQzODRjY2JjZDU1ZGQ5MmQ2ZTlkMGRkMWM2MTQ4YzRkMDkwMWFjNDE3YWMzMGQzNWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiNzBiNmYzZjIzNThjMWQ1ZmIxMTQwMzFkYTIzZjI4Yzg5NDA5MjQyOGMyZGE3YTY4YTU2N2Q0YjdiNzQ4Y2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ4MzExYTFjYWEyMjIwZmUxMTM3ZTIxY2E1ZmViODUwNWY3MDU5MDRlMmM2Mzk5NzQ0MzMyYWM2YjE2ZTYzNjYifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/style_coach.py#L320-L326",
+          "version": "repo-lines-v1:sha256:91794d5ae90e136c8677dfccd71e252d7f2bbfc6ce579d0611a0c254de953399:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWViYmQ2ZjkxZjg5ZmUxMjdjYzkyZGNiY2FhNTNmMzk1M2RhOGVjZjNjNDRhZTUzZTkyNTI0OTA3OTQ4MTY5MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmZjOTI4ZTRmYjU4OTg4MWI3YjEyMzA2YjRhYjU0ZGFkYjBiYzZjN2Y3ODk3ZWZiNjlkZDAzMzA3YWQxOGE1NCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTc2OGQzZjQ1ODM0ZjlmN2RkMjkxZTFiN2E3ODgxYmNhMzBiODcxNDAwNmFhZDE1ZmZmOTg5NmJkNzkzZTMwMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiY2FmMTlhMGFhZDI3MmYxNTkxN2IwMmMxOTIzZjg1ZmQ3NWZkOTIxYzgxOTYxMWUyNzlkZWJjNzY3MmNiM2Y3YyJ9"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-24T04:14:59.557Z"
+    "at": "2026-12-24T08:51:57.445Z"
   }
 }

@@ -144,6 +144,11 @@ async def forget_user(
             "DELETE FROM visual_sightings WHERE (subject_id=? OR source_user=?) AND (? OR chat_id=?)",
             (uid, uid, int(all_chats), cid),
         )
+        await engine.conn.execute("DELETE FROM emotion_state WHERE user_id=? AND (? OR chat_id=?)",
+                                  (uid, int(all_chats), cid))
+        for pair in list(engine.db.scene_heat):
+            if pair[1] == uid and (all_chats or pair[0] == cid):
+                del engine.db.scene_heat[pair]
         if all_chats:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
             await engine.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))

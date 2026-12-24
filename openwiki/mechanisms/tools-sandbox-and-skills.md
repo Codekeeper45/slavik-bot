@@ -19,7 +19,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
@@ -103,10 +103,12 @@ sources:
     resource: repo://tests/test_universal_investigation.py
   - id: openwiki-source-e06f20449499f205205ba5c4
     resource: repo://tests/test_v314_recall.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
+
+Консультация style_consult получает поведенческую карточку из текущего контекста инструмента. Аргументы публичного вызова для этого расширять не требуется.
 
 Для `find` с фильтром выпуска и пустой первой страницей v34.4 повторяет поиск по остальным выпускам без вектора запроса. Сохраняются даты, говорящий и режим точного совпадения. До 12 строк приходят в `fallback_other_videos`. Для подсчёта по запрошенному выпуску используйте основную выдачу.
 

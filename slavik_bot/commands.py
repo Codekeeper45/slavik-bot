@@ -1729,6 +1729,7 @@ class CommandHandler:
             ps = await self.db.list_personas()
             cur_chat = await self.db.get_chat(chat_id) or {}
             cur_pid = cur_chat.get("persona_id") or "slavik"
+            cap = 3 if getattr(self.db, "v35_mode", "off") == "off" else 2
             cur_facets = normalize_facet_list(cur_chat.get("persona_facets") or "")
             is_facets_cmd = cmd in ("слграни", "slfacets")
             if not args or args[0].lower() in ("list", "список"):
@@ -1744,13 +1745,13 @@ class CommandHandler:
                     for p in ps:
                         mark = " ✅" if p["id"] == cur_pid else ""
                         lines.append(f"• <code>{esc_html(p['id'])}</code>{mark} — <b>{esc_html(p['name'])}</b>\n  {esc_html(p['description'])}")
-                lines.append("\n<b>Комбинируемые грани (можно сочетать до 3 штук через <code>+</code>):</b>")
+                lines.append(f"\n<b>Комбинируемые грани (можно сочетать до {cap} штук через <code>+</code>):</b>")
                 for fid, fspec in SLAVIK_FACETS.items():
                     fmark = " ✅" if fid in cur_facets else ""
                     lines.append(f"• <code>{fid}</code>{fmark} — <b>{esc_html(fspec['label'])}</b>: {esc_html(fspec['short'])}")
                 lines.append(
                     "\nПримеры: <code>/слграни цундере+смущённый</code>, "
-                    "<code>/слграни cool_cocky+flirty+trickster</code>, "
+                    f"<code>/слграни {'cool_cocky+flirty+trickster' if cap == 3 else 'cool_cocky'}</code>, "
                     "<code>/слграни авто</code>, <code>/слрежим slavik_geek</code>"
                 )
                 await reply_html("\n".join(lines), auto_delete_sec=50.0)
@@ -1766,13 +1767,20 @@ class CommandHandler:
                 return True
             # Detect multi-facet combo (`+`, `,`, multiple args, or explicit `/слграни`)
             parsed_facets = normalize_facet_list(raw_joined)
+            if cap == 2:
+                from .personality_facets import validate_v35_pins
+                try:
+                    validate_v35_pins(parsed_facets, chat_id)
+                except ValueError as exc:
+                    await reply_html(str(exc))
+                    return True
             if is_facets_cmd or ("+" in raw_joined) or ("," in raw_joined) or (len(args) >= 2 and parsed_facets):
                 if not parsed_facets:
                     await reply_html("Не распознал ни одной грани. Глянь список: <code>/слграни список</code>")
                     return True
                 await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets))
                 lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b> (<code>{f}</code>)" for f in parsed_facets)
-                await reply_html(f"Закрепил комбинацию граней ({len(parsed_facets)}/3): {lbls}", auto_delete_sec=0.0)
+                await reply_html(f"Закрепил комбинацию граней ({len(parsed_facets)}/{cap}): {lbls}", auto_delete_sec=0.0)
                 return True
             alias_map = {
                 "нуар": "noir_detective", "детектив": "noir_detective", "noir": "noir_detective",

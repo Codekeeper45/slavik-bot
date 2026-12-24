@@ -84,6 +84,12 @@ PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
 PRAGMA cache_size=-8000;
 
+CREATE TABLE IF NOT EXISTS emotion_state (
+    chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+    last_msg_id INTEGER NOT NULL, last_ts REAL NOT NULL, thread_id INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL, PRIMARY KEY(chat_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -936,6 +942,8 @@ class Database:
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = _RollbackSafeWriteLock(self)
+        self.v35_mode = "off"
+        self.scene_heat = {}
         self._lore_cache_ver = 0
         self._lore_load_lock = asyncio.Lock()
         self._lore_cache: Optional[list[dict[str, Any]]] = None
@@ -964,6 +972,8 @@ class Database:
         await self.conn.executescript(SCHEMA_SQL + analysis_schema)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self._apply_migrations()
+        mode = await self.get_setting("slavik_v35_mode")
+        self.v35_mode = mode if mode in ("coach", "hybrid") else "off"
         from .flight import bootstrap
         await bootstrap(self)
         await self._sync_vec_fts_rowids()
@@ -1096,12 +1106,32 @@ class Database:
 
     async def set_setting(self, key: str, value: str) -> None:
         async with self._write_lock:
+            switch = key == "slavik_v35_mode" and self.v35_mode != value
+            if switch:
+                from .personality_facets import validate_v35_pins
+                if value not in ("off", "coach", "hybrid"):
+                    raise ValueError("Неизвестный профиль Славика")
+                if value != "off":
+                    async with self.conn.execute("SELECT chat_id,persona_facets FROM chats WHERE persona_facets != ''") as cur:
+                        for cid, pins in await cur.fetchall():
+                            validate_v35_pins(pins, cid)
+                await self.conn.execute("UPDATE emotion_state SET revision=revision+1,state_json='{}'")
             await self.conn.execute(
                 "INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                 (key, str(value), time.time()),
             )
             await self.conn.commit()
+            if switch:
+                self.v35_mode = value
+                self.scene_heat.clear()
+
+    async def reset_emotion(self, chat_id, user_id):
+        async with self._write_lock:
+            await self.conn.execute("""INSERT INTO emotion_state VALUES(?,?,1,0,0,0,'{}')
+                ON CONFLICT(chat_id,user_id) DO UPDATE SET revision=revision+1,state_json='{}'""", (chat_id,user_id))
+            await self.conn.commit()
+            self.scene_heat.pop((chat_id,user_id), None)
 
     async def get_all_settings(self) -> dict[str, str]:
         cur = await self.ro_conn.execute("SELECT key, value FROM settings")
@@ -1171,6 +1201,9 @@ class Database:
         clean = {k: v for k, v in fields.items() if k in allowed}
         if "persona_facets" in clean:
             from .personality_facets import normalize_facet_list, serialize_facet_list
+            if self.v35_mode != "off":
+                from .personality_facets import validate_v35_pins
+                validate_v35_pins(clean["persona_facets"], chat_id)
             clean["persona_facets"] = serialize_facet_list(normalize_facet_list(clean["persona_facets"]))
         if not await self.get_chat(chat_id):
             await self.upsert_chat(chat_id)
@@ -1179,6 +1212,10 @@ class Database:
             sets = ", ".join(f"{k} = ?" for k in clean)
             vals = list(clean.values()) + [chat_id]
             async with self._write_lock:
+                if "allow_nsfw" in clean and not int(clean["allow_nsfw"]):
+                    for pair in list(self.scene_heat):
+                        if pair[0] == chat_id:
+                            del self.scene_heat[pair]
                 await self.conn.execute(f"UPDATE chats SET {sets} WHERE chat_id = ?", vals)
                 await self.conn.commit()
         return await self.get_chat(chat_id)
@@ -1761,6 +1798,10 @@ class Database:
             async with self._write_lock:
                 await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
                 await self.conn.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+                await self.conn.execute("DELETE FROM emotion_state WHERE chat_id=?", (chat_id,))
+                for k in list(self.scene_heat):
+                    if k[0] == chat_id:
+                        del self.scene_heat[k]
                 await self._delete_vec_by_query_locked("chat_id = ? AND kind = 'msg'", [int(chat_id)])
                 await self.conn.commit()
 
@@ -2493,7 +2534,7 @@ class Database:
             self._lore_cache_ver += 1
             self._lore_cache = None
 
-    async def list_lore(self) -> list[dict[str, Any]]:
+    async def list_lore(self, *, raw: bool = False) -> list[dict[str, Any]]:
         if self._lore_cache is None:
             async with self._lore_load_lock:
                 while self._lore_cache is None:
@@ -2502,7 +2543,11 @@ class Database:
                         rows = await cur.fetchall()
                     if version == self._lore_cache_ver:
                         self._lore_cache = [dict(r) for r in rows]
-        return [dict(r) for r in self._lore_cache]
+        rows = [dict(r) for r in self._lore_cache]
+        if not raw and self.v35_mode != "off":
+            from .persona import project_self_lore
+            return project_self_lore(rows)
+        return rows
 
     async def list_lore_for_chat(self, chat_id: int) -> list[dict[str, Any]]:
         """Strictly chat-scoped lore list (global + this chat only; never leaks DM or other groups)."""
@@ -2516,7 +2561,9 @@ class Database:
             self._lore_cache_ver += 1
             self._lore_cache = None
 
-    async def get_lore(self, slug: str) -> Optional[dict[str, Any]]:
+    async def get_lore(self, slug: str, *, raw: bool = False) -> Optional[dict[str, Any]]:
+        if not raw and self.v35_mode != "off" and slug.startswith("self_"):
+            return next((r for r in await self.list_lore() if r["slug"] == slug), None)
         cur = await self.ro_conn.execute("SELECT * FROM lore WHERE slug = ?", (slug,))
         row = await cur.fetchone()
         return dict(row) if row else None
@@ -2571,13 +2618,14 @@ class Database:
         focus_text: str = "",
         cooldown_slugs: Optional[set[str]] = None,
         all_rows: Optional[list[dict[str, Any]]] = None,
+        raw: bool = False,
     ) -> list[dict[str, Any]]:
         """Scored keyword + Russian-stemmed lore match (trigger-weighted, word-bounded, optional cooldown).
 
         Supports 2-char domain acronyms (`nw`, `fw`, `7d`, `1m`, `3m`, `nb`, `ai`, `ии`, `рп`, `ау`) via exact
         whole-word matching while ignoring trivial 2-char stopwords, and boosts chat-local lore over global lore.
         kind: "all" | "community" (everything except Slavik's own `self_*` entries) | "self" (only those)."""
-        rows = all_rows if all_rows is not None else await self.list_lore()
+        rows = all_rows if all_rows is not None and not raw else await self.list_lore(raw=raw)
         if not rows:
             return []
         if len(rows) >= 24:

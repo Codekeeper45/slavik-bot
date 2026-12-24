@@ -100,6 +100,7 @@ class ToolDispatchMixin:
                         set_call_ok(False)
                         return "Совет Muse не получен."
                     return wrap_untrusted("Идея Muse, факты не проверены", idea)
+                card = getattr(c, "affect_card", "")
                 if args.get("mode") == "creative":
                     from ..style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, generate_creative_advice
                     cr_mdl = (
@@ -118,7 +119,7 @@ class ToolDispatchMixin:
                         c.llm,
                         chat_id=c.chat_id,
                         chat_title=str(c.chat.get("title") or c.chat_id),
-                        goal=goal_sc,
+                        goal=goal_sc, affect_card=card,
                         facts=facts_sc,
                         draft=draft_sc,
                         recent_msgs=recent_cr,
@@ -182,7 +183,7 @@ class ToolDispatchMixin:
                     is_owner=bool(c.is_owner_verified),
                     owner_id=int(c.settings.owner_id or 0),
                     timeout=22.0,
-                    consult_request=req_sc,
+                    consult_request=req_sc, extra_context=card,
                 )
                 # Graceful fail-over to fast style model if GLM 5.4 timed out or returned empty
                 if not res_sc.get("ok") and mdl_sc != DEFAULT_STYLE_COACH_MODEL:
@@ -204,7 +205,7 @@ class ToolDispatchMixin:
                             is_owner=bool(c.is_owner_verified),
                             owner_id=int(c.settings.owner_id or 0),
                             timeout=12.0,
-                            consult_request=req_sc,
+                            consult_request=req_sc, extra_context=card,
                         )
                 if not res_sc.get("ok"):
                     return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."

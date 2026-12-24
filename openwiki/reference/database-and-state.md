@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
 title: "База данных SQLite и управление состоянием"
-description: "Уровень 4: модель данных slavik.db (db.py, memory_engine/schema.py, stream_moments.py, art_lessons.py, flight.py), 32 глобальные KV-настройки в settings, миграции MIGRATIONS, vec_index с 30-сек батчингом и гейтом шума, блокировки _vec_lock/_write_lock, data/browser_files и history_sync.py."
+description: "Уровень 4: модель данных slavik.db (db.py, memory_engine/schema.py, stream_moments.py, art_lessons.py, flight.py), 35 глобальные KV-настройки в settings, миграции MIGRATIONS, vec_index с 30-сек батчингом и гейтом шума, блокировки _vec_lock/_write_lock, data/browser_files и history_sync.py."
 tags:
   - reference
   - database
@@ -12,7 +12,7 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
@@ -24,10 +24,12 @@ sources:
     resource: repo://slavik_bot/memory_engine/visual_memory.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
+
+Таблица emotion_state хранит состояние по ключу chat_id и user_id. Сброс повышает revision. При переключении профиля очищаются значения эмоций и временное состояние. Для чтения исходных записей лора предусмотрен raw, чтобы редактор сохранял ручные изменения независимо от активного канона.
 
 Горячие чтения настроек и недавней переписки используют `ro_conn`. При разборе задержек отдельно учитывайте ожидание подключения, поиск и время сетевого эмбеддинга S1. Одно значение `recall_ms` не разделяет эти составляющие.
 

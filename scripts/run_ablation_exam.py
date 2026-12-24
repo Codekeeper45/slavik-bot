@@ -22,6 +22,8 @@ from slavik_bot.shadow_bench.runner import run_single_shadow_case
 
 
 PRESETS = {
+    "v35_24": [],
+    "v35_full": [],
     "golden15": [
         "01-13", "02-01", "03-01", "03-15", "04-01",
         "04-05", "05-04", "05-08", "06-08", "07-02",
@@ -179,7 +181,10 @@ if __name__ == "__main__":
     parser.add_argument("--modes", nargs="+", choices=MODES, default=None)
     parser.add_argument("--keys", nargs="+", default=None, help="Run only these scene keys (e.g. 06-08 09-07)")
     parser.add_argument("--style-model", default="", help="Override style_coach_model on frozen case DB")
+    parser.add_argument("--dry-run", action="store_true", help="v35_24 only: offline real runner with mock LLMs")
     args = parser.parse_args()
+    if args.dry_run and args.preset != "v35_24":
+        parser.error("--dry-run requires --preset v35_24")
     eff_keys = list(args.keys) if args.keys else (list(PRESETS[args.preset]) if args.preset else None)
     eff_modes = list(args.modes) if args.modes else (["full"] if args.preset else list(MODES))
     root = args.out.resolve()
@@ -191,6 +196,13 @@ if __name__ == "__main__":
     safe = dataclasses.replace(settings, telegram_api_id=0, telegram_api_hash="", telegram_phone="",
         openrouter_api_key="", tavily_api_key="", fish_audio_api_key="", google_genai_api_keys=(),
         web_panel_token="", cliproxy_management_password="", db_path=root/"seed.db", cache_dir=root/"cache")
+    if args.preset in ("v35_24", "v35_full"):
+        from slavik_bot.shadow_bench.v35 import run_exam
+        if args.modes or args.keys or args.style_model:
+            parser.error("v35 presets fix branches and coach routes")
+        sys.exit(asyncio.run(run_exam(
+            safe, args.db, root, calls, dry=args.dry_run, include_real=(args.preset == "v35_full")
+        )))
     replay_history.network(safe, calls)
     sys.exit(asyncio.run(run(safe, args.db, root, args.sample or 120, eff_modes, calls,
                              scratch=args.scratch_dir, keys=eff_keys, style_model=args.style_model)))

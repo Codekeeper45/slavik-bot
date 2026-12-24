@@ -552,7 +552,10 @@ async def run_chat_afterthought(
     t0 = time.monotonic()
     res = await llm.chat_complete(
         [
-            {"role": "system", "content": _AFTERTHOUGHT_SYS},
+            {"role": "system", "content": _AFTERTHOUGHT_SYS + (
+                "\nБыт Славы и его личные арки художественные. Не переноси их в факты, портреты и отношения. "
+                "Реакция Славы не доказывает взаимности. Нужны слова и действия самого участника."
+                if getattr(db, "v35_mode", "off") != "off" else "")},
             {"role": "user", "content": user_payload},
         ],
         model=model,

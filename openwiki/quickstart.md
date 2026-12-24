@@ -1,7 +1,7 @@
 ---
 type: "Навигатор"
 title: "Быстрый старт и карта документации Slavik Bot"
-description: "Входная навигационная карта живой энциклопедии Slavik Bot для владельца Embro и ИИ-агентов: все 5 уровней документации (14 страниц), дуэт GPT ↔ GLM (@HuntYourMind+), DeepSeek browser_agent поверх Camofox, бесплатный веб-поиск, 54 инструмента + toster_archive, 32 глобальные настройки веб-панели, 83 миграции SQLite, 258 кейсов Shadow Bench, 100 тестовых файлов и Конституция AGENTS.md."
+description: "Входная навигационная карта живой энциклопедии Slavik Bot для владельца Embro и ИИ-агентов: все 5 уровней документации (14 страниц), дуэт GPT ↔ GLM (@HuntYourMind+), DeepSeek browser_agent поверх Camofox, бесплатный веб-поиск, 54 инструмента + toster_archive, 35 глобальные настройки веб-панели, 83 миграции SQLite, 258 кейсов Shadow Bench, 100 тестовых файлов и Конституция AGENTS.md."
 tags:
   - quickstart
   - navigation
@@ -9,7 +9,7 @@ tags:
   - openwiki
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-cc7d591773d1b2af9ca25944
     resource: repo://scripts/run_ablation_exam.py
@@ -17,12 +17,16 @@ sources:
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
+  - id: openwiki-source-aeb163aedc3d672259fcb117
+    resource: repo://slavik_bot/shadow_bench/v35.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Быстрый старт и карта документации Slavik Bot
+
+Для проверки v35 откройте [панель](./reference/web-panel-and-api.md) и [описание экзамена](./mechanisms/observability-exams-and-ai-reviewer.md). По умолчанию действует off. Для сравнения доступны coach и hybrid. Проверяйте голоса в отдельном каталоге до включения в рабочих чатах.
 
 Для разбора v34.4 начните с [подготовки хода](./mechanisms/telegram-turn-lifecycle.md), [памяти](./mechanisms/memory-3-and-graph.md) и [условий теневого сравнения](./mechanisms/observability-exams-and-ai-reviewer.md). При сравнении ревизий храните результаты и срез каждой ревизии раздельно.
 
@@ -67,7 +71,7 @@ flowchart LR
 8. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик](./mechanisms/observability-exams-and-ai-reviewer.md) — 6-фазный Waterfall, биллинг `pricing.py` (вкл. `gpt-6.2-sol`), детектор `unbatched_serial_calls`, **20/20** Экзамен, **258-кейсовый** Shadow Bench + `scripts/mashup_bench.py`, слепой голосовой экзамен `scripts/voice_exam.py` и ИИ-Экзаменатор.
 
 ### Уровень 4. Техническая документация
-1. [Веб-панель управления и REST API](./reference/web-panel-and-api.md) — FastAPI, авторизация/CSRF, `/api/*` (100% паритет всех **32 глобальных настроек** между `web_panel.py` и `web_ui.html`, плитка `Браузер / DeepSeek`, `muse-ember` в `VISION_MODEL_RE`), 8 роутеров `/api/v2/*` (вкл. `GET /api/v2/providers/health` и `POST /api/v2/providers/cliproxy-password` с маскировкой секретов), виджет провайдеров и `DESIGN.md`.
+1. [Веб-панель управления и REST API](./reference/web-panel-and-api.md) — FastAPI, авторизация/CSRF, `/api/*` (100% паритет всех **35 глобальных настроек** между `web_panel.py` и `web_ui.html`, плитка `Браузер / DeepSeek`, `muse-ember` в `VISION_MODEL_RE`), 8 роутеров `/api/v2/*` (вкл. `GET /api/v2/providers/health` и `POST /api/v2/providers/cliproxy-password` с маскировкой секретов), виджет провайдеров и `DESIGN.md`.
 2. [База данных SQLite, миграции, бэкапы и синхронизация истории](./reference/database-and-state.md) — таблицы `SCHEMA_SQL`, `MEMORY3_DDL` и `StreamMoments`, **83** автомиграции `MIGRATIONS`, порядок блокировок `_vec_lock → _write_lock`, `history_sync`, off-loop бэкапы `export_chat_context` (`0600`) и дисковые состояния (`outbox/`, `bad_speakers.json`, `mashup_manifest.json`).
 3. [Конфигурация, деплой, CLI-утилиты и тестовая база](./reference/config-deployment-and-tests.md) — `Settings` (вкл. `CLIPROXY_MANAGEMENT_PASSWORD`, `SLAVIK_BROWSER_URL`, `DEFAULT_VIDEO_MODEL`, `CUSTOM_LLM_*`), Конституция 10 статей + 6 правил регламента (`AGENTS.md`), `scripts/restart_guard.py`, `scripts/build_sandbox.sh`, **100 тестовых файлов** (`700+` тестов) и словарь терминов.
 

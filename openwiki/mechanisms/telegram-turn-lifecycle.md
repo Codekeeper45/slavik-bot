@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-924637702f9d88f8b246c052
     resource: repo://deploy/browser/actions.mjs
@@ -33,6 +33,8 @@ sources:
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
+  - id: openwiki-source-1064d04439b23cf047f17fd5
+    resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
@@ -87,10 +89,12 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
+
+Включённый v35 запускает Appraisal в фоне и фиксирует состояние перед сборкой контекста коуча. При опоздании оценки используется сдержанный вариант прошлого состояния. Поздняя запись защищена проверкой версии и номера сообщения.
 
 В v34.4 часть подготовки идёт параллельно. После сбора исходных данных задачи S1 и оригиналов артов перекрывают обработку локального контекста. GLM ждёт память и ассоциации, затем пересекается со сборкой контекста Terra. Для оценки эффекта смотрите время до первого шага и факт доставки совета отдельно. Длительность фоновой задачи может выходить за пределы ожидания первого шага.
 

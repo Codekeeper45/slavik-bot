@@ -223,12 +223,13 @@
         <div class="ax-surface" id="livingCard">
           <div class="ax-surface-head">
             <div>
-              <h2 class="ax-surface-title">Живой движок и расписание дня</h2>
+              <h2 class="ax-surface-title">Жизнь Славы сегодня</h2>
               <p class="ax-surface-desc" id="livingVibe">Загрузка сегодняшнего дня Славика...</p>
             </div>
             <span class="ax-badge" id="palaceBadge">Память: 0</span>
           </div>
           <div id="livingBody" class="ax-grid-2"></div>
+          <div id="activeEmotions" hidden></div>
         </div>
 
         <div class="ax-surface">
@@ -779,6 +780,9 @@
                 <div style="font-size:12.5px;color:var(--ink-2)">Быстрый GLM задаёт адаптивный тон до шага 0 (6 человеческих регистров), а GPT остаётся хозяином смысла и действий. Пост-тул редактура и советник <code>style_consult</code> — опциональны.</div>
               </div>
               <div class="ax-row" style="gap:16px">
+                <label>Профиль Славика
+                  <select id="setV35"><option value="off">v34.6.1</option><option value="coach">v35 · Коуч</option><option value="hybrid">v35 · Гибрид</option></select>
+                </label>
                 <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStyleCoachEnabled"> Включён</label>
                 <label class="ax-switch-label"><input type="checkbox" role="switch" class="ax-switch" id="setStylePostToolEnabled"> Правка подачи после тулов</label>
               </div>
@@ -1953,7 +1957,16 @@ async function loadAll(notify = false) {
   }
   const blocksHtml = (dl.blocks || []).slice(0, 6).map(b => `<div style="font-size:14px;padding:7px 0;border-bottom:1px solid var(--divider);display:flex;gap:12px"><span class="mono tabular" style="color:var(--ink-3);flex-shrink:0">${esc(String(b.from_hour ?? '').padStart(2,'0'))}:00–${esc(String(b.to_hour ?? '').padStart(2,'0'))}:00</span><span>${esc(b.activity)} <span style="color:var(--ink-3)">(${esc(b.mood || '')})</span></span></div>`).join('');
   const agendaHtml = (st.agenda || []).slice(0, 8).map(a => `<div style="font-size:14px;padding:7px 0;border-bottom:1px solid var(--divider);display:flex;justify-content:space-between;align-items:center;gap:10px"><div><span class="ax-badge ${a.status==='sent'?'green':(a.status==='pending'?'blue':'')}">${esc(a.status)}</span> <strong>${esc(a.target_user)}</strong>: ${esc(a.about)}</div>${a.status==='pending' ? `<button type="button" class="ax-btn destructive sm" onclick="cancelAgenda(${Number(a.id)})">×</button>` : ''}</div>`).join('') || '<div style="font-size:14px;color:var(--ink-2)">Запланированных напоминаний пока нет.</div>';
-  document.getElementById('livingBody').innerHTML = `<div><div class="ax-label" style="margin-bottom:8px">Расписание дня</div>${blocksHtml}</div><div><div class="ax-label" style="margin-bottom:8px">Мелочи дня и напоминания</div><div style="font-size:13.5px;margin-bottom:10px;color:var(--ink-2)">${(dl.events || []).map(esc).join(' · ') || '—'}</div>${agendaHtml}</div>`;
+  document.getElementById('livingBody').innerHTML = `<div><div class="ax-label" style="margin-bottom:8px">${dl.schema === 2 ? 'Сейчас' : 'Расписание дня'}</div>${blocksHtml}${dl.arc?.goal ? '<p>'+esc(dl.arc.goal)+' · '+esc(dl.arc.step)+'</p>' : ''}</div><div><div class="ax-label" style="margin-bottom:8px">Мелочи дня и напоминания</div><div style="font-size:13.5px;margin-bottom:10px;color:var(--ink-2)">${(dl.events || []).map(e => esc(e.detail || e)).join(' · ') || '—'}</div>${agendaHtml}</div>`;
+
+  const em = document.getElementById('activeEmotions');
+  em.hidden = (st.settings?.slavik_v35_mode || 'off') === 'off';
+  em.innerHTML = '<h3>Активные эмоции</h3>' + ((st.active_emotions || []).map(row =>
+    `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:6px 0">
+       <span>Чат ${Number(row.chat_id)} · участник ${Number(row.user_id)}</span>
+       <span>${row.cards.map(c => esc(c.id)+' '+Number(c.level)+'/3 · '+Math.round(c.energy*100)+'%').join(', ')} · осадок ${Math.round(row.residue*100)}%</span>
+       <button class="ax-btn sm" type="button" onclick="resetEmotion(${Number(row.chat_id)},${Number(row.user_id)})">Сброс</button></div>`
+  ).join('') || 'Сейчас спокойно');
 
   // Turn Traces table
   const tb = document.getElementById('tracesBody');
@@ -2093,6 +2106,7 @@ async function loadAll(notify = false) {
   if (scEl) scEl.innerHTML = modelOptionsHtml(cfg.style_coach_model || st.default_style_coach_model || 'opencode-go/glm-5.3-flash', { kind: 'chat' });
   const sccEl = document.getElementById('setStyleConsultModel');
   if (sccEl) sccEl.innerHTML = modelOptionsHtml(cfg.style_consult_model || st.default_style_consult_model || 'opencode-go/glm-5.4', { kind: 'chat' });
+  document.getElementById('setV35').value = cfg.slavik_v35_mode || 'off';
   const scEn = document.getElementById('setStyleCoachEnabled');
   if (scEn) scEn.checked = String(cfg.style_coach_enabled || '0') === '1';
   const scPostEn = document.getElementById('setStylePostToolEnabled');
@@ -2287,7 +2301,7 @@ function renderChats() {
     const pOpts = PERSONAS.map(p => `<option value="${esc(p.id)}" ${p.id === c.persona_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
     const pinnedFacets = String(c.persona_facets || '').split(',').map(s => s.trim()).filter(Boolean).slice(0, 3);
     const facetSumTxt = pinnedFacets.length
-      ? `${pinnedFacets.length}/3: ` + pinnedFacets.map(fid => (FACETS.find(f => f.id === fid)?.label || fid)).join(' + ')
+      ? `${pinnedFacets.length}/${facetLimit()}: ` + pinnedFacets.map(fid => (FACETS.find(f => f.id === fid)?.label || fid)).join(' + ')
       : 'Авто (Славик сам выбирает тон)';
     const facetChipsHtml = (FACETS || []).map(f => {
       const on = pinnedFacets.includes(f.id);
@@ -2489,7 +2503,7 @@ function renderChats() {
           </div>
           <div class="reply-mode-panel" style="margin-top:10px;padding:10px 12px">
             <div class="reply-mode-head" style="margin-bottom:6px">
-              <span class="reply-mode-title">Грани личности (до 3)</span>
+              <span class="reply-mode-title">Грани личности (до ${facetLimit()})</span>
               <span id="cfacets_sum_${cid}" style="font-size:12px;color:var(--ink-2)">${esc(facetSumTxt)}</span>
             </div>
             <input type="hidden" id="cfacets_${cid}" value="${esc(pinnedFacets.join(','))}">
@@ -2753,6 +2767,9 @@ async function actUser(cid, uid, action) {
   }, 'Ошибка квоты');
 }
 
+function facetLimit() {
+  return document.getElementById('setV35').value === 'off' ? 3 : 2;
+}
 function toggleChatFacet(cid, fid, btn) {
   const inp = document.getElementById('cfacets_' + cid);
   if (!inp) return;
@@ -2762,8 +2779,8 @@ function toggleChatFacet(cid, fid, btn) {
     cur.splice(idx, 1);
     if (btn) btn.classList.remove('is-on', 'active');
   } else {
-    if (cur.length >= 3) {
-      toast('Можно скомбинировать максимум 3 грани', 'warn');
+    if (cur.length >= facetLimit()) {
+      toast(`Максимум граней: ${facetLimit()}`, 'warn');
       return;
     }
     cur.push(fid);
@@ -2773,7 +2790,7 @@ function toggleChatFacet(cid, fid, btn) {
   const sumEl = document.getElementById('cfacets_sum_' + cid);
   if (sumEl) {
     sumEl.textContent = cur.length
-      ? `${cur.length}/3: ` + cur.map(id => (FACETS.find(f => f.id === id)?.label || id)).join(' + ')
+      ? `${cur.length}/${facetLimit()}: ` + cur.map(id => (FACETS.find(f => f.id === id)?.label || id)).join(' + ')
       : 'Авто (Славик сам выбирает тон)';
   }
 }
@@ -2986,6 +3003,7 @@ async function saveSettings() {
           art_concepts_enabled: document.getElementById('setArtConceptsEnabled')?.checked ? '1' : '0',
           art_lessons_enabled: document.getElementById('setArtLessonsEnabled')?.checked ? '1' : '0',
           self_growth_enabled: document.getElementById('setSelfGrowthEnabled')?.checked ? '1' : '0',
+          slavik_v35_mode: document.getElementById('setV35').value,
           style_coach_enabled: document.getElementById('setStyleCoachEnabled')?.checked ? '1' : '0',
           style_post_tool_enabled: document.getElementById('setStylePostToolEnabled')?.checked ? '1' : '0',
           style_coach_model: document.getElementById('setStyleCoachModel')?.value || 'opencode-go/glm-5.3-flash',
@@ -3231,6 +3249,13 @@ async function reindexChat(cid) {
     toast(`Индекс обновлён: сообщ=${ix.messages || 0}, память=${ix.memory_items || 0}, сейф=${ix.vault || 0}`, 'success');
     loadAll();
   } catch (e) { toast('Ошибка индексации: ' + e.message, 'error'); }
+}
+
+async function resetEmotion(cid, uid) {
+  try {
+    await api(`/api/emotions/${cid}/${uid}/reset`, { method: 'POST' });
+    await loadAll();
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 async function cancelAgenda(aid) {

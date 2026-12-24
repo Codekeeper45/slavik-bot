@@ -111,6 +111,7 @@ def assemble_chat_messages(
     trigger_kind: str = "direct",
     trigger_reason: str = "",
     style_coach_block: str = "",
+    affect_anchor: str = "",
     forwarded: bool = False,
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
@@ -328,16 +329,11 @@ def assemble_chat_messages(
         )
     elif trigger_kind in ("context_ai", "spontaneous"):
         volatile_parts.append(
-            f"Контекст момента: напрямую к тебе не обращались — ты сам решил вклиниться после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
-            "Не будь скучным комментатором последних двух строк, не поддакивай и не пиши книжных афоризмов. "
-            "Принеси живую инициативу: неожиданное воспоминание из чата/памяти, смешную байку или анекдот (включая острый/чёрный юмор к месту), "
-            "меткий стикер (`send_sticker`), локальный мем (`media_vault`), опрос, быстрый фактчекинг или спонтанный визуальный/кодовый ход; если добавить реально нечего — `[SILENT]`."
-            + (
-                " Это вклинивание по решению Decision-1: если утверждаешь спорный факт — проверь первоисточник, "
-                "и не отвечай за другого человека на вопрос, заданный лично ему."
-                if trigger_kind == "context_ai"
-                else ""
-            )
+            f"Контекст момента: напрямую к тебе не обращались — ты просто читаешь чат после реплики {safe_sender} (#{msg_id}){trig_tail}.{speaker_sep_note} "
+            "Молчать (`[SILENT]`) здесь абсолютно нормально, как и ограничиться одной эмодзи-реакцией (`react_to_message`) или метким стикером без текста. "
+            "Не вставляй дежурную подъёбку комментатора, не пересказывай слова автора своими словами, не читай непрошеных лекций/фактчеков со ссылками в болтовне "
+            "и не отвечай за другого человека на вопрос, заданный лично ему. "
+            "Пиши текстом только если реально есть короткий живой ход, неожиданный поворот или человеческая реакция от себя — без вступления и копирайтерских ярлыков."
         )
     elif trigger_kind == "bot_callback_prompt":
         volatile_parts.append(
@@ -354,6 +350,8 @@ def assemble_chat_messages(
     # The director's note goes last, right before generation (the 7-8 December order).
     if style_coach_block and style_coach_block.strip():
         volatile_parts.append(style_coach_block.strip())
+    if affect_anchor:
+        volatile_parts.append(affect_anchor)
     volatile_tail = "\n\n".join(volatile_parts)
 
     out_msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]

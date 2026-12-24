@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
@@ -22,6 +22,8 @@ sources:
     resource: repo://slavik_bot/commands.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
+  - id: openwiki-source-1064d04439b23cf047f17fd5
+    resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
     resource: repo://slavik_bot/fish_voice.py
   - id: openwiki-source-f37d3e1735d871ff717d80f8
@@ -46,10 +48,12 @@ sources:
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
+
+В v35 для оценки эмоций используется отдельный короткий маршрут gemini-decision-2 с резервом gpt-6-luna-decision без ScaleDown. Первой попытке выделяется до 950 мс, всему расчёту до 1550 мс. Ожидание на стыке с подготовкой ответа ограничено остатком бюджета и 400 мс. Сырые ответы классификатора исключены из события decision_api_call.
 
 На v34.4 фоновый GLM 5.3 Flash при исключении может повторить запрос через второй настроенный маршрут. Совет приходит до первого ответа либо на продолжении после инструмента. Длительность генерации и факт передачи различаются.
 

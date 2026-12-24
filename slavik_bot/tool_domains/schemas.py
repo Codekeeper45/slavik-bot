@@ -15,10 +15,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж (`ffmpeg`, `read_skill('video_studio')`), стримы (`stream_moments`), OCR, код. "
-                "Docker (1ГБ, 2CPU, /workspace 250МБ, без сети и `glob('/**')`). "
+                "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж (`ffmpeg`, `read_skill('video_studio')`), стримы (`stream_moments`), OCR, код, скачать песню/файл из сети. "
+                "Docker (1ГБ, 2CPU, /workspace 250МБ; сеть через SDK). "
                 "Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`/`edit_my_message`. "
-                "SDK: `download_media`, `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, compare_records, help_api."
+                "SDK: `download_audio`, `download_media`, `fetch_file` (любой файл ≤48МБ), `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, compare_records, help_api."
             ),
             "parameters": {
                 "type": "object",

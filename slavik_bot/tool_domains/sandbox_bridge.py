@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import urllib.parse
 
 from ._shared import *  # noqa: F401,F403
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
@@ -1717,23 +1718,75 @@ class SandboxBridgeMixin:
                 "tier": sub.get("tier", "free"),
             }
 
-        if method == "fetch_file":
-            self._consume_rpc_budget("web", non_owner_max=6)
+        if method in ("fetch_file", "download_file"):
+            self._consume_rpc_budget("web", non_owner_max=6, owner_max=15)
             url = str(args.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                raise ValueError("Укажи корректный http/https URL файла")
             allow_nsfw_f = bool(c.chat.get("allow_nsfw", 0))
             bad_u, reason_u = is_hard_banned_web_query_or_url(url) if allow_nsfw_f else is_unsafe_web_query_or_url(url)
             if bad_u:
                 raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL заблокирован фильтром безопасности ({reason_u}).")
-            ir = await safe_get(url, max_bytes=15 * 1024 * 1024, timeout=22.0)
+            req_hdrs: dict[str, str] = {}
+            ref_s = str(args.get("referer") or "").strip()
+            if ref_s.startswith(("http://", "https://")):
+                req_hdrs["Referer"] = ref_s[:400]
+            max_b = 48 * 1024 * 1024
+            ir = await safe_get(
+                url,
+                max_bytes=max_b,
+                timeout=45.0,
+                max_redirects=6,
+                headers=(req_hdrs or None),
+            )
             ir.raise_for_status()
             if ir.truncated:
-                raise RuntimeError("Файл превышает лимит 15 МБ")
+                raise RuntimeError("Файл превышает лимит 48 МБ (потолок загрузки Telegram)")
+            ctype = (ir.content_type or "").split(";", 1)[0].strip().lower()
+            raw_fn_arg = str(args.get("filename") or "").strip()
+            final_url = str(getattr(ir, "url", "") or url)
+            url_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(final_url).path)).name
+            cd_hdr = str((ir.headers or {}).get("content-disposition") or "")
+            cd_name = ""
+            if cd_hdr:
+                m_utf8 = re.search(r"filename\*\s*=\s*(?:utf-8''|UTF-8'')([^;\r\n]+)", cd_hdr)
+                if m_utf8:
+                    cd_name = urllib.parse.unquote(m_utf8.group(1).strip().strip("\"'"))
+                else:
+                    m_plain = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', cd_hdr)
+                    if m_plain:
+                        cd_name = (m_plain.group(1) or m_plain.group(2) or "").strip().strip("\"'")
+            wants_html = (
+                bool(args.get("allow_html", False))
+                or raw_fn_arg.lower().endswith((".html", ".htm"))
+                or url_name.lower().endswith((".html", ".htm"))
+            )
+            if ctype in ("text/html", "application/xhtml+xml") and not wants_html:
+                raise RuntimeError(
+                    "По ссылке открылась HTML-страница, а не сам файл — для песни/видео используй "
+                    "download_audio()/download_media(), или вытащи прямую ссылку на скачивание через fetch_url/web_extract."
+                )
             if self._sniff_img_bytes(ir.content)[0]:
-                await self._assert_media_safe(ir.content, mime=ir.content_type, label=f"fetch:{url[:70]}")
-            ext = mimetypes.guess_extension(ir.content_type) or ".bin"
-            if ir.content_type == "image/jpeg":
+                await self._assert_media_safe(ir.content, mime=ctype, label=f"fetch:{url[:70]}")
+            mime_ext_map = {
+                "image/jpeg": ".jpg",
+                "audio/mpeg": ".mp3",
+                "audio/mp4": ".m4a",
+                "audio/ogg": ".ogg",
+                "application/pdf": ".pdf",
+                "application/zip": ".zip",
+                "application/vnd.android.package-archive": ".apk",
+            }
+            ext = mime_ext_map.get(ctype) or mimetypes.guess_extension(ctype) or ".bin"
+            if ext in (".jpe", ".jpeg"):
                 ext = ".jpg"
-            fname = _safe_fname(args.get("filename"), f"web_{uuid.uuid4().hex[:8]}{ext}")
+            inferred = cd_name or (url_name if "." in url_name and len(url_name) <= 120 else "")
+            fallback_name = _safe_fname(inferred, f"web_{uuid.uuid4().hex[:8]}{ext}")
+            if not Path(fallback_name).suffix:
+                fallback_name += ext
+            fname = _safe_fname(raw_fn_arg, fallback_name)
+            if raw_fn_arg and not Path(fname).suffix:
+                fname += Path(fallback_name).suffix or ext
             dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ir.content, root=self._ws_root())
             return f"/workspace/{dest.name}"

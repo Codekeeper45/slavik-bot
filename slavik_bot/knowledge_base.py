@@ -417,7 +417,7 @@ async def sync_lore_vector_index(
     """Index `lore` rows into `vec_index` + `vec_fts` (`kind='lore'`, strictly scoped by `chat_id` / `0` for global)."""
     if vec_mem is None or getattr(db, "conn", None) is None:
         return 0
-    rows = await db.list_lore()
+    rows = await db.list_lore(raw=True)
     wanted_slugs = {str(s).strip() for s in (slugs or ()) if str(s).strip()}
     items: list[dict[str, Any]] = []
     live_ids: set[int] = set()
@@ -601,7 +601,7 @@ async def search_lore_hybrid(
                 f_rows = await db.fts_search_vec(sc, fts_q, kinds=["lore"], limit=12)
                 for fr in f_rows:
                     rid = int(fr.get("ref_id") or 0)
-                    if rid in visible_by_id:
+                    if rid in visible_by_id and not visible_by_id[rid].get("projected"):
                         # SQLite bm25 is negative (more negative = stronger match)
                         fts_scored.append((float(fr.get("bm25_rank") or 0.0), rid))
             except Exception:
@@ -638,7 +638,7 @@ async def search_lore_hybrid(
                 for rv in raw_v:
                     rid = int(rv["ref_id"])
                     vb = rv["vec"]
-                    if rid in visible_by_id and vb and len(vb) == dim * 2:
+                    if rid in visible_by_id and not visible_by_id[rid].get("projected") and vb and len(vb) == dim * 2:
                         valid_pairs.append((rid, vb))
                 if valid_pairs:
                     mat = np.frombuffer(

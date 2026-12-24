@@ -58,6 +58,8 @@ class LivingEngine:
         self._fallback_until: float = 0.0
         self._last_delete_react: dict[int, float] = {}
         self._daily_lock = asyncio.Lock()
+        self._v35_cached = {}
+        self._v35_retry = 0.0
 
     async def _fetch_daily_real_topics(self, day_str: str) -> list[str]:
         """Fetch 2-3 real fresh headlines once a day via free Hermes-style search so Slavik has grounded real-world topics."""
@@ -94,8 +96,162 @@ class LivingEngine:
             log.debug("Daily real topics fetch skipped: %s", e)
             return []
 
+    def _day_v35(self, day):
+        if self._v35_cached.get("date") == day:
+            return self._v35_cached
+        try:
+            data = json.loads((self.daily_dir / "v35" / f"{day}.json").read_text())
+            if data.get("date") == day and data.get("schema") == 2:
+                checked = self._validate_day(data, day, data.get("previous_arc") or {})
+                self._v35_cached = checked
+                return checked
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            pass
+        return {}
+
+    def _fallback_v35_day(self, day: str, weekday: str, prior: dict[str, Any]) -> dict[str, Any]:
+        arc = dict(prior) if isinstance(prior, dict) and prior.get("goal") else {
+            "id": day, "start": day, "days": 3, "goal": "разобраться со скриптом",
+            "step": "кручу мелкий баг", "hour": 14, "status": "active",
+        }
+        return {
+            "schema": 2, "date": day, "weekday": weekday, "vibe": "спокойный рабочий ритм",
+            "sleep": "лёг чуть позже плана",
+            "blocks": [
+                {"from_hour": 0, "to_hour": 8, "activity": "сплю или залипаю в телефон", "mood": "тихо"},
+                {"from_hour": 8, "to_hour": 14, "activity": "раскачиваюсь, учёба и дела", "mood": "сонно"},
+                {"from_hour": 14, "to_hour": 20, "activity": "кручу скрипты и эскизы", "mood": "втянулся"},
+                {"from_hour": 20, "to_hour": 24, "activity": "вечерний отдых, игры или кино", "mood": "ровно"},
+            ],
+            "events": [
+                {"hour": 10, "detail": "чайник вскипятил дважды, пока отвлёкся"},
+                {"hour": 19, "detail": "разбирал старые вкладки в браузере"},
+            ],
+            "arc": arc, "previous_arc": prior if isinstance(prior, dict) else {},
+            "wants": ["доделать мелочь и лечь вовремя"], "topics": [],
+        }
+
+    def _visible_day(self):
+        day, hour, weekday = self._today_local()
+        plan = self._day_v35(day) or self._fallback_v35_day(day, weekday, {})
+        arc = plan.get("arc") or {}
+        # Never expose future blocks to the panel, coaches or proactive prompts.
+        return dict(schema=2, date=day, weekday=weekday, vibe=plan.get("vibe", ""),
+                    blocks=[b for b in plan.get("blocks", []) if b["from_hour"] <= hour < b["to_hour"]],
+                    events=[e for e in plan.get("events", []) if e["hour"] <= hour],
+                    arc=arc if arc.get("hour", 24) <= hour else plan.get("previous_arc", {}),
+                    topics=[], wants=plan.get("wants", []))
+
+    @staticmethod
+    def _trim_word(text: str, limit: int) -> str:
+        s = re.sub(r"\s+", " ", str(text or "")).strip()
+        if len(s) <= limit:
+            return s
+        cut = s[:limit].rsplit(" ", 1)[0].strip(" ,;:-·")
+        return cut if len(cut) >= limit // 2 else s[:limit].rstrip()
+
+    @staticmethod
+    def _validate_day(data, day, prior):
+        blocks = list(data["blocks"])
+        events = [dict(e) for e in data["events"]][:3]
+        wants = [str(w).strip()[:80] for w in (data.get("wants") or []) if str(w).strip()][:2]
+        arc = dict(data["arc"])
+        if not (3 <= len(blocks) <= 8 and 1 <= len(events) <= 3 and wants):
+            raise ValueError("day shape")
+        # Auto-repair minor boundary/gap glitches from aux LLMs while rejecting broken structures.
+        norm_blocks = []
+        end = 0
+        for idx, block in enumerate(blocks):
+            fh = int(block["from_hour"])
+            th = int(block["to_hour"])
+            act = str(block.get("activity") or "").strip()
+            if not act:
+                raise ValueError("day coverage")
+            if idx == 0 and fh > 0:
+                fh = 0
+            elif fh != end:
+                fh = end
+            if idx == len(blocks) - 1 and th < 24 and (24 - th) <= 2:
+                th = 24
+            if not (end < th <= 24):
+                raise ValueError("day coverage")
+            norm_blocks.append(dict(from_hour=fh, to_hour=th, activity=act[:100], mood=str(block.get("mood") or "")[:40]))
+            end = th
+        if end != 24 or not all(type(e["hour"]) is int and 0 <= e["hour"] < 24 for e in [*events, arc]):
+            raise ValueError("invalid hours")
+        for e in events:
+            e["detail"] = LivingEngine._trim_word(e["detail"], 110)
+        if prior:
+            arc.update({key: prior[key] for key in ("id", "goal", "start", "days")})
+        else:
+            arc.update(id=day, start=day)
+        if type(arc["days"]) is not int or not 2 <= arc["days"] <= 5 or arc["status"] not in ("active","done","dropped"):
+            raise ValueError("invalid arc")
+        age = (datetime.fromisoformat(day) - datetime.fromisoformat(arc["start"])).days + 1
+        if not 1 <= age <= arc["days"]:
+            raise ValueError("arc duration")
+        if age == 1 and arc["status"] != "active":
+            arc["status"] = "active"
+        elif age >= arc["days"] and arc["status"] == "active":
+            arc["status"] = "done"
+        return dict(schema=2, date=day, blocks=norm_blocks, events=sorted(events, key=lambda e: e["hour"]),
+                    arc=dict(arc, goal=LivingEngine._trim_word(arc["goal"], 70), step=LivingEngine._trim_word(arc["step"], 80)),
+                    previous_arc=prior, wants=wants, sleep=LivingEngine._trim_word(str(data.get("sleep", "")), 90),
+                    vibe=LivingEngine._trim_word(data["vibe"], 55))
+
+    async def _generate_v35(self):
+        from .persona import SLAVIK_SELF_CORE_V35
+        async with self._daily_lock:
+            day, _, weekday = self._today_local()
+            if self._day_v35(day) or time.monotonic() < self._v35_retry:
+                return self._visible_day()
+            folder = self.daily_dir / "v35"
+            today = datetime.fromisoformat(day)
+            recent, yesterday = [], {}
+            for n in range(1, 6):
+                date = (today - timedelta(days=n)).date().isoformat()
+                try:
+                    old = json.loads((folder / f"{date}.json").read_text())
+                    recent.extend(e["detail"] for e in old["events"])
+                    if n == 1:
+                        yesterday = old
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            prior = yesterday.get("arc", {})
+            if not isinstance(prior, dict) or prior.get("status") != "active":
+                prior = {}
+            prompt = f"""{SLAVIK_SELF_CORE_V35}
+Собери обычный день {day}, {weekday}. Будни: учёба и заказы. Выходные: выдохнуть или догнать дела.
+Вчерашний сон: {yesterday.get('sleep','')}. Утро медленное, ночью легко увлечься, после шума тянет в тишину.
+После ссоры сначала общаешься по делу, тепло возвращается постепенно. Сцен с людьми из чатов не придумывай.
+Не повторяй ситуации последних пяти дней: {recent}. Не сочиняй новостей, отправок, выполнения поручений.
+Вчерашняя арка: {prior}. Продолжи её на шаг, можно застрять, в последний день заверши или брось.
+Если открытой арки нет, начни одну личную историю на 2–5 дней со статусом active.
+Строго JSON, все часы целые местные. vibe до 50 знаков, sleep про сон, wants 1–2 желания.
+blocks: 4–6 блоков подряд от 0 до 24 без пробелов с from_hour,to_hour,activity,mood.
+events: 2–3 мелких бытовых события с hour (0–23), detail. arc: объект goal, days, hour, step, status (active/done/dropped).
+Только короткие фразы. Не анонсируй будущие события в текущем блоке."""
+            try:
+                res = await self.llm.chat_complete([{"role":"user","content":prompt}],
+                    model=await self.db.get_setting("aux_model", self.aux_model_default),
+                    temperature=0.75, reasoning_effort="none", max_tokens=1400, session_key="daily_life_gen")
+                text = res["content"]
+                data = self._validate_day(json.loads(text[text.index("{"):text.rindex("}")+1]), day, prior)
+                if self.db.v35_mode != "off" and day == self._today_local()[0]:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    tmp = folder / f"{day}.tmp"
+                    tmp.write_text(json.dumps(data, ensure_ascii=False))
+                    tmp.replace(folder / f"{day}.json")
+                    self._v35_cached = data
+            except Exception as exc:
+                log.warning("Daily v35: %s", type(exc).__name__)
+                self._v35_retry = time.monotonic() + 600
+            return self._visible_day()
+
     def get_cached_daily_life(self) -> dict[str, Any]:
         """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status and hot turn path)."""
+        if getattr(self.db, "v35_mode", "off") != "off":
+            return self._visible_day()
         day_str, _, weekday = self._today_local()
         if self._cached_day == day_str and self._cached_daily:
             return self._cached_daily
@@ -152,6 +308,8 @@ class LivingEngine:
         return events[-16:]
 
     async def get_or_generate_daily_life(self) -> dict[str, Any]:
+        if getattr(self.db, "v35_mode", "off") != "off":
+            return await self._generate_v35()
         day_str, _, weekday = self._today_local()
         if self._cached_day == day_str and self._cached_daily:
             return self._cached_daily
@@ -309,6 +467,15 @@ class LivingEngine:
             return dl
 
     def format_daily_life_hint(self, dl: dict[str, Any]) -> str:
+        if dl.get("schema") == 2:
+            arc = dl.get("arc") or {}
+            cur = (dl.get("blocks") or [{}])[0]
+            event = (dl.get("events") or [{}])[-1]
+            parts = [dl.get("vibe", ""), self._trim_word(str(cur.get("activity", "")), 45)]
+            if arc and arc.get("goal"):
+                parts.append(f"{self._trim_word(arc['goal'], 35)}: {self._trim_word(arc.get('step', ''), 45)}")
+            parts.append(self._trim_word(event.get("detail", ""), 80))
+            return self._trim_word(" · ".join(filter(None, parts)), 220)
         _, hour, _ = self._today_local()
         blocks = dl.get("blocks") or []
         cur = None

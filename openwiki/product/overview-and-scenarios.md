@@ -10,7 +10,7 @@ tags:
   - telegram-userbot
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-ca9eabc24825e6ff0edc2967
     resource: repo://DESIGN.md
@@ -22,14 +22,22 @@ sources:
     resource: repo://slavik_bot/commands.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-a75c95ae33635ca874d0c631
+    resource: repo://slavik_bot/living_engine.py
+  - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
+    resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-aff942a1f1a815aa6626d740
+    resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-b682f18ea0656935c64dd889
     resource: repo://slavik_bot/tool_domains/chat_info.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Продукт Slavik Bot: назначение, возможности и сценарии
+
+В v35 у Славы появляется художественный бытовой канон. Фон дня показывает занятие текущего часа и уже наступившие события. В ответе о делах коучу предлагается выбрать одну конкретную деталь.
 
 При проверке сценария с фоновым артом различайте постановку в очередь, формирование файла и получение сообщения в Telegram. Для управления чужим заданием проверяйте адресата каждого действия.
 
@@ -87,7 +95,7 @@ flowchart LR
 | **Арты со style/hand lock, мульти-арт `TurnAlbum`, стикеры и Media Gate** | Реализовано | Фоновые арт-задачи с Prompt Master (сохранение плотности/освещения/плана рефа и явная L/R геометрия рук), Visual QA с проверкой хиральности кистей и `in_place` ремонтом, cast sheet до 12 участников, `art_evidence` (`art_concepts_enabled`), опциональные ночные уроки `art_lessons` (`/слартопыт` / `art_lessons_enabled`), `TurnAlbum` до 6 картинок, RefEngine 2.0, официальный стикерпак и fail-closed `MediaEgressGate`. |
 | **Голос (STT и TTS)** | Реализовано | Расшифровка входящих голосовых и кружков (`video_note`), прямой Google STT с эскалируемым 429-кулдауном и OpenRouter fallback (`word_times` / `hear_clip`), видео-зрение `meta/muse-ember-1.1:free`; синтез речи через **Fish Audio (`s3-pro-free`)** с 20 верифицированными голосами каста ТостерСкрипт, защитой неозвученных персонажей и многоголосым NumPy PCM дубляжом, резерв `Gemini TTS` и `edge-tts`. |
 | **Квоты, ЧС и защищённый сброс** | Реализовано | 5 тарифов (`FREE..MAX`), 5ч окно + суточный лимит + динамическое сжатие, сохранение заглушек квот/антифлуда в БД, детектор повторов `_repeat_request_note`, `strict_hard_limits`, `skip_cooldown`, сквозной игнор-лист и двухшаговый `/славик сброс` с 2-мин кодом и приватным автобэкапом `0600`. |
-| **Веб-панель (все 32 настройки), провайдеры и Shadow Bench** | Реализовано | Полная синхронизация всех 32 глобальных настроек (дуэт GLM, `browser_agent_model`, `video_model`, `video_director_effort`, `afterthought`/`domain_study`, `art_lessons`/`art_concepts`/`self_growth`, произвольный OpenAI-совместимый `custom/*`), статус Camofox и фоновых браузер-задач, виджет здоровья провайдеров (`/api/v2/providers/health`), 6-фазный Waterfall, биллинг, Экзамен и Shadow Bench. |
+| **Веб-панель (все 32 настройки), провайдеры и Shadow Bench** | Реализовано | Полная синхронизация всех 35 глобальных настроек (дуэт GLM, `browser_agent_model`, `video_model`, `video_director_effort`, `afterthought`/`domain_study`, `art_lessons`/`art_concepts`/`self_growth`, произвольный OpenAI-совместимый `custom/*`), статус Camofox и фоновых браузер-задач, виджет здоровья провайдеров (`/api/v2/providers/health`), 6-фазный Waterfall, биллинг, Экзамен и Shadow Bench. |
 | **Саморастущие навыки (Skills Forge)** | Реализовано с ручной модерацией | Готовые плейбуки в `skills/` + черновики `skill_drafts` с ручным одобрением Embro в панели. |
 | **Техдолг монолитов** | В планах / техдолг | `tools.py` (`1 886` строк) и `sandbox_bridge.py` (`1 991`) ниже 2 000 строк; в фокусе Уровня 5 остаются 7 монолитов (`tg_client.py`, `db.py`, `memory_engine/engine.py`, `llm.py`, `art_pipeline.py`, `web_ui.html`, `commands.py`). |
 

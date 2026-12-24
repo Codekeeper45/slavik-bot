@@ -11,20 +11,24 @@ tags:
   - quieter
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T04:14:59.557Z
+    at: 2026-12-24T08:51:57.445Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-1064d04439b23cf047f17fd5
+    resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-512de4c01c3489ab83e91663
     resource: repo://slavik_bot/quotas.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-d2fee580b7705edc07a28094
     resource: repo://slavik_bot/tools.py
-generated: { by: "codex", at: "2026-12-24T04:14:59.557Z" }
+generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ---
 
 # Квоты, тарифные планы, управление активностью и защита от флуда
+
+Оценка эмоций v35 запускается внутри уже принятого хода. Порог входа в диалог и права на действия остаются в прежнем контуре. Режим чата определяет доступность дополнительных вопросов о взаимности.
 
 Возврат за управление работой происходит после инструментов при наличии списания за окно. Условие проверяет общий признак `managed_own_work`, имена инструментов, отсутствие новых артов и режим строгих лимитов. В смешанном ходе разные действия одного инструмента могут получить один общий возврат.
 
