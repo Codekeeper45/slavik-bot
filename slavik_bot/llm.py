@@ -1146,7 +1146,7 @@ class LLMClient:
                 break
             per_try_s = min(rem_s, max(2.5, total_budget * (0.65 if idx_c == 0 and len(candidates) > 1 else 1.0)))
             if allow_short_timeout:
-                per_try_s = min(rem_s, 1.20) if idx_c == 0 else rem_s
+                per_try_s = min(rem_s, round(total_budget * 0.64, 2)) if idx_c == 0 else rem_s
             hdrs = self._opencode_headers(session_key)
             payload = {
                 "model": cand,

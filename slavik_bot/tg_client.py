@@ -4704,11 +4704,9 @@ class SlavikUserbot:
         _get_cached_dl = getattr(self.living, "get_cached_daily_life", None)
         if callable(_get_cached_dl):
             dl = _get_cached_dl()
-            if not (dl or {}).get("blocks"):
+            if not (dl or {}).get("blocks") or (dl or {}).get("_is_fallback"):
                 self._spawn_bg(self.living.get_or_generate_daily_life())
-                dl_hint = ""
-            else:
-                dl_hint = self.living.format_daily_life_hint(dl)
+            dl_hint = self.living.format_daily_life_hint(dl) if (dl or {}).get("blocks") else ""
         else:
             dl = await self.living.get_or_generate_daily_life()
             dl_hint = self.living.format_daily_life_hint(dl)

@@ -133,14 +133,18 @@ class LivingEngine:
 
     def _visible_day(self):
         day, hour, weekday = self._today_local()
-        plan = self._day_v35(day) or self._fallback_v35_day(day, weekday, {})
+        saved = self._day_v35(day)
+        plan = saved or self._fallback_v35_day(day, weekday, {})
         arc = plan.get("arc") or {}
         # Never expose future blocks to the panel, coaches or proactive prompts.
-        return dict(schema=2, date=day, weekday=weekday, vibe=plan.get("vibe", ""),
-                    blocks=[b for b in plan.get("blocks", []) if b["from_hour"] <= hour < b["to_hour"]],
-                    events=[e for e in plan.get("events", []) if e["hour"] <= hour],
-                    arc=arc if arc.get("hour", 24) <= hour else plan.get("previous_arc", {}),
-                    topics=[], wants=plan.get("wants", []))
+        out = dict(schema=2, date=day, weekday=weekday, vibe=plan.get("vibe", ""),
+                   blocks=[b for b in plan.get("blocks", []) if b["from_hour"] <= hour < b["to_hour"]],
+                   events=[e for e in plan.get("events", []) if e["hour"] <= hour],
+                   arc=arc if arc.get("hour", 24) <= hour else plan.get("previous_arc", {}),
+                   topics=[], wants=plan.get("wants", []))
+        if saved is None:
+            out["_is_fallback"] = True
+        return out
 
     @staticmethod
     def _trim_word(text: str, limit: int) -> str:
