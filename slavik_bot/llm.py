@@ -1718,10 +1718,19 @@ class LLMClient:
                     err_obj = data.get("error") if isinstance(data, dict) else data
                     err_code = 0
                     if isinstance(err_obj, dict):
+                        raw_code = err_obj.get("code")
                         try:
-                            err_code = int(err_obj.get("code") or 0)
+                            err_code = int(raw_code or 0)
                         except (TypeError, ValueError):
-                            err_code = 0
+                            low_code = str(raw_code or "").strip().lower()
+                            if low_code in ("rate_limit", "rate_limit_exceeded", "too_many_requests"):
+                                err_code = 429
+                            elif low_code in ("insufficient_credits", "insufficient_quota", "payment_required"):
+                                err_code = 402
+                            elif low_code in ("model_not_found", "not_found"):
+                                err_code = 404
+                            else:
+                                err_code = 0
                     if err_code in (402, 404, 429, 502, 503, 504):
                         if err_code == 402 and base_url == self.settings.openrouter_base_url:
                             self._openrouter_402_until = max(

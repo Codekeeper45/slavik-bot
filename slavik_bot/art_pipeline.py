@@ -1163,10 +1163,22 @@ class ArtPipeline:
         lim_n = max(1, min(8, int(limit)))
         # When verify_canon=True, inspect a wider pool (up to 8 tiles) BEFORE slicing to lim_n so text-rank #4 canon isn't missed!
         pool_n = max(lim_n, min(8, lim_n * 2)) if verify_canon else lim_n
+        # Prevent Slavik's own past generated arts from crowding out original chat uploads (at most 1 self-art when originals exist, 0 for rt=='canon')
+        orig_ranked = [x for x in ranked if not x[0].get("is_self_generated")]
+        gen_ranked = [x for x in ranked if x[0].get("is_self_generated")]
+        if orig_ranked:
+            max_gen = 0 if rt == "canon" else min(1, max(0, pool_n - len(orig_ranked)) + (1 if gen_ranked and gen_ranked[0][1] > orig_ranked[0][1] + 0.05 else 0))
+            if max_gen > 0 and len(orig_ranked) >= pool_n:
+                selected_ranked = orig_ranked[: pool_n - 1] + gen_ranked[:1]
+            else:
+                selected_ranked = (orig_ranked[:pool_n] + gen_ranked[: max(0, pool_n - len(orig_ranked))])[:pool_n]
+            selected_ranked.sort(key=lambda x: (0 if x[0].get("is_self_generated") else 1, x[1]), reverse=True)
+        else:
+            selected_ranked = ranked[:pool_n]
         need_bytes = bool(download or verify_canon)
         results: list[dict[str, Any]] = []
         judge_blobs: list[tuple[int, bytes]] = []
-        for cand, prob in ranked[:pool_n]:
+        for cand, prob in selected_ranked:
             item = {
                 "source": cand["source"],
                 "vault_id": cand.get("vault_id", 0),

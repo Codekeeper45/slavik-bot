@@ -373,17 +373,22 @@ class RefEngine:
             )
             await self.db.conn.commit()
 
-    async def resolve_visual_entity(
-        self, chat_id: int, query: str, *, prefer_canon: bool = False
-    ) -> Optional[dict[str, Any]]:
-        """Match a query against registered Visual Entities (case-inflection aware for Russian),
-        respecting community_oc vs public_canon."""
+    async def resolve_visual_entities(
+        self,
+        chat_id: int,
+        query: str,
+        *,
+        prefer_canon: bool = False,
+        max_entities: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Match ALL distinct registered/learned Visual Entities named in `query` (case-inflection aware),
+        so multi-character queries like 'Гемини Гемма Клод Мистраль' never silently drop 3 of 4 characters."""
         entities = await self.list_visual_entities(chat_id)
         qnorm = _norm_txt(query)
         if not qnorm:
-            return None
+            return []
         q_words = qnorm.split()
-        matches: list[tuple[int, dict[str, Any]]] = []
+        matches: list[tuple[int, int, dict[str, Any]]] = []
         for ent in entities:
             names = [ent["name"], ent["slug"]] + [a.strip() for a in str(ent.get("aliases") or "").split(",") if a.strip()]
             matched = any(_entity_name_matches_query(n, q_words, qnorm) for n in names)
@@ -394,7 +399,15 @@ class RefEngine:
                 prio += 10
             elif not prefer_canon and ent["namespace"] == "community_oc" and int(ent["chat_id"]) == int(chat_id):
                 prio += 10
-            matches.append((prio, ent))
+            # Track earliest mention position in query for deterministic natural ordering
+            pos = len(qnorm)
+            for n in names:
+                nn = _norm_txt(n)
+                if nn:
+                    idx = qnorm.find(nn[:4] if len(nn) >= 4 else nn)
+                    if idx >= 0 and idx < pos:
+                        pos = idx
+            matches.append((prio, -pos, ent))
         if not matches:
             emit_event(
                 "ref_entity_resolve",
@@ -403,27 +416,55 @@ class RefEngine:
                 echo_info=False,
                 data={"query": query[:160], "prefer_canon": prefer_canon, "matched": False},
             )
-            return None
-        matches.sort(key=lambda x: -x[0])
-        if len({d["slug"] for score,d in matches if score == matches[0][0] and d["namespace"]=="real_person"}) > 1:
-            return None  # same display name: address by account or inspect the alternatives
-        chosen = matches[0][1]
-        emit_event(
-            "ref_entity_resolve",
-            chat_id=int(chat_id),
-            ok=True,
-            echo_info=False,
-            data={
-                "query": query[:160],
-                "prefer_canon": prefer_canon,
-                "matched": True,
-                "name": chosen.get("name", ""),
-                "slug": chosen.get("slug", ""),
-                "namespace": chosen.get("namespace", ""),
-                "anchor_media_ids": (chosen.get("anchor_media_ids") or [])[:8],
-            },
-        )
+            return []
+        matches.sort(key=lambda x: (-x[0], -x[1]))
+        # Guard ambiguous same-display-name real_person collisions
+        real_by_name: dict[str, set[str]] = {}
+        for _, _, d in matches:
+            if d.get("namespace") == "real_person":
+                real_by_name.setdefault(_norm_txt(str(d.get("name") or "")), set()).add(str(d.get("slug") or ""))
+        chosen: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        seen_slugs: set[str] = set()
+        for _, _, d in matches:
+            sl = str(d.get("slug") or "")
+            nm = _norm_txt(str(d.get("name") or ""))
+            if d.get("namespace") == "real_person" and len(real_by_name.get(nm, ())) > 1:
+                continue
+            if sl in seen_slugs or (nm and nm in seen_names):
+                continue
+            seen_slugs.add(sl)
+            if nm:
+                seen_names.add(nm)
+            chosen.append(d)
+            if len(chosen) >= max(1, int(max_entities)):
+                break
+        if chosen:
+            emit_event(
+                "ref_entity_resolve",
+                chat_id=int(chat_id),
+                ok=True,
+                echo_info=False,
+                data={
+                    "query": query[:160],
+                    "prefer_canon": prefer_canon,
+                    "matched": True,
+                    "count": len(chosen),
+                    "names": [c.get("name", "") for c in chosen[:8]],
+                    "name": chosen[0].get("name", ""),
+                    "slug": chosen[0].get("slug", ""),
+                    "namespace": chosen[0].get("namespace", ""),
+                    "anchor_media_ids": (chosen[0].get("anchor_media_ids") or [])[:8],
+                },
+            )
         return chosen
+
+    async def resolve_visual_entity(
+        self, chat_id: int, query: str, *, prefer_canon: bool = False
+    ) -> Optional[dict[str, Any]]:
+        """Match a query against registered Visual Entities (returns top single entity)."""
+        ents = await self.resolve_visual_entities(chat_id, query, prefer_canon=prefer_canon, max_entities=1)
+        return ents[0] if ents else None
 
     # ==========================================================================
     # 2. Separated Media Indexing (caption_text vs ocr_text ON PIXELS vs visual_desc)

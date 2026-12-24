@@ -789,14 +789,18 @@ class ToolDispatchMixin:
                 app_ref = str(args.get("appearance") or "").strip()
                 v_canon = bool(args.get("verify_canon", False))
                 prec = str(args.get("precision") or "strict").strip().lower()
-                # AI decides ref_type explicitly (default "any" — zero substring keyword sniffing!)
-                ref_type_arg = str(args.get("ref_type") or "any").strip().lower()
+                # AI decides ref_type explicitly (default "any" — auto-promote to "canon" when prefer_canon=True)
+                prefer_canon_arg = bool(args.get("prefer_canon", False))
+                ref_type_arg = str(args.get("ref_type") or ("canon" if prefer_canon_arg else "any")).strip().lower()
                 if ref_type_arg not in ("any", "canon", "fanart"):
                     ref_type_arg = "any"
                 snd_f = str(args.get("sender") or "").strip()
                 mk_f = str(args.get("media_kind") or "all").strip().lower()
                 lim_f = max(1, min(8, int(args.get("limit") or 6)))
-                inc_self = bool(args.get("include_self_generated", True))
+                if "include_self_generated" in args:
+                    inc_self = bool(args.get("include_self_generated"))
+                else:
+                    inc_self = not prefer_canon_arg
                 exp_packs = [str(p).strip() for p in (args.get("pack_names") or []) if str(p).strip()] if isinstance(args.get("pack_names"), list) else []
 
                 # Multi-entity parallel path: when 2+ separate queries are given (e.g. queries=["Мистраль", "Гемма"]),
@@ -823,18 +827,23 @@ class ToolDispatchMixin:
                             )
                         if c.ref_engine is not None:
                             try:
-                                ent_s = await c.ref_engine.resolve_visual_entity(
-                                    c.chat_id, sub_q, prefer_canon=bool(args.get("prefer_canon", False))
-                                )
-                                if ent_s and ent_s.get("observations"):
-                                    from ..visual_identity import brief
-                                    e_lines.append(brief(ent_s["observations"]))
-                                elif ent_s:
-                                    e_lines.append(
-                                        f"★ VISUAL ENTITY [{ent_s['namespace']}] «{ent_s['name']}»: "
-                                        f"anchor_media_ids={ent_s['anchor_media_ids']} | must_have: {ent_s['must_have'] or '—'} | "
-                                        f"НЕ ПУТАТЬ: {ent_s['not_to_confuse_with'] or '—'}"
-                                    )
+                                _multi_fn = getattr(c.ref_engine, "resolve_visual_entities", None)
+                                if callable(_multi_fn):
+                                    ents_s = await _multi_fn(c.chat_id, sub_q, prefer_canon=prefer_canon_arg, max_entities=6)
+                                else:
+                                    _one = await c.ref_engine.resolve_visual_entity(c.chat_id, sub_q, prefer_canon=prefer_canon_arg)
+                                    ents_s = [_one] if _one else []
+                                per_obs = 2 if len(ents_s) >= 3 else 4
+                                for ent_s in ents_s:
+                                    if ent_s and ent_s.get("observations"):
+                                        from ..visual_identity import brief
+                                        e_lines.append(brief(ent_s["observations"][:per_obs]))
+                                    elif ent_s:
+                                        e_lines.append(
+                                            f"★ VISUAL ENTITY [{ent_s['namespace']}] «{ent_s['name']}»: "
+                                            f"anchor_media_ids={ent_s['anchor_media_ids']} | must_have: {ent_s['must_have'] or '—'} | "
+                                            f"НЕ ПУТАТЬ: {ent_s['not_to_confuse_with'] or '—'}"
+                                        )
                             except Exception:
                                 pass
                         sub_hits = await c.art.find_chat_visual_refs(
@@ -936,17 +945,24 @@ class ToolDispatchMixin:
                     )
                 if c.ref_engine is not None:
                     try:
-                        prefer_canon = bool(args.get("prefer_canon", False))
-                        ent = await c.ref_engine.resolve_visual_entity(c.chat_id, q_ref, prefer_canon=prefer_canon)
-                        if ent and ent.get("observations"):
-                            from ..visual_identity import brief
-                            ent_lines.append(brief(ent["observations"]))
-                        elif ent:
-                            ent_lines.append(
-                                f"★ VISUAL ENTITY [{ent['namespace']}] «{ent['name']}»: "
-                                f"anchor_media_ids={ent['anchor_media_ids']} | must_have: {ent['must_have'] or '—'} | "
-                                f"НЕ ПУТАТЬ: {ent['not_to_confuse_with'] or '—'}"
-                            )
+                        prefer_canon = prefer_canon_arg
+                        _multi_fn1 = getattr(c.ref_engine, "resolve_visual_entities", None)
+                        if callable(_multi_fn1):
+                            ents1 = await _multi_fn1(c.chat_id, q_ref, prefer_canon=prefer_canon, max_entities=6)
+                        else:
+                            _one1 = await c.ref_engine.resolve_visual_entity(c.chat_id, q_ref, prefer_canon=prefer_canon)
+                            ents1 = [_one1] if _one1 else []
+                        per_obs1 = 2 if len(ents1) >= 3 else 4
+                        for ent in ents1:
+                            if ent and ent.get("observations"):
+                                from ..visual_identity import brief
+                                ent_lines.append(brief(ent["observations"][:per_obs1]))
+                            elif ent:
+                                ent_lines.append(
+                                    f"★ VISUAL ENTITY [{ent['namespace']}] «{ent['name']}»: "
+                                    f"anchor_media_ids={ent['anchor_media_ids']} | must_have: {ent['must_have'] or '—'} | "
+                                    f"НЕ ПУТАТЬ: {ent['not_to_confuse_with'] or '—'}"
+                                )
                         need_deep_pixel_scan = bool(on_img_txt or exp_packs or mk_f == "sticker")
                         if need_deep_pixel_scan:
                             ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None

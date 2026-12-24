@@ -157,6 +157,29 @@ async def describe(bot, msg, chat, image, *, prompt, **kwargs):
     return text
 
 
+import re
+
+_FANART_OR_ALT_RE = re.compile(
+    r"(?:фанарт|хуманизац|аниме-девушк|девочк|в\s+костюм|снегурочк|кокошник|шапк[аиуе]\s+(?:деда|сант)|дед[а]?\s+мороз|альтернативн)",
+    re.I,
+)
+_NOISY_FRAME_RE = re.compile(
+    r"(?:в\s+облачк|облачк[аеу]|реплик|скриншот|в\s+чате\s+видн|надпись\s+[«\"])",
+    re.I,
+)
+
+
+def _sighting_quality_key(r: dict) -> tuple[int, int, int, float]:
+    """Rank cleaner canonical sightings ahead of fanart/humanizations/speech-bubble stickers."""
+    app = str(r.get("appearance") or "")
+    mdesc = str(r.get("msg_media_desc") or "")
+    sk = str(r.get("source_kind") or "")
+    is_label = 1 if sk in ("label", "correction") else 0
+    is_fanart = 1 if _FANART_OR_ALT_RE.search(app) else 0
+    is_noisy = 1 if _NOISY_FRAME_RE.search(f"{app} {mdesc}") else 0
+    return (is_label, -is_fanart, -is_noisy, float(r.get("changed_at") or 0.0))
+
+
 async def sightings(db, cid, *, query="", subject=0, limit=10):
     """Explicit name and account lookups use the chat index, never shared peers."""
     values = [int(cid)]
@@ -167,7 +190,8 @@ async def sightings(db, cid, *, query="", subject=0, limit=10):
     elif query:
         where += " AND (v.slug IN (?,?) OR lower(v.name)=lower(?) OR lower(m.sender_username)=lower(?) AND v.subject_id>0)"
         values.extend([character_key(query), query, query, query.lstrip("@") or "@"])
-    cur = await db.conn.execute(f"""SELECT v.*,m.sender_username FROM visual_sightings v JOIN messages m
+    cur = await db.conn.execute(f"""SELECT v.*,m.sender_username,m.media_type AS msg_media_type,m.media_desc AS msg_media_desc
+        FROM visual_sightings v JOIN messages m
         ON m.chat_id=v.chat_id AND m.msg_id=v.msg_id AND m.sender_id=v.source_user
         WHERE {where} ORDER BY v.changed_at DESC LIMIT ?""", (*values, int(limit)))
     hits = [dict(r) for r in await cur.fetchall()]
@@ -196,30 +220,47 @@ async def sightings(db, cid, *, query="", subject=0, limit=10):
 
 async def cards(db, cid):
     """Project learned evidence alongside curated cards. User data stays local to its chat."""
-    out = {}
+    by_slug: dict[str, list[dict]] = {}
     for r in await sightings(db, cid, limit=800):
-        d = out.setdefault(r["slug"], {
-            "name": r["name"], "slug": r["slug"], "chat_id": cid, "is_federated": False,
-            "namespace": "real_person" if r["subject_id"] else "community_oc",
-            "aliases": (r["sender_username"] or "") if r["subject_id"] else "",
-            "anchor_media_ids": [], "must_have": "", "not_to_confuse_with": "",
-            "canon_source_url": "", "updated_at": r["changed_at"], "observations": [],
+        by_slug.setdefault(r["slug"], []).append(r)
+    out = []
+    for slug, rows in by_slug.items():
+        # Prefer clean canonical labels over humanized fanart, holiday costumes, or noisy speech-bubble frames
+        ranked = sorted(rows, key=_sighting_quality_key, reverse=True)
+        top_obs = ranked[:4]
+        head = top_obs[0]
+        out.append({
+            "name": head["name"], "slug": slug, "chat_id": cid, "is_federated": False,
+            "namespace": "real_person" if head["subject_id"] else "community_oc",
+            "aliases": (head["sender_username"] or "") if head["subject_id"] else "",
+            "anchor_media_ids": [], "must_have": "",
+            "not_to_confuse_with": ", ".join(dict.fromkeys(n for o in top_obs for n in o.get("others", []))),
+            "canon_source_url": "", "updated_at": max(float(o.get("changed_at") or 0.0) for o in rows),
+            "observations": top_obs,
         })
-        if len(d["observations"]) < 4:
-            d["observations"].append(r)
-            d["not_to_confuse_with"]=", ".join(dict.fromkeys(n for o in d["observations"] for n in o.get("others",[])))
-    return list(out.values())
+    return out
 
 
 def brief(rows):
     provenance = {"label": "надпись на кадре", "caption": "только подпись автора",
                   "correction": "уточнение", "self": "автор представился"}
-    return "\n".join(
-        ("Возможное совпадение, проверь имя: " if r.get("possible_spelling") else "") +
-        f"{r['name']} · ref_msg_ids=[{r['msg_id']}] · {provenance[r['source_kind']]} · "
-        f"{r['location']} {r['appearance']}" +
-        (" · отдельные герои в том же кадре: "+", ".join(r["others"]) if r.get("others") else "") for r in rows
-    )
+    out_lines = []
+    for r in rows:
+        tags = []
+        app = str(r.get("appearance") or "")
+        mdesc = str(r.get("msg_media_desc") or "")
+        if _FANART_OR_ALT_RE.search(app):
+            tags.append("фанарт/костюм")
+        if _NOISY_FRAME_RE.search(f"{app} {mdesc}"):
+            tags.append("текст/скрин")
+        tag_s = f" [{', '.join(tags)}]" if tags else ""
+        out_lines.append(
+            ("Возможное совпадение, проверь имя: " if r.get("possible_spelling") else "") +
+            f"{r['name']} · ref_msg_ids=[{r['msg_id']}] · {provenance[r['source_kind']]}{tag_s} · "
+            f"{r['location']} {r['appearance']}" +
+            (" · отдельные герои в том же кадре: " + ", ".join(r["others"]) if r.get("others") else "")
+        )
+    return "\n".join(out_lines)
 
 
 async def forget(db, cid, *, mid=0, slug="", actor=None, owner=False):

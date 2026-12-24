@@ -291,8 +291,8 @@ async def test_p1_style_coach_custom_fast_timeout_split_and_fallback_metadata():
     assert res["fallback_used"] is True
     assert "TimeoutError" in res["primary_error"]
     assert len(calls) == 2
-    assert calls[0][0] == "custom/glm-5.3-flash" and calls[0][1] <= 4.0
-    assert calls[1][0] == "opencode-go/glm-5.3-flash" and calls[1][1] <= 3.8
+    assert calls[0][0] == "custom/glm-5.3-flash" and calls[0][1] <= 3.5
+    assert calls[1][0] == "opencode-go/glm-5.3-flash" and calls[1][1] <= 4.3
 
 
 @pytest.mark.asyncio

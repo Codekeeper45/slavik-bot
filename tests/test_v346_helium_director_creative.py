@@ -62,12 +62,91 @@ async def test_helium_director_uses_minimal_reasoning_and_falls_back_to_glm():
         timeout=15.0,
     )
     assert res["ok"] is True
-    assert res["model"] == "custom/glm-5.3-flash"
+    assert res["model"] == "opencode-go/glm-5.3-flash"
     assert res["fallback_used"] is True
     assert calls[0]["model"] == "custom/gemini-4-helium"
     assert calls[0]["reasoning_effort"] == "minimal"
     assert calls[0]["timeout"] <= 4.5
-    assert calls[1]["model"] == "custom/glm-5.3-flash"
+    assert calls[1]["model"] == "opencode-go/glm-5.3-flash"
+
+
+@pytest.mark.asyncio
+async def test_style_coach_cooldown_skips_slow_primary_immediately_on_next_turn():
+    calls: list[str] = []
+
+    async def _cc(**kw):
+        calls.append(kw["model"])
+        if kw["model"] == "custom/glm-5.3-flash":
+            raise asyncio.TimeoutError("ikhdev stalled")
+        return {"content": "Живой подкол", "model": kw["model"]}
+
+    llm = _fake_llm(chat_complete=_cc)
+    r1 = await sc.generate_style_coach_hint(
+        llm, chat_id=-100703, chat_title="C", sender_name="А", trigger_text="привет",
+        recent_msgs=[], model="custom/glm-5.3-flash", timeout=12.0,
+    )
+    assert r1["ok"] and r1["model"] == "opencode-go/glm-5.3-flash" and r1["fallback_used"] is True
+    assert calls == ["custom/glm-5.3-flash", "opencode-go/glm-5.3-flash"]
+
+    # Second turn MUST skip cooled primary in 0ms directly to fallback!
+    calls.clear()
+    r2 = await sc.generate_style_coach_hint(
+        llm, chat_id=-100703, chat_title="C", sender_name="А", trigger_text="как дела",
+        recent_msgs=[], model="custom/glm-5.3-flash", timeout=12.0,
+    )
+    assert r2["ok"] and r2["model"] == "opencode-go/glm-5.3-flash"
+    assert r2["primary_error"] == "style_cooldown_skip"
+    assert calls == ["opencode-go/glm-5.3-flash"]
+
+
+@pytest.mark.asyncio
+async def test_multi_entity_ref_resolution_and_canon_sighting_ranking(tmp_path):
+    from slavik_bot.memory_engine import MemoryEngine
+    from slavik_bot.ref_engine import RefEngine
+    from slavik_bot import visual_identity as vi
+
+    db = Database(tmp_path / "refs_v3461.db")
+    await db.connect()
+    try:
+        eng = MemoryEngine(db)
+        await eng.ensure_schema()
+        cid = -100704
+        await db.upsert_chat(cid, "TosterTest", "tostertest")
+        # Seed messages for 4 distinct characters, including clean round Gemma (older) + humanized fanart Gemma (newer!)
+        await db.save_message(cid, 10, 5, "User", "", None, "", media_type="фото", media_desc="чистый круглый кадр")
+        await db.save_message(cid, 11, 5, "User", "", None, "", media_type="стикер", media_desc="аниме-девушка в облачке текста")
+        await db.save_message(cid, 12, 5, "User", "", None, "", media_type="фото", media_desc="фиолетовый шар Солар")
+        await db.save_message(cid, 13, 5, "User", "", None, "", media_type="фото", media_desc="радужный Гемини и чёрный Грок")
+
+        # Older clean canon sighting of Gemma
+        await vi.record(db, cid, 10, [
+            {"name": "Гемма", "kind": "label", "look": "круглый голубой шар с большими глазами", "where": "центр", "evidence": "Гемма"}
+        ], caption="")
+        # Newer noisy humanized anime-girl sticker of Gemma (must rank BELOW clean round canon!)
+        await vi.record(db, cid, 11, [
+            {"name": "Гемма", "kind": "label", "look": "аниме-девушка в пиджаке с облачком текста", "where": "центр", "evidence": "Гемма"}
+        ], caption="")
+        # Solar + Gemini + Grok
+        await vi.record(db, cid, 12, [
+            {"name": "Солар", "kind": "label", "look": "круглый шар фиолетового градиента", "where": "центр", "evidence": "Солар"}
+        ], caption="")
+        await vi.record(db, cid, 13, [
+            {"name": "Гемини", "kind": "label", "look": "радужный круглый шар", "where": "слева", "evidence": "Гемини"},
+            {"name": "Грок", "kind": "label", "look": "чёрный круглый шар в шляпе", "where": "справа", "evidence": "Грок"},
+        ], caption="")
+
+        ref = RefEngine(db, SimpleNamespace())
+        ents = await ref.resolve_visual_entities(cid, "Гемини Гемма Солар Грок", prefer_canon=True)
+        names = [e["name"] for e in ents]
+        assert set(names) == {"Гемини", "Гемма", "Солар", "Грок"}
+
+        # Gemma's #1 observation MUST be the clean round ball (#10), NOT the newer anime-girl sticker (#11)!
+        gemma = next(e for e in ents if e["name"] == "Гемма")
+        assert gemma["observations"][0]["msg_id"] == 10
+        b_txt = vi.brief(gemma["observations"])
+        assert "[фанарт/костюм" in b_txt
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio
