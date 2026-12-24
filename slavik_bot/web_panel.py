@@ -654,6 +654,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "dream_model", "afterthought_model", "domain_study_model", "image_model", "art_director_model", "art_concepts_model", "music_model",
             "tts_provider", "tts_voice", "reasoning_effort", "trigger_aliases", "art_style_prefix",
             "visual_qa_enabled", "art_lessons_enabled", "art_concepts_enabled", "self_growth_enabled",
+            "bg_learning_enabled", "bg_observer_model", "bg_observer_daily_cap",
             "history_keep_days", "toster_archive_chats",
             # Hidden second-layer LLM style-director (GPT ↔ GLM duet) & autonomous browser subagent settings
             "slavik_v35_mode", "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model",
@@ -667,6 +668,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "art_lessons_enabled",
             "art_concepts_enabled",
             "self_growth_enabled",
+            "bg_learning_enabled",
             "style_coach_enabled",
             "style_post_tool_enabled",
         }
@@ -948,6 +950,44 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     async def del_ignore(item_id: int):
         await db.remove_ignored_user(item_id=item_id)
         return {"ok": True}
+
+    @app.get("/api/bg-learning", dependencies=[Depends(require_auth)])
+    async def get_bg_learning():
+        enabled = str(await db.get_setting("bg_learning_enabled", "1")).strip() != "0"
+        daily_cap = int(await db.get_setting("bg_observer_daily_cap", "24") or 24)
+        packs = await db.list_recent_discovered_packs(limit=30) if hasattr(db, "list_recent_discovered_packs") else []
+        for p in packs:
+            p["set_id"] = str(p.get("set_id") or 0)
+            p["set_access_hash"] = str(p.get("set_access_hash") or 0)
+        try:
+            recent = json.loads(await db.get_setting("bg_learning_recent_json", "[]") or "[]")
+            if not isinstance(recent, list):
+                recent = []
+        except Exception:
+            recent = []
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "daily_cap": daily_cap,
+            "discovered_packs": packs,
+            "recent": recent[:30],
+        }
+
+    @app.post("/api/bg-learning/run-now", dependencies=[Depends(require_auth)])
+    async def run_bg_learning_now(kind: str = "all", chat_id: int = 0):
+        out: dict[str, Any] = {"ok": True}
+        if kind in ("all", "stickers") and bot.client and bot.authorized:
+            from .sticker_gif_engine import harvest_discovered_sticker_packs
+            out["stickers"] = await harvest_discovered_sticker_packs(
+                bot.client, db, bot.llm, settings, vec_mem=bot.vec_mem,
+                max_packs_per_tick=1, max_packs_per_day=10,
+            )
+        if kind in ("all", "info") and chat_id:
+            from .memory_engine.bg_observer import run_passive_chat_observer
+            out["observer"] = await run_passive_chat_observer(
+                db, bot.memory_engine, bot.llm, int(chat_id), force=True,
+            )
+        return out
 
     # ---- Stickers & Saved GIFs ----
     @app.get("/api/stickers", dependencies=[Depends(require_auth)])

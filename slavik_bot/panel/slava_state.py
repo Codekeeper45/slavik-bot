@@ -213,6 +213,7 @@ async def attention(bot: Any, db: Any) -> dict[str, Any]:
     drafts = await _count(db, "SELECT COUNT(*) FROM skill_drafts WHERE status = 'pending'")
     # `approved = 0` is Embro's own «выключить», so what is left unchecked is media nobody has described yet.
     stickers = await _count(db, "SELECT COUNT(*) FROM stickers WHERE approved = 1 AND vision_done = 0")
+    queued_packs = await _count(db, "SELECT COUNT(*) FROM discovered_sticker_packs WHERE status = 'queued'")
     gifs = await _count(db, "SELECT COUNT(*) FROM saved_gifs WHERE approved = 1 AND vision_done = 0")
     overdue = await _count(
         db, "SELECT COUNT(*) FROM agenda_items WHERE status IN ('pending', 'sending') AND ping_at < ?", now - 3600.0
@@ -246,6 +247,7 @@ async def attention(bot: Any, db: Any) -> dict[str, Any]:
     add("skills", drafts, "Черновики навыков", "Славик написал рецепты и ждёт одобрения", "skills", "action")
     add("agenda", overdue, "Зависшие напоминания", "Срок прошёл больше часа назад", "dash", "warn")
     add("stickers", stickers, "Стикеры без описания", "Славик не знает, что на них, и выбирает вслепую", "stickers")
+    add("sticker_packs", queued_packs, "Новые стикерпаки из чатов", "Ждут фоновой индексации в простое", "stickers")
     add("gifs", gifs, "GIF без описания", "Их тоже стоит проиндексировать", "stickers")
     return {
         "ts": now,

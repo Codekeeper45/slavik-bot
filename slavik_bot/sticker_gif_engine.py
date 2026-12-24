@@ -362,8 +362,9 @@ async def _describe_sheet_batch(
     kind: str,
     model: str,
     fallback_models: Optional[list[str]] = None,
-) -> dict[str, dict[str, str]]:
-    """Run 1 Vision+OCR call over a numbered 1..N contact sheet and return {index_str: {desc, tags, ocr}}."""
+    check_sfw_safety: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Run 1 Vision+OCR call over a numbered 1..N contact sheet and return {index_str: {desc, tags, ocr, safe}}."""
     if not sheet_jpg or not items_meta or llm is None:
         return {}
     n = len(items_meta)
@@ -372,35 +373,48 @@ async def _describe_sheet_batch(
         for i, m in enumerate(items_meta, 1)
     )
     noun = "стикеров Telegram" if kind == "sticker" else "GIF-анимаций Telegram"
+    safe_clause = (
+        ', "safe": true/false (false если на стикере 18+/порно/обнажёнка/жесть/ненависть, иначе true)'
+        if check_sfw_safety
+        else ""
+    )
     prompt = (
         f"На картинке контакт-лист из {n} {noun} с жёлтыми номерами [1]..[{n}] в левом верхнем углу.\n"
         f"Подсказки (эмодзи/пак/OCR):\n{hints}\n\n"
         "Верни ТОЛЬКО валидный JSON-объект без markdown-блоков, где ключи — строки \"1\"..\"N\", а значения:\n"
         "{\"desc\": \"кратко по-русски (6-14 слов): кто/что изображено, эмоция/выражение, для какой реакции в чате подходит\", "
         "\"ocr\": \"точный видимый текст на картинке (или пустая строка если текста нет)\", "
-        "\"tags\": \"5-8 русских ключевых слов/эмоций через пробел\"}\n"
+        f"\"tags\": \"5-8 русских ключевых слов/эмоций через пробел\"{safe_clause}}}\n"
         "Опиши каждый номер честно и конкретно (не копируй название пака вместо описания!)."
     )
     try:
         kw_vis: dict[str, Any] = {"mime_type": "image/jpeg", "prompt": prompt, "model": model}
         if fallback_models:
             kw_vis["fallback_models"] = fallback_models
+        if not check_sfw_safety:
+            kw_vis["allow_nsfw"] = True
         txt = await llm.vision_describe(sheet_jpg, **kw_vis)
     except Exception as e:
         log.warning("Sticker/GIF batch Vision failed (%s, n=%d): %s", kind, n, e)
         return {}
     parsed = _parse_json_obj(txt or "")
-    out: dict[str, dict[str, str]] = {}
+    out: dict[str, dict[str, Any]] = {}
     for i in range(1, n + 1):
         val = parsed.get(str(i)) or parsed.get(f"[{i}]")
         if isinstance(val, dict):
             d = re.sub(r"\s+", " ", str(val.get("desc") or val.get("description") or "")).strip()[:200]
             t = re.sub(r"\s+", " ", str(val.get("tags") or val.get("mood_tags") or "")).strip()[:160]
             o = re.sub(r"\s+", " ", str(val.get("ocr") or "")).strip()[:140]
+            safe_v = bool(val.get("safe", False)) if check_sfw_safety else True
             if d:
-                out[str(i)] = {"desc": d, "tags": t, "ocr": o}
+                out[str(i)] = {"desc": d, "tags": t, "ocr": o, "safe": safe_v}
         elif isinstance(val, str) and len(val.strip()) >= 5:
-            out[str(i)] = {"desc": re.sub(r"\s+", " ", val).strip()[:200], "tags": "", "ocr": ""}
+            out[str(i)] = {
+                "desc": re.sub(r"\s+", " ", val).strip()[:200],
+                "tags": "",
+                "ocr": "",
+                "safe": (False if check_sfw_safety else True),
+            }
     return out
 
 
@@ -533,6 +547,8 @@ async def sync_all_account_stickers_and_gifs(
         bonus_tag: str = "",
         *,
         skip_if_seen: bool = False,
+        set_id: int = 0,
+        set_access_hash: int = 0,
     ) -> None:
         nonlocal stickers_synced
         if not doc or not getattr(doc, "id", None):
@@ -569,6 +585,8 @@ async def sync_all_account_stickers_and_gifs(
             preserve_existing_meta=True,
             chat_scope=0,
             vision_done=(1 if keep_prev else 0),
+            set_id=int(set_id or 0),
+            set_access_hash=int(set_access_hash or 0),
         )
         stickers_synced += 1
 
@@ -599,7 +617,10 @@ async def sync_all_account_stickers_and_gifs(
                     for did in (getattr(pk, "documents", None) or []):
                         alt_map.setdefault(int(did), str(getattr(pk, "emoticon", "") or ""))
                 for doc in (getattr(full_set, "documents", None) or [])[:max_per_pack]:
-                    await _ingest_sticker_doc(doc, s_short, s_title, alt_map.get(int(doc.id), ""))
+                    await _ingest_sticker_doc(
+                        doc, s_short, s_title, alt_map.get(int(doc.id), ""),
+                        set_id=int(sset.id), set_access_hash=int(sset.access_hash),
+                    )
                 packs_synced += 1
                 await asyncio.sleep(0.05)
             except Exception as pe:
@@ -874,7 +895,8 @@ async def search_stickers_hybrid(
     if not by_id:
         return [], 0.0
 
-    # Apply quality, personal favorite, feedback, and anti-repeat adjustments cleanly
+    # Apply quality, personal favorite, feedback, zombie-demotion, and anti-repeat adjustments cleanly
+    now_ts = time.time()
     final_list: list[tuple[float, dict[str, Any]]] = []
     for did, row in by_id.items():
         sc = scores.get(did, 0.0)
@@ -884,6 +906,16 @@ async def search_stickers_hybrid(
             sc += 0.65
         if did in favs:
             sc += 0.55
+        r_scope = int(row.get("chat_scope") or 0)
+        r_ps = str(row.get("pack_short") or "").strip()
+        is_legacy_zombie = bool(
+            r_scope != 0
+            and not (int(row.get("set_id") or 0) != 0 and int(row.get("set_access_hash") or 0) != 0)
+            and (not r_ps or r_ps.isdigit() or r_ps.startswith("chat_"))
+            and (now_ts - float(row.get("created_at") or 0.0)) > 3600.0
+        )
+        if is_legacy_zombie:
+            sc -= 2.5
         sc += min(0.25, int(row.get("likes_count") or 0) * 0.06)
         sc -= min(0.25, int(row.get("use_count") or 0) * 0.02)
         if did in recent:
@@ -1435,4 +1467,301 @@ async def send_gif_from_tool(
         await executor._record_bot_media(int(sent_sid), "gif", f"GIF (@gif «{q_eff}»): {gdesc[:120]}")
     c.sent_media_in_turn = True
     return f"Гифка найдена в @gif и отправлена (msg_id=#{sent_sid or 0} | doc_id={new_did} | описание: «{gdesc[:100]}»)."
+
+
+async def _append_bg_learning_log(db: Any, entry: dict[str, Any], *, max_entries: int = 40) -> None:
+    """Append a compact entry to `settings['bg_learning_recent_json']` for Admin Panel visibility."""
+    try:
+        raw = await db.get_setting("bg_learning_recent_json", "[]")
+        arr = json.loads(raw or "[]")
+        if not isinstance(arr, list):
+            arr = []
+    except Exception:
+        arr = []
+    arr.insert(0, entry)
+    try:
+        await db.set_setting("bg_learning_recent_json", json.dumps(arr[:max_entries], ensure_ascii=False))
+    except Exception:
+        pass
+
+
+async def harvest_discovered_sticker_packs(
+    client: Any,
+    db: Any,
+    llm: Any,
+    settings: Any,
+    vec_mem: Any = None,
+    *,
+    max_packs_per_tick: int = 1,
+    max_packs_per_day: int = 3,
+    max_stickers_per_pack: int = 60,
+    batch_size: int = 16,
+    enable_ocr: bool = True,
+    is_busy: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Idle-only background Sticker Pack Harvester (v35.9):
+    Fetches whole popular/owner/linked sticker packs observed in chats via `GetStickerSetRequest(InputStickerSetID)`,
+    batch-describes them on 4x4 Vision contact sheets (with fail-closed SFW safety check for non-NSFW packs),
+    persists `set_id`/`set_access_hash` so `file_reference` ALWAYS refreshes cleanly, and indexes into `vec_mem`."""
+    if client is None or db is None:
+        return {"ok": True, "skipped": "no_client_or_db", "packs_synced": 0, "stickers_added": 0}
+    if str(await db.get_setting("bg_learning_enabled", "1")).strip() == "0":
+        return {"ok": True, "skipped": "bg_learning_disabled", "packs_synced": 0, "stickers_added": 0}
+
+    synced_24h = await db.count_sticker_packs_synced_since(time.time() - 86400.0)
+    if synced_24h >= max(1, int(max_packs_per_day)):
+        return {"ok": True, "skipped": "daily_cap_reached", "synced_24h": synced_24h, "packs_synced": 0, "stickers_added": 0}
+
+    queued = await db.list_queued_sticker_packs(limit=max(1, int(max_packs_per_tick)))
+    if not queued:
+        return {"ok": True, "skipped": "queue_empty", "packs_synced": 0, "stickers_added": 0}
+
+    from telethon.tl.functions.messages import GetStickerSetRequest
+    from telethon.tl.types import DocumentAttributeSticker, InputStickerSetID, InputStickerSetShortName
+    from .tool_domains.batch_helpers import enrich_sticker_mood_tags
+
+    packs_done = 0
+    stickers_total = 0
+    unsafe_skipped = 0
+    details: list[dict[str, Any]] = []
+
+    base_vis_mdl = (
+        await db.get_setting("vision_model", "")
+        or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
+    )
+    from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model
+    pref_muse = preferred_muse_vision_model(settings)
+    vis_mdl = pref_muse or base_vis_mdl
+    vis_fb = preferred_muse_vision_fallbacks(settings, base_vis_mdl) if pref_muse else None
+
+    for pack_row in queued:
+        if callable(is_busy) and is_busy():
+            break
+        pkey = str(pack_row["pack_key"])
+        sid = int(pack_row.get("set_id") or 0)
+        shash = int(pack_row.get("set_access_hash") or 0)
+        sn = str(pack_row.get("short_name") or "").strip()
+        allow_nsfw = bool(int(pack_row.get("allow_nsfw") or 0))
+        chat_scope = int(pack_row.get("chat_scope") or 0)
+        if allow_nsfw and chat_scope == 0:
+            # Safety guard: never put an NSFW-flagged pack into global scope=0!
+            try:
+                sc_list = json.loads(pack_row.get("seen_chats_json") or "[]")
+                chat_scope = int(sc_list[0]) if sc_list else 0
+            except Exception:
+                chat_scope = 0
+            if chat_scope == 0:
+                await db.mark_discovered_sticker_pack(pkey, status="skipped", error_text="nsfw_without_chat_scope")
+                continue
+
+        req_set: Any = None
+        if sid != 0 and shash != 0:
+            req_set = InputStickerSetID(id=sid, access_hash=shash)
+        elif sn and not sn.isdigit():
+            req_set = InputStickerSetShortName(short_name=sn)
+        if req_set is None:
+            await db.mark_discovered_sticker_pack(pkey, status="skipped", error_text="missing_set_handle")
+            continue
+
+        try:
+            full_set = await asyncio.wait_for(
+                client(GetStickerSetRequest(stickerset=req_set, hash=0)),
+                timeout=15.0,
+            )
+        except Exception as e:
+            await db.mark_discovered_sticker_pack(pkey, status="failed", error_text=f"{type(e).__name__}: {str(e)[:120]}")
+            log.debug("StickerPackHarvester fetch failed (%s): %s", pkey, e)
+            continue
+
+        ss_obj = getattr(full_set, "set", None)
+        real_sid = int(getattr(ss_obj, "id", 0) or sid)
+        real_shash = int(getattr(ss_obj, "access_hash", 0) or shash)
+        real_short = str(getattr(ss_obj, "short_name", "") or sn or f"set_{real_sid}")[:64]
+        real_title = str(getattr(ss_obj, "title", "") or real_short)[:120]
+        raw_docs = list(getattr(full_set, "documents", None) or [])[: max(1, int(max_stickers_per_pack))]
+        if not raw_docs:
+            await db.mark_discovered_sticker_pack(
+                pkey, status="skipped", set_id=real_sid, set_access_hash=real_shash,
+                short_name=real_short, title=real_title, error_text="empty_pack",
+            )
+            continue
+
+        alt_map: dict[int, str] = {}
+        for pk in (getattr(full_set, "packs", None) or []):
+            for did_p in (getattr(pk, "documents", None) or []):
+                alt_map.setdefault(int(did_p), str(getattr(pk, "emoticon", "") or ""))
+
+        existing_map: dict[int, dict[str, Any]] = {}
+        for d_chk in raw_docs:
+            did_c = int(getattr(d_chk, "id", 0) or 0)
+            if did_c:
+                er = await db.get_sticker(did_c)
+                if er:
+                    existing_map[did_c] = er
+
+        # Download thumbnails & run 4x4 Vision + OCR (+ SFW safety check if allow_nsfw=False)
+        to_upsert: list[dict[str, Any]] = []
+        dl_sem = asyncio.Semaphore(4)
+        for start in range(0, len(raw_docs), max(1, int(batch_size))):
+            if callable(is_busy) and is_busy():
+                break
+            chunk = raw_docs[start : start + batch_size]
+
+            async def _prep_doc(doc_obj: Any) -> Optional[dict[str, Any]]:
+                did_i = int(getattr(doc_obj, "id", 0) or 0)
+                if not did_i:
+                    return None
+                alt_i = alt_map.get(did_i, "")
+                for attr in (getattr(doc_obj, "attributes", None) or []):
+                    if isinstance(attr, DocumentAttributeSticker) and getattr(attr, "alt", ""):
+                        alt_i = str(attr.alt)
+                prev = existing_map.get(did_i)
+                if prev and int(prev.get("approved", 1)) == 0:
+                    return None
+                if prev and not is_blind_sticker_desc(prev):
+                    return {
+                        "doc": doc_obj, "did": did_i, "alt": alt_i, "already_described": True,
+                        "desc": str(prev.get("description") or ""),
+                        "tags": str(prev.get("mood_tags") or ""),
+                        "ocr": str(prev.get("ocr_text") or ""),
+                        "safe": True,
+                    }
+                async with dl_sem:
+                    im = await extract_doc_preview_image(client, doc_obj)
+                ocr_s = (await asyncio.to_thread(ocr_sticker_pil, im) if (im is not None and enable_ocr) else "")
+                return {
+                    "doc": doc_obj, "did": did_i, "alt": alt_i, "already_described": False,
+                    "im": im, "ocr": ocr_s,
+                    "hint": f"эмодзи={alt_i or '?'}, пак=«{real_title}»" + (f", OCR=«{ocr_s}»" if ocr_s else ""),
+                }
+
+            prepped = await asyncio.gather(*(_prep_doc(d) for d in chunk), return_exceptions=True)
+            need_vis: list[dict[str, Any]] = []
+            for p_item in prepped:
+                if not isinstance(p_item, dict):
+                    continue
+                if p_item.get("already_described"):
+                    to_upsert.append(p_item)
+                elif p_item.get("im") is not None and llm is not None:
+                    need_vis.append(p_item)
+                elif allow_nsfw:
+                    # Fallback metadata without preview only allowed in NSFW packs (SFW fails closed!)
+                    p_item["desc"] = f"{real_title} ({p_item['alt'] or '🎭'})"
+                    p_item["tags"] = enrich_sticker_mood_tags(p_item["alt"], real_title)
+                    p_item["safe"] = True
+                    p_item["vision_done"] = 0
+                    to_upsert.append(p_item)
+
+            if need_vis:
+                sheet = await asyncio.to_thread(
+                    build_labeled_contact_sheet, [x["im"] for x in need_vis], cols=4, tile_size=192
+                )
+                res_map = await _describe_sheet_batch(
+                    llm, sheet, need_vis, kind="sticker", model=vis_mdl, fallback_models=vis_fb,
+                    check_sfw_safety=(not allow_nsfw),
+                )
+                for idx_1, item in enumerate(need_vis, 1):
+                    got = res_map.get(str(idx_1))
+                    if not got or not got.get("desc"):
+                        continue
+                    if (not allow_nsfw) and not bool(got.get("safe", False)):
+                        unsafe_skipped += 1
+                        continue
+                    item["desc"] = got["desc"]
+                    item["ocr"] = got.get("ocr") or item.get("ocr") or ""
+                    item["tags"] = " ".join(dict.fromkeys((
+                        f"{item['alt']} {got.get('tags') or ''} {enrich_sticker_mood_tags(item['alt'], real_title)}"
+                    ).split()))[:200]
+                    item["vision_done"] = 1
+                    item["safe"] = True
+                    to_upsert.append(item)
+
+        saved_rows: list[dict[str, Any]] = []
+        for it in to_upsert:
+            doc_o = it["doc"]
+            fref_b64 = base64.b64encode(getattr(doc_o, "file_reference", b"") or b"").decode("ascii")
+            await db.upsert_sticker(
+                doc_id=int(it["did"]),
+                access_hash=int(getattr(doc_o, "access_hash", 0) or 0),
+                file_reference_b64=fref_b64,
+                pack_short=real_short,
+                pack_title=real_title,
+                alt_emoji=str(it.get("alt") or ""),
+                description=str(it.get("desc") or "")[:200],
+                mood_tags=str(it.get("tags") or "")[:200],
+                mime_type=str(getattr(doc_o, "mime_type", None) or "image/webp"),
+                approved=1,
+                added_by=int(getattr(settings, "owner_id", 0) or 0),
+                preserve_rejected=True,
+                preserve_existing_meta=False,
+                ocr_text=str(it.get("ocr") or ""),
+                chat_scope=chat_scope,
+                vision_done=int(it.get("vision_done", 1)),
+                set_id=real_sid,
+                set_access_hash=real_shash,
+            )
+            saved_rows.append({
+                "doc_id": int(it["did"]),
+                "chat_scope": chat_scope,
+                "alt_emoji": str(it.get("alt") or ""),
+                "description": str(it.get("desc") or "")[:200],
+                "ocr_text": str(it.get("ocr") or ""),
+                "mood_tags": str(it.get("tags") or "")[:200],
+                "pack_title": real_title,
+                "pack_short": real_short,
+                "created_at": time.time(),
+            })
+
+        if saved_rows and vec_mem is not None:
+            try:
+                await index_stickers_and_gifs_in_vec(db, vec_mem, stickers=saved_rows, gifs=[], is_busy=is_busy)
+            except Exception as ve:
+                log.debug("StickerPackHarvester vec index skipped (%s): %s", real_short, ve)
+
+        if saved_rows:
+            await db.mark_discovered_sticker_pack(
+                pkey,
+                status="synced",
+                set_id=real_sid,
+                set_access_hash=real_shash,
+                short_name=real_short,
+                title=real_title,
+                sticker_count=len(saved_rows),
+                synced=True,
+            )
+            packs_done += 1
+            stickers_total += len(saved_rows)
+            info = {
+                "kind": "sticker_pack",
+                "ts": time.time(),
+                "pack_short": real_short,
+                "title": real_title,
+                "chat_scope": chat_scope,
+                "count": len(saved_rows),
+                "unsafe_skipped": unsafe_skipped,
+            }
+            details.append(info)
+            await _append_bg_learning_log(db, info)
+            log.info(
+                "StickerPackHarvester synced pack '%s' (%s): +%d stickers (unsafe_skipped=%d, scope=%s)",
+                real_short, real_title, len(saved_rows), unsafe_skipped, chat_scope,
+            )
+        else:
+            await db.mark_discovered_sticker_pack(
+                pkey,
+                status="skipped",
+                set_id=real_sid,
+                set_access_hash=real_shash,
+                short_name=real_short,
+                title=real_title,
+                error_text=f"no_safe_stickers(unsafe={unsafe_skipped})",
+            )
+
+    return {
+        "ok": True,
+        "packs_synced": packs_done,
+        "stickers_added": stickers_total,
+        "unsafe_skipped": unsafe_skipped,
+        "details": details,
+    }
 

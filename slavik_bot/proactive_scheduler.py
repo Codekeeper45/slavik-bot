@@ -103,6 +103,57 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         log.info("Nightly art review completed: arts=%s added=%s", al_res.get("arts"), al_res.get("added"))
                 except Exception as ale:
                     log.debug("Nightly art review skipped: %s", ale)
+            # 1b (v35.9): Idle-only Background Sticker Pack Harvester (at most 1 pack per idle tick, <=3/day)
+            if bot._active_turns_count == 0 and bot.client and bot.authorized:
+                try:
+                    from .sticker_gif_engine import harvest_discovered_sticker_packs
+                    hv_res = await harvest_discovered_sticker_packs(
+                        bot.client,
+                        bot.db,
+                        bot.llm,
+                        bot.settings,
+                        vec_mem=bot.vec_mem,
+                        max_packs_per_tick=1,
+                        max_packs_per_day=3,
+                        max_stickers_per_pack=60,
+                        is_busy=lambda: int(getattr(bot, "_active_turns_count", 0) or 0) > 0,
+                    )
+                    if hv_res.get("packs_synced"):
+                        log.info(
+                            "Idle StickerPackHarvester synced %d pack(s), +%d stickers",
+                            hv_res.get("packs_synced", 0), hv_res.get("stickers_added", 0),
+                        )
+                except Exception as hve:
+                    log.debug("Idle StickerPackHarvester skipped: %s", hve)
+            # 1c (v35.9): Idle-only Passive Chat Observer (at most 1 active chat per idle tick, <=24/day global)
+            if bot._active_turns_count == 0:
+                try:
+                    from .memory_engine.bg_observer import run_passive_chat_observer
+                    all_chats_obs = await bot.db.list_chats()
+                    if all_chats_obs:
+                        _obs_start = int(getattr(bot, "_bg_obs_next", 0) or 0) % len(all_chats_obs)
+                        ordered_obs = all_chats_obs[_obs_start:] + all_chats_obs[:_obs_start]
+                        for pos_o, ch_o in enumerate(ordered_obs):
+                            bot._bg_obs_next = _obs_start + pos_o + 1
+                            if bot._active_turns_count > 0:
+                                break
+                            cid_o = int(ch_o["chat_id"])
+                            if not int(ch_o.get("enabled") or 0):
+                                continue
+                            try:
+                                obs_res = await run_passive_chat_observer(
+                                    bot.db, bot.memory_engine, bot.llm, cid_o
+                                )
+                                if obs_res.get("ok") and not obs_res.get("skipped"):
+                                    log.info(
+                                        "Idle PassiveChatObserver chat=%s applied=%s",
+                                        cid_o, obs_res.get("applied"),
+                                    )
+                                    break
+                            except Exception as obse:
+                                log.debug("Idle PassiveChatObserver failed chat=%s: %s", cid_o, obse)
+                except Exception as obs_loop_e:
+                    log.debug("Idle PassiveChatObserver scan skipped: %s", obs_loop_e)
             # 2) «Послевкусие» (afterthought) strictly for enabled chats with afterthought_enabled=1 (at most 1 chat per idle tick)
             try:
                 from .memory_engine.afterthought import run_chat_afterthought

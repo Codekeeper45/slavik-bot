@@ -1414,18 +1414,39 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         )
 
     async def _refresh_sticker_ref(self, row: dict[str, Any]) -> Optional[InputDocument]:
-        """Telegram file_reference expires: re-fetch the sticker set and store fresh refs for the whole pack."""
+        """Telegram file_reference expires: re-fetch the sticker set via InputStickerSetID (preferred) or short_name
+        and store fresh refs + resolved metadata for the whole pack."""
+        from telethon.tl.types import InputStickerSetID
+
         c = self.ctx
+        set_id = int(row.get("set_id") or 0)
+        set_hash = int(row.get("set_access_hash") or 0)
         pack = (row.get("pack_short") or "").strip()
-        if not pack:
+        req_set: Any = None
+        if set_id != 0 and set_hash != 0:
+            req_set = InputStickerSetID(id=set_id, access_hash=set_hash)
+        elif pack and not pack.isdigit() and pack not in ("account_fav",) and not pack.startswith("chat_"):
+            req_set = InputStickerSetShortName(short_name=pack)
+        if req_set is None:
             return None
-        res = await c.client(GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name=pack), hash=0))
+        res = await c.client(GetStickerSetRequest(stickerset=req_set, hash=0))
+        ss_obj = getattr(res, "set", None)
+        real_short = str(getattr(ss_obj, "short_name", "") or "")
+        real_title = str(getattr(ss_obj, "title", "") or "")
+        real_sid = int(getattr(ss_obj, "id", 0) or set_id)
+        real_shash = int(getattr(ss_obj, "access_hash", 0) or set_hash)
         fresh: Optional[InputDocument] = None
         for doc in getattr(res, "documents", None) or []:
             if not await c.db.get_sticker(int(doc.id)):
                 continue
             await c.db.update_sticker_ref(
-                int(doc.id), int(doc.access_hash), base64.b64encode(doc.file_reference or b"").decode("ascii")
+                int(doc.id),
+                int(doc.access_hash),
+                base64.b64encode(doc.file_reference or b"").decode("ascii"),
+                pack_short=real_short,
+                pack_title=real_title,
+                set_id=real_sid,
+                set_access_hash=real_shash,
             )
             if int(doc.id) == int(row["doc_id"]):
                 fresh = InputDocument(id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference or b"")

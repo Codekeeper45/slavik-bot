@@ -88,13 +88,26 @@ def parse_answers(answers, adult):
         if len(ranked) < 2:
             raise ValueError("missing choices")
         p, key = ranked[0]
-        return (key, p) if p >= 0.40 and p - ranked[1][0] >= 0.10 else (default, p)
+        if p >= 0.40 and p - ranked[1][0] >= 0.10:
+            return key, p
+        # Adult mutual-flirt tie-break: when flirty & lust split probability mass on an 18+ scene,
+        # don't collapse both into `hold` (shadow exam E3 Turn 1).
+        if adult and name in ("affect", "facet") and p >= 0.36 and (p + ranked[1][0]) >= 0.72:
+            top2 = {key, ranked[1][1]}
+            if top2 <= {"lust", "flirty", "warm", "excited", "crush"} and key in ("lust", "flirty"):
+                return key, p
+        return default, p
 
-    a, p_a = choice("affect", "hold")
-    f, p_f = choice("facet", "hold")
     stop = number(answers["restraint"]["noul"]) >= 0.65
     rom = number((answers.get("romantic_pull") or {}).get("noul", 0.0))
     mutual = adult and number(answers["lust_pull"]["noul"]) >= 0.72
+    a, p_a = choice("affect", "hold")
+    f, p_f = choice("facet", "hold")
+    if adult and not stop and f == "hold" and (mutual or rom >= 0.55):
+        f_probs = answers["facet"]["probabilities"]
+        p_fl = number(f_probs.get("flirty", 0.0))
+        if p_fl >= 0.34:
+            f, p_f = "flirty", p_fl
     if f == "crush" and rom < 0.55:
         f = "hold"
     if not adult and f == "flirty" and rom < 0.35 and p_f < 0.60:
@@ -164,7 +177,15 @@ def advance(state, signal, *, history=False):
         if layer is EMOTIONS and any({k, key} == {"lust", "pissed"} for k in old):
             enter = False
             keep = False
-        strong_override = layer is EMOTIONS and key in layer and u >= 0.72 and key != prev
+        strong_override = (
+            layer is EMOTIONS
+            and key in layer
+            and key != prev
+            and (
+                u >= 0.72
+                or (u >= 0.52 and prob >= 0.55 and e.get(key, 0) >= 0.40 and e.get(key, 0) > e.get(prev, 0))
+            )
+        )
         if enter and (not keep or strong_override or (old[prev] >= 2 and e[key] >= e[prev] + 0.12)):
             active[key] = 1
             if prev and prev != key:

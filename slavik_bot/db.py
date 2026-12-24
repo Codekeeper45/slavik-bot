@@ -229,8 +229,30 @@ CREATE TABLE IF NOT EXISTS stickers (
     ocr_text TEXT NOT NULL DEFAULT '',
     chat_scope INTEGER NOT NULL DEFAULT 0,
     vision_done INTEGER NOT NULL DEFAULT 0,
-    likes_count INTEGER NOT NULL DEFAULT 0
+    likes_count INTEGER NOT NULL DEFAULT 0,
+    set_id INTEGER NOT NULL DEFAULT 0,
+    set_access_hash INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS discovered_sticker_packs (
+    pack_key TEXT PRIMARY KEY,
+    set_id INTEGER NOT NULL DEFAULT 0,
+    set_access_hash INTEGER NOT NULL DEFAULT 0,
+    short_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    chat_scope INTEGER NOT NULL DEFAULT 0,
+    seen_chats_json TEXT NOT NULL DEFAULT '[]',
+    allow_nsfw INTEGER NOT NULL DEFAULT 0,
+    sightings INTEGER NOT NULL DEFAULT 1,
+    unique_senders_json TEXT NOT NULL DEFAULT '[]',
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'seen',
+    sticker_count INTEGER NOT NULL DEFAULT 0,
+    last_seen_ts REAL NOT NULL DEFAULT 0,
+    synced_at REAL NOT NULL DEFAULT 0,
+    error_text TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_disc_packs_status ON discovered_sticker_packs(status, priority DESC, sightings DESC, last_seen_ts DESC);
 
 CREATE TABLE IF NOT EXISTS saved_gifs (
     doc_id INTEGER PRIMARY KEY,
@@ -835,6 +857,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("stickers", "chat_scope", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "vision_done", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "likes_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "set_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "set_access_hash", "INTEGER NOT NULL DEFAULT 0"),
     # v15.2: the art director's plan (what the person wanted, the idea, the chosen style, the person's own words)
     ("art_generations", "plan_json", "TEXT NOT NULL DEFAULT '{}'"),
     # v29.5–v29.6: Lyria 4 music studio chat controls & fully independent song quotas (1 song/user default)
@@ -2252,6 +2276,8 @@ class Database:
         ocr_text: str = "",
         chat_scope: int = 0,
         vision_done: int = 0,
+        set_id: int = 0,
+        set_access_hash: int = 0,
     ) -> None:
         approved_expr = (
             "CASE WHEN stickers.approved = 0 THEN 0 ELSE excluded.approved END"
@@ -2259,8 +2285,18 @@ class Database:
             else "excluded.approved"
         )
         if preserve_existing_meta:
-            ps_expr = "CASE WHEN stickers.pack_short != '' AND stickers.pack_short != 'account_fav' THEN stickers.pack_short ELSE excluded.pack_short END"
-            pt_expr = "CASE WHEN stickers.pack_title != '' AND stickers.pack_title NOT IN ('Избранные стикеры', 'Недавние стикеры', 'Избранные аккаунта') THEN stickers.pack_title ELSE excluded.pack_title END"
+            ps_expr = (
+                "CASE WHEN stickers.pack_short != '' AND stickers.pack_short != 'account_fav' "
+                "AND stickers.pack_short NOT GLOB '[0-9]*' AND stickers.pack_short NOT LIKE 'chat_%' "
+                "THEN stickers.pack_short "
+                "WHEN excluded.pack_short != '' THEN excluded.pack_short ELSE stickers.pack_short END"
+            )
+            pt_expr = (
+                "CASE WHEN stickers.pack_title != '' AND stickers.pack_title NOT IN ('Избранные стикеры', 'Недавние стикеры', 'Избранные аккаунта', 'Стикеры чата') "
+                "AND stickers.pack_title NOT GLOB '[0-9]*' "
+                "THEN stickers.pack_title "
+                "WHEN excluded.pack_title != '' THEN excluded.pack_title ELSE stickers.pack_title END"
+            )
             mt_expr = "CASE WHEN stickers.mood_tags != '' AND stickers.vision_done = 1 THEN stickers.mood_tags WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE stickers.mood_tags END"
             desc_expr = "CASE WHEN stickers.vision_done = 1 AND excluded.vision_done = 0 AND stickers.description != '' THEN stickers.description WHEN excluded.description != '' THEN excluded.description ELSE stickers.description END"
         else:
@@ -2274,8 +2310,8 @@ class Database:
             await self.conn.execute(
                 f"""
                 INSERT INTO stickers
-                (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at, ocr_text, chat_scope, vision_done)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (doc_id, access_hash, file_reference_b64, pack_short, pack_title, alt_emoji, description, mood_tags, mime_type, approved, added_by, created_at, ocr_text, chat_scope, vision_done, set_id, set_access_hash)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(doc_id) DO UPDATE SET
                     access_hash=excluded.access_hash,
                     file_reference_b64=excluded.file_reference_b64,
@@ -2288,12 +2324,15 @@ class Database:
                     approved={approved_expr},
                     ocr_text=CASE WHEN excluded.ocr_text != '' THEN excluded.ocr_text ELSE stickers.ocr_text END,
                     chat_scope={scope_expr},
-                    vision_done=CASE WHEN excluded.vision_done = 1 THEN 1 ELSE stickers.vision_done END
+                    vision_done=CASE WHEN excluded.vision_done = 1 THEN 1 ELSE stickers.vision_done END,
+                    set_id=CASE WHEN excluded.set_id != 0 THEN excluded.set_id ELSE stickers.set_id END,
+                    set_access_hash=CASE WHEN excluded.set_access_hash != 0 THEN excluded.set_access_hash ELSE stickers.set_access_hash END
                 """,
                 (
                     doc_id, access_hash, file_reference_b64, pack_short, pack_title,
                     alt_emoji, description, mood_tags, mime_type, approved, added_by, time.time(),
                     str(ocr_text or "")[:240], int(chat_scope or 0), int(1 if vision_done else 0),
+                    int(set_id or 0), int(set_access_hash or 0),
                 ),
             )
             await self.conn.commit()
@@ -2324,13 +2363,222 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
-    async def update_sticker_ref(self, doc_id: int, access_hash: int, file_reference_b64: str) -> None:
+    async def update_sticker_ref(
+        self,
+        doc_id: int,
+        access_hash: int,
+        file_reference_b64: str,
+        *,
+        pack_short: str = "",
+        pack_title: str = "",
+        set_id: int = 0,
+        set_access_hash: int = 0,
+    ) -> None:
         async with self._write_lock:
             await self.conn.execute(
-                "UPDATE stickers SET access_hash = ?, file_reference_b64 = ? WHERE doc_id = ?",
-                (access_hash, file_reference_b64, doc_id),
+                """
+                UPDATE stickers SET
+                    access_hash = ?,
+                    file_reference_b64 = ?,
+                    pack_short = CASE WHEN ? != '' THEN ? ELSE pack_short END,
+                    pack_title = CASE WHEN ? != '' THEN ? ELSE pack_title END,
+                    set_id = CASE WHEN ? != 0 THEN ? ELSE set_id END,
+                    set_access_hash = CASE WHEN ? != 0 THEN ? ELSE set_access_hash END
+                WHERE doc_id = ?
+                """,
+                (
+                    int(access_hash), file_reference_b64,
+                    pack_short, pack_short,
+                    pack_title, pack_title,
+                    int(set_id or 0), int(set_id or 0),
+                    int(set_access_hash or 0), int(set_access_hash or 0),
+                    int(doc_id),
+                ),
             )
             await self.conn.commit()
+
+    async def record_discovered_sticker_pack(
+        self,
+        *,
+        set_id: int = 0,
+        set_access_hash: int = 0,
+        short_name: str = "",
+        chat_id: int = 0,
+        sender_id: int = 0,
+        allow_nsfw: bool = False,
+        is_owner: bool = False,
+        is_link: bool = False,
+    ) -> dict[str, Any]:
+        """O(1) passive tracker of sticker packs seen in chats; promotes popular / owner / linked packs to 'queued'."""
+        sid = int(set_id or 0)
+        shash = int(set_access_hash or 0)
+        sn = re.sub(r"[^A-Za-z0-9_]", "", str(short_name or "").strip())[:64]
+        if sn.isdigit():
+            sn = ""
+        if not sid and not sn:
+            return {"recorded": False}
+        pkey = f"id:{sid}" if sid else f"sn:{sn.lower()}"
+        now = time.time()
+        cid = int(chat_id or 0)
+        uid = int(sender_id or 0)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM discovered_sticker_packs WHERE pack_key = ? OR (? != 0 AND set_id = ?) OR (? != '' AND lower(short_name) = lower(?)) LIMIT 1",
+                (pkey, sid, sid, sn, sn),
+            )
+            existing = await cur.fetchone()
+            if existing:
+                row = dict(existing)
+                pkey = str(row["pack_key"])
+                senders = []
+                try:
+                    senders = [int(x) for x in json.loads(row.get("unique_senders_json") or "[]") if int(x or 0) != 0]
+                except Exception:
+                    senders = []
+                if uid and uid not in senders and len(senders) < 40:
+                    senders.append(uid)
+                chats = []
+                try:
+                    chats = [int(x) for x in json.loads(row.get("seen_chats_json") or "[]") if int(x or 0) != 0]
+                except Exception:
+                    chats = []
+                if cid and cid not in chats and len(chats) < 20:
+                    chats.append(cid)
+                sightings = int(row.get("sightings") or 0) + 1
+                eff_sid = sid or int(row.get("set_id") or 0)
+                eff_hash = shash or int(row.get("set_access_hash") or 0)
+                eff_sn = sn or str(row.get("short_name") or "")
+                eff_nsfw = 1 if (int(row.get("allow_nsfw") or 0) or allow_nsfw) else 0
+                eff_prio = max(int(row.get("priority") or 0), 10 if is_owner else (5 if is_link else 0))
+                cur_status = str(row.get("status") or "seen")
+                should_queue = (
+                    sightings >= 3
+                    or len(senders) >= 2
+                    or is_owner
+                    or is_link
+                )
+                # Never re-queue already synced/skipped packs unless explicitly linked/sent by owner >24h later
+                if cur_status == "seen" and should_queue:
+                    new_status = "queued"
+                elif cur_status == "failed" and (now - float(row.get("last_seen_ts") or 0)) > 21600 and should_queue:
+                    new_status = "queued"
+                else:
+                    new_status = cur_status
+                # Scope: NSFW packs strictly stay in origin chat; SFW packs seen in 2+ chats or by owner promote to 0 (global)
+                eff_scope = int(row.get("chat_scope") or cid)
+                if eff_nsfw:
+                    eff_scope = eff_scope or cid
+                elif is_owner or len(chats) >= 2:
+                    eff_scope = 0
+                await self.conn.execute(
+                    """
+                    UPDATE discovered_sticker_packs
+                    SET set_id=?, set_access_hash=?, short_name=?, chat_scope=?, seen_chats_json=?,
+                        allow_nsfw=?, sightings=?, unique_senders_json=?, priority=?, status=?, last_seen_ts=?
+                    WHERE pack_key=?
+                    """,
+                    (
+                        eff_sid, eff_hash, eff_sn, eff_scope, json.dumps(chats),
+                        eff_nsfw, sightings, json.dumps(senders), eff_prio, new_status, now, pkey,
+                    ),
+                )
+                await self.conn.commit()
+                return {"recorded": True, "pack_key": pkey, "status": new_status, "sightings": sightings}
+            else:
+                senders = [uid] if uid else []
+                chats = [cid] if cid else []
+                eff_nsfw = 1 if allow_nsfw else 0
+                eff_prio = 10 if is_owner else (5 if is_link else 0)
+                new_status = "queued" if (is_owner or is_link) else "seen"
+                eff_scope = (0 if (is_owner and not eff_nsfw) else cid)
+                await self.conn.execute(
+                    """
+                    INSERT INTO discovered_sticker_packs
+                    (pack_key, set_id, set_access_hash, short_name, title, chat_scope, seen_chats_json,
+                     allow_nsfw, sightings, unique_senders_json, priority, status, sticker_count, last_seen_ts, synced_at, error_text)
+                    VALUES(?, ?, ?, ?, '', ?, ?, ?, 1, ?, ?, ?, 0, ?, 0, '')
+                    """,
+                    (
+                        pkey, sid, shash, sn, eff_scope, json.dumps(chats),
+                        eff_nsfw, json.dumps(senders), eff_prio, new_status, now,
+                    ),
+                )
+                await self.conn.commit()
+                return {"recorded": True, "pack_key": pkey, "status": new_status, "sightings": 1}
+
+    async def list_queued_sticker_packs(self, limit: int = 3) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            """
+            SELECT * FROM discovered_sticker_packs
+            WHERE status = 'queued' AND ((set_id != 0 AND set_access_hash != 0) OR short_name != '')
+            ORDER BY priority DESC, sightings DESC, last_seen_ts DESC
+            LIMIT ?
+            """,
+            (max(1, min(20, int(limit or 3))),),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def count_sticker_packs_synced_since(self, since_ts: float) -> int:
+        cur = await self.ro_conn.execute(
+            "SELECT COUNT(*) FROM discovered_sticker_packs WHERE status = 'synced' AND synced_at >= ?",
+            (float(since_ts),),
+        )
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
+    async def mark_discovered_sticker_pack(
+        self,
+        pack_key: str,
+        *,
+        status: str,
+        set_id: int = 0,
+        set_access_hash: int = 0,
+        short_name: str = "",
+        title: str = "",
+        sticker_count: int = 0,
+        error_text: str = "",
+        synced: bool = False,
+    ) -> None:
+        now = time.time()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE discovered_sticker_packs
+                SET status = ?,
+                    set_id = CASE WHEN ? != 0 THEN ? ELSE set_id END,
+                    set_access_hash = CASE WHEN ? != 0 THEN ? ELSE set_access_hash END,
+                    short_name = CASE WHEN ? != '' THEN ? ELSE short_name END,
+                    title = CASE WHEN ? != '' THEN ? ELSE title END,
+                    sticker_count = CASE WHEN ? > 0 THEN ? ELSE sticker_count END,
+                    error_text = ?,
+                    synced_at = CASE WHEN ? THEN ? ELSE synced_at END
+                WHERE pack_key = ?
+                """,
+                (
+                    str(status),
+                    int(set_id or 0), int(set_id or 0),
+                    int(set_access_hash or 0), int(set_access_hash or 0),
+                    str(short_name or "")[:64], str(short_name or "")[:64],
+                    str(title or "")[:120], str(title or "")[:120],
+                    int(sticker_count or 0), int(sticker_count or 0),
+                    str(error_text or "")[:240],
+                    1 if synced else 0, now,
+                    str(pack_key),
+                ),
+            )
+            await self.conn.commit()
+
+    async def list_recent_discovered_packs(self, limit: int = 25) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            """
+            SELECT * FROM discovered_sticker_packs
+            ORDER BY CASE status WHEN 'synced' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+                     synced_at DESC, sightings DESC, last_seen_ts DESC
+            LIMIT ?
+            """,
+            (max(1, min(100, int(limit or 25))),),
+        )
+        return [dict(r) for r in await cur.fetchall()]
 
     async def bump_sticker_use(self, doc_id: int) -> None:
         async with self._write_lock:
@@ -6174,8 +6422,22 @@ class Database:
                 continue
             if int(r.get("vision_done") or 0):
                 sc += 0.6
-            if int(r.get("chat_scope") or 0) != 0 and chat_id is not None and int(r.get("chat_scope") or 0) == int(chat_id):
-                sc += 0.4  # Slight local-chat affinity for stickers popular in this group
+            r_scope = int(r.get("chat_scope") or 0)
+            r_ps = str(r.get("pack_short") or "").strip()
+            r_sid = int(r.get("set_id") or 0)
+            r_shash = int(r.get("set_access_hash") or 0)
+            # Demote legacy unrefreshable zombie chat stickers (numeric pack_short without set_access_hash, >1h old)
+            # so they never crowd out live account packs or properly harvested chat packs!
+            is_legacy_zombie = bool(
+                r_scope != 0
+                and not (r_sid != 0 and r_shash != 0)
+                and (not r_ps or r_ps.isdigit() or r_ps.startswith("chat_"))
+                and (time.time() - float(r.get("created_at") or 0.0)) > 3600.0
+            )
+            if is_legacy_zombie:
+                sc -= 4.5
+            elif r_scope != 0 and chat_id is not None and r_scope == int(chat_id):
+                sc += 0.4  # Slight local-chat affinity for refreshable stickers popular in this group
             sc += min(1.0, int(r.get("likes_count") or 0) * 0.25)
             # Slight preference for less overused stickers + strong cooldown on recently sent docs
             sc -= min(1.2, int(r.get("use_count") or 0) * 0.08)

@@ -1772,6 +1772,8 @@ class SlavikUserbot:
 
             pack_short = ""
             st_emoji = ""
+            st_set_id = 0
+            st_set_hash = 0
             is_sticker = (media_label == "стикер")
             is_gif = (media_label == "гифка")
             msg_doc = msg.media.document if (isinstance(getattr(msg, "media", None), MessageMediaDocument) and msg.media.document) else None
@@ -1781,6 +1783,8 @@ class SlavikUserbot:
                 if st_attr:
                     st_emoji = (getattr(st_attr, "alt", "") or "").strip()[:4]
                     ss = getattr(st_attr, "stickerset", None)
+                    st_set_id = int(getattr(ss, "id", 0) or 0)
+                    st_set_hash = int(getattr(ss, "access_hash", 0) or 0)
                     pack_short = str(getattr(ss, "short_name", "") or getattr(ss, "id", "") or "").strip()[:48]
                 if pack_short and await self.db.count_chat_auto_pack_stickers(chat_id, pack_short) >= 4:
                     return
@@ -2034,6 +2038,8 @@ class SlavikUserbot:
                             ocr_text=st_ocr,
                             chat_scope=int(chat_id),
                             vision_done=1,
+                            set_id=st_set_id,
+                            set_access_hash=st_set_hash,
                         )
                         if self.vec_mem is not None:
                             await self.vec_mem.enqueue_item({
@@ -3789,6 +3795,38 @@ class SlavikUserbot:
                     m_cheap = _sp_lbl
             except Exception:
                 pass
+            # Passive O(1) sticker-pack discovery for idle Sticker Pack Harvester (v35.9)
+            if bool(chat.get("allow_stickers", 1)) and hasattr(self.db, "record_discovered_sticker_pack"):
+                try:
+                    _st_doc = (
+                        event.message.media.document
+                        if (isinstance(getattr(event.message, "media", None), MessageMediaDocument) and event.message.media.document)
+                        else None
+                    )
+                    if _st_doc is not None:
+                        _st_attr = next(
+                            (a for a in (_st_doc.attributes or []) if isinstance(a, DocumentAttributeSticker)),
+                            None,
+                        )
+                        _ss = getattr(_st_attr, "stickerset", None) if _st_attr else None
+                        _sid = int(getattr(_ss, "id", 0) or 0)
+                        _shash = int(getattr(_ss, "access_hash", 0) or 0)
+                        _sn = str(getattr(_ss, "short_name", "") or "").strip()
+                        if (_sid and _shash) or (_sn and not _sn.isdigit()):
+                            self._spawn_bg(
+                                self.db.record_discovered_sticker_pack(
+                                    set_id=_sid,
+                                    set_access_hash=_shash,
+                                    short_name=_sn,
+                                    chat_id=chat_id,
+                                    sender_id=sender_id,
+                                    allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                                    is_owner=bool(is_owner),
+                                    is_link=False,
+                                )
+                            )
+                except Exception:
+                    pass
         elif m_label == "опрос" and hasattr(self.db, "upsert_chat_poll"):
             try:
                 _psnap = extract_poll_snapshot(event.message, chat_id, thread_id)
@@ -3821,6 +3859,23 @@ class SlavikUserbot:
                 self.associations.observe_message(chat_id, stored_text, sender_name=sender_name)
             except Exception:
                 pass
+        if (
+            stored_text
+            and "addstickers/" in stored_text.lower()
+            and bool(chat.get("allow_stickers", 1))
+            and hasattr(self.db, "record_discovered_sticker_pack")
+        ):
+            for _m_sp in list(re.finditer(r"t\.me/addstickers/([A-Za-z0-9_]{3,64})", stored_text, re.I))[:3]:
+                self._spawn_bg(
+                    self.db.record_discovered_sticker_pack(
+                        short_name=_m_sp.group(1),
+                        chat_id=chat_id,
+                        sender_id=sender_id,
+                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                        is_owner=bool(is_owner),
+                        is_link=True,
+                    )
+                )
         if sender_id > 0 and not is_self_chat_admin and not is_peer_chan and not is_scoped_game_dm:
             if not is_dm and hasattr(self.db, "touch_chat_member_activity"):
                 self._spawn_bg(self.db.touch_chat_member_activity(chat_id, sender_id, seen_ts=time.time()))
@@ -6703,6 +6758,11 @@ class SlavikUserbot:
             if chat_burst_cap > 0:
                 base_max_burst = min(base_max_burst, chat_burst_cap)
             eff_max_burst = base_max_burst
+            try:
+                from .typos import sanitize_stray_foreign_tokens
+                final_text = sanitize_stray_foreign_tokens(final_text, context_text=trigger_text or "")
+            except Exception:
+                pass
             _send_t0 = time.monotonic()
             _already_typed_ms = int(total_ms + total_tools_ms)
             try:

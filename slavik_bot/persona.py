@@ -590,7 +590,8 @@ def build_dynamic_context_block(
     if active_model and str(active_model).strip():
         parts.append(
             f"- Твоя активная модель в этом ходе: {str(active_model).strip()} "
-            "(называй её ТОЛЬКО если стек в этом чате уже раскрыт или спрашивает Embro; иначе держи правило раскрытия)"
+            "(называй её ТОЛЬКО если стек в этом чате уже раскрыт или спрашивает Embro; иначе держи правило раскрытия; "
+            "на «кто тебя создал/сделал?» отвечай от лица Славика, не отклеивайся фразой «мою модель сделала OpenAI, а Славик это бот»)"
         )
     if isinstance(self_profile, dict) and (self_profile.get("avatar_desc") or self_profile.get("username") or self_profile.get("user_id")):
         _sp_un = str(self_profile.get("username") or "").lstrip("@")

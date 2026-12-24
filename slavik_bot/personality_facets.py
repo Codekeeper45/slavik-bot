@@ -364,7 +364,7 @@ FACETS = {
                           "Говори просто, как ночью на кухне — без книжных афоризмов, цитат и морализаторства."),
 }
 PAIRS = {
-    "flustered": {"crush", "flirty", "tsundere"},
+    "flustered": {"crush", "flirty", "tsundere", "philosophical"},
     "pissed": {"rival"}, "joy": {"flirty", "crush", "rival", "cool_cocky", "trickster", "philosophical"},
     "excited": {"rival", "cool_cocky", "trickster", "philosophical"}, "warm": {"crush", "flirty", "tsundere", "philosophical"},
     "tired_sad": {"tsundere", "philosophical"},
