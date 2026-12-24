@@ -103,9 +103,19 @@ _DEPRECATED_OPENCODE_MODEL_MAP: dict[str, str] = {
 }
 
 
+def _custom_has_model(settings: Any, wire_model: str) -> bool:
+    if not (getattr(settings, "custom_llm_base_url", "") and getattr(settings, "custom_llm_api_key", "")):
+        return False
+    raw = str(getattr(settings, "custom_llm_models", "") or "")
+    listed = {m.strip().lower() for m in raw.replace("\n", ",").split(",") if m.strip()}
+    return wire_model.strip().lower() in listed
+
+
 def preferred_muse_vision_model(settings: Any) -> str:
-    """Preferred multimodal Vision/OCR/Video/PDF model: OpenCode Go `opencode-go/muse-ember-1.1`
-    (official successor to deprecated `muse-spark-1.3-contributor`), falling back to OpenRouter `meta/muse-ember-1.1`."""
+    """Preferred multimodal Vision/OCR/Video/PDF model: custom provider (`custom/muse-ember-1.1`) when configured,
+    else OpenCode Go (`opencode-go/muse-ember-1.1`), falling back to OpenRouter `meta/muse-ember-1.1`."""
+    if _custom_has_model(settings, "muse-ember-1.1"):
+        return f"{CUSTOM_PREFIX}muse-ember-1.1"
     if getattr(settings, "opencode_go_api_key", ""):
         return DEFAULT_MUSE_OPENCODE_MODEL
     if getattr(settings, "openrouter_api_key", ""):
@@ -116,6 +126,8 @@ def preferred_muse_vision_model(settings: Any) -> str:
 def preferred_muse_vision_fallbacks(settings: Any, base_fallback: str = "") -> list[str]:
     """Ordered fallback models after `preferred_muse_vision_model(settings)`."""
     out: list[str] = []
+    if _custom_has_model(settings, "muse-ember-1.1") and getattr(settings, "opencode_go_api_key", ""):
+        out.append(DEFAULT_MUSE_OPENCODE_MODEL)
     if getattr(settings, "openrouter_api_key", ""):
         for m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
             if m not in out:
@@ -1905,6 +1917,13 @@ class LLMClient:
                 ):
                     if _fb_m and _fb_m not in cands:
                         cands.append(_fb_m)
+            elif str(mdl or "").startswith(CUSTOM_PREFIX):
+                if self.settings.opencode_go_api_key and DEFAULT_MUSE_OPENCODE_MODEL not in cands:
+                    cands.append(DEFAULT_MUSE_OPENCODE_MODEL)
+                if self.settings.openrouter_api_key:
+                    for _fb_m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
+                        if _fb_m not in cands:
+                            cands.append(_fb_m)
             elif str(mdl or "").startswith("opencode-go/") and self.settings.openrouter_api_key:
                 for _fb_m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
                     if _fb_m not in cands:
@@ -2529,9 +2548,17 @@ class LLMClient:
                 return "", "", "nsfw_bypass_moderated_video_model"
 
             cand_specs: list[str] = []
+            has_custom = bool(self.custom_base_url and self.custom_api_key)
             has_oc = bool(getattr(self.settings, "opencode_go_api_key", ""))
             has_or = bool(getattr(self.settings, "openrouter_api_key", ""))
-            if norm_spec.startswith("opencode-go/"):
+            if norm_spec.startswith(CUSTOM_PREFIX):
+                if has_custom:
+                    cand_specs.append(norm_spec)
+                if has_oc:
+                    cand_specs.append(DEFAULT_MUSE_OPENCODE_MODEL)
+                if has_or:
+                    cand_specs.extend(["openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"])
+            elif norm_spec.startswith("opencode-go/"):
                 if has_oc:
                     cand_specs.append(norm_spec)
                 if has_or:

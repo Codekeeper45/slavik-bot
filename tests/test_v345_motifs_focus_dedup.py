@@ -190,3 +190,18 @@ def test_v345_focused_recent_preserves_reply_chain():
     ids = [m["msg_id"] for m in focused]
     assert ids[:2] == [3, 6]
     assert ids[-16:] == list(range(10, 26))
+
+
+def test_v345_custom_muse_vision_preferred_with_opencode_fallback():
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model
+
+    st = Settings(
+        custom_llm_base_url="https://api.ikhdev.net/v1",
+        custom_llm_api_key="ck",
+        custom_llm_models="glm-5.3-flash,muse-ember-1.1",
+        opencode_go_api_key="oc",
+    )
+    assert preferred_muse_vision_model(st) == "custom/muse-ember-1.1"
+    fbs = preferred_muse_vision_fallbacks(st)
+    assert fbs[0] == "opencode-go/muse-ember-1.1"
