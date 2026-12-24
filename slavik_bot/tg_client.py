@@ -358,7 +358,8 @@ class SlavikUserbot:
         self._last_proactive: dict[int, float] = {}
         from .marinara_craft import LoreTimingTracker, ProactivePacingTracker
         self.proactive_pacing = ProactivePacingTracker()
-        self._lore_timing = LoreTimingTracker(sticky_turns=2, cooldown_turns=5)
+        # Reference lore is only sticky: people may ask about the same show for an hour. The cooldown is for stories about himself.
+        self._lore_timing = LoreTimingTracker(sticky_turns=2, cooldown_turns=0)
         self._self_lore_timing = LoreTimingTracker(sticky_turns=2, cooldown_turns=5)
         self._last_ctx_decision_ts: dict[int, float] = {}
         self._ctx_decision_inflight: set[int] = set()
@@ -4750,13 +4751,16 @@ class SlavikUserbot:
         if _is_slavik_persona and _self_entries_hits:
             existing = {item.get("content") for item in self_lore_hits or ()}
             self_lore_hits = list(self_lore_hits or ()) + [m for m in _self_entries_hits if m["content"] not in existing]
-        # Marinara v35.4: Catalog Knowledge Router (fallback when direct turn found <=1 lore hit in a rich lorebook)
-        if trigger_kind == "direct" and len(lore_hits or ()) <= 1 and not getattr(self, "_historical_shadow", False):
+        # Marinara v35.4: Catalog Knowledge Router: an LLM call before the answer, so only when the search found nothing
+        if (
+            trigger_kind == "direct" and not lore_hits and not getattr(self, "_historical_shadow", False)
+            and not str(trigger_reason or "").startswith("shadow_bench:")
+        ):
             try:
                 from .marinara_craft import route_lore_catalog
                 _chat_lore_pool = [
                     r for r in (await self.db.list_lore_for_chat(chat_id))
-                    if str(r.get("scope") or "") != "self"
+                    if not str(r.get("slug") or "").startswith("self_")
                 ]
                 if len(_chat_lore_pool) >= 6:
                     _aux_kr = str(chat.get("aux_model_override") or "").strip() or str(
@@ -4765,7 +4769,7 @@ class SlavikUserbot:
                     _routed = await route_lore_catalog(
                         self.llm,
                         _chat_lore_pool,
-                        query=trigger_text or lore_q,
+                        query=without_bot_name(trigger_text or ""),
                         recent_lines=lore_q[:400],
                         aux_model=_aux_kr,
                         limit=3,
@@ -4778,9 +4782,9 @@ class SlavikUserbot:
                 log.debug("Knowledge router skipped: %s", _kr_e)
         # Marinara v35.4: Sticky + Cooldown timing on community lore and self_lore (prevents broken-record repeats)
         if hasattr(self, "_lore_timing"):
-            lore_hits = self._lore_timing.apply(chat_id, lore_hits or (), trigger_text=trigger_text, limit=5)
+            lore_hits = self._lore_timing.apply(chat_id, lore_hits or (), trigger_text=trigger_text, limit=5, thread_id=thread_id)
         if _is_slavik_persona and hasattr(self, "_self_lore_timing"):
-            self_lore_hits = self._self_lore_timing.apply(chat_id, self_lore_hits or (), trigger_text=trigger_text, limit=4)
+            self_lore_hits = self._self_lore_timing.apply(chat_id, self_lore_hits or (), trigger_text=trigger_text, limit=4, thread_id=thread_id)
         if hasattr(self, "proactive_pacing") and sender_id and (not self.me or sender_id != getattr(self.me, "id", 0)):
             self.proactive_pacing.record_user_message(chat_id)
         _pre_marks.append(("self_lore", time.monotonic()))

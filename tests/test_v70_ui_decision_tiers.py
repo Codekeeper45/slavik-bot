@@ -118,7 +118,7 @@ async def test_1_context_ai_decision1_reply_mode(tmp_path: Path):
         )
         assert await bot._is_triggered(ev_plain, ev_plain.raw_text, chat_ctx, is_dm=False) is True
         assert len(llm.calls) == 1
-        assert llm.calls[0]["model"] == "gemini-decision-1"
+        assert llm.calls[0]["model"] == "gemini-decision-2"
         assert "новый релиз" in llm.calls[0]["state"]
 
         # Immediate second message within 30s cooldown -> skipped without calling Decision-1 again!

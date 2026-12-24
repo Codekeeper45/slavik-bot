@@ -829,6 +829,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "persona_facets", "TEXT NOT NULL DEFAULT ''"),
     ("agenda_items", "source_event_id", "INTEGER NOT NULL DEFAULT 0"),
     ("agenda_items", "source_loop_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("agenda_items", "intent", "TEXT NOT NULL DEFAULT ''"),
+    ("agenda_items", "sent_at", "REAL NOT NULL DEFAULT 0"),
     ("stickers", "ocr_text", "TEXT NOT NULL DEFAULT ''"),
     ("stickers", "chat_scope", "INTEGER NOT NULL DEFAULT 0"),
     ("stickers", "vision_done", "INTEGER NOT NULL DEFAULT 0"),
@@ -1799,6 +1801,10 @@ class Database:
                 await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
                 await self.conn.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
                 await self.conn.execute("DELETE FROM emotion_state WHERE chat_id=?", (chat_id,))
+                await self.conn.execute(
+                    "DELETE FROM settings WHERE key IN (?, ?, ?)",
+                    (f"chat_day_arcs_{int(chat_id)}", f"chat_week_arcs_{int(chat_id)}", f"day_week_done_{int(chat_id)}"),
+                )
                 for k in list(self.scene_heat):
                     if k[0] == chat_id:
                         del self.scene_heat[k]
@@ -3363,11 +3369,12 @@ class Database:
         thread_id: int = 0,
         source_event_id: int = 0,
         source_loop_id: int = 0,
+        intent: str = "",
     ) -> int:
         async with self._write_lock:
             cur = await self.conn.execute(
-                "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id, source_event_id, source_loop_id) "
-                "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO agenda_items(chat_id, target_user, about, ping_at, status, created_at, recurrence, created_by, thread_id, source_event_id, source_loop_id, intent) "
+                "VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     chat_id,
                     target_user[:80],
@@ -3379,10 +3386,25 @@ class Database:
                     int(thread_id or 0),
                     int(source_event_id or 0),
                     int(source_loop_id or 0),
+                    str(intent or "")[:32],
                 ),
             )
             await self.conn.commit()
             return int(cur.lastrowid or 0)
+
+    async def proactive_history(self, chat_id: int, *, days: float = 7.0) -> tuple[float, list[tuple[str, float]]]:
+        """Last human message time and `(intent, sent_at)` of Slavik's own delivered initiatives, oldest first."""
+        cid, since = int(chat_id), time.time() - float(days) * 86400.0
+        cur = await self.ro_conn.execute(
+            "SELECT ts FROM messages WHERE chat_id = ? AND is_bot = 0 ORDER BY ts DESC LIMIT 1", (cid,)
+        )
+        row = await cur.fetchone()
+        cur = await self.ro_conn.execute(
+            """SELECT intent, sent_at FROM agenda_items
+               WHERE chat_id = ? AND created_by = 0 AND status = 'sent' AND sent_at >= ? ORDER BY sent_at""",
+            (cid, since),
+        )
+        return float(row["ts"] or 0.0) if row else 0.0, [(str(r["intent"]), float(r["sent_at"])) for r in await cur.fetchall()]
 
     async def has_active_agenda_for_source(
         self, chat_id: int, *, source_event_id: int = 0, source_loop_id: int = 0
@@ -3434,12 +3456,21 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def list_agenda(self, limit: int = 20) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM agenda_items ORDER BY ping_at ASC LIMIT ?", (limit,))
+        cur = await self.conn.execute(
+            """SELECT * FROM agenda_items
+               ORDER BY status NOT IN ('pending', 'sending'),
+                        CASE WHEN status IN ('pending', 'sending') THEN ping_at ELSE -ping_at END
+               LIMIT ?""",
+            (limit,),
+        )
         return [dict(r) for r in await cur.fetchall()]
 
     async def mark_agenda_status(self, item_id: int, status: str) -> None:
         async with self._write_lock:
-            await self.conn.execute("UPDATE agenda_items SET status = ? WHERE id = ?", (status, item_id))
+            await self.conn.execute(
+                "UPDATE agenda_items SET status = ?, sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END WHERE id = ?",
+                (status, status, time.time(), item_id),
+            )
             await self.conn.commit()
 
     async def recover_stuck_sending_agenda(self, older_than_sec: float = 300.0) -> int:

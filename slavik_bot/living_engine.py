@@ -60,6 +60,7 @@ class LivingEngine:
         self._daily_lock = asyncio.Lock()
         self._v35_cached = {}
         self._v35_retry = 0.0
+        self._spark_topics: tuple[str, list[str]] = ("", [])
 
     async def _fetch_daily_real_topics(self, day_str: str) -> list[str]:
         """Fetch 2-3 real fresh headlines once a day via free Hermes-style search so Slavik has grounded real-world topics."""
@@ -142,7 +143,7 @@ class LivingEngine:
                    events=[e for e in plan.get("events", []) if e["hour"] <= hour],
                    arc=arc if arc.get("hour", 24) <= hour else plan.get("previous_arc", {}),
                    topics=[], wants=plan.get("wants", []))
-        if saved is None:
+        if not saved:  # `_day_v35` answers `{}` when today's file is missing
             out["_is_fallback"] = True
         return out
 
@@ -158,7 +159,8 @@ class LivingEngine:
     def _validate_day(data, day, prior):
         blocks = list(data["blocks"])
         events = [dict(e) for e in data["events"]][:3]
-        wants = [str(w).strip()[:80] for w in (data.get("wants") or []) if str(w).strip()][:2]
+        raw_wants = data.get("wants") or []
+        wants = [str(w).strip()[:80] for w in ([raw_wants] if isinstance(raw_wants, str) else raw_wants) if str(w).strip()][:2]
         arc = dict(data["arc"])
         if not (3 <= len(blocks) <= 8 and 1 <= len(events) <= 3 and wants):
             raise ValueError("day shape")
@@ -235,8 +237,9 @@ class LivingEngine:
             chat_arcs: list[str] = []
             try:
                 from .marinara_craft import load_chat_day_week_arcs
-                for ch_c in (await self.db.list_chats())[:6]:
-                    if not int(ch_c.get("enabled") or 0):
+                # The day plan is heard in every chat, so only groups Embro opened for cross-chat memory feed it.
+                for ch_c in await self.db.list_chats():
+                    if int(ch_c["chat_id"]) >= 0 or not int(ch_c.get("enabled") or 0) or not int(ch_c.get("cross_chat_visible") or 0):
                         continue
                     _d_a, _w_a = await load_chat_day_week_arcs(self.db, int(ch_c["chat_id"]))
                     if _w_a:
@@ -245,7 +248,8 @@ class LivingEngine:
                             chat_arcs.append(str(last_wk["summary"])[:140])
                     if len(chat_arcs) >= 2:
                         break
-            except Exception:
+            except Exception as exc:
+                log.warning("Daily v35 continuity skipped: %s", type(exc).__name__)
                 chat_arcs = []
             continuity_note = ""
             if y_blocks or chat_arcs:
@@ -287,9 +291,31 @@ events: 2–3 мелких бытовых события с hour (0–23), detai
         from .marinara_craft import adjacent_living_blocks, infer_block_status
         day, cur_h, weekday = self._today_local()
         h = cur_h if hour is None else int(hour)
+        if getattr(self.db, "v35_mode", "off") == "off":
+            # The legacy day has no availability statuses; the v35 stub would mark all daytime as `dnd` (3x silence).
+            return "online", {}
         plan = self._day_v35(day) or self._fallback_v35_day(day, weekday, {})
         _, cur_b, _ = adjacent_living_blocks(plan, h)
         return (infer_block_status(cur_b) if cur_b else "online"), plan
+
+    async def get_spark_seeds(self) -> list[str]:
+        """Things Slavik could bring up on his own today: real headlines, then what is on his own mind.
+
+        The v35 day deliberately carries no news, so the headlines are fetched here, once a day and only when an
+        initiative is really about to use them."""
+        dl = self.get_cached_daily_life()
+        if dl.get("schema") != 2:
+            return [str(x).strip() for x in [*(dl.get("topics") or []), dl.get("creative_itch")] if str(x or "").strip()]
+        day = str(dl.get("date") or "")
+        if self._spark_topics[0] != day:
+            self._spark_topics = (day, await self._fetch_daily_real_topics(day))
+        own: list[str] = []
+        if not dl.get("_is_fallback"):
+            arc = dl.get("arc") or {}
+            own = [str(e.get("detail") or "") for e in reversed(dl.get("events") or [])]
+            own += [f"{arc.get('goal')}: {arc.get('step') or ''}"] if arc.get("goal") else []
+            own += [str(w) for w in dl.get("wants") or []]
+        return [x.strip() for x in [*self._spark_topics[1], *own] if x.strip()]
 
     def get_cached_daily_life(self) -> dict[str, Any]:
         """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status and hot turn path)."""

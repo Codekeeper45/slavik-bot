@@ -5,6 +5,7 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,6 +14,9 @@ from slavik_bot import marinara_craft as mc
 from slavik_bot import persona, style_coach
 from slavik_bot.db import Database
 from slavik_bot.living_engine import LivingEngine
+from slavik_bot.memory_engine.engine import MemoryEngine
+from slavik_bot.memory_engine.evolution import upsert_evolution_entry
+from slavik_bot.proactive_scheduler import deliver_due_agenda_item, evaluate_proactive_candidate, run_proactive_sweep_once
 
 
 def test_svg_render_fix_and_spaghetti_anti_echo_rules_within_budget():
@@ -219,21 +223,12 @@ async def test_knowledge_router_and_card_evolution_auditor(tmp_path: Path):
     db = Database(tmp_path / "ev.db")
     await db.connect()
     try:
-        await db.conn.execute(
-            """CREATE TABLE IF NOT EXISTS slavik_self_evolution (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                scope_chat_id INTEGER DEFAULT 0,
-                category TEXT, topic TEXT, statement TEXT,
-                evidence_ref TEXT, salience INTEGER DEFAULT 5,
-                status TEXT DEFAULT 'active', updated_at REAL DEFAULT 0
-            )"""
-        )
-        await db.conn.execute(
-            "INSERT INTO slavik_self_evolution(scope_chat_id, category, topic, statement, evidence_ref, salience, updated_at) "
-            "VALUES(0, 'taste', 'ночной кофе', 'Перестал пить растворимый кофе по ночам, заваривает в турке', '#42', 8, ?)",
-            (time.time(),),
-        )
-        await db.conn.commit()
+        # The real store: experience goes through `upsert_evolution_entry` into `memory_items(family='self')`.
+        await MemoryEngine(db).ensure_schema()
+        assert (await upsert_evolution_entry(
+            db, scope_chat_id=0, category="taste", topic="ночной кофе",
+            statement="Перестал пить растворимый кофе по ночам, заваривает в турке", evidence_ref="#42", salience=8,
+        ))["ok"]
 
         llm_ev = AsyncMock()
         llm_ev.chat_complete.return_value = {
@@ -256,12 +251,16 @@ async def test_knowledge_router_and_card_evolution_auditor(tmp_path: Path):
         assert len(pend) == 1
         pid = pend[0]["id"]
 
-        # Approve -> writes to lore with scope='self'!
-        res_ok = await mc.resolve_evolution_proposal(db, pid, approve=True)
-        assert res_ok["ok"]
-        saved = await db.get_lore("self_night_coffee", raw=True)
-        assert saved is not None and saved["scope"] == "self"
-        assert "турке" in saved["content"]
+        # Approve -> the card is written, indexed and Slavik really finds it in his own lore
+        vec = SimpleNamespace(index_items=AsyncMock(return_value=1))
+        res_ok = await mc.resolve_evolution_proposal(db, pid, approve=True, vec_mem=vec)
+        assert res_ok["ok"] and res_ok["indexed"] == 1
+        assert vec.index_items.await_args.args[0][0]["author"] == "self_night_coffee"
+        found = await db.search_lore("завари кофе", chat_id=-100, kind="self")
+        assert [r["slug"] for r in found] == ["self_night_coffee"] and "турке" in found[0]["content"]
+        assert (await mc.resolve_evolution_proposal(db, pid, approve=False))["error"] == "already_approved"
+        # The same card is not offered again the next night
+        assert (await mc.run_card_evolution_auditor(db, llm_ev, aux_model="mock/aux"))["added"] == 0
     finally:
         await db.close()
 
@@ -284,3 +283,261 @@ def test_living_engine_v2_block_status_inference():
         {},
     )
     assert [b["status"] for b in day["blocks"]] == ["offline", "dnd", "online"]
+
+
+# --------------------------------------------------------------------------- regressions found in the v35.0-v35.4 review
+
+
+@pytest.fixture
+async def db(tmp_path: Path):
+    d = Database(tmp_path / "r.db")
+    await d.connect()
+    yield d
+    await d.close()
+
+
+def _ts(day: int, hour: int, minute: int = 0) -> float:
+    return datetime(2026, 12, day, hour, minute, tzinfo=mc.TZ_LOCAL).timestamp()
+
+
+def _llm(payload) -> SimpleNamespace:
+    return SimpleNamespace(chat_complete=AsyncMock(return_value={"content": json.dumps(payload, ensure_ascii=False)}))
+
+
+_ARC = {"key_details": ["Макс обещал сборку"], "summary": "Тихий вечер."}
+
+
+async def test_day_arc_reads_yesterday_even_in_a_busy_chat(db):
+    cid = -1001
+    await db.conn.executemany(
+        "INSERT INTO messages(chat_id, msg_id, sender_id, sender_name, text, ts) VALUES(?,?,?,?,?,?)",
+        [(cid, i, 7, "Макс", f"старое {i}", _ts(20, 10) + i) for i in range(1300)]
+        + [(cid, 5000 + i, 7, "Макс", f"вчерашнее {i}", _ts(23, 20) + i) for i in range(300)],
+    )
+    await db.conn.commit()
+    llm = _llm(_ARC)
+    await mc.update_chat_day_week_arcs(db, llm, cid, aux_model="m", now=_ts(24, 12))
+    days, _ = await mc.load_chat_day_week_arcs(db, cid)
+    assert days["2026-12-23"]["msg_count"] == 300
+    prompt = llm.chat_complete.await_args.args[0][1]["content"]
+    assert "вчерашнее 299" in prompt and prompt.index("вчерашнее 298") < prompt.index("вчерашнее 299")
+
+
+async def test_day_arc_failure_does_not_close_the_week_and_old_weeks_are_not_refolded(db):
+    cid = -1002
+    for d in (18, 19, 20):
+        for i in range(5):
+            await db.save_message(cid, d * 10 + i, 7, "Макс", "m", None, f"текст {i}", ts=_ts(d, 20, i))
+    old = {k: {"date": k, "summary": "x", "key_details": []} for k in ("2026-10-05", "2026-10-06", "2026-12-18", "2026-12-19")}
+    await db.set_setting(f"chat_day_arcs_{cid}", json.dumps(old))
+    broken = SimpleNamespace(chat_complete=AsyncMock(side_effect=TimeoutError()))
+    res = await mc.update_chat_day_week_arcs(db, broken, cid, aux_model="m", now=_ts(21, 12))
+    assert (res["new_days"], res["new_weeks"]) == (0, 0) and broken.chat_complete.await_count == 1  # Sunday only
+    llm = _llm(_ARC)
+    await mc.update_chat_day_week_arcs(db, llm, cid, aux_model="m", now=_ts(22, 12))
+    _, weeks = await mc.load_chat_day_week_arcs(db, cid)
+    assert list(weeks) == ["2026-12-14"] and weeks["2026-12-14"]["days"] == 3
+
+
+async def test_day_week_block_keeps_promises_and_last_week_on_monday(db):
+    cid = -1003
+    long_kd = [f"Обещание номер {i} " + "я" * 60 for i in range(6)]
+    await db.set_setting(f"chat_week_arcs_{cid}", json.dumps({"2026-12-07": {"week": "2026-12-07", "summary": "н" * 300, "key_details": []}}))
+    await db.set_setting(f"chat_day_arcs_{cid}", json.dumps({
+        "2026-12-20": {"date": "2026-12-20", "summary": "д" * 300, "key_details": long_kd},
+    }))
+    blk = await mc.format_day_week_memory_block(db, cid, now=_ts(21, 9), max_chars=680)
+    assert "Обещание номер 0" in blk and "2026-12-20" in blk
+    assert len(blk) < 760
+
+
+async def test_arcs_are_forgotten_with_the_person_and_with_the_chat(db):
+    cid, uid = -1004, 777
+    eng = MemoryEngine(db)
+    await eng.ensure_schema()
+    await db.upsert_chat(cid, "Чат")
+    for i in range(6):
+        await db.save_message(cid, i + 1, uid if i % 2 else 5, "Лена" if i % 2 else "Макс", "", None, f"фраза {i}", ts=time.time() - 86400 + i)
+    for key in ("chat_day_arcs", "chat_week_arcs", "day_week_done"):
+        await db.set_setting(f"{key}_{cid}", json.dumps({"2026-12-20": {"summary": "Лена переезжает"}}))
+    await eng.forget_user(chat_id=cid, user_id=uid)
+    assert await mc.load_chat_day_week_arcs(db, cid) == ({}, {})
+    assert await db.get_setting(f"day_week_done_{cid}", "") == ""
+    llm = _llm(_ARC)
+    await mc.update_chat_day_week_arcs(db, llm, cid, aux_model="m", min_messages_per_day=1)
+    assert llm.chat_complete.await_count and all("Лена" not in str(c) for c in llm.chat_complete.await_args_list)
+    await db.clear_chat_context(cid)
+    assert await mc.load_chat_day_week_arcs(db, cid) == ({}, {})
+
+
+@pytest.mark.parametrize("activity,mood,status", [
+    ("катка, победа и беседа с друзьями", "", "online"),
+    ("гуляю в парке", "", "online"),
+    ("раскачиваюсь, кофе", "сонно", "idle"),
+    ("случайный сериал", "", "online"),
+    ("сон", "", "offline"),
+    ("две пары и лекция", "", "dnd"),
+])
+def test_block_status_reads_words_not_substrings(activity, mood, status):
+    assert mc.infer_block_status({"from_hour": 10, "to_hour": 14, "activity": activity, "mood": mood}) == status
+
+
+def _pro_bot(db, **kw):
+    return SimpleNamespace(
+        db=db, memory_engine=kw.pop("memory_engine", None), _last_proactive={}, proactive_pacing=mc.ProactivePacingTracker(),
+        living=kw.pop("living", SimpleNamespace(get_cached_daily_life=lambda: {"topics": ["тема дня"]})), **kw,
+    )
+
+
+async def _pro_chat(db, cid):
+    await db.upsert_chat(cid, "Инициатива", "", "supergroup")
+    await db.update_chat(cid, enabled=1, allow_context_ai=1, allow_proactive=1)
+    return await db.get_chat(cid)
+
+
+async def test_intent_reaches_delivery_and_backoff_survives_restart(db):
+    cid, now = -1005, time.time()
+    chat = await _pro_chat(db, cid)
+    await db.save_message(cid, 1, 7, "Макс", "", None, "ладно, до завтра", ts=now - 20 * 3600)
+    await db.save_message(cid, 2, 1, "Славик", "", None, "давай", is_bot=True, ts=now - 19 * 3600)
+    bot = _pro_bot(db)
+    bot.memory_engine = SimpleNamespace(archive_slot=AsyncMock(), list_ripe_open_loops=AsyncMock(return_value=[]))
+    bot._run_proactive_agenda_turn = AsyncMock(return_value=("живая мысль", False))
+    bot.sender = SimpleNamespace(send_burst=AsyncMock(return_value=[55]))
+    bot.client, bot._save_bot_message = None, AsyncMock()
+    sched = await run_proactive_sweep_once(bot, now=now, bypass_time_gates=True)
+    assert sched[0]["intent"] == "long_absence_check_in"
+    item = (await db.list_due_agenda(now + 120))[0]
+    assert item["intent"] == "long_absence_check_in"
+    assert (await deliver_due_agenda_item(bot, item, now=now + 120, hour=14, bypass_time_gates=True))["status"] == "sent"
+
+    reborn = _pro_bot(db)  # a new process: nothing in memory
+    assert await evaluate_proactive_candidate(reborn, chat, now=now + 5 * 3600) is None
+    st = reborn.proactive_pacing._state(cid)
+    assert st.proactive_streak == 1 and reborn.proactive_pacing.is_intent_on_cooldown(cid, "long_absence_check_in")
+    # People talked without calling Slavik: that ends the ignored streak, but the chat must be quiet again
+    await db.save_message(cid, 60, 7, "Макс", "", None, "о, привет", ts=now + 5 * 3600)
+    assert await evaluate_proactive_candidate(reborn, chat, now=now + 7 * 3600) is None
+    assert st.proactive_streak == 0
+    assert await evaluate_proactive_candidate(reborn, chat, now=now + 8.5 * 3600) is not None
+
+
+async def test_open_loop_reaches_the_proactive_prompt(db):
+    """The source query asked for columns `memory_items` never had, and the error was swallowed."""
+    cid = -1006
+    eng = MemoryEngine(db)
+    await eng.ensure_schema()
+    await eng.upsert_memory_item(
+        chat_id=cid, family="situation", kind="open_loop", subject_user_id=7, statement="У Макса завтра защита диплома",
+        provenance="observed", salience=8, source_msg_id=20, authored_at=time.time() - 86400,
+    )
+    loop = (await eng.list_ripe_open_loops(cid, min_age_sec=0, max_age_sec=9e6, limit=1))[0]
+    import inspect
+    from slavik_bot import proactive_scheduler as ps
+    src = inspect.getsource(ps.run_proactive_agenda_turn)
+    sql = src.split('ro_conn.execute(')[1].split('"""')[1]
+    row = dict(await (await db.ro_conn.execute(sql, (cid, loop["id"]))).fetchone())
+    assert row["statement"].startswith("У Макса") and row["source_msg_id"] == 20 and row["subject_user_id"] == 7
+
+
+async def test_v35_day_marks_fallback_generates_and_feeds_the_spark(db, tmp_path):
+    cid, now = -1007, time.time()
+    chat = await _pro_chat(db, cid)
+    await db.save_message(cid, 1, 7, "Макс", "", None, "спать пошёл", ts=now - 5 * 3600)
+    await db.upsert_chat(555, "Личка")
+    await db.update_chat(555, enabled=1, cross_chat_visible=1)
+    await db.upsert_chat(-2000, "Закрытая группа")
+    await db.update_chat(-2000, enabled=1, cross_chat_visible=0)
+    await db.upsert_chat(-2001, "Открытая группа")
+    await db.update_chat(-2001, enabled=1, cross_chat_visible=1)
+    for c, text in ((555, "СЕКРЕТ_ЛИЧКИ"), (-2000, "СЕКРЕТ_ГРУППЫ"), (-2001, "открытый фон")):
+        await db.set_setting(f"chat_week_arcs_{c}", json.dumps({"2026-12-14": {"week": "2026-12-14", "summary": text}}))
+    await db.set_setting("slavik_v35_mode", "coach")
+    llm = _llm({
+        "vibe": "тихо", "sleep": "ок", "wants": "дорисовать кота",
+        "blocks": [{"from_hour": 0, "to_hour": 9, "status": "online", "activity": "а"},
+                   {"from_hour": 9, "to_hour": 18, "status": "online", "activity": "б"},
+                   {"from_hour": 18, "to_hour": 24, "status": "online", "activity": "в"}],
+        "events": [{"hour": 0, "detail": "чайник свистел"}],
+        "arc": {"goal": "комикс", "step": "ладонь", "days": 3, "hour": 0, "status": "active"},
+    })
+    living = LivingEngine(db, llm, tmp_path, "aux")
+    living._fetch_daily_real_topics = AsyncMock(return_value=[])
+    assert living.get_cached_daily_life()["_is_fallback"] is True
+    assert await living.get_spark_seeds() == []  # nothing is made up from the stub day
+    day = await living.get_or_generate_daily_life()
+    assert "_is_fallback" not in day and day["wants"] == ["дорисовать кота"]
+    prompt = str(llm.chat_complete.await_args)
+    assert "открытый фон" in prompt and "СЕКРЕТ" not in prompt
+    cand = await evaluate_proactive_candidate(_pro_bot(db, living=living), chat, now=now, bypass_pacing=True)
+    assert cand["kind"] == "daily_spark" and cand["source_text"] in ("чайник свистел", "комикс: ладонь", "дорисовать кота")
+    assert living._fetch_daily_real_topics.await_count == 1
+    await db.set_setting("slavik_v35_mode", "off")
+    assert living.get_current_block_status(hour=12) == ("online", {})
+
+
+def test_reference_lore_stays_available_and_idle_or_other_topic_starts_clean():
+    card = {"slug": "toster", "title": "Тостер", "aliases": "кот", "content": "шоу"}
+    ref = mc.LoreTimingTracker(sticky_turns=2, cooldown_turns=0)
+    assert all(ref.apply(-1, [card], trigger_text="а кто там озвучивал?") for _ in range(8))
+
+    tr = mc.LoreTimingTracker(sticky_turns=2, cooldown_turns=5)
+    assert tr.apply(-1, [card], now=1000.0) and tr.apply(-1, [], now=1010.0)
+    assert tr.apply(-1, [], thread_id=9, now=1011.0) == []       # another forum topic
+    assert tr.apply(-1, [], now=1010.0 + 7200) == []             # two hours later
+    assert not tr._explicitly_named(card, "человек, который пришёл")
+    assert tr._explicitly_named(card, "спроси Тостера")
+
+
+async def test_yesterday_is_not_crowded_out_by_today(db):
+    dm, gid = 11, -1008
+    await db.upsert_chat(gid, "Бубр")
+    await db.update_chat(gid, enabled=1)
+    await db.save_message(gid, 1, 7, "Костя", "", None, "вчерашний спор про монтаж", ts=_ts(23, 21))
+    for i in range(40):
+        await db.save_message(gid, 100 + i, 7, "Костя", "", None, f"сегодняшнее {i}", ts=_ts(24, 16, i))
+    ask = lambda q: mc.build_safe_cross_chat_awareness(db, dm, q, is_owner_dm=True, now=_ts(24, 17))  # noqa: E731
+    blk = await ask("что вчера было в чатах?")
+    assert "вчерашний спор" in blk and "сегодняшнее" not in blk
+    assert "сегодняшнее 39" in await ask("что там в чате?")
+
+
+async def test_router_skips_bare_calls_and_pauses_after_a_failure():
+    entries = [{"slug": f"g{i}", "title": f"g{i}", "content": "x", "scope": "global", "updated_at": i} for i in range(70)]
+    entries.append({"slug": "local", "title": "Свой лор", "content": "y", "scope": "chat_-5", "updated_at": 0})
+    llm = _llm({"entry_ids": ["local", "g0"]})
+    assert await mc.route_lore_catalog(llm, entries, query=" ответь", aux_model="m") == []
+    assert llm.chat_complete.await_count == 0
+    # the note of this chat is inside the catalog; an id that was never shown is refused
+    assert [e["slug"] for e in await mc.route_lore_catalog(llm, entries, query="кто такой этот", aux_model="m")] == ["local"]
+    bad = SimpleNamespace(chat_complete=AsyncMock(side_effect=TimeoutError()))
+    for _ in range(3):
+        assert await mc.route_lore_catalog(bad, entries, query="кто такой этот", aux_model="m") == []
+    assert bad.chat_complete.await_count == 1
+
+
+async def test_auditor_skips_private_experience_and_rejected_cards_and_keeps_embro_decision(db):
+    await MemoryEngine(db).ensure_schema()
+    for c, title in ((-1009, "Группа"), (4242, "Личка")):
+        await db.upsert_chat(c, title)
+        await db.update_chat(c, enabled=1)
+    await upsert_evolution_entry(db, scope_chat_id=4242, topic="секрет", statement="ЛИЧНОЕ из переписки один на один")
+    llm = _llm({"proposals": [{"slug": "tea", "title": "Чай", "aliases": ["чай", "заварка"], "content": "Полюбил крепкий чёрный чай без сахара."}]})
+    assert (await mc.run_card_evolution_auditor(db, llm, aux_model="m"))["skipped"] == "no_evolution_rows"
+    await upsert_evolution_entry(db, scope_chat_id=-1009, topic="чай", statement="В чате его приучили к чёрному чаю")
+
+    await mc._save_evolution_proposals(db, [{"id": "old", "status": "pending", "slug": "self_x", "title": "X", "content": "старое предложение"}])
+    answer = llm.chat_complete.return_value
+
+    async def decide_meanwhile(*a, **k):
+        assert "ЛИЧНОЕ" not in str(a) and "приучили" in str(a)
+        await mc.resolve_evolution_proposal(db, "old", approve=False)
+        return answer
+
+    llm.chat_complete.side_effect = decide_meanwhile
+    assert (await mc.run_card_evolution_auditor(db, llm, aux_model="m"))["added"] == 1
+    items = {p["slug"]: p for p in await mc.list_evolution_proposals(db)}
+    assert items["self_x"]["status"] == "rejected" and items["self_tea"]["aliases"] == "чай, заварка"
+    await mc.resolve_evolution_proposal(db, items["self_tea"]["id"], approve=False)
+    llm.chat_complete.side_effect = None
+    assert (await mc.run_card_evolution_auditor(db, llm, aux_model="m"))["added"] == 0

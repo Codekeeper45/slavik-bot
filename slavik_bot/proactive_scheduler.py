@@ -165,7 +165,7 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                             log.info("Idle day->week arcs updated chat=%s res=%s", cid_dw, dw_res)
                         break  # at most 1 chat per idle tick
                     except Exception as dwe:
-                        log.debug("Idle day->week arcs failed chat=%s: %s", cid_dw, dwe)
+                        log.warning("Idle day->week arcs failed chat=%s: %s", cid_dw, dwe)
                 if bot._active_turns_count == 0 and await bot.db.get_setting("evolution_audit_done", "") != today_s:
                     try:
                         ev_res = await run_card_evolution_auditor(bot.db, bot.llm, aux_model=aux_dw)
@@ -173,7 +173,7 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         if ev_res.get("added"):
                             log.info("Card evolution auditor queued %s proposal(s) for Embro", ev_res.get("added"))
                     except Exception as eve:
-                        log.debug("Card evolution auditor skipped: %s", eve)
+                        log.warning("Card evolution auditor skipped: %s", eve)
             except Exception as dw_loop_e:
                 log.debug("Idle Marinara sleep pass skipped: %s", dw_loop_e)
             # v13.4: Idle-gated periodic Live-Status refresh (every 72h or >=10 new channel/admin posts after 12h)
@@ -370,7 +370,10 @@ async def run_proactive_agenda_turn(
     elif src_lp_id > 0 and getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "ro_conn"):
         try:
             cur_lp = await bot.memory_engine.ro_conn.execute(
-                "SELECT id, statement, subject_user_id, source_msg_id FROM memory_items WHERE chat_id = ? AND id = ? LIMIT 1",
+                """SELECT m.id, m.statement, m.subject_user_id,
+                          (SELECT e.msg_id FROM memory_evidence e
+                           WHERE e.item_version_id = m.id AND e.msg_id > 0 ORDER BY e.id LIMIT 1) AS source_msg_id
+                   FROM memory_items m WHERE m.scope_chat_id = ? AND m.id = ? LIMIT 1""",
                 (cid, src_lp_id),
             )
             lp_row = await cur_lp.fetchone()
@@ -380,8 +383,8 @@ async def run_proactive_agenda_turn(
                 mid_s = f" #{lp_mid}" if lp_mid > 0 else ""
                 src_evidence_lines.append(f"• Автор / адресат: {target} (user_id={int(lp_d.get('subject_user_id') or 0)}){mid_s}")
                 src_evidence_lines.append(f"• Открытая тема (open_loop M-{src_lp_id}): {str(lp_d.get('statement') or '')[:240]}")
-        except Exception:
-            pass
+        except Exception as lp_e:
+            log.warning("open_loop M-%s context unavailable: %s", src_lp_id, lp_e)
     if src_evidence_lines:
         ctx_parts.append("### ИСХОДНЫЙ ЭПИЗОД И АВТОР\n" + "\n".join(src_evidence_lines))
 
@@ -603,6 +606,8 @@ async def evaluate_proactive_candidate(
         else ("online", {})
     )
     pacing = getattr(bot, "proactive_pacing", None)
+    if pacing is not None:
+        await pacing.sync_from_db(bot.db, cid)
     if pacing is not None and not bypass_pacing and not getattr(bot, "_bypass_proactive_pacing", False):
         allowed_p, p_reason = pacing.evaluate_gate(
             cid,
@@ -652,6 +657,7 @@ async def evaluate_proactive_candidate(
                     target_lbl = str(pt_u["display_name"])[:40]
             return {
                 "kind": "promised_return",
+                "intent": intent_id,
                 "event_id": ev_id,
                 "target_user": target_lbl,
                 "about": f"Вернуться с обещанным результатом: {note_u}",
@@ -680,6 +686,7 @@ async def evaluate_proactive_candidate(
                     target_lbl = str(pt_u["display_name"])[:40]
             return {
                 "kind": "open_loop",
+                "intent": intent_id,
                 "loop_id": lp_id,
                 "target_user": target_lbl,
                 "about": f"Ненавязчиво поинтересоваться, чем закончилось: {stmt_l}",
@@ -688,10 +695,14 @@ async def evaluate_proactive_candidate(
 
     # Priority 3: Optional spontaneous daily spark ONLY when recent topic wasn't explicitly closed/exhausted
     if allow_daily_spark and not _is_topic_already_exhausted(recent_i, ""):
-        dl_cur = bot.living.get_cached_daily_life() if hasattr(bot, "living") else {}
-        dl_topics = [str(x).strip() for x in (dl_cur.get("topics") or []) if str(x).strip()]
-        dl_itch = str(dl_cur.get("creative_itch") or "").strip()
-        spark_seed = (dl_topics[abs(cid) % len(dl_topics)][:180] if dl_topics else dl_itch[:180]).strip()
+        living = getattr(bot, "living", None)
+        if hasattr(living, "get_spark_seeds"):
+            seeds = await living.get_spark_seeds()
+        else:
+            dl_cur = living.get_cached_daily_life() if living is not None else {}
+            seeds = [str(x).strip() for x in [*(dl_cur.get("topics") or []), dl_cur.get("creative_itch")] if str(x or "").strip()]
+        # Different chats and different days take different seeds.
+        spark_seed = seeds[(abs(cid) + int(cur_ts // 86400)) % len(seeds)][:180].strip() if seeds else ""
         if spark_seed:
             return {
                 "kind": "daily_spark",
@@ -746,6 +757,7 @@ async def run_proactive_sweep_once(
             created_by=0,
             source_event_id=src_ev_id,
             source_loop_id=src_lp_id,
+            intent=str(cand.get("intent") or ""),
         )
         await bot.db.set_setting(f"initiative_done_{cid_i}", today_init)
         # IMPORTANT (v11.1): Do NOT close `unresolved_note` or cool down `open_loop` at scheduling time!
@@ -757,6 +769,7 @@ async def run_proactive_sweep_once(
             ok=True,
             data={
                 "kind": cand["kind"],
+                "intent": str(cand.get("intent") or ""),
                 "agenda_id": aid,
                 "source_event_id": src_ev_id,
                 "source_loop_id": src_lp_id,
@@ -926,6 +939,8 @@ async def run_agenda_ticker(bot: Any) -> None:
             if not (1 <= hour < 9) and (now - bot._last_initiative_check_ts) >= 600.0 and bot._active_turns_count == 0:
                 bot._last_initiative_check_ts = now
                 try:
+                    if (bot.living.get_cached_daily_life() or {}).get("_is_fallback"):
+                        await bot.living.get_or_generate_daily_life()  # quiet chats must not live by the stub day
                     await run_proactive_sweep_once(bot, now=now)
                 except Exception as init_e:
                     log.debug("Memory initiative sweep skipped: %s", init_e)

@@ -314,6 +314,7 @@ async def forget_user(
             cur_sn_all = await engine.conn.execute("SELECT chat_id FROM memory_snapshots")
             inv_chats = sorted({int(r["chat_id"]) for r in await cur_sn_all.fetchall()} | touched_chats | set(user_msg_ids_by_chat.keys()))
             await engine.conn.execute("DELETE FROM memory_snapshots")
+            await _drop_chat_arcs(engine.conn)
             try:
                 await engine.conn.execute("UPDATE chat_summaries SET rolling_summary = '', daily_pulse = ''")
             except Exception:
@@ -321,6 +322,7 @@ async def forget_user(
         else:
             inv_chats = sorted(touched_chats | {int(chat_id)})
             if inv_chats:
+                await _drop_chat_arcs(engine.conn, inv_chats)
                 ph_inv = ",".join("?" for _ in inv_chats)
                 await engine.conn.execute(f"DELETE FROM memory_snapshots WHERE chat_id IN ({ph_inv})", inv_chats)
                 try:
@@ -378,6 +380,18 @@ async def forget_user(
     return receipt
 
 
+async def _drop_chat_arcs(conn: Any, chat_ids: Any = None) -> None:
+    """Day/week arcs retell what people said and promised, so they are forgotten together with the summaries.
+    The nightly pass rebuilds the last days without anything behind an erasure fence."""
+    prefixes = ("chat_day_arcs_", "chat_week_arcs_", "day_week_done_")
+    if chat_ids is None:
+        for pre in prefixes:
+            await conn.execute("DELETE FROM settings WHERE substr(key, 1, ?) = ?", (len(pre), pre))
+        return
+    for cid in chat_ids:
+        await conn.execute("DELETE FROM settings WHERE key IN (?, ?, ?)", tuple(f"{pre}{int(cid)}" for pre in prefixes))
+
+
 async def purge_legacy_and_reset_chatter_memory(engine: Any, *, wipe_memory_items: bool = False) -> dict[str, Any]:
     await engine.ensure_schema()
     dropped: list[str] = []
@@ -397,6 +411,7 @@ async def purge_legacy_and_reset_chatter_memory(engine: Any, *, wipe_memory_item
             ):
                 await engine.conn.execute(f"DELETE FROM {t_clear}")
             await engine.conn.execute("DELETE FROM memory_fts_v3")
+            await _drop_chat_arcs(engine.conn)
         await engine.conn.commit()
     stale_vec_deleted = 0
     if hasattr(engine.db, "_delete_vec_by_query"):

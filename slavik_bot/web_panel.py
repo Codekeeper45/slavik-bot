@@ -372,7 +372,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 else (getattr(bot.living, "_cached_daily", None) or {})
             ),
             "agenda": await db.list_agenda(limit=15),
-            "settings": {k: v for k, v in (await db.get_all_settings()).items() if k not in SECRET_SETTINGS},
+            "settings": {
+                k: v for k, v in (await db.get_all_settings()).items()
+                # Per-chat memory blobs share the table; they are not settings and this answer is polled.
+                if k not in SECRET_SETTINGS and not k.startswith(("chat_day_arcs_", "chat_week_arcs_", "card_evolution_"))
+            },
             "default_chat_model": getattr(settings, "default_chat_model", "gpt-6.1-terra"),
             "default_aux_model": getattr(settings, "default_aux_model", "gpt-6.1-terra"),
             "default_video_model": getattr(settings, "default_video_model", "opencode-go/muse-ember-1.1"),
@@ -580,6 +584,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             # Hidden second-layer LLM style-director (GPT ↔ GLM duet) & autonomous browser subagent settings
             "slavik_v35_mode", "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model",
             "style_post_tool_enabled", "style_coach_intensity", "style_coach_prompt", "browser_agent_model",
+            "style_coach_helium_ratio", "style_coach_helium_model",
             # OpenAI-compatible provider: an empty key keeps the stored one, "-" clears it
             "custom_llm_base_url", "custom_llm_api_key", "custom_llm_models",
         }
@@ -598,6 +603,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             sv = str(v).strip()
             if k == "slavik_v35_mode" and sv not in ("off", "coach", "hybrid"):
                 raise HTTPException(status_code=400, detail=f"Некорректный slavik_v35_mode: {sv}")
+            if k == "style_coach_helium_ratio" and sv.lower() != "auto":
+                try:
+                    ratio_ok = 0.0 <= float(sv or "0") <= 1.0
+                except ValueError:
+                    ratio_ok = False
+                if not ratio_ok:
+                    raise HTTPException(status_code=400, detail="Доля Helium: auto или число от 0 до 1")
             if k == "tts_provider" and sv and sv.lower() not in ("fish", "gemini", "edge", "grok"):
                 raise HTTPException(status_code=400, detail=f"Некорректный tts_provider: {sv}")
             if k == "reasoning_effort" and sv and sv.lower() not in ("auto", "none", "minimal", "low", "medium", "high"):
@@ -1014,7 +1026,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     @app.post("/api/v2/evolution_proposals/{proposal_id}/approve", dependencies=[Depends(require_auth)])
     async def api_approve_evolution_proposal(proposal_id: str):
         from .marinara_craft import resolve_evolution_proposal
-        res = await resolve_evolution_proposal(db, proposal_id, approve=True)
+        res = await resolve_evolution_proposal(db, proposal_id, approve=True, vec_mem=getattr(bot, "vec_mem", None))
         if not res.get("ok"):
             raise HTTPException(status_code=404 if res.get("error") == "not_found" else 400, detail=str(res.get("error")))
         return res

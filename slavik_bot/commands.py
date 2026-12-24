@@ -1734,10 +1734,17 @@ class CommandHandler:
             if sub in ("scan", "скан", "обновить"):
                 aux_e = str(await self.db.get_setting("aux_model", self.settings.default_aux_model) or self.settings.default_aux_model)
                 res_s = await run_card_evolution_auditor(self.db, self.llm, aux_model=aux_e)
+                if not res_s.get("ok"):
+                    await reply_html(
+                        f"Аудит не удался: <code>{esc_html(str(res_s.get('error')))}</code>. На ревью ждут <b>{res_s.get('pending_total', 0)}</b>."
+                    )
+                    return True
                 await reply_html(f"Аудит эволюции завершён: новых предложений <b>{res_s.get('added', 0)}</b>, всего на ревью <b>{res_s.get('pending_total', 0)}</b>.")
                 return True
             if sub in ("ok", "approve", "да", "принять") and len(sub_parts) >= 2:
-                res_a = await resolve_evolution_proposal(self.db, sub_parts[1], approve=True)
+                res_a = await resolve_evolution_proposal(
+                    self.db, sub_parts[1], approve=True, vec_mem=getattr(self.memory, "vec_mem", None)
+                )
                 if res_a.get("ok"):
                     p = res_a["proposal"]
                     await reply_html(f"Принято в <code>self_lore</code>: <b>{esc_html(p['title'])}</b> (<code>{esc_html(p['slug'])}</code>)")
@@ -1842,7 +1849,7 @@ class CommandHandler:
                 if parsed_facets:
                     await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets))
                     lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b>" for f in parsed_facets)
-                    await reply_html(f"Закрепил грань: {lbls} (для комбинации до 3 пиши через <code>+</code>, сброс: <code>/слграни авто</code>)", auto_delete_sec=0.0)
+                    await reply_html(f"Закрепил грань: {lbls} (для комбинации до {cap} пиши через <code>+</code>, сброс: <code>/слграни авто</code>)", auto_delete_sec=0.0)
                     return True
                 await reply_html(f"Режим <code>{esc_html(req_id)}</code> не найден. Глянь <code>/слрежим список</code>")
                 return True
