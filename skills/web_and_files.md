@@ -1,57 +1,52 @@
-# Скилл: Глубокий веб-поиск (Tavily API), чтение сайтов, PDF, CSV и таблиц
-Используй, когда нужно проверить свежие факты/новости/цены/релизы/бенчмарки, сравнить несколько альтернатив, прочитать документацию целиком, разобрать ссылку, PDF-статью, CSV или JSON и сделать выжимку/таблицу/график.
+# Скилл: Веб-поиск, живой браузер, скачивание любых файлов, песен, PDF и таблиц
+Используй, когда нужно проверить свежие факты/новости/цены/релизы/бенчмарки, открыть JS/Cloudflare-сайт, скачать из интернета **любой файл** (песню, видео, PDF, ZIP, APK, DOCX, релиз GitHub, картинку) и отправить в чат, либо разобрать PDF/CSV/JSON.
 
-## 1. Полный доступ к Tavily Web Search API внутри `python_repl`
-В песочнице доступны как удобные функции, так и **прямой клиент `tavily` / `tavily_api`** (ключ хранится безопасно на хосте, возвращает полный JSON Tavily):
-- **Поиск:** `res = tavily.search("запрос", topic="general"|"news"|"finance", time_range="day"|"week"|"month"|"year", max_results=8, search_depth="advanced", include_domains=["github.com", "reddit.com"])`
-  *(или упрощённо `web_search(...)`, или сырой вызов `tavily_api("search", {...})`)*
-- **Глубокое чтение 1–5 страниц целиком в markdown (обходит JS/Cloudflare):**
-  `pages = tavily.extract(["https://..."], extract_depth="advanced", format="markdown")` *(или `web_extract(...)`)*
-- **Карта ссылок сайта (до 40 URL — быстро и дёшево перед точечным extract):**
-  `urls = tavily.map("https://docs.example.com", instructions="pricing and api limits", max_depth=2)` *(или `web_map(...)`)*
-- **Обход раздела сайта целиком (до 8 страниц с текстом):**
-  `docs = tavily.crawl("https://docs.example.com/guide", instructions="auth and rate limits", max_depth=2, limit=6)` *(или `web_crawl(...)`)*
-- **Скачать файл (PDF/CSV/JSON/картинку до 15 МБ) прямо в `/workspace`:**
-  `path = fetch_file("https://...", filename="doc.pdf")`
+## 1. Лестница веб-инструментов (Plan A → B → C — никогда не сдавайся после 1 провала!)
+1. **Быстрый поиск и чтение (без браузера):**
+   - `web_search(queries=[...], platform="web"|"x"|"instagram"|"tiktok"|"youtube"|"reddit"|"github", topic="general"|"news"|"finance", time_range=...)` — Google Search (Gemini) + бесплатное кольцо (Exa/Parallel/DDGS). Если первый запрос сухой, пробуй 2–3 угла (английский, синонимы, `topic="news"`, соцсети по `platform`).
+   - `web_extract(urls=[...], include_images=True)` / `fetch_url(urls=[...])` — чтение 1–5 страниц, твитов X, постов Instagram/TikTok, вики.
+   - `web_map(url)` → `web_extract(picked_urls)` или `web_crawl(url)` — обход документации и разделов сайта.
+   - `web_digest_link(url)` — быстрая выжимка YouTube/GitHub/PDF/статьи.
+2. **Если сайт требует JS, отдаёт 403/пусто, нужен клик, форма, скриншот или кнопка «Скачать»:**
+   - **Одношаговое действие:** `browser` (Camofox Chromium: `open`, `read`, `find`, `links`, `click`, `type`, `screenshot`, `media`, `download(url|index|download_id, send=True)` до 25 МБ).
+   - **Многошаговое копание на сайтах или долгий поиск:** `browser_agent(action="run", task="...", url="...", mode="sync"|"background")` — автономный субагент сам проходит страницы, кликает, скачивает и возвращает итог + артефакты!
 
-## 2. Рецепт: массовый фактчекинг / сравнение альтернатив из 2–3 запросов + глубокое чтение
-```python
-q1 = tavily.search("best self-hosted LLM routers 2026 benchmarks", search_depth="advanced", max_results=6)
-q2 = tavily.search("LiteLLM vs Bifrost vs OpenRouter latency", include_domains=["github.com", "reddit.com"], max_results=5)
-top_urls = []
-for r in (q1.get("results") or [])[:3] + (q2.get("results") or [])[:2]:
-    if r.get("url") and r["url"] not in top_urls:
-        top_urls.append(r["url"])
-extracted = tavily.extract(top_urls[:4], format="markdown")
-for item in extracted.get("results") or []:
-    print("===", item.get("url"), "len:", len(item.get("raw_content") or ""))
-    print((item.get("raw_content") or "")[:1500])
-```
+## 2. Скачать ЛЮБОЙ файл, песню или видео из интернета и скинуть в чат (`python_repl`)
+Docker-песочница изолирована от локальной сети, но **вся сеть доступна через SSRF-безопасные SDK-функции хоста**:
+- **Любая песня / трек / ремикс по названию или URL (YouTube → автофолбэк SoundCloud / TikTok / X / MP3):**
+  ```python
+  res = download_audio("Кровосток Думай позитивно")  # или URL YouTube / SoundCloud / .mp3
+  if res.get("ok"):
+      send_file(res["path"], caption=res.get("title") or "")
+  ```
+- **Любой публичный файл из интернета до 48 МБ (PDF, ZIP, APK, DOCX, XLSX, MP3, PNG, GitHub Release и т.д.):**
+  ```python
+  # Автоматически определяет имя из Content-Disposition / URL; при 403 передай referer
+  path = fetch_file("https://example.org/release.zip", referer="https://example.org/")
+  # алиас: download_file(...)
+  send_file(path, caption="Готово")
+  ```
+  - Если `fetch_file` вернул ошибку «открылась HTML-страница, а не сам файл»:
+    1) для песни/видео используй `download_audio(...)` или `download_media(...)`;
+    2) для файлов на страницах скачивания — вытащи прямую ссылку через `fetch_url`/`web_extract` или скачай через `browser` (`action="download"`, `send=True`)!
+- **Видео / клип / точный отрезок (YouTube с `download_ranges`, TikTok, X, Instagram, Reddit):**
+  ```python
+  res = download_media("https://youtube.com/watch?v=...", start_sec=10, end_sec=35, max_height=720)
+  if res.get("ok"):
+      send_video(res["path"])
+  ```
+- **Длинное видео / стрим (>55 МБ):** не качай целиком — используй `youtube_find_windows(url, query)` (поиск по таймкодам субтитров за 0.5 с) или `media_index(url)` → `media_status` → `media_find` → `media_clip` (скилл `stream_moments`).
 
-## 3. Рецепт: изучение документации (`web_map -> web_extract`)
-```python
-site = tavily.map("https://docs.example.com", instructions="API reference and webhooks", max_depth=2)
-picked = [u for u in (site.get("results") or []) if "webhook" in str(u).lower() or "api" in str(u).lower()][:4]
-pages = tavily.extract(picked, format="markdown")
-```
+## 3. Разбор документов и сканов PDF
+- **Быстро без Docker (~30 мс):** на файл из чата сначала вызывай верхнеуровневый `inspect_attachment(message_id=...)` (PDF, DOCX, XLSX, CSV, JSON/код, ZIP/TAR, заголовки APK/EXE).
+- **Если PDF — это скан без текстового слоя, либо нужно вытащить таблицы/графики/сделать выжимку:**
+  ```python
+  path = fetch_file("https://example.org/paper.pdf")  # или download_chat_media(msg_id)
+  print(inspect_pdf(path, question="Ключевые цифры и выводы"))
+  ```
+  Для текстовых PDF в `/workspace` также доступен `pypdf.PdfReader`, для HTML — `bs4.BeautifulSoup`, для создания документов — `openpyxl`, `python-docx`, `reportlab`, `weasyprint`.
 
-## 4. Разбор PDF (pypdf) и HTML (BeautifulSoup4)
-```python
-from pypdf import PdfReader
-reader = PdfReader(path)
-text = "\n".join((page.extract_text() or "") for page in reader.pages[:15])
-summary = llm(f"Сделай структурированную выжимку этого документа на русском:\n{text[:18000]}")
-print(summary)
-```
-- Всегда проверяй факты по пруфам, не ограничивайся сниппетами когда нужны детали/код, и прикладывай кликабельные ссылки `[Название источника](URL)`.
-
-## 5. Упорный многоугольный поиск и соцсети (X / Instagram / TikTok)
-- **Не сдавайся после первого захода!** Если 1-й запрос вернул мало или нет официального анонса:
-  1. Попробуй батч из 2–4 разных углов: английский/оригинал, синонимы (`release`, `leak`, `rumor`, `roadmap`, `changelog`), `topic="news"`, `search_depth="advanced"`.
-  2. Проверь первоисточники и обсуждения в соцсетях:
-     - `web_search(queries=["...", "..."], platform="x")` — ищет посты в X/Twitter и **автоматически раскрывает** полный текст твитов, статистику, цитаты и прямые фото (`pbs.twimg.com`).
-     - `web_search(query="...", platform="instagram")` — ищет публичные посты/карусели Instagram и **автоматически раскрывает** подпись и прямые фото.
-     - `platform="reddit"` / `platform="github"` / `platform="tiktok"` — ветки, коммиты, релизы, ролики.
-  3. Для поиска фото/артов/постов с картинками именно в соцсетях используй:
-     - `web_image_search(query="...", source="x")` или `web_image_search(query="...", source="instagram")` — извлекает прямые high-res URL картинок и слайдов каруселей, готовые для `web_inspect_image` и `send_web_image`!
-  4. Получил ссылку на пост X (`x.com/.../status/...`), Instagram (`instagram.com/p/...` / `/reel/...`) или TikTok — сразу открывай её через `fetch_url` или `web_extract` (достаёт полный текст/подпись + все картинки карусели без логина!).
+## 4. Соцсети (X / Instagram / TikTok / Pinterest)
+- `web_search(queries=["..."], platform="x"|"instagram"|"tiktok"|"reddit"|"github")` — ищет посты и автоматически раскрывает текст + прямые фото.
+- `web_image_search(query="...", source="x"|"instagram"|"tiktok"|"web", prefer_canon=True)` и `pinterest(action="search"|"board")` — прямые URL картинок для `web_inspect_image` и `send_web_image`.
+- Всегда подкрепляй факты кликабельными ссылками `[Название источника](URL)`.
