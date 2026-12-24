@@ -1723,6 +1723,49 @@ class CommandHandler:
             )
             return True
 
+        # ---- Marinara v35.4: Card Evolution Auditor review (/слэволюция) ----
+        if cmd in ("слэволюция", "slevolution"):
+            if not is_owner:
+                await reply_html("Команда только для Embro")
+                return True
+            from .marinara_craft import list_evolution_proposals, resolve_evolution_proposal, run_card_evolution_auditor
+            sub_parts = (arg or "").strip().split()
+            sub = sub_parts[0].lower() if sub_parts else ""
+            if sub in ("scan", "скан", "обновить"):
+                aux_e = str(await self.db.get_setting("aux_model", self.settings.default_aux_model) or self.settings.default_aux_model)
+                res_s = await run_card_evolution_auditor(self.db, self.llm, aux_model=aux_e)
+                await reply_html(f"Аудит эволюции завершён: новых предложений <b>{res_s.get('added', 0)}</b>, всего на ревью <b>{res_s.get('pending_total', 0)}</b>.")
+                return True
+            if sub in ("ok", "approve", "да", "принять") and len(sub_parts) >= 2:
+                res_a = await resolve_evolution_proposal(self.db, sub_parts[1], approve=True)
+                if res_a.get("ok"):
+                    p = res_a["proposal"]
+                    await reply_html(f"Принято в <code>self_lore</code>: <b>{esc_html(p['title'])}</b> (<code>{esc_html(p['slug'])}</code>)")
+                else:
+                    await reply_html(f"Не удалось принять: <code>{esc_html(str(res_a.get('error')))}</code>")
+                return True
+            if sub in ("no", "reject", "нет", "отклонить") and len(sub_parts) >= 2:
+                res_r = await resolve_evolution_proposal(self.db, sub_parts[1], approve=False)
+                if res_r.get("ok"):
+                    await reply_html(f"Отклонено предложение <code>{esc_html(sub_parts[1])}</code>")
+                else:
+                    await reply_html(f"Не удалось отклонить: <code>{esc_html(str(res_r.get('error')))}</code>")
+                return True
+            pend = await list_evolution_proposals(self.db, status="pending")
+            if not pend:
+                await reply_html("Ожидающих правок <code>self_lore</code> нет. Прогнать скан: <code>/слэволюция scan</code>")
+                return True
+            lines_ev = ["<b>🧬 Предложения эволюции self_lore (на твоё одобрение):</b>"]
+            for it in pend[-8:]:
+                lines_ev.append(
+                    f"• <code>{esc_html(it['id'])}</code> — <b>{esc_html(it['title'])}</b> (<code>{esc_html(it['slug'])}</code>)\n"
+                    f"  {esc_html(it['content'][:220])}"
+                    + (f"\n  <i>Повод: {esc_html(it['reason'][:120])}</i>" if it.get("reason") else "")
+                )
+            lines_ev.append("\nПринять: <code>/слэволюция ok ID</code> · Отклонить: <code>/слэволюция no ID</code>")
+            await reply_html("\n".join(lines_ev), auto_delete_sec=0.0)
+            return True
+
         # ---- v3/v13.2: Role modes & composable 1-3 personality facets (/слрежим, /слграни) ----
         if cmd in ("слрежим", "slmode", "слперсона", "слграни", "slfacets"):
             from .personality_facets import SLAVIK_FACETS, normalize_facet_list, serialize_facet_list

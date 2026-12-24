@@ -65,7 +65,8 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                     await bot.sync_account_stickers(describe_with_vision=True)
                 except Exception as st_e:
                     log.debug("Idle sync_account_stickers skipped: %s", st_e)
-            today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+            from .marinara_craft import logical_day_key, run_card_evolution_auditor, update_chat_day_week_arcs
+            today_s = logical_day_key(rollover_hour=4)
             candidates = [0] + sorted(bot._pending_sleep_chats)
             for _sc in candidates:
                 if bot._active_turns_count > 0:
@@ -143,6 +144,38 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                         log.warning("Nightly dream failed chat=%s: %s", cid_d, de)
             except Exception as d_loop_e:
                 log.debug("Nightly dream scan skipped: %s", d_loop_e)
+            # Phase 3b (v35.4 Marinara): Two-layer Day -> Week arcs (4 AM rollover + key_details) & Card Evolution Auditor
+            try:
+                all_chats_dw = await bot.db.list_chats()
+                aux_dw = str(await bot.db.get_setting("aux_model", bot.settings.default_aux_model) or bot.settings.default_aux_model)
+                for ch_dw in all_chats_dw:
+                    if bot._active_turns_count > 0:
+                        break
+                    cid_dw = int(ch_dw["chat_id"])
+                    if not int(ch_dw.get("enabled") or 0):
+                        continue
+                    if await bot.db.get_setting(f"day_week_done_{cid_dw}", "") == today_s:
+                        continue
+                    try:
+                        dw_res = await update_chat_day_week_arcs(
+                            bot.db, bot.llm, cid_dw, aux_model=aux_dw, rollover_hour=4
+                        )
+                        await bot.db.set_setting(f"day_week_done_{cid_dw}", today_s)
+                        if dw_res.get("new_days") or dw_res.get("new_weeks"):
+                            log.info("Idle day->week arcs updated chat=%s res=%s", cid_dw, dw_res)
+                        break  # at most 1 chat per idle tick
+                    except Exception as dwe:
+                        log.debug("Idle day->week arcs failed chat=%s: %s", cid_dw, dwe)
+                if bot._active_turns_count == 0 and await bot.db.get_setting("evolution_audit_done", "") != today_s:
+                    try:
+                        ev_res = await run_card_evolution_auditor(bot.db, bot.llm, aux_model=aux_dw)
+                        await bot.db.set_setting("evolution_audit_done", today_s)
+                        if ev_res.get("added"):
+                            log.info("Card evolution auditor queued %s proposal(s) for Embro", ev_res.get("added"))
+                    except Exception as eve:
+                        log.debug("Card evolution auditor skipped: %s", eve)
+            except Exception as dw_loop_e:
+                log.debug("Idle Marinara sleep pass skipped: %s", dw_loop_e)
             # v13.4: Idle-gated periodic Live-Status refresh (every 72h or >=10 new channel/admin posts after 12h)
             # and Active Curiosity external research pass (every 48h max per enabled chat)
             try:
@@ -300,6 +333,13 @@ async def run_proactive_agenda_turn(
         ctx_parts.append(stable_world.strip())
     if summary_row.get("rolling_summary"):
         ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
+    try:
+        from .marinara_craft import format_day_week_memory_block
+        dw_blk = await format_day_week_memory_block(bot.db, cid)
+        if dw_blk:
+            ctx_parts.append(dw_blk)
+    except Exception:
+        pass
     if s1_dyn.strip():
         ctx_parts.append(s1_dyn.strip()[:1400])
     if dl_hint.strip():
@@ -527,6 +567,7 @@ async def evaluate_proactive_candidate(
     allow_daily_spark: bool = True,
     min_quiet_sec: float = 3 * 3600.0,
     min_loop_age_sec: float = 12 * 3600.0,
+    bypass_pacing: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Inspect a single `allow_proactive=1` chat and return the highest-priority genuine proactive reason (or None).
 
@@ -551,8 +592,40 @@ async def evaluate_proactive_candidate(
         return None
     last_ts_i = float(recent_i[-1].get("ts") or 0.0)
     age_i = cur_ts - last_ts_i
-    if age_i < float(min_quiet_sec) or age_i > 7 * 86400.0:
+    if age_i > 7 * 86400.0:
         return None
+    # Marinara-style schedule-aware pacing & un-needy exponential backoff (`1x -> 2x -> 4x` + 0.34x lone reaction gate)
+    from .marinara_craft import PROACTIVE_INTENT_HINTS, resolve_proactive_intent
+    cur_h = datetime.fromtimestamp(cur_ts, TZ_LOCAL).hour
+    blk_status, liv_plan = (
+        bot.living.get_current_block_status(hour=cur_h)
+        if hasattr(bot, "living") and hasattr(bot.living, "get_current_block_status")
+        else ("online", {})
+    )
+    pacing = getattr(bot, "proactive_pacing", None)
+    if pacing is not None and not bypass_pacing and not getattr(bot, "_bypass_proactive_pacing", False):
+        allowed_p, p_reason = pacing.evaluate_gate(
+            cid,
+            block_status=blk_status,
+            base_quiet_sec=float(min_quiet_sec),
+            last_msg_ts=last_ts_i,
+            now=cur_ts,
+        )
+        if not allowed_p:
+            return None
+    else:
+        if age_i < float(min_quiet_sec):
+            return None
+    last_was_user = not bool(recent_i[-1].get("is_bot"))
+    intent_id = resolve_proactive_intent(
+        liv_plan,
+        hour=cur_h,
+        quiet_sec=age_i,
+        had_unanswered_user_msg=last_was_user,
+    )
+    if pacing is not None and pacing.is_intent_on_cooldown(cid, intent_id, now=cur_ts):
+        intent_id = "check_in"
+    intent_hint = PROACTIVE_INTENT_HINTS.get(intent_id, "")
 
     # Priority 1: Slavik's own unresolved promise / pending return (`relationship_events.unresolved_note`)
     if getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "list_unresolved_relationship_notes"):
@@ -622,8 +695,9 @@ async def evaluate_proactive_candidate(
         if spark_seed:
             return {
                 "kind": "daily_spark",
+                "intent": intent_id,
                 "target_user": "чат",
-                "about": f"Живой спонтанный вброс (тема/вопрос/опрос/байка от себя): {spark_seed}",
+                "about": f"Живой спонтанный вброс ({intent_hint}): {spark_seed}",
                 "source_text": spark_seed,
             }
     return None
@@ -658,6 +732,7 @@ async def run_proactive_sweep_once(
             allow_daily_spark=allow_daily_spark,
             min_quiet_sec=min_quiet_sec,
             min_loop_age_sec=min_loop_age_sec,
+            bypass_pacing=bypass_time_gates,
         )
         if not cand:
             continue
@@ -774,6 +849,8 @@ async def deliver_due_agenda_item(
         deliberate_silent = (not txt and not sent_via_tools and not is_explicit)
         if not is_explicit and confirmed_sent:
             bot._last_proactive[cid] = time.time()
+            if getattr(bot, "proactive_pacing", None) is not None:
+                bot.proactive_pacing.record_proactive_sent(cid, str(item.get("intent") or "check_in"))
 
         # Close linked promise / open_loop ONLY on confirmed delivery or deliberate [SILENT] opt-out!
         if confirmed_sent or deliberate_silent:

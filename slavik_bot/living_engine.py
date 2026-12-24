@@ -118,10 +118,10 @@ class LivingEngine:
             "schema": 2, "date": day, "weekday": weekday, "vibe": "спокойный рабочий ритм",
             "sleep": "лёг чуть позже плана",
             "blocks": [
-                {"from_hour": 0, "to_hour": 8, "activity": "сплю или залипаю в телефон", "mood": "тихо"},
-                {"from_hour": 8, "to_hour": 14, "activity": "раскачиваюсь, учёба и дела", "mood": "сонно"},
-                {"from_hour": 14, "to_hour": 20, "activity": "кручу скрипты и эскизы", "mood": "втянулся"},
-                {"from_hour": 20, "to_hour": 24, "activity": "вечерний отдых, игры или кино", "mood": "ровно"},
+                {"from_hour": 0, "to_hour": 8, "status": "offline", "activity": "сплю или залипаю в телефон", "mood": "тихо"},
+                {"from_hour": 8, "to_hour": 14, "status": "dnd", "activity": "раскачиваюсь, учёба и дела", "mood": "сонно"},
+                {"from_hour": 14, "to_hour": 20, "status": "dnd", "activity": "кручу скрипты и эскизы", "mood": "втянулся"},
+                {"from_hour": 20, "to_hour": 24, "status": "online", "activity": "вечерний отдых, игры или кино", "mood": "ровно"},
             ],
             "events": [
                 {"hour": 10, "detail": "чайник вскипятил дважды, пока отвлёкся"},
@@ -179,7 +179,10 @@ class LivingEngine:
                 th = 24
             if not (end < th <= 24):
                 raise ValueError("day coverage")
-            norm_blocks.append(dict(from_hour=fh, to_hour=th, activity=act[:100], mood=str(block.get("mood") or "")[:40]))
+            from .marinara_craft import infer_block_status
+            b_norm = dict(from_hour=fh, to_hour=th, activity=act[:100], mood=str(block.get("mood") or "")[:40])
+            b_norm["status"] = infer_block_status({**block, **b_norm})
+            norm_blocks.append(b_norm)
             end = th
         if end != 24 or not all(type(e["hour"]) is int and 0 <= e["hour"] < 24 for e in [*events, arc]):
             raise ValueError("invalid hours")
@@ -224,15 +227,42 @@ class LivingEngine:
             prior = yesterday.get("arc", {})
             if not isinstance(prior, dict) or prior.get("status") != "active":
                 prior = {}
+            # Marinara-style <recent_continuity>: inherit yesterday's rhythm + recent chat weekly arcs
+            y_blocks = "; ".join(
+                f"{b.get('from_hour')}-{b.get('to_hour')} {b.get('status','online')} {b.get('activity','')}"
+                for b in (yesterday.get("blocks") or [])[:6]
+            )
+            chat_arcs: list[str] = []
+            try:
+                from .marinara_craft import load_chat_day_week_arcs
+                for ch_c in (await self.db.list_chats())[:6]:
+                    if not int(ch_c.get("enabled") or 0):
+                        continue
+                    _d_a, _w_a = await load_chat_day_week_arcs(self.db, int(ch_c["chat_id"]))
+                    if _w_a:
+                        last_wk = _w_a[sorted(_w_a.keys())[-1]]
+                        if last_wk.get("summary"):
+                            chat_arcs.append(str(last_wk["summary"])[:140])
+                    if len(chat_arcs) >= 2:
+                        break
+            except Exception:
+                chat_arcs = []
+            continuity_note = ""
+            if y_blocks or chat_arcs:
+                continuity_note = (
+                    f"\nНепрерывность ритма: вчерашний день ({y_blocks[:260]}). "
+                    + (f"Недавний фон недели: {' | '.join(chat_arcs)}. " if chat_arcs else "")
+                    + "Если вчера лёг поздно или выдохся — учти это сегодня естественно."
+                )
             prompt = f"""{SLAVIK_SELF_CORE_V35}
 Собери обычный день {day}, {weekday}. Будни: учёба и заказы. Выходные: выдохнуть или догнать дела.
-Вчерашний сон: {yesterday.get('sleep','')}. Утро медленное, ночью легко увлечься, после шума тянет в тишину.
+Вчерашний сон: {yesterday.get('sleep','')}. Утро медленное, ночью легко увлечься, после шума тянет в тишину.{continuity_note}
 После ссоры сначала общаешься по делу, тепло возвращается постепенно. Сцен с людьми из чатов не придумывай.
 Не повторяй ситуации последних пяти дней: {recent}. Не сочиняй новостей, отправок, выполнения поручений.
 Вчерашняя арка: {prior}. Продолжи её на шаг, можно застрять, в последний день заверши или брось.
 Если открытой арки нет, начни одну личную историю на 2–5 дней со статусом active.
 Строго JSON, все часы целые местные. vibe до 50 знаков, sleep про сон, wants 1–2 желания.
-blocks: 4–6 блоков подряд от 0 до 24 без пробелов с from_hour,to_hour,activity,mood.
+blocks: 4–6 блоков подряд от 0 до 24 без пробелов с from_hour,to_hour,status(online|idle|dnd|offline),activity,mood.
 events: 2–3 мелких бытовых события с hour (0–23), detail. arc: объект goal, days, hour, step, status (active/done/dropped).
 Только короткие фразы. Не анонсируй будущие события в текущем блоке."""
             try:
@@ -251,6 +281,15 @@ events: 2–3 мелких бытовых события с hour (0–23), detai
                 log.warning("Daily v35: %s", type(exc).__name__)
                 self._v35_retry = time.monotonic() + 600
             return self._visible_day()
+
+    def get_current_block_status(self, *, hour: Optional[int] = None) -> tuple[str, dict[str, Any]]:
+        """Return `(status, full_plan)` for Marinara-style schedule-aware proactive pacing."""
+        from .marinara_craft import adjacent_living_blocks, infer_block_status
+        day, cur_h, weekday = self._today_local()
+        h = cur_h if hour is None else int(hour)
+        plan = self._day_v35(day) or self._fallback_v35_day(day, weekday, {})
+        _, cur_b, _ = adjacent_living_blocks(plan, h)
+        return (infer_block_status(cur_b) if cur_b else "online"), plan
 
     def get_cached_daily_life(self) -> dict[str, Any]:
         """Non-blocking snapshot of today's daily life (never calls LLM; safe for /api/status and hot turn path)."""

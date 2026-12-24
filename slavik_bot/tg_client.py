@@ -356,6 +356,10 @@ class SlavikUserbot:
         # Reaction de-dup: UpdateMessageReactions re-sends the whole recent list on every change
         self._seen_reactions: "OrderedDict[tuple[int, int, int, str], float]" = OrderedDict()
         self._last_proactive: dict[int, float] = {}
+        from .marinara_craft import LoreTimingTracker, ProactivePacingTracker
+        self.proactive_pacing = ProactivePacingTracker()
+        self._lore_timing = LoreTimingTracker(sticky_turns=2, cooldown_turns=5)
+        self._self_lore_timing = LoreTimingTracker(sticky_turns=2, cooldown_turns=5)
         self._last_ctx_decision_ts: dict[int, float] = {}
         self._ctx_decision_inflight: set[int] = set()
         # Maps (chat_id, msg_id) -> trigger kind ('direct' | 'spontaneous' | 'context_ai')
@@ -3371,6 +3375,8 @@ class SlavikUserbot:
                 continue  # the same reaction is re-sent in every subsequent update
             now_r = time.time()
             seen_r[key] = now_r
+            if hasattr(self, "proactive_pacing"):
+                self.proactive_pacing.record_user_reaction(chat_id, now_r)
             while len(seen_r) > 5000:
                 seen_r.popitem(last=False)
             if turn_hit is None and not db_turn_loaded and hasattr(self.db, "find_turn_by_sent_msg_id"):
@@ -4744,6 +4750,39 @@ class SlavikUserbot:
         if _is_slavik_persona and _self_entries_hits:
             existing = {item.get("content") for item in self_lore_hits or ()}
             self_lore_hits = list(self_lore_hits or ()) + [m for m in _self_entries_hits if m["content"] not in existing]
+        # Marinara v35.4: Catalog Knowledge Router (fallback when direct turn found <=1 lore hit in a rich lorebook)
+        if trigger_kind == "direct" and len(lore_hits or ()) <= 1 and not getattr(self, "_historical_shadow", False):
+            try:
+                from .marinara_craft import route_lore_catalog
+                _chat_lore_pool = [
+                    r for r in (await self.db.list_lore_for_chat(chat_id))
+                    if str(r.get("scope") or "") != "self"
+                ]
+                if len(_chat_lore_pool) >= 6:
+                    _aux_kr = str(chat.get("aux_model_override") or "").strip() or str(
+                        await self.db.get_setting("aux_model", self.settings.default_aux_model) or self.settings.default_aux_model
+                    )
+                    _routed = await route_lore_catalog(
+                        self.llm,
+                        _chat_lore_pool,
+                        query=trigger_text or lore_q,
+                        recent_lines=lore_q[:400],
+                        aux_model=_aux_kr,
+                        limit=3,
+                        timeout=1.6,
+                    )
+                    if _routed:
+                        _seen_ls = {str(r.get("slug") or "") for r in (lore_hits or ())}
+                        lore_hits = list(lore_hits or ()) + [r for r in _routed if str(r.get("slug") or "") not in _seen_ls]
+            except Exception as _kr_e:
+                log.debug("Knowledge router skipped: %s", _kr_e)
+        # Marinara v35.4: Sticky + Cooldown timing on community lore and self_lore (prevents broken-record repeats)
+        if hasattr(self, "_lore_timing"):
+            lore_hits = self._lore_timing.apply(chat_id, lore_hits or (), trigger_text=trigger_text, limit=5)
+        if _is_slavik_persona and hasattr(self, "_self_lore_timing"):
+            self_lore_hits = self._self_lore_timing.apply(chat_id, self_lore_hits or (), trigger_text=trigger_text, limit=4)
+        if hasattr(self, "proactive_pacing") and sender_id and (not self.me or sender_id != getattr(self.me, "id", 0)):
+            self.proactive_pacing.record_user_message(chat_id)
         _pre_marks.append(("self_lore", time.monotonic()))
         matched_stickers: list[dict[str, Any]] = []
         matched_gifs: list[dict[str, Any]] = []
@@ -5359,6 +5398,20 @@ class SlavikUserbot:
                         )
             except Exception as _sol_e:
                 log.debug("Solution cards lookup skipped: %s", _sol_e)
+            # Marinara v35.4: Day -> Week arcs (4 AM rollover, open key_details) & privacy-scoped Owner-DM Awareness
+            try:
+                from .marinara_craft import build_safe_cross_chat_awareness, format_day_week_memory_block
+                _dw_blk = await format_day_week_memory_block(self.db, chat_id, max_chars=680)
+                if _dw_blk:
+                    dyn_ctx = dyn_ctx + "\n\n" + _dw_blk
+                if is_dm and eff_is_owner and not getattr(self, "_historical_shadow", False):
+                    _aw_blk = await build_safe_cross_chat_awareness(
+                        self.db, chat_id, trigger_text, is_owner_dm=True, max_chars=900
+                    )
+                    if _aw_blk:
+                        dyn_ctx = dyn_ctx + "\n\n" + _aw_blk
+            except Exception as _mc_e:
+                log.debug("Marinara context blocks skipped: %s", _mc_e)
             dyn_ctx += _memory_tail
             if _sc_bg_task is not None:
                 _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)

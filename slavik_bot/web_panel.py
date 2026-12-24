@@ -999,6 +999,34 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             (fandom_dir / f"{safe}.{ext}").unlink(missing_ok=True)
         return {"ok": True}
 
+    # ---- Marinara v35.4: Card Evolution Auditor (Pending self_lore proposals for Embro's 1-click approval) ----
+    @app.get("/api/v2/evolution_proposals", dependencies=[Depends(require_auth)])
+    async def api_list_evolution_proposals(status: str = ""):
+        from .marinara_craft import list_evolution_proposals
+        return {"items": await list_evolution_proposals(db, status=status.strip())}
+
+    @app.post("/api/v2/evolution_proposals/scan", dependencies=[Depends(require_auth)])
+    async def api_scan_evolution_proposals(chat_id: int = 0):
+        from .marinara_craft import run_card_evolution_auditor
+        aux_m = str(await db.get_setting("aux_model", settings.default_aux_model) or settings.default_aux_model)
+        return await run_card_evolution_auditor(db, bot.llm, aux_model=aux_m, chat_id=int(chat_id or 0))
+
+    @app.post("/api/v2/evolution_proposals/{proposal_id}/approve", dependencies=[Depends(require_auth)])
+    async def api_approve_evolution_proposal(proposal_id: str):
+        from .marinara_craft import resolve_evolution_proposal
+        res = await resolve_evolution_proposal(db, proposal_id, approve=True)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404 if res.get("error") == "not_found" else 400, detail=str(res.get("error")))
+        return res
+
+    @app.post("/api/v2/evolution_proposals/{proposal_id}/reject", dependencies=[Depends(require_auth)])
+    async def api_reject_evolution_proposal(proposal_id: str):
+        from .marinara_craft import resolve_evolution_proposal
+        res = await resolve_evolution_proposal(db, proposal_id, approve=False)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404 if res.get("error") == "not_found" else 400, detail=str(res.get("error")))
+        return res
+
 
     # ---- Universal Per-Chat Visual Gallery (Media Vault) & Sandbox REPL Control ----
     @app.get("/api/media_vault", dependencies=[Depends(require_auth)])

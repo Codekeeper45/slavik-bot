@@ -465,7 +465,8 @@ async def run_chat_dream(
 ) -> dict[str, Any]:
     """Run Slavik's nightly «Сон» for one chat (strictly gated on `dream_enabled=1` unless `force=True`)."""
     cid = int(chat_id)
-    today_s = datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
+    from ..marinara_craft import logical_day_key
+    today_s = logical_day_key(rollover_hour=4)
     chat = await db.get_chat(cid)
     if not force:
         if not chat or not int(chat.get("enabled") or 0):
