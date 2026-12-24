@@ -59,6 +59,27 @@ async def resolve_vision_model(
     )
 
 
+async def resolve_art_director_model(
+    db: Any,
+    chat: Optional[dict[str, Any]],
+    settings: Any,
+    *,
+    fallback: str = "",
+) -> str:
+    """Resolve the model for Art Director & Art QA (`art_director_model`), falling back to `resolve_vision_model`.
+
+    Keeps fast/cheap incoming media & video parsing (`vision_model`, e.g. `custom/muse-ember-1.1`) decoupled from
+    high-precision art staging, reference mapping, hand geometry, and visual QA (e.g. `gpt-6.1-terra`)."""
+    if db is not None:
+        try:
+            g_art = str(await db.get_setting("art_director_model", "") or "").strip()
+            if g_art:
+                return g_art
+        except Exception:
+            pass
+    return await resolve_vision_model(db, chat, settings, fallback=fallback)
+
+
 def _provider_bucket(model_spec: str) -> str:
     ms = str(model_spec or "").strip().lower()
     if ms.startswith("opencode-go/"):

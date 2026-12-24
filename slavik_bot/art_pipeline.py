@@ -31,6 +31,7 @@ from .burst_sender import AntiBanSender
 from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
+from .image_utils import resolve_art_director_model
 from .llm import (
     ImageModelSafetyRefusal,
     LLMClient,
@@ -175,22 +176,31 @@ def _extract_json_obj(txt: str) -> Optional[dict[str, Any]]:
 
 
 def _build_qa_zoom_crops(img_bytes: bytes) -> list[tuple[str, bytes, str]]:
-    """Build 2 overlapping high-res vertical crops (top 58% / bottom 58%) for tall/comic images so tiny text is crisp."""
+    """Build 2 overlapping high-res crops for tall (vertical/comic) OR wide (16:9 / 3:2) images so small text & hands are crisp."""
     try:
         with Image.open(io.BytesIO(img_bytes)) as im:
             im = im.convert("RGB")
             w, h = im.size
-            if w < 240 or h < 360:
+            if min(w, h) < 240 or max(w, h) < 360:
                 return []
-            if h < int(w * 1.15):
+            if h >= int(w * 1.15):
+                split_top = int(h * 0.58)
+                split_bot = int(h * 0.42)
+                regions = (
+                    ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (верх)", (0, 0, w, split_top)),
+                    ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (низ)", (0, split_bot, w, h)),
+                )
+            elif w >= int(h * 1.45):
+                split_left = int(w * 0.58)
+                split_right = int(w * 0.42)
+                regions = (
+                    ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (левая и центральная часть — проверь лица и кисти)", (0, 0, split_left, h)),
+                    ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (правая и центральная часть — проверь лица и кисти)", (split_right, 0, w, h)),
+                )
+            else:
                 return []
-            split_top = int(h * 0.58)
-            split_bot = int(h * 0.42)
             out: list[tuple[str, bytes, str]] = []
-            for lbl, box in (
-                ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (верх)", (0, 0, w, split_top)),
-                ("УВЕЛИЧЕННЫЙ ФРАГМЕНТ РЕЗУЛЬТАТА (низ)", (0, split_bot, w, h)),
-            ):
+            for lbl, box in regions:
                 crop = im.crop(box)
                 buf = io.BytesIO()
                 crop.save(buf, format="JPEG", quality=92)
@@ -1621,13 +1631,13 @@ class ArtPipeline:
         person wants), `style`, and a `checklist` of verifiable requirements for the visual self-check.
         When the references are already loaded it sees their pixels (not only short descriptions)."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
-        # "Промпт-мастер" model role from the panel; when ref pixels are attached prefer vision_model first.
+        # Dedicated Art Director model (`art_director_model`) decoupled from cheap media `vision_model`.
         aux_model = (
             chat.get("supervisor_model_override")
             or chat.get("aux_model_override")
             or await self.db.get_setting("aux_model", self.settings.default_aux_model)
         )
-        pm_vision_model = await resolve_vision_model(self.db, chat, self.settings, fallback=aux_model)
+        pm_vision_model = await resolve_art_director_model(self.db, chat, self.settings, fallback=aux_model)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
 
         sticker_rules = (
@@ -1658,10 +1668,10 @@ class ArtPipeline:
             "вернуть исходник без изменений.\n"
             if edit_mode
             else (
-                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ (GPT-Image-2 / 2.6 Explicit Role Mapping): изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и сами картинки — ты видишь реальные пиксели каждого рефа. "
+                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ (GPT-Image-2 / 2.6 Explicit Role Mapping — ПЕРЕДАЧА КАК ЕСТЬ): изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и сами картинки — ты видишь реальные пиксели каждого рефа. "
                 "В блоке `References & Roles:` ОБЯЗАТЕЛЬНО привяжи КАЖДЫЙ переданный реф по точному номеру (`Image 1`, `Image 2`, ...) с явным разделением "
-                "**TAKE** (что именно брать: лицо, причёску, глаза, узнаваемые черты/аксессуары, костюм или палитру/стиль) и **IGNORE** "
-                "(что отбросить: старую позу, старый фон, лишних соседей, старый свет). Никогда не оставляй генератору гадать, какой реф для чего! "
+                "**TAKE** (передавай внешность КАК ЕСТЬ с рефа: точное лицо, причёску, пряди, цвет глаз, рожки/уши/аксессуары, костюм и силуэт — НЕ упрощай и не переиначивай канонические детали, если заказ сам не просил их сменить) и **IGNORE** "
+                "(что отбросить: старую позу, старый фон, лишних соседей, надписи и старый свет). Никогда не оставляй генератору гадать, какой реф для чего! "
                 "Если это продолжение истории, смени позу, план и ракурс против прошлого кадра, повтори ключевые приметы героев чтобы избежать drift.\n"
             )
         )
@@ -1736,8 +1746,9 @@ class ArtPipeline:
             "кто говорит; в `prompt` каждый кадр идёт своим `Panel N:` с тем же составом и действием. Сюжет и роли (кто кого разоблачил, кто исчез, кто остался) "
             "бери из заказа, даже если на рефе другой момент истории. "
             "Потом проверь расстановку и исправь её, если что-то не сходится:\n"
-            "  1) 3D-ориентацию ближней/дальней руки. Герой повёрнут вправо по кадру: ближе к камере его правая рука. Повёрнут влево: левая. "
+            "  1) 3D-ориентацию ближней/дальней руки И отсутствие бессмысленного перекрещивания. Герой повёрнут вправо по кадру: ближе к камере его правая рука, дальше — левая. Повёрнут влево: ближе левая, дальше правая. "
             "Стоит лицом к камере: его правая рука в кадре слева, левая справа. "
+            "Не заставляй руки перекрещиваться перед телом без прямой нужды: если герой сидит/стоит слева и наклоняется вправо через стол, на передний край стола опирается ближняя (правая) рука, а к центру/партнёру тянется дальняя (левая) — либо обе разнесены без перехлёста. "
             "Зеркало за героем покажет его спину, только если сам он лицом к зрителю; кто стоит в профиль, отражается в профиль.\n"
             "  2) Расписаны ОБЕ руки. Руку, о которой промолчали, генератор придумает сам, и получится третья. Вторая рука занята простым делом "
             "или не видна, и сказано почему: за спиной партнёра, за краем кадра, в кармане, под столом. Кто наклонился, присел или лежит, "
@@ -1753,9 +1764,11 @@ class ArtPipeline:
             "У каждой видимой кисти, даже пустой, и в `staging`, и в `prompt` названа форма кисти: кулак, держит предмет, упёрлась, в варежке. "
             "Иначе «рука в сторону» выходит растопыренной ладонью с перевёрнутым большим пальцем. Раскрытую ладонь вводи, только если её просит заказ.\n"
             "  5) Движение и взгляд: где в кадре цель (дверь, человек, предмет), и корпус, шаг и лицо направлены к ней.\n"
-            "В `prompt` перенеси готовую расстановку словами о месте в кадре: 'the arm nearest the camera', 'his arm on the viewer's right'. "
-            "'Left hand' и 'right hand' пиши, только если сторона важна для заказа: генератор путает стороны тела. Говори, что рука делает и "
-            "откуда идёт (плечо, рукав, кисть). Заклинания 'no extra limbs', 'exactly two hands', 'no mutated fingers' не пиши нигде. "
+            "В `prompt` перенеси готовую расстановку так, чтобы картинка получилась АНАТОМИЧЕСКИ ЧИСТОЙ С ПЕРВОГО РАЗА: "
+            "привязывай каждую видимую руку одновременно к месту в кадре и анатомической стороне ('her near right arm', 'her far left hand', 'his arm on the viewer's right'), откуда она идёт (плечо, рукав, запястье). "
+            "Для КАЖДОЙ главной кисти, которая крупно держит, толкает или касается предмета либо жестикулирует в фокусе кадра, ОБЯЗАТЕЛЬНО назови ориентацию ладони/тыльной стороны и точное положение большого пальца "
+            "(напр. 'her far left hand pushes the mug from the left, thumb on the camera-near side, four fingers curled naturally around the far edge') — это исключает вывернутую или зеркальную кисть с первой попытки. "
+            "Заклинания 'no extra limbs', 'exactly two hands', 'no mutated fingers' не пиши нигде. "
             "Укажи, как сидят очки и наушники. Если важно узнать человека, его лицо видно крупно и ясно, а не мелкая спина. "
             "Мелкие лица и толпу на фоне упрощай. Узнаваемых героев больше шести: расставь рядами, каждому дай одну-две главные приметы, "
             "лица никто не заслоняет.\n"
@@ -1819,7 +1832,7 @@ class ArtPipeline:
         )
         ideas_clean = str(creative_ideas or "").strip()[:1400]
         ideas_block = (
-            f"ИДЕИ КОМПОЗИЦИИ (необязательные варианты — можешь выбрать свою, факты строго из заказа и рефов):\n{ideas_clean}\n"
+            f"КРЕАТИВНЫЕ ИДЕИ СЦЕНЫ ОТ ГЕМИНИ (выбери самый живой и нешаблонный визуальный ход, можешь соединить сильные детали, но СТРОГО выверь логику, естественную физику поз, анатомию рук и точную внешность героев по рефам «как есть»):\n{ideas_clean}\n"
             if ideas_clean else ""
         )
         user_msg = (
@@ -2903,7 +2916,7 @@ class ArtPipeline:
             slavik_words = ""
             qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
             if qa_on:
-                vis_model = await resolve_vision_model(self.db, chat, self.settings)
+                vis_model = await resolve_art_director_model(self.db, chat, self.settings)
                 _qa_kw = {
                     "readback": [],
                     "raw_request": job.full_order, "checklist": plan_checklist,
@@ -3744,7 +3757,7 @@ class ArtPipeline:
             )
             if (await self.db.get_setting("visual_qa_enabled", "1")) == "1":
                 try:
-                    vis_m_sh = await resolve_vision_model(self.db, chat, self.settings)
+                    vis_m_sh = await resolve_art_director_model(self.db, chat, self.settings)
                     ok_sh, hint_sh = await self.visual_qa_check(
                         sheet_bytes, mime, sheet_prompt, vis_m_sh, allow_nsfw,
                         raw_request=f"Сет стикеров {cols}x{rows} ({total} шт.): {raw_request}",
@@ -4145,7 +4158,7 @@ class ArtPipeline:
             complexity=("medium" if edit_mode else ""),
         )
         if (await self.db.get_setting("visual_qa_enabled", "1")) == "1":
-            vis_model = await resolve_vision_model(self.db, chat, self.settings)
+            vis_model = await resolve_art_director_model(self.db, chat, self.settings)
             ok, hint = await self.visual_qa_check(
                 img_bytes, mime, scene_prompt, vis_model, allow_nsfw,
                 raw_request=raw_request, checklist=list(plan.get("checklist") or []),
