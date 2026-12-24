@@ -884,7 +884,8 @@ class SandboxManager:
         ws_lim = WORKSPACE_MAX_BYTES // 1_048_576
         budgets = (
             f"лимиты шага: CPU {int(DEFAULT_EXEC_TIMEOUT_SEC)}с + RPC {int(RPC_EXTRA_BUDGET_SEC)}с "
-            f"(до 420с/вызов, {MAX_RPC_PER_EXEC} RPC), ход {int(max_turn_sec)}с, сеть=none (TG/веб через RPC)"
+            f"(до 420с/вызов, {MAX_RPC_PER_EXEC} RPC), ход {int(max_turn_sec)}с; прямой сети в контейнере нет, "
+            f"но интернет и скачивание работают через SDK-RPC: download_audio(запрос/URL), fetch_file(url), download_media(url), web_search/fetch_url → send_file(path)"
         )
         if sess and sess.alive:
             lr = sess.last_resources or {}

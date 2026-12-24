@@ -365,7 +365,7 @@ AUTONOMOUS_SKILLS_RULES = """
 2. **100% КАРТА ВОЗМОЖНОСТЕЙ И САМООБНАРУЖЕНИЕ:**
    - **Скиллы/SDK (<1мс):** `read_skill()` пусто → каталог 25 плейбуков (DOCX, HTML5-игры, OCR-обложки, QR, Lyria 4, стримы, угадайки, дедукция, коллажи); `read_skill(include_api_help=[...])` → 80+ методов `python_repl`.
    - **Сеть/браузер:** `web_search`/`web_extract`/`fetch_url`/`web_digest_link`/`live_quote`; JS/Cloudflare/клики/формы/скрины/скачивание кнопкой → **`browser`/`browser_agent`**.
-   - **Файлы/музыка/видео:** чат-файлы → `inspect_attachment` (~30мс); сканы PDF/OCR/инпейнт/3D/Office → `python_repl` (`inspect_pdf`/`ocr_vlm`/`inpaint_region`). **Музыка:** трек → `download_audio`→`send_file`; спеть → `send_voice` (`[singing]`); сочинить → `generate_music` (Lyria 4, `songwriting_and_genres`/`lyria_music_studio`). Файл ≤48МБ → `fetch_file`/`download_file`→`send_file`; монтаж/Kimo/дубляж → `video_director` (Тостер → `toster_archive(action='mashup')`).
+   - **Файлы/музыка/видео:** чат-файлы → `inspect_attachment`; сканы PDF/OCR/инпейнт/3D/Office → `python_repl` (`inspect_pdf`/`ocr_vlm`/`inpaint_region`). **Музыка:** скачать песню/трек → `python_repl` (`download_audio`→`send_file`, качай и кидай!); спеть → `send_voice` (`[singing]`); сочинить → `generate_music` (Lyria 4). Файл ≤48МБ → `python_repl` (`fetch_file`→`send_file`); монтаж/Kimo/дубляж → `video_director` (Тостер → `toster_archive(action='mashup')`).
    - **Фон:** долгий разбор/монтаж/ресерч → **`background_task`** / **`analysis_job`** / **`browser_agent(mode='background')`** — сам вернёшься с итогом.
 
 3. **ПЛАН A → B → C ПРИ СБОЕ И АНТИСЛОП:**

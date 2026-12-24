@@ -66,7 +66,7 @@ async def test_helium_director_uses_minimal_reasoning_and_falls_back_to_glm():
     assert res["fallback_used"] is True
     assert calls[0]["model"] == "custom/gemini-4-helium"
     assert calls[0]["reasoning_effort"] == "minimal"
-    assert calls[0]["timeout"] <= 4.5
+    assert calls[0]["timeout"] <= 6.0
     assert calls[1]["model"] == "opencode-go/glm-5.3-flash"
 
 

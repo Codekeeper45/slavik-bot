@@ -159,7 +159,7 @@ def advance(state, signal, *, history=False):
             mu = 0.68 if u_eff < b else 0.65 if key in LONG else 0.25 if u_eff >= 0.46 else 0.40
             e[key] = mu * b + (1 - mu) * u_eff
         keep = bool(prev and e[prev] >= EXIT_THR)
-        enter_thr = ENTER_THR if key in LONG else 0.35
+        enter_thr = ENTER_THR if key in LONG else (0.45 if key == "pissed" else 0.35)
         enter = key in layer and e.get(key, 0) >= enter_thr and key not in state["cooldown"]
         if layer is EMOTIONS and any({k, key} == {"lust", "pissed"} for k in old):
             enter = False
@@ -425,7 +425,7 @@ class Appraisal:
             active={
                 k: n
                 for k, n in self.previous["active"].items()
-                if k in {"warm", "joy", "tired_sad", "excited", "flustered"}
+                if k in {"warm", "joy", "tired_sad", "melancholy", "excited", "flustered"}
             },
         )
         return freeze(safe, self.mode, self.mid, list(self.pins))

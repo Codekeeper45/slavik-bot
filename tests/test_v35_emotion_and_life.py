@@ -581,3 +581,37 @@ async def test_sandbox_fetch_file_any_file_content_disposition_and_html_guard(tm
     # 2. Rejects HTML landing page cleanly with actionable guidance instead of saving garbage .bin!
     with pytest.raises(RuntimeError, match="HTML-страница"):
         await bridge._sandbox_rpc("fetch_file", {"url": "https://example.org/html"})
+
+
+def test_philosophical_and_melancholy_cards_decision_pairs_and_helium():
+    from slavik_bot import personality_facets as pf
+
+    assert "philosophical" in pf.SLAVIK_FACETS and "philosophical" in pf.FACETS
+    assert "melancholy" in pf.SLAVIK_FACETS and "melancholy" in pf.EMOTIONS
+    assert "philosophical" in em.questions(False)["facet"]["criteria"]
+    assert "melancholy" in em.questions(False)["affect"]["criteria"]
+    assert pf.normalize_facet_list("философ") == ["philosophical"]
+    assert pf.normalize_facet_list("по_душам") == ["philosophical"]
+    assert pf.normalize_facet_list("меланхолия") == ["melancholy"]
+    assert pf.normalize_facet_list("ностальгия") == ["melancholy"]
+    assert em.validate_v35_pins("tired_real+philosophical", -35) == ["tired_real", "philosophical"]
+    assert em.validate_v35_pins("меланхолия+философ", -35) == ["melancholy", "philosophical"]
+    assert em.validate_v35_pins("меланхолия", -35) == ["melancholy"]
+
+    st = step(a="melancholy", f="philosophical", u=0.58, p_a=0.72, p_f=0.78)
+    assert "melancholy" in st["active"] and "philosophical" in st["active"]
+    snap = em.freeze(st, "hybrid", 9)
+    cards = {k for k, _ in snap.levels}
+    assert cards == {"melancholy", "philosophical"}
+    assert "пересказ" in snap.coach and "светлой грустью" in snap.coach and snap.anchor
+
+    llm = SimpleNamespace(
+        custom_base_url="https://api.example/v1",
+        custom_api_key="k",
+        custom_models=["gemini-4-helium"],
+    )
+    for card_id in ("philosophical", "melancholy"):
+        assert style_coach.pick_style_coach_model(
+            "opencode-go/glm-5.3-flash", llm, helium_model="custom/gemini-4-helium",
+            helium_ratio=0.30, roll=0.45, affect_levels=((card_id, 1),), smart_balance=True,
+        ) == "custom/gemini-4-helium"
