@@ -2531,75 +2531,6 @@ class SlavikUserbot:
         stamps.append(now)
         hist_map[key] = stamps[-24:]
 
-    async def _is_crisis_quota_bypass(
-        self,
-        chat_id: int,
-        chat_title: str,
-        thread_id: int,
-        sender_id: int,
-        sender_name: str,
-        text: str,
-    ) -> bool:
-        """Semantic model check (called ONLY when a user's quota is exhausted, so 0ms on normal turns):
-        never cut off an active self-harm / suicide / immediate personal safety crisis with a rate limit,
-        and alert Embro once per 30 min per (chat_id, sender_id)."""
-        if not (text or "").strip() or not hasattr(self.llm, "decision_evaluate"):
-            return False
-        try:
-            recent = await self.db.get_recent_messages(chat_id, limit=6, thread_id=(thread_id or None))
-            lines = []
-            for r in recent[-6:]:
-                who = "Славик" if r.get("is_bot") else str(r.get("sender_name") or "участник")[:30]
-                body = re.sub(r"\s+", " ", str(r.get("text") or "")).strip()[:180]
-                if body:
-                    lines.append(f"{who}: {body}")
-            state_txt = (
-                f"Чат: {chat_title}\nПоследние реплики:\n" + "\n".join(lines)
-                + f"\n\n[НОВОЕ СООБЩЕНИЕ] {sender_name}: {str(text).strip()[:300]}"
-            )
-            res = await asyncio.wait_for(
-                self.llm.decision_evaluate(
-                    state=state_txt,
-                    questions=[(
-                        "Этот разговор — острый кризис с риском самоповреждения, суицида или немедленной угрозы жизни/безопасности человека "
-                        "(а не обычная шутка/мем/бытовая жалоба), где обрыв разговора сообщением о лимите опасен?",
-                        "noul",
-                    )],
-                    timeout=3.0,
-                    session_key=f"crisis_{chat_id}",
-                ),
-                timeout=3.5,
-            )
-            ans0 = (res.get("answers") or [{}])[0]
-            score = float(ans0.get("noul") or 0.0)
-            if score >= 0.72:
-                alert_map = self.__dict__.setdefault("_crisis_alert_ts", {})
-                akey = (int(chat_id), int(sender_id))
-                now = time.time()
-                if (now - float(alert_map.get(akey) or 0.0)) >= 1800.0:
-                    alert_map[akey] = now
-                    try:
-                        await self._send_owner_alert(
-                            f"⚠️ Кризисный разговор (квота снята автоматически)\n"
-                            f"Чат: {chat_title} ({chat_id})\n"
-                            f"Участник: {sender_name} (id={sender_id})\n"
-                            f"score={score:.2f} | Сообщение: «{str(text).strip()[:220]}»"
-                        )
-                    except Exception:
-                        pass
-                emit_event(
-                    "crisis_quota_bypass",
-                    chat_id=chat_id,
-                    user_id=sender_id,
-                    ok=True,
-                    echo_info=True,
-                    data={"score": round(score, 3), "sender": sender_name[:40]},
-                )
-                return True
-        except Exception as e:
-            log.debug("crisis_quota_bypass check skipped: %s", e)
-        return False
-
     async def _is_triggered(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> bool:
         kind = await self._classify_trigger(event, text, chat, is_dm)
         if kind:
@@ -4251,19 +4182,15 @@ class SlavikUserbot:
                 ):
                     _u_ex, _u_rsn = await self.quotas.is_user_quota_exhausted(chat_id, sender_id, is_dm=is_dm)
                     if _u_ex:
-                        _crisis_ok = await self._is_crisis_quota_bypass(
-                            chat_id, chat_title, thread_id, sender_id, sender_name, text
+                        emit_event(
+                            "quota_check",
+                            chat_id=chat_id,
+                            user_id=sender_id,
+                            msg_id=event.id,
+                            ok=False,
+                            data={"kind": "msg", "allowed": False, "reason": f"ctx_ai_blocked:{_u_rsn}", "trigger_kind": trigger_kind},
                         )
-                        if not _crisis_ok:
-                            emit_event(
-                                "quota_check",
-                                chat_id=chat_id,
-                                user_id=sender_id,
-                                msg_id=event.id,
-                                ok=False,
-                                data={"kind": "msg", "allowed": False, "reason": f"ctx_ai_blocked:{_u_rsn}", "trigger_kind": trigger_kind},
-                            )
-                            return
+                        return
                 try:
                     q = await self.quotas.check_and_consume(
                         chat_id, quota_uid, kind="msg", is_dm=is_dm,
@@ -4273,19 +4200,10 @@ class SlavikUserbot:
                     q = await self.quotas.check_and_consume(
                         chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
                     )
-                crisis_bypass = False
-                if (
-                    not q.allowed
-                    and not is_unsolicited_trigger
-                    and str(getattr(q, "reason", "") or "") in ("user_5h_msg_limit", "user_daily_msg_limit", "chat_daily_msg_limit")
-                ):
-                    crisis_bypass = await self._is_crisis_quota_bypass(
-                        chat_id, chat_title, thread_id, sender_id, sender_name, text
-                    )
                 _q_payload = {
                     "kind": "msg",
-                    "allowed": bool(q.allowed or crisis_bypass),
-                    "reason": ("crisis_bypass" if crisis_bypass else str(getattr(q, "reason", "") or "")),
+                    "allowed": bool(q.allowed),
+                    "reason": str(getattr(q, "reason", "") or ""),
                     "tier": str(getattr(q, "tier", "") or ""),
                     "trigger_kind": trigger_kind or "direct",
                     "billed_owner": bool(is_unsolicited_trigger and quota_uid == int(self.settings.owner_id or 0)),
@@ -4295,12 +4213,12 @@ class SlavikUserbot:
                     chat_id=chat_id,
                     user_id=quota_uid,
                     msg_id=event.id,
-                    ok=bool(q.allowed or crisis_bypass),
+                    ok=bool(q.allowed),
                     state=_q_payload,
                     data=_q_payload,
                     echo_info=(not q.allowed),
                 )
-                if not q.allowed and not crisis_bypass:
+                if not q.allowed:
                     if (not is_unsolicited_trigger) and q.should_warn and q.warning_text:
                         try:
                             _sent_qw = await self.sender.send_burst(

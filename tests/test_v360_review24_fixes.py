@@ -70,7 +70,7 @@ async def test_r24_1_per_request_quota_everywhere_and_eta_and_exhausted_check(tm
 
 
 @pytest.mark.asyncio
-async def test_r24_1_5h_quota_warning_includes_exact_eta_and_crisis_bypass(tmp_path: Path):
+async def test_r24_1_5h_quota_warning_includes_exact_eta_no_bypass(tmp_path: Path):
     db = Database(tmp_path / "q5h.db")
     await db.connect()
     try:
@@ -88,21 +88,8 @@ async def test_r24_1_5h_quota_warning_includes_exact_eta_and_crisis_bypass(tmp_p
         assert "Азотик" in r_block.warning_text
         assert "UTC+5" in r_block.warning_text
         assert "личный 5-часовой лимит запросов" in r_block.warning_text
-
-        # Semantic crisis bypass via Decision model + owner alert
-        alerts = []
-        bot = SlavikUserbot.__new__(SlavikUserbot)
-        bot.db = db
-        bot.settings = SimpleNamespace(owner_id=9999)
-        bot.llm = SimpleNamespace(
-            decision_evaluate=AsyncMock(return_value={"answers": [{"noul": 0.91}]})
-        )
-        bot._send_owner_alert = AsyncMock(side_effect=lambda msg: alerts.append(msg))
-        await db.save_message(cid, 10, 201, "Азотик", "", None, "3 года хочу покончить с собой")
-        bypass = await bot._is_crisis_quota_bypass(cid, "База Бубра", 0, 201, "Азотик", "зачем ты мне это пишешь")
-        assert bypass is True
-        assert len(alerts) == 1
-        assert "Кризисный разговор" in alerts[0]
+        # No crisis bypass method exists (prevents trolling-based quota abuse)
+        assert not hasattr(SlavikUserbot, "_is_crisis_quota_bypass")
     finally:
         await db.close()
 
