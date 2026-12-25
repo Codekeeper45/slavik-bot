@@ -106,12 +106,33 @@ async def test_prompt_master_nsfw_rule_within_char_budget(tmp_path: Path):
                 assert "без наготы" in sys_txt
             else:
                 assert "СТРОГО SFW" in sys_txt
-            # Universal occlusion-first 3D staging invariants (no forced limb teleportation)
+            # Universal occlusion-first 3D staging + v36.4 Reach Geometry invariants
             assert "скрыты преградой/кадром" in sys_txt
             assert "НЕ вытаскивай скрытую ногу/руку с другой стороны чужого тела" in sys_txt
             assert "без прохода сквозь тела" in sys_txt
             assert "каждую конечность описывай 1 раз" in sys_txt
             assert "нескрещённые позы с разницей высоты/глубины" in sys_txt
+            assert "в пределах реальной длины конечности" in sys_txt
+            assert "без «резиновых» вытянутых ног/рук" in sys_txt
+            assert "названных там существ/героев" in sys_txt
+
+        # v36.4: Muse charm bridge in ideas_block & MUSE_ART_SYS_PROMPT
+        calls.clear()
+        await pipe.run_prompt_master(
+            "крыша на закате и рыжий кот",
+            {"chat_id": CID, "allow_nsfw": 0},
+            "Айзек",
+            [],
+            creative_ideas="Бельё на верёвке, герань, прищуренный хохот.",
+            creative_source="Muse",
+        )
+        user_txt = calls[0]["messages"][1]["content"]
+        assert "2–3 живые бытовые детали обстановки" in user_txt
+        assert "полный пик комедии/эмоций" in user_txt
+        assert "геометрии досягаемости" in user_txt
+        from slavik_bot.art_evidence import MUSE_ART_SYS_PROMPT
+        assert "2–3 живые обжитые бытовые детали места" in MUSE_ART_SYS_PROMPT
+        assert "прищуренный хохот" in MUSE_ART_SYS_PROMPT
     finally:
         await db.close()
 
@@ -146,6 +167,9 @@ async def test_visual_qa_enforces_anatomy_defects_and_medium_effort_on_single_re
         assert "Физическая 3D-анатомия ВСЕГДА главнее промпта генератора" in qa_txt
         assert "ровно 2 руки от плеч до кистей и ровно 2 ноги" in qa_txt
         assert "телепортация конечности" in qa_txt
+        assert "«резиновая» нога/рука" in qa_txt
+        assert "недосчёт 2–4 пальцев" in qa_txt
+        assert "ровно 4 лапы" in qa_txt
 
         # 2) Any `assessment="defect"` in anatomy_observations MUST force ok=False even if VLM hedged ok=True / severity="minor"!
         calls.clear()
