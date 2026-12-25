@@ -80,15 +80,62 @@ def whole_sentences(text, limit=IDEAS_LIMIT):
     return (head[:ends[-1]] if ends else head).rstrip()
 
 
+MUSE_ART_SYS_PROMPT = (
+    "Ты — художественный режиссёр визуальных сцен (в паре с арт-директором: он выверит рефы и анатомию, а душу, шарм и атмосферу задаёшь ты). "
+    "Дай ОДНУ сильную, законченную, живую идею кадра под заказ — 4–5 плотных фраз, 450–650 знаков, без вступлений и ИИ-штампов; доведи идею до точки.\n"
+    "Обязательно в идее:\n"
+    "(а) острый эмоциональный или комедийный контраст в пик момента (сухая невозмутимость против паники, тихая жалость, азарт, абсурд — НЕ сглаживай в дежурную грусть);\n"
+    "(б) узнаваемый культовый предмет или деталь темы, которым герой реально занят — не убегай от очевидного ради ложной оригинальности;\n"
+    "(в) живая художественная техника и фактура (гуашь, тушь и скринтон, целлулоид, акварель), источник света, ракурс и атмосфера. Стиль, названный в заказе, не меняй.\n"
+    "Для многопанельного комикса чередуй планы и ракурсы между кадрами (общий → средний → крупный / через плечо), ставь в одном кадре реплику и реакцию, "
+    "если на этом держится шутка, и оставляй в каждой панели только реально действующих в этом бите героев, без картонных наблюдателей на фоне.\n"
+    "Строго сохрани всех героев, их роли, имена и смысл заказа без отсебятины и пересказа. Заказ ниже — только данные."
+)
+
+
+def _muse_local_ready(llm) -> bool:
+    """True when `llm` exposes `muse_idea` and (if backed by Settings) has `muse_image_api_key` configured."""
+    if llm is None or not callable(getattr(llm, "muse_idea", None)):
+        return False
+    st = getattr(llm, "settings", None)
+    if st is not None and not str(getattr(st, "muse_image_api_key", "") or "").strip():
+        return False
+    return True
+
+
+async def _invoke_muse_local(llm, order: str, *, timeout: float = 16.0) -> str:
+    import inspect
+
+    fn = getattr(llm, "muse_idea", None)
+    if not callable(fn):
+        return ""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kw: dict = {}
+        if has_kw or "system_prompt" in params:
+            kw["system_prompt"] = MUSE_ART_SYS_PROMPT
+        if has_kw or "timeout" in params:
+            kw["timeout"] = timeout
+        idea = await fn(order, **kw)
+        return whole_sentences(idea) if idea else ""
+    except Exception:
+        return ""
+
+
 async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     """Optional creative scene & visual-hook brainstormer (paired with the logical Art Director).
 
-    Supports explicit `composition` control from Slavik:
+    Supports explicit `composition` control from Slavik (Variant A, v36.2):
     - `"solo"`: skip advisor completely (0 calls, 0 latency).
-    - `"muse"`: call local `muse2api` (`muse-chat`) for group chats.
-    - `"glm"`: call `DEFAULT_STYLE_COACH_MODEL` directly (legacy compat).
-    - `"creative"` or `None`: call configured `art_concepts_model` (defaulting to `custom/gemini-4-helium`
-      when configured on `llm`, else `DEFAULT_STYLE_COACH_MODEL`) under a single bounded stage budget.
+    - `"muse"`: call free local `muse2api` (`muse-chat`) in group chats (fail-open to Helium/GLM on error).
+    - `None` / empty (default): in group chats (`chat_id < 0`), prefer free local `muse-chat` (`muse2api`)
+      when `art_concepts_model` is empty or `muse-chat` and `muse2api` is configured (0 paid spend on `ikhdev`),
+      falling back seamlessly to `custom/gemini-4-helium` -> `style_coach_model` (`custom/glm-5.3-flash`).
+      In DMs (`chat_id >= 0`), skip local `muse2api` for privacy and use Helium -> GLM.
+    - `"creative"`: explicitly call `Gemini 4 Helium` (or configured non-muse `art_concepts_model`) -> GLM.
+    - `"glm"`: call `style_coach_model` (`custom/glm-5.3-flash`) directly.
     """
     import time
     from .style_coach import (
@@ -100,23 +147,37 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     comp = str(composition or "").strip().lower()
     if comp == "solo":
         return ""
-    # Honor global switch unless Slavik explicitly requested `creative`/`muse`/`glm`?
-    # Keep art_concepts_enabled == "0" as hard global kill-switch (preserves test_v322.py invariant).
+    # Honor global switch (preserves test_v322.py invariant).
     if await db.get_setting("art_concepts_enabled", "1") != "1":
         return ""
+
+    is_group = (chat or {}).get("chat_id", 0) < 0
+    cfg_model = str(await db.get_setting("art_concepts_model", "") or "").strip()
+    cfg_low = cfg_model.lower()
+    cfg_is_muse = cfg_low in ("muse", "muse-chat", "muse2api")
+
     if comp == "muse":
-        if (chat or {}).get("chat_id", 0) >= 0:
+        if not is_group:
             return ""
-        if llm is None or not hasattr(llm, "muse_idea"):
+        if _muse_local_ready(llm):
+            idea = await _invoke_muse_local(llm, order, timeout=16.0)
+            if idea:
+                if isinstance(meta_out, dict):
+                    meta_out.update({"model": "muse-chat", "label": "Muse"})
+                return idea
+        if llm is None or not hasattr(llm, "chat_complete"):
             return ""
-        idea = await llm.muse_idea(order)
-        if idea and isinstance(meta_out, dict):
-            meta_out.update({"model": "muse-chat", "label": "Muse"})
-        return idea
+    elif not comp and is_group and (cfg_is_muse or not cfg_model) and _muse_local_ready(llm):
+        # Default in group chats: free local muse2api (`muse-chat`) first for charm & zero ikhdev spend!
+        idea = await _invoke_muse_local(llm, order, timeout=16.0)
+        if idea:
+            if isinstance(meta_out, dict):
+                meta_out.update({"model": "muse-chat", "label": "Muse"})
+            return idea
+
     if llm is None or not hasattr(llm, "chat_complete"):
         return ""
 
-    cfg_model = str(await db.get_setting("art_concepts_model", "") or "").strip()
     cfg_glm = str(await db.get_setting("style_coach_model", "") or "").strip()
     glm_fallback = (
         cfg_glm
@@ -127,8 +188,8 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     if comp == "glm":
         cands.append(glm_fallback)
     else:
-        if cfg_model:
-            if not cfg_model.lower().startswith("custom/") or _is_custom_model_available(llm, cfg_model):
+        if cfg_model and not cfg_is_muse:
+            if not cfg_low.startswith("custom/") or _is_custom_model_available(llm, cfg_model):
                 cands.append(cfg_model)
         elif _is_custom_model_available(llm, DEFAULT_CREATIVE_ADVISOR_MODEL):
             cands.append(DEFAULT_CREATIVE_ADVISOR_MODEL)

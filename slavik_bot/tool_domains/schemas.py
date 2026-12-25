@@ -64,7 +64,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "composition": {
                         "type": "string",
                         "enum": ["solo", "creative", "muse", "glm"],
-                        "description": "solo=точный/правка; creative=Helium ракурс/сцена; muse=атмосфера/манга; glm=мем/панч.",
+                        "description": "muse=по умолч. в группах (шарм/гэг); creative=Helium ракурс/ЛС; glm=мем; solo=правка.",
                     },
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
