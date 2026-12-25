@@ -260,15 +260,45 @@ class QuotaManager:
         return max(0, base_mu * music_mult + int(bonus_music or 0))
 
     async def record_extra_outgoing(self, chat_id: int, delta_msg: int = 1) -> None:
-        """In strict_hard_limits chats, count extra outgoing bubbles/art sends toward daily_msg_limit accurately."""
-        dm = max(0, int(delta_msg or 0))
-        if not dm:
-            return
-        async with self._lock:
-            chat = await self.db.get_chat(chat_id)
-            if not chat or not bool(chat.get("strict_hard_limits")):
-                return
-            await self.db.add_chat_budget_used(today_str(), chat_id, delta_msg=dm)
+        """No-op (v36.0): quotas are counted strictly per incoming request/turn everywhere,
+        NEVER multiplied by split bubbles (`||`), inline stickers, or background art deliveries."""
+        return None
+
+    async def is_user_quota_exhausted(self, chat_id: int, user_id: int, *, is_dm: bool = False) -> tuple[bool, str]:
+        """Read-only check whether a user's personal request quota (5h or daily) or chat daily quota is exhausted.
+        Used to stop `context_ai` from bypassing a user's active rate limit right after `direct` blocked them."""
+        if not user_id:
+            return False, ""
+        chat = await self.db.get_chat(chat_id)
+        limit_owner = bool((chat or {}).get("limit_owner"))
+        if user_id == self.owner_id and not limit_owner:
+            if bool((chat or {}).get("strict_hard_limits")) and not is_dm:
+                day = today_str()
+                cb = await self.db.get_chat_budget_daily(day, chat_id)
+                raw_cm = int((chat or {}).get("daily_msg_limit") or 0)
+                cap_cm = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
+                if cap_cm > 0 and int(cb.get("msg_used") or 0) >= cap_cm:
+                    return True, "chat_daily_msg_limit"
+            return False, ""
+        day = today_str()
+        now = time.time()
+        tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
+            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
+        )
+        dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
+        user_daily_cap, user_5h_cap, _ = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+        usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
+        w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
+        cb = await self.db.get_chat_budget_daily(day, chat_id)
+        raw_chat_msg = int((chat or {}).get("daily_msg_limit") or 0)
+        chat_msg_cap = (raw_chat_msg + int(cb.get("extra_msg") or 0)) if raw_chat_msg > 0 else 0
+        if not is_dm and chat_msg_cap > 0 and int(cb.get("msg_used") or 0) >= chat_msg_cap:
+            return True, "chat_daily_msg_limit"
+        if int(usage.get("msg_used") or 0) >= user_daily_cap:
+            return True, "user_daily_msg_limit"
+        if w5h_msg >= user_5h_cap:
+            return True, "user_5h_msg_limit"
+        return False, ""
 
     async def check_and_consume(
         self,
@@ -279,6 +309,7 @@ class QuotaManager:
         *,
         skip_cooldown: bool = False,
         active_game_unlimited: bool = False,
+        display_name: str = "",
     ) -> QuotaDecision:
         if active_game_unlimited and kind == "msg":
             # Never bypass `strict_hard_limits` chat daily caps in group chats!
@@ -286,7 +317,9 @@ class QuotaManager:
                 chat_g = await self.db.get_chat(chat_id)
                 if chat_g and bool(chat_g.get("strict_hard_limits")):
                     async with self._lock:
-                        return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
+                        return await self._check_and_consume_locked(
+                            chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown, display_name=display_name
+                        )
             return QuotaDecision(
                 allowed=True,
                 reason="active_game_unlimited",
@@ -301,7 +334,9 @@ class QuotaManager:
                 remaining_daily=9999, remaining_5h=9999, remaining_art=9999, remaining_music=9999,
             )
         async with self._lock:
-            return await self._check_and_consume_locked(chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown)
+            return await self._check_and_consume_locked(
+                chat_id, user_id, kind, is_dm, skip_cooldown=skip_cooldown, display_name=display_name
+            )
 
     async def refund_art(self, chat_id: int, user_id: int, q: QuotaDecision) -> bool:
         """Give back the one picture `q` charged when that picture never came (11.12: two failed jobs ate a chat's day)."""
@@ -318,7 +353,7 @@ class QuotaManager:
             return await self.db.refund_music_usage(q.charged_day, int(chat_id), int(user_id), scope=q.charged)
 
     async def _check_and_consume_locked(
-        self, chat_id: int, user_id: int, kind: str, is_dm: bool, *, skip_cooldown: bool = False,
+        self, chat_id: int, user_id: int, kind: str, is_dm: bool, *, skip_cooldown: bool = False, display_name: str = "",
     ) -> QuotaDecision:
         day = today_str()
         now = time.time()
@@ -432,7 +467,9 @@ class QuotaManager:
                 warn = (not silent) and (not bool(usage["warned_msg"]))
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
-                stub = "" if silent else (custom_stub or "Лимит на сегодня всё, выдыхай. Глянь /подписка если интересно")
+                who_pref = f"{display_name.strip()[:32]}, у тебя " if display_name and display_name.strip() else "У тебя "
+                default_daily = f"{who_pref}кончился личный дневной лимит запросов ({usage['msg_used']}/{user_daily_cap}) до 00:00 UTC+5. Остальных в чате это не касается"
+                stub = "" if silent else (custom_stub or default_daily)
                 if stub and dyn_active and tier != "free" and not strict_hard:
                     stub += " (сейчас в чате пик активности, включён динамический лимит)"
                 return QuotaDecision(
@@ -447,10 +484,28 @@ class QuotaManager:
                 warn = (not silent) and (not bool(usage["warned_msg"]))
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
+                eta_part = ""
+                if hasattr(self.db, "oldest_window_usage_ts"):
+                    try:
+                        oldest_ts = await self.db.oldest_window_usage_ts(chat_id, user_id, now - 5 * 3600, "msg")
+                        if oldest_ts:
+                            unlock_ts = oldest_ts + 5 * 3600
+                            rem_min = max(1, math.ceil((unlock_ts - now) / 60.0))
+                            unlock_str = datetime.fromtimestamp(unlock_ts, TZ_LOCAL).strftime("%H:%M")
+                            if rem_min >= 60:
+                                hrs, mins = divmod(rem_min, 60)
+                                dur = f"{hrs}ч {mins}м" if mins else f"{hrs}ч"
+                            else:
+                                dur = f"{rem_min} мин"
+                            eta_part = f" — обновится примерно через {dur} (около {unlock_str} UTC+5)"
+                    except Exception:
+                        pass
+                who_pref = f"{display_name.strip()[:32]}, притормози немного: у тебя " if display_name and display_name.strip() else "Притормози немного: у тебя "
+                default_5h = f"{who_pref}выбит личный 5-часовой лимит запросов ({w5h_msg}/{user_5h_cap}){eta_part}"
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
-                    warning_text="" if silent else (custom_stub or "Притормози немного, 5-часовой лимит выбил. Попозже продолжим"),
+                    warning_text="" if silent else (custom_stub or default_5h),
                     reason="user_5h_msg_limit",
                     tier=tier,
                     dynamic_throttled=dyn_active,
@@ -753,7 +808,11 @@ class QuotaManager:
             ca = int(chat.get("daily_art_limit") or 0)
             if ca > 0:
                 ca += int(cb.get("extra_art") or 0)
-                chat_part += f", GPT Image на чат осталось {max(0,ca-int(cb.get('art_used') or 0))}/{ca}"
+                ca_rem = max(0, ca - int(cb.get("art_used") or 0))
+                if ca_rem == 0:
+                    chat_part += f", GPT Image на чат 0/{ca} (ОБЩИЙ ЛИМИТ АРТОВ ЧАТА ИСЧЕРПАН до 00:00 UTC+5 — НЕ вызывай generate_art!)"
+                else:
+                    chat_part += f", GPT Image на чат осталось {ca_rem}/{ca}"
             if user_id == self.owner_id and not limit_owner:
                 return f"OWNER безлимит{chat_part}"
             tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
@@ -765,10 +824,16 @@ class QuotaManager:
             w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
             w_part = f", 5ч {w5h_msg}/{w_cap}" if w_cap != d_cap else ""
             mu_part = f", песни {int(usage.get('music_used') or 0)}/{mu_cap}" if int(chat.get("allow_music", 1)) else ""
+            u_art_rem = max(0, a_cap - usage["art_used"])
+            u_art_note = (
+                "личный лимит артов 0 — НЕ вызывай generate_art!"
+                if u_art_rem == 0
+                else f"личный остаток GPT Image {u_art_rem}"
+            )
             return (
-                f"тариф {tier.upper()}, сообщ {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
+                f"тариф {tier.upper()}, запросов {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
                 f"{w_part}. Отдельно арты {usage['art_used']}/{a_cap}"
-                f" (личный остаток GPT Image {max(0, a_cap-usage['art_used'])}){mu_part}{chat_part}"
+                f" ({u_art_note}){mu_part}{chat_part}"
             )
         except Exception:
             return ""

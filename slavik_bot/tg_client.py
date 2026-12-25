@@ -505,6 +505,8 @@ class SlavikUserbot:
         for row in await self.db.get_messages_since(chat_id, int(msg_id), limit=80):
             if row.get("is_bot") or int(row.get("sender_id") or 0) != int(sender_id):
                 continue
+            if (int(chat_id), int(row.get("msg_id") or 0)) in self._series_map():
+                continue
             if int(row.get("thread_id") or 0) != thr:
                 continue
             if t0 and float(row.get("ts") or 0.0) - t0 > self.SERIES_WINDOW_SEC:
@@ -2413,8 +2415,18 @@ class SlavikUserbot:
             return None
 
         low = (text or "").lower()
-        # Do NOT butt in when someone explicitly starts a message with @mention of an ignored bot/user in DB
         stripped = low.lstrip()
+        # Ignore ephemeral loading/typing placeholders from companion bots/userbots (e.g. Nyavka «думаю…»)
+        if (
+            not getattr(getattr(event, "message", None), "media", None)
+            and re.fullmatch(
+                r"(?:думаю|печатаю|генерирую|ищу|минутку|секунду|подожди|loading|thinking)[\s.…⏳⌛]*",
+                stripped.strip(),
+            )
+        ):
+            self._record_trigger_meta(cid, mid, reason="ephemeral_placeholder")
+            return None
+        # Do NOT butt in when someone explicitly starts a message with @mention of an ignored bot/user in DB
         if stripped.startswith("@"):
             first_tok = stripped.split(None, 1)[0].rstrip(",:!?.;")
             if len(first_tok) >= 2 and await self.db.is_user_ignored(0, first_tok[1:]):
@@ -2428,12 +2440,16 @@ class SlavikUserbot:
         allow_ctx_ai = (
             bool(chat.get("allow_context_ai")) or bool(chat.get("allow_spontaneous")) or raw_mode in ("context_ai", "random")
         )
+        is_forwarded_msg = bool(getattr(getattr(event, "message", None), "fwd_from", None))
 
         if allow_mentions:
             if has_real_reply(event):
                 try:
                     rep = await event.get_reply_message()
                     if rep and self.me and rep.sender_id == self.me.id:
+                        if self._is_bot_loop_throttled(cid, snd_id, kind="direct"):
+                            self._record_trigger_meta(cid, mid, reason="bot_loop_cooldown")
+                            return None
                         self._record_trigger_meta(cid, mid, reason="reply_to_bot")
                         return "direct"
                 except Exception:
@@ -2443,23 +2459,30 @@ class SlavikUserbot:
                 self._record_trigger_meta(cid, mid, reason="at_mention")
                 return "direct"
 
-            alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
-            aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
-            # Don't falsely trigger on common idioms with 'слава' ("слава богу", "дурная слава", etc.)
-            low_for_alias = re.sub(
-                r"(?<![а-яё])(?:слава\s+(?:богу|богам|тебе\s+господи|аллаху|небесам|кпсс|россии|украине|императору|труду|героям)|(?:дурная|добрая|вечная|мировая|былая|сомнительная)\s+слава)(?![а-яё])",
-                " ",
-                low,
-            )
-            for al in aliases:
-                if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
-                    self._record_trigger_meta(cid, mid, reason=f"alias:{al}")
-                    return "direct"
+            # Pure forwarded posts mentioning a namesake (e.g. streamer Buster «Слава/Славик») must NOT force direct;
+            # Decision-1 (`context_ai`) can still evaluate whether to comment naturally.
+            if not is_forwarded_msg:
+                alias_str = await self.db.get_setting("trigger_aliases", ", ".join(self.settings.default_aliases))
+                aliases = [a.strip().lower() for a in alias_str.split(",") if a.strip()]
+                # Don't falsely trigger on common idioms with 'слава' ("слава богу", "дурная слава", etc.)
+                low_for_alias = re.sub(
+                    r"(?<![а-яё])(?:слава\s+(?:богу|богам|тебе\s+господи|аллаху|небесам|кпсс|россии|украине|императору|труду|героям)|(?:дурная|добрая|вечная|мировая|былая|сомнительная)\s+слава)(?![а-яё])",
+                    " ",
+                    low,
+                )
+                for al in aliases:
+                    if re.search(rf"(?<![а-яёa-z0-9]){re.escape(al)}(?![а-яёa-z0-9])", low_for_alias):
+                        if self._is_bot_loop_throttled(cid, snd_id, kind="direct"):
+                            self._record_trigger_meta(cid, mid, reason="bot_loop_cooldown")
+                            return None
+                        self._record_trigger_meta(cid, mid, reason=f"alias:{al}")
+                        return "direct"
 
         # Even when Decision-1 thinks the line was meant for Slavik, it is a guess: the turn runs on Embro's account and
         # may end in silence (the prompt says "похоже, обращаются к тебе").
-        if allow_ctx_ai and await self._decide_context_reply(event, text, chat):
-            return "context_ai"
+        if allow_ctx_ai and not self._is_bot_loop_throttled(cid, snd_id, kind="context_ai"):
+            if await self._decide_context_reply(event, text, chat):
+                return "context_ai"
 
         from .clocktower.tg_bridge import classify_group_game_trigger
         _g_tid = self._extract_thread_id(event.message)
@@ -2474,6 +2497,108 @@ class SlavikUserbot:
         if cid and mid and (cid, mid) not in (getattr(self, "_trigger_meta", None) or {}):
             self._record_trigger_meta(cid, mid, reason="no_trigger")
         return None
+
+    def _is_bot_loop_throttled(self, chat_id: int, sender_id: int, *, kind: str = "direct") -> bool:
+        """Guard against rapid-fire bot-to-bot ping-pong with LLM userbots (no [бот] tag, e.g. Басурманен).
+        Never throttles owner, DMs, or normal human pacing."""
+        if not chat_id or chat_id > 0 or not sender_id or int(sender_id) == int(self.settings.owner_id or 0):
+            return False
+        hist_map = self.__dict__.setdefault("_sender_turn_pace", {})
+        key = (int(chat_id), int(sender_id))
+        now = time.time()
+        stamps = [ts for ts in (hist_map.get(key) or ()) if (now - ts) <= 600.0]
+        hist_map[key] = stamps
+        if len(stamps) < 6:
+            return False
+        gaps = [stamps[i] - stamps[i - 1] for i in range(1, len(stamps))]
+        fast_gaps = sum(1 for g in gaps if g <= 25.0)
+        since_last = now - stamps[-1]
+        # Rapid-fire bot signature: >=6 turns in 10 min with >=4 rapid (<25s) back-and-forth replies
+        if fast_gaps >= 4:
+            if kind == "context_ai":
+                return True
+            if len(stamps) >= 8 and since_last < 120.0:
+                return True
+        return False
+
+    def _record_sender_turn_pace(self, chat_id: int, sender_id: int) -> None:
+        if not chat_id or chat_id > 0 or not sender_id or int(sender_id) == int(self.settings.owner_id or 0):
+            return
+        hist_map = self.__dict__.setdefault("_sender_turn_pace", {})
+        key = (int(chat_id), int(sender_id))
+        now = time.time()
+        stamps = [ts for ts in (hist_map.get(key) or ()) if (now - ts) <= 600.0]
+        stamps.append(now)
+        hist_map[key] = stamps[-24:]
+
+    async def _is_crisis_quota_bypass(
+        self,
+        chat_id: int,
+        chat_title: str,
+        thread_id: int,
+        sender_id: int,
+        sender_name: str,
+        text: str,
+    ) -> bool:
+        """Semantic model check (called ONLY when a user's quota is exhausted, so 0ms on normal turns):
+        never cut off an active self-harm / suicide / immediate personal safety crisis with a rate limit,
+        and alert Embro once per 30 min per (chat_id, sender_id)."""
+        if not (text or "").strip() or not hasattr(self.llm, "decision_evaluate"):
+            return False
+        try:
+            recent = await self.db.get_recent_messages(chat_id, limit=6, thread_id=(thread_id or None))
+            lines = []
+            for r in recent[-6:]:
+                who = "Славик" if r.get("is_bot") else str(r.get("sender_name") or "участник")[:30]
+                body = re.sub(r"\s+", " ", str(r.get("text") or "")).strip()[:180]
+                if body:
+                    lines.append(f"{who}: {body}")
+            state_txt = (
+                f"Чат: {chat_title}\nПоследние реплики:\n" + "\n".join(lines)
+                + f"\n\n[НОВОЕ СООБЩЕНИЕ] {sender_name}: {str(text).strip()[:300]}"
+            )
+            res = await asyncio.wait_for(
+                self.llm.decision_evaluate(
+                    state=state_txt,
+                    questions=[(
+                        "Этот разговор — острый кризис с риском самоповреждения, суицида или немедленной угрозы жизни/безопасности человека "
+                        "(а не обычная шутка/мем/бытовая жалоба), где обрыв разговора сообщением о лимите опасен?",
+                        "noul",
+                    )],
+                    timeout=3.0,
+                    session_key=f"crisis_{chat_id}",
+                ),
+                timeout=3.5,
+            )
+            ans0 = (res.get("answers") or [{}])[0]
+            score = float(ans0.get("noul") or 0.0)
+            if score >= 0.72:
+                alert_map = self.__dict__.setdefault("_crisis_alert_ts", {})
+                akey = (int(chat_id), int(sender_id))
+                now = time.time()
+                if (now - float(alert_map.get(akey) or 0.0)) >= 1800.0:
+                    alert_map[akey] = now
+                    try:
+                        await self._send_owner_alert(
+                            f"⚠️ Кризисный разговор (квота снята автоматически)\n"
+                            f"Чат: {chat_title} ({chat_id})\n"
+                            f"Участник: {sender_name} (id={sender_id})\n"
+                            f"score={score:.2f} | Сообщение: «{str(text).strip()[:220]}»"
+                        )
+                    except Exception:
+                        pass
+                emit_event(
+                    "crisis_quota_bypass",
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    ok=True,
+                    echo_info=True,
+                    data={"score": round(score, 3), "sender": sender_name[:40]},
+                )
+                return True
+        except Exception as e:
+            log.debug("crisis_quota_bypass check skipped: %s", e)
+        return False
 
     async def _is_triggered(self, event, text: str, chat: dict[str, Any], is_dm: bool) -> bool:
         kind = await self._classify_trigger(event, text, chat, is_dm)
@@ -4117,13 +4242,50 @@ class SlavikUserbot:
                     return
                 if getattr(self, "_draining", False) or self._is_write_blocked(chat_id):
                     return
-                q = await self.quotas.check_and_consume(
-                    chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
-                )
+                # Do NOT let `context_ai` bypass a user's exhausted personal 5h/daily request limit!
+                if (
+                    is_unsolicited_trigger
+                    and sender_id > 0
+                    and sender_id != int(self.settings.owner_id or 0)
+                    and hasattr(self.quotas, "is_user_quota_exhausted")
+                ):
+                    _u_ex, _u_rsn = await self.quotas.is_user_quota_exhausted(chat_id, sender_id, is_dm=is_dm)
+                    if _u_ex:
+                        _crisis_ok = await self._is_crisis_quota_bypass(
+                            chat_id, chat_title, thread_id, sender_id, sender_name, text
+                        )
+                        if not _crisis_ok:
+                            emit_event(
+                                "quota_check",
+                                chat_id=chat_id,
+                                user_id=sender_id,
+                                msg_id=event.id,
+                                ok=False,
+                                data={"kind": "msg", "allowed": False, "reason": f"ctx_ai_blocked:{_u_rsn}", "trigger_kind": trigger_kind},
+                            )
+                            return
+                try:
+                    q = await self.quotas.check_and_consume(
+                        chat_id, quota_uid, kind="msg", is_dm=is_dm,
+                        active_game_unlimited=is_game_turn, display_name=sender_name,
+                    )
+                except TypeError:
+                    q = await self.quotas.check_and_consume(
+                        chat_id, quota_uid, kind="msg", is_dm=is_dm, active_game_unlimited=is_game_turn
+                    )
+                crisis_bypass = False
+                if (
+                    not q.allowed
+                    and not is_unsolicited_trigger
+                    and str(getattr(q, "reason", "") or "") in ("user_5h_msg_limit", "user_daily_msg_limit", "chat_daily_msg_limit")
+                ):
+                    crisis_bypass = await self._is_crisis_quota_bypass(
+                        chat_id, chat_title, thread_id, sender_id, sender_name, text
+                    )
                 _q_payload = {
                     "kind": "msg",
-                    "allowed": bool(q.allowed),
-                    "reason": str(getattr(q, "reason", "") or ""),
+                    "allowed": bool(q.allowed or crisis_bypass),
+                    "reason": ("crisis_bypass" if crisis_bypass else str(getattr(q, "reason", "") or "")),
                     "tier": str(getattr(q, "tier", "") or ""),
                     "trigger_kind": trigger_kind or "direct",
                     "billed_owner": bool(is_unsolicited_trigger and quota_uid == int(self.settings.owner_id or 0)),
@@ -4133,12 +4295,12 @@ class SlavikUserbot:
                     chat_id=chat_id,
                     user_id=quota_uid,
                     msg_id=event.id,
-                    ok=bool(q.allowed),
+                    ok=bool(q.allowed or crisis_bypass),
                     state=_q_payload,
                     data=_q_payload,
                     echo_info=(not q.allowed),
                 )
-                if not q.allowed:
+                if not q.allowed and not crisis_bypass:
                     if (not is_unsolicited_trigger) and q.should_warn and q.warning_text:
                         try:
                             _sent_qw = await self.sender.send_burst(
@@ -4159,6 +4321,8 @@ class SlavikUserbot:
                         except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                             await self._handle_chat_access_error(chat_id, chat_title, ae)
                     return
+                if not is_dm and sender_id > 0:
+                    self._record_sender_turn_pace(chat_id, sender_id)
                 media_evs = sorted(
                     [ev_a for ev_a in album_events if getattr(ev_a, "media", None)],
                     key=lambda ev_a: int(getattr(ev_a, "id", 0) or 0),
@@ -7363,6 +7527,15 @@ class SlavikUserbot:
         t = t.strip()
         # 3. Strip echoed chat-log prefix ("Славик (ты) [ответ на #123]: ")
         t = _ECHO_PREFIX_RE.sub("", t, count=1).strip()
+        # 3b. Unescape accidental literal `\n\n` (and prose `\n`) outside code blocks (#7676)
+        if "\\n" in t:
+            _parts = re.split(r"(```[\s\S]*?```|`[^`\n]+`)", t)
+            for _i in range(0, len(_parts), 2):
+                if "\\n" in _parts[_i]:
+                    _seg = _parts[_i].replace("\\n\\n", "\n\n")
+                    _seg = re.sub(r"(?<![A-Za-z0-9_:\\/])\\n(?=[А-Яа-яЁёA-Za-z0-9«\"(—•\-])", "\n", _seg)
+                    _parts[_i] = _seg
+            t = "".join(_parts).strip()
         # 4. Strip spurious EOS BPE garbage token leaks (CJK/Hangul, rare non-Russian Cyrillic like 'рҭ',
         # Thai/Arabic/Devanagari tails, and known BPE gambling spam tokens like 'slotxo' at end of Russian replies)
         _trig_s = trigger_text or ""

@@ -181,40 +181,49 @@ async def run_chat_digest(
         focus_clause = f" Особый фокус на теме: «{focus.strip()}»." if focus.strip() else ""
         chunk_valid_ids = {int(row["msg_id"]) for row in use_entries[idx_c - 1][0]}
         p_prompt = (
-            f"Сделай подробную фактическую выжимку части {idx_c}/{n_ch} реального лога Telegram-чата за «{label}».{focus_clause}\n"
+            f"Сделай подробную, но компактную фактическую выжимку части {idx_c}/{n_ch} реального лога Telegram-чата за «{label}» (уложись в 10–18 чётких пунктов).{focus_clause}\n"
             "Укажи: ключевые темы/события по хронологии, кто участвовал (точные имена), мемы, споры, арты, договорённости, интересные цитаты и #msg_id. "
             "Используй ТОЛЬКО реальные #msg_id из лога ниже — НИКОГДА не выдумывай и не угадывай номера сообщений! Ничего не выдумывай, опирайся строго на лог. "
             "Автора каждого упомянутого сообщения бери строго из строки с этим #msg_id. "
             "Личные беды участников (здоровье, семья, конфликты дома, паника) не пересказывай: максимум «был тяжёлый личный разговор», без имён и подробностей.\n\n"
             + ch_txt
         )
-        try:
-            res = await executor.ctx.llm.chat_complete(
-                [{"role": "user", "content": p_prompt}],
-                model=aux_mdl,
-                temperature=0.15,
-                reasoning_effort="none",
-                max_tokens=900,
-                session_key="chat_digest",
-            )
-            body = (res.get("content") or "").strip()
-            if body:
-                body, dropped_ids = _sanitize_llm_msg_ids(body, chunk_valid_ids)
-                if dropped_ids:
-                    emit_event(
-                        "aux_hallucinated_msg_ids",
-                        chat_id=executor.ctx.chat_id,
-                        turn_id=executor.ctx.turn_id,
-                        ok=False,
-                        data={"tool": "get_chat_digest", "chunk": idx_c, "dropped_ids": dropped_ids[:12]},
-                    )
-                finish = str(res.get("finish_reason") or "").lower()
-                if finish not in ("", "stop", "end_turn", "completed"):
-                    failed_chunks.add(idx_c - 1)
-                    return f"--- Часть {idx_c}/{n_ch} (неполная, {finish}) ---\n" + body
-                return f"--- Часть {idx_c}/{n_ch} ---\n" + body
-        except Exception as e:
-            log.warning("Digest chunk %d/%d failed: %s", idx_c, n_ch, e)
+        chunk_models = [aux_mdl]
+        if str(aux_mdl or "").strip().lower() != "gpt-6-luna":
+            chunk_models.append("gpt-6-luna")
+        for _cm_idx, _cm in enumerate(chunk_models):
+            try:
+                res = await asyncio.wait_for(
+                    executor.ctx.llm.chat_complete(
+                        [{"role": "user", "content": p_prompt}],
+                        model=_cm,
+                        temperature=0.15,
+                        reasoning_effort="none",
+                        max_tokens=2400,
+                        timeout=28.0,
+                        session_key="chat_digest",
+                    ),
+                    timeout=32.0,
+                )
+                body = (res.get("content") or "").strip()
+                if body:
+                    body, dropped_ids = _sanitize_llm_msg_ids(body, chunk_valid_ids)
+                    if dropped_ids:
+                        emit_event(
+                            "aux_hallucinated_msg_ids",
+                            chat_id=executor.ctx.chat_id,
+                            turn_id=executor.ctx.turn_id,
+                            ok=False,
+                            data={"tool": "get_chat_digest", "chunk": idx_c, "dropped_ids": dropped_ids[:12]},
+                        )
+                    finish = str(res.get("finish_reason") or "").lower()
+                    if finish not in ("", "stop", "end_turn", "completed"):
+                        failed_chunks.add(idx_c - 1)
+                        return f"--- Часть {idx_c}/{n_ch} (неполная, {finish}) ---\n" + body
+                    return f"--- Часть {idx_c}/{n_ch} ---\n" + body
+                log.warning("Digest chunk %d/%d returned empty body from %s", idx_c, n_ch, _cm)
+            except Exception as e:
+                log.warning("Digest chunk %d/%d failed on %s: %s", idx_c, n_ch, _cm, e)
         failed_chunks.add(idx_c - 1)
         lines_ch = ch_txt.splitlines()
         snippet = "\n".join(lines_ch[:15] + (["..."] + lines_ch[-15:] if len(lines_ch) > 30 else lines_ch[15:]))

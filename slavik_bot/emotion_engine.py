@@ -162,10 +162,19 @@ def advance(state, signal, *, history=False):
         for k in layer.keys() & e.keys():
             if key == "settle" and k == "pissed":
                 e[k] *= 0.35
+            elif key == "hold" and layer is EMOTIONS and k not in LONG and old.get(k, 0) >= 2:
+                # Let short-lived emotions (joy/excited/pissed/flustered) release cleanly on neutral turns (#7660/#7633)
+                e[k] *= 0.65
             elif key == "base" and layer is FACETS and k not in LONG:
                 e[k] *= 0.45
             elif key != k and key not in ("hold", "settle"):
-                e[k] *= 0.95 if k in LONG else 0.75
+                if layer is EMOTIONS and (
+                    (k == "pissed" and key in ("joy", "warm", "excited"))
+                    or (k in ("joy", "excited") and key in ("warm", "tired_sad", "melancholy", "pissed"))
+                ):
+                    e[k] *= 0.55
+                else:
+                    e[k] *= 0.95 if k in LONG else 0.75
         if key in layer:
             b = e.get(key, 0.20 if history and key in LONG else 0)
             u_eff = max(u, prob) if layer is FACETS else max(u, prob * 0.85)
@@ -177,12 +186,23 @@ def advance(state, signal, *, history=False):
         if layer is EMOTIONS and any({k, key} == {"lust", "pissed"} for k in old):
             enter = False
             keep = False
+        valence_shift = (
+            layer is EMOTIONS
+            and prev in ("joy", "excited", "pissed")
+            and key in ("warm", "tired_sad", "melancholy", "joy")
+            and key != prev
+            and u >= 0.42
+            and prob >= 0.45
+            and e.get(key, 0) >= 0.36
+            and e.get(key, 0) > e.get(prev, 0)
+        )
         strong_override = (
             layer is EMOTIONS
             and key in layer
             and key != prev
             and (
                 u >= 0.72
+                or valence_shift
                 or (u >= 0.52 and prob >= 0.55 and e.get(key, 0) >= 0.40 and e.get(key, 0) > e.get(prev, 0))
             )
         )

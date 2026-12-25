@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import io
 import json
 import logging
 import re
@@ -743,6 +744,52 @@ class MusicStudio:
             if not tr:
                 set_call_ok(False)
                 return "Трек не найден. Вызови generate_music(action='list_tracks'), чтобы увидеть доступные track_id."
+            fp = Path(str(tr.get("audio_path") or "")) if tr.get("audio_path") else None
+            has_file = bool(fp and fp.is_file())
+            sent_ids: list[int] = []
+            ws_copied = ""
+            # Honor explicit send_to_chat=True on get_track (#7426 fix!)
+            if args.get("send_to_chat") is True and has_file and c.client is not None and c.sender is not None:
+                try:
+                    as_voice_gt = bool(args.get("as_voice", False))
+                    raw_bytes = await asyncio.to_thread(fp.read_bytes)
+                    bio = io.BytesIO(raw_bytes)
+                    ext_gt = fp.suffix.lower() or ".mp3"
+                    safe_t = re.sub(r"[^A-Za-zА-Яа-яЁё0-9_-]+", "_", str(tr.get("title") or f"track_{tr['id']}"))[:48].strip("_") or f"track_{tr['id']}"
+                    bio.name = f"{safe_t}{ext_gt}"
+                    attrs: list[Any] = [
+                        DocumentAttributeAudio(
+                            duration=max(1, int(round(float(tr.get("duration_sec") or 30.0)))),
+                            voice=as_voice_gt,
+                            title=str(tr.get("title") or "Slavik Track")[:64],
+                            performer="Slavik",
+                        )
+                    ]
+                    sent_id = await c.sender.send_file_safe(
+                        c.client,
+                        c.chat_id,
+                        bio,
+                        caption=f"🎵 {tr.get('title') or 'Трек'}" if not as_voice_gt else "",
+                        reply_to=c.reply_to_id,
+                        thread_id=c.thread_id,
+                        action=("record-audio" if as_voice_gt else "audio"),
+                        attributes=attrs,
+                    )
+                    if sent_id:
+                        sent_ids.append(int(sent_id))
+                        c.sent_media_in_turn = True
+                except Exception as send_e:
+                    log.warning("generate_music get_track send_to_chat failed: %s", send_e)
+            copy_ws_gt = str(args.get("copy_to_workspace") or "").strip()
+            if copy_ws_gt and has_file and c.sandbox is not None:
+                try:
+                    raw_b = await asyncio.to_thread(fp.read_bytes)
+                    dest_gt = c.sandbox.resolve_workspace_path(c.chat_id, copy_ws_gt, is_owner=c.is_owner, for_write=True)
+                    dest_gt.parent.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(dest_gt.write_bytes, raw_b)
+                    ws_copied = f"/workspace/{dest_gt.name}"
+                except Exception as ws_e:
+                    log.warning("generate_music get_track copy_to_workspace failed: %s", ws_e)
             return json.dumps(
                 {
                     "ok": True,
@@ -754,7 +801,9 @@ class MusicStudio:
                     "mode": tr["mode"],
                     "duration_sec": tr["duration_sec"],
                     "mime_type": tr["mime_type"],
-                    "audio_path": tr["audio_path"],
+                    "has_audio_file": has_file,
+                    "sent_ids": sent_ids,
+                    **({"workspace_path": ws_copied} if ws_copied else {}),
                     "ref_summary": tr["ref_summary"],
                     "prompt": tr["prompt"],
                     "song_plan_and_lyrics": tr["song_plan"][:3500],

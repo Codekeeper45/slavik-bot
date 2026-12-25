@@ -444,8 +444,14 @@ async def run_proactive_agenda_turn(
     if is_explicit:
         task_note = (
             f"Наступило время запланированного напоминания для {target}: «{about}». "
-            "Напиши живое, понятное и естественное сообщение в своём голосе Славика (можно при желании "
-            "подкрепить метким стикером или мемом, если к месту)."
+            "СНАЧАЛА проверь блок `ПОСЛЕДНИЕ СООБЩЕНИЯ ЧАТА`: если это напоминание или отложенный заказ "
+            "УЖЕ выполнен/запущен только что в чате — ответь строго `[SILENT]`, не дублируй! "
+            "НИКОГДА не копируй в чат сырые служебные пометки или внутренние TODO-подсказки из текста напоминания "
+            "(например «нужно найти референс...», «проверить дубликат...») — это твоя внутренняя инструкция, а не текст для людей. "
+            "Если напоминание про отложенный арт/задачу и доступные инструменты позволяют выполнить его сейчас "
+            "(например `find_chat_references` + `generate_art`) — сразу запусти выполнение, а не пиши пустое «напоминаю»! "
+            "Если нужно просто позвать человека — явно обратись к нему по имени/`@username` (при указании времени всегда пиши часовой пояс UTC+5) "
+            "живым голосом Славика."
         )
     else:
         task_note = (
@@ -463,16 +469,20 @@ async def run_proactive_agenda_turn(
         {"role": "user", "content": "\n\n".join(ctx_parts)},
     ]
     # Safe proactive tool subset strictly respecting chat permissions
-    allowed_tool_names: set[str] = {"chat_search", "recall", "memory_open", "web_search", "chat_sql", "chat_analytics", "telegram_poll"}
+    allowed_tool_names: set[str] = {
+        "chat_search", "chat_read_context", "recall", "memory_open", "web_search",
+        "chat_sql", "chat_analytics", "telegram_poll",
+    }
     if allow_stickers:
         allowed_tool_names.update({"send_sticker", "media_vault"})
-    if not is_explicit and bool(chat.get("allow_art", 1)):
-        allowed_tool_names.add("generate_art")
+    if bool(chat.get("allow_art", 1)):
+        allowed_tool_names.update({"generate_art", "find_chat_references", "chat_inspect_image"})
     if bool(chat.get("allow_sandbox", 1)) and not bool(chat.get("sandbox_owner_only", 0)):
         allowed_tool_names.add("python_repl")
     proactive_tools = [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") in allowed_tool_names]
 
     turn_id = f"ag_{uuid.uuid4().hex[:8]}"
+    exp_sender_id = int(item.get("created_by") or 0) if is_explicit else 0
     tctx = ToolContext(
         client=bot.client,
         db=bot.db,
@@ -487,7 +497,7 @@ async def run_proactive_agenda_turn(
         chat=chat,
         chat_id=cid,
         msg_id=int(tid or 0),
-        sender_id=0,
+        sender_id=exp_sender_id,
         sender_name=target,
         sender_username="",
         is_dm=is_dm,
@@ -507,7 +517,7 @@ async def run_proactive_agenda_turn(
         persona=persona,
         turn_id=turn_id,
         trigger_kind="proactive",
-        is_owner_verified=False,
+        is_owner_verified=(is_explicit and exp_sender_id > 0 and exp_sender_id == int(bot.settings.owner_id or 0)),
     )
     executor = ToolExecutor(tctx)
     final_txt = ""
@@ -556,7 +566,8 @@ async def run_proactive_agenda_turn(
         if tctx.turn_album is not None:
             bot._spawn_bg(tctx.turn_album.seal())
     if re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", final_txt or "", flags=re.I):
-        final_txt = ""
+        # Preserve deliberate `[SILENT]` opt-out (e.g. duplicate reminder already started in chat)
+        return "[SILENT]", bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn or tctx.sent_voice_in_turn or tctx.turn_album is not None)
     sent_via_tools = bool(tctx.sent_media_in_turn or tctx.sent_texts_in_turn or tctx.sent_voice_in_turn or tctx.turn_album is not None)
     return bot._clean_final_text(final_txt), sent_via_tools
 
@@ -890,8 +901,11 @@ async def deliver_due_agenda_item(
     await bot.db.mark_agenda_status(iid, "sending")
     try:
         txt, sent_via_tools = await bot._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
-        if not txt and not sent_via_tools and is_explicit:
-            txt = f"⏰ {item['target_user']}, напоминаю: {item['about']}"
+        explicit_silent = bool(re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", txt or "", flags=re.I))
+        if explicit_silent:
+            txt = ""
+        elif not txt and not sent_via_tools and is_explicit:
+            txt = f"⏰ {item['target_user']}, напоминаю про запланированное дело."
         sent_ids: list[int] = []
         if txt:
             sent_ids = list(

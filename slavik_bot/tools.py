@@ -1207,6 +1207,24 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             ping_ts = time.time() + mins * 60
             when_lbl = datetime.fromtimestamp(ping_ts, TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
         target = (target_user or c.sender_name).strip()[:80]
+        # Deduplicate colliding pending reminders within ±20 min on the same topic/target (#815386 fix)
+        replaced_id = 0
+        try:
+            existing_items = await c.db.list_chat_agenda(c.chat_id, status="pending", limit=20)
+            new_toks = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", clean_about.lower())}
+            for ex in existing_items or ():
+                if abs(float(ex.get("ping_at") or 0.0) - float(ping_ts)) > 1200.0:
+                    continue
+                ex_about = str(ex.get("about") or "").strip().lower()
+                ex_tgt = str(ex.get("target_user") or "").strip().lower()
+                ex_toks = {w for w in re.findall(r"[а-яёa-z0-9]{4,}", ex_about)}
+                overlap = (len(new_toks & ex_toks) / max(1, min(len(new_toks), len(ex_toks)))) if (new_toks and ex_toks) else 0.0
+                if ex_about == clean_about.lower() or (overlap >= 0.45 and (ex_tgt == target.lower() or overlap >= 0.65)):
+                    await c.db.cancel_agenda_item(int(ex["id"]), chat_id=c.chat_id)
+                    replaced_id = int(ex["id"])
+                    break
+        except Exception:
+            pass
         aid = await c.db.create_agenda_item(
             c.chat_id,
             target,
@@ -1232,6 +1250,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         return {
             "ok": True,
             "id": aid,
+            "replaced_id": replaced_id,
             "when_local": when_lbl,
             "recurrence": recurrence or "once",
             "target_user": target,

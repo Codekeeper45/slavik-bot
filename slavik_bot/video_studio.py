@@ -273,6 +273,28 @@ async def download_external_media(
     except SSRFError as se:
         return {"ok": False, "error": f"URL заблокирован политикой безопасности: {se}"}
 
+    # Expand TikTok shortlinks (vt.tiktok.com / vm.tiktok.com) via fast HTTP redirect before yt-dlp
+    # so inspect_video / download_media never wastes 40s launching headless browser (#7148 fix).
+    _u_host = (urlsplit(raw_url).hostname or "").lower().rstrip(".")
+    if _u_host in ("vt.tiktok.com", "vm.tiktok.com"):
+        try:
+            import httpx
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=6.0,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"},
+            ) as _hx:
+                _resp = await _hx.head(raw_url)
+                _final = str(_resp.url or "").strip()
+                if not _final or _final == raw_url:
+                    _resp2 = await _hx.get(raw_url)
+                    _final = str(_resp2.url or "").strip()
+                if _final.startswith(("http://", "https://")) and not _is_unsafe_host(_final):
+                    await assert_public_url(_final)
+                    raw_url = _final
+        except Exception as _re_e:
+            log.debug("TikTok shortlink redirect expand skipped for %s: %s", raw_url, _re_e)
+
     canon = _canonical_media_url(raw_url)
     platform = _detect_media_platform(canon)
     s0 = max(0.0, float(start_sec or 0.0))

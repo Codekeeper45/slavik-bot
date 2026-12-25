@@ -1610,17 +1610,31 @@ class ToolDispatchMixin:
                 ant_q = str(args.get("query") or "").strip()
                 ant_criteria = args.get("criteria") if isinstance(args.get("criteria"), list) else None
                 ant_before_id = int(args.get("before_id") or 0)
-                ant_out = await self._do_chat_ant_search(
-                    ant_q,
-                    int(args.get("limit") or 2000),
-                    period=str(args.get("period") or "recent").strip(),
-                    criteria=ant_criteria,
-                    before_id=ant_before_id,
-                    date_from=str(args.get("date_from") or ""),
-                    date_to=str(args.get("date_to") or ""),
-                    sender=str(args.get("sender") or ""),
-                    topic_ids=args.get("topic_ids"),
-                )
+                ant_sender = str(args.get("sender") or "").strip()
+                raw_ant_lim = int(args.get("limit") or 2000)
+                # Cap unfiltered interactive scans so they don't stall a turn for 150s (#7114 fix);
+                # caller can still page further via before_id or narrow by sender.
+                eff_ant_lim = min(raw_ant_lim, 3000) if (not ant_sender and not ant_before_id) else raw_ant_lim
+                try:
+                    ant_out = await asyncio.wait_for(
+                        self._do_chat_ant_search(
+                            ant_q,
+                            eff_ant_lim,
+                            period=str(args.get("period") or "recent").strip(),
+                            criteria=ant_criteria,
+                            before_id=ant_before_id,
+                            date_from=str(args.get("date_from") or ""),
+                            date_to=str(args.get("date_to") or ""),
+                            sender=ant_sender,
+                            topic_ids=args.get("topic_ids"),
+                        ),
+                        timeout=55.0,
+                    )
+                except asyncio.TimeoutError:
+                    ant_out = (
+                        "Смысловой скан превысил лимит 55с на широком срезе — "
+                        "сузь диапазон (`sender`, `date_from`/`date_to` или меньший `limit`), либо опирайся на уже найденное в `chat_search`."
+                    )
                 try:
                     from ..search_notebook import record_search_finding
                     cached_ids = getattr(self, "_last_ant_hit_ids", None)
@@ -1662,7 +1676,11 @@ class ToolDispatchMixin:
                     target_user=str(args.get("target_user") or ""),
                 )
                 rec_lbl = f" (повтор: {res['recurrence']})" if res["recurrence"] != "once" else ""
-                return f"Поставил напоминание #{res['id']} на {res['when_local']} UTC+5{rec_lbl} ({res['target_user']}: {res['about']})."
+                rep_lbl = f" [обновлено вместо дубля #{res['replaced_id']}]" if res.get("replaced_id") else ""
+                return (
+                    f"Поставил напоминание #{res['id']} на {res['when_local']} UTC+5{rec_lbl}{rep_lbl} "
+                    f"({res['target_user']}: {res['about']}). В ответе пользователю укажи время с часовым поясом UTC+5."
+                )
 
             if name == "list_reminders":
                 items = await c.db.list_chat_agenda(c.chat_id, status="pending", limit=20)

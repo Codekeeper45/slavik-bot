@@ -2097,6 +2097,16 @@ class Database:
         row = await cur.fetchone()
         return int(row["c"]) if row else 0
 
+    async def oldest_window_usage_ts(self, chat_id: int, user_id: int, since_ts: float, kind: str = "msg") -> Optional[float]:
+        cur = await self.ro_conn.execute(
+            "SELECT min(ts) as m FROM usage_window WHERE chat_id = ? AND user_id = ? AND kind = ? AND ts >= ?",
+            (chat_id, user_id, kind, since_ts),
+        )
+        row = await cur.fetchone()
+        if not row or row["m"] is None:
+            return None
+        return float(row["m"])
+
     async def count_active_users_in_window(self, chat_id: int, since_ts: float) -> int:
         cur = await self.ro_conn.execute(
             "SELECT count(DISTINCT user_id) as c FROM usage_window WHERE chat_id = ? AND ts >= ?",

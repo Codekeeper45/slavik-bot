@@ -403,10 +403,17 @@ class SandboxBridgeMixin:
             }
 
         if method == "download_media":
-            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
             src = args.get("source")
             if src is None or str(src).strip() == "":
                 raise ValueError("Укажи source (URL YouTube/TikTok/X/Instagram, #msg_id или vault:ID)")
+            src_s = str(src).strip()
+            is_local_src = isinstance(src, int) or src_s.lstrip("#").isdigit() or src_s.lower().startswith("vault:")
+            # Local Telegram/vault attachments use a dedicated higher budget (supports 10-20 photo albums in 1 pass!)
+            # instead of burning the 8-call external internet `web` budget (#7371 fix).
+            if is_local_src:
+                self._consume_rpc_budget("local_media", non_owner_max=24, owner_max=40)
+            else:
+                self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
             s0 = max(0.0, float(args.get("start_sec") or 0.0))
             e0 = max(0.0, float(args.get("end_sec") or 0.0))
             max_h = int(args.get("max_height") or 720)
@@ -416,9 +423,8 @@ class SandboxBridgeMixin:
                     await c.sandbox.run_media_lifecycle_sweep()
                 except Exception:
                     pass
-            src_s = str(src).strip()
             # 1) Chat message ID or vault:ID
-            if isinstance(src, int) or src_s.lstrip("#").isdigit() or src_s.lower().startswith("vault:"):
+            if is_local_src:
                 from ..video_meme import probe_video_info
                 from ..video_studio import _ffmpeg_slice_file
                 if src_s.lower().startswith("vault:"):
