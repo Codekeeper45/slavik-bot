@@ -106,34 +106,64 @@ async def test_prompt_master_nsfw_rule_within_char_budget(tmp_path: Path):
                 assert "без наготы" in sys_txt
             else:
                 assert "СТРОГО SFW" in sys_txt
-            # Universal 3D limb-closure & silhouette separation invariant
-            assert "обе руки и обе ноги до кистей/стоп" in sys_txt
+            # Universal occlusion-first 3D staging invariants (no forced limb teleportation)
+            assert "скрыты преградой/кадром" in sys_txt
+            assert "НЕ вытаскивай скрытую ногу/руку с другой стороны чужого тела" in sys_txt
+            assert "без прохода сквозь тела" in sys_txt
             assert "каждую конечность описывай 1 раз" in sys_txt
-            assert "разводи силуэты светом и глубиной" in sys_txt
+            assert "нескрещённые позы с разницей высоты/глубины" in sys_txt
     finally:
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_visual_qa_counts_all_limbs_including_legs_and_extra_knees(tmp_path: Path):
+async def test_visual_qa_enforces_anatomy_defects_and_medium_effort_on_single_ref(tmp_path: Path):
     db = Database(tmp_path / "v363_qa.db")
     await db.connect()
     try:
         calls: list[dict] = []
 
         class _LLM:
+            def __init__(self, reply: dict):
+                self.reply = reply
+
             async def chat_complete(self, messages, **kw):
                 calls.append({"messages": messages, **kw})
-                return {"content": json.dumps({"ok": True, "problems": [], "repair_hint": ""})}
+                return {"content": json.dumps(self.reply, ensure_ascii=False)}
 
         st = Settings(db_path=tmp_path / "v363_qa.db", cliproxy_api_key="k")
-        pipe = ArtPipeline(settings=st, db=db, llm=_LLM(), sender=None, quotas=None)  # type: ignore[arg-type]
-        ok, _ = await pipe.visual_qa_check(_TINY_PNG, "image/png", "scene", "gpt-6.1-terra", True)
+
+        # 1) Single-ref scene must run at reasoning_effort="medium" and prompt must enforce physical 3D skeleton over prompt
+        llm_ok = _LLM({"ok": True, "severity": "none", "transcribed_text": [], "visible_text_count": 0, "problems": [], "anatomy_observations": []})
+        pipe_ok = ArtPipeline(settings=st, db=db, llm=llm_ok, sender=None, quotas=None)  # type: ignore[arg-type]
+        ok, _ = await pipe_ok.visual_qa_check(
+            _TINY_PNG, "image/png", "scene", "gpt-6.1-terra", True,
+            ref_images=[(_TINY_PNG, "image/png")],
+        )
         assert ok is True
+        assert calls[0]["reasoning_effort"] == "medium"
         qa_txt = calls[0]["messages"][0]["content"][0]["text"]
+        assert "Физическая 3D-анатомия ВСЕГДА главнее промпта генератора" in qa_txt
         assert "ровно 2 руки от плеч до кистей и ровно 2 ноги" in qa_txt
-        assert "лишнее колено-петля" in qa_txt
-        assert "третья рука" in qa_txt
+        assert "телепортация конечности" in qa_txt
+
+        # 2) Any `assessment="defect"` in anatomy_observations MUST force ok=False even if VLM hedged ok=True / severity="minor"!
+        calls.clear()
+        llm_hedge = _LLM({
+            "ok": True,
+            "severity": "minor",
+            "transcribed_text": [],
+            "visible_text_count": 0,
+            "problems": [],
+            "anatomy_observations": [
+                {"region": "Демоница — правая нога", "visible": "голень телепортировалась за спину рыцаря", "assessment": "defect"}
+            ],
+            "repair_hint": "Keep her far lower leg occluded behind his armor instead of emerging behind his back.",
+        })
+        pipe_hedge = ArtPipeline(settings=st, db=db, llm=llm_hedge, sender=None, quotas=None)  # type: ignore[arg-type]
+        ok2, hint2 = await pipe_hedge.visual_qa_check(_TINY_PNG, "image/png", "scene", "gpt-6.1-terra", True)
+        assert ok2 is False
+        assert "Демоница — правая нога" in hint2 and "телепортировалась" in hint2
     finally:
         await db.close()
 
