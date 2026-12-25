@@ -102,3 +102,14 @@ async def test_muse_failure_falls_back_cleanly_to_helium_then_custom_glm(tmp_pat
         assert meta["label"] == "GLM"
     finally:
         await db.close()
+
+
+def test_limbless_kolobok_canon_rule_in_director_and_advisors():
+    import inspect
+    from slavik_bot.art_pipeline import ArtPipeline
+
+    pm_src = inspect.getsource(ArtPipeline.run_prompt_master)
+    assert "нет рук и ног" in pm_src and "НЕ дорисовывай конечности" in pm_src
+    assert "Колобкам, шарам и существам без конечностей НЕ придумывай руки" in art_evidence.MUSE_ART_SYS_PROMPT
+    ev_src = inspect.getsource(art_evidence.concepts)
+    assert "Колобкам, шарам и существам без конечностей НЕ придумывай руки" in ev_src
