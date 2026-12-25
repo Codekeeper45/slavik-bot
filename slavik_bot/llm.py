@@ -1568,15 +1568,37 @@ class LLMClient:
     ) -> dict[str, Any]:
         from .flight import chat_post
         primary = model or self.settings.default_chat_model
+        has_custom = bool(self.custom_base_url and self.custom_api_key)
         dialogue = (
             (session_key.startswith("chat_") and not session_key.startswith(("chat_digest", "chat_scan")))
             or session_key.startswith(("agenda_", "browser_bg_out_"))
         )
-        pool = FALLBACK_CHAT_MODELS
-        if dialogue and primary in (TERRA, FLASH):
-            pool = (FLASH, "opencode-go/deepseek-v4.1-flash")
+        custom_dialogue_fb = (
+            ("custom/gpt-6.1-terra", "custom/gpt-6.2-sol", "custom/glm-5.3-flash", "custom/deepseek-v4.1-flash-1214")
+            if has_custom
+            else ()
+        )
+        custom_bg_fast_fb = (
+            ("custom/gpt-6-luna", "custom/glm-5.3-flash", "custom/deepseek-v4.1-flash-1214")
+            if has_custom
+            else ()
+        )
+        pool = custom_dialogue_fb + FALLBACK_CHAT_MODELS
+        if dialogue and primary in (TERRA, "custom/gpt-6.1-terra", FLASH):
+            if has_custom:
+                pool = (
+                    "custom/gpt-6.1-terra",
+                    "custom/gpt-6.2-sol",
+                    "custom/glm-5.3-flash",
+                    "custom/deepseek-v4.1-flash-1214",
+                    TERRA,
+                    FLASH,
+                    "opencode-go/deepseek-v4.1-flash",
+                )
+            else:
+                pool = (FLASH, "opencode-go/deepseek-v4.1-flash")
         elif not dialogue:
-            # Background/helper calls try fast cheap models (`gpt-6-luna` first) BEFORE ever touching GPT 6.1 Terra.
+            # Background/helper calls try fast cheap models (`gpt-6-luna` / `custom/gpt-6-luna` first) BEFORE touching Terra.
             # Bulk multi-chunk digests (`chat_digest`) never spill over onto Terra quota at all.
             non_terra_raw = tuple(m for m in FALLBACK_CHAT_MODELS if m != TERRA)
             non_terra = (
@@ -1584,7 +1606,9 @@ class LLMClient:
                 if "gpt-6-luna" in non_terra_raw
                 else non_terra_raw
             )
-            pool = non_terra if session_key == "chat_digest" else (non_terra + (TERRA,))
+            non_terra = tuple(dict.fromkeys(custom_bg_fast_fb + non_terra))
+            terra_tail = ("custom/gpt-6.1-terra", TERRA) if has_custom else (TERRA,)
+            pool = non_terra if session_key == "chat_digest" else (non_terra + terra_tail)
         raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
         if session_key.startswith(("chat_digest", "chat_scan")):
             raw_candidates = [m for m in raw_candidates if m.rsplit("/", 1)[-1] != TERRA]
@@ -1947,8 +1971,14 @@ class LLMClient:
                     if _fb_m not in cands:
                         cands.append(_fb_m)
         if allow_fallback:
+            custom_vis_fb = (
+                ("custom/gpt-6.1-terra", "custom/muse-ember-1.1")
+                if (self.custom_base_url and self.custom_api_key)
+                else ()
+            )
             for fm in [
                 *(fallback_models or ()),
+                *custom_vis_fb,
                 self.settings.default_aux_model,
                 self.settings.default_chat_model,
                 *FALLBACK_VISION_MODELS,
@@ -3628,6 +3658,10 @@ class LLMClient:
         meta_out: Optional[dict[str, Any]] = None,
     ) -> tuple[bytes, str]:
         mdl = (model or self.settings.default_image_model or "gpt-image-2.6").strip()
+        # Embro v36.7 routing: creative new scenes run on GPT Image 2 (`gpt-image-2` / `custom/gpt-image-2`),
+        # while explicit image edits (`edit_mode=True`) promote GPT Image 2 -> `gpt-image-2.6` (with ikhdev fallback).
+        if edit_mode and mdl.lower() in ("gpt-image-2", "custom/gpt-image-2"):
+            mdl = "gpt-image-2.6"
         # Rely strictly on the image-generation model's own built-in safety filters (no local regex/suffix gate).
         safe_prompt = prompt.strip()
         t0_img = time.monotonic()
@@ -3936,12 +3970,15 @@ class LLMClient:
                     break
             return None
 
+        has_custom = bool(self.custom_base_url and self.custom_api_key)
         tried_ref_models: set[str] = set()
         if norm_refs:
             raw_ref_cands = [mdl] + [m for m in FALLBACK_REF_IMAGE_MODELS if m != mdl]
             ref_cands = self._order_candidates_by_cooldown(raw_ref_cands)
             for cand in ref_cands:
                 low_c = cand.lower()
+                if low_c.startswith(CUSTOM_PREFIX) and not has_custom:
+                    continue
                 if "gemini" in low_c:
                     tried_ref_models.add(cand)
                     res = await _call_gemini_image(cand, safe_prompt, norm_refs)
@@ -3983,6 +4020,8 @@ class LLMClient:
         raw_txt_cands = [mdl] + [m for m in FALLBACK_TEXT_IMAGE_MODELS if m != mdl]
         txt_cands = self._order_candidates_by_cooldown(raw_txt_cands)
         for imdl in txt_cands:
+            if imdl.lower().startswith(CUSTOM_PREFIX) and not has_custom:
+                continue
             if norm_refs and imdl in tried_ref_models and "gemini" in imdl.lower():
                 continue  # Gemini already tried & failed above
             if "gemini" in imdl.lower():

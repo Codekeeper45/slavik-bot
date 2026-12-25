@@ -14,12 +14,18 @@ FALLBACK_REF_IMAGE_MODELS = (
     "gpt-image-2.6",
     "gpt-image-2.5",
     "gpt-image-2",
+    "custom/gpt-image-2.5-sunburst",
+    "custom/gpt-image-2",
+    "custom/gpt-image-2.5-flare",
 )
 FALLBACK_TEXT_IMAGE_MODELS = (
     "gpt-image-2.6",
     "grok-imagine-image-2.0",
     "grok-imagine-image-quality",
     "gpt-image-2.5",
+    "custom/gpt-image-2.5-sunburst",
+    "custom/gpt-image-2",
+    "custom/gpt-image-2.5-flare",
 )
 
 
@@ -130,6 +136,10 @@ def build_vision_fallback_chain(
 
     has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
     has_cliproxy = bool(getattr(settings, "cliproxy_api_key", "")) if settings is not None else False
+    has_custom = bool(
+        (getattr(settings, "custom_llm_base_url", "") and getattr(settings, "custom_llm_api_key", ""))
+        or (getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""))
+    )
 
     # No CLIProxy Gemini here: it is Embro's Antigravity account (see FALLBACK_REF_IMAGE_MODELS).
     for cand in ("gpt-6.1-terra", "openrouter/meta/muse-ember-1.1"):
@@ -138,6 +148,10 @@ def build_vision_fallback_chain(
         if not cand.startswith(("openrouter/", "opencode-go/")) and not has_cliproxy:
             continue
         _add(cand)
+
+    if has_custom:
+        for cand in ("custom/gpt-6.1-terra", "custom/muse-ember-1.1"):
+            _add(cand)
 
     if a_clean and a_same_provider:
         _add(a_clean)
