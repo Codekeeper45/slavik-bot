@@ -1608,7 +1608,7 @@ class ArtPipeline:
         return "\n".join(lines)
 
     async def art_director_context(
-        self, chat_id: int, *, allow_nsfw: bool, order_text: str
+        self, chat_id: int, *, allow_nsfw: bool, order_text: str, no_refs: bool = False
     ) -> tuple[str, list[str], list[str]]:
         """Slavik's taste and look (canon cards), the manner of this chat's last pictures, lessons from earlier ones."""
         canon_parts: list[str] = []
@@ -1620,7 +1620,18 @@ class ArtPipeline:
                     canon_parts.append(visual)
             except Exception as exc:
                 log.debug("visual order context unavailable: %s", exc)
-        for slug in ("self_drawing", "self_look"):
+        # Skip `self_look` (anime-girl sailor avatar) when `no_refs=True` or the order explicitly requests an
+        # alternate look for Slavik (e.g. adult guy in everyday clothes), so Director & QA never fight the order.
+        _alt_self_look = bool(
+            no_refs
+            or re.search(
+                r"(?:славик\w*\s+(?:в\s+образе|как)\s+(?:взрослого\s+)?парн|мужск\w+\s+верси\w*\s+славик|славик\w*[^.\n]{0,40}обычн\w+\s+одежд)",
+                str(order_text or ""),
+                re.I,
+            )
+        )
+        _canon_slugs = ("self_drawing",) if _alt_self_look else ("self_drawing", "self_look")
+        for slug in _canon_slugs:
             try:
                 row = await self.db.get_lore(slug)
             except Exception:
@@ -1719,9 +1730,7 @@ class ArtPipeline:
             )
         )
         nsfw_rule = (
-            "- 18+ в этом чате включён для грубого юмора, мата и жести, но в чате бывают подростки: без наготы, секса и сексуальных поз. "
-            "«Соблазнительно» и «дерзко» передавай характером: уверенный взгляд, хитрая улыбка, эффектная поза в каноничном наряде. "
-            "Каноничный наряд остаётся каноничным: не закутывай персонажа в лишнюю одежду по своей инициативе.\n"
+            "- 18+ чат: 21+, без наготы/порно/насилия; флирт и комедийные позы не стерилизуй — адаптируй в гэг и каноничный наряд.\n"
             if allow_nsfw
             else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести. Каноничный наряд персонажа остаётся каноничным.\n"
         )
@@ -2810,6 +2819,7 @@ class ArtPipeline:
                 context = self.art_director_context(
                     job.chat_id, allow_nsfw=allow_nsfw,
                     order_text=f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}",
+                    no_refs=bool(no_refs),
                 )
                 if concepts_task is not None:
                     (art_canon, recent_styles, art_lessons_now), creative_ideas = await asyncio.gather(

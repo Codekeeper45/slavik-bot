@@ -836,7 +836,11 @@ async def generate_style_coach_hint(
 
     focused_recent = _select_focused_recent(recent_msgs, reply_to_msg_id=reply_to_msg_id, max_items=16)
     ctx_lines = _compact_recent_dialogue(focused_recent, max_items=max(16, len(focused_recent)), owner_id=owner_id)
-    nsfw_tag = "18+ / свободный чат (допустим жёстче юмор/мат по делу)" if allow_nsfw else "обычный чат (остро и дерзко, но без перебора жести)"
+    nsfw_tag = (
+        "18+ / свободный чат (допустим жёстче юмор/мат по делу; в артах допустима игривая взрослая комедия и флирт в одежде через адаптацию промпта — НЕ пиши, что генератор строго SFW)"
+        if allow_nsfw
+        else "обычный чат (остро и дерзко, но без перебора жести)"
+    )
     rx_off_note = "\n- Реакции-эмодзи в этом чате выключены." if not allow_reactions else ""
     owner_tag = " (давний равный собеседник, общение дерзкое и на равных, без подхалимажа)" if is_owner else ""
     rep_part = f"\nРеплай на: {reply_preview.strip()}" if (reply_preview and reply_preview.strip()) else ""

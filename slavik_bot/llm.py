@@ -3763,6 +3763,8 @@ class LLMClient:
                 # Per OpenAI GPT-Image-2.6 docs: `complexity` controls pre-render planning (`low`/`medium`/`high`).
                 if is_gpt_img_26 and comp_val:
                     form_data["complexity"] = comp_val
+                if allow_nsfw:
+                    form_data["moderation"] = "low"
                 if transparent_bg:
                     form_data["background"] = "transparent"
                     form_data["output_format"] = "png"
@@ -3800,11 +3802,12 @@ class LLMClient:
                         )
                     if r_ed.status_code == 400 and len(form_data) > 3:
                         # Surgical HTTP 400 fallback: drop newer/model-specific params first while preserving size/quality/background!
-                        if strip_stage == 0 and any(k in form_data for k in ("complexity", "input_fidelity")):
+                        if strip_stage == 0 and any(k in form_data for k in ("complexity", "input_fidelity", "moderation")):
                             strip_stage = 1
                             form_data.pop("complexity", None)
                             form_data.pop("input_fidelity", None)
-                            log.info("/images/edits HTTP 400 on %s, retrying without complexity/input_fidelity", cand_mdl)
+                            form_data.pop("moderation", None)
+                            log.info("/images/edits HTTP 400 on %s, retrying without complexity/input_fidelity/moderation", cand_mdl)
                             continue
                         if strip_stage < 2:
                             strip_stage = 2
@@ -3857,6 +3860,8 @@ class LLMClient:
                 payload["quality"] = qual_val
                 if is_gpt_img_26 and comp_val:
                     payload["complexity"] = comp_val
+                if allow_nsfw:
+                    payload["moderation"] = "low"
                 if transparent_bg:
                     payload["background"] = "transparent"
                     payload["output_format"] = "png"
@@ -3890,10 +3895,11 @@ class LLMClient:
                             )
                         return None
                     if r2.status_code == 400 and len(payload) > 3:
-                        if strip_stage == 0 and "complexity" in payload:
+                        if strip_stage == 0 and any(k in payload for k in ("complexity", "moderation")):
                             strip_stage = 1
                             payload.pop("complexity", None)
-                            log.info("/images/generations HTTP 400 on %s, retrying without complexity", cand_mdl)
+                            payload.pop("moderation", None)
+                            log.info("/images/generations HTTP 400 on %s, retrying without complexity/moderation", cand_mdl)
                             continue
                         if strip_stage < 2:
                             strip_stage = 2

@@ -26,6 +26,7 @@ _SECRET_RE = re.compile(
     r"(?:AIza[0-9A-Za-z_\-]{25,}|sk-[A-Za-z0-9_\-]{20,}|tvly-[A-Za-z0-9_\-]{16,}|gsk_[A-Za-z0-9]{20,}|[?&]key=[A-Za-z0-9_\-]{12,})"
 )
 _BUILTIN_SKILL_SLUGS = frozenset({
+    "art_18plus_framing",
     "art_and_references",
     "character_riddles",
     "chat_analytics",

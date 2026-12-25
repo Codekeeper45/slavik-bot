@@ -123,8 +123,8 @@ async def test_prompt_master_reads_order_taste_and_lessons_and_returns_intent(tm
         assert "ВКУС И ОБЛИК СЛАВИКА" in user_txt and "ПОСЛЕДНИЕ АРТЫ ЭТОГО ЧАТА" in user_txt
         assert "ОПЫТ ПРОШЛЫХ АРТОВ" in user_txt and "шутка не читалась" in user_txt
         assert user_txt.rstrip().endswith("Заказ Славика (его пересказ и черновик): Нарисуй Миту в обаятельном образе, без откровенных поз")
-        # in a chat where Embro allowed 18+ there can still be teenagers: no nudity, canon outfit stays canon
-        assert "бывают подростки" in sys_txt and "Каноничный наряд остаётся каноничным" in sys_txt
+        # in a chat where Embro allowed 18+: strictly adults 21+, no nudity/explicit sex, but playful comedy/teasing in canonical outfit is adapted rather than sterilized
+        assert "без наготы" in sys_txt and "каноничный наряд" in sys_txt and "не стерилизуй" in sys_txt
         assert "Pocket Bitik" not in sys_txt and "candid 35mm film" not in sys_txt  # no ready-made styles to copy
         llm.calls.clear()
         await pipe.run_prompt_master("кот", {"chat_id": CID, "allow_nsfw": 0}, "Найн", [])
