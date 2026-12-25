@@ -648,6 +648,7 @@ class SlavikUserbot:
             "chat_model": self.settings.default_chat_model,
             "aux_model": self.settings.default_aux_model,
             "image_model": self.settings.default_image_model,
+            "art_repair_model": "",
             "tts_provider": self.settings.default_tts_provider,
             "tts_voice": self.settings.default_tts_voice,
             "reasoning_effort": self.settings.default_reasoning_effort,

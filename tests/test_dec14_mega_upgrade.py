@@ -266,7 +266,7 @@ async def test_resolve_vision_model_and_stylecoach_budget_and_glm54(tmp_path: Pa
         assert "ТЕКУЩАЯ КАРТИНКА" in ctx_sc
         assert "Макс любит эспрессо" in ctx_sc
 
-        # custom/glm-5.4 detected as strong (reasoning_effort="low", max_tokens=2200)
+        # custom/glm-5.4 runs fast StyleCoach on reasoning_effort="none" (max_tokens=900)
         mock_llm = SimpleNamespace(chat_complete=AsyncMock(return_value={"content": "Ок, погнали", "model": "custom/glm-5.4"}))
         res_sc = await generate_style_coach_hint(
             mock_llm, chat_id=-1, chat_title="Test", sender_name="Embro", trigger_text="привет",
@@ -274,7 +274,7 @@ async def test_resolve_vision_model_and_stylecoach_budget_and_glm54(tmp_path: Pa
         )
         assert res_sc["ok"] is True
         kw = mock_llm.chat_complete.call_args.kwargs
-        assert kw["reasoning_effort"] == "low" and kw["max_tokens"] == 2200
+        assert kw["reasoning_effort"] == "none" and kw["max_tokens"] == 900
     finally:
         await db.close()
 

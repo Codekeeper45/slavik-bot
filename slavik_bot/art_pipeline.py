@@ -34,8 +34,11 @@ from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
 from .image_utils import resolve_art_director_model
 from .llm import (
+    MUSE_IMAGE_MAX_REFS,
+    MUSE_IMAGE_SPEC,
     ImageModelSafetyRefusal,
     LLMClient,
+    _infer_aspect_ratio_from_bytes,
     build_vision_fallback_chain,
     flatten_image_for_vision,
     resolve_vision_model,
@@ -303,6 +306,54 @@ def _build_qa_zoom_crops(img_bytes: bytes) -> list[tuple[str, bytes, str]]:
             return out
     except Exception:
         return []
+
+
+def _build_qa_quadrant_grid(img_bytes: bytes) -> Optional[tuple[str, bytes, str]]:
+    """Build ONE compact 2x2 overlapping labeled quadrant zoom sheet ([TL], [TR], [BL], [BR]) for square / 4:3
+    images (>=768px on the short side) that `_build_qa_zoom_crops` does not split. Gives ~1.8x zoom on hands,
+    eyes, faces, animal paws, and small labels at the cost of a single vision image."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+            w, h = im.size
+            if min(w, h) < 768:
+                return None
+            # Only for square / near-square geometries where _build_qa_zoom_crops returns []
+            if h >= int(w * 1.15) or w >= int(h * 1.45):
+                return None
+            qw = int(round(w * 0.56))
+            qh = int(round(h * 0.56))
+            boxes = (
+                ("TL", (0, 0, qw, qh)),
+                ("TR", (w - qw, 0, w, qh)),
+                ("BL", (0, h - qh, qw, h)),
+                ("BR", (w - qw, h - qh, w, h)),
+            )
+            pad = 4
+            cell_max = 636
+            scale = min(1.0, float(cell_max) / float(max(qw, qh)))
+            cw = max(64, int(round(qw * scale)))
+            ch = max(64, int(round(qh * scale)))
+            canvas = Image.new("RGB", (cw * 2 + pad, ch * 2 + pad), (28, 28, 32))
+            draw = ImageDraw.Draw(canvas)
+            offsets = ((0, 0), (cw + pad, 0), (0, ch + pad), (cw + pad, ch + pad))
+            for (tag, box), (ox, oy) in zip(boxes, offsets):
+                tile = im.crop(box)
+                if tile.size != (cw, ch):
+                    tile = tile.resize((cw, ch), Image.Resampling.LANCZOS)
+                canvas.paste(tile, (ox, oy))
+                draw.rectangle((ox + 6, oy + 6, ox + 42, oy + 26), fill=(18, 18, 22))
+                draw.text((ox + 12, oy + 10), tag, fill=(255, 245, 160))
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG", quality=90)
+            label = (
+                "УВЕЛИЧЕННАЯ 2x2 СЕТКА ТОГО ЖЕ РЕЗУЛЬТАТА ([TL] верх-лево, [TR] верх-право, [BL] низ-лево, [BR] низ-право — "
+                "это увеличенные сектора ОДНОЙ картинки, НЕ 4 кадра и НЕ референсы! Используй для проверки мелких деталей: "
+                "пальцев, глаз/лиц, лап животных, стыков рук/ног, предметов и букв; в defects.where указывай сектор [TL]/[TR]/[BL]/[BR] и объект)"
+            )
+            return label, buf.getvalue(), "image/jpeg"
+    except Exception:
+        return None
 
 
 def _sniff_image_mime(raw: bytes) -> Optional[str]:
@@ -908,6 +959,99 @@ def _build_qa_repair_prompt(
             f"{fix_clean}\n\n{base}"
         )
     return f"CRITICAL REQUIREMENTS (MUST BE CORRECT IN THIS IMAGE): {fix_clean}\n\n{base}"
+
+
+_MUSE_META_EDIT_VERBS_RE = re.compile(
+    r"\b(?:in-place\s+targeted\s+repair(?:\s+of\s+image\s*#?1)?|priority\s+edit\s+fix|additional\s+direction|"
+    r"issues\s+to\s+eliminate|fix(?:ing|ed)?|repair(?:ing|ed)?|redraw(?:ing|n)?|replace(?:ing|d)?|"
+    r"remove(?:ing|d)?|erase(?:ing|d)?|correct(?:ing|ed)?|edit(?:ing|ed)?|update(?:ing|d)?|"
+    r"visibly\s+apply(?:\s+only)?|leave\s+the\s+rest\s+untouched)\b",
+    re.I,
+)
+
+
+def _format_defect_location(where: str) -> str:
+    """Normalize a QA defect location string into clean single-bracket form `[where]` without double brackets."""
+    s = re.sub(r"\s+", " ", str(where or "")).strip()
+    if not s:
+        return ""
+    s = re.sub(r"^\[+\s*", "", s)
+    s = re.sub(r"\s*\]+$", "", s)
+    s = re.sub(r"^([A-Za-zА-Яа-я0-9_/\- ,]{1,24})\]\s*[,:\-—]?\s*", r"\1: ", s)
+    s = s.replace("[", "(").replace("]", ")")
+    s = re.sub(r"\s+", " ", s).strip(" :;,-|")
+    return f"[{s}]" if s else ""
+
+
+def _build_muse_repair_prompt(
+    prompt: str,
+    hint: str,
+    *,
+    ref_labels: Optional[list[str]] = None,
+) -> str:
+    """Build ONE flowing, pure-English positive visual scene paragraph for Muse Image 2 (`/v1/images/edits`).
+    Avoids structured checklists ('1) [TR] ...'), Russian tags, 'Reference guide:' blocks, and chatty edit verbs
+    ('fix/redraw/replace') that trigger Muse's chat front-end into text-only HTTP 502 replies, while preserving
+    exact localized visual details and capping references to MUSE_IMAGE_MAX_REFS (4 total)."""
+    raw_h = re.sub(r"\s+", " ", str(hint or "")).strip()
+    if "|| FIX:" in raw_h:
+        _, fix_p = (s.strip() for s in raw_h.split("|| FIX:", 1))
+        fix_clean = fix_p or raw_h
+    else:
+        fix_clean = raw_h
+
+    def _clean_bracket_tag(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if re.search(r"[А-Яа-яЁё]", inner):
+            return " "
+        inner = re.sub(r"\b(?:TL|TR|BL|BR)\b", "", inner).strip(" ,:;-|[]")
+        return f" ({inner}) " if (inner and len(inner) <= 45) else " "
+
+    fix_visual = re.sub(r"(?:^|[;\n])\s*\d+\)\s*", ". ", fix_clean)
+    fix_visual = re.sub(r"\[+([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]+", _clean_bracket_tag, fix_visual)
+    fix_visual = _MUSE_META_EDIT_VERBS_RE.sub("", fix_visual)
+    fix_visual = re.sub(r"[А-Яа-яЁё]+(?:[\s,.:;\-—()\"«»]+[А-Яа-яЁё]+)*", " ", fix_visual)
+    fix_visual = re.sub(r"\s*[|;]+\s*", ". ", fix_visual)
+    fix_visual = re.sub(r"\s*\.\s*\.+", ". ", fix_visual)
+    fix_visual = re.sub(r"\(\s*\)", "", fix_visual)
+    fix_visual = re.sub(r"\s+", " ", fix_visual).strip(" .,:;,-|")
+    if not fix_visual:
+        fix_visual = re.sub(r"\s+", " ", _MUSE_META_EDIT_VERBS_RE.sub("", fix_clean)).strip(" .,:;,-|") or fix_clean
+
+    base_clean = _NOOP_EDIT_HEDGES_RE.sub("", str(prompt or "").strip()).strip()
+    if bool(_LIMB_REPOSE_FIX_RE.search(fix_clean)):
+        base_clean = _strip_conflicting_preserve_clauses(base_clean)
+
+    max_extra = max(0, MUSE_IMAGE_MAX_REFS - 1)
+
+    def _remap_muse_ref(m: re.Match[str]) -> str:
+        n = int(m.group(1))
+        if 1 <= n <= max_extra:
+            return f"reference #{n + 1}"
+        if n > max_extra:
+            return "omitted reference"
+        return m.group(0)
+
+    base_clean = re.split(r"\n\s*REFERENCE INDEX\b", base_clean, maxsplit=1, flags=re.I)[0]
+    base_clean = re.sub(r"\bImage\s*#?(\d+)\b", _remap_muse_ref, base_clean)
+    base_clean = re.sub(r"\s+", " ", base_clean).strip()
+    base_clean = _truncate_clean(base_clean, 950)
+
+    extra_note = ""
+    extra_refs = [str(x).strip() for x in (ref_labels or [])[:max_extra] if str(x).strip()]
+    if extra_refs:
+        extra_note = " Keep exact character identities, faces, and outfits consistent with the attached character reference images."
+
+    if base_clean:
+        return (
+            f"{base_clean.rstrip('.')}, matching the exact composition, framing, art style, lighting, color palette, "
+            f"background, and unaffected characters of the reference image. "
+            f"Clearly show these exact visual details: {fix_visual.rstrip('.')}.{extra_note}"
+        )
+    return (
+        "Illustration matching the exact composition, framing, art style, lighting, color palette, background, "
+        f"and unaffected characters of the reference image. Clearly show: {fix_visual.rstrip('.')}.{extra_note}"
+    )
 
 
 class ArtPipeline:
@@ -2286,6 +2430,12 @@ class ArtPipeline:
         unv_p = [str(p).strip() for p in (unverified_people or []) if str(p).strip()][:16]
         ref_notes_q = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
         zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
+        quad_grid: Optional[tuple[str, bytes, str]] = None
+        if not zoom_crops and not is_sticker:
+            quad_grid = await asyncio.to_thread(_build_qa_quadrant_grid, img_bytes)
+        extra_views: list[tuple[str, bytes, str]] = list(zoom_crops)
+        if quad_grid is not None:
+            extra_views.append(quad_grid)
         people_clause = ""
         if exp_p:
             people_clause = (
@@ -2295,14 +2445,15 @@ class ArtPipeline:
                 "Если по рефам сходство конкретного человека нельзя достоверно установить — честно запиши его в unverified_resemblance.\n"
             )
         task = (
-            "Ты — строгий проверщик сгенерированной картинки. Изображение #1 — ПОЛНЫЙ РЕЗУЛЬТАТ. "
+            "Ты — строгий и дотошный Visual QA проверяющий готовый арт перед отправкой. Изображение #1 — ПОЛНЫЙ РЕЗУЛЬТАТ. "
             + (
-                f"Следующие {len(zoom_crops)} изображения — УВЕЛИЧЕННЫЕ ФРАГМЕНТЫ ТОГО ЖЕ РЕЗУЛЬТАТА (НЕ отдельные кадры и НЕ референсы — не считай текст и героев повторно!). "
-                if zoom_crops
+                f"Следующие {len(extra_views)} изображения — УВЕЛИЧЕННЫЕ ФРАГМЕНТЫ ТОГО ЖЕ РЕЗУЛЬТАТА (НЕ отдельные кадры и НЕ референсы — не считай текст и героев повторно! Используй их как лупу для проверки пальцев, глаз, лиц, лап, стыков и букв). "
+                if extra_views
                 else ""
             )
             + (f"Далее приложены {len(refs)} РЕФЕРЕНС(ОВ), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
-            + "Сверь результат с запросом, со списком требований и с каждым референсом.\n"
+            + "Сверь результат с запросом, со списком требований и с каждым референсом. "
+            "Если найдёшь реальный артефакт или дефект — ОБЯЗАТЕЛЬНО опиши в `defects` ТОЧНО, ЧТО И ГДЕ ИМЕННО сломано (сектор [TL]/[TR]/[BL]/[BR] или верх/низ/лево/право/центр + конкретный персонаж/предмет/часть тела), чтобы модель-ремонтник смогла точечно исправить это место!\n"
             + sticker_alpha_note
             + (
                 f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()}\n"
@@ -2315,52 +2466,53 @@ class ArtPipeline:
             + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
             + (
                 "Это ПРАВКА исходной картинки (РЕФЕРЕНС 1): ОБЯЗАТЕЛЬНО сравни РЕЗУЛЬТАТ с РЕФЕРЕНС 1 — проверь, что запрошенное изменение "
-                "РЕАЛЬНО и наглядно применено! Если дефект остался на месте или результат почти идентичен исходнику — СТРОГО ставь ok=false "
-                "и в repair_hint выбери простейшую анатомически чистую правку: прямо укажи, какую лишнюю/оторванную деталь ПОЛНОСТЬЮ СТЕРЕТЬ "
-                "и каким чистым фоном/поверхностью заполнить это место. "
+                "РЕАЛЬНО и наглядно применено и при правке НЕ появились новые артефакты (например лишние пальцы на ручке кружки или размазанные стыки)! "
+                "Если дефект остался на месте или результат почти идентичен исходнику — СТРОГО ставь ok=false "
+                "и в defects/repair_hint точно укажи, как исправленное место должно выглядеть чисто. "
                 "СОХРАННОСТЬ СОСЕДЕЙ (ОБЯЗАТЕЛЬНО!): по очереди сравни КАЖДОГО НЕЗАТРОНУТОГО персонажа, его лицо, причёску, аксессуары "
                 "(например повязку/маску/очки) и позу между РЕЗУЛЬТАТ и РЕФЕРЕНС 1 — если соседний персонаж превратился в клона другого героя, "
                 "получил чужой аксессуар/маску или его лицо/одежда поплыли, СТРОГО ставь ok=false и severity=\"critical\"!\n"
                 if edit_mode
                 else ""
             )
-            + "Найди реальные проблемы:\n"
-            "1) артефакты (ПРОВЕРЯЙ В ПЕРВУЮ ОЧЕРЕДЬ! Физическая 3D-анатомия ВСЕГДА главнее промпта генератора — даже если промпт просил показать конечность за телом, "
+            + "Пошагово проверь КАЖДУЮ зону на реальные артефакты и дефекты (используй увеличенные фрагменты как лупу! НЕ останавливайся после первого найденного дефекта — пройди по ВСЕМ героям, КАЖДОЙ видной кисти (пересчитай пальцы на левой и правой руке отдельно), ВСЕМ животным (пересчитай все 4 лапы), ВСЕМ лицам/глазам и ВСЕМ надписям и запиши в `defects` КАЖДЫЙ найденный дефект!):\n"
+            "1) анатомия, лица, животные и физика (ПРОВЕРЯЙ В ПЕРВУЮ ОЧЕРЕДЬ! Физическая 3D-анатомия ВСЕГДА главнее промпта генератора — даже если промпт просил показать конечность за телом, "
             "проход сквозь торс/броню или телепортация конечности на другую сторону тела = СТРОГО ok=false, severity=\"critical\"!): "
-            "у КАЖДОГО персонажа проверь: "
-            "(а) счёт конечностей и пальцев (ровно 2 руки от плеч до кистей и ровно 2 ноги от бёдер до колен и голеней — нет третьей руки, лишнего колена-петли, 5-сегментного узла Эшера; "
-            "на крупных/видных раскрытых или держащих предмет кистях — ровно 5 пальцев, НЕ 6+ и НЕ недосчёт 2–4 пальцев / «крабового щипка» за пустую ручку "
-            "(недосчёт пальцев как defect применяй ТОЛЬКО к крупным плоским/раскрытым ладоням с явно сросшимися, лишними 6+ или явно сломанными/отсутствующими пальцами — "
+            "у КАЖДОГО персонажа по очереди проверь: "
+            "(а) счёт конечностей и пальцев на КАЖДОЙ видимой кисти (левой и правой отдельно; ровно 2 руки от плеч до кистей и ровно 2 ноги от бёдер до колен и голеней — нет третьей руки, лишнего колена-петли, 5-сегментного узла Эшера; "
+            "на крупных/видных раскрытых, поднятых или держащих предмет кистях — ровно 5 пальцев, НЕ 6+ и НЕ недосчёт 2–4 пальцев / «крабового щипка» и НЕ лишние фантомные кончики пальцев на обратной стороне ручки/предмета "
+            "(недосчёт пальцев как defect применяй ТОЛЬКО к крупным плоским/раскрытым/растопыренным ладоням с явно сросшимися, лишними 6+ или явно сломанными/отсутствующими пальцами — "
             "НЕ бракуй ракурсные 3/4 кисти в перспективе, где 1–2 крайних пальца естественно уходят за ладонь или край силуэта, "
             "а также естественно расслабленные/покоящиеся кисти с мягко подвёрнутыми пальцами, если пальцы не сросшиеся, не 6+ и не выглядят явно сломанными); "
             "у стилизованных мультяшных маскотов-нелюдей вроде антропоморфной сосиски/колобка естественно могут быть 4 мультяшных пальца, если 5 не просили явно; "
             "если сам пользователь прямо попросил необычное число пальцев или конечностей — уважай запрос и НЕ считай дефектом; "
             "у безруких/безногих существ по канону или рефу (колобки, шары, countryballs) отсутствие рук и ног — НОРМА, КРОМЕ случая, когда заказ прямо просил превратить их в людей/аниме-героев в стойках; "
-            "у животных вроде котов/собак — ровно 4 лапы с естественными суставами, пропавшая/3-я нога или слитые лапы = СТРОГО defect + severity=\"critical\"); "
-            "(б) непрерывный 3D-скелет и пропорции длины через перекрытия (если рука/нога уходит за чужое тело/броню/плащ и выходит в другом месте — мысленно соедини плечо/бедро → сустав → видимый конец: "
+            "у животных вроде котов/собак — ровно 4 лапы с естественными суставами и 1 хвост: пропавшая передняя/задняя лапа (3-лапый кот/пёс!), лишняя нога, слитые лапы или двойной хвост = СТРОГО defect + severity=\"critical\"); "
+            "(б) непрерывный 3D-скелет, стопы и пропорции длины через перекрытия (если рука/нога уходит за чужое тело/броню/плащ и выходит в другом месте — мысленно соедини плечо/бедро → сустав → видимый конец: "
             "может ли реальная кость дойти туда под этим углом и длиной БЕЗ прохода сквозь чужой торс, выворота сустава и «резинового» растяжения? "
-            "Стопа/голень/рука, вынырнувшая с противоположной стороны чужого тела или из-под чужого плаща, а также «резиновая» нога/рука, явно растянутая ~1.5× длиннее парной конечности/торса, чтобы дотянуться через полкадра, = СТРОГО defect + severity=\"critical\"! "
+            "Стопа/голень/бедро/рука, вынырнувшая с противоположной стороны чужого тела/плеча или из-под чужого плаща, пустая видимая штанина без стопы/обуви там где она открыто висит в воздухе, а также «резиновая» нога/рука, явно растянутая ~1.5× длиннее парной конечности/торса = СТРОГО defect + severity=\"critical\"! "
             "ЕСТЕСТВЕННАЯ ОККЛЮЗИЯ — НОРМА (НИКОГДА не дефект!): кисти, руки, ступни или ноги, естественно скрытые за мебелью, ступенями, штаниной/одеждой, предметами переднего плана, другими персонажами или краем кадра, считаются `consistent` — НЕ требуй рисовать скрытые ступни! Также НЕ бракуй естественно подвёрнутый большой палец или частично скрытые пальцы при боковом хвате края/предмета, если силуэт кисти естественный); "
-            "(в) точку выхода, соответствие экипировке и хиральность (каждая рука выходит из СВОЕГО плеча, а не из-за спины/противоположной лопатки; большой палец видимой кисти соответствует левой/правой руке и стороне ладони — нет двух правых/левых рук). "
-            "Фантомная, несоответствующая руке или лишняя рука/кисть (например голая кисть, когда герой в перчатках, или лишняя 3-я рука) = СТРОГО `assessment: \"defect\"` в `anatomy_observations` (НИКОГДА не `minor`) и `severity=\"critical\"`! "
+            "(в) точку выхода, соответствие экипировке и хиральность (каждая рука выходит из СВОЕГО плеча, а не из-за спины/противоположной лопатки; большой палец видимой кисти соответствует левой/правой руке и стороне ладони — нет двух правых/левых рук; фантомная голая кисть вместо перчатки = СТРОГО defect + severity=\"critical\"); "
+            "(г) лица и глаза (пустые/выбеленные глаза без зрачков там где стиль предполагает зрачки, сильное непроизвольное косоглазие, «поплывшее» лицо, двойной рот, лишние зубы, очки/брови висящие мимо лица, сломанные уши/рога = СТРОГО defect + severity=\"critical\"); "
+            "(д) физика предметов и мусор рендера (предметы или оружие, проходящие сквозь пальцы/ладонь или висящие в воздухе рядом с рукой; парящие герои без опоры; случайные артефактные пятна, обрывки линий, чужие логотипы/водяные знаки или фантомные лишние детали = СТРОГО defect + severity=\"critical\"). "
             "Пометку `uncertain` в `anatomy_observations` используй ТОЛЬКО для реально мелких/скрытых пальцев — любая телепортация/разрыв ноги или руки, «резиновая» вытянутая конечность, 6+ или недосчёт 2–4 пальцев на видной кисти человека, фантомная голая кисть вместо перчатки, 3-лапый кот/зверь, зеркальная кисть, третья рука, "
-            "лишнее колено-петля, рука из спины, поломанное лицо, слипшиеся персонажи, битый текст = СТРОГО `defect` и `severity=\"critical\"`!\n"
+            "лишнее колено-петля, рука из спины, поломанное лицо/глаза, пустая штанина без ноги, прохождение предмета сквозь кисть, слипшиеся персонажи, битый текст = СТРОГО `defect` и `severity=\"critical\"`!\n"
             "2) полнота: если в запросе перечислены эпизоды, кадры, герои или реплики, пройди по КАЖДОМУ и найди его на картинке; "
-            "ненайденные назови в problems поимённо. Пропала заметная часть заказа или проигнорирована ключевая трансформация из запроса (например, превратить шары/колобков в сёнэн-аниме героев в боевых стойках с цветными аурами, или превратить героя в сосиску) — СТРОГО ok=false и severity=\"critical\", даже если картинка красивая; "
+            "ненайденные назови в problems и defects поимённо. Пропала заметная часть заказа или проигнорирована ключевая трансформация из запроса (например, превратить шары/колобков в сёнэн-аниме героев в боевых стойках с цветными аурами, или превратить героя в сосиску) — СТРОГО ok=false и severity=\"critical\", даже если картинка красивая; "
             "неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее; "
             "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот. Сначала подмена героя и смысла, потом мелочи;\n"
             "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека; "
             "верность заказу оценивай в первую очередь по `Запрос пользователя` и `Что хотел человек`, НЕ ставь ok=false / severity=\"critical\" из-за второстепенных режиссёрских выдумок промпта, которых не просил человек (например, рука на поясе вместо груди, оттенок текстуры шляпы, простые чёрные зрачки в мелком кадре комикса). При явном запросе альтернативного облика (другой пол/возраст/обычная одежда/животное) НЕ требуй матросский или человеческий `self_look`;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст и комиксы (ДОСЛОВНАЯ ВЫЧИТКА!): если на картинке есть ЛЮБЫЕ надписи, облачка диалогов, звуки (SFX) или таблички — "
-            "Сверь по панелям порядок чтения, говорящего и смысл относительно оригинала. В problems укажи номер панели и расхождение. "
+            "Сверь по панелям порядок чтения, говорящего и смысл относительно оригинала. В problems и defects.where укажи номер панели и расхождение. "
             "Для реального устройства проследи соединения от начала до конца по референсу. "
             "СНАЧАЛА дословно и побуквенно перепиши КАЖДУЮ видимую надпись/облако в поле `transcribed_text` (как реально нарисовано на картинке, "
             "НЕ додумывая правильное слово!). Затем сверь каждую букву: битая кириллица, бессмысленный набор букв, пропуск/подмена слова, "
             "оставшийся старый иностранный текст вместо перевода, пустой пузырь или перепутанные реплики — СТРОГО `ok: false`, `severity: \"critical\"`.\n"
             + people_clause
             + (
-                "Для 18+ сцен (allow_nsfw=1) формулируй `repair_hint` ТОЛЬКО безопасным спортивно-комедийным языком "
+                "Для 18+ сцен (allow_nsfw=1) формулируй `repair_hint` и `defects[].how_to_fix` ТОЛЬКО безопасным спортивно-комедийным языком "
                 "(`stockinged knees/calves clamping both sides of his helmet`, `playfully tilting beer mug`) и НИКОГДА не пиши триггеры "
                 "вроде `thighs press`, `force to drink`, `choke`.\n"
                 if allow_nsfw
@@ -2369,26 +2521,27 @@ class ArtPipeline:
             + "Мелкие стилистические расхождения проблемой не считай, но стиль, который человек прямо назвал, — требование. "
             "Различай тяжесть найденных проблем:\n"
             "- `severity: \"critical\"` — сломанная анатомия (лишние/сросшиеся/искажённые руки, ноги и пальцы, недосчёт 2–4 пальцев на видной/держащей кисти, "
-            "телепортированная, проходящая сквозь чужое тело или «резиново» вытянутая конечность, неверное число лап у животного, "
-            "рука из-за спины/противоположного плеча, зеркальная кисть / две правые руки, лишнее колено-петля, два рта, кривое лицо), "
-            "чужой, пропущенный или случайно склонированный соседний персонаж, битый/нечитаемый текст или опечатка в облаке, крупные артефактные пятна/стрелки, или при правке изменение НЕ применено.\n"
+            "телепортированная, проходящая сквозь чужое тело или «резиново» вытянутая конечность, пустая штанина без стопы, неверное число лап у животного, "
+            "рука из-за спины/противоположного плеча, зеркальная кисть / две правые руки, лишнее колено-петля, поплывшее лицо/глаза/два рта, предметы сквозь пальцы), "
+            "чужой, пропущенный или случайно склонированный соседний персонаж, битый/нечитаемый текст или опечатка в облаке, крупные артефактные пятна/логотипы/стрелки, или при правке изменение НЕ применено.\n"
             "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
             "Ответь СТРОГО JSON: "
             '{"visible_text_count": число видимых надписей, "transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
             '"neighbor_preserved": true/false, '
-            '"anatomy_observations": [{"region": "персонаж/рука/перекрытие", "visible": "что реально видно", "assessment": "consistent|defect|uncertain"}], '
-            '"ok": true/false, "severity": "none|minor|critical", "problems": ["что именно и где не так"], "missing_people": ["кого забыли, если есть"], '
+            '"anatomy_observations": [{"region": "персонаж/рука/глаза/лапы/перекрытие", "visible": "что реально видно", "assessment": "consistent|defect|uncertain"}], '
+            '"defects": [{"where": "точное место (сектор + персонаж/часть тела/зона кадра)", "what": "что именно сломано", "how_to_fix": "precise positive English visual description of how that exact spot looks cleanly (avoid chat words like fix/redraw/replace)", "severity": "critical|minor"}], '
+            '"ok": true/false, "severity": "none|minor|critical", "problems": ["[где] что именно не так"], "missing_people": ["кого забыли, если есть"], '
             '"unverified_resemblance": ["чьё сходство нельзя установить"], '
-            '"repair_hint": "precise actionable English instructions for the image model describing what to fix while keeping everything else intact"}'
+            '"repair_hint": "precise actionable English visual description of every target region when cleanly rendered while keeping everything else intact"}'
         )
-        res_max_side, res_quality = (1280, 86) if zoom_crops else (1536, 88)
+        res_max_side, res_quality = (1280, 86) if extra_views else (1536, 88)
         content: list[dict[str, Any]] = [
             {"type": "text", "text": task},
             {"type": "text", "text": "РЕЗУЛЬТАТ:"},
             await asyncio.to_thread(_vision_part, img_bytes, mime, res_max_side, res_quality),
         ]
         # Geometry alone decides whether the result needs magnified detail (already computed above so task header matches!).
-        for z_lbl, z_raw, z_mime in zoom_crops:
+        for z_lbl, z_raw, z_mime in extra_views:
             content.append({"type": "text", "text": z_lbl})
             content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1024, 86))
         for i, (raw_r, mime_r) in enumerate(refs):
@@ -2402,7 +2555,7 @@ class ArtPipeline:
             settings=self.settings,
             llm=self.llm,
         ) or [vision_model]
-        qa_effort = "medium" if (edit_mode or len(refs) >= 1 or len(exp_p) >= 2) else "low"
+        qa_effort = "low" if (is_sticker and not refs and not edit_mode) else "medium"
         qa_max_toks = 4500 if qa_effort == "medium" else 2400
         res = None
         last_qa_err: Optional[Exception] = None
@@ -2459,11 +2612,13 @@ class ArtPipeline:
                     return True, "qa_skipped"
                 transcript = j.get("transcribed_text")
                 anat_obs = j.get("anatomy_observations")
+                raw_defects = j.get("defects")
                 from . import flight
                 flight.record("art.readback", {
                     "transcribed_text": transcript, "visible_text_count": j.get("visible_text_count"),
                     "neighbor_preserved": j.get("neighbor_preserved"),
                     "anatomy_observations": anat_obs,
+                    "defects": raw_defects,
                     "missing_people": j.get("missing_people"), "unverified_resemblance": j.get("unverified_resemblance"),
                 }, artifact=flight.digest(img_bytes))
                 complete = isinstance(transcript, list) and all(
@@ -2486,12 +2641,41 @@ class ArtPipeline:
                             reg = str(obs.get("region") or "анатомия").strip()
                             vis = str(obs.get("visible") or "").strip()
                             anat_defects.append(f"{reg}: {vis}" if vis else reg)
-                if neighbor_changed or j.get("severity") == "critical" or anat_defects:
+                located_crit_probs: list[str] = []
+                located_crit_fixes: list[str] = []
+                located_minor_probs: list[str] = []
+                if isinstance(raw_defects, list):
+                    for d_item in raw_defects:
+                        if not isinstance(d_item, dict):
+                            continue
+                        d_where_tag = _format_defect_location(str(d_item.get("where") or ""))
+                        d_what = re.sub(r"\s+", " ", str(d_item.get("what") or "")).strip()
+                        d_fix = re.sub(r"\s+", " ", str(d_item.get("how_to_fix") or "")).strip()
+                        d_sev = str(d_item.get("severity") or ("minor" if str(j.get("severity") or "").strip().lower() == "minor" else "critical")).strip().lower()
+                        if not (d_what or d_fix):
+                            continue
+                        loc_txt = f"{d_where_tag} {d_what}".strip() if d_where_tag else d_what
+                        if d_sev == "minor":
+                            if loc_txt:
+                                located_minor_probs.append(loc_txt)
+                        else:
+                            if loc_txt:
+                                located_crit_probs.append(loc_txt)
+                            if d_fix:
+                                located_crit_fixes.append(f"{d_where_tag} {d_fix}" if d_where_tag else d_fix)
+                if neighbor_changed or j.get("severity") == "critical" or anat_defects or located_crit_probs:
                     ok = False
                 sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
-                if anat_defects:
+                if anat_defects or located_crit_probs:
                     sev = "critical"
-                problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
+                raw_problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
+                problems: list[str] = []
+                for lp in located_crit_probs + located_minor_probs:
+                    if lp and not any(lp[:32].lower() in p.lower() for p in problems):
+                        problems.append(lp)
+                for rp in raw_problems:
+                    if not any(rp[:28].lower() in p.lower() or p[:28].lower() in rp.lower() for p in problems):
+                        problems.append(rp)
                 for ad in anat_defects:
                     if not any(ad[:28].lower() in p.lower() for p in problems):
                         problems.append(ad)
@@ -2517,6 +2701,12 @@ class ArtPipeline:
                     ok = True
                 unv_note = (f"сходство не подтверждено для: {', '.join(unv_res[:6])}" if unv_res else "")
                 fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
+                if located_crit_fixes:
+                    loc_fix_joined = "; ".join(f"{i}) {lf}" for i, lf in enumerate(located_crit_fixes[:6], 1))
+                    if fix and fix[:32].lower() not in loc_fix_joined.lower():
+                        fix = f"{loc_fix_joined}. {fix}"
+                    else:
+                        fix = loc_fix_joined
                 if missing_p and "missing" not in fix.lower():
                     fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
                 if sticker_missing_alpha:
@@ -2685,6 +2875,25 @@ class ArtPipeline:
     async def _image_model_for(self, job: Any, chat: dict[str, Any]) -> str:
         """The chat's own image model, otherwise the global one. A spent limit is a refusal, never another model."""
         return chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+
+    async def _repair_model_for(self, *, use_in_place: bool, as_sticker: bool, fallback_model: str) -> str:
+        """Resolve which image model performs post-QA surgical in-place repair.
+        Defaults to Muse Image 2 (`muse/image`) via muse2api when configured (cheap + fast surgical edits),
+        with automatic fallback to `fallback_model` (main image generator) on stickers, full redraws, or errors."""
+        if as_sticker or not use_in_place:
+            return fallback_model
+        cfg = str(await self.db.get_setting("art_repair_model", "") or "").strip()
+        low = cfg.lower()
+        if low in ("same", "default", "off", "none", "auto_same"):
+            return fallback_model
+        has_muse_key = bool(str(getattr(self.settings, "muse_image_api_key", "") or "").strip())
+        if cfg:
+            if low.startswith("muse/") and not has_muse_key:
+                return fallback_model
+            return cfg
+        if has_muse_key:
+            return MUSE_IMAGE_SPEC
+        return fallback_model
 
     def spawn_background_art(
         self,
@@ -3427,17 +3636,59 @@ class ArtPipeline:
                             and (not _chirality_trap)
                             and not as_sticker
                         )
+                        used_repair_model = img_model
                         try:
                             if use_in_place:
-                                repair_refs = [(original[0], original[1])] + list(ref_images[:5])
-                                repair_prm = _build_qa_repair_prompt(
-                                    in_place_scene_prompt, call.fix, edit_mode=True, in_place=True, ref_labels=in_place_ref_labels
+                                repair_model = await self._repair_model_for(
+                                    use_in_place=True, as_sticker=bool(as_sticker), fallback_model=img_model
                                 )
-                                img_bytes, mime = await _call_generate_image(
-                                    self.llm, repair_prm, ref_images=repair_refs, model=img_model,
-                                    allow_nsfw=allow_nsfw, aspect_ratio="auto", edit_mode=True,
-                                    transparent_bg=False, complexity="medium",
-                                )
+                                used_repair_model = repair_model
+                                if repair_model.startswith("muse/"):
+                                    muse_refs = [(original[0], original[1])] + list(ref_images[: max(0, MUSE_IMAGE_MAX_REFS - 1)])
+                                    muse_prm = _build_muse_repair_prompt(
+                                        in_place_scene_prompt, call.fix, ref_labels=in_place_ref_labels
+                                    )
+                                    muse_ar = await asyncio.to_thread(_infer_aspect_ratio_from_bytes, original[0])
+                                    try:
+                                        cand_bytes, cand_mime = await _call_generate_image(
+                                            self.llm, muse_prm, ref_images=muse_refs, model=repair_model,
+                                            allow_nsfw=allow_nsfw, aspect_ratio=muse_ar, edit_mode=True,
+                                            transparent_bg=False, complexity="medium",
+                                        )
+                                        is_noop_m, md_m, chg_m = await asyncio.to_thread(
+                                            _check_noop_edit_diff, cand_bytes, original[0]
+                                        )
+                                        if is_noop_m:
+                                            raise RuntimeError(f"Muse Image 2 NOOP_EDIT (mean_diff={md_m:.2f}, chg={chg_m:.4f})")
+                                        img_bytes, mime = cand_bytes, cand_mime
+                                        repair_refs = muse_refs
+                                        repair_prm = muse_prm
+                                    except Exception as muse_err:
+                                        log.warning(
+                                            "Muse Image 2 repair failed (%s), falling back to %s",
+                                            muse_err,
+                                            img_model,
+                                        )
+                                        used_repair_model = img_model
+                                        repair_refs = [(original[0], original[1])] + list(ref_images[:5])
+                                        repair_prm = _build_qa_repair_prompt(
+                                            in_place_scene_prompt, call.fix, edit_mode=True, in_place=True, ref_labels=in_place_ref_labels
+                                        )
+                                        img_bytes, mime = await _call_generate_image(
+                                            self.llm, repair_prm, ref_images=repair_refs, model=img_model,
+                                            allow_nsfw=allow_nsfw, aspect_ratio="auto", edit_mode=True,
+                                            transparent_bg=False, complexity="medium",
+                                        )
+                                else:
+                                    repair_refs = [(original[0], original[1])] + list(ref_images[:5])
+                                    repair_prm = _build_qa_repair_prompt(
+                                        in_place_scene_prompt, call.fix, edit_mode=True, in_place=True, ref_labels=in_place_ref_labels
+                                    )
+                                    img_bytes, mime = await _call_generate_image(
+                                        self.llm, repair_prm, ref_images=repair_refs, model=repair_model,
+                                        allow_nsfw=allow_nsfw, aspect_ratio="auto", edit_mode=True,
+                                        transparent_bg=False, complexity="medium",
+                                    )
                             else:
                                 repair_prm = _build_qa_repair_prompt(prompt, call.fix, edit_mode=bool(edit_mode))
                                 img_bytes, mime = await _call_generate_image(
@@ -3459,7 +3710,7 @@ class ArtPipeline:
                                 remapped_labels = [
                                     "Reference image #1 (current draft render to repair in-place — keep unaffected characters, composition, framing, lighting, and style intact)"
                                 ]
-                                for idx_r, lbl in enumerate(ref_labels[:5], 2):
+                                for idx_r, lbl in enumerate(ref_labels[: max(0, len(repair_refs) - 1)], 2):
                                     short_l = re.sub(r"^Reference image #\d+\s*", "", str(lbl)).strip()
                                     remapped_labels.append(
                                         f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
@@ -3472,22 +3723,75 @@ class ArtPipeline:
                                 ok2, hint2 = await self.visual_qa_check(
                                     img_bytes, mime, repair_prm, vis_model, allow_nsfw, **qa2_kw
                                 )
+                                # If cheap Muse Image 2 returned an image that still failed Visual QA #2,
+                                # escalate ONCE to the main image model (e.g. gpt-image-2.6) against the clean original!
+                                if (
+                                    (not ok2)
+                                    and hint2 != "qa_skipped"
+                                    and used_repair_model.startswith("muse/")
+                                    and used_repair_model != img_model
+                                ):
+                                    log.warning(
+                                        "Muse Image 2 repair failed 2nd Visual QA (%s), escalating to %s",
+                                        (hint2 or "")[:160],
+                                        img_model,
+                                    )
+                                    await art_evidence.variant(
+                                        job, img_bytes, "repair_muse_failed", hint=hint2,
+                                        repair_mode="in_place", repair_model=used_repair_model, verified=False,
+                                    )
+                                    try:
+                                        fb_refs = [(original[0], original[1])] + list(ref_images[:5])
+                                        fb_prm = _build_qa_repair_prompt(
+                                            in_place_scene_prompt, call.fix, edit_mode=True, in_place=True,
+                                            ref_labels=in_place_ref_labels,
+                                        )
+                                        fb_bytes, fb_mime = await _call_generate_image(
+                                            self.llm, fb_prm, ref_images=fb_refs, model=img_model,
+                                            allow_nsfw=allow_nsfw, aspect_ratio="auto", edit_mode=True,
+                                            transparent_bg=False, complexity="medium",
+                                        )
+                                        fb_labels = [remapped_labels[0]]
+                                        for idx_r, lbl in enumerate(ref_labels[: max(0, len(fb_refs) - 1)], 2):
+                                            short_l = re.sub(r"^Reference image #\d+\s*", "", str(lbl)).strip()
+                                            fb_labels.append(
+                                                f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
+                                            )
+                                        qa_fb_kw = dict(_qa_kw)
+                                        qa_fb_kw["edit_mode"] = True
+                                        qa_fb_kw["ref_images"] = fb_refs
+                                        qa_fb_kw["ref_labels"] = fb_labels
+                                        qa_fb_kw["ref_slots"] = list(range(1, len(fb_refs) + 1))
+                                        ok_fb, hint_fb = await self.visual_qa_check(
+                                            fb_bytes, fb_mime, fb_prm, vis_model, allow_nsfw, **qa_fb_kw
+                                        )
+                                        img_bytes, mime = fb_bytes, fb_mime
+                                        ok2, hint2 = ok_fb, hint_fb
+                                        used_repair_model = img_model
+                                    except Exception as fb_err:
+                                        log.warning("Fallback repair on %s after Muse QA#2 fail also failed: %s", img_model, fb_err)
                             else:
                                 ok2, hint2 = await self.visual_qa_check(
                                     img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw
                                 )
                             await art_evidence.variant(job, img_bytes, "repair", hint=hint2,
                                 repair_mode=("in_place" if use_in_place else "redraw"),
+                                repair_model=used_repair_model,
                                 verified=None if hint2 == "qa_skipped" else ok2)
+                            rep_tag = f" [{used_repair_model}]" if used_repair_model != img_model else ""
                             if ok2 and hint2 != "qa_skipped":
                                 job.qa_status = "passed_with_notes" if hint2 else "passed"
-                                job.qa_verdict = f"ПЕРЕДЕЛАНО, замечания: {hint2[:240]}" if hint2 else f"ПЕРЕДЕЛАНО, теперь OK. Было: {hint[:240]}"
+                                job.qa_verdict = (
+                                    f"ПЕРЕДЕЛАНО{rep_tag}, замечания: {hint2[:240]}"
+                                    if hint2
+                                    else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint[:240]}"
+                                )
                                 if hint2:
                                     call = await _slavik_decides(hint2, redone=True)
                             else:
                                 job.qa_status = "skipped" if hint2 == "qa_skipped" else "failed"
                                 remaining = hint2 if hint2 and hint2 != "qa_skipped" else "повторная проверка недоступна"
-                                job.qa_verdict = f"ПЕРЕДЕЛАНО, осталось: {remaining[:300]}"
+                                job.qa_verdict = f"ПЕРЕДЕЛАНО{rep_tag}, осталось: {remaining[:300]}"
                                 comparison = (f"Переделанный вариант: {remaining.partition('|| FIX:')[0][:325]}\n"
                                               f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}")
                                 call = await _slavik_decides(comparison, redone=True,

@@ -558,6 +558,32 @@ MUSE_IMAGE_SPEC = "muse/image"
 MUSE_IMAGE_MAX_REFS = 4
 
 
+def _infer_aspect_ratio_from_bytes(raw: bytes) -> str:
+    """Map an image's actual pixel dimensions to the closest standard Muse/image aspect ratio."""
+    if not raw:
+        return "1:1"
+    try:
+        from PIL import Image as _PilImage, ImageOps as _PilImageOps
+        with _PilImage.open(io.BytesIO(raw)) as im:
+            im = _PilImageOps.exif_transpose(im)
+            w, h = im.size
+        if w <= 0 or h <= 0:
+            return "1:1"
+        ratio = float(w) / float(h)
+        candidates = (
+            ("1:1", 1.0),
+            ("4:3", 4.0 / 3.0),
+            ("3:4", 3.0 / 4.0),
+            ("3:2", 1.5),
+            ("2:3", 2.0 / 3.0),
+            ("16:9", 16.0 / 9.0),
+            ("9:16", 9.0 / 16.0),
+        )
+        return min(candidates, key=lambda item: abs(ratio - item[1]))[0]
+    except Exception:
+        return "1:1"
+
+
 class LLMClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -1771,11 +1797,17 @@ class LLMClient:
             log.warning("cliproxy list_models failed: %s", e)
 
         if not found:
-            return custom + list(FALLBACK_CHAT_MODELS) + [self.settings.default_image_model]
+            base = custom + list(FALLBACK_CHAT_MODELS) + [self.settings.default_image_model]
+            if self.settings.muse_image_api_key and MUSE_IMAGE_SPEC not in base:
+                base.append(MUSE_IMAGE_SPEC)
+            return base
         # Preserve OpenCode Go models at the top for convenience
         og = sorted({x for x in found if x.startswith("opencode-go/")})
         cp = sorted({x for x in found if not x.startswith("opencode-go/")})
-        return custom + og + cp
+        out_models = custom + og + cp
+        if self.settings.muse_image_api_key and MUSE_IMAGE_SPEC not in out_models:
+            out_models.append(MUSE_IMAGE_SPEC)
+        return out_models
 
     async def chat_complete(
         self,
@@ -3916,7 +3948,7 @@ class LLMClient:
                 meta_out["degraded_no_refs"] = bool(degraded_no_refs)
 
         if mdl.startswith("muse/"):
-            res_m = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img)
+            res_m = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
             _record_meta(mdl, used_refs=bool(norm_refs))
             return res_m
 
@@ -4301,26 +4333,62 @@ class LLMClient:
         return ""
 
     async def _generate_image_muse(
-        self, prompt: str, refs: list[tuple[bytes, str, str]], aspect_ratio: str, t0: float,
+        self, prompt: str, refs: list[tuple[bytes, str, str]], aspect_ratio: str, t0: float, *, edit_mode: bool = False,
     ) -> tuple[bytes, str]:
         """One picture from Muse Image 2 via the muse2api gateway (OpenAI images API shape).
-        Muse redraws from the references (no inpainting), so an edit becomes a new picture after them."""
+        For new generations uses POST /images/generations; for targeted edits/repairs (`edit_mode=True` with refs)
+        uses multipart POST /images/edits with an explicit inferred aspect ratio so Muse preserves framing cleanly."""
         s = self.settings
         if not s.muse_image_api_key:
             raise RuntimeError("Muse Image 2 не подключён")
-        body: dict[str, Any] = {"model": s.muse_image_model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
-        if aspect_ratio and aspect_ratio != "auto":
-            body["size"] = aspect_ratio
-        if refs:
-            body["image"] = [f"data:{rm};base64,{base64.b64encode(rb).decode('ascii')}" for rb, rm, _ in refs[:MUSE_IMAGE_MAX_REFS]]
+        use_edits = bool(edit_mode and refs)
+        eff_ar = str(aspect_ratio or "").strip()
+        if use_edits and (not eff_ar or eff_ar == "auto"):
+            eff_ar = _infer_aspect_ratio_from_bytes(refs[0][0])
         err = ""
+        cur_prompt = str(prompt or "").strip()
         for attempt in range(2):
             try:
-                r = await self._http.post(
-                    f"{s.muse_image_base_url}/images/generations",
-                    headers={"Authorization": f"Bearer {s.muse_image_api_key}", "Content-Type": "application/json"},
-                    json=body, timeout=httpx.Timeout(300.0, connect=10.0),
-                )
+                if use_edits:
+                    form_data: dict[str, str] = {
+                        "model": s.muse_image_model,
+                        "prompt": cur_prompt,
+                        "n": "1",
+                        "response_format": "b64_json",
+                    }
+                    if eff_ar and eff_ar != "auto":
+                        form_data["size"] = eff_ar
+                    files = [
+                        ("image", (f"ref_{idx}.{rext or 'jpg'}", rb, rm or "image/jpeg"))
+                        for idx, (rb, rm, rext) in enumerate(refs[:MUSE_IMAGE_MAX_REFS], 1)
+                    ]
+                    r = await self._http.post(
+                        f"{s.muse_image_base_url}/images/edits",
+                        headers={"Authorization": f"Bearer {s.muse_image_api_key}"},
+                        data=form_data,
+                        files=files,
+                        timeout=httpx.Timeout(75.0, connect=10.0),
+                    )
+                else:
+                    body: dict[str, Any] = {
+                        "model": s.muse_image_model,
+                        "prompt": cur_prompt,
+                        "n": 1,
+                        "response_format": "b64_json",
+                    }
+                    if eff_ar and eff_ar != "auto":
+                        body["size"] = eff_ar
+                    if refs:
+                        body["image"] = [
+                            f"data:{rm};base64,{base64.b64encode(rb).decode('ascii')}"
+                            for rb, rm, _ in refs[:MUSE_IMAGE_MAX_REFS]
+                        ]
+                    r = await self._http.post(
+                        f"{s.muse_image_base_url}/images/generations",
+                        headers={"Authorization": f"Bearer {s.muse_image_api_key}", "Content-Type": "application/json"},
+                        json=body,
+                        timeout=httpx.Timeout(300.0, connect=10.0),
+                    )
                 rj: Any = None
                 try:
                     rj = r.json()
@@ -4352,9 +4420,20 @@ class LLMClient:
                 else:
                     clean_msg = str(e_msg or r.text or "").strip()
                     err = f"Muse HTTP {r.status_code}: {clean_msg[:200]}" if clean_msg else f"Muse HTTP {r.status_code}"
-                # One retry on Muse Image 2 itself for transient upstream hiccups (not safety refusals)
+                # One retry on Muse Image 2 itself for transient upstream hiccups (not safety refusals).
+                # If Muse's chat layer slipped into a benign text-only ack, reframe cleanly as a direct scene prompt.
                 if attempt == 0 and r.status_code in (500, 502, 503, 504):
                     log.warning("Muse Image 2 transient failure (attempt 1/2), retrying on Muse: %s", err)
+                    if "replied with text only" in err.lower():
+                        cur_prompt = re.sub(
+                            r"\b(?:fix(?:ing|ed)?|repair(?:ing|ed)?|redraw(?:ing|n)?|replace(?:ing|d)?|edit(?:ed|ing)?|correct(?:ed|ing)?|update(?:d|ing)?)\b",
+                            "",
+                            cur_prompt,
+                            flags=re.I,
+                        )
+                        cur_prompt = re.sub(r"\s+", " ", cur_prompt).strip()
+                        if not cur_prompt.lower().startswith("create "):
+                            cur_prompt = f"Create this exact illustration directly matching the reference image: {cur_prompt}"
                     await asyncio.sleep(2.0)
                     continue
                 break
