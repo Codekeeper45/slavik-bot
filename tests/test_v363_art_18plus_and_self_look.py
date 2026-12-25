@@ -106,6 +106,34 @@ async def test_prompt_master_nsfw_rule_within_char_budget(tmp_path: Path):
                 assert "без наготы" in sys_txt
             else:
                 assert "СТРОГО SFW" in sys_txt
+            # Universal 3D limb-closure & silhouette separation invariant
+            assert "обе руки и обе ноги до кистей/стоп" in sys_txt
+            assert "каждую конечность описывай 1 раз" in sys_txt
+            assert "разводи силуэты светом и глубиной" in sys_txt
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_visual_qa_counts_all_limbs_including_legs_and_extra_knees(tmp_path: Path):
+    db = Database(tmp_path / "v363_qa.db")
+    await db.connect()
+    try:
+        calls: list[dict] = []
+
+        class _LLM:
+            async def chat_complete(self, messages, **kw):
+                calls.append({"messages": messages, **kw})
+                return {"content": json.dumps({"ok": True, "problems": [], "repair_hint": ""})}
+
+        st = Settings(db_path=tmp_path / "v363_qa.db", cliproxy_api_key="k")
+        pipe = ArtPipeline(settings=st, db=db, llm=_LLM(), sender=None, quotas=None)  # type: ignore[arg-type]
+        ok, _ = await pipe.visual_qa_check(_TINY_PNG, "image/png", "scene", "gpt-6.1-terra", True)
+        assert ok is True
+        qa_txt = calls[0]["messages"][0]["content"][0]["text"]
+        assert "ровно 2 руки от плеч до кистей и ровно 2 ноги" in qa_txt
+        assert "лишнее колено-петля" in qa_txt
+        assert "третья рука" in qa_txt
     finally:
         await db.close()
 
