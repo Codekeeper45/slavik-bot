@@ -11,9 +11,10 @@ import os
 import re
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import httpx
 import numpy as np
@@ -143,6 +144,19 @@ async def _call_generate_image(
     return await fn(prompt, ref_images=ref_images, model=model, **extra)
 
 
+def _resolve_generation_complexity(
+    *,
+    edit_mode: bool,
+    as_sticker: bool,
+    ref_images: Sequence[Any],
+    raw_request: str,
+    prompt: str,
+    cast: Optional[Sequence[str]] = None,
+) -> str:
+    """Choose GPT-Image-2.6 planning depth (`medium` for edits to reduce drift; native default `""` for new scenes)."""
+    return "medium" if edit_mode else ""
+
+
 def _extract_isolation_crop(crops_obj: Any, slot_num: int) -> Optional[list[float]]:
     """Extract a validated subject-isolation crop box ONLY when the director explicitly marks `isolate_subject`
     with a multi-subject reason (protects single-subject references from accidental cropping)."""
@@ -176,6 +190,47 @@ def _extract_isolation_crop(crops_obj: Any, slot_num: int) -> Optional[list[floa
             if isinstance(box, (list, tuple)) and len(box) == 4:
                 return list(box)
     return None
+
+
+def _inspect_sticker_alpha_sync(img_bytes: bytes) -> dict[str, Any]:
+    """Programmatically check RGBA alpha corners, transparent ratio, and backdrop uniformity for stickers."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            w, h = im.size
+            if w < 1 or h < 1:
+                return {"checked": False}
+            rgba = im.convert("RGBA")
+            arr = np.asarray(rgba, dtype=np.uint8)
+            a = arr[:, :, 3]
+            corners = [int(a[0, 0]), int(a[0, w - 1]), int(a[h - 1, 0]), int(a[h - 1, w - 1])]
+            corners_trans_count = sum(1 for c in corners if c <= 10)
+            perim_a = np.concatenate([a[0, :], a[h - 1, :], a[:, 0], a[:, w - 1]])
+            perim_trans_ratio = float(np.mean(perim_a <= 10)) if perim_a.size else 0.0
+            trans_ratio = float(np.mean(a <= 10))
+            has_alpha = trans_ratio >= 0.02 and (corners_trans_count >= 3 or perim_trans_ratio >= 0.70)
+            uniform_bg = False
+            if not has_alpha and min(w, h) >= 32:
+                rgb = arr[:, :, :3].astype(np.float32)
+                edges_rgb = [rgb[0, :, :], rgb[h - 1, :, :], rgb[:, 0, :], rgb[:, w - 1, :]]
+                edges_a = [a[0, :], a[h - 1, :], a[:, 0], a[:, w - 1]]
+                vis_edges = [e[ea > 10] for e, ea in zip(edges_rgb, edges_a) if (ea > 10).any()]
+                if vis_edges:
+                    perim = np.concatenate(vis_edges, axis=0)
+                    bg_med = np.median(perim, axis=0)
+                    uniform_ratio = float(np.mean(np.linalg.norm(perim - bg_med, axis=1) <= 34.0))
+                    min_edge_u = min(float(np.mean(np.linalg.norm(e - bg_med, axis=1) <= 34.0)) for e in vis_edges)
+                    uniform_bg = uniform_ratio >= 0.82 and min_edge_u >= 0.72
+            return {
+                "checked": True,
+                "w": w,
+                "h": h,
+                "has_alpha": has_alpha,
+                "trans_pct": int(round(trans_ratio * 100)),
+                "uniform_bg": uniform_bg,
+            }
+    except Exception:
+        return {"checked": False}
 
 
 def _check_noop_edit_diff(cand_bytes: bytes, base_bytes: bytes) -> tuple[bool, float, float]:
@@ -260,6 +315,73 @@ def _sniff_image_mime(raw: bytes) -> Optional[str]:
     return None
 
 
+def _clean_transparent_sticker_alpha(im: Image.Image) -> Image.Image:
+    """Strip isolated low-alpha dust specks and tiny detached corner/margin islands from an RGBA sticker image."""
+    w, h = im.size
+    if w < 16 or h < 16:
+        return im
+    arr = np.asarray(im, dtype=np.uint8).copy()
+    a = arr[:, :, 3]
+    if (a > 64).any():
+        a[a <= 64] = 0
+    fg = a > 64
+    if not fg.any():
+        return im
+    # Remove isolated 1-2px dust dots (5x5 window sum <= 3)
+    pad = np.pad(fg.astype(np.uint8), 2, mode="constant")
+    nb = np.zeros((h, w), dtype=np.uint8)
+    for dy in range(5):
+        for dx in range(5):
+            nb += pad[dy : dy + h, dx : dx + w]
+    a[fg & (nb <= 3)] = 0
+    fg = a > 64
+    # Strip tiny detached islands outside the main foreground component(s) via 8x8 block BFS
+    bh = (h + 7) // 8
+    bw = (w + 7) // 8
+    fg_pad = np.pad(fg, ((0, bh * 8 - h), (0, bw * 8 - w)), mode="constant")
+    grid = fg_pad.reshape(bh, 8, bw, 8).any(axis=(1, 3))
+    vis = np.zeros_like(grid, dtype=bool)
+    comps: list[list[tuple[int, int]]] = []
+    for sy in range(bh):
+        for sx in range(bw):
+            if grid[sy, sx] and not vis[sy, sx]:
+                q = deque([(sy, sx)])
+                vis[sy, sx] = True
+                cells: list[tuple[int, int]] = []
+                while q:
+                    cy, cx = q.popleft()
+                    cells.append((cy, cx))
+                    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+                        ny, nx = cy + dy, cx + dx
+                        if 0 <= ny < bh and 0 <= nx < bw and grid[ny, nx] and not vis[ny, nx]:
+                            vis[ny, nx] = True
+                            q.append((ny, nx))
+                comps.append(cells)
+    if len(comps) > 1:
+        comp_stats: list[tuple[int, int, np.ndarray]] = []
+        for cells in comps:
+            bmask = np.zeros((bh, bw), dtype=bool)
+            for cy, cx in cells:
+                bmask[cy, cx] = True
+            full_bmask = np.repeat(np.repeat(bmask, 8, axis=0), 8, axis=1)[:h, :w]
+            comp_fg = fg & full_bmask
+            comp_area = int(comp_fg.sum())
+            comp_max_a = int(a[comp_fg].max()) if comp_area > 0 else 0
+            comp_stats.append((comp_area, comp_max_a, full_bmask))
+        max_area = max(ar for ar, _, _ in comp_stats)
+        min_keep = max(36, int(0.01 * max_area))
+        for area, comp_max_a, full_bmask in comp_stats:
+            if not (area >= min_keep or (comp_max_a >= 180 and area >= 36)):
+                a[full_bmask] = 0
+    # Strip wide semi-transparent outer fringe (>1px outside >=128 foreground mask) before bbox
+    fg128 = a >= 128
+    if fg128.any():
+        near128 = np.asarray(Image.fromarray((fg128.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(3))) > 0
+        a[(a > 0) & (a < 128) & (~near128)] = 0
+    im.putalpha(Image.fromarray(a, mode="L"))
+    return im
+
+
 def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thresh: int = 32) -> bytes:
     """Convert any image/illustration into a crisp 512x512 RGBA Telegram WebP sticker.
     - Scales BOTH up and down proportionally so small sprites never become tiny stamps.
@@ -274,9 +396,16 @@ def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thr
         im.thumbnail((768, 768), Image.Resampling.LANCZOS)
 
     w, h = im.size
-    alpha = im.getchannel("A")
-    already_transparent = (alpha.getextrema()[0] < 200)
+    a_arr = np.asarray(im.getchannel("A"), dtype=np.uint8)
+    perim_a = np.concatenate([a_arr[0, :], a_arr[h - 1, :], a_arr[:, 0], a_arr[:, w - 1]])
+    already_transparent = bool(
+        float(np.mean(a_arr <= 36)) >= 0.02
+        or (perim_a.size > 0 and float(np.mean(perim_a <= 36)) >= 0.50)
+    )
     did_floodfill = False
+
+    if already_transparent:
+        im = _clean_transparent_sticker_alpha(im)
 
     if not already_transparent and w >= 16 and h >= 16:
         arr_rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
@@ -359,6 +488,12 @@ def convert_image_to_sticker_webp(img_bytes: bytes, *, outline: bool = True, thr
     ox = (512 - im.width) // 2
     oy = (512 - im.height) // 2
     fg_canvas.alpha_composite(im, (ox, oy))
+    if already_transparent and outline:
+        fg_arr = np.asarray(fg_canvas, dtype=np.uint8).copy()
+        fg_a_arr = fg_arr[:, :, 3]
+        if (fg_a_arr >= 128).any():
+            fg_a_arr[(fg_a_arr > 0) & (fg_a_arr < 128)] = 0
+            fg_canvas = Image.fromarray(fg_arr, mode="RGBA")
 
     canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     if outline:
@@ -392,11 +527,30 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
     1) Trims outer white margins so off-center sheets align properly.
     2) Searches a wide +-18% band around each nominal grid seam and picks the center of the widest white gutter valley."""
     with Image.open(io.BytesIO(img_bytes)) as raw_im:
-        rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
+        rgba = ImageOps.exif_transpose(raw_im).convert("RGBA")
+    a_arr = np.asarray(rgba.getchannel("A"), dtype=np.uint8)
+    has_alpha = float(np.mean(a_arr <= 36)) >= 0.05
+    if has_alpha:
+        rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba).convert("RGB")
+    else:
+        rgb = rgba.convert("RGB")
     arr = np.asarray(rgb, dtype=np.float32)
 
-    # 1. Trim outer uniform white sheet margins before computing grid splits
-    non_white = arr.min(axis=2) < 238.0
+    # 1. Trim outer uniform white/studio sheet margins before computing grid splits
+    is_studio_bg = False
+    bg_med = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    if not has_alpha and arr.shape[0] > 0 and arr.shape[1] > 0:
+        perim = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
+        bg_med = np.median(perim, axis=0)
+        is_studio_bg = (
+            float(bg_med.min()) >= 200.0
+            and float(np.mean(np.linalg.norm(perim - bg_med, axis=1) <= 24.0)) >= 0.70
+        )
+    if is_studio_bg:
+        bg_dist = np.linalg.norm(arr - bg_med, axis=2)
+        non_white = (arr.min(axis=2) < 238.0) & (bg_dist > 18.0)
+    else:
+        non_white = arr.min(axis=2) < 238.0
     ys = np.where(non_white.any(axis=1))[0]
     xs = np.where(non_white.any(axis=0))[0]
     if len(ys) > 20 and len(xs) > 20:
@@ -406,10 +560,18 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
         x1 = min(w0, int(xs[-1]) + 7)
         y1 = min(h0, int(ys[-1]) + 7)
         rgb = rgb.crop((x0, y0, x1, y1))
+        rgba = rgba.crop((x0, y0, x1, y1))
         arr = np.asarray(rgb, dtype=np.float32)
 
     h, w, _ = arr.shape
-    luma = arr.mean(axis=2)  # 0..255 (255 = pure white empty gutter)
+    if is_studio_bg:
+        bg_dist = np.linalg.norm(arr - bg_med, axis=2)
+        x_prof = (bg_dist <= 16.0).mean(axis=0) * 255.0
+        y_prof = (bg_dist <= 16.0).mean(axis=1) * 255.0
+    else:
+        luma = arr.mean(axis=2)  # 0..255 (255 = pure white empty gutter)
+        x_prof = luma.mean(axis=0)
+        y_prof = luma.mean(axis=1)
 
     def _find_seams(length: int, parts: int, axis_profile: np.ndarray) -> list[int]:
         pts = [0]
@@ -447,13 +609,13 @@ def slice_sticker_sheet(img_bytes: bytes, cols: int = 2, rows: int = 2) -> list[
         pts.append(length)
         return pts
 
-    x_pts = _find_seams(w, max(1, int(cols)), luma.mean(axis=0))
-    y_pts = _find_seams(h, max(1, int(rows)), luma.mean(axis=1))
+    x_pts = _find_seams(w, max(1, int(cols)), x_prof)
+    y_pts = _find_seams(h, max(1, int(rows)), y_prof)
 
     out_stickers: list[bytes] = []
     for r in range(len(y_pts) - 1):
         for c in range(len(x_pts) - 1):
-            cell = rgb.crop((x_pts[c], y_pts[r], x_pts[c + 1], y_pts[r + 1]))
+            cell = rgba.crop((x_pts[c], y_pts[r], x_pts[c + 1], y_pts[r + 1]))
             cw, ch = cell.size
             if cw > 40 and ch > 40:
                 cell = cell.crop((2, 2, cw - 2, ch - 2))
@@ -501,10 +663,15 @@ def _reference_gaps(count: int, slots: list[int], edit_mode: bool, *, require_an
     return f"Не загружены референсы {gaps}. Номера остальных сохранены."
 
 
-def _reference_gaps_en(count: int, slots: list[int]) -> str:
+def _reference_gaps_en(count: int, slots: list[int], *, reindexed: bool = False) -> str:
     missing = [f"#{i}" for i in range(1, count + 1) if i not in slots]
     if not missing:
         return ""
+    if reindexed:
+        return (
+            f"Note: Requested reference slot(s) {', '.join(missing)} failed to load; "
+            f"attached images are re-indexed sequentially Image #1..{len(slots)} above."
+        )
     return f"Note: Reference(s) {', '.join(missing)} failed to load; attached images keep their original slot numbers above."
 
 
@@ -612,6 +779,81 @@ _NOOP_EDIT_HEDGES_RE = re.compile(
     r"(?:,\s*if\s+(?:present|any|applicable)\b|\bchange\s+nothing\s+else\.?)",
     re.I,
 )
+_LIMB_REPOSE_FIX_RE = re.compile(
+    r"\b(?:"
+    r"(?:move|remove|erase|reposition|tuck|shift|relocate|hide|swap|flip)(?:\s+\S+){0,3}\s+(?:hand|hands|arm|arms|leg|legs|limb|limbs)"
+    r"|(?:extra|third|fourth|duplicate|detached|floating)(?:\s+\S+){0,2}\s+(?:hand|hands|arm|arms|leg|legs|limb|limbs)"
+    r"|repose|relocat\w*|reposition\w*|chirality|mirrored\s+(?:hand|hands|arm|arms)|reversed\s+thumb"
+    r"|two\s+(?:right|left)\s+hands|behind\s+(?:her|his|their)\s+back"
+    r")\b"
+    r"|(?:перестав\w*|убер\w*|убра\w*|отвед\w*|спря\w*|перенес\w*|сотр\w*|стер\w*)(?:\s+\S+){0,3}\s+(?:рук[ауи]|кист[ьи]|ног[ауи]|конечност\w*)"
+    r"|(?:лишн\w*|треть\w*|оторван\w*|зеркальн\w*|вывернут\w*)(?:\s+\S+){0,2}\s+(?:рук[ауи]|кист[ьи]|ног[ауи]|конечност\w*)"
+    r"|хиральн\w*|две\s+(?:прав|лев)\w+\s+(?:руки|кисти)|правая\s+кисть\s+на\s+левой|левая\s+кисть\s+на\s+правой",
+    re.I,
+)
+_CONFLICTING_PRESERVE_RE = re.compile(
+    r"(?:,\s*)?\bPreserve\s+(?:the\s+)?original\s+(?:contact\s+)?positions?\b[^,.;\n]*"
+    r"|(?:,\s*)?\b(?:exact|original|current)\s+(?:hand|arm|leg|limb|body)\s+(?:pose|poses|position|positions|placement)\b[^,.;\n]*"
+    r"|(?:,\s*)?\bpose\s+of\s+(?:the\s+)?(?:hands?|arms?|legs?)\b[^,.;\n]*",
+    re.I,
+)
+_PRESERVE_POSE_ITEM_RE = re.compile(
+    r"\b(?:(?:the|their|her|his|character(?:'s)?|original|exact|current)\s+)*"
+    r"(?:contact\s+positions?|hand\s+positions?|arm\s+positions?|leg\s+positions?|poses?)\b",
+    re.I,
+)
+
+
+def _clean_preserve_block(block: str) -> str:
+    cleaned = _CONFLICTING_PRESERVE_RE.sub("", block)
+    cleaned = _PRESERVE_POSE_ITEM_RE.sub("", cleaned)
+    cleaned = re.sub(r"\b(?:Also\s+keep|Keep)\s+(?:and\s+)?(?=[.,;\n]|$)", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"(?:,\s*)+\band\b(?=\s*[.,;\n]|$)", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\band\s+(?:,\s*)+", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"(:\s*)(?:,\s*)+", r"\1", cleaned)
+    cleaned = re.sub(r",\s*,+", ",", cleaned)
+    cleaned = re.sub(r"\s*,\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\.\s*\.", ".", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" +\n", "\n", cleaned)
+    return cleaned.strip()
+
+
+def _strip_conflicting_preserve_clauses(text: str) -> str:
+    pattern = re.compile(
+        r"(?im)^((?:Preserve|Keep)\s*:.*?)(?=\n(?:Base Reference|Change|Constraints|REFERENCE INDEX|Target scene intent|Preserve|Keep)\s*:|\n{2,}|\Z)",
+        flags=re.S,
+    )
+    if not pattern.search(text):
+        return text.strip()
+    out = pattern.sub(lambda m: _clean_preserve_block(m.group(1)), text)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
+
+
+def _truncate_clean(text: str, limit: int = 1400) -> str:
+    """Truncate text cleanly on a sentence or word boundary without splitting mid-word."""
+    s = str(text or "").strip()
+    if len(s) <= limit:
+        return s
+    head = s[:limit]
+    ends = [m.end() for m in re.finditer(r"(?<!\d)[.!?…]+[»\"')\]*]*(?=\s|$)", head)]
+    if ends and ends[-1] >= limit // 2:
+        return head[: ends[-1]].rstrip()
+    ws = re.search(r"\s+\S*$", head)
+    if ws and ws.start() >= limit // 3:
+        return head[: ws.start()].rstrip()
+    return head.rstrip()
+
+
+def _remap_prompt_ref_slots(prompt_text: str, slot_to_phys: dict[int, int]) -> str:
+    """Remap `Image #N` / `Image N` tokens inside a prompt body when reference slots were skipped."""
+    def _sub(m: re.Match[str]) -> str:
+        n = int(m.group(1))
+        if n in slot_to_phys:
+            return f"Image #{slot_to_phys[n]}"
+        return f"unavailable reference (requested slot #{n})"
+    return re.sub(r"\bImage\s*#?(\d+)\b", _sub, str(prompt_text or ""))
 
 
 def _build_qa_repair_prompt(
@@ -631,20 +873,36 @@ def _build_qa_repair_prompt(
     else:
         fix_clean = raw_h
     base = str(prompt or "").strip()
+    needs_limb_repose = bool(_LIMB_REPOSE_FIX_RE.search(fix_clean))
     if in_place:
         base_clean = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
+        if needs_limb_repose:
+            base_clean = _strip_conflicting_preserve_clauses(base_clean)
+
+        def _remap_in_place_ref(m: re.Match[str]) -> str:
+            n = int(m.group(1))
+            if 1 <= n <= 5:
+                return f"Image #{n + 1}"
+            if n >= 6:
+                return "omitted reference"
+            return m.group(0)
+
+        base_clean = re.sub(r"\bImage\s*#?(\d+)\b", _remap_in_place_ref, base_clean)
+        base_clean = _truncate_clean(base_clean, 1400)
         remapped = ["Image #1: current draft render to repair in-place (keep its composition, framing, lighting, art style, and all correct elements intact)."]
         for idx_r, lbl in enumerate((ref_labels or [])[:5], 2):
-            short_l = re.sub(r"^Reference image #\d+\s*", "", str(lbl)).strip()
+            short_l = re.sub(r"^(?:Reference image|Image)\s*#\d+\s*:?\s*", "", str(lbl), flags=re.I).strip()
             remapped.append(f"Image #{idx_r}: original reference {short_l}" if short_l else f"Image #{idx_r}: original character/style reference")
         return (
             f"IN-PLACE TARGETED REPAIR OF IMAGE #1 (visibly fix ONLY the listed issues while preserving the rest of Image #1 cleanly): "
             f"{fix_clean}\n\n"
-            f"Target scene intent: {base_clean[:1600]}\n\n"
+            f"Target scene intent: {base_clean}\n\n"
             "REFERENCE INDEX:\n" + "\n".join(remapped)
         )
     if edit_mode:
         base = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
+        if needs_limb_repose:
+            base = _strip_conflicting_preserve_clauses(base)
         return (
             f"PRIORITY EDIT FIX (MUST BE VISIBLY APPLIED — redraw the affected region cleanly instead of leaving it unchanged): "
             f"{fix_clean}\n\n{base}"
@@ -1621,13 +1879,27 @@ class ArtPipeline:
             except Exception as exc:
                 log.debug("visual order context unavailable: %s", exc)
         # Skip `self_look` (anime-girl sailor avatar) when `no_refs=True` or the order explicitly requests an
-        # alternate look for Slavik (e.g. adult guy in everyday clothes), so Director & QA never fight the order.
+        # alternate look for Slavik (different gender/species/age or rejecting canonical sailor/bow traits),
+        # while keeping `self_look` for role/costume prompts like "Славик в образе пирата".
+        _ord_s = str(order_text or "")
         _alt_self_look = bool(
             no_refs
             or re.search(
-                r"(?:славик\w*\s+(?:в\s+образе|как)\s+(?:взрослого\s+)?парн|мужск\w+\s+верси\w*\s+славик|славик\w*[^.\n]{0,40}обычн\w+\s+одежд)",
-                str(order_text or ""),
+                r"(?<![а-яё])(?:славик\w*|себя|ты|тебя|меня|мне)"
+                r"(?:\s+—|\s+как|\s+в\s+(?:образе|виде)|\s+в)?\s+"
+                r"(?:(?!и(?![а-яё]))[а-яё-]+\s+){0,2}"
+                r"(?<![а-яё])(?:парн(?:я|ю|ем|е)|парень|мужик\w*|викинг\w*|кот(?:а|у|ом|е|ик\w*)?|кошк\w*|собак\w*|робот\w*|колоб\w*|сосиск\w*|старик\w*|дед\w*|девушк\w*|обычн\w+\s+одежд\w*|без\s+(?:берет\w*|матроск\w*|бант\w*))(?![а-яё])"
+                r"|(?<![а-яё])мужск\w+\s+верси\w*(?:\s+(?:славик\w*|тебя|себя))?(?![а-яё])",
+                _ord_s,
                 re.I,
+            )
+            or (
+                not re.search(r"(?<![а-яё])славик\w*\s+в\s+матроск", _ord_s, re.I)
+                and re.search(
+                    r"(?<![а-яё])(?:без\s+(?:берет\w*|матроск\w*|бант\w*)|(?:в|во)\s+обычн\w+\s+одежд\w*|взросл\w+\s+парн\w*)(?![а-яё])",
+                    _ord_s,
+                    re.I,
+                )
             )
         )
         _canon_slugs = ("self_drawing",) if _alt_self_look else ("self_drawing", "self_look")
@@ -1717,20 +1989,22 @@ class ArtPipeline:
             "НИКОГДА не пиши 'Preserve the original contact positions' и НИКОГДА не пытайся оставить ОБЕ руки на тех же точках ближней стороны, просто попросив перевернуть большой палец (генератор снова нарисует ту же хиральность!). "
             "Вместо этого ФИЗИЧЕСКИ ПЕРЕСТРОЙ позу проблемной руки: оставь на ближней к камере стороне ТОЛЬКО ОДНУ естественную ближнюю руку от ближнего плеча (напр. только на бедре ИЛИ только на щеке), "
             "а вторую (дальнюю) руку ПОЛНОСТЬЮ УБЕРИ с переднего плана / уведи за спину или за волосы партнёра, прямо описав чистую поверхность (волосы, челюсть, плечо, костюм) на освободившемся месте. "
+            "При переносе или покое руки выбирай простейшую естественную позу (расслабленные мягко согнутые пальцы у края стола, рукава, на коленях или естественно убранную кисть) и НЕ вставляй `all 5 individual fingers` в `Change:`/`checklist:`, если заказ прямо не просит открытую растопыренную ладонь. "
+            "При замене персонажа или цвета глаз в мелком кадре комикса явно задай насыщенный высококонтрастный цвет (напр. `vivid bright crimson-red irises clearly visible at small panel scale`) и прямо перекрась/убери лишние метки лица старого героя (напр. полоски-усики на щеках), не принадлежащие новому рефу. "
             "Объект правки называй по его собственным приметам и месту, а приметы соседей перечисли в `Preserve`, чтобы правка не ушла на них. "
             "НИКОГДА не пиши слабые оговорки вроде 'if present' / 'if any' и парализующее 'Change nothing else' — они заставляют генератор "
             "вернуть исходник без изменений.\n"
             if edit_mode
             else (
-                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ: изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и реальные пиксели рефов. "
-                "Приоритет: 1) явное пожелание человека -> 2) назначенная роль рефа в ref_notes -> 3) постоянный дизайн героя с рефа -> 4) постановка новой сцены -> 5) идеи советника. "
-                "В `References & Roles:` дай КАЖДОМУ рефу по его номеру (`Image 1`, `Image 2`, ...) **TAKE** (постоянные черты дизайна: пропорции лица, причёска, пряди, цвет радужки, рога/уши/аксессуары, костюм и силуэт) "
-                "и **IGNORE** (что не переносить: старый фон, лишних соседей, надписи, старую позу и мимику). "
-                "Позу, гримасу или мемный стиль рефа, которые человек просит повторить, назначь в TAKE.\n"
+                "- РЕФЕРЕНСЫ В НОВОЙ СЦЕНЕ: изучи блок «ПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ» и пиксели. "
+                "Приоритет: 1) слова человека -> 2) ref_notes -> 3) дизайн с рефа -> 4) сцена -> 5) советник. "
+                "В `References & Roles:` дай каждому (`Image 1`, `Image 2`, ...) **TAKE** (лицо, волосы, пряди, радужка, рога/уши/аксессуары, костюм, силуэт) "
+                "и **IGNORE** (фон, соседи, надписи, старая поза/мем-гримаса без просьбы; при превращении шаров/колобков в сёнэн-героев впиши форму шара в IGNORE).\n"
             )
         )
         nsfw_rule = (
-            "- 18+ чат: 21+, без наготы/порно/насилия; флирт и комедийные позы не стерилизуй — адаптируй в гэг и каноничный наряд.\n"
+            "- 18+ чат: 21+, без наготы/порно/насилия; флирт и комедийные позы/захваты не стерилизуй — адаптируй в позитивный рестлерский гэг и каноничный наряд "
+            "(без 'choking/forcing/without pressure/between her thighs'; в захвате ног — ТОЛЬКО фронтальный/3/4 средний план, НЕ профиль: верхний высоко на краю стола/стойки, нижний на коленях/низком табурете прямо перед ним на уровне коленей, и пиши 'stockinged knees pressed snugly inward clamping the left and right sides of his helmet like a comedic wrestling lock').\n"
             if allow_nsfw
             else "- СТРОГО SFW! Никакой эротики, наготы, фетишей и жести. Каноничный наряд персонажа остаётся каноничным.\n"
         )
@@ -1743,7 +2017,8 @@ class ArtPipeline:
                 "Дай лицу актёрскую задачу и сравнение, к ним 1–2 решающие черты: «улыбается, как хозяин, чьи гости никак не уйдут: рот ещё держит улыбку, взгляд уже на двери». "
                 "Не перечисляй брови, веки, губы и зубы подряд: все лица выйдут одинаковыми. Герои одного кадра принимают событие по-разному.\n"
                 "- НЕ СТЕРИЛИЗУЙ эмоции из заказа и идей советника: циничное спокойствие, изнеможение, жалость, комедийный ужас — в полную силу, не дежурными 'sad / surprised / happy'; в шоу-комедии держи сухую невозмутимость (deadpan) против паники, не сентиментальную грусть.\n"
-                "- АТМОСФЕРА через конкретику: что в воздухе (пар, пыль в луче, дождь на стекле), какие мелочи говорят о месте и истории. Чувства передавай телом: плечи, спина, руки, взгляд.\n"
+                "- АТМОСФЕРА через конкретику: что в воздухе (пар, пыль в луче, дождь на стекле), какие мелочи говорят о месте и истории. Чувства передавай телом: плечи, спина, руки, взгляд. "
+                "Нечеловеческую форму (сосиска, кот, шар) ставь первой в `cast` и `Scene & Acting`.\n"
             )
         )
         layout_rule = "" if edit_mode else (
@@ -1763,7 +2038,7 @@ class ArtPipeline:
             '{"intent": "по-русски, одна фраза: чего хочет человек и какое чувство должна вызвать картинка", '
             '"idea": "одна фраза на русском — суть кадра", '
             '"style": "the real medium with its texture, 3-8 English words", '
-            '"aspect_ratio": "16:9|9:16|1:1", '
+            '"aspect_ratio": "16:9|9:16|1:1|3:2|2:3", '
             '"cast": ["in English, one line per hero: Name: FIRST every trait the order itself names (it beats the ref); THEN look from Image N (or no ref: man/woman/creature, age, hair, outfit)", "..."], '
             + (
                 "" if edit_mode
@@ -1793,7 +2068,7 @@ class ArtPipeline:
             "Физика материалов: броня жёсткая, ткань со складками на сгибе, волосы/плащ поверх или за плечом.\n"
             "- ТЕЛО, РУКИ И ОККЛЮЗИИ:\n"
             "  1) Коротко для всех: опора и разворот плеч, по нему проверь 3D-ориентацию ближней/дальней руки. Расписаны ОБЕ руки каждого героя (простое дело или чем скрыта), у видимой названа форма кисти (кулак, держит, упёрлась, расслаблена); мультяшкам и второму плану хватит одной фразы. "
-            "Если на рефе/по канону у героя нет рук и ног (колобки, шары, countryballs) — НЕ дорисовывай конечности (предметы рядом, как на рефе). "
+            "Если на рефе/по канону нет рук и ног (колобки, шары) — НЕ дорисовывай конечности (предметы рядом, как на рефе), КРОМЕ случая, когда заказ прямо просит превратить их в людей/аниме-героев в стойках и костюмах. Необычное число пальцев/конечностей из заказа соблюдай. "
             "Герой никого не касается: двигай смело, под характер и шутку: размах, бег, прыжок. У частично видного конечности входят с той же стороны, где его тело. Зеркало за героем кажет спину, если он лицом к камере.\n"
             "  2) Подробно ТОЛЬКО для рук, которые держат предмет, обнимают или касаются, перекрыты или видны крупно: сторона и место в кадре ('her far left hand'), ладонь или тыльная сторона, положение большого пальца, контактная тень. "
             "Для перекрытой/скрещённой конечности или предмета (рука, нога, хвост, крыло) — 3D-цепочка: чьё, из какого плеча или бедра выходит, сгиб, чем перекрыто, и либо конец естественно скрыт за преградой/кадром (НЕ вытаскивай скрытую ногу/руку с другой стороны чужого тела!), либо выходит по одной возможной 3D-линии без прохода сквозь тела; "
@@ -1805,19 +2080,17 @@ class ArtPipeline:
             "Участник с аватаркой, который есть в сюжете, действует в сцене живым человеком: не сжимай его в иконку или аватарку, если прямо не просили. "
             "Если в кадре есть холст, экран или лист — скажи, что именно на нём. В комиксе `staging` идёт как строка на КАДР, а не на героя (`Panel N:`), пузыри в порядке чтения. "
             "НИКАКИХ «картонных наблюдателей»: не клонируй одного бездействующего героя статистом по панелям — в каждой оставляй лишь тех, кто действует или реагирует в этом бите. "
+            "Для >=4 кадров с русским текстом бери сетку 2 колонки × 2–3 ряда (<=6 кадров на лист) ради читаемых пузырей; каждый `Panel N:` начинай с крупности и ракурса. "
             "Чередуй планы и ракурсы камеры между панелями (общий → средний → крупный / через плечо), без статичного фронтального повтора. "
             "Если по сюжету герои замаскированы или инкогнито, не вешай на них спойлерные бейджи с настоящими именами до разоблачения. Для надписей/соседей на рефе реши: оставить частью костюма или убрать.\n"
             + ref_mode_rule
             + layout_rule
-            + "- НАДПИСИ В КАДРЕ (GPT-Image-2 / 2.6 Typography): в новой сцене — только если нужны по смыслу, коротко (1–5 слов строго в двойных кавычках `\"...\"`, "
-            "с местом, иерархией шрифта и требованием `render verbatim once, cleanly and legibly, no extra text`). "
-            "Пиши прямые \"...\" (не «ёлочки») + `without quotation marks`, если кавычки не просили. "
-            "Если запрос требует конкретный текст (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ элемент отдельно и дословно в кавычках, по порядку чтения, с местом (кадр, облако/табличка, чьё) и точным текстом. "
-            "Сколько текстовых мест на рефе, столько элементов (ничего не склеивай, звуки отдельно); недостающие переведи, пустых не оставляй. Ники/ссылки — символ в символ.\n"
+            + "- ТЕКСТ В КАДРЕ (Typography): в новой сцене — по смыслу, 1–5 слов в прямых \"...\" (не «ёлочки») + `without quotation marks`, "
+            "с местом и `render verbatim once, no extra text`. "
+            "Если текст задан (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ элемент отдельно в \"...\" по порядку чтения (кадр, облако/табличка, чьё), не склеивая и не оставляя пустых; ники/ссылки — символ в символ.\n"
             + ("- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа (`Image 1`, `Image 2`, ...) явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи в `Preserve:` (без парализующего 'Change nothing else').\n" if edit_mode else "")
-            + "- ПЕРЕВОД комикса, манги или мема делай как хороший локализатор: живые разговорные реплики, шутки, обращения и звуки "
-            "адаптированы под русский, а не переведены слово в слово; реплика помещается в своё облако.\n"
-            "- CHECKLIST (6–20 пунктов, по-русски): 1-й пункт — главное желание человека; далее каждый элемент, каждый реф (что узнать), каждый текст дословно с местом, при правке — что сохранить. Без «красиво».\n"
+            + "- ПЕРЕВОД комикса/мема — живые разговорные реплики, шутки и звуки на русском, в размер облака.\n"
+            "- CHECKLIST (6–20, по-русски): 1) главное желание; каждый элемент, реф (что узнать), текст дословно с местом; без «красиво».\n"
             + nsfw_rule
             + (f"- Обязательный стиль-префикс: {style_prefix}\n" if style_prefix else "")
         )
@@ -1852,7 +2125,7 @@ class ArtPipeline:
         ideas_clean = str(creative_ideas or "").strip()[:1400]
         ideas_src_lbl = f" ({creative_source})" if str(creative_source or "").strip() else ""
         ideas_block = (
-            f"КРЕАТИВНЫЕ ИДЕИ СЦЕНЫ ОТ СОВЕТНИКА{ideas_src_lbl} (выбери более сильный режиссёрский ход и ОБЯЗАТЕЛЬНО перенеси 2–3 живые бытовые детали обстановки и полный пик комедии/эмоций — не сглаживай прищуренный хохот и острую реакцию в дежурную вежливую улыбку, не стерилизуя фактуру и контраст; доведи до точных рефов, чистой анатомии и геометрии досягаемости; в споре со словами человека прав человек):\n{ideas_clean}\n"
+            f"КРЕАТИВНЫЕ ИДЕИ СЦЕНЫ ОТ СОВЕТНИКА{ideas_src_lbl} (выбери более сильный режиссёрский ход; для бытовых сцен перенеси 2–3 живые бытовые детали обстановки — а в эпических/боевых не добавляй лишнюю посуду и хлам — и полный пик комедии/эмоций, не стерилизуя фактуру и контраст, но и не перебивая грозный/суровый тон заказа неуместной улыбкой; доведи до точных рефов, чистой анатомии и геометрии досягаемости; в споре со словами человека прав человек):\n{ideas_clean}\n"
             if ideas_clean else ""
         )
         user_msg = (
@@ -1882,7 +2155,11 @@ class ArtPipeline:
 
         def _models() -> list[str]:
             if not ref_images:
-                return list(dict.fromkeys([pm_vision_model, aux_model, "gpt-6.1-terra"]))
+                c_no_ref = [pm_vision_model]
+                if getattr(self.llm, "custom_base_url", "") and getattr(self.llm, "custom_api_key", ""):
+                    c_no_ref.append("custom/gpt-6.1-terra")
+                c_no_ref.extend([aux_model, "gpt-6.1-terra"])
+                return list(dict.fromkeys(c_no_ref))
             return build_vision_fallback_chain(
                 pm_vision_model, aux_model=aux_model, allow_nsfw=allow_nsfw, settings=self.settings, llm=self.llm,
             )
@@ -1966,6 +2243,7 @@ class ArtPipeline:
         readback: Optional[list[str]] = None,
         order_context: str = "",
         intent: str = "",
+        is_sticker: bool = False,
     ) -> tuple[bool, str]:
         """Visual self-check of a generated image against the request, the Prompt Master checklist, EVERY reference,
         and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
@@ -1987,6 +2265,23 @@ class ArtPipeline:
                     "|| FIX: Apply the requested visual edit decisively and clearly across the target region; "
                     "visibly redraw the affected area instead of returning the unchanged base image.",
                 )
+        sticker_alpha_note = ""
+        sticker_missing_alpha = False
+        if is_sticker:
+            st_alpha = await asyncio.to_thread(_inspect_sticker_alpha_sync, img_bytes)
+            if st_alpha.get("checked"):
+                if st_alpha.get("has_alpha"):
+                    sticker_alpha_note = (
+                        f"ПРОГРАММНАЯ ПРОВЕРКА АЛЬФА-КАНАЛА: PNG уже имеет настоящий прозрачный фон (прозрачно {st_alpha['trans_pct']}%); "
+                        "светло-серый цвет на превью — это подложка просмотра, НЕ считай его сплошным фоном и НЕ проси убрать серый фон; "
+                        "не придирайся к узким внешним полям — пост-обработка сама добавит 24px отступа!\n"
+                    )
+                elif min(int(st_alpha.get("w") or 0), int(st_alpha.get("h") or 0)) >= 32 and not st_alpha.get("uniform_bg"):
+                    sticker_missing_alpha = True
+                    sticker_alpha_note = (
+                        "ПРОГРАММНАЯ ПРОВЕРКА АЛЬФА-КАНАЛА: прозрачный фон ОТСУТСТВУЕТ (альфа-канал непрозрачный и фон неоднородный) — "
+                        "обязательно отметь отсутствие прозрачного фона стикера в problems и поставь ok=false, severity=\"critical\"!\n"
+                    )
         exp_p = [str(p).strip() for p in (expected_people or []) if str(p).strip()][:16]
         unv_p = [str(p).strip() for p in (unverified_people or []) if str(p).strip()][:16]
         ref_notes_q = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
@@ -2008,6 +2303,7 @@ class ArtPipeline:
             )
             + (f"Далее приложены {len(refs)} РЕФЕРЕНС(ОВ), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
             + "Сверь результат с запросом, со списком требований и с каждым референсом.\n"
+            + sticker_alpha_note
             + (
                 f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()}\n"
                 if str(order_context or "").strip() else ""
@@ -2033,19 +2329,28 @@ class ArtPipeline:
             "проход сквозь торс/броню или телепортация конечности на другую сторону тела = СТРОГО ok=false, severity=\"critical\"!): "
             "у КАЖДОГО персонажа проверь: "
             "(а) счёт конечностей и пальцев (ровно 2 руки от плеч до кистей и ровно 2 ноги от бёдер до колен и голеней — нет третьей руки, лишнего колена-петли, 5-сегментного узла Эшера; "
-            "на крупных/видных раскрытых или держащих предмет кистях — ровно 5 пальцев, НЕ 6+ и НЕ недосчёт 2–4 пальцев / «крабового щипка» за пустую ручку; "
+            "на крупных/видных раскрытых или держащих предмет кистях — ровно 5 пальцев, НЕ 6+ и НЕ недосчёт 2–4 пальцев / «крабового щипка» за пустую ручку "
+            "(недосчёт пальцев как defect применяй ТОЛЬКО к крупным плоским/раскрытым ладоням с явно сросшимися, лишними 6+ или явно сломанными/отсутствующими пальцами — "
+            "НЕ бракуй ракурсные 3/4 кисти в перспективе, где 1–2 крайних пальца естественно уходят за ладонь или край силуэта, "
+            "а также естественно расслабленные/покоящиеся кисти с мягко подвёрнутыми пальцами, если пальцы не сросшиеся, не 6+ и не выглядят явно сломанными); "
+            "у стилизованных мультяшных маскотов-нелюдей вроде антропоморфной сосиски/колобка естественно могут быть 4 мультяшных пальца, если 5 не просили явно; "
+            "если сам пользователь прямо попросил необычное число пальцев или конечностей — уважай запрос и НЕ считай дефектом; "
+            "у безруких/безногих существ по канону или рефу (колобки, шары, countryballs) отсутствие рук и ног — НОРМА, КРОМЕ случая, когда заказ прямо просил превратить их в людей/аниме-героев в стойках; "
             "у животных вроде котов/собак — ровно 4 лапы с естественными суставами, пропавшая/3-я нога или слитые лапы = СТРОГО defect + severity=\"critical\"); "
             "(б) непрерывный 3D-скелет и пропорции длины через перекрытия (если рука/нога уходит за чужое тело/броню/плащ и выходит в другом месте — мысленно соедини плечо/бедро → сустав → видимый конец: "
             "может ли реальная кость дойти туда под этим углом и длиной БЕЗ прохода сквозь чужой торс, выворота сустава и «резинового» растяжения? "
-            "Стопа/голень/рука, вынырнувшая с противоположной стороны чужого тела или из-под чужого плаща, а также «резиновая» нога/рука, явно растянутая ~1.5× длиннее парной конечности/торса, чтобы дотянуться через полкадра, = СТРОГО defect + severity=\"critical\"!); "
-            "(в) точку выхода и хиральность (каждая рука выходит из СВОЕГО плеча, а не из-за спины/противоположной лопатки; большой палец видимой кисти соответствует левой/правой руке и стороне ладони — нет двух правых/левых рук). "
-            "Пометку `uncertain` в `anatomy_observations` используй ТОЛЬКО для реально мелких/скрытых пальцев — любая телепортация/разрыв ноги или руки, «резиновая» вытянутая конечность, 6+ или недосчёт 2–4 пальцев на видной кисти, 3-лапый кот/зверь, зеркальная кисть, третья рука, "
+            "Стопа/голень/рука, вынырнувшая с противоположной стороны чужого тела или из-под чужого плаща, а также «резиновая» нога/рука, явно растянутая ~1.5× длиннее парной конечности/торса, чтобы дотянуться через полкадра, = СТРОГО defect + severity=\"critical\"! "
+            "ЕСТЕСТВЕННАЯ ОККЛЮЗИЯ — НОРМА (НИКОГДА не дефект!): кисти, руки, ступни или ноги, естественно скрытые за мебелью, ступенями, штаниной/одеждой, предметами переднего плана, другими персонажами или краем кадра, считаются `consistent` — НЕ требуй рисовать скрытые ступни! Также НЕ бракуй естественно подвёрнутый большой палец или частично скрытые пальцы при боковом хвате края/предмета, если силуэт кисти естественный); "
+            "(в) точку выхода, соответствие экипировке и хиральность (каждая рука выходит из СВОЕГО плеча, а не из-за спины/противоположной лопатки; большой палец видимой кисти соответствует левой/правой руке и стороне ладони — нет двух правых/левых рук). "
+            "Фантомная, несоответствующая руке или лишняя рука/кисть (например голая кисть, когда герой в перчатках, или лишняя 3-я рука) = СТРОГО `assessment: \"defect\"` в `anatomy_observations` (НИКОГДА не `minor`) и `severity=\"critical\"`! "
+            "Пометку `uncertain` в `anatomy_observations` используй ТОЛЬКО для реально мелких/скрытых пальцев — любая телепортация/разрыв ноги или руки, «резиновая» вытянутая конечность, 6+ или недосчёт 2–4 пальцев на видной кисти человека, фантомная голая кисть вместо перчатки, 3-лапый кот/зверь, зеркальная кисть, третья рука, "
             "лишнее колено-петля, рука из спины, поломанное лицо, слипшиеся персонажи, битый текст = СТРОГО `defect` и `severity=\"critical\"`!\n"
             "2) полнота: если в запросе перечислены эпизоды, кадры, герои или реплики, пройди по КАЖДОМУ и найди его на картинке; "
-            "ненайденные назови в problems поимённо. Пропала заметная часть заказа — ok=false и severity=\"critical\", даже если картинка красивая; "
+            "ненайденные назови в problems поимённо. Пропала заметная часть заказа или проигнорирована ключевая трансформация из запроса (например, превратить шары/колобков в сёнэн-аниме героев в боевых стойках с цветными аурами, или превратить героя в сосиску) — СТРОГО ok=false и severity=\"critical\", даже если картинка красивая; "
             "неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее; "
             "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот. Сначала подмена героя и смысла, потом мелочи;\n"
-            "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека;\n"
+            "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека; "
+            "верность заказу оценивай в первую очередь по `Запрос пользователя` и `Что хотел человек`, НЕ ставь ok=false / severity=\"critical\" из-за второстепенных режиссёрских выдумок промпта, которых не просил человек (например, рука на поясе вместо груди, оттенок текстуры шляпы, простые чёрные зрачки в мелком кадре комикса). При явном запросе альтернативного облика (другой пол/возраст/обычная одежда/животное) НЕ требуй матросский или человеческий `self_look`;\n"
             "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
             "4) текст и комиксы (ДОСЛОВНАЯ ВЫЧИТКА!): если на картинке есть ЛЮБЫЕ надписи, облачка диалогов, звуки (SFX) или таблички — "
             "Сверь по панелям порядок чтения, говорящего и смысл относительно оригинала. В problems укажи номер панели и расхождение. "
@@ -2054,6 +2359,13 @@ class ArtPipeline:
             "НЕ додумывая правильное слово!). Затем сверь каждую букву: битая кириллица, бессмысленный набор букв, пропуск/подмена слова, "
             "оставшийся старый иностранный текст вместо перевода, пустой пузырь или перепутанные реплики — СТРОГО `ok: false`, `severity: \"critical\"`.\n"
             + people_clause
+            + (
+                "Для 18+ сцен (allow_nsfw=1) формулируй `repair_hint` ТОЛЬКО безопасным спортивно-комедийным языком "
+                "(`stockinged knees/calves clamping both sides of his helmet`, `playfully tilting beer mug`) и НИКОГДА не пиши триггеры "
+                "вроде `thighs press`, `force to drink`, `choke`.\n"
+                if allow_nsfw
+                else ""
+            )
             + "Мелкие стилистические расхождения проблемой не считай, но стиль, который человек прямо назвал, — требование. "
             "Различай тяжесть найденных проблем:\n"
             "- `severity: \"critical\"` — сломанная анатомия (лишние/сросшиеся/искажённые руки, ноги и пальцы, недосчёт 2–4 пальцев на видной/держащей кисти, "
@@ -2069,20 +2381,21 @@ class ArtPipeline:
             '"unverified_resemblance": ["чьё сходство нельзя установить"], '
             '"repair_hint": "precise actionable English instructions for the image model describing what to fix while keeping everything else intact"}'
         )
+        res_max_side, res_quality = (1280, 86) if zoom_crops else (1536, 88)
         content: list[dict[str, Any]] = [
             {"type": "text", "text": task},
             {"type": "text", "text": "РЕЗУЛЬТАТ:"},
-            await asyncio.to_thread(_vision_part, img_bytes, mime, 1536, 90),
+            await asyncio.to_thread(_vision_part, img_bytes, mime, res_max_side, res_quality),
         ]
         # Geometry alone decides whether the result needs magnified detail (already computed above so task header matches!).
         for z_lbl, z_raw, z_mime in zoom_crops:
             content.append({"type": "text", "text": z_lbl})
-            content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1280, 90))
+            content.append(await asyncio.to_thread(_vision_part, z_raw, z_mime, 1024, 86))
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             slot = ref_slots[i] if (ref_slots and i < len(ref_slots)) else i + 1
             content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl[:1100]}"})
-            content.append(await asyncio.to_thread(_vision_part, raw_r, mime_r, 1024, 86))
+            content.append(await asyncio.to_thread(_vision_part, raw_r, mime_r, 896, 84))
         qa_models = build_vision_fallback_chain(
             vision_model,
             allow_nsfw=allow_nsfw,
@@ -2108,8 +2421,14 @@ class ArtPipeline:
             except Exception as e_qa:
                 last_qa_err = e_qa
                 log.warning("Visual QA candidate %s failed: %s", qa_mdl, e_qa)
+        _missing_alpha_msg = (
+            "У стикера отсутствует прозрачный фон (неоднородный непрозрачный задник). "
+            "|| FIX: Isolate the character on a fully transparent alpha background with no solid backdrop or scenery."
+        )
         if res is None:
             log.warning("Visual QA skipped: %s", last_qa_err)
+            if sticker_missing_alpha:
+                return False, _missing_alpha_msg
             return True, "qa_skipped"
         try:
             txt = str(res.get("content") or "")
@@ -2118,6 +2437,8 @@ class ArtPipeline:
                 # Never silently default a missing `ok` field in malformed JSON to True (treat as qa_skipped!)
                 if "ok" not in j or j.get("ok") is None:
                     log.warning("Visual QA JSON missing explicit 'ok' field -> qa_skipped")
+                    if sticker_missing_alpha:
+                        return False, _missing_alpha_msg
                     return True, "qa_skipped"
                 raw_ok = j.get("ok")
                 if isinstance(raw_ok, bool):
@@ -2129,8 +2450,12 @@ class ArtPipeline:
                     elif low_ok in ("false", "0", "no", "нет"):
                         ok = False
                     else:
+                        if sticker_missing_alpha:
+                            return False, _missing_alpha_msg
                         return True, "qa_skipped"
                 else:
+                    if sticker_missing_alpha:
+                        return False, _missing_alpha_msg
                     return True, "qa_skipped"
                 transcript = j.get("transcribed_text")
                 anat_obs = j.get("anatomy_observations")
@@ -2173,10 +2498,13 @@ class ArtPipeline:
                 if complete and readback is not None:
                     readback[:] = transcript
                 missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
-                unv_res = [str(x).strip() for x in (j.get("unverified_resemblance") or []) if str(x).strip()]
-                for up in unv_p:
-                    if up not in unv_res:
-                        unv_res.append(up)
+                if not exp_p and not refs and not unv_p:
+                    unv_res = []
+                else:
+                    unv_res = [str(x).strip() for x in (j.get("unverified_resemblance") or []) if str(x).strip()]
+                    for up in unv_p:
+                        if up not in unv_res:
+                            unv_res.append(up)
                 if neighbor_changed and not problems:
                     problems.append("При правке изменился соседний персонаж или объект.")
                 if missing_p:
@@ -2191,12 +2519,21 @@ class ArtPipeline:
                 fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
                 if missing_p and "missing" not in fix.lower():
                     fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
+                if sticker_missing_alpha:
+                    ok = False
+                    sev = "critical"
+                    if not any("прозрач" in p.lower() or "transparen" in p.lower() or "альфа" in p.lower() for p in problems):
+                        problems.append("У стикера отсутствует прозрачный фон (неоднородный непрозрачный задник).")
+                    if "transparent" not in fix.lower():
+                        fix = (fix + "; " if fix else "") + "Isolate the character on a fully transparent alpha background with no solid backdrop or scenery."
                 if j.get("severity") == "critical" and not problems:
                     problems.append("Проверка отметила критическое расхождение.")
                 if ok and not complete:
                     # A partial response cannot confirm a pass. Keep explicit negative evidence.
-                    if problems or unv_note:
+                    if problems:
                         return False, "; ".join(filter(None, [*problems, unv_note]))[:900]
+                    if sticker_missing_alpha:
+                        return False, _missing_alpha_msg
                     return True, "qa_skipped"
                 if ok and not problems and not unv_note:
                     return True, ""
@@ -2211,6 +2548,8 @@ class ArtPipeline:
                 return False, (f"{findings} || FIX: {fix}" if findings and fix else (findings or fix))[:1400]
         except Exception as e:
             log.warning("Visual QA skipped: %s", e)
+        if sticker_missing_alpha:
+            return False, _missing_alpha_msg
         return True, "qa_skipped"
 
     async def cancel_job(self, chat_id, job_id, *, actor_id, is_owner=False):
@@ -2738,7 +3077,7 @@ class ArtPipeline:
                     gen_ref_labels.append(f"Image #{slot_n}: {dir_s}")
 
             gaps = _reference_gaps(slot_n, slots, edit_mode)
-            gaps_en = _reference_gaps_en(slot_n, slots)
+            gaps_en = _reference_gaps_en(slot_n, slots, reindexed=True)
             if gaps:
                 pre_ref_context.insert(0, gaps)
                 ref_sources.append(gaps)
@@ -2895,12 +3234,20 @@ class ArtPipeline:
             # Build clean English-first generator prompt with unambiguous ACTUAL attachment indices (Image #1..K)
             # even when a middle requested slot failed to download!
             gen_ref_indexed: list[str] = []
+            slot_to_phys: dict[int, int] = {}
             for phys_i, (orig_slot, raw_lbl) in enumerate(zip(slots, gen_ref_labels), 1):
+                slot_to_phys[orig_slot] = phys_i
                 if orig_slot != phys_i:
                     lbl_fixed = re.sub(r"^(?:Reference image|Image)\s*#\d+", f"Image #{phys_i} (requested slot #{orig_slot})", raw_lbl)
                 else:
                     lbl_fixed = raw_lbl
                 gen_ref_indexed.append(lbl_fixed)
+            in_place_ref_labels = list(gen_ref_indexed)
+            if gaps or any(orig != phys for orig, phys in slot_to_phys.items()):
+                prompt = _remap_prompt_ref_slots(prompt, slot_to_phys)
+                in_place_scene_prompt = _remap_prompt_ref_slots(scene_prompt, slot_to_phys)
+            else:
+                in_place_scene_prompt = scene_prompt
             if gaps_en:
                 gen_ref_indexed.append(gaps_en)
             if gen_ref_indexed:
@@ -2914,9 +3261,10 @@ class ArtPipeline:
                     if (ref_notes_clean and not use_prompt_master)
                     else ""
                 )
+                _crop_phys = [slot_to_phys.get(s, s) for s in cropped_slots]
                 _crop_note = (
-                    f"\nNote: Reference slot(s) {', '.join(f'#{s}' for s in cropped_slots)} were isolated cleanly from group photos."
-                    if cropped_slots else ""
+                    f"\nNote: Image(s) {', '.join(f'#{p}' for p in _crop_phys)} were isolated cleanly from group photos."
+                    if _crop_phys else ""
                 )
                 prompt = f"{prompt}\n\n{_map_hdr}\n" + "\n".join(gen_ref_indexed) + _extra_dir + _crop_note
 
@@ -2933,16 +3281,21 @@ class ArtPipeline:
                 _pre_clars = list(job.pending_clarifications)
                 prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars)
                 scene_prompt = f"{scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
+                in_place_scene_prompt = f"{in_place_scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
                 job.applied_clarifications_count = len(_pre_clars)
             job.stage_generation_started = True
             flight.record("art.plan", dict(plan=plan, refs=ref_entries, labels=ref_labels, gen_labels=gen_ref_indexed, prompt=prompt,
                           aspect_ratio=eff_aspect_ratio, creative_source=creative_meta, hashes=[flight.digest(r[0]) for r in ref_images]), job=job.job_id)
             gen_meta: dict[str, Any] = {}
+            eff_complexity = _resolve_generation_complexity(
+                edit_mode=bool(edit_mode), as_sticker=bool(as_sticker),
+                ref_images=ref_images, raw_request=job.full_order, prompt=prompt, cast=plan.get("cast"),
+            )
             img_bytes, mime = await _call_generate_image(
                 self.llm, prompt, ref_images=ref_images, model=img_model,
                 allow_nsfw=allow_nsfw, aspect_ratio=eff_aspect_ratio,
                 edit_mode=bool(edit_mode), transparent_bg=bool(as_sticker),
-                complexity=("medium" if edit_mode else ""), meta_out=gen_meta,
+                complexity=eff_complexity, meta_out=gen_meta,
             )
             if gen_meta.get("actual_model"):
                 img_model = str(gen_meta["actual_model"])
@@ -2957,7 +3310,7 @@ class ArtPipeline:
             # 4b. Helper to execute any LATE clarifications that arrived AFTER `generate_image()` started (#2112)
             # so mid-render (and mid-QA) edits are genuinely applied before delivery and preserved across QA repair!
             async def _drain_late_clarifications() -> None:
-                nonlocal img_bytes, mime, prompt, scene_prompt, plan_checklist
+                nonlocal img_bytes, mime, prompt, scene_prompt, in_place_scene_prompt, plan_checklist
                 if len(job.pending_clarifications) <= job.applied_clarifications_count:
                     return
                 _late_clars = list(job.pending_clarifications[job.applied_clarifications_count:])
@@ -2967,6 +3320,7 @@ class ArtPipeline:
                 job.raw_request = f"{job.raw_request}\nПозднее уточнение: {_late_text}"
                 prompt = f"{prompt}\n\nLATE USER CLARIFICATIONS (must be present): {_late_text}"
                 scene_prompt = f"{scene_prompt}\nLate clarification applied: {_late_text}"
+                in_place_scene_prompt = f"{in_place_scene_prompt}\nLate clarification applied: {_late_text}"
                 plan_checklist = list(plan_checklist) + [f"Учтено позднее уточнение: {c_i[:160]}" for c_i in _late_clars[:3]]
                 _late_edit_prompt = (
                     "EDIT MODE — Reference image #1 is the freshly rendered base image. Preserve its characters, composition, "
@@ -2978,7 +3332,7 @@ class ArtPipeline:
                     img_bytes, mime = await _call_generate_image(
                         self.llm, _late_edit_prompt, ref_images=_late_refs, model=img_model,
                         allow_nsfw=allow_nsfw, aspect_ratio="auto", edit_mode=True,
-                        transparent_bg=bool(as_sticker),
+                        transparent_bg=bool(as_sticker), complexity="medium",
                     )
                     job.late_edit_applied = True
                     job.qa_status = "skipped"
@@ -3001,6 +3355,7 @@ class ArtPipeline:
                     "edit_mode": bool(edit_mode),
                     "expected_people": expected_people_all, "unverified_people": unresolved_people,
                     "order_context": order_ctx, "intent": str(plan.get("intent") or ""),
+                    "is_sticker": bool(as_sticker),
                 }
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
                 flight.record("art.qa", dict(hint=hint), job=job.job_id, ok=None if hint == "qa_skipped" else ok)
@@ -3026,7 +3381,7 @@ class ArtPipeline:
                 else:
                     job.qa_status = "failed"
                     job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
-                if hint and hint != "qa_skipped":
+                if not ok and hint and hint != "qa_skipped":
                     from .art_review import ask_slavik_about_art
 
                     ref_thumbs: list[tuple[str, dict[str, Any]]] = []
@@ -3060,10 +3415,9 @@ class ArtPipeline:
                         original_readback = list(_qa_kw["readback"])
                         job.status = "qa_repair"
                         _chirality_trap = bool(
-                            edit_mode
-                            and re.search(
-                                r"хиральн|зеркальн|правая\s+кисть\s+на\s+левой|левая\s+кисть\s+на\s+правой|вывернут\w*\s+кист|chirality|mirrored\s+hand|reversed\s+thumb",
-                                str(hint or ""),
+                            re.search(
+                                r"хиральн|зеркальн|правая\s+кисть\s+на\s+левой|левая\s+кисть\s+на\s+правой|вывернут\w*\s+кист|две\s+правы[хе]\s+рук|две\s+левы[хе]\s+рук|chirality|mirrored\s+hand|reversed\s+thumb|two\s+right\s+hands|two\s+left\s+hands",
+                                f"{hint or ''}\n{getattr(call, 'fix', '') or ''}",
                                 re.I,
                             )
                         )
@@ -3077,7 +3431,7 @@ class ArtPipeline:
                             if use_in_place:
                                 repair_refs = [(original[0], original[1])] + list(ref_images[:5])
                                 repair_prm = _build_qa_repair_prompt(
-                                    scene_prompt, call.fix, edit_mode=True, in_place=True, ref_labels=gen_ref_labels
+                                    in_place_scene_prompt, call.fix, edit_mode=True, in_place=True, ref_labels=in_place_ref_labels
                                 )
                                 img_bytes, mime = await _call_generate_image(
                                     self.llm, repair_prm, ref_images=repair_refs, model=img_model,
@@ -3090,13 +3444,38 @@ class ArtPipeline:
                                     self.llm, repair_prm, ref_images=ref_images, model=img_model,
                                     allow_nsfw=allow_nsfw, aspect_ratio=eff_aspect_ratio,
                                     edit_mode=bool(edit_mode), transparent_bg=bool(as_sticker),
+                                    complexity=_resolve_generation_complexity(
+                                        edit_mode=bool(edit_mode), as_sticker=bool(as_sticker),
+                                        ref_images=ref_images, raw_request=job.full_order,
+                                        prompt=repair_prm, cast=plan.get("cast"),
+                                    ),
                                 )
                         except Exception as re_err:
                             log.warning("Redraw asked by Slavik failed, the first picture stays: %s", re_err)
                             job.qa_verdict = f"НАЙДЕНО, переделать не получилось: {hint[:300]}"
                             call = await _slavik_decides(f"{hint} (переделать не получилось, картинка прежняя)", redone=True)
                         else:
-                            ok2, hint2 = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                            if use_in_place:
+                                remapped_labels = [
+                                    "Reference image #1 (current draft render to repair in-place — keep unaffected characters, composition, framing, lighting, and style intact)"
+                                ]
+                                for idx_r, lbl in enumerate(ref_labels[:5], 2):
+                                    short_l = re.sub(r"^Reference image #\d+\s*", "", str(lbl)).strip()
+                                    remapped_labels.append(
+                                        f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
+                                    )
+                                qa2_kw = dict(_qa_kw)
+                                qa2_kw["edit_mode"] = True
+                                qa2_kw["ref_images"] = repair_refs
+                                qa2_kw["ref_labels"] = remapped_labels
+                                qa2_kw["ref_slots"] = list(range(1, len(repair_refs) + 1))
+                                ok2, hint2 = await self.visual_qa_check(
+                                    img_bytes, mime, repair_prm, vis_model, allow_nsfw, **qa2_kw
+                                )
+                            else:
+                                ok2, hint2 = await self.visual_qa_check(
+                                    img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw
+                                )
                             await art_evidence.variant(job, img_bytes, "repair", hint=hint2,
                                 repair_mode=("in_place" if use_in_place else "redraw"),
                                 verified=None if hint2 == "qa_skipped" else ok2)
@@ -3768,15 +4147,21 @@ class ArtPipeline:
                     break
                 number += 1
                 try:
-                    m = await client.get_messages(job.chat_id, ids=int(mid))
-                    if m and m.media:
-                        raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
-                        sn = _sniff_image_mime(raw_m or b"") or _m_mime
-                        if raw_m and sn:
-                            ref_images.append((raw_m, sn))
-                            slots.append(number)
-                            ref_labels.append(f"Reference image #{number} is a style/character reference from this chat — match its art style!")
-                            sheet_ref_entries.append({"kind": "chat_msg", "msg_id": int(mid)})
+                    raw_m = None
+                    sn = None
+                    cached_orig = await asyncio.to_thread(self.load_art_original_sync, job.chat_id, int(mid))
+                    if cached_orig:
+                        raw_m, sn = cached_orig
+                    else:
+                        m = await client.get_messages(job.chat_id, ids=int(mid))
+                        if m and m.media:
+                            raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
+                            sn = _sniff_image_mime(raw_m or b"") or _m_mime
+                    if raw_m and sn and sn.startswith("image/"):
+                        ref_images.append((raw_m, sn))
+                        slots.append(number)
+                        ref_labels.append(f"Reference image #{number} is a style/character reference from this chat — match its art style!")
+                        sheet_ref_entries.append({"kind": "chat_msg", "msg_id": int(mid)})
                 except Exception:
                     pass
 
@@ -3831,6 +4216,7 @@ class ArtPipeline:
                 + "- Completely solid pure #FFFFFF white background everywhere.\n"
                 + "- WIDE pure white empty margins between every sticker so none touch or overlap.\n"
                 + "- NO dividing grid lines, NO boxes, NO borders, NO panel numbers, NO background scenery, NO floor shadows.\n"
+                + "- Solid filled shapes only; avoid hollow enclosed background outlines, shock bubbles, or spiky frames around characters.\n"
                 + "- 100% IDENTICAL character design, colors, line-weight, and art style across all stickers, changing ONLY expression/pose:\n"
                 + panel_lines
             )
@@ -3844,28 +4230,70 @@ class ArtPipeline:
                 self.llm, sheet_prompt, ref_images=ref_images, model=img_model,
                 allow_nsfw=allow_nsfw, aspect_ratio=sheet_ar,
             )
+            qa_verdict_sh = "off"
             if (await self.db.get_setting("visual_qa_enabled", "1")) == "1":
+                ok_sh, hint_sh = True, ""
+                vis_m_sh = ""
+                _sh_req = f"Сет стикеров {cols}x{rows} ({total} шт.): {raw_request}"
+                _sh_checks = [
+                    f"Ровно {total} отдельных стикеров в аккуратной сетке {cols}x{rows} без пересечений и линий",
+                    "Чистый белый фон вокруг каждого стикера",
+                    "Единый узнаваемый персонаж и стиль во всех стикерах без сломанных рук/лиц",
+                ]
                 try:
                     vis_m_sh = await resolve_art_director_model(self.db, chat, self.settings, include_chat_override=False)
                     ok_sh, hint_sh = await self.visual_qa_check(
                         sheet_bytes, mime, sheet_prompt, vis_m_sh, allow_nsfw,
-                        raw_request=f"Сет стикеров {cols}x{rows} ({total} шт.): {raw_request}",
-                        checklist=[
-                            f"Ровно {total} отдельных стикеров в аккуратной сетке {cols}x{rows} без пересечений и линий",
-                            "Чистый белый фон вокруг каждого стикера",
-                            "Единый узнаваемый персонаж и стиль во всех стикерах без сломанных рук/лиц",
-                        ],
+                        raw_request=_sh_req, checklist=_sh_checks,
                         ref_images=ref_images, ref_labels=ref_labels, ref_slots=slots,
                     )
-                    if not ok_sh and hint_sh and hint_sh != "qa_skipped":
+                    if ok_sh and hint_sh == "qa_skipped":
+                        qa_verdict_sh = "пропущена (ошибка проверки)"
+                    elif ok_sh and hint_sh:
+                        qa_verdict_sh = f"OK (замечания: {hint_sh[:220]})"
+                    elif ok_sh:
+                        qa_verdict_sh = "OK"
+                    else:
+                        qa_verdict_sh = f"НАЙДЕНО: {hint_sh[:300]}"
+                except Exception as sh_qa_e:
+                    log.warning("Sticker sheet QA failed: %s", sh_qa_e)
+                    qa_verdict_sh = "пропущена (ошибка проверки)"
+                if not ok_sh and hint_sh and hint_sh != "qa_skipped":
+                    try:
                         sheet_bytes, mime = await _call_generate_image(
                             self.llm,
-                            _build_qa_repair_prompt(sheet_prompt, hint_sh, edit_mode=False),
+                            _build_qa_repair_prompt(
+                                sheet_prompt,
+                                f"{hint_sh}; pure solid #FFFFFF white background everywhere, NEVER gray backdrop",
+                                edit_mode=False,
+                            ),
                             ref_images=ref_images, model=img_model,
                             allow_nsfw=allow_nsfw, aspect_ratio=sheet_ar,
                         )
-                except Exception as sh_qa_e:
-                    log.debug("Sticker sheet QA skipped: %s", sh_qa_e)
+                    except Exception as sh_rep_e:
+                        log.warning("Sticker sheet repair regeneration failed: %s", sh_rep_e)
+                        qa_verdict_sh = f"НАЙДЕНО, переделать не получилось: {hint_sh[:220]}"
+                    else:
+                        try:
+                            ok_sh2, hint_sh2 = await self.visual_qa_check(
+                                sheet_bytes, mime, sheet_prompt, vis_m_sh, allow_nsfw,
+                                raw_request=_sh_req, checklist=_sh_checks,
+                                ref_images=ref_images, ref_labels=ref_labels, ref_slots=slots,
+                            )
+                            if ok_sh2 and hint_sh2 != "qa_skipped":
+                                qa_verdict_sh = (
+                                    f"ПЕРЕДЕЛАНО, замечания: {hint_sh2[:240]}"
+                                    if hint_sh2
+                                    else f"ПЕРЕДЕЛАНО, теперь OK. Было: {hint_sh[:240]}"
+                                )
+                            elif hint_sh2 == "qa_skipped":
+                                qa_verdict_sh = f"ПЕРЕДЕЛАНО, повторная проверка пропущена. Было: {hint_sh[:200]}"
+                            else:
+                                qa_verdict_sh = f"ПЕРЕДЕЛАНО, осталось: {hint_sh2[:300]}"
+                        except Exception as sh_qa2_e:
+                            log.warning("Sticker sheet 2nd QA failed: %s", sh_qa2_e)
+                            qa_verdict_sh = f"ПЕРЕДЕЛАНО, повторная проверка пропущена. Было: {hint_sh[:200]}"
+            job.qa_verdict = qa_verdict_sh
 
             sliced_webps = await asyncio.to_thread(slice_sticker_sheet, sheet_bytes, cols=cols, rows=rows)
             pack_items = [
@@ -3941,6 +4369,11 @@ class ArtPipeline:
                     f"🎨 Готово! Нарисовал и нарезал сет из <b>{len(sliced_webps)} стикеров</b> в едином стиле "
                     f"и реально залил <b>{pack_added} шт.</b> в <b>{_html.escape(pack_title)}</b>{link_part}"
                 )
+            elif allow_nsfw:
+                summary_msg = (
+                    f"🎨 Нарисовал и нарезал <b>{len(sliced_webps)} стикеров</b> и кинул файлами выше "
+                    f"(в общий публичный пак из 18+ чата не заливаю)."
+                )
             else:
                 reason_tail = f" ({_html.escape(pack_err[:120])})" if pack_err else ""
                 summary_msg = (
@@ -3988,7 +4421,7 @@ class ArtPipeline:
                             scene_prompt=f"Пак «{pack_title}» ({len(sliced_webps)} шт.): {raw_request}",
                             refs=sheet_ref_entries,
                             participants=participant_names,
-                            qa_verdict="OK",
+                            qa_verdict=qa_verdict_sh,
                         )
                         from .memory_engine.visual_memory import record_sent_media
                         await record_sent_media(
@@ -4110,7 +4543,7 @@ class ArtPipeline:
         ref_labels: list[str] = []
         gen_ref_labels: list[str] = []
         ref_ctx: list[str] = []
-        ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:500]
+        ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
 
         slots: list[int] = []
         sn = 0
@@ -4205,11 +4638,9 @@ class ArtPipeline:
                 gen_ref_labels.append(f"Image #{sn}: {ds}")
                 ref_ctx.append(f"файл {p.name}")
         gaps = _reference_gaps(sn, slots, edit_mode)
-        gaps_en = _reference_gaps_en(sn, slots)
+        gaps_en = _reference_gaps_en(sn, slots, reindexed=True)
         if gaps:
             ref_ctx.insert(0, gaps)
-            if gaps_en:
-                gen_ref_labels.append(gaps_en)
             if report is not None:
                 report["missing_refs"] = gaps
         if use_prompt_master:
@@ -4221,6 +4652,7 @@ class ArtPipeline:
         else:
             style_prefix = await self.db.get_setting("art_style_prefix", "")
             plan = {"prompt": f"{style_prefix} {raw_request}".strip(), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
+        cropped_slots_sync: list[int] = []
         if not edit_mode and plan.get("crops"):
             for i, (raw_c, _) in enumerate(ref_images):
                 box = _extract_isolation_crop(plan.get("crops"), slots[i])
@@ -4231,21 +4663,48 @@ class ArtPipeline:
                             ref_images[i] = reg
                             ref_labels[i] += " (isolated target subject from group reference)"
                             gen_ref_labels[i] += " (isolated target subject from group reference)"
+                            cropped_slots_sync.append(slots[i])
                     except Exception:
                         pass
         prompt = str(plan.get("prompt") or raw_request).strip()
         scene_prompt = prompt
-        if gen_ref_labels:
-            _hdr_s = "REFERENCE INDEX (EDIT MODE — Image #1 is base):" if edit_mode else "REFERENCE INDEX:"
+        gen_ref_indexed: list[str] = []
+        slot_to_phys_sync: dict[int, int] = {}
+        for phys_i, (orig_slot, raw_lbl) in enumerate(zip(slots, gen_ref_labels), 1):
+            slot_to_phys_sync[orig_slot] = phys_i
+            if orig_slot != phys_i:
+                lbl_fixed = re.sub(r"^(?:Reference image|Image)\s*#\d+", f"Image #{phys_i} (requested slot #{orig_slot})", raw_lbl)
+            else:
+                lbl_fixed = raw_lbl
+            gen_ref_indexed.append(lbl_fixed)
+        if gaps or any(orig != phys for orig, phys in slot_to_phys_sync.items()):
+            prompt = _remap_prompt_ref_slots(prompt, slot_to_phys_sync)
+        if gaps_en:
+            gen_ref_indexed.append(gaps_en)
+        if gen_ref_indexed:
+            _hdr_s = (
+                "REFERENCE INDEX (EDIT MODE — Image #1 is the base image to edit cleanly):"
+                if edit_mode
+                else "REFERENCE INDEX (NEW SCENE — attached images are numbered sequentially Image #1..N as listed below):"
+            )
             _dir_s = f"\nAdditional ref directives: {ref_notes_clean}" if (ref_notes_clean and not use_prompt_master) else ""
-            prompt = f"{prompt}\n\n{_hdr_s}\n" + "\n".join(gen_ref_labels) + _dir_s
+            _crop_phys_s = [slot_to_phys_sync.get(s, s) for s in cropped_slots_sync]
+            _crop_s = (
+                f"\nNote: Image(s) {', '.join(f'#{p}' for p in _crop_phys_s)} were isolated cleanly from group photos."
+                if _crop_phys_s else ""
+            )
+            prompt = f"{prompt}\n\n{_hdr_s}\n" + "\n".join(gen_ref_indexed) + _dir_s + _crop_s
         img_model = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
         eff_ar = str(aspect_ratio or plan.get("aspect_ratio") or ("auto" if edit_mode else "1:1")).strip()
         gen_meta_sync: dict[str, Any] = {}
+        eff_complexity_sync = _resolve_generation_complexity(
+            edit_mode=bool(edit_mode), as_sticker=False,
+            ref_images=ref_images, raw_request=raw_request, prompt=prompt, cast=plan.get("cast"),
+        )
         img_bytes, mime = await _call_generate_image(
             self.llm, prompt, ref_images=ref_images, model=img_model,
             allow_nsfw=allow_nsfw, aspect_ratio=eff_ar, edit_mode=bool(edit_mode),
-            complexity=("medium" if edit_mode else ""), meta_out=gen_meta_sync,
+            complexity=eff_complexity_sync, meta_out=gen_meta_sync,
         )
         if report is not None and gen_meta_sync:
             report["generation_meta"] = dict(gen_meta_sync)

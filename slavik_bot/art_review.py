@@ -72,7 +72,7 @@ async def ask_slavik_about_art(
     can_say: bool = True,
     redone: bool = False,
     thread_id: int = 0,
-    timeout: float = 45.0,
+    timeout: float = 95.0,
 ) -> ArtCall:
     """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Failure is distinct from an explicit send decision."""
     from .art_pipeline import _extract_json_obj
@@ -91,7 +91,6 @@ async def ask_slavik_about_art(
             settings=settings,
             llm=llm,
         ) or [model]
-        model = review_chain[0]
         chat_id = int(chat.get("chat_id") or 0)
         tail = await _chat_tail(db, chat_id, thread_id)
         prob, _, fix_hint = (p.strip() for p in str(remark or "").partition("|| FIX:"))
@@ -123,7 +122,7 @@ async def ask_slavik_about_art(
                 "\n• redo: переделать, если промах реально портит картинку (около минуты, только один раз). "
                 "Укажи mode: \"in_place\" (поправить локально текущую картинку — руку/лицо/текст/деталь, сохранив удачную сцену) "
                 "или \"redraw\" (перерисовать с нуля с референсов, если композиция, герой или смысл совсем мимо). "
-                "В fix коротко уточни, что исправить."
+                "В fix коротко уточни по-английски, что исправить (без грубых и триггерных слов)."
                 if can_redo else ""
             )
         )
@@ -146,14 +145,29 @@ async def ask_slavik_about_art(
         if image_part:
             content.append({"type": "text", "text": "Текущий результат:"})
             content.append(image_part)
-        res = await asyncio.wait_for(
-            llm.chat_complete(
-                [{"role": "system", "content": str(persona.get("system_prompt") or "")}, {"role": "user", "content": content}],
-                model=model, temperature=0.35, reasoning_effort="low",
-                max_tokens=1100, session_key=f"art_call_{chat_id}",
-            ),
-            timeout=timeout,
-        )
+        res: Any = None
+        got_response = False
+        last_exc: Optional[Exception] = None
+        for idx, cand_model in enumerate(review_chain):
+            try:
+                res = await asyncio.wait_for(
+                    llm.chat_complete(
+                        [{"role": "system", "content": str(persona.get("system_prompt") or "")}, {"role": "user", "content": content}],
+                        model=cand_model, temperature=0.35, reasoning_effort="low",
+                        max_tokens=1100, session_key=f"art_call_{chat_id}",
+                        allow_fallback=(idx == len(review_chain) - 1),
+                    ),
+                    timeout=timeout,
+                )
+                got_response = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                if idx < len(review_chain) - 1:
+                    log.warning("Art review model %s failed (%s), trying next fallback", cand_model, exc)
+        if not got_response:
+            assert last_exc is not None
+            raise last_exc
         data = _extract_json_obj(str(res.get("content") or ""))
         action = str(data.get("do") or "").strip().lower() if isinstance(data, dict) else ""
         if action not in ("send", "redo"):
@@ -162,8 +176,26 @@ async def ask_slavik_about_art(
             raw_mode = str(data.get("mode") or "").strip().lower()
             rmode = "in_place" if raw_mode in ("in_place", "inplace", "edit", "local", "patch") else "redraw"
             slavik_fix = re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:500]
-            # Preserve English Visual QA repair_hint alongside Slavik's concrete direction (never silently overwrite!)
-            if fix_hint and slavik_fix and slavik_fix.lower() not in fix_hint.lower():
+            # Preserve English Visual QA repair_hint alongside Slavik's concrete direction (never silently overwrite!),
+            # except in allow_nsfw=1 when fix_hint is present and slavik_fix itself risks Gate-1 safety triggers
+            # (non-ASCII slang/body/contact fixes, or explicit Gate-1 phrases; keeps safe comic-text & clean English fixes intact).
+            _gate1_risk = bool(
+                re.search(
+                    r"\b(?:chok\w*|strangl\w*|forc(?:e|ing)|between\s+(?:her|his|their)\s+thighs|without\s+pressure"
+                    r"|bdsm|naked|nude|erotic|sensual|seduc\w*)\b"
+                    r"|(?<![а-яё])(?:б[её]др\w*|ляжк\w*|души\w*|принужд\w*|заставля\w*|гол(?:ая|ой|ым|ых|ую)|раздет\w*|эроти\w*|интим\w*|буха\w*)(?![а-яё])",
+                    slavik_fix,
+                    re.I,
+                )
+            )
+            _safe_comic_ru = bool(
+                re.search(r"облак|пузыр|реплик|текст|надпис|перевод|шрифт|букв", slavik_fix, re.I)
+            )
+            if chat.get("allow_nsfw", 0) and fix_hint and (
+                _gate1_risk or (not slavik_fix.isascii() and not _safe_comic_ru)
+            ):
+                merged_fix = fix_hint
+            elif fix_hint and slavik_fix and slavik_fix.lower() not in fix_hint.lower():
                 merged_fix = f"{fix_hint} | Additional direction: {slavik_fix}"
             else:
                 merged_fix = fix_hint or slavik_fix or prob
