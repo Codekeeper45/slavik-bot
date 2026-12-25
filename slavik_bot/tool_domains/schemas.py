@@ -53,7 +53,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "generate_art",
             "description": (
                 "КОГДА: арт/мем/стикер (as_sticker→WebP), ≤6/ход. "
-                "Рефы: для фандомов/знаменитостей бери оригиналы из web_image_search + find_chat_references. Правка: edit_mode. Идея: composition."
+                "Рефы: фандомы/звёзды→web_image_search+find_chat_references; правка: edit_mode."
             ),
             "parameters": {
                 "type": "object",
@@ -61,7 +61,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prompt": {"type": "string"},
                     "exact_caption": {"type":"string", "maxLength":180, "description":"Надпись полосой, если человек просил."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
-                    "composition": {"type": "string", "enum": ["solo", "creative", "muse", "glm"]},
+                    "composition": {
+                        "type": "string",
+                        "enum": ["solo", "creative", "muse", "glm"],
+                        "description": "solo=точный/правка; creative=Helium ракурс/сцена; muse=атмосфера/манга; glm=мем/панч.",
+                    },
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
                     "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},

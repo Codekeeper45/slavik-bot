@@ -314,3 +314,37 @@ async def test_passive_chat_observer_flood_skip_verifier_and_persistence(tmp_pat
         assert "Godot 4.5" in str(summ.get("daily_pulse") or "")
     finally:
         await db.close()
+
+
+def test_v3591_completeness_principle_and_advisor_schema():
+    from pathlib import Path
+    from slavik_bot.persona import build_dynamic_context_block
+    from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
+
+    dyn = build_dynamic_context_block(
+        chat={"chat_id": -1001916888751, "title": "Шарис Тим", "chat_type": "supergroup"},
+        owner_id=1001,
+        owner_username="embro",
+        sender_id=2002,
+        sender_name="Фам Суль",
+        sender_username="famsul",
+        summary_row={},
+        matched_lore=[],
+        forum_topics=[{"topic_id": 1, "title": "General"}, {"topic_id": 42, "title": "Мемы"}],
+    )
+    assert "Принцип полноты" in dyn
+    assert "ориентиры" in dyn
+    assert "topic_ids=['all']" in dyn
+
+    gen_art = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "generate_art")
+    comp_prop = gen_art["function"]["parameters"]["properties"]["composition"]
+    assert comp_prop["enum"] == ["solo", "creative", "muse", "glm"]
+    desc = str(comp_prop.get("description") or "")
+    for token in ("solo", "creative", "muse", "glm"):
+        assert token in desc
+
+    root = Path(__file__).resolve().parent.parent
+    art_skill = (root / "skills" / "art_and_references.md").read_text(encoding="utf-8")
+    assert "Gemini 4 Helium" in art_skill and "GLM 5.3 Flash" in art_skill and 'composition="muse"' in art_skill
+    research_skill = (root / "skills" / "deep_research_and_context.md").read_text(encoding="utf-8")
+    assert "Главный принцип полноты" in research_skill and 'topic_ids=["all"]' in research_skill
