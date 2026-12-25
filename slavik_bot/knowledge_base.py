@@ -615,13 +615,16 @@ async def search_lore_hybrid(
     neural_ids: list[int] = []
     _llm_ref = getattr(vec_mem, "llm", None) if vec_mem is not None else None
     _go_cooled = bool(hasattr(_llm_ref, "is_opencode_go_cooled") and _llm_ref.is_opencode_go_cooled())
+    _emb_avail = (
+        bool(_llm_ref.has_embeddings_available())
+        if (_llm_ref is not None and hasattr(_llm_ref, "has_embeddings_available"))
+        else (not _go_cooled and bool(getattr(getattr(_llm_ref, "settings", None), "opencode_go_api_key", "")))
+    )
     if (
         use_remote_embed
-        and not _go_cooled
+        and _emb_avail
         and (len(lex_ids) + len(fts_ids)) < 3
         and vec_mem is not None
-        and getattr(_llm_ref, "settings", None) is not None
-        and getattr(_llm_ref.settings, "opencode_go_api_key", "")
         and getattr(db, "ro_conn", None) is not None
     ):
         try:

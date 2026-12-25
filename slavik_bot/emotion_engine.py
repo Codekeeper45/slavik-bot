@@ -11,7 +11,7 @@ from .personality_facets import EMOTIONS, FACETS, PAIRS, SLAVIK_FACETS, validate
 log = logging.getLogger("slavik.affect")
 CARDS = EMOTIONS | FACETS
 LONG = {"crush", "rival"}
-DEADLINE = 2.60
+DEADLINE = 4.20
 ENTER_THR = 0.42
 EXIT_THR = 0.24
 

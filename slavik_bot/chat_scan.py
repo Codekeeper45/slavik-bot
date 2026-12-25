@@ -724,14 +724,15 @@ async def scan_matrix(
 
     fb_chain = list(fallback_models or DEFAULT_SCAN_FALLBACK_MODELS)
 
-    # Pre-seed disabled decision providers if already cooled globally
-    if hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled():
+    # Pre-seed disabled decision providers if already cooled globally (unless custom SystemOne jev-1.14 is ready)
+    _custom_so_ok = bool(hasattr(llm, "has_custom_systemone") and llm.has_custom_systemone())
+    if hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled() and not _custom_so_ok:
         circuit.disabled_decision.add("systemone_all")
     if time.monotonic() < float(getattr(llm, "_decisions_402_until", 0.0) or 0.0):
         circuit.disabled_decision.add("scaledown")
     if not getattr(getattr(llm, "settings", None), "openrouter_api_key", ""):
         circuit.disabled_decision.add("scaledown")
-    if not getattr(getattr(llm, "settings", None), "opencode_go_api_key", ""):
+    if not getattr(getattr(llm, "settings", None), "opencode_go_api_key", "") and not _custom_so_ok:
         circuit.disabled_decision.add("systemone_all")
 
     sem_dec = asyncio.Semaphore(DECISION_SEMAPHORE)

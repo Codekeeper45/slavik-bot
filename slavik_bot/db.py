@@ -2677,14 +2677,20 @@ class Database:
         *,
         approved_only: bool = True,
         chat_id: Optional[int] = None,
+        include_public_groups: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if approved_only:
             clauses.append("approved = 1")
         if chat_id is not None:
-            clauses.append("chat_scope IN (0, ?)")
-            params.append(int(chat_id))
+            if include_public_groups:
+                # Include account-global (0), current chat, and public group GIFs (<0); NEVER leak private DMs (>0)!
+                clauses.append("(chat_scope IN (0, ?) OR chat_scope < 0)")
+                params.append(int(chat_id))
+            else:
+                clauses.append("chat_scope IN (0, ?)")
+                params.append(int(chat_id))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         cur = await self.ro_conn.execute(
             f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
@@ -2747,8 +2753,13 @@ class Database:
         chat_id: Optional[int] = None,
         limit: int = 12,
         recent_doc_ids: Optional[set[int]] = None,
+        include_public_groups: bool = False,
     ) -> list[dict[str, Any]]:
-        all_rows = await self.list_saved_gifs(approved_only=True, chat_id=chat_id)
+        all_rows = await self.list_saved_gifs(
+            approved_only=True,
+            chat_id=chat_id,
+            include_public_groups=include_public_groups,
+        )
         if not all_rows:
             return []
         q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower().replace("ё", "е"))]

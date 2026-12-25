@@ -707,7 +707,7 @@ def build_dynamic_context_block(
             m_lines.append(_vault_line(mv, desc_limit=220))
         if m_lines:
             parts.append(
-                "\n### ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА (media_vault(action='send', media_id=...))\n"
+                "\n### ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА (если мем попадает в момент — реально кидай через media_vault(action='send', media_id=...), можно с короткой фразой или сольно)\n"
                 + "\n".join(m_lines)
             )
     if (matched_stickers or matched_gifs or sticker_packs_summary) and bool(chat.get("allow_stickers", 1)):
@@ -721,7 +721,11 @@ def build_dynamic_context_block(
         for mg in (matched_gifs or [])[:2]:
             mg_desc = str(mg.get("description") or mg.get("query_hint") or "GIF")[:56]
             ms_lines.append(f"• GIF id={mg['doc_id']} | {mg_desc}")
-        ms_lines.append("• [sticker: id] / [gif: id]. send_sticker(kind='gif', query='...', preview=true) покажет варианты без отправки. live_search=true ищет в Telegram.")
+        ms_lines.append(
+            "• Ответный стикер или GIF — полноценный живой ход в 1 шаг (в т.ч. сольно без текста в ответ на чужой стикер/мем/абсурд, "
+            "или короткая фраза + [sticker: id] / [gif: id]). Если к месту — реально ставь тег или зови send_sticker, не заменяй сухой строкой. "
+            "Свежая гифка — send_sticker(kind='gif', query='...', preview=true) или live_search=true."
+        )
         if recent_media_note and recent_media_note.strip():
             ms_lines.append(f"• {recent_media_note.strip()[:160]}")
         if ms_lines:

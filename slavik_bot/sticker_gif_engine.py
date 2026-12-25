@@ -92,6 +92,86 @@ def get_recent_sent_docs(chat_id: int) -> set[int]:
     return set(dq) if dq else set()
 
 
+_JUNK_STICKER_RE = re.compile(
+    r"(?:т[её]мн\w+\s+круг\s+с\s+надписью\s+[«\"']?@|"
+    r"логотип\s+(?:канала|бота)|реклам\w+\s+(?:канала|стикер|бота)|"
+    r"подпишись\s+на|больше\s+стик(?:ер)?ов\s+тут|"
+    r"размыт\w+\s+(?:бел\w+|т[её]мн\w+|ч[её]рн\w+|сер\w+)?\s*изображени\w+\s+с\s+(?:\S+\s+){1,4}пятн|"
+    r"неч[её]тк\w+\s+смазанн\w+|пуст(?:ой|ое)\s+(?:ч[её]рн|бел|прозрачн)\w+\s+(?:квадрат|фон|изображ)|"
+    r"сплошной\s+фон\s+без\s+объект)",
+    re.I,
+)
+_NSFW_MEDIA_RE = re.compile(
+    r"(?:порн|секс|обнаж[её]н|гол(?:ая|ый|ые|ую)\b|эротик|хентай|hentai|nsfw|18\+|"
+    r"презерватив|письк|член|вагин|груд[ьи]\s+обнаж|б[лп]я(?:ть|д)|ху[йяею]|пизд|еб(?:а|у|и|ё)|трах)",
+    re.I,
+)
+_NON_MEME_SCREENSHOT_RE = re.compile(
+    r"(?:скриншот\s+(?:мобильного|музыкального|приложения|игрового|текстовой\s+игры|интерфейса|чата|переписки|кода|терминала|браузера|настроек|сайта)|"
+    r"фото\s+экрана\s+(?:игрового\s+интерфейса|телефона|монитора|ноутбука)|"
+    r"интерфейс\s+(?:игры|приложения|плеера)|список\s+треков|плейлист)",
+    re.I,
+)
+_MEME_POSITIVE_RE = re.compile(
+    r"(?:мем\b|мемн|meme|демотиватор|прикол|реакц|шаблон|комикс|карикатур|пароди|постирон|шитпост|"
+    r"ачивк|тирлист|надпис[ьи]\s+[«\"']|подпис[ьи]\s+[«\"']|с\s+текстом\s+[«\"']|текст\s*[:«\"'])",
+    re.I,
+)
+
+
+def is_junk_sticker(row: dict[str, Any]) -> bool:
+    """True when a sticker is a broken/blurry artifact or channel promo stub (e.g. '@TgSticker' circle)."""
+    if not isinstance(row, dict):
+        return True
+    desc = str(row.get("description") or "").strip()
+    ocr = str(row.get("ocr_text") or "").strip()
+    if not desc:
+        return False
+    if _JUNK_STICKER_RE.search(desc):
+        return True
+    ocr_low = ocr.lower()
+    if ocr_low and any(tok in ocr_low for tok in ("@tgsticker", "@stckrrobot", "t.me/", "подпишись")):
+        # Allow genuine meme/character stickers that merely have a watermark; drop pure promo circles/logos.
+        desc_l = desc.lower()
+        if any(w in desc_l for w in ("круг", "логотип", "надпись", "баннер", "текст на", "кнопка")) and not any(
+            w in desc_l for w in ("кот", "кошк", "собак", "персонаж", "девушк", "мужчин", "человек", "хомяк", "аниме", "лицо", "смайл")
+        ):
+            return True
+    return False
+
+
+def is_nsfw_media_row(row: dict[str, Any]) -> bool:
+    """Heuristic check for adult/profane sticker or GIF metadata (used when borrowing cross-chat GIFs into SFW chats)."""
+    hay = " ".join(
+        str(row.get(k) or "")
+        for k in ("description", "mood_tags", "query_hint", "ocr_text", "title", "tags")
+    )
+    return bool(_NSFW_MEDIA_RE.search(hay))
+
+
+def is_meme_vault_candidate(item: dict[str, Any]) -> bool:
+    """Keep actual memes/reactions in 'ЛОКАЛЬНЫЕ МЕМЫ ЭТОГО ЧАТА' while filtering out game/player screenshots & plain photos."""
+    if not isinstance(item, dict):
+        return False
+    src_kind = str(item.get("source_kind") or "").strip().lower()
+    media_kind = str(item.get("media_kind") or "").strip().lower()
+    title = str(item.get("title") or "").strip()
+    tags = str(item.get("tags") or "").strip()
+    note = str(item.get("note") or "").strip()
+    vis = str(item.get("vision_desc") or item.get("description") or "").strip()
+    hay = f"{title} {tags} {note} {vis}"
+    # Explicit non-meme technical screenshots (music player, EraUma UI, code screens) unless explicitly saved as a meme
+    if _NON_MEME_SCREENSHOT_RE.search(hay) and not re.search(r"\b(?:мем|meme|прикол)\b", f"{title} {tags} {note}", re.I):
+        return False
+    if media_kind == "sticker":
+        return True
+    if src_kind == "manual" and not title.lower().startswith(("фото от", "картинка от", "скриншот")):
+        return True
+    if _MEME_POSITIVE_RE.search(hay):
+        return True
+    return False
+
+
 def is_blind_sticker_desc(row: dict[str, Any]) -> bool:
     """True when a sticker has only a generic placeholder description (e.g. 'Lady Noir (🚗)')."""
     if int(row.get("vision_done") or 0) == 1:
@@ -900,6 +980,8 @@ async def search_stickers_hybrid(
     final_list: list[tuple[float, dict[str, Any]]] = []
     for did, row in by_id.items():
         sc = scores.get(did, 0.0)
+        if is_junk_sticker(row):
+            sc -= 3.5
         if not is_blind_sticker_desc(row):
             sc += 0.22
         if em and em in (str(row.get("alt_emoji") or "") + " " + str(row.get("mood_tags") or "")):
@@ -936,20 +1018,33 @@ async def search_gifs_hybrid(
     limit: int = 6,
     recent_doc_ids: Optional[set[int]] = None,
     use_vector: bool = True,
+    allow_cross_chat_safe: bool = False,
+    allow_nsfw: bool = False,
 ) -> tuple[list[dict[str, Any]], float]:
     """Hybrid semantic + lexical search across account Saved GIFs and chat-seen GIFs."""
     recent = set(recent_doc_ids or ()) | (get_recent_sent_docs(chat_id) if chat_id else set())
     q = (query or "").strip()
-    lex_rows = await db.search_saved_gifs(
-        query=q, chat_id=(int(chat_id) if chat_id else None),
-        limit=max(12, limit * 2), recent_doc_ids=recent,
-    )
+    try:
+        lex_rows = await db.search_saved_gifs(
+            query=q, chat_id=(int(chat_id) if chat_id else None),
+            limit=max(12, limit * 2), recent_doc_ids=recent,
+            include_public_groups=allow_cross_chat_safe,
+        )
+    except TypeError:
+        lex_rows = await db.search_saved_gifs(
+            query=q, chat_id=(int(chat_id) if chat_id else None),
+            limit=max(12, limit * 2), recent_doc_ids=recent,
+        )
     scores: dict[int, float] = {}
     by_id: dict[int, dict[str, Any]] = {}
     for rank, r in enumerate(lex_rows, 1):
         did = int(r["doc_id"])
+        r_sc = int(r.get("chat_scope") or 0)
+        if not allow_nsfw and r_sc not in (0, int(chat_id or 0)) and is_nsfw_media_row(r):
+            continue
         by_id[did] = r
-        scores[did] = scores.get(did, 0.0) + 0.85 / (1.0 + 0.18 * (rank - 1))
+        same_chat_bonus = 0.25 if r_sc in (0, int(chat_id or 0)) else 0.0
+        scores[did] = scores.get(did, 0.0) + same_chat_bonus + 0.85 / (1.0 + 0.18 * (rank - 1))
 
     if vec_mem is not None and q:
         scopes = [0] + ([int(chat_id)] if int(chat_id or 0) != 0 else [])
@@ -973,7 +1068,10 @@ async def search_gifs_hybrid(
                         continue
                     r_scope = int(row.get("chat_scope") or 0)
                     if r_scope != 0 and r_scope != int(chat_id or 0):
-                        continue
+                        if not (allow_cross_chat_safe and r_scope < 0):
+                            continue
+                        if not allow_nsfw and is_nsfw_media_row(row):
+                            continue
                     by_id[did] = row
                 cos = float(h.get("cosine") or 0.0)
                 scores[did] = scores.get(did, 0.0) + max(0.0, cos - 0.25) * 1.9 + 0.35 / (1.0 + 0.2 * (rank - 1))
@@ -1294,13 +1392,18 @@ async def send_gif_from_tool(
     match: Optional[dict[str, Any]] = None
     if int(doc_id or 0) > 0 and c.db is not None and hasattr(c.db, "get_saved_gif"):
         row = await c.db.get_saved_gif(int(doc_id))
-        if row and int(row.get("approved") or 0) == 1 and int(row.get("chat_scope") or 0) in (0, int(c.chat_id)):
-            match = row
+        if row and int(row.get("approved") or 0) == 1:
+            r_sc = int(row.get("chat_scope") or 0)
+            if r_sc in (0, int(c.chat_id)) or (r_sc < 0 and (allow_nsfw or not is_nsfw_media_row(row))):
+                match = row
 
     if doc_id and not match:
         return "GIF с этим doc_id недоступна. Ничего не отправлено."
     if not match and not live_search and query.strip() and c.db is not None and hasattr(c.db, "search_saved_gifs"):
-        cands, top_sc = await search_gifs_hybrid(c.db, c.vec_mem, query=query, chat_id=int(c.chat_id), limit=5)
+        cands, top_sc = await search_gifs_hybrid(
+            c.db, c.vec_mem, query=query, chat_id=int(c.chat_id), limit=5,
+            allow_cross_chat_safe=True, allow_nsfw=allow_nsfw,
+        )
         if cands and top_sc >= 0.72:
             match = cands[0]
 

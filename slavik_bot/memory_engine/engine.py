@@ -2574,9 +2574,14 @@ class MemoryEngine:
                 st["skipped_reason"] = "sufficient_s1"
                 return [], st
             llm_ref = getattr(vec_mem, "llm", None)
-            if llm_ref is not None and hasattr(llm_ref, "is_opencode_go_cooled") and llm_ref.is_opencode_go_cooled():
-                st["skipped_reason"] = "opencode_cooled"
-                return [], st
+            if llm_ref is not None:
+                if hasattr(llm_ref, "has_embeddings_available"):
+                    if not llm_ref.has_embeddings_available():
+                        st["skipped_reason"] = "embeddings_unavailable"
+                        return [], st
+                elif hasattr(llm_ref, "is_opencode_go_cooled") and llm_ref.is_opencode_go_cooled():
+                    st["skipped_reason"] = "opencode_cooled"
+                    return [], st
         try:
             import numpy as np
             from ..vector_memory import EMBED_DIM

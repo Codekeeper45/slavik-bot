@@ -877,6 +877,109 @@ class LLMClient:
             model_spec,
         )
 
+    def has_google_embeddings(self) -> bool:
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not keys:
+            return False
+        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        now = time.monotonic()
+        return any(float(cds.get((idx, "gemini-embedding-2-preview"), 0.0) or 0.0) <= now for idx in range(len(keys)))
+
+    def has_embeddings_available(self) -> bool:
+        if self.settings.opencode_go_api_key and not self.is_opencode_go_cooled():
+            return True
+        return self.has_google_embeddings()
+
+    def has_custom_systemone(self) -> bool:
+        if not (self.custom_base_url and self.custom_api_key):
+            return False
+        # jev-1.14 lives on /systemone (not /chat/completions), so it is not listed in chat CUSTOM_LLM_MODELS;
+        # unsupported custom gateways get auto-cooled on first 404/400 in _call_custom_systemone.
+        return self._cooldown_remaining(f"{CUSTOM_PREFIX}jev-1.14") <= 0.0
+
+    async def _embed_texts_google(
+        self,
+        clean_in: list[str],
+        *,
+        dimensions: int = 768,
+        timeout: float = 25.0,
+    ) -> list[list[float]]:
+        """Fallback batch embeddings via official Google GenAI `gemini-embedding-2-preview` (768d Matryoshka)."""
+        wire = "gemini-embedding-2-preview"
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not clean_in or not keys:
+            return []
+        t0_g = time.monotonic()
+        out_vecs: list[list[float]] = []
+        # Google batchEmbedContents accepts up to 100 requests per call
+        for chunk_start in range(0, len(clean_in), 100):
+            chunk = clean_in[chunk_start : chunk_start + 100]
+            chunk_vecs: Optional[list[list[float]]] = None
+            last_exc: Optional[Exception] = None
+            for _attempt in range(len(keys)):
+                g_idx, _ = self._pick_google_key(wire)
+                if g_idx < 0:
+                    break
+                key_val = keys[g_idx]
+                try:
+                    if len(chunk) == 1:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:embedContent?key={key_val}"
+                        payload = {
+                            "content": {"parts": [{"text": chunk[0]}]},
+                            "outputDimensionality": int(dimensions),
+                        }
+                    else:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:batchEmbedContents?key={key_val}"
+                        payload = {
+                            "requests": [
+                                {
+                                    "model": f"models/{wire}",
+                                    "content": {"parts": [{"text": txt}]},
+                                    "outputDimensionality": int(dimensions),
+                                }
+                                for txt in chunk
+                            ]
+                        }
+                    r = await self._http.post(
+                        url,
+                        headers={"Content-Type": "application/json"},
+                        json=payload,
+                        timeout=timeout,
+                    )
+                    if r.status_code in (401, 403, 404, 429):
+                        self._cool_google_key(g_idx, wire, r.status_code)
+                        last_exc = RuntimeError(f"Google embed HTTP {r.status_code}: {r.text[:160]}")
+                        continue
+                    r.raise_for_status()
+                    body = r.json()
+                    if len(chunk) == 1:
+                        vals = list((body.get("embedding") or {}).get("values") or [])
+                        chunk_vecs = [vals] if vals else []
+                    else:
+                        embs = body.get("embeddings") or []
+                        chunk_vecs = [list(e.get("values") or []) for e in embs]
+                    if len(chunk_vecs) == len(chunk) and all(chunk_vecs):
+                        break
+                    chunk_vecs = None
+                except Exception as e:
+                    last_exc = e
+                    continue
+            if not chunk_vecs:
+                if last_exc:
+                    log.debug("Google gemini-embedding-2-preview fallback failed: %s", str(last_exc)[:160])
+                return []
+            out_vecs.extend(chunk_vecs)
+        self._note_helper("embeddings", True, "")
+        est_tok = sum(max(1, len(t) // 4) for t in clean_in)
+        self._dispatch_usage(
+            subsystem="embeddings",
+            model=f"google/{wire}",
+            input_tokens=est_tok,
+            latency_ms=int((time.monotonic() - t0_g) * 1000),
+            ok=True,
+        )
+        return out_vecs
+
     async def embed_texts(
         self,
         texts: list[str],
@@ -885,14 +988,19 @@ class LLMClient:
         dimensions: int = 768,
         timeout: float = 25.0,
     ) -> list[list[float]]:
-        """Batch embed texts via OpenCode Go gemini-embedding-2 (Matryoshka 768d vectors)."""
+        """Batch embed texts via OpenCode Go gemini-embedding-2 (Matryoshka 768d), with Google GenAI fallback."""
         global _OPENCODE_429_UNTIL
-        if not texts or not self.settings.opencode_go_api_key:
-            return []
-        if time.monotonic() < _OPENCODE_429_UNTIL:
-            self._note_helper("embeddings", False)
+        if not texts:
             return []
         clean_in = [str(t or "")[:3000] for t in texts]
+        oc_ready = bool(self.settings.opencode_go_api_key) and (time.monotonic() >= _OPENCODE_429_UNTIL)
+        if not oc_ready:
+            if self.has_google_embeddings():
+                g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
+                if g_res:
+                    return g_res
+            self._note_helper("embeddings", False)
+            return []
         base_model = (model or "gemini-embedding-2").split("/", 1)[-1].strip() or "gemini-embedding-2"
         payload: dict[str, Any] = {
             "model": base_model,
@@ -908,12 +1016,24 @@ class LLMClient:
                 timeout=timeout,
             )
         except httpx.HTTPError as e:
+            if self.has_google_embeddings():
+                g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
+                if g_res:
+                    return g_res
             self._note_helper("embeddings", False, f"{type(e).__name__}: {e}")
             raise
         if r.status_code == 429:
             self.mark_opencode_go_429(r.text, default_sec=600.0)
+            if self.has_google_embeddings():
+                g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
+                if g_res:
+                    return g_res
         elif r.status_code == 200:
             self.clear_opencode_go_429()
+        elif r.status_code >= 500 and self.has_google_embeddings():
+            g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
+            if g_res:
+                return g_res
         self._note_helper("embeddings", r.status_code == 200, "" if r.status_code == 200 else r.text[:400])
         r.raise_for_status()
         body = r.json()
@@ -1043,6 +1163,78 @@ class LLMClient:
         )
         return data
 
+    async def _call_custom_systemone(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        session_key: str = "decision_scout",
+        timeout: float = 8.0,
+        redact_telemetry: bool = False,
+    ) -> dict[str, Any]:
+        """Call native `/systemone` endpoint (`jev-1.14`) on configured custom provider (e.g. api.ikhdev.net)."""
+        if not self.has_custom_systemone():
+            raise DecisionProviderCooldownError("Custom SystemOne (jev-1.14) unavailable")
+        t0 = time.monotonic()
+        q_keys = list(questions.keys())[:24]
+        mdl_wire = "jev-1.14"
+        mdl_spec = f"{CUSTOM_PREFIX}{mdl_wire}"
+        payload = {
+            "model": mdl_wire,
+            "state": state,
+            "questions": questions,
+        }
+        per_try = max(1.5, float(timeout))
+        r = await asyncio.wait_for(
+            self._http.post(
+                f"{self.custom_base_url}/systemone",
+                headers=self._custom_headers(),
+                json=payload,
+                timeout=per_try,
+            ),
+            timeout=per_try + 0.5,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict) and isinstance(data.get("answers"), dict) and data["answers"]:
+                ans_compact = {
+                    k: (
+                        round(float(v["noul"]), 4)
+                        if isinstance(v, dict) and v.get("noul") is not None
+                        else v
+                    )
+                    for k, v in list(data["answers"].items())[:24]
+                }
+                dec_ms = int((time.monotonic() - t0) * 1000)
+                dec_in_tok = int((data.get("usage") or {}).get("input_tokens") or 0)
+                out_data = dict(data)
+                out_data["model"] = mdl_spec
+                emit_event(
+                    "decision_api_call",
+                    ok=True,
+                    ms=dec_ms,
+                    echo_info=False,
+                    data={
+                        "model": mdl_spec,
+                        "session_key": session_key,
+                        "question_keys": q_keys,
+                        **({} if redact_telemetry else {"answers": ans_compact}),
+                        "input_tokens": dec_in_tok,
+                    },
+                )
+                self._dispatch_usage(
+                    subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
+                    model=mdl_spec,
+                    input_tokens=dec_in_tok,
+                    output_tokens=int((data.get("usage") or {}).get("output_tokens") or max(4, len(q_keys) * 4)),
+                    latency_ms=dec_ms,
+                    ok=True,
+                )
+                return out_data
+        if r.status_code in (400, 402, 404, 429, 502, 503, 504):
+            self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:400])
+        raise RuntimeError(f"Custom SystemOne {mdl_wire} HTTP {r.status_code}: {r.text[:200] if not redact_telemetry else 'redacted'}")
+
     async def decision_evaluate(
         self,
         state: Any,
@@ -1078,7 +1270,13 @@ class LLMClient:
             can_scaledown = False
         opencode_avail = bool(self.settings.opencode_go_api_key) and ("systemone_all" not in excl)
         opencode_cooled = self.is_opencode_go_cooled()
-        if not opencode_avail and not can_scaledown:
+        can_custom_so = bool(
+            self.has_custom_systemone()
+            and "jev-1.14" not in excl
+            and f"{CUSTOM_PREFIX}jev-1.14" not in excl
+            and "custom_systemone" not in excl
+        )
+        if not opencode_avail and not can_scaledown and not can_custom_so:
             raise DecisionProviderCooldownError("Decision providers unavailable or excluded")
 
         t0_dec = time.monotonic()
@@ -1119,6 +1317,19 @@ class LLMClient:
                     raise
 
         if not opencode_avail or opencode_cooled:
+            if can_custom_so:
+                rem_cso = max(1.5, deadline_mono - time.monotonic())
+                try:
+                    return await self._call_custom_systemone(
+                        state,
+                        questions,
+                        session_key=session_key,
+                        timeout=rem_cso,
+                        redact_telemetry=redact_telemetry,
+                    )
+                except Exception as e_cso:
+                    last_err = RuntimeError(type(e_cso).__name__) if redact_telemetry else e_cso
+                    log.warning("Custom SystemOne jev-1.14 fallback failed: %s", str(last_err)[:180])
             if opencode_cooled and not sd_tried:
                 raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
             raise last_err or DecisionProviderCooldownError("Decision provider unavailable")
@@ -1250,6 +1461,20 @@ class LLMClient:
                 log.warning("SystemOne %s failed: %s", cand, last_err)
         if n_429 > 0 and n_429 >= len(candidates):
             self.mark_opencode_go_429(last_429_body, default_sec=180.0)
+        # Fallback to native custom SystemOne (`jev-1.14` on api.ikhdev.net) whenever OpenCode Go fails/429s
+        if can_custom_so and allow_fallback:
+            rem_cso2 = deadline_mono - time.monotonic()
+            if rem_cso2 >= 1.5:
+                try:
+                    return await self._call_custom_systemone(
+                        state,
+                        questions,
+                        session_key=session_key,
+                        timeout=rem_cso2,
+                        redact_telemetry=redact_telemetry,
+                    )
+                except Exception as e_cso2:
+                    log.warning("Custom SystemOne post-OpenCode fallback failed: %s", str(e_cso2)[:160])
         # Fallback to ScaleDown Classify-1 ONLY on rate-limit 429 or explicit censorship 400 (never unrelated SFW bad-request 400!)
         if can_scaledown and not sd_tried and allow_fallback and (n_429 > 0 or saw_censorship_400):
             rem_sd3 = deadline_mono - time.monotonic()

@@ -104,8 +104,8 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "3. " + CHAT_RHYTHM + "\n"
     "Если уже расспрашивал человека, вместо нового вопроса выскажи своё. "
     "Если человек спорит с твоим фактом или результатом — не подталкивай к слепой обороне или пустым извинениям: подскажи проверить факты/поправки и твёрдо отстоять подтверждённую позицию. "
-    "Дай короткую живую режиссуру (можно 1 точную реплику или `[SKIP_COACH]`, если задача чисто техническая или шутка уже отыграна). "
-    "Без длинных тире (`—`), без лишних кавычек-ёлочек, без обязательного `||` и без дежурной метафоры в конце. Строго по-русски."
+    "Дай короткую живую режиссуру (можно 1 точную реплику, сольный `[sticker: id]`/`[gif: id]`, живой двойной ход `заход || добивка` или `[SKIP_COACH]`, если задача чисто техническая). "
+    "Без длинных тире (`—`), без лишних кавычек-ёлочек, без объяснения/слива шутки и без дежурной метафоры в конце. Строго по-русски."
 )
 
 
@@ -633,7 +633,7 @@ def _mark_style_model_cooled(llm: Any, mdl: str, *, sec: float = 300.0) -> None:
 
 
 def _style_coach_fallback_model(mdl: str, llm: Any) -> str:
-    """Cross-provider fail-over between custom OpenAI-compatible GLM/Gemini (e.g. ikhdev.net) and opencode-go."""
+    """Cross-provider + intra-provider fail-over between custom OpenAI-compatible models (ikhdev) and opencode-go."""
     low = (mdl or "").strip().lower()
     st = getattr(llm, "settings", None)
     oc_ok = bool(
@@ -643,19 +643,51 @@ def _style_coach_fallback_model(mdl: str, llm: Any) -> str:
     if low.startswith("custom/"):
         wire = low.split("/", 1)[1]
         if wire.startswith("gemini-"):
-            # Prefer a DIFFERENT provider first (opencode-go) so upstream ikhdev hiccups don't fail both attempts!
+            # Prefer a DIFFERENT provider first (opencode-go), then fast stable custom GLM models
             if oc_ok:
                 return DEFAULT_STYLE_COACH_MODEL
-            if _is_custom_model_available(llm, "custom/glm-5.3-flash"):
-                return "custom/glm-5.3-flash"
+            for cand in ("custom/glm-5.4", "custom/glm-5.3-flash"):
+                if cand != low and _is_custom_model_available(llm, cand) and not _is_style_model_cooled(llm, cand):
+                    return cand
+            for cand in ("custom/glm-5.4", "custom/glm-5.3-flash"):
+                if cand != low and _is_custom_model_available(llm, cand):
+                    return cand
             return ""
-        if wire.startswith("glm-") and oc_ok:
-            return "opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL
+        if wire.startswith("glm-"):
+            if oc_ok:
+                return "opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL
+            # When opencode-go is cooled (429), fail over across healthy custom models instead of returning empty!
+            alt_cands = ("custom/gemini-4-helium", "custom/glm-5.3-flash") if wire == "glm-5.4" else ("custom/glm-5.4", "custom/gemini-4-helium")
+            for cand in alt_cands:
+                if cand != low and _is_custom_model_available(llm, cand) and not _is_style_model_cooled(llm, cand):
+                    return cand
+            for cand in alt_cands:
+                if cand != low and _is_custom_model_available(llm, cand):
+                    return cand
+            return ""
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
-        if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
-            return f"custom/{wire}"
+        if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
+            pref = f"custom/{wire}"
+            if _is_custom_model_available(llm, pref) and not _is_style_model_cooled(llm, pref):
+                return pref
+            for cand in ("custom/glm-5.4", "custom/gemini-4-helium", "custom/glm-5.3-flash"):
+                if _is_custom_model_available(llm, cand) and not _is_style_model_cooled(llm, cand):
+                    return cand
+            return pref
     return ""
+
+
+def _style_effort_for_model(mdl: str, *, is_consult: bool = False) -> str:
+    low = str(mdl or "").strip().lower()
+    if low == "opencode-go/glm-5.4" or low == "glm-5.4":
+        return "low"
+    if "gemini-" in low:
+        return "low" if is_consult else "minimal"
+    if low.endswith("/glm-5.4"):
+        # custom/glm-5.4 supports reasoning_effort='none' cleanly (~3s vs ~6-9s on 'low')
+        return "low" if is_consult else "none"
+    return "none"
 
 
 async def _call_style_llm(
@@ -684,7 +716,7 @@ async def _call_style_llm(
 
     # 0ms fast-skip if primary is on StyleCoach cooldown while fallback is healthy!
     if has_fb and _is_style_model_cooled(llm, mdl) and not _is_style_model_cooled(llm, fb):
-        fb_strong = fb.lower().endswith("/glm-5.4") or fb.lower() == "glm-5.4"
+        fb_strong = fb.lower() == "opencode-go/glm-5.4"
         fb_to = min(eff_total, 8.0 if fb_strong else 7.0)
         res_skip = await asyncio.wait_for(
             llm.chat_complete(
@@ -695,7 +727,7 @@ async def _call_style_llm(
                 model=fb,
                 tools=None,
                 temperature=temperature,
-                reasoning_effort="low" if fb_strong else "none",
+                reasoning_effort=_style_effort_for_model(fb),
                 max_tokens=max_tokens,
                 session_key=session_key,
                 allow_fallback=False,
@@ -713,8 +745,8 @@ async def _call_style_llm(
 
     fb_cooled = has_fb and _is_style_model_cooled(llm, fb)
     primary_cap = (
-        8.0 if primary_strong
-        else (6.0 if "gemini-" in low_m else (6.5 if low_m.startswith("opencode-go/") else 3.5))
+        8.0 if low_m == "opencode-go/glm-5.4"
+        else (4.5 if primary_strong else (5.5 if "gemini-" in low_m else (6.5 if low_m.startswith("opencode-go/") else 3.8)))
     )
     primary_to = min(eff_total, primary_cap) if (has_fb and not fb_cooled and eff_total > 4.5) else eff_total
     try:
@@ -745,8 +777,8 @@ async def _call_style_llm(
         if not has_fb:
             raise
         log.warning("StyleCoach %s failed (%s); falling back to %s", mdl, str(first_err)[:120], fb)
-        fb_strong = fb.lower().endswith("/glm-5.4") or fb.lower() == "glm-5.4"
-        fb_to = min(max(3.5, eff_total - primary_to), 8.0 if fb_strong else 4.3)
+        fb_strong = fb.lower() == "opencode-go/glm-5.4"
+        fb_to = min(max(3.8, eff_total - primary_to), 8.0 if fb_strong else 5.2)
         res_fb = await asyncio.wait_for(
             llm.chat_complete(
                 messages=[
@@ -756,7 +788,7 @@ async def _call_style_llm(
                 model=fb,
                 tools=None,
                 temperature=temperature,
-                reasoning_effort="low" if fb_strong else "none",
+                reasoning_effort=_style_effort_for_model(fb),
                 max_tokens=max_tokens,
                 session_key=session_key,
                 allow_fallback=False,
@@ -877,12 +909,13 @@ async def generate_style_coach_hint(
     if llm is None or not hasattr(llm, "chat_complete"):
         return {"ok": False, "hint": "", "model": mdl, "intensity": lvl, "latency_ms": 0, "error": "llm_unavailable"}
     eff_timeout = max(1.5, float(timeout))
-    # GLM-5.4 rejects "none". Gemini 4 Helium hits ~2.2s on "minimal" (vs ~11s default) while keeping lateral sharpness!
+    # opencode-go/glm-5.4 rejects "none"; custom/glm-5.4 supports "none" (~3s); Gemini 4 Helium hits ~2.4s on "minimal".
     low_mdl = mdl.lower()
+    is_consult_call = bool((consult_request or "").strip())
     strong = low_mdl.endswith("/glm-5.4") or low_mdl == "glm-5.4"
     is_gemini = "gemini-" in low_mdl
-    eff_reas = "low" if (strong or (is_gemini and (consult_request or "").strip())) else ("minimal" if is_gemini else "none")
-    eff_max_tok = 2200 if strong else (900 if (is_gemini and (consult_request or "").strip()) else (500 if is_gemini else 700))
+    eff_reas = _style_effort_for_model(mdl, is_consult=is_consult_call)
+    eff_max_tok = 2200 if (strong and is_consult_call) else (900 if (strong or (is_gemini and is_consult_call)) else (500 if is_gemini else 700))
     try:
         res = await _call_style_llm(
             llm,
@@ -1005,22 +1038,23 @@ def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_C
 
 
 def _director_tail(hint: str, intensity: str, *, is_dm: bool = False, allow_burst: bool = True) -> str:
-    """Compact positive director's note injected at the end of `volatile_tail` (v34.5: drops 1.8k prohibition wall)."""
+    """Compact positive director's note injected at the end of `volatile_tail` (keeps media & burst alive)."""
     h = (hint or "").strip()
     if not h:
         return ""
     dm_cue = (
-        " Это ЛС 1-на-1: говори прямо с собеседником как живой равный друг-соавтор, а не зритель из группы."
+        " Это ЛС 1-на-1: говори прямо как друг-соавтор."
         + (" Пиши одним сообщением без `||`." if not allow_burst else "")
         if is_dm
         else ""
     )
+    burst_cue = " Двойной ход — через ||." if allow_burst else ""
     return (
         f"### Совет по подаче (градус={intensity}; решение, факты и инструменты твои)\n"
         f"{h}\n"
-        "[Возьми отсюда то, что тебя самого зацепило. Скажи по-своему, прямо из роли — без лишних вступлений, "
-        "покаяний и кавычек-ёлочек. Собеседник уже знает сцену; на смешном месте можно остановиться. "
-        f"Поручение доведи до результата.{dm_cue}]"
+        "[Скажи по-своему, прямо из роли — без вступлений, покаяний, объяснения шутки и ёлочек. "
+        "Если тут к месту стикер/GIF/мем — ставь [sticker: id]/[gif: id] или send_sticker/media_vault (можно сольно)."
+        f"{burst_cue} Поручение доведи до результата.{dm_cue}]"
     )
 
 

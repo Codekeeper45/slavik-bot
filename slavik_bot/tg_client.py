@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import random
 import re
 import tempfile
 import time
@@ -4618,22 +4619,26 @@ class SlavikUserbot:
                     fav_st_ids = set()
 
                 async def _find_media(use_vector: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                    _allow_nsfw_m = bool(chat.get("allow_nsfw", 0))
                     (st_hits, _), (gf_hits, _) = await asyncio.gather(
                         search_stickers_hybrid(
                             self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8,
                             favorite_doc_ids=fav_st_ids, use_vector=use_vector,
                         ),
-                        search_gifs_hybrid(self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3, use_vector=use_vector)
+                        search_gifs_hybrid(
+                            self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3,
+                            use_vector=use_vector, allow_cross_chat_safe=True, allow_nsfw=_allow_nsfw_m,
+                        )
                         if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
                     )
                     return st_hits, gf_hits
 
                 try:
-                    # Lexical/FTS5 first (0 embedding calls); the vector leg only on direct turns when lexical found <3 stickers.
+                    # Lexical/FTS5 first (0 embedding calls); trigger vector leg whenever stickers OR gifs are sparse!
                     found = await _find_media(False)
-                    if trigger_kind == "direct" and len(found[0]) < 3 and len(st_q) >= 16:
+                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 8:
                         try:
-                            found = await asyncio.wait_for(_find_media(True), timeout=1.5)
+                            found = await asyncio.wait_for(_find_media(True), timeout=1.8)
                         except asyncio.TimeoutError:
                             pass
                     return found
@@ -4829,10 +4834,13 @@ class SlavikUserbot:
         # Per-chat visual gallery & topic-matched local memes: keep originals prioritized AND preserve recent bot-generated items
         # (labeled clearly as [твой прошлый арт] in persona._vault_line) so Slavik is never blind to his own arts!
         from .db import is_bot_generated_media_item
+        from .sticker_gif_engine import is_meme_vault_candidate
 
         meme_hits = [
             vi for vi in meme_hits_raw
-            if int(vi.get("chat_id") or 0) in (int(chat_id), 0) and not is_bot_generated_media_item(vi)
+            if int(vi.get("chat_id") or 0) in (int(chat_id), 0)
+            and not is_bot_generated_media_item(vi)
+            and is_meme_vault_candidate(vi)
         ][:3]
         seen_v: set[int] = set()
         orig_vault: list[dict[str, Any]] = []
@@ -4947,16 +4955,64 @@ class SlavikUserbot:
                 matched_stickers = []
             matched_stickers, matched_gifs = list(matched_stickers), list(matched_gifs)
             _pre_marks.append(("media_match", time.monotonic()))
+            from .sticker_gif_engine import get_recent_sent_docs, is_blind_sticker_desc, is_junk_sticker, is_nsfw_media_row
+
+            _recent_sent_m = get_recent_sent_docs(chat_id)
+            matched_stickers = [s for s in matched_stickers if not is_junk_sticker(s)]
             if stickers and len(matched_stickers) < 5:
-                # Few meaning hits: show described stickers he has used least, one per pack, so the choice stays varied.
+                # Few meaning hits: pick a diverse rotating fan of quality expressive stickers across packs (never stuck on the same 2 cats!).
                 seen_ms = {int(x["doc_id"]) for x in matched_stickers}
+                _react_em = set("😂🤣😏😎🔥🤡💀🤔😅😭🙄👀❤️👍🤨😱😈🗿🫡🎉🤝😤🫠")
                 by_pk_r: dict[str, list[dict[str, Any]]] = {}
-                for st_r in sorted(stickers, key=lambda x: (0 if int(x.get("vision_done") or 0) else 1, int(x.get("use_count") or 0))):
-                    if int(st_r["doc_id"]) not in seen_ms:
-                        by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
-                for bucket_r in by_pk_r.values():
-                    if bucket_r and len(matched_stickers) < 6:
-                        matched_stickers.append(bucket_r[0])
+                for st_r in stickers:
+                    did_r = int(st_r["doc_id"])
+                    if did_r in seen_ms or did_r in _recent_sent_m or is_junk_sticker(st_r) or is_blind_sticker_desc(st_r):
+                        continue
+                    if not bool(chat.get("allow_nsfw", 0)) and is_nsfw_media_row(st_r):
+                        continue
+                    by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
+                _pk_list = list(by_pk_r.values())
+                random.shuffle(_pk_list)
+                for bucket_r in _pk_list:
+                    if len(matched_stickers) >= 6:
+                        break
+                    # Prefer expressive reaction stickers; rotate randomly within the top pool so variety stays fresh
+                    bucket_r.sort(
+                        key=lambda x: (
+                            0 if (str(x.get("alt_emoji") or "").strip()[:1] in _react_em) else 1,
+                            int(x.get("use_count") or 0),
+                        )
+                    )
+                    pick_pool = bucket_r[: min(8, len(bucket_r))]
+                    if pick_pool:
+                        matched_stickers.append(random.choice(pick_pool))
+            if len(matched_gifs) < 2 and hasattr(self.db, "list_saved_gifs"):
+                try:
+                    _allow_nsfw_g = bool(chat.get("allow_nsfw", 0))
+                    try:
+                        _all_gf = await self.db.list_saved_gifs(approved_only=True, chat_id=chat_id, include_public_groups=True)
+                    except TypeError:
+                        _all_gf = await self.db.list_saved_gifs(approved_only=True, chat_id=chat_id)
+                    _seen_gf = {int(x["doc_id"]) for x in matched_gifs}
+                    _gf_pool = [
+                        g for g in _all_gf
+                        if int(g.get("doc_id") or 0) not in _seen_gf
+                        and int(g.get("doc_id") or 0) not in _recent_sent_m
+                        and int(g.get("vision_done") or 0) == 1
+                        and len(str(g.get("description") or "").strip()) >= 12
+                        and (_allow_nsfw_g or not is_nsfw_media_row(g))
+                    ]
+                    if _gf_pool:
+                        # Prefer same-chat/global GIFs first, then diverse public-group reaction GIFs
+                        _local_gf = [g for g in _gf_pool if int(g.get("chat_scope") or 0) in (0, int(chat_id))]
+                        _cand_gf = _local_gf[:16] if len(_local_gf) >= 4 else _gf_pool[:24]
+                        random.shuffle(_cand_gf)
+                        for _g in _cand_gf:
+                            if len(matched_gifs) >= 2:
+                                break
+                            matched_gifs.append(_g)
+                except Exception:
+                    pass
             # A fact, not a rule: which stickers/GIFs he has already sent here lately.
             _sent_media_facts: list[str] = []
             _bot_steps = 0
