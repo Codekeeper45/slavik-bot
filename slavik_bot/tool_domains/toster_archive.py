@@ -1819,18 +1819,24 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             from .archive_find import find as _find
             qs = [q[:200] for q in _queries(args)] or [""]
             fvecs = await _vectors(ctx, qs) if bool(args.get("meaning", True)) else []
+            has_explicit_lim = args.get("limit") is not None and _safe_int(args.get("limit"), 0) > 0
+            if len(qs) > 1 and has_explicit_lim:
+                per_q_show = max(8, _safe_int(args.get("limit"), 40) // len(qs))
+            else:
+                per_q_show = max(40, _safe_int(args.get("limit"), 250 * len(qs)) // len(qs))
             found = [await asyncio.to_thread(
                 _find, arch, q, fvecs[i] if i < len(fvecs) else None, speaker=str(args.get("speaker") or "").strip(),
                 video=str(args.get("video") or ""), date_from=str(args.get("date_from") or ""),
                 date_to=str(args.get("date_to") or ""), exact_only=bool(args.get("exact_only", False)),
-                offset=_safe_int(args.get("offset"), 0), show=max(40, _safe_int(args.get("limit"), 250 * len(qs)) // len(qs)),
+                offset=_safe_int(args.get("offset"), 0), show=per_q_show,
                 link_fn=_link, clock_fn=_clock, date_fn=_date_h) for i, q in enumerate(qs)]
-            # Keep JSON valid under transport limits. Each query retains its own continuation.
+            # Keep JSON valid and prevent multi-query batch bloat from flooding LLM context. Each query retains its own continuation.
+            batch_char_cap = 60000 if len(found) > 1 else 120000
             for f in found:
                 rows = f.get("rows") or []
                 off = max(0,_safe_int(args.get("offset"),0))
                 n = len(rows)
-                while len(rows)>1 and len(json.dumps(f, ensure_ascii=False))>120000//len(found):
+                while len(rows)>1 and len(json.dumps(f, ensure_ascii=False))>batch_char_cap//len(found):
                     del rows[len(rows)*4//5:]
                 if len(rows)<n:
                     f.update(next_offset=off+len(rows),next=f"следующие строки: offset={off+len(rows)}",

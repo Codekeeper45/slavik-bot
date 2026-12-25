@@ -5949,7 +5949,7 @@ class SlavikUserbot:
                     tool_choice="auto",
                     temperature=temp,
                     reasoning_effort=step_effort,
-                    max_tokens=6144,
+                    max_tokens=10240,
                     session_key=f"chat_{chat_id}",
                     allow_empty=tctx.ledger.has_user_facing_action(
                         sent_voice=bool(tctx.sent_voice_in_turn),
@@ -6399,13 +6399,22 @@ class SlavikUserbot:
                     })
                     msg_idx = len(messages)
                     store_full = raw_s if len(raw_s) >= len(out_s) else out_s
+                    rk_here = ""
                     if len(store_full) > 2000:
                         res_counter += 1
-                        rk = f"res#{res_counter}"
-                        tctx.tool_results[rk] = store_full
-                        tctx.ledger.res_handles[rk] = fn
-                        flight.record("tool_result", dict(handle=rk, tool=fn, length=len(store_full)))
-                        tool_msg_handles[msg_idx] = rk
+                        rk_here = f"res#{res_counter}"
+                        tctx.tool_results[rk_here] = store_full
+                        tctx.ledger.res_handles[rk_here] = fn
+                        flight.record("tool_result", dict(handle=rk_here, tool=fn, length=len(store_full)))
+                        tool_msg_handles[msg_idx] = rk_here
+                    if tc_ok and ToolExecutor.is_read_only_call(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else None):
+                        tctx.bg_turn_findings.append({
+                            "tool": fn,
+                            "args": str(raw_args)[:280],
+                            "handle": rk_here,
+                            "content": store_full[:6000],
+                            "full_len": len(store_full),
+                        })
                     if idx_res == len(executed_results) - 1:
                         _elapsed_turn = time.monotonic() - turn_t0
                         _rem_turn = MAX_TURN_WALL_SEC - _elapsed_turn

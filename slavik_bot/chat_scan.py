@@ -973,8 +973,9 @@ def format_evidence(
     if slice_res.has_more and slice_res.next_before_id > 0:
         if slice_res.local_archive_total > len(slice_res.rows):
             header_parts.append(
-                f"⚠️ Просканировано {len(slice_res.rows)} из {slice_res.local_archive_total} сообщ. архива. "
-                f"next: before_id={slice_res.next_before_id} (или передай limit=5000 для полного скана)."
+                f"⚠️ Просканировано {len(slice_res.rows)} из {slice_res.local_archive_total} сообщ. локального архива "
+                f"(самое старое в окне: #{slice_res.oldest_id}). next: before_id={slice_res.next_before_id} "
+                f"(или для поиска по ВСЕЙ старой истории чата с #1 используй `chat_search(queries=[...], deep=True)`)."
             )
         else:
             header_parts.append(f"next: before_id={slice_res.next_before_id} (передай before_id для скана глубже в прошлое)")

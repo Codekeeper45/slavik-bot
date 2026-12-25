@@ -119,6 +119,7 @@ class ToolContext:
     bg_tasks: Any = None
     bg_turn_tools: list[dict[str, Any]] = field(default_factory=list)
     bg_recent_snapshot: str = ""
+    bg_turn_findings: list[dict[str, Any]] = field(default_factory=list)
     affect_card: str = ""
 
     @property

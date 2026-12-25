@@ -29,13 +29,98 @@ from .turn_context import schema
 
 log = logging.getLogger("slavik.bg_tasks")
 
-MAX_BG_WALL_SEC = 900.0
-MAX_BG_STEPS = 24
+MAX_BG_WALL_SEC = 1200.0
+MAX_BG_STEPS = 40
 MAX_BG_TASKS_PER_CHAT = 3
 MAX_BG_TASKS_GLOBAL = 8
-MAX_BG_CONTEXT_CHARS = 180_000
-BG_COMPACT_KEEP_TAIL = 10
+MAX_BG_CONTEXT_CHARS = 260_000
+BG_COMPACT_KEEP_TAIL = 14
 MAX_FINALIZE_STEPS = 4
+BG_MAX_OUTPUT_TOKENS = 12288
+BG_MAX_CONTINUATIONS = 2
+
+
+def _looks_truncated(content: str, res: dict[str, Any], max_tokens: int) -> bool:
+    """Detect whether an LLM response was cut off by max_tokens (handles both finish_reason='length' and Codex empty finish_reason)."""
+    txt = (content or "").rstrip()
+    if not txt:
+        return False
+    fr = str((res or {}).get("finish_reason") or "").strip().lower()
+    if fr in ("length", "max_tokens", "max_output_tokens", "incomplete"):
+        return True
+    ct = int((res or {}).get("completion_tokens") or 0)
+    if max_tokens > 0 and ct >= max(1, max_tokens - 24):
+        open_exp = len(re.findall(r"\[expand\]", txt, re.I))
+        close_exp = len(re.findall(r"\[/expand\]", txt, re.I))
+        if open_exp > close_exp:
+            return True
+        if txt[-1] not in ".!?…»\"')]}*`":
+            return True
+    return False
+
+
+async def _continue_if_truncated(
+    llm: Any,
+    messages: list[dict[str, Any]],
+    first_content: str,
+    first_res: dict[str, Any],
+    *,
+    model: str,
+    temperature: float,
+    reasoning_effort: str,
+    max_tokens: int,
+    session_key: str,
+    timeout: float,
+) -> str:
+    """Seamlessly continue an output that hit max_tokens so long reports/investigations never cut off mid-word."""
+    acc = (first_content or "").strip()
+    if not acc or not _looks_truncated(acc, first_res, max_tokens):
+        return acc
+    cont_msgs = list(messages)
+    cur_res = first_res
+    cur_chunk = acc
+    for _pass in range(BG_MAX_CONTINUATIONS):
+        if not _looks_truncated(cur_chunk, cur_res, max_tokens):
+            break
+        cont_msgs.append({"role": "assistant", "content": cur_chunk})
+        cont_msgs.append({
+            "role": "user",
+            "content": (
+                "Твой предыдущий ответ оборвался из-за лимита длины. "
+                "Продолжи СТРОГО с того самого места/слова, где оборвался текст — БЕЗ повторов уже написанного и без вступлений, "
+                "до полного логического завершения (если был открыт `[expand]`, обязательно закрой `[/expand]`)."
+            ),
+        })
+        try:
+            nxt = await asyncio.wait_for(
+                llm.chat_complete(
+                    cont_msgs,
+                    model=model,
+                    tools=None,
+                    temperature=temperature,
+                    reasoning_effort=reasoning_effort,
+                    max_tokens=max_tokens,
+                    session_key=session_key,
+                    allow_empty=False,
+                ),
+                timeout=max(30.0, timeout),
+            )
+        except Exception as exc:
+            log.warning("Auto-continuation pass %d failed (%s): %s", _pass + 1, session_key, exc)
+            break
+        nxt_txt = str((nxt or {}).get("content") or "").strip()
+        if not nxt_txt:
+            break
+        # Stitch cleanly: if previous chunk ended mid-word and continuation continues letters, join without extra newline
+        if acc and nxt_txt and acc[-1].isalnum() and nxt_txt[0].islower():
+            acc = acc + nxt_txt
+        elif acc and nxt_txt and not acc.endswith("\n") and nxt_txt.startswith(("•", "-", "*", "**", "Уровень")):
+            acc = acc + "\n\n" + nxt_txt
+        else:
+            acc = acc + ("\n" if not acc.endswith(("\n", " ")) else "") + nxt_txt
+        cur_chunk = nxt_txt
+        cur_res = nxt
+    return acc
 
 _DELIVER_WORKSPACE_SCHEMA = schema(
     "deliver_workspace_media",
@@ -240,8 +325,12 @@ def _norm_task_key(task: str) -> str:
     return re.sub(r"\s+", " ", (task or "").strip().casefold())[:400]
 
 
-def _compact_tool_messages(messages: list[dict[str, Any]], max_chars: int = MAX_BG_CONTEXT_CHARS) -> None:
-    """Trim old tool outputs in place only when total context exceeds max_chars (mirrors tg_client)."""
+def _compact_tool_messages(
+    messages: list[dict[str, Any]],
+    max_chars: int = MAX_BG_CONTEXT_CHARS,
+    handle_map: Optional[dict[int, str]] = None,
+) -> None:
+    """Trim old tool outputs in place only when total context exceeds max_chars, keeping res#N pointers."""
     total = sum(len(str(m.get("content") or "")) for m in messages)
     if total <= max_chars or len(messages) <= BG_COMPACT_KEEP_TAIL + 2:
         return
@@ -253,7 +342,9 @@ def _compact_tool_messages(messages: list[dict[str, Any]], max_chars: int = MAX_
         c = str(m.get("content") or "")
         if len(c) <= 1800:
             continue
-        m["content"] = c[:1000] + f"\n...[сжато {len(c) - 1400} симв. старого вывода]...\n" + c[-400:]
+        rk = (handle_map or {}).get(i, "")
+        rk_hint = f"; полный вывод в {rk} -> get_tool_result(handle='{rk}')" if rk else ""
+        m["content"] = c[:1000] + f"\n...[сжато {len(c) - 1400} симв. старого вывода{rk_hint}]...\n" + c[-400:]
         total = sum(len(str(x.get("content") or "")) for x in messages)
         if total <= max_chars:
             break
@@ -533,12 +624,12 @@ async def slavik_finalize_work_reply(
         + (f"Исходный запрос: {(trigger_text or '').strip()[:1200]}\n" if (trigger_text or "").strip() else "")
         + (f"Поручение: {task.strip()[:1200]}\n" if (task or "").strip() and task.strip() != (trigger_text or "").strip() else "")
         + (f"\n### ВЛОЖЕНИЯ И МЕДИА ПО ИТОГАМ РАБОТЫ\n" + "\n\n".join(media_inventory) + "\n" if media_inventory else "")
-        + (f"\n### ЧЕРНОВИК ИСПОЛНИТЕЛЯ\n{raw[:36000]}\n\n" if raw else "\n")
+        + (f"\n### ЧЕРНОВИК ИСПОЛНИТЕЛЯ\n{raw[:64000]}\n\n" if raw else "\n")
         + "### ЗАДАЧА ЗАВЕРШАЮЩЕГО ХОДА\n"
         + "- Ты — Славик, и именно ТЫ сейчас возвращаешься в чат с готовым результатом.\n"
         + "- Оформи финальный ответ живо, естественно и в своём стиле (можешь тонко обыграть, что творилось в чате, пока ты собирал).\n"
         + "- Сохрани ВСЕ реальные факты, цифры, имена, кликабельные ссылки `[название](URL)` и номера `#msg_id` из результата выше — ничего не выдумывай и не выкидывай пункты.\n"
-        + "- БЕЗ роботских отписок, канцелярита и оговорок про «мне переданы не все сообщения, а заметки с пропусками» / «не склеиваю имена без доказательств» / «фоновая задача завершена» / «субагент закончил».\n"
+        + "- БЕЗ роботских отписок, канцелярита и «судебно-нотариального» тона вроде «не подтверждает ничьего настоящего имени / не установлено на дату / мне переданы не все сообщения / фоновая задача завершена / субагент закончил». Если есть версия или слух из чата с источником — перескажи её по-человечески со ссылкой, прямо отметив, что это версия/слух, а не официальный факт.\n"
         + "- Если ответ длинный (ориентир — от ~700–900 символов, список от 5 пунктов, перечень участников/партий/моментов, разбор) — "
         + "короткий заход/вывод и шутку оставь снаружи, а сам список и подробности сверни в `[expand]...[/expand]`.\n"
         + size_rule
@@ -558,6 +649,7 @@ async def slavik_finalize_work_reply(
     out_text = ""
 
     try:
+        fin_temp = float(eff_chat.get("temperature_override") or persona.get("temperature") or 0.8)
         for step_f in range(max_steps):
             use_tools = finalize_tools if (finalize_tools and step_f < max_steps - 1) else None
             res = await asyncio.wait_for(
@@ -565,18 +657,29 @@ async def slavik_finalize_work_reply(
                     messages,
                     model=mdl,
                     tools=use_tools,
-                    temperature=float(eff_chat.get("temperature_override") or persona.get("temperature") or 0.8),
+                    temperature=fin_temp,
                     reasoning_effort=effort,
-                    max_tokens=4096,
+                    max_tokens=BG_MAX_OUTPUT_TOKENS,
                     session_key=f"finalize_{work_kind}_{chat_id}",
                     allow_empty=bool(already_sent_media or sent_media_now),
                 ),
-                timeout=90.0,
+                timeout=180.0,
             )
             content = str(res.get("content") or "").strip()
             tcalls = (res.get("tool_calls") or []) if use_tools else []
             if not tcalls:
-                out_text = content
+                out_text = await _continue_if_truncated(
+                    bot.llm,
+                    messages,
+                    content,
+                    res,
+                    model=mdl,
+                    temperature=fin_temp,
+                    reasoning_effort=effort,
+                    max_tokens=BG_MAX_OUTPUT_TOKENS,
+                    session_key=f"finalize_{work_kind}_{chat_id}",
+                    timeout=120.0,
+                )
                 break
 
             messages.append({
@@ -692,9 +795,18 @@ def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = 
             "Фокус: песочница (`python_repl`). Собери результат/график/файл, проверь его и отправь в чат."
         ),
         "research": (
-            "Фокус: глубокий поиск, дедукция и проверка фактов. Для угадаек и сложных версий открой `read_skill(name='deep_research_and_context')`, "
-            "перебирай независимые оси признаков, проверяй все условия на контрпримерах и при тупике зови `style_consult(mode='theory')`. "
-            "Доведи исследование до проверяемого полного ответа со ссылками."
+            "Фокус: ГЛУБОКОЕ ИСЧЕРПЫВАЮЩЕЕ расследование (сбор 100% доступной информации, БЕЗ лени и преждевременной сдачи!). "
+            "Открой `read_skill(name='deep_research_and_context')`. "
+            "У тебя большой бюджет (**до 40 шагов и 20 минут**) — НЕ останавливайся на 5–6 шаге с кучей «не установлено»! "
+            "Если разбираешь список пунктов (айсберг, тир-лист, каталог, серию мемов/фактов): "
+            "1) сразу зафиксируй ПОЛНЫЙ список всех пунктов по порядку (не теряй ни одного и не склеивай соседние; если в блоке «УЖЕ СОБРАНО В ОСНОВНОМ ХОДЕ» уже есть чёткая расшифровка картинки/поста — используй её и НЕ трать шаги на повторный OCR той же картинки); "
+            "2) прогони ВСЕ неясные и редкие пункты пачками по 6–10 терминов через `chat_search(queries=[...], deep=True)` (именно он ищет по ВСЕЙ истории Telegram с `#1` — помни, что `chat_ant_search` по умолчанию сканирует лишь свежий кусок локальной БД!); "
+            "3) для найденных веток обсуждения читай полный тред (`chat_read_context(mode='thread')` или широкие окна `after=50`), не оставляя дыр; "
+            "4) если в теме есть фанатская вики (например `toster.fandom.com`), YouTube или статьи — прогоняй `web_search(queries=['site:...', ...])` и открывай через `web_extract` конкретные страницы по КАЖДОМУ спорному персонажу/мему, а не ограничивайся одной главной страницей; "
+            "5) если запрос касается шоу Тостера, делай точечные запросы в `toster_archive` (не сливай 16 широких слов одним вызовом `find` — это забьёт контекст мусором); "
+            "6) **ЗАПРЕТ НА ЛЕНИВОЕ «НЕ НАЙДЕНО / НЕ УСТАНОВЛЕНО»:** нельзя писать, что пункт не найден, пока сам реально не сделал по нему минимум 2 независимых захода (короткие корни/синонимы в `chat_search(deep=True)` + `web_search`/вики + при нужде архив). "
+            "7) Отличай факт от версии/слуха **живым человеческим языком**, пересказывая САМУ найденную версию со ссылкой `#msg_id`/URL, а не сухим нотариальным канцеляритом («надпись не подтверждает…»). "
+            "Для угадаек перебирай независимые оси признаков, проверяй все условия на контрпримерах и при тупике зови `style_consult(mode='theory')`."
         ),
     }.get(focus, "")
 
@@ -1048,6 +1160,12 @@ class BackgroundTaskManager:
         if src.reply_to_id and int(src.reply_to_id) > 0:
             cloned.verified_msg_ids.add(int(src.reply_to_id))
         cloned.discovered_vault_ids.update(getattr(src, "discovered_vault_ids", set()) or set())
+        src_tr = getattr(src, "tool_results", None)
+        if isinstance(src_tr, dict) and src_tr:
+            cloned.tool_results.update(src_tr)
+        src_rh = getattr(getattr(src, "ledger", None), "res_handles", None)
+        if isinstance(src_rh, dict) and src_rh:
+            cloned.ledger.res_handles.update(src_rh)
         cloned.ledger.turn_id = cloned.turn_id
         return cloned
 
@@ -1135,6 +1253,7 @@ class BackgroundTaskManager:
 
         worker_tools = self._worker_tools(ctx)
         recent_snap = str(getattr(ctx, "bg_recent_snapshot", "") or "").strip()
+        turn_findings = list(getattr(ctx, "bg_turn_findings", None) or [])
 
         async def _runner() -> None:
             with (
@@ -1155,7 +1274,7 @@ class BackgroundTaskManager:
                     echo_info=False,
                 )
                 try:
-                    await self._run_worker(ctx, job, worker_tools, recent_snap)
+                    await self._run_worker(ctx, job, worker_tools, recent_snap, turn_findings=turn_findings)
                 except asyncio.CancelledError:
                     if job.status != "cancelled":
                         job.status = "cancelled"
@@ -1256,6 +1375,8 @@ class BackgroundTaskManager:
         job: BackgroundTaskJob,
         worker_tools: list[dict[str, Any]],
         recent_snap: str,
+        *,
+        turn_findings: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         from .tools import ToolExecutor
 
@@ -1278,6 +1399,30 @@ class BackgroundTaskManager:
             f"Исходный текст сообщения автора:\n{(bg_ctx.trigger_text or '').strip()[:1800]}",
             f"Поручение для фонового выполнения:\n{job.task}",
         ]
+        if turn_findings:
+            tf_blocks: list[str] = []
+            tf_budget = 16_000
+            for tf in turn_findings[-8:]:
+                t_name = str(tf.get("tool") or "")
+                t_args = str(tf.get("args") or "")[:240]
+                t_hdl = str(tf.get("handle") or "")
+                t_body = str(tf.get("content") or "").strip()
+                t_flen = int(tf.get("full_len") or len(t_body))
+                if not t_body:
+                    continue
+                if len(t_body) > tf_budget:
+                    t_body = t_body[: max(400, tf_budget)]
+                hdl_note = f" (полный текст в {t_hdl}, {t_flen} симв. -> get_tool_result)" if t_hdl and t_flen > len(t_body) else ""
+                blk = f"── {t_name}({t_args}){hdl_note} ──\n{t_body}"
+                tf_blocks.append(blk)
+                tf_budget -= len(blk)
+                if tf_budget <= 400:
+                    break
+            if tf_blocks:
+                user_parts.append(
+                    "### УЖЕ СОБРАНО В ОСНОВНОМ ХОДЕ (используй напрямую, НЕ дублируй эти вызовы без реальной причины!)\n"
+                    + "\n\n".join(tf_blocks)
+                )
         if recent_snap:
             user_parts.append(f"Контекст последних сообщений чата (для понимания ссылок и #msg_id):\n{recent_snap[:6000]}")
         messages: list[dict[str, Any]] = [
@@ -1288,8 +1433,9 @@ class BackgroundTaskManager:
         t0 = time.monotonic()
         final_text = ""
         timed_out = False
-        ro_sem = asyncio.Semaphore(6)
-        res_counter = 0
+        ro_sem = asyncio.Semaphore(10)
+        res_counter = len(bg_ctx.tool_results)
+        tool_msg_handles: dict[int, str] = {}
         allowed_tool_names = {
             str((t.get("function") or {}).get("name") or "")
             for t in worker_tools
@@ -1334,7 +1480,7 @@ class BackgroundTaskManager:
             if new_note_msg:
                 messages.append({"role": "user", "content": new_note_msg})
 
-            _compact_tool_messages(messages)
+            _compact_tool_messages(messages, handle_map=tool_msg_handles)
             job.steps_used = step + 1
             allow_tools = worker_tools if (step < MAX_BG_STEPS and elapsed < MAX_BG_WALL_SEC - 20.0) else None
 
@@ -1356,11 +1502,11 @@ class BackgroundTaskManager:
                         tools=allow_tools,
                         temperature=0.7,
                         reasoning_effort=effort,
-                        max_tokens=4096,
+                        max_tokens=BG_MAX_OUTPUT_TOKENS,
                         session_key=f"bg_task_{job.chat_id}_{job.job_id}",
                         allow_empty=False,
                     ),
-                    timeout=min(180.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
+                    timeout=min(240.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
                 )
             except asyncio.TimeoutError:
                 timed_out = True
@@ -1372,7 +1518,18 @@ class BackgroundTaskManager:
                 # Replan before starting any batch. Only the next pass consumes the notes.
                 continue
             if not tcalls:
-                final_text = content
+                final_text = await _continue_if_truncated(
+                    bg_ctx.llm,
+                    messages,
+                    content,
+                    res,
+                    model=model,
+                    temperature=0.7,
+                    reasoning_effort=effort,
+                    max_tokens=BG_MAX_OUTPUT_TOKENS,
+                    session_key=f"bg_task_{job.chat_id}_{job.job_id}",
+                    timeout=min(180.0, max(30.0, MAX_BG_WALL_SEC - (time.monotonic() - t0))),
+                )
                 break
 
             messages.append({
@@ -1461,11 +1618,13 @@ class BackgroundTaskManager:
                     idx += 1
 
             for item, out_str in zip(prepared, results):
+                msg_idx = len(messages)
                 if len(out_str) > 2000:
                     res_counter += 1
                     rk = f"res#{res_counter}"
                     bg_ctx.tool_results[rk] = out_str
                     bg_ctx.ledger.res_handles[rk] = item["fn"]
+                    tool_msg_handles[msg_idx] = rk
                 messages.append({
                     "role": "tool",
                     "tool_call_id": item["tc"].get("id", ""),

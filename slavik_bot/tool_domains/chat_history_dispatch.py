@@ -222,7 +222,7 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
                 "Передай конкретные слова в query='...' или queries=['...'] (или используй count_mentions(query='...', topic_ids=['all']) для подсчёта упоминаний, "
                 "а chat_read_history — для чтения ленты без фильтра)."
             )
-        req_lim = max(1, min(150, int(args.get("limit") or (60 if (is_deep or is_timeline) else 40))))
+        req_lim = max(1, min(250, int(args.get("limit") or (80 if (is_deep or is_timeline) else 40))))
         hits, stats = await executor._do_chat_search(
             query=str(args.get("query") or ""),
             queries=(args.get("queries") if isinstance(args.get("queries"), list) else None),
@@ -316,6 +316,13 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
                 f"уникальных авторов={stats.get('unique_senders', 0)}. "
                 f"Топ авторов: {top_s}."
             )
+        bq = (stats or {}).get("by_query_counts") or {}
+        if isinstance(bq, dict) and len(bq) > 1:
+            bq_s = ", ".join(f"«{k}»={v}" for k, v in bq.items())
+            hdr_bits.append(f"🔎 По каждому запросу: {bq_s}.")
+        dropped_q = (stats or {}).get("dropped_queries") or []
+        if dropped_q:
+            hdr_bits.append(f"⚠️ Превышен лимит 10 запросов за вызов — не искались: {', '.join(dropped_q[:10])} (запусти их отдельной пачкой!).")
         clusters = list((stats or {}).get("day_clusters") or [])
         if clusters and (is_timeline or (res_snd and len(clusters) >= 2)):
             cl_blk = format_day_clusters_block(clusters)

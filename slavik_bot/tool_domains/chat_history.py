@@ -250,20 +250,24 @@ class ChatHistoryMixin:
 
         # Build list of synonym queries (supports queries=[...] OR '|' separated query when not regex)
         q_list: list[str] = []
+        dropped_queries: list[str] = []
         if queries and isinstance(queries, list):
-            for x in queries[:5]:
+            for x in queries:
                 sx = str(x or "").strip()
                 if sx and sx not in q_list:
-                    q_list.append(sx)
+                    if len(q_list) < 10:
+                        q_list.append(sx)
+                    else:
+                        dropped_queries.append(sx)
         if q_clean:
             if not regex and not exact and "|" in q_clean:
-                for part in q_clean.split("|")[:5]:
+                for part in q_clean.split("|")[:10]:
                     sp = part.strip()
-                    if sp and sp not in q_list:
+                    if sp and sp not in q_list and len(q_list) < 10:
                         q_list.append(sp)
             elif q_clean not in q_list:
                 q_list.insert(0, q_clean)
-        q_list = q_list[:5]
+        q_list = q_list[:10]
 
         start_dt, end_dt, _ = self._resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         start_ts = start_dt.timestamp() if start_dt else None
@@ -364,6 +368,7 @@ class ChatHistoryMixin:
                         "text": raw_h[:320], "text_len": len(raw_h), "reply_to_id": int(h.get("reply_to_msg_id") or 0),
                         "media_type": h.get("media_type") or "", "media_desc": (h.get("media_desc") or "")[:160],
                         "ts": int(ts_val), "date_local": dt_str, "topic_id": h_tid, "topic_title": topic_title_map.get(h_tid, ""),
+                        "matched_query": q_sub,
                     })
 
         # 2. Live Telegram server-side search (ALWAYS runs! Scans ENTIRE chat history across months/years!)
@@ -475,6 +480,7 @@ class ChatHistoryMixin:
                                 "media_type": type(m.media).__name__ if m.media else "", "media_desc": "",
                                 "ts": int(ts_val), "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
                                 "topic_id": mtid, "topic_title": topic_title_map.get(mtid, ""),
+                                "matched_query": q_term,
                             })
                             added_here += 1
                             if not deep and not reverse and not timeline and min_ch == 0 and len(search_terms) == 1 and len(iter_topic_targets) == 1 and added_here >= lim:
@@ -587,12 +593,27 @@ class ChatHistoryMixin:
             lbl = f"{r['sender']}" + (f" (@{r['username']})" if r.get("username") else "")
             sender_counts[lbl] = sender_counts.get(lbl, 0) + 1
         top_senders = sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        by_query_counts: dict[str, int] = {}
+        if len(q_list) > 1:
+            for qt in q_list:
+                by_query_counts[qt] = 0
+            for r in results:
+                hay_q = f"{r.get('text') or ''} {r.get('media_desc') or ''}"
+                matched_any = False
+                for qt in q_list:
+                    if self._text_matches(hay_q, qt, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                        by_query_counts[qt] += 1
+                        matched_any = True
+                if not matched_any and r.get("matched_query") in by_query_counts:
+                    by_query_counts[r["matched_query"]] += 1
         search_stats = {
             "total_matched": len(results),
             "total_before_min_chars": total_before_min_chars,
             "min_chars": min_ch,
             "unique_senders": len(sender_counts),
             "top_senders": top_senders,
+            "by_query_counts": by_query_counts,
+            "dropped_queries": dropped_queries,
             "oldest_id": results[0]["msg_id"] if results else 0,
             "oldest_date": results[0].get("date_local", "") if results else "",
             "newest_id": results[-1]["msg_id"] if results else 0,
@@ -611,7 +632,59 @@ class ChatHistoryMixin:
 
         ret_cap = max_return if max_return > 0 else lim
         if len(results) > ret_cap:
-            if reverse:
+            if len(q_list) > 1:
+                # Fair balanced multi-query selection: guarantee rare 1-hit queries are NEVER drowned out by a 200-hit term!
+                buckets: dict[str, list[dict[str, Any]]] = {qt: [] for qt in q_list}
+                other_bucket: list[dict[str, Any]] = []
+                for r in results:
+                    mq = str(r.get("matched_query") or "")
+                    if mq in buckets:
+                        buckets[mq].append(r)
+                    else:
+                        placed = False
+                        hay_q = f"{r.get('text') or ''} {r.get('media_desc') or ''}"
+                        for qt in q_list:
+                            if self._text_matches(hay_q, qt, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                                buckets[qt].append(r)
+                                placed = True
+                                break
+                        if not placed:
+                            other_bucket.append(r)
+                picked: list[dict[str, Any]] = []
+                picked_ids: set[int] = set()
+                # Order each bucket oldest+newest interleaved so earliest AND latest hits of every query survive
+                ordered_buckets: list[list[dict[str, Any]]] = []
+                for qt in q_list:
+                    b_rows = buckets[qt]
+                    if not b_rows:
+                        continue
+                    inter: list[dict[str, Any]] = []
+                    lo, hi = 0, len(b_rows) - 1
+                    while lo <= hi:
+                        inter.append(b_rows[lo])
+                        if hi != lo:
+                            inter.append(b_rows[hi])
+                        lo += 1
+                        hi -= 1
+                    ordered_buckets.append(inter)
+                if other_bucket:
+                    ordered_buckets.append(other_bucket)
+                pos = 0
+                while len(picked) < ret_cap and ordered_buckets:
+                    progressed = False
+                    for b_inter in ordered_buckets:
+                        if pos < len(b_inter) and len(picked) < ret_cap:
+                            item = b_inter[pos]
+                            if item["msg_id"] not in picked_ids:
+                                picked_ids.add(item["msg_id"])
+                                picked.append(item)
+                            progressed = True
+                    if not progressed:
+                        break
+                    pos += 1
+                picked.sort(key=lambda x: x["msg_id"])
+                results = picked
+            elif reverse:
                 results = results[:ret_cap]
             else:
                 # Keep both oldest (earliest in chat history!) and newest so full-history surveys never drop the beginning!
@@ -830,12 +903,14 @@ class ChatHistoryMixin:
             return []
         eff_mode = str(mode or "window").strip().lower()
         is_thread = (eff_mode == "thread")
-        b = max(1, min(30, int(before or (4 if is_thread else 8))))
-        a = max(1, min(30, int(after or (4 if is_thread else 8))))
-        if is_thread:
-            b = min(b, 6)
-            a = min(a, 6)
+        b = max(1, min(80, int(before or (6 if is_thread else 8))))
+        a = max(1, min(80, int(after or (6 if is_thread else 8))))
+        neighbor_b = min(b, 8) if is_thread else b
+        neighbor_a = min(a, 12) if is_thread else a
+        # In thread mode, scan deeper live forward so replies to historical posts (older than local SQLite floor) aren't missed!
+        live_after_lim = max(neighbor_a, 120) if is_thread else a
         by_id: dict[int, dict[str, Any]] = {}
+        live_after_ids: list[int] = []
         sender_cache: dict[int, tuple[str, str]] = {}
 
         async def _fmt_tg_msg(m: Any) -> dict[str, Any]:
@@ -919,17 +994,18 @@ class ChatHistoryMixin:
         if self.ctx.client is not None:
             try:
                 before_msgs: list[Any] = []
-                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, offset_id=mid, limit=b):
+                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, offset_id=mid, limit=neighbor_b):
                     if m:
                         before_msgs.append(m)
                 target_msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
                 after_msgs: list[Any] = []
-                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, min_id=mid, reverse=True, limit=a):
+                async for m in self.ctx.client.iter_messages(self.ctx.chat_id, min_id=mid, reverse=True, limit=live_after_lim):
                     if m:
                         after_msgs.append(m)
                 for m in list(reversed(before_msgs)) + ([target_msg] if target_msg else []) + after_msgs:
                     if m:
                         by_id[int(m.id)] = await _fmt_tg_msg(m)
+                live_after_ids = [int(m.id) for m in after_msgs if m]
             except Exception as e:
                 log.debug("chat_read_context live error: %s", e)
 
@@ -1028,21 +1104,49 @@ class ChatHistoryMixin:
             except Exception as e_th:
                 log.debug("chat_read_context thread children lookup skipped: %s", e_th)
 
-        # Also catch replies already present in chronological after_msgs
-        for rid_m, row_m in list(by_id.items()):
-            rt_m = row_m.get("reply_to")
-            if rt_m and int(rt_m) in thread_set and rid_m not in thread_set:
-                thread_set.add(rid_m)
-                reply_ids.add(rid_m)
+        # Also catch multi-hop replies already present in chronological after_msgs (crucial for historical threads!)
+        target_sender = str((target_row or {}).get("sender") or "").strip()
+        changed_th = True
+        while changed_th:
+            changed_th = False
+            for rid_m in sorted(by_id.keys()):
+                if rid_m in thread_set:
+                    continue
+                row_m = by_id[rid_m]
+                rt_m = row_m.get("reply_to")
+                if rt_m and int(rt_m) in thread_set:
+                    thread_set.add(rid_m)
+                    reply_ids.add(rid_m)
+                    changed_th = True
+                elif (
+                    is_thread
+                    and target_sender
+                    and str(row_m.get("sender") or "").strip() == target_sender
+                    and rt_m
+                    and int(rt_m) in by_id
+                    and int(rt_m) > mid
+                ):
+                    # Author answering a follow-up question right under their post -> pull both question & answer into thread!
+                    thread_set.add(int(rt_m))
+                    thread_set.add(rid_m)
+                    reply_ids.add(int(rt_m))
+                    reply_ids.add(rid_m)
+                    changed_th = True
 
-        # 5. In thread mode, drop neighbors from DIFFERENT forum topics; tag every item's relation & reply_to_sender!
+        # Trim non-thread far neighbors from the expanded 120-msg live forward scan so parallel chatter doesn't clutter thread mode
+        keep_far_neighbors = set(live_after_ids[:neighbor_a])
+
+        # 5. In thread mode, drop neighbors from DIFFERENT forum topics or far past neighbor_a; tag every item's relation & reply_to_sender!
         out: list[dict[str, Any]] = []
         for rid_m in sorted(by_id.keys()):
             row_m = dict(by_id[rid_m])
-            if is_thread and target_tid > 0 and rid_m not in thread_set:
-                rtid_m = int(row_m.get("topic_id") or 0)
-                if rtid_m > 0 and rtid_m != target_tid:
+            if is_thread and rid_m not in thread_set:
+                if rid_m > mid and live_after_ids and rid_m not in keep_far_neighbors:
                     continue
+                if target_tid > 0:
+                    rtid_m = int(row_m.get("topic_id") or 0)
+                    if rtid_m > 0 and rtid_m != target_tid:
+                        continue
             if rid_m == mid:
                 rel = "target"
             elif direct_parent_id and rid_m == direct_parent_id:
@@ -1287,11 +1391,25 @@ class ChatHistoryMixin:
                 "это наша служебная разметка контакт-листа, НЕ часть самого видео/GIF (не упоминай их как элементы видео!). "
                 "Опиши визуальный стиль, динамику изменений между кадрами, даты/числа/лидеров на каждом кадре и заметные перестановки."
             )
+        is_transcribe_request = bool(
+            re.search(
+                r"(?:перепиш|транскрип|надпис|уровн|айсберг|подпис|список|все слова|мелкий текст|текст на картинк|ocr)",
+                target_hint_s,
+                re.I,
+            )
+        )
+        transcribe_precision = (
+            " Формат переписки текста: КАЖДУЮ отдельную надпись/пункт выводи С НОВОЙ СТРОКИ отдельным маркером «- », "
+            "строго сохраняя визуальные интервалы и границы между соседними пунктами и уровнями "
+            "(НИКОГДА не склеивай две отдельные подписи в одну строку через пробел!)."
+            if is_transcribe_request
+            else ""
+        )
         if base_q:
             base_q += (" На скриншоте отдели видимые элементы от догадки о том, что интересует автора. "
                        "Прочитай поле ввода, выделение и подсказки рядом с ним, если видны.")
-        q = (base_q + anim_note + chart_precision) if base_q else (
-            "Подробно и точно опиши изображение: сцена, люди/персонажи (внешность, одежда, эмоции, поза), стиль и весь видимый текст." + anim_note + chart_precision
+        q = (base_q + transcribe_precision + anim_note + chart_precision) if base_q else (
+            "Подробно и точно опиши изображение: сцена, люди/персонажи (внешность, одежда, эмоции, поза), стиль и весь видимый текст." + transcribe_precision + anim_note + chart_precision
         )
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         vis_kw: dict[str, Any] = {"mime_type": mime, "prompt": q, "model": vis_mdl}
