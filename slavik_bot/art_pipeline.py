@@ -1539,10 +1539,10 @@ class ArtPipeline:
         if not candidates:
             return []
 
-        # Score visual candidates via opencode-go/gemini-decision-1!
+        # Score visual candidates via Google gemini-decision-2 (with OpenCode Go fallback)!
         ranked: list[tuple[dict[str, Any], float]] = []
         decision_succeeded = False
-        if self.llm.settings.opencode_go_api_key:
+        if self.llm.settings.google_genai_api_keys or self.llm.settings.opencode_go_api_key:
             try:
                 labels = [c["label"] for c in candidates]
                 if rt == "fanart":
@@ -1584,7 +1584,7 @@ class ArtPipeline:
                 except Exception:
                     pass
                 scored, _ = await self.llm.score_chat_chunks(
-                    labels, score_q, model="gemini-decision-1", batch_size=12, fallback_models=_fb_ap, allow_nsfw=_allow_nsfw_ap
+                    labels, score_q, model="gemini-decision-2", batch_size=12, fallback_models=_fb_ap, allow_nsfw=_allow_nsfw_ap
                 )
                 decision_succeeded = True
                 for idx_c, prob in scored:

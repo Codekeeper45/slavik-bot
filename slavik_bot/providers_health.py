@@ -321,7 +321,7 @@ def _collect_google_stt_health(llm: Any, settings: Any) -> dict[str, Any]:
     now_m = time.monotonic()
     dead_km = getattr(llm, "_gemini_dead_km", set()) or set()
     cd_km = getattr(llm, "_gemini_429_until", {}) or {}
-    models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+    models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
     per_model: dict[str, dict[str, int]] = {}
     any_active = False
     max_cd = 0

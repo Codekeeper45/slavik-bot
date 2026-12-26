@@ -61,7 +61,11 @@ def fingerprints(image, boxes):
     return {i: (box_j, desc) for i, (box_j, desc, _png) in patches.items()}
 
 
+_GE2_KEY_TURN = 0
+
+
 async def _embed_ge2_png(png_bytes: bytes, api_keys: tuple[str, ...]) -> bytes | None:
+    global _GE2_KEY_TURN
     if not api_keys or not png_bytes:
         return None
     b64 = base64.b64encode(png_bytes).decode("ascii")
@@ -69,11 +73,16 @@ async def _embed_ge2_png(png_bytes: bytes, api_keys: tuple[str, ...]) -> bytes |
         "content": {"parts": [{"inline_data": {"mime_type": "image/png", "data": b64}}]},
         "outputDimensionality": _GE2_DIM,
     }
+    n_keys = len(api_keys)
+    start = _GE2_KEY_TURN % n_keys
+    _GE2_KEY_TURN = (start + 1) % n_keys
+    max_tries = min(n_keys, 5)
     async with httpx.AsyncClient(timeout=12.0) as client:
-        for key in api_keys[:3]:
+        for off in range(max_tries):
+            key = api_keys[(start + off) % n_keys]
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2-preview:embedContent?key={key}"
-                r = await client.post(url, json=payload)
+                url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent"
+                r = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
                 if r.status_code != 200:
                     continue
                 vals = ((r.json() or {}).get("embedding") or {}).get("values") or []
@@ -83,7 +92,7 @@ async def _embed_ge2_png(png_bytes: bytes, api_keys: tuple[str, ...]) -> bytes |
                 unit = [float(v) / norm for v in vals]
                 return _GE2_MAGIC + struct.pack(f"<{_GE2_DIM}f", *unit)
             except Exception as exc:
-                log.debug("gemini-embedding-2-preview patch failed: %s", type(exc).__name__)
+                log.debug("gemini-embedding-2 patch failed: %s", type(exc).__name__)
                 continue
     return None
 

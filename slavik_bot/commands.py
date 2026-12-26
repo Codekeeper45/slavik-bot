@@ -2435,7 +2435,7 @@ class CommandHandler:
                     scored, smeta = await self.llm.score_chat_chunks(
                         blocks,
                         question,
-                        model="gemini-decision-1",
+                        model="gemini-decision-2",
                         fallback_models=_fb_c,
                         allow_nsfw=bool(chat_row.get("allow_nsfw", 0)),
                     )

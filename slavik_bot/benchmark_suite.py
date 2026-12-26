@@ -847,7 +847,7 @@ async def _run_live_llm_cases(llm: Any, model: str, pricing_cfg: Optional[dict[s
         ):
             t0 = time.monotonic()
             try:
-                rd = await llm.decision_evaluate(state_s, q_dec, model="gemini-decision-1", session_key="exam_decision", timeout=20.0)
+                rd = await llm.decision_evaluate(state_s, q_dec, model="gemini-decision-2", session_key="exam_decision", timeout=20.0)
                 prob = float(((rd.get("answers") or {}).get("should_reply") or {}).get("noul") or 0.0)
                 ok_d = (prob >= 0.55) if expect_high else (prob < 0.68)
                 sc_d = round(prob * 100.0, 1) if expect_high else round((1.0 - prob) * 100.0, 1)

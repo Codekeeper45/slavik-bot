@@ -3133,7 +3133,7 @@ class SlavikUserbot:
                         user_id=sender_uid,
                         score=None,
                         threshold=round(threshold, 4),
-                        model="gemini-decision-1",
+                        model="gemini-decision-2",
                         latency_ms=lat_ms,
                         reason=err_s,
                         input_state=state_str,
@@ -3233,7 +3233,7 @@ class SlavikUserbot:
                             },
                         }
                     },
-                    model="gemini-decision-1",
+                    model="gemini-decision-2",
                     session_key=f"del_react_{chat_id}",
                     timeout=8.0,
                     allow_nsfw=nsfw,
@@ -3244,7 +3244,7 @@ class SlavikUserbot:
             log.debug("Deletion decision failed chat=%s: %s", chat_id, e)
             return False
         score = float((((res.get("answers") or {}).get("tease")) or {}).get("noul") or 0.0)
-        used = str(res.get("model") or "gemini-decision-1")
+        used = str(res.get("model") or "gemini-decision-2")
         if "scaledown" in used.lower() or "classify-1" in used.lower():
             thr = max(0.54, round(thr - 0.06, 3))
         ok = score >= thr

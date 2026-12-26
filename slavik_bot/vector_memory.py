@@ -522,7 +522,11 @@ class HybridVectorMemory:
         # 4. Calibrated reranking with Decision API (`scaledown/classify-1` in NSFW chats; `gemini-decision-1` + fallback elsewhere)
         reranked = False
         decision_probs: dict[int, float] = {}
-        if use_rerank and len(candidates) > 1 and (self.llm.settings.opencode_go_api_key or self.llm.settings.openrouter_api_key):
+        if use_rerank and len(candidates) > 1 and (
+            self.llm.settings.google_genai_api_keys
+            or self.llm.settings.opencode_go_api_key
+            or self.llm.settings.openrouter_api_key
+        ):
             try:
                 chunk_strs = []
                 for r in candidates:
@@ -542,7 +546,7 @@ class HybridVectorMemory:
                 except Exception:
                     pass
                 scored, _ = await self.llm.score_chat_chunks(
-                    chunk_strs, q, model="gemini-decision-1", batch_size=12, fallback_models=fb_vm, allow_nsfw=allow_nsfw_vm
+                    chunk_strs, q, model="gemini-decision-2", batch_size=12, fallback_models=fb_vm, allow_nsfw=allow_nsfw_vm
                 )
                 for c_idx, prob in scored:
                     decision_probs[int(candidates[c_idx]["id"])] = prob

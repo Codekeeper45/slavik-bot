@@ -185,7 +185,83 @@ def _detect_image_safety_refusal(
 CHAT_FALLBACK_BUDGET_SEC = 150.0
 SYSTEMONE_BASE_URL = "https://opencode.ai/inference/go/systemone/v1"
 EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+GOOGLE_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 LONG_READ_BASE_URL = EMBEDDINGS_BASE_URL
+
+
+def _format_google_decision_input(state: Any) -> Any:
+    """Convert internal Decision `state` (str, dict, or OpenAI-style multimodal list) to Google v1beta/decisions `input`."""
+    if isinstance(state, str):
+        return state
+    if isinstance(state, list):
+        blocks: list[dict[str, Any]] = []
+        for blk in state:
+            if isinstance(blk, str):
+                blocks.append({"type": "text", "text": blk})
+            elif isinstance(blk, dict):
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype == "image_url":
+                    url = str(((blk.get("image_url") or {}) if isinstance(blk.get("image_url"), dict) else {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        head, b64 = url.split(";base64,", 1)
+                        mime = head[5:].strip() or "image/jpeg"
+                        blocks.append({"type": "image", "data": b64, "mime_type": mime})
+                    elif url:
+                        blocks.append({"type": "text", "text": url})
+                elif btype in ("text", "image", "audio", "video", "document"):
+                    blocks.append(dict(blk))
+                else:
+                    blocks.append({"type": "text", "text": json.dumps(blk, ensure_ascii=False)})
+            else:
+                blocks.append({"type": "text", "text": str(blk)})
+        return blocks
+    if isinstance(state, dict):
+        return json.dumps(state, ensure_ascii=False)
+    return str(state)
+
+
+def _format_google_decision_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Normalize internal Decision `questions` to Google v1beta/decisions schema.
+    Note: Google `v1beta/decisions` rejects `criteria.{true,false}` on `noul` questions (HTTP 400),
+    so `noul` criteria dicts are folded cleanly into `instructions`."""
+    clean_qs: dict[str, dict[str, Any]] = {}
+    for qk, qv in questions.items():
+        if not isinstance(qv, dict):
+            continue
+        qtype = str(qv.get("type") or "noul").strip().lower() or "noul"
+        instr = str(qv.get("instructions") or qv.get("prompt") or qv.get("question") or "").strip()
+        if not instr:
+            continue
+        if qtype == "noul":
+            crit = qv.get("criteria")
+            if isinstance(crit, dict):
+                crit_lines = [f"{ck}: {str(cv).strip()}" for ck, cv in crit.items() if str(cv or "").strip()]
+                if crit_lines:
+                    instr = instr + "\n" + "\n".join(crit_lines)
+            clean_qs[str(qk)] = {"type": "noul", "instructions": instr}
+        elif qtype == "choice":
+            entry: dict[str, Any] = {"type": "choice", "instructions": instr}
+            crit = qv.get("criteria")
+            if isinstance(crit, dict):
+                clean_crit = {str(ck): str(cv).strip() for ck, cv in crit.items() if str(cv or "").strip()}
+                if clean_crit:
+                    entry["criteria"] = clean_crit
+            elif isinstance(qv.get("options"), list):
+                entry["options"] = [str(c) for c in qv["options"]]
+            elif isinstance(qv.get("choices"), list):
+                entry["options"] = [str(c) for c in qv["choices"]]
+            clean_qs[str(qk)] = entry
+        elif qtype == "score":
+            entry = {"type": "score", "instructions": instr}
+            crit = qv.get("criteria")
+            if isinstance(crit, list):
+                entry["criteria"] = [str(c) for c in crit]
+            elif isinstance(crit, dict):
+                entry["criteria"] = [f"{ck}: {str(cv).strip()}" for ck, cv in crit.items() if str(cv or "").strip()]
+            clean_qs[str(qk)] = entry
+        else:
+            clean_qs[str(qk)] = {"type": "noul", "instructions": instr}
+    return clean_qs
 LONG_READ_MODEL = "subq-savant-1.4-free"
 # Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
 _OPENCODE_429_UNTIL: float = 0.0
@@ -935,7 +1011,14 @@ class LLMClient:
             return
         cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
         self._google_key_cooldowns = cds
-        dur = 86400.0 if status_code == 404 else (90.0 if status_code == 429 else 300.0)
+        if status_code == 404:
+            dur = 86400.0
+        elif status_code == 402:
+            dur = 21600.0
+        elif status_code == 429:
+            dur = 90.0
+        else:
+            dur = 300.0
         cds[(key_idx, wire_model)] = time.monotonic() + dur
 
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
@@ -971,12 +1054,20 @@ class LLMClient:
             return False
         cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
         now = time.monotonic()
-        return any(float(cds.get((idx, "gemini-embedding-2-preview"), 0.0) or 0.0) <= now for idx in range(len(keys)))
+        return any(float(cds.get((idx, "gemini-embedding-2"), 0.0) or 0.0) <= now for idx in range(len(keys)))
+
+    def has_google_decisions(self, wire_model: str = "gemini-decision-2") -> bool:
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not keys:
+            return False
+        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        now = time.monotonic()
+        return any(float(cds.get((idx, wire_model), 0.0) or 0.0) <= now for idx in range(len(keys)))
 
     def has_embeddings_available(self) -> bool:
-        if self.settings.opencode_go_api_key and not self.is_opencode_go_cooled():
+        if self.has_google_embeddings():
             return True
-        return self.has_google_embeddings()
+        return bool(self.settings.opencode_go_api_key and not self.is_opencode_go_cooled())
 
     def has_custom_systemone(self) -> bool:
         if not (self.custom_base_url and self.custom_api_key):
@@ -992,8 +1083,8 @@ class LLMClient:
         dimensions: int = 768,
         timeout: float = 25.0,
     ) -> list[list[float]]:
-        """Fallback batch embeddings via official Google GenAI `gemini-embedding-2-preview` (768d Matryoshka)."""
-        wire = "gemini-embedding-2-preview"
+        """Direct batch embeddings via official Google GenAI `gemini-embedding-2` (768d Matryoshka, Free Tier key pool)."""
+        wire = "gemini-embedding-2"
         keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
         if not clean_in or not keys:
             return []
@@ -1011,13 +1102,13 @@ class LLMClient:
                 key_val = keys[g_idx]
                 try:
                     if len(chunk) == 1:
-                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:embedContent?key={key_val}"
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:embedContent"
                         payload = {
                             "content": {"parts": [{"text": chunk[0]}]},
                             "outputDimensionality": int(dimensions),
                         }
                     else:
-                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:batchEmbedContents?key={key_val}"
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:batchEmbedContents"
                         payload = {
                             "requests": [
                                 {
@@ -1030,12 +1121,15 @@ class LLMClient:
                         }
                     r = await self._http.post(
                         url,
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "x-goog-api-key": key_val},
                         json=payload,
                         timeout=timeout,
                     )
-                    if r.status_code in (401, 403, 404, 429):
+                    if r.status_code in (401, 402, 403, 404, 429):
                         self._cool_google_key(g_idx, wire, r.status_code)
+                        last_exc = RuntimeError(f"Google embed HTTP {r.status_code}: {r.text[:160]}")
+                        continue
+                    if r.status_code >= 500:
                         last_exc = RuntimeError(f"Google embed HTTP {r.status_code}: {r.text[:160]}")
                         continue
                     r.raise_for_status()
@@ -1054,7 +1148,7 @@ class LLMClient:
                     continue
             if not chunk_vecs:
                 if last_exc:
-                    log.debug("Google gemini-embedding-2-preview fallback failed: %s", str(last_exc)[:160])
+                    log.debug("Google gemini-embedding-2 failed: %s", str(last_exc)[:160])
                 return []
             out_vecs.extend(chunk_vecs)
         self._note_helper("embeddings", True, "")
@@ -1076,17 +1170,18 @@ class LLMClient:
         dimensions: int = 768,
         timeout: float = 25.0,
     ) -> list[list[float]]:
-        """Batch embed texts via OpenCode Go gemini-embedding-2 (Matryoshka 768d), with Google GenAI fallback."""
+        """Batch embed texts via direct official Google GenAI `gemini-embedding-2` key pool FIRST (free tier),
+        falling back to OpenCode Go `gemini-embedding-2` if Google keys are unconfigured or exhausted."""
         global _OPENCODE_429_UNTIL
         if not texts:
             return []
         clean_in = [str(t or "")[:3000] for t in texts]
+        if self.has_google_embeddings():
+            g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
+            if g_res:
+                return g_res
         oc_ready = bool(self.settings.opencode_go_api_key) and (time.monotonic() >= _OPENCODE_429_UNTIL)
         if not oc_ready:
-            if self.has_google_embeddings():
-                g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
-                if g_res:
-                    return g_res
             self._note_helper("embeddings", False)
             return []
         base_model = (model or "gemini-embedding-2").split("/", 1)[-1].strip() or "gemini-embedding-2"
@@ -1104,24 +1199,12 @@ class LLMClient:
                 timeout=timeout,
             )
         except httpx.HTTPError as e:
-            if self.has_google_embeddings():
-                g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
-                if g_res:
-                    return g_res
             self._note_helper("embeddings", False, f"{type(e).__name__}: {e}")
             raise
         if r.status_code == 429:
             self.mark_opencode_go_429(r.text, default_sec=600.0)
-            if self.has_google_embeddings():
-                g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
-                if g_res:
-                    return g_res
         elif r.status_code == 200:
             self.clear_opencode_go_429()
-        elif r.status_code >= 500 and self.has_google_embeddings():
-            g_res = await self._embed_texts_google(clean_in, dimensions=dimensions, timeout=timeout)
-            if g_res:
-                return g_res
         self._note_helper("embeddings", r.status_code == 200, "" if r.status_code == 200 else r.text[:400])
         r.raise_for_status()
         body = r.json()
@@ -1323,12 +1406,142 @@ class LLMClient:
             self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:400])
         raise RuntimeError(f"Custom SystemOne {mdl_wire} HTTP {r.status_code}: {r.text[:200] if not redact_telemetry else 'redacted'}")
 
+    async def _call_google_decisions(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]],
+        *,
+        model: str = "gemini-decision-2",
+        session_key: str = "decision_scout",
+        timeout: float = 15.0,
+        redact_telemetry: bool = False,
+    ) -> dict[str, Any]:
+        """Call official Google Decisions API (`v1beta/decisions`) directly over rotating `GOOGLE_GENAI_API_KEYS` (Free Tier)."""
+        wire_model = (model or "gemini-decision-2").split("/", 1)[-1].strip() or "gemini-decision-2"
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not keys:
+            raise DecisionProviderCooldownError("GOOGLE_GENAI_API_KEYS not configured")
+        clean_qs = _format_google_decision_questions(questions)
+        if not clean_qs:
+            raise ValueError("No valid questions for Google Decisions API")
+        g_input = _format_google_decision_input(state)
+        payload = {
+            "model": wire_model,
+            "input": g_input,
+            "questions": clean_qs,
+        }
+        q_keys = list(clean_qs.keys())[:24]
+        t0 = time.monotonic()
+        deadline = t0 + max(1.5, float(timeout))
+        max_tries = min(len(keys), 6)
+        last_err: Optional[Exception] = None
+        saw_cooldown = False
+        for _attempt in range(max_tries):
+            rem = deadline - time.monotonic()
+            if rem <= 0.35:
+                last_err = asyncio.TimeoutError(f"Google Decisions {wire_model} timeout")
+                break
+            g_idx, _ = self._pick_google_key(wire_model)
+            if g_idx < 0:
+                saw_cooldown = True
+                break
+            key_val = keys[g_idx]
+            per_try = min(rem, max(2.0, float(timeout) * 0.65 if _attempt == 0 and max_tries > 1 else rem))
+            try:
+                r = await asyncio.wait_for(
+                    self._http.post(
+                        GOOGLE_DECISIONS_URL,
+                        headers={"Content-Type": "application/json", "x-goog-api-key": key_val},
+                        json=payload,
+                        timeout=per_try,
+                    ),
+                    timeout=per_try + 0.4,
+                )
+            except Exception as e:
+                last_err = RuntimeError(type(e).__name__) if redact_telemetry else e
+                continue
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict) and isinstance(data.get("answers"), dict) and data["answers"]:
+                    out_data = dict(data)
+                    dec_mdl = f"google/{wire_model}"
+                    out_data["model"] = dec_mdl
+                    usage_raw = dict(data.get("usage") or {})
+                    dec_in_tok = int(usage_raw.get("total_input_tokens") or usage_raw.get("input_tokens") or usage_raw.get("total_tokens") or 0)
+                    usage_raw["input_tokens"] = dec_in_tok
+                    out_data["usage"] = usage_raw
+                    ans_compact = {
+                        k: (
+                            round(float(v["noul"]), 4)
+                            if isinstance(v, dict) and v.get("noul") is not None
+                            else v
+                        )
+                        for k, v in list(data["answers"].items())[:24]
+                    }
+                    dec_ms = int((time.monotonic() - t0) * 1000)
+                    emit_event(
+                        "decision_api_call",
+                        ok=True,
+                        ms=dec_ms,
+                        echo_info=False,
+                        data={
+                            "model": dec_mdl,
+                            "session_key": session_key,
+                            "question_keys": q_keys,
+                            **({} if redact_telemetry else {"answers": ans_compact}),
+                            "input_tokens": dec_in_tok,
+                        },
+                    )
+                    self._dispatch_usage(
+                        subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
+                        model=dec_mdl,
+                        input_tokens=dec_in_tok,
+                        output_tokens=0,
+                        latency_ms=dec_ms,
+                        ok=True,
+                    )
+                    return out_data
+                last_err = RuntimeError(f"Google Decisions {wire_model} empty answers")
+                continue
+            if r.status_code in (401, 402, 403, 404, 429):
+                self._cool_google_key(g_idx, wire_model, r.status_code)
+                saw_cooldown = True
+                last_err = DecisionProviderCooldownError(
+                    f"Google Decisions {wire_model} HTTP {r.status_code}: {r.text[:180] if not redact_telemetry else 'redacted'}"
+                )
+                continue
+            if r.status_code >= 500:
+                last_err = RuntimeError(
+                    f"Google Decisions {wire_model} HTTP {r.status_code}: {r.text[:180] if not redact_telemetry else 'redacted'}"
+                )
+                continue
+            body_low = (r.text or "").lower()
+            if r.status_code == 400 and any(
+                tok in body_low
+                for tok in (
+                    "safety", "prohibited", "blocked", "policy", "harm", "sexual",
+                    "harassment", "hate", "unsafe", "content_filter", "moderation",
+                    "recitation", "explicit", "nsfw", "sensitive", "filtered",
+                )
+            ):
+                raise DecisionSafetyRefusalError(
+                    f"Google Decisions {wire_model} HTTP 400: {r.text[:220] if not redact_telemetry else 'redacted'}"
+                )
+            raise RuntimeError(
+                f"Google Decisions {wire_model} HTTP {r.status_code}: {r.text[:220] if not redact_telemetry else 'redacted'}"
+            )
+        if saw_cooldown and not isinstance(last_err, asyncio.TimeoutError):
+            raise last_err if isinstance(last_err, DecisionProviderCooldownError) else DecisionProviderCooldownError(
+                f"Google Decisions {wire_model} keys cooled/unavailable"
+            )
+        raise last_err or DecisionProviderCooldownError(f"Google Decisions {wire_model} unavailable")
+
     async def decision_evaluate(
         self,
         state: Any,
         questions: dict[str, dict[str, Any]],
         *,
-        model: str = "gemini-decision-1",
+        model: Optional[str] = None,
         session_key: str = "decision_scout",
         timeout: float = 25.0,
         allow_fallback: bool = True,
@@ -1417,7 +1630,7 @@ class LLMClient:
         state: Any,
         questions: dict[str, dict[str, Any]],
         *,
-        model: str = "gemini-decision-1",
+        model: Optional[str] = None,
         session_key: str = "decision_scout",
         timeout: float = 25.0,
         allow_fallback: bool = True,
@@ -1427,11 +1640,10 @@ class LLMClient:
         redact_telemetry: bool = False,
     ) -> dict[str, Any]:
         """Evaluate typed yes/no ('noul'), 'choice', or 'score' questions.
-        - When `allow_nsfw=True` (text state & OpenRouter key present): uses uncensored `scaledown/classify-1` FIRST,
-          falling back to OpenCode Go SystemOne (`gpt-6-luna-decision` before `gemini-decision-1`) on transport error/402.
-        - Otherwise: uses fast OpenCode Go SystemOne (`gemini-decision-1`) FIRST, automatically falling back to
-          `gpt-6-luna-decision` and `scaledown/classify-1` on Google safety/censorship HTTP 400 or OpenCode Go HTTP 429!
-        """
+        - Primary when `GOOGLE_GENAI_API_KEYS` configured: direct official Google `v1beta/decisions` (`gemini-decision-2`)
+          rotating across all free-tier keys (handles text + multimodal images + spicy Russian chat cleanly).
+        - Fallbacks: OpenCode Go SystemOne (`gemini-decision-2` / `gpt-6-luna-decision`), Custom SystemOne (`jev-1.14`),
+          and uncensored OpenRouter `scaledown/classify-1` on safety/rate-limit errors."""
         excl = {str(x).strip().lower() for x in (excluded_models or set()) if x}
         if allow_short_timeout:
             excl.add("scaledown")
@@ -1442,7 +1654,9 @@ class LLMClient:
             and "scaledown/classify-1" not in excl
         )
         if can_scaledown and time.monotonic() < getattr(self, "_decisions_402_until", 0.0):
-            if not self.settings.opencode_go_api_key or (not allow_fallback and (allow_nsfw or "classify-1" in str(model))):
+            if not self.settings.opencode_go_api_key and not self.has_google_decisions() or (
+                not allow_fallback and (allow_nsfw or "classify-1" in str(model))
+            ):
                 raise DecisionProviderCooldownError("OpenRouter Decisions HTTP 402 cooldown")
             can_scaledown = False
         opencode_avail = bool(self.settings.opencode_go_api_key) and ("systemone_all" not in excl)
@@ -1453,24 +1667,65 @@ class LLMClient:
             and f"{CUSTOM_PREFIX}jev-1.14" not in excl
             and "custom_systemone" not in excl
         )
-        if not opencode_avail and not can_scaledown and not can_custom_so:
-            raise DecisionProviderCooldownError("Decision providers unavailable or excluded")
 
         t0_dec = time.monotonic()
-        base_model = (model or "gemini-decision-1").split("/", 1)[-1].strip() or "gemini-decision-1"
+        explicit_d2 = bool(model and "gemini-decision-2" in str(model).lower())
+        base_model = (model or "gemini-decision-2").split("/", 1)[-1].strip() or "gemini-decision-2"
+        g_dec_wire = base_model if base_model in ("gemini-decision-2", "gemini-decision-1") else ""
+        can_google_dec = bool(
+            g_dec_wire
+            and self.has_google_decisions(g_dec_wire)
+            and g_dec_wire not in excl
+            and f"google/{g_dec_wire}" not in excl
+            and "google_decisions" not in excl
+        )
+        if not opencode_avail and not can_scaledown and not can_custom_so and not can_google_dec:
+            raise DecisionProviderCooldownError("Decision providers unavailable or excluded")
+
         q_keys = list(questions.keys())[:24]
         total_budget = float(timeout) if allow_short_timeout else max(2.5, float(timeout))
         deadline_mono = t0_dec + total_budget + (0 if allow_short_timeout else 1.0)
         last_err: Optional[Exception] = None
+        saw_censorship_400 = False
+        google_safety_refused = False
 
-        # Route 1: Direct uncensored `scaledown/classify-1` primary when allow_nsfw=True (for legacy decision-1)
-        # OR explicit scaledown model OR OpenCode Go unavailable/cooled.
-        # Note: `gemini-decision-2` passes spicy Russian chat cleanly without HTTP 400 and calibrates much sharper;
-        # when explicitly requested, try it first and fall back to gpt-6-luna-decision only on real errors.
+        # Route 0: Direct official Google `v1beta/decisions` (`gemini-decision-2` / `gemini-decision-1`) over rotating
+        # `GOOGLE_GENAI_API_KEYS` (Free Tier) whenever available and not explicitly routed to ScaleDown.
+        sd_explicit = "scaledown" in str(model or "").lower() or "classify-1" in str(model or "").lower()
+        if can_google_dec and not sd_explicit and not (allow_nsfw and base_model == "gemini-decision-1" and can_scaledown):
+            rem_g = deadline_mono - time.monotonic()
+            has_other_fb = allow_fallback and (
+                (opencode_avail and not opencode_cooled) or can_custom_so or can_scaledown
+            )
+            g_budget = min(rem_g, max(3.5, total_budget * (0.72 if has_other_fb else 1.0)))
+            try:
+                return await self._call_google_decisions(
+                    state,
+                    questions,
+                    model=g_dec_wire,
+                    session_key=session_key,
+                    timeout=g_budget,
+                    redact_telemetry=redact_telemetry,
+                )
+            except DecisionSafetyRefusalError as e_gs:
+                last_err = e_gs
+                saw_censorship_400 = True
+                google_safety_refused = True
+                log.warning("Google Decisions %s safety refusal, trying uncensored fallback", g_dec_wire)
+                if not allow_fallback:
+                    raise
+            except Exception as e_g:
+                last_err = RuntimeError(type(e_g).__name__) if redact_telemetry else e_g
+                log.warning("Google Decisions %s failed (%s), trying fallback", g_dec_wire, str(last_err)[:160])
+                if not allow_fallback:
+                    raise
+
+        # Route 1: Direct uncensored `scaledown/classify-1` primary when allow_nsfw=True (without direct Google keys
+        # or explicit gemini-decision-2) OR explicit scaledown model OR OpenCode Go unavailable/cooled OR Google safety-refused.
         sd_first = can_scaledown and (
-            (allow_nsfw and base_model != "gemini-decision-2")
-            or "scaledown" in str(model or "").lower()
-            or "classify-1" in str(model or "").lower()
+            google_safety_refused
+            or (allow_nsfw and not explicit_d2)
+            or sd_explicit
             or (not opencode_avail)
             or (opencode_cooled and allow_fallback)
         )
@@ -1507,16 +1762,17 @@ class LLMClient:
                 except Exception as e_cso:
                     last_err = RuntimeError(type(e_cso).__name__) if redact_telemetry else e_cso
                     log.warning("Custom SystemOne jev-1.14 fallback failed: %s", str(last_err)[:180])
-            if opencode_cooled and not sd_tried:
+            if opencode_cooled and not sd_tried and not can_google_dec:
                 raise DecisionProviderCooldownError("SystemOne HTTP 429 cooldown active (OpenCode Go usage limit)")
             raise last_err or DecisionProviderCooldownError("Decision provider unavailable")
 
         if base_model == "classify-1":
-            base_model = "gemini-decision-1"
-        # In allow_nsfw chats (when ScaleDown is unavailable), try gpt-6-luna-decision BEFORE gemini-decision-1
-        # to avoid guaranteed Google Prohibited Use HTTP 400 rejections on spicy chat slices.
-        if allow_nsfw and allow_fallback and base_model == "gemini-decision-1":
-            raw_cands = ["gpt-6-luna-decision", "gemini-decision-1"]
+            base_model = "gemini-decision-2"
+        # In allow_nsfw chats (or after Google safety refusal), try gpt-6-luna-decision BEFORE gemini-decision-*
+        if google_safety_refused:
+            raw_cands = ["gpt-6-luna-decision"]
+        elif allow_nsfw and allow_fallback and not explicit_d2:
+            raw_cands = ["gpt-6-luna-decision", base_model]
         else:
             raw_cands = [base_model]
             if allow_fallback and base_model != "gpt-6-luna-decision":
@@ -1526,7 +1782,6 @@ class LLMClient:
             raise last_err or DecisionProviderCooldownError("All SystemOne decision candidates excluded")
         n_429 = 0
         last_429_body = ""
-        saw_censorship_400 = False
         for idx_c, cand in enumerate(candidates):
             rem_s = deadline_mono - time.monotonic()
             if rem_s <= (0 if allow_short_timeout else 0.4):
@@ -1790,7 +2045,7 @@ class LLMClient:
         chunks: list[str],
         query: str,
         *,
-        model: str = "gemini-decision-1",
+        model: str = "gemini-decision-2",
         batch_size: int = 10,
         fallback_models: Optional[list[str]] = None,
         allow_nsfw: bool = False,
@@ -3370,17 +3625,16 @@ class LLMClient:
             )
             return verdict
 
-        # Primary: OpenCode Go gemini-decision-1 multimodal 4-category check across EVERY sampled frame
-        # (skipped briefly during an active OpenCode Go 429 cooldown so image checks don't stall on quota errors).
+        # Primary: direct Google `gemini-decision-2` (13 free keys) or OpenCode Go multimodal 4-category check across EVERY sampled frame
         now_m = time.monotonic()
         opencode_rate_limited = now_m < max(
             float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
             _OPENCODE_429_UNTIL,
         )
-        if self.settings.opencode_go_api_key and not opencode_rate_limited:
+        if self.has_google_decisions("gemini-decision-2") or (self.settings.opencode_go_api_key and not opencode_rate_limited):
             try:
                 worst_scores: dict[str, float] = {k: 0.0 for k in q_map}
-                used_m = "opencode-go/gemini-decision-1"
+                used_m = "google/gemini-decision-2"
 
                 async def _check_one_frame(fr_bytes: bytes, fr_mime: str) -> dict[str, float]:
                     nonlocal used_m
@@ -3388,16 +3642,16 @@ class LLMClient:
                     res = await self.decision_evaluate(
                         state=[{"type": "image_url", "image_url": {"url": f"data:{fr_mime};base64,{b64}"}}],
                         questions=q_map,
-                        model="gemini-decision-1",
+                        model="gemini-decision-2",
                         session_key="image_safety",
                         timeout=22.0,
                         allow_fallback=False,  # NEVER blindly fall back to text-only decision model!
                     )
                     ans = res.get("answers")
                     if not isinstance(ans, dict):
-                        raise ValueError("Missing answers dict from SystemOne")
-                    m_name = str(res.get("model") or "gemini-decision-1")
-                    used_m = m_name if m_name.startswith("opencode-go/") else f"opencode-go/{m_name}"
+                        raise ValueError("Missing answers dict from Decision API")
+                    m_name = str(res.get("model") or "gemini-decision-2")
+                    used_m = m_name if m_name.startswith(("google/", "opencode-go/", "openrouter/", CUSTOM_PREFIX)) else f"opencode-go/{m_name}"
                     out_s: dict[str, float] = {}
                     for k in q_map:
                         entry = ans.get(k)
@@ -3607,7 +3861,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
         }
-        vision_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+        vision_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
         dead_km = getattr(self, "_gemini_dead_km", None)
         if dead_km is None:
             dead_km = self._gemini_dead_km = set()
@@ -3681,7 +3935,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1536 if timestamps else 1024},
         }
-        stt_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+        stt_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
         dead_km = getattr(self, "_gemini_dead_km", None)
         if dead_km is None:
             dead_km = self._gemini_dead_km = set()

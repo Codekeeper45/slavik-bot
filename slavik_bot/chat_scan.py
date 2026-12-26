@@ -750,7 +750,7 @@ async def scan_matrix(
         so_ok = (
             "systemone_all" not in circuit.disabled_decision
             and not (
-                "gemini-decision-1" in circuit.disabled_decision
+                "gemini-decision-2" in circuit.disabled_decision
                 and "gpt-6-luna-decision" in circuit.disabled_decision
             )
         )
@@ -792,7 +792,7 @@ async def scan_matrix(
                     res = await llm.decision_evaluate(
                         state_str,
                         q_map,
-                        model="gemini-decision-1",
+                        model="gemini-decision-2",
                         session_key=f"chat_scan_b{b_idx}",
                         timeout=22.0,
                         allow_nsfw=allow_nsfw,
@@ -816,7 +816,7 @@ async def scan_matrix(
                         scores[ci][wi] = score
                     return
                 except DecisionSafetyRefusalError as exc:
-                    circuit.disabled_decision.add("gemini-decision-1")
+                    circuit.disabled_decision.add("gemini-decision-2")
                     circuit.provider_refusals.append(f"decision_safety:{str(exc)[:80]}")
                     circuit.record_fallback("decision_safety_400")
                 except DecisionProviderCooldownError as exc:
@@ -833,7 +833,7 @@ async def scan_matrix(
                     if "429" in low_e or "gousagelimiterror" in low_e or "usage limit" in low_e:
                         circuit.disabled_decision.add("systemone_all")
                     if is_policy_refusal(low_e, is_error=True):
-                        circuit.disabled_decision.add("gemini-decision-1")
+                        circuit.disabled_decision.add("gemini-decision-2")
                         circuit.provider_refusals.append("decision:safety")
                     circuit.record_fallback(f"decision_err:{type(exc).__name__}")
                     log.warning("chat_scan Decision batch %d failed (%s), routing remaining to fast fallback", b_idx, str(exc)[:140])
