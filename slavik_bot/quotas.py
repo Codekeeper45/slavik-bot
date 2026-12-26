@@ -384,10 +384,14 @@ class QuotaManager:
                 raw_cm = int((chat or {}).get("daily_msg_limit") or 0)
                 cap_cm = (raw_cm + int(cb_o["extra_msg"])) if raw_cm > 0 else 0
                 if cap_cm > 0 and cb_o["msg_used"] >= cap_cm:
+                    warn_o = (not silent) and (not bool(cb_o.get("warned_chat", 0)))
+                    if warn_o:
+                        await self.db.mark_chat_budget_warned(day, chat_id)
+                    custom_stub_o = ((chat or {}).get("limit_stub_text") or "").strip()
                     return QuotaDecision(
                         allowed=False,
-                        should_warn=False,
-                        warning_text="",
+                        should_warn=warn_o,
+                        warning_text="" if silent else (custom_stub_o or "Всё, общий дневной бюджет чата на сегодня выжгли, отдыхаю до завтра"),
                         reason="chat_daily_msg_limit",
                         tier="owner",
                     )

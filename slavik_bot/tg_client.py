@@ -4242,6 +4242,12 @@ class SlavikUserbot:
                                     media_type="system_quota_notice",
                                     media_desc="Системное уведомление о лимите (отправлено автоматически кодом, не твоя реплика)",
                                 )
+                                if not is_dm:
+                                    self._schedule_auto_delete(
+                                        chat_id,
+                                        [int(mid_q) for mid_q in _sent_qw if int(mid_q or 0) > 0],
+                                        delay_sec=30.0,
+                                    )
                         except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                             await self._handle_chat_access_error(chat_id, chat_title, ae)
                     return
@@ -7510,6 +7516,24 @@ class SlavikUserbot:
         if not notes:
             return "", progress_nudged, budget_time_nudged
         return "\n[turn_meta: " + " | ".join(notes) + "]", progress_nudged, budget_time_nudged
+
+    def _schedule_auto_delete(self, chat_id: int, msg_ids: list[int], delay_sec: float = 30.0) -> None:
+        """Delete ephemeral system notices (like quota warnings) in group chats after `delay_sec` (mirrors /сллимит)."""
+        ids = [int(i) for i in (msg_ids or []) if int(i or 0) > 0]
+        if not ids or delay_sec <= 0 or self.client is None:
+            return
+
+        async def _del() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                await self.client.delete_messages(chat_id, ids)
+                await self.db.delete_messages_by_ids(chat_id, ids)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self._spawn_bg(_del())
 
     @staticmethod
     def _is_duplicate_of_sent(candidate: str, sent_texts: list[str]) -> bool:

@@ -310,3 +310,56 @@ async def test_style_coach_cools_404_and_walks_three_step_failover():
     )
     assert r2["ok"] is True
     assert calls == ["custom/gemini-4-hydrogen"]
+
+
+@pytest.mark.asyncio
+async def test_strict_chat_quota_warns_once_and_auto_deletes_in_groups(tmp_path):
+    import asyncio
+    from slavik_bot.db import Database
+    from slavik_bot.quotas import QuotaManager
+
+    db = Database(str(tmp_path / "q_test.db"))
+    await db.connect()
+    try:
+        cid = -1002567687026
+        await db.upsert_chat(cid, "Тостер Скрипт (Chat)", "TosterScriptChat", "group")
+        await db.update_chat(
+            cid,
+            enabled=1,
+            daily_msg_limit=50, user_daily_msg_limit=3, daily_art_limit=20, user_daily_art_limit=3,
+            strict_hard_limits=1, silent_on_limit=0,
+        )
+        qm = QuotaManager(db, owner_id=1529155574)
+        # 3 requests allowed; record_extra_outgoing (bubbles/art delivery) is a strict no-op
+        for _ in range(3):
+            dec = await qm.check_and_consume(cid, 327666742, kind="msg", is_dm=False, display_name="Sērhaal")
+            assert dec.allowed is True
+            await qm.record_extra_outgoing(cid, delta_msg=2)
+        # 4th request denied: warns ONCE with human-readable notice even with strict_hard_limits=1!
+        d4 = await qm.check_and_consume(cid, 327666742, kind="msg", is_dm=False, display_name="Sērhaal")
+        assert d4.allowed is False
+        assert d4.reason == "user_daily_msg_limit"
+        assert d4.should_warn is True
+        assert "Sērhaal" in d4.warning_text and "3/3" in d4.warning_text
+        # 5th request denied: silent (only 1 warning per exhaustion)
+        d5 = await qm.check_and_consume(cid, 327666742, kind="msg", is_dm=False, display_name="Sērhaal")
+        assert d5.allowed is False
+        assert d5.should_warn is False
+
+        # Verify SlavikUserbot._schedule_auto_delete deletes from Telegram and DB after delay
+        deleted_tg: list[tuple[int, list[int]]] = []
+        deleted_db: list[tuple[int, list[int]]] = []
+        tasks: list[asyncio.Task] = []
+
+        bot = SlavikUserbot.__new__(SlavikUserbot)
+        bot.client = SimpleNamespace(delete_messages=AsyncMock(side_effect=lambda c, ids: deleted_tg.append((c, list(ids)))))
+        bot.db = SimpleNamespace(delete_messages_by_ids=AsyncMock(side_effect=lambda c, ids: deleted_db.append((c, list(ids)))))
+        bot._spawn_bg = lambda coro: tasks.append(asyncio.create_task(coro))
+        bot._schedule_auto_delete(cid, [819999], delay_sec=0.01)
+        assert len(tasks) == 1
+        await tasks[0]
+        assert deleted_tg == [(cid, [819999])]
+        assert deleted_db == [(cid, [819999])]
+    finally:
+        await db.close()
+

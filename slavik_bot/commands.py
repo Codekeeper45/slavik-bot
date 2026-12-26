@@ -891,8 +891,9 @@ class CommandHandler:
         q = await self.quotas.check_and_consume(event.chat_id, sender_id, kind="art", is_dm=is_dm)
         if not q.allowed:
             if q.should_warn and q.warning_text:
-                await self.sender.send_burst(
-                    client, event.chat_id, q.warning_text, reply_to=event.id, burst_enabled=False
+                await self._send_cmd_reply(
+                    client, event.chat_id, q.warning_text,
+                    reply_to=event.id, is_dm=is_dm, parse_mode=None, auto_delete_sec=30.0,
                 )
             return True
 
