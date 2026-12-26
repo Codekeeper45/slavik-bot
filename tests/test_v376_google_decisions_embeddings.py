@@ -226,3 +226,49 @@ def test_pricing_free_tier_google_models_zero_usd():
     ):
         usd, _ = estimate_usage_cost(model=m, input_tokens=1_000_000, output_tokens=100_000)
         assert usd == 0.0, f"{m} should be $0.00 free tier, got {usd}"
+
+
+@pytest.mark.asyncio
+async def test_art_review_can_redo_false_never_asks_for_redo_or_leaks_fix_as_caption(tmp_path):
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+    from slavik_bot.db import Database
+    from slavik_bot.art_review import ask_slavik_about_art
+
+    db = Database(tmp_path / "art_review_v376.db")
+    await db.connect()
+    try:
+        await db.upsert_chat(-100777, "Тест")
+        seen_prompts: list[str] = []
+
+        async def _fake_chat(messages, **kw):
+            parts = messages[1]["content"]
+            seen_prompts.append("\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"))
+            return {"content": '{"do": "send", "say": "", "original": false}'}
+
+        call = await ask_slavik_about_art(
+            db=db, llm=NS(chat_complete=_fake_chat), settings=Settings(),
+            chat=await db.get_chat(-100777), author="Снежана",
+            order="Посади меня на ёлку", full_order="Добавь Снежану на ветку",
+            remark="Пропал золотой шар || FIX: restore gold ball",
+            image_part=None, original_part={"type": "text", "text": "orig"},
+            can_redo=False, can_say=True, redone=True,
+        )
+        assert call.available is True and call.redo is False and call.say == ""
+        prompt = seen_prompts[0]
+        assert "выбирай redo" not in prompt
+        assert "только если картинка реально чистая" not in prompt
+        assert "НЕ пиши в `say` команды художнику" in prompt
+
+        # If a model still returns matching fix & say when can_redo=False, say is cleared
+        call_dup = await ask_slavik_about_art(
+            db=db,
+            llm=NS(chat_complete=AsyncMock(return_value={"content": '{"do": "redo", "fix": "Верни шар", "say": "Верни шар"}'})),
+            settings=Settings(),
+            chat=await db.get_chat(-100777), author="Снежана",
+            order="Посади меня на ёлку", full_order="Добавь Снежану на ветку",
+            remark="Пропал шар", image_part=None, can_redo=False, can_say=True, redone=True,
+        )
+        assert call_dup.available is True and call_dup.redo is False and call_dup.say == ""
+    finally:
+        await db.close()
