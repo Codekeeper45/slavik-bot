@@ -33,15 +33,32 @@ def _tiny_png_bytes() -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Embro's #1278472: calendar dates vs time-of-day ambiguity in chat_read_history
+# Pure-agency #1278472: factual coverage & author activity on empty chat_read_history
 # ---------------------------------------------------------------------------
 
-def test_1278472_empty_intraday_time_range_hints_calendar_dates(tmp_path):
+def test_1278472_empty_history_returns_pure_facts_without_nudge(tmp_path):
+    from datetime import datetime
+    from slavik_bot.time_parser import TZ_LOCAL
+
     async def _run():
         db = Database(tmp_path / "dates.db")
         await db.connect()
         try:
-            await db.upsert_chat(-1002008269986, "База Бубра", "", "supergroup")
+            cid = -1002008269986
+            uid = 6381212377
+            await db.upsert_chat(cid, "База Бубра", "", "supergroup")
+            # Seed cached chat messages (Dec 18..25) and Zaxar20 activity on Dec 25 at 03:30-03:45 and 20:10-20:20 UTC+5
+            rows_seed = [
+                (cid, 1267996, 111, "Other", "", None, "old", "", "", 0, datetime(2026, 12, 18, 17, 54, tzinfo=TZ_LOCAL).timestamp()),
+                (cid, 1277072, uid, "Zaxar20", "", None, "m1", "", "", 0, datetime(2026, 12, 25, 3, 30, tzinfo=TZ_LOCAL).timestamp()),
+                (cid, 1277099, uid, "Zaxar20", "", None, "m2", "", "", 0, datetime(2026, 12, 25, 3, 45, tzinfo=TZ_LOCAL).timestamp()),
+                (cid, 1278400, uid, "Zaxar20", "", None, "m3", "", "", 0, datetime(2026, 12, 25, 20, 10, tzinfo=TZ_LOCAL).timestamp()),
+            ]
+            await db.conn.executemany(
+                "INSERT INTO messages(chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                rows_seed,
+            )
+            await db.conn.commit()
             ctx = ToolContext(
                 settings=Settings(db_path=tmp_path / "dates.db"),
                 db=db,
@@ -53,10 +70,10 @@ def test_1278472_empty_intraday_time_range_hints_calendar_dates(tmp_path):
                 fish=None,
                 sandbox=None,
                 client=None,
-                chat_id=-1002008269986,
-                chat={"chat_id": -1002008269986, "title": "База Бубра"},
+                chat_id=cid,
+                chat={"chat_id": cid, "title": "База Бубра"},
                 msg_id=1278462,
-                sender_id=6381212377,
+                sender_id=uid,
                 sender_name="Zaxar20",
             )
             ex = ToolExecutor(ctx)
@@ -64,7 +81,11 @@ def test_1278472_empty_intraday_time_range_hints_calendar_dates(tmp_path):
             async def fake_fetch(**kwargs: Any):
                 return [], "с 2026-12-25 12:00 по 2026-12-25 14:00"
 
+            async def fake_resolve(name: str):
+                return uid, "Zaxar20", ""
+
             ex._fetch_tg_history = fake_fetch  # type: ignore[method-assign]
+            ex._resolve_user = fake_resolve  # type: ignore[method-assign]
             out = await dispatch_chat_history_tool(
                 ex,
                 "chat_read_history",
@@ -76,18 +97,13 @@ def test_1278472_empty_intraday_time_range_hints_calendar_dates(tmp_path):
                 },
             )
             assert out is not None
-            assert "КАЛЕНДАРНЫЕ ДАТЫ" in out
-            assert "2026-12-12" in out and "2026-12-14" in out
-            assert "sender='Zaxar20'" in out
-
-            # When querying early in the month (e.g. Jan 5, hours 12..14), rolls back to previous month (Dec 12..14)
-            out_prev = await dispatch_chat_history_tool(
-                ex,
-                "chat_read_history",
-                {"mode": "range", "date_from": "2027-01-05 12:00", "date_to": "2027-01-05 14:00"},
-            )
-            assert out_prev is not None
-            assert "2026-12-12" in out_prev and "2026-12-14" in out_prev
+            # Pure facts: cache bounds, author span, and actual active hours on queried day
+            assert "Кэш чата: 4 сообщ., период 2026-12-18..2026-12-25 UTC+5" in out
+            assert "Автор «Zaxar20» в кэше: 3 сообщ., даты 2026-12-25..2026-12-25 UTC+5" in out
+            assert "За 2026-12-25 в кэше у автора: 3 сообщ. (окна активности: 03:30–03:45, 20:10 UTC+5)" in out
+            # Zero hardcoded nudges or guesses about dates vs hours!
+            assert "Подсказка" not in out
+            assert "КАЛЕНДАРНЫЕ ДАТЫ" not in out
         finally:
             await db.close()
 

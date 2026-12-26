@@ -6,9 +6,8 @@ formatting, untrusted-data wrapping, thread-aware forum links, and cursor/covera
 from __future__ import annotations
 
 import asyncio
-import calendar
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..burst_sender import build_tg_msg_url
@@ -16,61 +15,102 @@ from ..time_parser import TZ_LOCAL
 from .batch_helpers import format_reactions_inline
 from ._shared import wrap_untrusted
 
-_SAME_DAY_TIME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::\d{2})?$")
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\b")
 
 
-async def _ambiguous_time_vs_date_hint(
+def _compact_time_windows(timestamps: list[float], *, gap_sec: float = 3600.0, max_windows: int = 5) -> str:
+    """Group sorted Unix timestamps into compact local HH:MM–HH:MM activity intervals."""
+    if not timestamps:
+        return ""
+    spans: list[tuple[float, float]] = []
+    cur_s = cur_e = timestamps[0]
+    for ts in timestamps[1:]:
+        if (ts - cur_e) > gap_sec:
+            spans.append((cur_s, cur_e))
+            cur_s = cur_e = ts
+        else:
+            cur_e = ts
+    spans.append((cur_s, cur_e))
+    parts: list[str] = []
+    for s_ts, e_ts in spans[:max_windows]:
+        s_hm = datetime.fromtimestamp(s_ts, TZ_LOCAL).strftime("%H:%M")
+        e_hm = datetime.fromtimestamp(e_ts, TZ_LOCAL).strftime("%H:%M")
+        parts.append(s_hm if s_hm == e_hm else f"{s_hm}–{e_hm}")
+    if len(spans) > max_windows:
+        parts.append("…")
+    return ", ".join(parts)
+
+
+async def _empty_history_facts(
     executor: Any,
     df: str,
     dt_: str,
     snd_f: str,
 ) -> str:
-    """When an intra-day HH:MM..HH:MM query returns 0 rows and hours look like day-of-month numbers (e.g. 12..14),
-    hint the agent that Russian «от 12 до 14» often means calendar dates (12–14 of the month) rather than hours."""
-    m1 = _SAME_DAY_TIME_RE.match(df)
-    m2 = _SAME_DAY_TIME_RE.match(dt_)
-    if not (m1 and m2):
-        return ""
-    y1, mo1, d1, h1, min1 = (int(x) for x in m1.groups())
-    y2, mo2, d2, h2, min2 = (int(x) for x in m2.groups())
-    if (y1, mo1, d1) != (y2, mo2, d2) or min1 != 0 or min2 != 0:
-        return ""
-    if not (1 <= h1 < h2 <= 31):
-        return ""
-    # Candidate calendar dates: same month if h1 <= queried day, else previous month
-    cy, cmo = y1, mo1
-    if h1 > d1:
-        cmo -= 1
-        if cmo <= 0:
-            cmo = 12
-            cy -= 1
-    max_day = calendar.monthrange(cy, cmo)[1]
-    if h1 > max_day:
-        return ""
-    end_day = min(h2, max_day)
-    cand_from = f"{cy:04d}-{cmo:02d}-{h1:02d}"
-    cand_to = f"{cy:04d}-{cmo:02d}-{end_day:02d}"
-    cache_note = ""
+    """Return objective coverage/activity facts on an empty history query (zero guesses or imperative nudges)."""
     c = executor.ctx
-    if c.db is not None and getattr(c.db, "ro_conn", None) is not None:
-        try:
-            cur_c = await c.db.ro_conn.execute(
-                "SELECT MIN(ts) AS mn, MAX(ts) AS mx FROM messages WHERE chat_id = ?",
-                (int(c.chat_id),),
+    rc = getattr(c.db, "ro_conn", None) if c.db is not None else None
+    if rc is None:
+        return ""
+    facts: list[str] = []
+    try:
+        cur_c = await rc.execute(
+            "SELECT COUNT(*) AS cnt, MIN(ts) AS mn, MAX(ts) AS mx FROM messages WHERE chat_id = ?",
+            (int(c.chat_id),),
+        )
+        crow = await cur_c.fetchone()
+        if crow and int(crow["cnt"] or 0) > 0 and crow["mn"] and crow["mx"]:
+            mn_d = datetime.fromtimestamp(float(crow["mn"]), TZ_LOCAL).strftime("%Y-%m-%d")
+            mx_d = datetime.fromtimestamp(float(crow["mx"]), TZ_LOCAL).strftime("%Y-%m-%d")
+            facts.append(
+                f"Кэш чата: {int(crow['cnt'])} сообщ., период {mn_d}..{mx_d} UTC+5 "
+                "(более ранние даты доступны через Telegram API)."
             )
-            crow = await cur_c.fetchone()
-            if crow and crow["mn"]:
-                mn_s = datetime.fromtimestamp(float(crow["mn"]), TZ_LOCAL).strftime("%Y-%m-%d")
-                cache_note = f" (локальный кэш чата с {mn_s}, но date_from сам дозагрузит старые даты из Telegram)"
+    except Exception:
+        pass
+
+    if snd_f:
+        uid: Optional[int] = None
+        try:
+            uid, _, _ = await executor._resolve_user(snd_f)
         except Exception:
-            pass
-    snd_arg = f", sender={snd_f!r}" if snd_f else ""
-    return (
-        f"\n💡 Подсказка: запрос «от {h1} до {h2}» без «часов/:00» часто означает КАЛЕНДАРНЫЕ ДАТЫ "
-        f"({cand_from}..{cand_to}), а не время суток {h1:02d}:00–{h2:02d}:00! "
-        f"Если пользователь имел в виду числа месяца — проверь "
-        f"chat_read_history(mode='range', date_from='{cand_from}', date_to='{cand_to}'{snd_arg}){cache_note}."
-    )
+            uid = None
+        if uid:
+            try:
+                cur_a = await rc.execute(
+                    "SELECT COUNT(*) AS cnt, MIN(ts) AS mn, MAX(ts) AS mx FROM messages WHERE chat_id = ? AND sender_id = ?",
+                    (int(c.chat_id), int(uid)),
+                )
+                arow = await cur_a.fetchone()
+                a_cnt = int(arow["cnt"] or 0) if arow else 0
+                if a_cnt > 0 and arow["mn"] and arow["mx"]:
+                    a_mn = datetime.fromtimestamp(float(arow["mn"]), TZ_LOCAL).strftime("%Y-%m-%d")
+                    a_mx = datetime.fromtimestamp(float(arow["mx"]), TZ_LOCAL).strftime("%Y-%m-%d")
+                    facts.append(f"Автор «{snd_f}» в кэше: {a_cnt} сообщ., даты {a_mn}..{a_mx} UTC+5.")
+                else:
+                    facts.append(f"Автор «{snd_f}» в кэше чата: 0 сообщ.")
+            except Exception:
+                pass
+            m_day = _ISO_DATE_PREFIX_RE.match(df or dt_ or "")
+            if m_day:
+                try:
+                    yy, mm, dd = (int(x) for x in m_day.groups())
+                    day_start = datetime(yy, mm, dd, 0, 0, tzinfo=TZ_LOCAL).timestamp()
+                    day_end = (datetime(yy, mm, dd, 0, 0, tzinfo=TZ_LOCAL) + timedelta(days=1)).timestamp()
+                    cur_d = await rc.execute(
+                        "SELECT ts FROM messages WHERE chat_id = ? AND sender_id = ? AND ts >= ? AND ts < ? ORDER BY ts",
+                        (int(c.chat_id), int(uid), day_start, day_end),
+                    )
+                    day_ts = [float(r["ts"]) for r in await cur_d.fetchall() if r["ts"]]
+                    q_day = f"{yy:04d}-{mm:02d}-{dd:02d}"
+                    if day_ts:
+                        wins = _compact_time_windows(day_ts)
+                        facts.append(f"За {q_day} в кэше у автора: {len(day_ts)} сообщ. (окна активности: {wins} UTC+5).")
+                    else:
+                        facts.append(f"За {q_day} в кэше у автора: 0 сообщ.")
+                except Exception:
+                    pass
+    return ("\n" + "\n".join(facts)) if facts else ""
 
 
 async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, Any]) -> Optional[str]:
@@ -134,8 +174,8 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
         if not rows:
             if "не найден среди текущих участников" in lbl:
                 return f"Не найдено: {lbl}."
-            hint = await _ambiguous_time_vs_date_hint(executor, df, dt_, snd_f)
-            return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено.{hint}"
+            facts = await _empty_history_facts(executor, df, dt_, snd_f)
+            return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено.{facts}"
         allow_links = bool(c.chat.get("allow_tg_links", 1))
         sample_link = (
             build_tg_msg_url(
