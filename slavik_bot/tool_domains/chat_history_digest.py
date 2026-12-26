@@ -1,6 +1,8 @@
 """Chat digest & Decision-1 semantic ant-search extracted from `chat_history.py` to keep domain modules well below 2,000 lines."""
 from __future__ import annotations
 
+from ..chat_scan import ScanReport
+
 import asyncio
 import logging
 import re
@@ -319,11 +321,11 @@ async def run_chat_ant_search(
     date_to: str = "",
     sender: str = "",
     topic_ids: Any = None,
-) -> str:
+) -> ScanReport:
     """Batched Decision-model chat scanner (delegates to unified `chat_scan.run_batched_chat_scan`)."""
     from ..chat_scan import run_batched_chat_scan
 
-    report, hit_ids = await run_batched_chat_scan(
+    return await run_batched_chat_scan(
         executor,
         query=query,
         limit=limit,
@@ -335,5 +337,3 @@ async def run_chat_ant_search(
         sender=sender,
         topic_ids=topic_ids,
     )
-    executor._last_ant_hit_ids = hit_ids
-    return report

@@ -670,7 +670,12 @@ async def _score_batch_cliproxy_fallback(
                 log.warning("chat_scan fallback %s returned non-JSON", cand)
                 continue
             obj = json.loads(m_j.group(0))
-            sc_root = obj.get("scores") if isinstance(obj, dict) and isinstance(obj.get("scores"), dict) else (obj if isinstance(obj, dict) else {})
+            # Sparse output permits {"scores": {}}. An error envelope is not an all-zero result.
+            sc_root = obj.get("scores", obj)
+            if not isinstance(sc_root, dict) or (not sc_root and "scores" not in obj):
+                continue
+            if not set(sc_root) <= {f"{prefix}{w.idx}" for w in batch for prefix in ("W", "w", "")}:
+                continue
             out: dict[tuple[int, int], float] = {}
             for w in batch:
                 w_entry = sc_root.get(f"W{w.idx}", sc_root.get(str(w.idx), sc_root.get(f"w{w.idx}", {})))
@@ -797,13 +802,18 @@ async def scan_matrix(
                     circuit.record_model(used_m)
                     circuit.input_tokens += int((res.get("usage") or {}).get("input_tokens") or 0)
                     ans = res.get("answers") or {}
+                    batch_scores = {}
                     for w in batch:
                         for ci in range(len(criteria)):
                             item = ans.get(f"w{w.idx}_c{ci}") or {}
                             p_val = item.get("noul")
                             if p_val is None:
-                                p_val = item.get("probability", 0.0)
-                            scores[ci][w.idx] = max(0.0, min(1.0, float(p_val or 0.0)))
+                                p_val = item.get("probability")
+                            if p_val is None or not 0 <= float(p_val) <= 1:
+                                raise ValueError("Missing or invalid decision score")
+                            batch_scores[ci, w.idx] = float(p_val)
+                    for (ci, wi), score in batch_scores.items():
+                        scores[ci][wi] = score
                     return
                 except DecisionSafetyRefusalError as exc:
                     circuit.disabled_decision.add("gemini-decision-1")
@@ -874,7 +884,7 @@ async def scan_matrix(
     )
     emit_event(
         "decision_chunk_scout",
-        ok=(circuit.failed_batches < max(1, batches_total)),
+        ok=any(scores.values()),
         ms=elapsed_ms,
         echo_info=False,
         data={
@@ -1007,6 +1017,8 @@ def format_evidence(
                 if wi in win_by_idx
             )
             summary_lines.append(f"• [{ci + 1}] {crit_txt}: найдено {len(hits)} окон — {w_desc}")
+        elif not scored_n:
+            summary_lines.append(f"• [{ci + 1}] {crit_txt}: нет проверенных окон, наличие совпадений неизвестно")
         else:
             ref_note = f"; ⚠️ {ref_n} окон не проверено из-за отказа провайдера" if ref_n > 0 else ""
             summary_lines.append(
@@ -1065,6 +1077,22 @@ def format_evidence(
     return "\n\n".join(out_parts), hit_msg_ids
 
 
+@dataclass(frozen=True)
+class ScanReport:
+    report: str
+    status: str
+    hit_ids: tuple[int, ...] = ()
+    windows_total: int = 0
+    windows_scored: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.windows_scored > 0 and self.status in {"complete", "partial"}
+
+    def display(self) -> str:
+        return f"[scan={self.status}, проверено окон {self.windows_scored}/{self.windows_total}]\n{self.report}"
+
+
 async def run_batched_chat_scan(
     executor: Any,
     query: str,
@@ -1077,8 +1105,8 @@ async def run_batched_chat_scan(
     date_to: str = "",
     sender: str = "",
     topic_ids: Any = None,
-) -> tuple[str, list[int]]:
-    """End-to-end batched Decision chat scan returning (formatted_report, all_hit_msg_ids)."""
+) -> ScanReport:
+    """Keep evidence and coverage together throughout this invocation."""
     q_clean = str(query or "").strip()
     crit_list: list[str] = []
     if isinstance(criteria, list):
@@ -1090,7 +1118,7 @@ async def run_batched_chat_scan(
                 break
     if not crit_list:
         if not q_clean:
-            return "Укажи query или criteria — что именно искать по истории чата.", []
+            return ScanReport("Укажи query или criteria — что именно искать по истории чата.", "invalid")
         crit_list = [q_clean[:240]]
 
     slice_res = await load_slice(
@@ -1104,11 +1132,11 @@ async def run_batched_chat_scan(
         before_id=before_id,
     )
     if not slice_res.rows or not slice_res.windows:
-        return (
+        return ScanReport(
             f"За период «{slice_res.label}» (область={slice_res.scope_desc}; "
             f"источники: sqlite={slice_res.sqlite_count}, tg={slice_res.tg_count}) доступных сообщений не найдено. "
             "Это не означает, что тема никогда не обсуждалась за пределами проверенного среза.",
-            [],
+            "unavailable",
         )
 
     llm = executor.ctx.llm
@@ -1123,8 +1151,7 @@ async def run_batched_chat_scan(
             "(скорер недоступен — показаны дословные сообщения среза)\n\n"
         )
         body = "\n\n".join(w.full_block for w in slice_res.windows)[:EVIDENCE_CHAR_BUDGET]
-        mids = [int(r["msg_id"]) for r in slice_res.rows if int(r.get("msg_id") or 0) > 0]
-        return cov + body, mids
+        return ScanReport(cov + body, "unavailable", windows_total=len(slice_res.windows))
 
     fb_models = await resolve_scan_fallback_models(executor.ctx.db, executor.ctx.settings)
     allow_nsfw = bool((executor.ctx.chat or {}).get("allow_nsfw", 0))
@@ -1157,4 +1184,9 @@ async def run_batched_chat_scan(
     except Exception:
         pass
 
-    return report, hit_mids
+    total = len(slice_res.windows)
+    scored = len(set.intersection(*(set(scan.scores.get(ci, {})) for ci in range(len(crit_list)))))
+    if not scored:
+        status = "refused" if len(scan.refused_window_indices) == total else "unavailable"
+        return ScanReport(report, status, windows_total=total)
+    return ScanReport(report, "complete" if scored == total else "partial", tuple(hit_mids), total, scored)

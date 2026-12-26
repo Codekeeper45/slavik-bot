@@ -58,8 +58,8 @@ class _FakeLLM:
             }, ensure_ascii=False)
         elif sk == "sleep_consolidate":
             content = json.dumps({
-                "archive_ids": [1, 4, 5],
                 "merged_lessons": [{
+                    "source_ids": [4, 5],
                     "episode_type": "insight",
                     "situation": "Объединение повторяющихся уроков о краткости",
                     "lesson": "Держу короткий сухой ритм и никогда не пережёвываю старые образы.",

@@ -6,6 +6,7 @@ MUST pass through `MemoryEngine` — zero shadow copies, zero drift.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -307,6 +308,7 @@ class MemoryEngine:
         self._prefer_bg_cold_dense: bool = False
         self._bg_vec_tasks: set[asyncio.Task] = set()
         self._portrait_nudge_lock = asyncio.Lock()
+        self._lesson_writer = None
         self._schema_ready = False
 
     def _schedule_vec_index(
@@ -813,7 +815,10 @@ class MemoryEngine:
             f"msg:{cid}:{source_msg_id}:{spk_uid}" if source_msg_id else f"ev:{uuid.uuid4().hex[:12]}"
         )
 
-        async with self.db._write_lock:
+        batching = self._lesson_writer is asyncio.current_task()
+        if batching and (family != "experience" or slot_key or kind not in ("insight", "correction")):
+            raise ValueError("Invalid lesson batch")
+        async with (nullcontext() if batching else self.db._write_lock):
             # Privacy fence check INSIDE write transaction: refuse writing pre-cutoff data for erased users!
             check_uids = {u for u in [sub_uid, spk_uid, *(int(x) for x in mentioned_user_ids)] if u > 0}
             for u in check_uids:
@@ -958,6 +963,8 @@ class MemoryEngine:
                     )
                     for row_d in await cur_dup.fetchall():
                         if _same_statement(row_d["statement"], statement):
+                            if batching:
+                                raise ValueError("Merged lesson already exists")
                             new_sal = max(int(row_d["salience"] or 5), max(1, min(10, int(salience))))
                             old_cues = [x.strip() for x in str(row_d["associative_cues"] or "").split("|") if x.strip()]
                             merged_cues = list(dict.fromkeys([*old_cues, *(str(c).strip()[:64] for c in (associative_cues or ()) if str(c).strip())]))[:10]
@@ -1139,6 +1146,9 @@ class MemoryEngine:
                     )
 
             await self._sync_fts_row(new_id)
+            if batching:
+                # The batch owns commit, cache invalidation and post-commit vector writes.
+                return {"ok": True, "id": new_id, "status": status_new}
             inc_new_row: Optional[dict[str, Any]] = None
             if any(k[0] == cid for k in self._eligible_cache):
                 c_new = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (new_id,))
@@ -1533,7 +1543,7 @@ class MemoryEngine:
         scopes = [0, int(chat_id)] if (include_global and int(chat_id) != 0) else [int(chat_id)]
         ph = ",".join("?" for _ in scopes)
         cur = await self.conn.execute(
-            f"""SELECT id, scope_chat_id, kind, statement, salience, pinned, authored_at
+            f"""SELECT id, scope_chat_id, kind, statement, salience, pinned, authored_at, version_num
                 FROM memory_items
                 WHERE scope_chat_id IN ({ph}) AND family = 'experience'
                   AND status = 'active' AND superseded_by_id IS NULL
@@ -1541,6 +1551,66 @@ class MemoryEngine:
             (*scopes, max(1, min(30, int(limit)))),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    async def replace_lessons(self, chat_id: int, shown: dict[int, dict], replacements: list[dict]) -> None:
+        """Publish all children, their derivations and parent retirements as one SQLite unit."""
+        await self.ensure_schema()
+        new_items = []
+        parents = set()
+        now = time.time()
+        async with self.db._write_lock:
+            await self.conn.execute("SAVEPOINT lesson_replacement")
+            self._lesson_writer = asyncio.current_task()
+            try:
+                for proposal in replacements:
+                    ids = proposal["parent_version_ids"]
+                    if not ids or parents.intersection(ids) or len(set(ids)) != len(ids):
+                        raise ValueError("Missing or overlapping parents")
+                    parents.update(ids)
+                    people = set()
+                    subjects = set()
+                    local = False
+                    for pid in ids:
+                        cur = await self.conn.execute(
+                            """SELECT subject_user_id, share_scope, statement, version_num FROM memory_items
+                               WHERE id=? AND scope_chat_id=? AND family='experience' AND status='active'
+                               AND superseded_by_id IS NULL AND pinned=0 AND authority_tier < ?""",
+                            (pid, chat_id, int(AuthorityTier.ADMIN_POLICY)),
+                        )
+                        row = await cur.fetchone()
+                        if (not row or pid not in shown or row["statement"] != shown[pid]["statement"]
+                                or row["version_num"] != shown[pid]["version_num"]):
+                            raise ValueError("Stale or protected lesson")
+                        subjects.add(int(row["subject_user_id"] or 0))
+                        local |= row["share_scope"] == "local"
+                        cur = await self.conn.execute(
+                            "SELECT user_id FROM memory_item_people WHERE item_version_id=?", (pid,))
+                        people.update(int(p[0]) for p in await cur.fetchall())
+                    result = await self.upsert_memory_item(
+                        chat_id=chat_id, family="experience", provenance="inferred",
+                        authority_tier=int(AuthorityTier.PEER_ASSERTION), mentioned_user_ids=sorted(people),
+                        subject_user_id=next(iter(subjects)) if len(subjects) == 1 else 0,
+                        share_scope="local" if local else "federated", **proposal,
+                    )
+                    if not result.get("ok") or result.get("status") != "active" or result.get("deduped"):
+                        raise ValueError("Lesson not saved")
+                    new_items.append((result["id"], proposal))
+                await self.conn.executemany(
+                    """UPDATE memory_items SET status='archived', valid_to=?, modified_at=?,
+                       version_num=version_num+1 WHERE id=?""", [(now, now, pid) for pid in parents])
+                await self.conn.executemany("DELETE FROM memory_fts_v3 WHERE item_id=?", [(pid,) for pid in parents])
+                await self.conn.execute("RELEASE lesson_replacement")
+            except BaseException:
+                await self.conn.execute("ROLLBACK TO lesson_replacement")
+                await self.conn.execute("RELEASE lesson_replacement")
+                raise
+            finally:
+                self._lesson_writer = None
+            self._bump_corpus_rev(chat_id)
+        await self._delete_vec_items(list(parents))
+        for item_id, proposal in new_items:
+            self._schedule_vec_index(chat_id=chat_id, item_id=item_id, family="experience",
+                                     kind=proposal["kind"], statement=proposal["statement"], authored_at=now)
 
     async def change_item(
         self,

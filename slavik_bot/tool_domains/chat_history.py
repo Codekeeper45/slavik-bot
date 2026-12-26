@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..chat_scan import ScanReport
+
 from ._shared import *  # noqa: F401,F403
 
 
@@ -2098,7 +2100,7 @@ class ChatHistoryMixin:
         date_to: str = "",
         sender: str = "",
         topic_ids: Any = None,
-    ) -> str:
+    ) -> ScanReport:
         from .chat_history_digest import run_chat_ant_search
 
         return await run_chat_ant_search(

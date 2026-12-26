@@ -1616,7 +1616,7 @@ class ToolDispatchMixin:
                 # caller can still page further via before_id or narrow by sender.
                 eff_ant_lim = min(raw_ant_lim, 3000) if (not ant_sender and not ant_before_id) else raw_ant_lim
                 try:
-                    ant_out = await asyncio.wait_for(
+                    ant_result = await asyncio.wait_for(
                         self._do_chat_ant_search(
                             ant_q,
                             eff_ant_lim,
@@ -1631,18 +1631,14 @@ class ToolDispatchMixin:
                         timeout=55.0,
                     )
                 except asyncio.TimeoutError:
-                    ant_out = (
-                        "Смысловой скан превысил лимит 55с на широком срезе — "
-                        "сузь диапазон (`sender`, `date_from`/`date_to` или меньший `limit`), либо опирайся на уже найденное в `chat_search`."
-                    )
+                    from ..chat_scan import ScanReport
+                    ant_result = ScanReport("Смысловой скан превысил 55 с. Покрытие не подтверждено.", "unavailable")
+                set_call_ok(ant_result.ok)
+                record_call_effect("status", ant_result.status)
+                ant_out = ant_result.display()
                 try:
                     from ..search_notebook import record_search_finding
-                    cached_ids = getattr(self, "_last_ant_hit_ids", None)
-                    ant_mids = (
-                        list(dict.fromkeys(int(x) for x in cached_ids if int(x) > 0))[:60]
-                        if isinstance(cached_ids, list) and cached_ids
-                        else [int(x) for x in dict.fromkeys(re.findall(r"#(\d{2,10})\b", str(ant_out or "")))][:60]
-                    )
+                    ant_mids = list(dict.fromkeys(mid for mid in ant_result.hit_ids if mid > 0))[:60] if ant_result.ok else []
                     if ant_out and ant_mids:
                         ant_dig = re.sub(r"\s+", " ", str(ant_out)).strip()[:340]
                         q_sum = (

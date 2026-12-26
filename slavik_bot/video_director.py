@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from .harness import record_call_effect, set_call_ok
 from .telemetry import emit_event
 
 log = logging.getLogger("slavik.video_director")
@@ -287,9 +288,17 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     """Execute the GPT 6.2 Sol Video Director subagent inside the active chat workspace."""
     brief = str(args.get("brief") or args.get("task") or args.get("prompt") or "").strip()
     if not brief:
+        set_call_ok(False)
+        record_call_effect("execution_status", "invalid_input")
+        record_call_effect("delivery_status", "failed")
+        record_call_effect("status", "failed")
         return "Ошибка video_director: передай подробное ТЗ в параметре `brief`."
 
     if ctx.llm is None:
+        set_call_ok(False)
+        record_call_effect("execution_status", "unavailable")
+        record_call_effect("delivery_status", "failed")
+        record_call_effect("status", "failed")
         return "Ошибка video_director: LLMClient недоступен в текущем контексте."
 
     mode = str(args.get("mode") or "auto").strip().lower()
@@ -419,6 +428,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     media_sends_before = int(getattr(ctx, "media_sends_in_turn", 0) or 0)
     sent_media_before = bool(getattr(ctx, "sent_media_in_turn", False) or getattr(ctx, "sent_media", False))
     sent_files_before = len(getattr(ctx, "sent_files_log_in_turn", None) or [])
+    sent_msg_ids_before = list(getattr(ctx, "sent_msg_ids_in_turn", None) or [])
     qa_checked_after_repl = False
     last_qa_snippet = ""
     last_send_snippet = ""
@@ -619,17 +629,47 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             fallback_note = f"запасная сборка не удалась: {type(e).__name__}"
         log.info("video_director fallback: %s", fallback_note[:200])
     elapsed_sec = round(time.monotonic() - t0, 1)
+    sent_msg_ids_after = list(getattr(ctx, "sent_msg_ids_in_turn", None) or [])
+    sent_ids_now = [int(x) for x in sent_msg_ids_after[len(sent_msg_ids_before):] if int(x or 0) > 0]
+    if stop_reason.startswith("сбой модели"):
+        execution_status = "model_error"
+    elif stop_reason.startswith("кончилось время"):
+        execution_status = "budget_exhausted"
+    elif rounds_done >= DIRECTOR_MAX_ROUNDS and not final_report and not delivered_now:
+        execution_status = "max_rounds"
+    else:
+        execution_status = "completed"
+
+    if delivered_now:
+        delivery_status = "delivered"
+        effective_ok = True
+    elif not deliver:
+        effective_ok = bool(final_report and execution_status == "completed")
+        delivery_status = "saved_only" if effective_ok else "failed"
+    else:
+        effective_ok = False
+        delivery_status = "failed" if execution_status == "model_error" else "not_delivered"
+
+    set_call_ok(effective_ok)
+    record_call_effect("execution_status", execution_status)
+    record_call_effect("delivery_status", delivery_status)
+    record_call_effect("status", delivery_status)
+    if sent_ids_now:
+        record_call_effect("sent_media_ids", sent_ids_now)
 
     emit_event(
         "video_director_done",
         chat_id=ctx.chat_id,
-        ok=bool(delivered_now or final_report),
+        ok=effective_ok,
         data={
             "model": director_model,
             "rounds": rounds_done,
             "tools_count": len(tools_used),
             "elapsed_sec": elapsed_sec,
             "delivered": delivered_now,
+            "execution_status": execution_status,
+            "delivery_status": delivery_status,
+            "sent_msg_ids": sent_ids_now,
             "qa_checked": qa_checked_after_repl,
             "pt": sub_pt,
             "cat": sub_cat,

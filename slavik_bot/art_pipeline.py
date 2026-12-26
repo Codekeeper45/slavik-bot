@@ -4254,7 +4254,7 @@ class ArtPipeline:
         # Only persist jobs that have NOT already started/completed Telegram delivery (prevents duplicate posts!)
         persisted_specs: list[dict[str, Any]] = []
         for job, spec in pending_entries:
-            if not job.delivered:
+            if not job.delivered and job.status != "delivering":
                 job.status = "interrupted"
                 job.finished_at = time.time()
                 persisted_specs.append(spec)
@@ -4291,6 +4291,7 @@ class ArtPipeline:
         now = time.time()
         resumed = 0
         remaining_specs: list[dict[str, Any]] = []
+        seen_resume_keys: set[tuple[int, int, str]] = set()
         for idx_sp, sp in enumerate(specs):
             if not isinstance(sp, dict):
                 continue
@@ -4303,6 +4304,13 @@ class ArtPipeline:
             cid = int(sp.get("chat_id") or 0)
             if not cid:
                 continue
+            _rmid = int(sp.get("reply_to_msg_id") or 0)
+            _rkind = str(sp.get("kind") or "art")
+            if _rmid > 0:
+                _rkey = (cid, _rmid, _rkind)
+                if _rkey in seen_resume_keys:
+                    continue
+                seen_resume_keys.add(_rkey)
             try:
                 chat = await self.db.get_chat(cid)
             except Exception as e:
@@ -4640,6 +4648,7 @@ class ArtPipeline:
                             log.warning("Fallback upload to main Slavik pack also failed (sending standalone webps): %s", pe2)
 
             # Send up to 3 preview stickers from the pack so the chat isn't flooded + truthful status!
+            job.status = "delivering"
             sent_ids: list[int] = []
             preview_n = min(3, len(input_docs) if input_docs else len(sliced_webps))
             for i in range(preview_n):

@@ -6678,9 +6678,11 @@ class SlavikUserbot:
                 or (tctx.progress_sent_in_turn and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names))
             )
 
+        retry_err_detail = ""
+
         async def _answer_again(note: str) -> str:
             """One more call in the same context after a technical failure; [SILENT], a reaction or a sticker are fine too."""
-            nonlocal total_pt, total_cat, total_ct, total_ms, inline_reacts, inline_media_tags, has_inline_media, sent_inline_reaction
+            nonlocal total_pt, total_cat, total_ct, total_ms, inline_reacts, inline_media_tags, has_inline_media, sent_inline_reaction, retry_err_detail
             # After an exception the loop may have stopped on unanswered tool calls: go back to the clean start of the turn.
             msgs = list(base_messages if err_txt else messages)
             if msgs and msgs[-1].get("role") == "user" and isinstance(msgs[-1].get("content"), str):
@@ -6693,6 +6695,7 @@ class SlavikUserbot:
                     session_key=f"chat_{chat_id}", allow_empty=True,
                 )
             except Exception as e_fix:
+                retry_err_detail = f"empty_reply_retry:{type(e_fix).__name__}:{str(e_fix)[:140]}"
                 log.warning("Second try after an empty reply failed chat=%s: %s", chat_id, e_fix)
                 return ""
             total_pt += int(res_fix.get("prompt_tokens") or 0)
@@ -6737,6 +6740,8 @@ class SlavikUserbot:
             )
             if not final_text and not _already_answered():
                 suppressed_reason = "empty_reply"
+                if not err_txt:
+                    err_txt = retry_err_detail or f"empty_reply_after_retry({used_model or model})"
                 emit_event(
                     "outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, ok=False,
                     data={"reason": suppressed_reason, "trigger_kind": trigger_kind, "error": err_txt[:160]},
@@ -7222,9 +7227,26 @@ class SlavikUserbot:
         reasoning_joined = "\n---\n".join(reasoning_parts)[:2000]
         effective_final_preview = final_text or (" | ".join(tctx.sent_texts_in_turn)[:4000] if tctx.sent_texts_in_turn else "")
 
+        if all_sent_ids or tctx.sent_media_in_turn or tctx.sent_voice_in_turn or tctx.replied_in_turn or sent_inline_reaction or tctx.ledger.has_reaction() or tctx.clicked_bot_button_in_turn:
+            delivery_status = "delivered"
+        elif tctx.progress_sent_in_turn and ("generate_art" in ok_tool_names or "generate_sticker_set" in ok_tool_names):
+            delivery_status = "queued_bg"
+        elif suppressed_reason == "silent_opt_out":
+            delivery_status = "silent_opt_out"
+        elif suppressed_reason == "empty_reply":
+            delivery_status = "failed_empty_reply"
+        elif suppressed_reason:
+            delivery_status = f"suppressed:{suppressed_reason}"
+        elif err_txt:
+            delivery_status = "failed"
+        else:
+            delivery_status = "not_delivered"
+        turn_ok = (not err_txt) and (suppressed_reason != "empty_reply")
+
         total_wall_ms = int((time.monotonic() - _pre_t0) * 1000)
         recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
         turn_phases = {
+            "delivery_status": delivery_status,
             "pre_turn_db_ms": max(0, pre_turn_db_only_ms),
             "pre_steps_ms": pre_steps_ms,
             "gather_branch_ms": gather_branch_ms,
@@ -7286,23 +7308,25 @@ class SlavikUserbot:
         )
         flight.record("answer.result", dict(
             final=effective_final_preview, sent_ids=all_sent_ids, suppressed=suppressed_reason,
+            delivery_status=delivery_status,
             target=dict(topic=tctx.delivery_topic, reply=tctx.delivery_reply),
             duplicates=duplicate_tool_calls, anomalies=turn_efficiency.get("anomalies"),
             receipts=[st.get("receipt") or st for st in trace_steps
                       if st.get("receipt") or st.get("tool") == "delivery_receipt"],
             used=verified_ids,
-        ), ms=total_wall_ms, ok=not err_txt)
+        ), ms=total_wall_ms, ok=turn_ok)
         emit_event(
             "turn_end",
             chat_id=chat_id,
             user_id=sender_id,
             msg_id=msg_id,
             turn_id=turn_id,
-            ok=(not err_txt),
+            ok=turn_ok,
             ms=total_wall_ms,
             max_str=2000,
             state={
                 "trigger_kind": trigger_kind,
+                "delivery_status": delivery_status,
                 "sent_final_ids": all_sent_ids,
                 "sent_media": tctx.sent_media_in_turn,
                 "sent_voice": tctx.sent_voice_in_turn,

@@ -147,7 +147,7 @@ class SandboxBridgeMixin:
             )
         if method == "chat_semantic_search":
             self._consume_rpc_budget("semantic", non_owner_max=2)
-            return await self._do_chat_ant_search(
+            scan = await self._do_chat_ant_search(
                 str(args.get("query") or ""),
                 int(args.get("limit") or 2000),
                 period=str(args.get("period") or "recent").strip(),
@@ -158,6 +158,8 @@ class SandboxBridgeMixin:
                 sender=str(args.get("sender") or ""),
                 topic_ids=args.get("topic_ids"),
             )
+
+            return scan.display()
 
         if method == "click_bot_button":
             self._consume_rpc_budget("action", non_owner_max=6, owner_max=15)

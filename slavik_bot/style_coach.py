@@ -620,6 +620,11 @@ def _is_style_model_cooled(llm: Any, mdl: str) -> bool:
     low = str(mdl or "").strip().lower()
     if not low:
         return False
+    remaining = getattr(llm, "_cooldown_remaining", None)
+    if callable(remaining) and remaining(mdl) > 0:
+        return True
+    if low.startswith("opencode-go/") and getattr(llm, "is_opencode_go_cooled", lambda: False)():
+        return True
     return time.monotonic() < float(_style_coach_cooldowns(llm).get(low, 0.0) or 0.0)
 
 
@@ -721,7 +726,13 @@ async def _call_style_llm(
     eff_total = max(2.0, float(timeout))
     all_cands = [mdl, *[c for c in chain if c.lower() != mdl.lower()]]
     uncooled = [c for c in all_cands if not _is_style_model_cooled(llm, c)]
-    plan = (uncooled if uncooled else all_cands)[:3]
+    reserve = "gpt-6-luna"
+    if (getattr(getattr(llm, "settings", None), "cliproxy_api_key", "")
+            and reserve not in uncooled and not _is_style_model_cooled(llm, reserve)):
+        uncooled.append(reserve)
+    if not uncooled:
+        raise RuntimeError("all_providers_cooled")
+    plan = uncooled
     skipped_primary = bool(plan and plan[0].lower() != mdl.lower())
 
     def _cap_for(cand_m: str, *, is_first: bool, has_next: bool) -> float:
@@ -741,7 +752,13 @@ async def _call_style_llm(
     started = time.monotonic()
     first_err_str = "style_cooldown_skip" if skipped_primary else ""
     last_exc: Optional[Exception] = None
+    attempts = 0
     for idx, cand in enumerate(plan):
+        if attempts >= 3:
+            break
+        if _is_style_model_cooled(llm, cand):
+            continue
+        attempts += 1
         elapsed = time.monotonic() - started
         rem = eff_total - elapsed
         if idx > 0 and rem < 1.8:
@@ -749,6 +766,8 @@ async def _call_style_llm(
         has_next = idx < len(plan) - 1
         cap = _cap_for(cand, is_first=(idx == 0), has_next=has_next)
         cand_to = min(max(1.8, rem), cap) if (has_next and rem > 4.5) else max(1.8, rem)
+        if cand == reserve:
+            cand_to = min(4.0, rem)
         eff_reas = reasoning_effort if cand.lower() == mdl.lower() else _style_effort_for_model(cand)
         try:
             res = await asyncio.wait_for(
@@ -767,7 +786,7 @@ async def _call_style_llm(
                     allow_empty=True,
                     timeout=cand_to,
                 ),
-                timeout=cand_to + 0.35,
+                timeout=min(rem, cand_to + (0 if cand == reserve else 0.35)),
             )
             if isinstance(res, dict) and (idx > 0 or skipped_primary):
                 res = dict(res)
@@ -780,7 +799,9 @@ async def _call_style_llm(
         except Exception as err:
             last_exc = err
             err_low = f"{type(err).__name__} {err}".lower()
-            if any(k in err_low for k in ("404", "model_not_found", "403", "402", "insufficient_balance", "insufficient credits")):
+            if "402" in err_low and cand.startswith("custom/") and hasattr(llm, "_mark_model_cooldown"):
+                llm._mark_model_cooldown(cand, 402)
+            elif any(k in err_low for k in ("404", "model_not_found", "403", "402", "insufficient_balance", "insufficient credits")):
                 _mark_style_model_cooled(llm, cand, sec=1800.0)
             elif any(k in err_low for k in ("timeout", "rate_limit", "429", "502", "503", "504", "error payload")):
                 _mark_style_model_cooled(llm, cand, sec=300.0)
@@ -978,7 +999,11 @@ async def generate_style_coach_hint(
         exc_txt = str(e).strip()
         err_full = f"{exc_name}: {exc_txt}" if exc_txt else exc_name
         low_err = err_full.lower()
-        if isinstance(e, TimeoutError) or "timeout" in exc_name.lower() or "timed out" in low_err:
+        if exc_txt == "all_providers_cooled":
+            err_kind = exc_txt
+        elif "402" in low_err:
+            err_kind = "provider_402"
+        elif isinstance(e, TimeoutError) or "timeout" in exc_name.lower() or "timed out" in low_err:
             err_kind = "timeout"
         elif "429" in low_err or "rate limit" in low_err or "usage limit" in low_err or "quota" in low_err:
             err_kind = "rate_limit_429"
