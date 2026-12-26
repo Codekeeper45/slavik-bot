@@ -779,8 +779,10 @@ class ContextEnrichmentEngine:
                         raw_av = await asyncio.wait_for(client.download_profile_photo(ent, file=bytes), timeout=5.0)
                         if raw_av and len(raw_av) <= 6_000_000:
                             from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model
-                            vis_mdl = await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
-                            pref_muse_av = "" if chat_allow_nsfw else preferred_muse_vision_model(self.settings)
+                            g_vis_set = str(await self.db.get_setting("vision_model", "") or "").strip()
+                            vis_mdl = g_vis_set or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                            _explicit_non_muse = bool(g_vis_set and "muse-ember" not in g_vis_set.lower() and "muse-spark" not in g_vis_set.lower())
+                            pref_muse_av = "" if (chat_allow_nsfw or _explicit_non_muse) else preferred_muse_vision_model(self.settings)
                             vd = await self.llm.vision_describe(
                                 raw_av,
                                 mime_type="image/jpeg",

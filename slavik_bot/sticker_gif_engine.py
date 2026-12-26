@@ -752,12 +752,11 @@ async def sync_all_account_stickers_and_gifs(
     # 4. Batch 4x4 Vision + OCR describing for all blind stickers & GIFs
     # Prefer Meta Muse Ember 1.1 (:free -> paid $0.10/$0.50 fallback) for ultra-crisp Russian OCR + Vision!
     if describe_with_vision and llm is not None:
-        base_vis_mdl = (
-            await db.get_setting("vision_model", "")
-            or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
-        )
+        g_vis_set = str(await db.get_setting("vision_model", "") or "").strip()
+        base_vis_mdl = g_vis_set or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
         from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model
-        pref_muse = preferred_muse_vision_model(settings)
+        _explicit_non_muse = bool(g_vis_set and "muse-ember" not in g_vis_set.lower() and "muse-spark" not in g_vis_set.lower())
+        pref_muse = "" if _explicit_non_muse else preferred_muse_vision_model(settings)
         vis_mdl = pref_muse or base_vis_mdl
         vis_fb = preferred_muse_vision_fallbacks(settings, base_vis_mdl) if pref_muse else None
         all_st_rows = await db.list_stickers(approved_only=True)
@@ -1628,12 +1627,11 @@ async def harvest_discovered_sticker_packs(
     unsafe_skipped = 0
     details: list[dict[str, Any]] = []
 
-    base_vis_mdl = (
-        await db.get_setting("vision_model", "")
-        or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
-    )
+    g_vis_set = str(await db.get_setting("vision_model", "") or "").strip()
+    base_vis_mdl = g_vis_set or await db.get_setting("aux_model", getattr(settings, "default_aux_model", ""))
     from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model
-    pref_muse = preferred_muse_vision_model(settings)
+    _explicit_non_muse = bool(g_vis_set and "muse-ember" not in g_vis_set.lower() and "muse-spark" not in g_vis_set.lower())
+    pref_muse = "" if _explicit_non_muse else preferred_muse_vision_model(settings)
     vis_mdl = pref_muse or base_vis_mdl
     vis_fb = preferred_muse_vision_fallbacks(settings, base_vis_mdl) if pref_muse else None
 

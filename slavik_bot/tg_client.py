@@ -1823,7 +1823,8 @@ class SlavikUserbot:
                 if not gdesc or len(gdesc) < 12:
                     from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model, resolve_vision_model
                     vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
-                    pref_muse_g = "" if (allow_nsfw_g or chat.get("vision_model_override")) else preferred_muse_vision_model(self.settings)
+                    _explicit_non_muse = bool(vis_mdl and "muse-ember" not in vis_mdl.lower() and "muse-spark" not in vis_mdl.lower())
+                    pref_muse_g = "" if (allow_nsfw_g or chat.get("vision_model_override") or _explicit_non_muse) else preferred_muse_vision_model(self.settings)
                     try:
                         gdesc = (
                             await self.llm.vision_describe(

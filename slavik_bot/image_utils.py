@@ -102,6 +102,8 @@ def _provider_bucket(model_spec: str) -> str:
         return "openrouter"
     if ms.startswith("custom/"):
         return "custom"
+    if ms.startswith(("gemini-", "google/")):
+        return "google"
     return "cliproxy"
 
 
@@ -113,8 +115,8 @@ def build_vision_fallback_chain(
     settings: Any = None,
     llm: Any = None,
 ) -> list[str]:
-    """Build a deduplicated cross-provider vision candidate chain so a single provider 429
-    (e.g. OpenCode Go weekly quota) NEVER drops Art Director or Visual QA into blind text-only mode.
+    """Build a deduplicated cross-provider vision candidate chain so a single provider 429/502
+    NEVER drops Art Director or Visual QA into blind text-only mode.
     Orders cross-provider vision fallbacks ahead of a same-provider aux model, and respects cooldowns."""
     raw: list[str] = []
     seen: set[str] = set()
@@ -136,18 +138,27 @@ def build_vision_fallback_chain(
 
     has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
     has_cliproxy = bool(getattr(settings, "cliproxy_api_key", "")) if settings is not None else False
+    has_google = bool(getattr(settings, "google_genai_api_keys", ())) if settings is not None else False
     has_custom = bool(
         (getattr(settings, "custom_llm_base_url", "") and getattr(settings, "custom_llm_api_key", ""))
         or (getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""))
     )
 
-    # No CLIProxy Gemini here: it is Embro's Antigravity account (see FALLBACK_REF_IMAGE_MODELS).
-    for cand in ("gpt-6.1-terra", "openrouter/meta/muse-ember-1.1"):
+    # Direct official Google GenAI Free Tier pool (never CLIProxy/Antigravity) when official keys are configured.
+    if has_google and not allow_nsfw:
+        _add("gemini-3.5-flash-lite")
+
+    # CliProxy multimodal pool (gpt-6.1-terra -> gpt-6.2-sol -> gpt-6-luna) + OpenRouter backup.
+    # No CLIProxy Gemini here: bare `gemini-*` ONLY enters the chain when `has_google` (official API keys) is True.
+    for cand in ("gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna", "openrouter/meta/muse-ember-1.1"):
         if cand.startswith("openrouter/") and not has_openrouter:
             continue
         if not cand.startswith(("openrouter/", "opencode-go/")) and not has_cliproxy:
             continue
         _add(cand)
+
+    if has_google and allow_nsfw:
+        _add("gemini-3.5-flash-lite")
 
     if has_custom:
         for cand in ("custom/gpt-6.1-terra", "custom/muse-ember-1.1"):

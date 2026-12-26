@@ -272,3 +272,60 @@ async def test_art_review_can_redo_false_never_asks_for_redo_or_leaks_fix_as_cap
         assert call_dup.available is True and call_dup.redo is False and call_dup.say == ""
     finally:
         await db.close()
+
+
+def test_build_vision_fallback_chain_adds_google_flash_lite_and_sol_luna():
+    from slavik_bot.image_utils import build_vision_fallback_chain
+
+    # Without google keys -> never adds gemini (keeps Antigravity untouched), still adds sol & luna
+    st_no_g = Settings(cliproxy_api_key="cp", openrouter_api_key="or", google_genai_api_keys=())
+    ch_no_g = build_vision_fallback_chain("gpt-6.1-terra", settings=st_no_g)
+    assert ch_no_g[:3] == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"]
+    assert not any("gemini" in m for m in ch_no_g)
+
+    # With official google keys -> includes gemini-3.5-flash-lite right after primary (SFW) and after CliProxy (NSFW)
+    st_g = Settings(cliproxy_api_key="cp", openrouter_api_key="or", google_genai_api_keys=("g1", "g2"))
+    ch_sfw = build_vision_fallback_chain("gpt-6.1-terra", aux_model="gemini-3.5-flash-lite", allow_nsfw=False, settings=st_g)
+    assert ch_sfw[0] == "gpt-6.1-terra"
+    assert ch_sfw[1] == "gemini-3.5-flash-lite"
+    assert "gpt-6.2-sol" in ch_sfw and "gpt-6-luna" in ch_sfw
+
+    ch_nsfw = build_vision_fallback_chain("gpt-6.1-terra", allow_nsfw=True, settings=st_g)
+    assert ch_nsfw[:3] == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"]
+    assert "gemini-3.5-flash-lite" in ch_nsfw
+
+
+@pytest.mark.asyncio
+async def test_vision_describe_and_ocr_use_google_flash_lite_pool():
+    seen: list[tuple[str, str, dict]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append((str(req.url), req.headers.get("authorization", ""), body))
+        if len(seen) == 1:
+            return httpx.Response(429, text="quota")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Рыжий кот сидит на окне"}, "finish_reason": "stop"}]},
+        )
+
+    st = Settings(google_genai_api_keys=("gk1", "gk2"), cliproxy_api_key="cp")
+    llm = LLMClient(st)
+    await llm._http.aclose()
+    llm._http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        desc = await llm.vision_describe(b"\xff\xd8\xff" + b"0" * 120, mime_type="image/jpeg")
+        assert desc == "Рыжий кот сидит на окне"
+        assert len(seen) == 2
+        assert all("generativelanguage.googleapis.com" in u for u, _, _ in seen)
+        assert seen[0][1] != seen[1][1]
+        assert seen[1][2]["model"] == "gemini-3.5-flash-lite"
+
+        ocr = await llm.ocr_image(b"\xff\xd8\xff" + b"0" * 120, mime_type="image/jpeg")
+        assert ocr == "Рыжий кот сидит на окне"
+        assert seen[-1][2]["model"] == "gemini-3.5-flash-lite"
+    finally:
+        await llm.close()
+
+    usd, _ = estimate_usage_cost(model="gemini-3.5-flash-lite", input_tokens=1_000_000, output_tokens=200_000)
+    assert usd == 0.0

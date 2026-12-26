@@ -2606,7 +2606,7 @@ class LLMClient:
         reasoning_effort: str = "none",
         session_key: str = "vision",
     ) -> str:
-        mdl = model or self.settings.default_aux_model
+        mdl = model or ("gemini-3.5-flash-lite" if self.settings.google_genai_api_keys else self.settings.default_aux_model)
         b64 = base64.b64encode(image_bytes).decode("ascii")
         eff_prompt = prompt
         if allow_nsfw:
@@ -2648,6 +2648,7 @@ class LLMClient:
                     if _fb_m not in cands:
                         cands.append(_fb_m)
         if allow_fallback:
+            google_vis_fb = ("gemini-3.5-flash-lite",) if self.settings.google_genai_api_keys else ()
             custom_vis_fb = (
                 ("custom/gpt-6.1-terra", "custom/muse-ember-1.1")
                 if (self.custom_base_url and self.custom_api_key)
@@ -2655,6 +2656,7 @@ class LLMClient:
             )
             for fm in [
                 *(fallback_models or ()),
+                *google_vis_fb,
                 *custom_vis_fb,
                 self.settings.default_aux_model,
                 self.settings.default_chat_model,
@@ -2714,9 +2716,15 @@ class LLMClient:
         if not image_bytes or len(image_bytes) < 64:
             return ""
         fb_m = (fallback_model or "").strip() or self.settings.default_aux_model
-        pref_muse = "" if allow_nsfw else preferred_muse_vision_model(self.settings)
-        mdl = pref_muse or fb_m
-        fb_list = preferred_muse_vision_fallbacks(self.settings, fb_m) if pref_muse else None
+        if (not allow_nsfw) and self.settings.google_genai_api_keys:
+            mdl = "gemini-3.5-flash-lite"
+            fb_list = [fb_m] if fb_m and fb_m != mdl else None
+            ocr_effort = "none"
+        else:
+            pref_muse = "" if allow_nsfw else preferred_muse_vision_model(self.settings)
+            mdl = pref_muse or fb_m
+            fb_list = preferred_muse_vision_fallbacks(self.settings, fb_m) if pref_muse else None
+            ocr_effort = "minimal"
         prompt = (
             "Дословно и точно перепиши ВЕСЬ видимый текст с этого изображения "
             "(кириллица, латиница, цифры, мемы, таблички, надписи, подписи, стикеры, скриншоты). "
@@ -2733,7 +2741,7 @@ class LLMClient:
                 model=mdl,
                 fallback_models=fb_list,
                 allow_nsfw=allow_nsfw,
-                reasoning_effort="minimal",
+                reasoning_effort=ocr_effort,
                 session_key="vision_ocr",
             )
         except Exception as e:

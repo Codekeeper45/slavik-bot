@@ -46,7 +46,7 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-4-neon": {"in": 3.00, "cached_in": 0.75, "out": 15.00},
     "gemini-4-hydrogen": {"in": 1.25, "cached_in": 0.31, "out": 5.00},
     "gemini-4-carbon": {"in": 4.00, "cached_in": 1.00, "out": 20.00},
-    "gemini-3.5-flash-lite": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
+    "gemini-3.5-flash-lite": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "gemini-2.5-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
     "gemini-2.5-pro": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
     "gpt-6.2-sol": {"in": 1.75, "cached_in": 0.44, "out": 14.00},

@@ -335,7 +335,7 @@ class CommandHandler:
             raw, mime = await download_best_visual(client, replied, max_bytes=10_000_000)
             if raw:
                 mime = mime or ("image/webp" if doc.mime_type == "image/webp" else "image/jpeg")
-                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                 desc = await self.llm.vision_describe(
                     raw, mime_type=mime,
                     prompt="Кратко (до 12 слов) опиши этот Telegram-стикер и эмоцию, чтобы бот знал, когда его отправлять.",
@@ -432,7 +432,7 @@ class CommandHandler:
         if kind == "photo" and not custom_label:
             try:
                 raw_bytes = Path(saved_path).read_bytes()
-                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
+                vis_mdl = chat.get("vision_model_override") or await self.db.get_setting("vision_model", "") or await self.db.get_setting("aux_model", self.settings.default_aux_model)
                 v_desc = await self.llm.vision_describe(
                     raw_bytes, mime_type=mime,
                     prompt="Кратко (до 15 слов) опиши что на этой картинке, чтобы её было легко найти позже.",
