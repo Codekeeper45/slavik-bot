@@ -6649,6 +6649,11 @@ class SlavikUserbot:
             suppressed_reason = "duplicate_of_progress"
             emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:140]})
             final_text = ""
+        if final_text and (tctx.sent_media_in_turn or tctx.sent_voice_in_turn) and self._is_leaked_media_history_echo(final_text):
+            suppressed_reason = "leaked_media_echo"
+            log.info("Suppressed leaked media history echo after tool delivery chat=%s: %r", chat_id, final_text[:120])
+            emit_event("outbound_suppressed", chat_id=chat_id, msg_id=msg_id, turn_id=turn_id, data={"reason": suppressed_reason, "preview": final_text[:160]})
+            final_text = ""
         # Silence, a reaction, a sticker or a message sent by a tool IS his answer. The code asks once more only when
         # nothing at all came out: an empty or broken reply to a person who was waiting for one.
         _unasked = trigger_kind in ("context_ai", "spontaneous", "bot_callback_prompt")
@@ -7392,6 +7397,26 @@ class SlavikUserbot:
 
         # Unified AI-Driven Post-Episode Reflector (background; zero keyword-regex crutches!)
         if not _is_silent_opt_out and suppressed_reason != "empty_reply":
+            _reflect_actions: list[str] = []
+            _ACTION_TOOLS = frozenset({
+                "send_voice", "send_photo", "send_album", "send_file", "send_video",
+                "send_sticker", "send_sticker_file", "send_web_image", "generate_art",
+                "generate_music", "generate_sticker_set", "react_to_message",
+                "reply_to_message", "media_vault", "send_message", "python_repl",
+            })
+            for _st in trace_steps:
+                if not isinstance(_st, dict) or not _st.get("ok"):
+                    continue
+                _tn = str(_st.get("tool") or "").strip()
+                if _tn not in _ACTION_TOOLS:
+                    continue
+                _sids = _st.get("sent_ids") or []
+                _sid_tag = f" msg_ids={_sids[:4]}" if _sids else ""
+                _st_tag = str(_st.get("status") or "ok")
+                _out_prev = re.sub(r"\s+", " ", str(_st.get("out") or "")).strip()[:200]
+                _reflect_actions.append(f"{_tn} ({_st_tag}{_sid_tag}): {_out_prev}")
+            if sent_inline_reaction and not any(a.startswith("react_to_message") for a in _reflect_actions):
+                _reflect_actions.append("react_to_message (ok): поставлена реакция")
             self._spawn_bg(
                 self.memory.maybe_reflect_episode(
                     chat_id=chat_id,
@@ -7404,6 +7429,7 @@ class SlavikUserbot:
                     owner_id=self.settings.owner_id,
                     had_error=bool(err_txt),
                     failed_steps=_failed_steps[:5],
+                    executed_actions=_reflect_actions[:6],
                     msg_id=msg_id,
                     aux_model=chat.get("aux_model_override") or await self.db.get_setting("aux_model", self.settings.default_aux_model),
                     source_turn_id=turn_id,
@@ -7494,6 +7520,27 @@ class SlavikUserbot:
 
         cand = _norm(candidate)
         return bool(cand) and any(cand == _norm(prev) for prev in sent_texts)
+
+    @staticmethod
+    def _is_leaked_media_history_echo(candidate: str) -> bool:
+        """True when the model literally echoed prompt_assembler's `[отправил голосовое/фото/...]` history tag
+        or raw `Голосовое отправлено (msg_id=#...)` tool receipt as its final message after a media/voice tool."""
+        s = (candidate or "").strip()
+        if not s:
+            return False
+        if re.fullmatch(
+            r"(?:\[#\d+\]\s*)?\[отправил\s+(?:голосовое|голос|фото|видео|кружок|стикер|гифку|анимацию|файл|медиа|аудио)(?:\s*:[\s\S]*\]?|\])",
+            s,
+            flags=re.I,
+        ):
+            return True
+        if re.fullmatch(
+            r"Голосовое отправлено\s*\(msg_id=#\d+[\s\S]*\)\.?",
+            s,
+            flags=re.I,
+        ):
+            return True
+        return False
 
     @staticmethod
     def _clean_final_text(text: str, *, trigger_text: str = "") -> str:

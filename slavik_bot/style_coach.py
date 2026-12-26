@@ -632,50 +632,60 @@ def _mark_style_model_cooled(llm: Any, mdl: str, *, sec: float = 300.0) -> None:
         )
 
 
-def _style_coach_fallback_model(mdl: str, llm: Any) -> str:
-    """Cross-provider + intra-provider fail-over between custom OpenAI-compatible models (ikhdev) and opencode-go."""
+def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
+    """Ordered cross-provider + intra-provider fail-over chain (uncooled healthy candidates first)."""
     low = (mdl or "").strip().lower()
     st = getattr(llm, "settings", None)
     oc_ok = bool(
         getattr(st, "opencode_go_api_key", "")
         and not (hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled())
     )
+    raw: list[str] = []
     if low.startswith("custom/"):
         wire = low.split("/", 1)[1]
         if wire.startswith("gemini-"):
-            # Prefer a DIFFERENT provider first (opencode-go), then fast stable custom GLM models
             if oc_ok:
-                return DEFAULT_STYLE_COACH_MODEL
-            for cand in ("custom/glm-5.4", "custom/glm-5.3-flash"):
-                if cand != low and _is_custom_model_available(llm, cand) and not _is_style_model_cooled(llm, cand):
-                    return cand
-            for cand in ("custom/glm-5.4", "custom/glm-5.3-flash"):
+                raw.append(DEFAULT_STYLE_COACH_MODEL)
+            for cand in (
+                "custom/glm-5.4",
+                "custom/gemini-4-hydrogen",
+                "custom/gemini-4-carbon",
+                "custom/glm-5.3-flash",
+            ):
                 if cand != low and _is_custom_model_available(llm, cand):
-                    return cand
-            return ""
-        if wire.startswith("glm-"):
+                    raw.append(cand)
+        elif wire.startswith("glm-"):
             if oc_ok:
-                return "opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL
-            # When opencode-go is cooled (429), fail over across healthy custom models instead of returning empty!
-            alt_cands = ("custom/gemini-4-helium", "custom/glm-5.3-flash") if wire == "glm-5.4" else ("custom/glm-5.4", "custom/gemini-4-helium")
-            for cand in alt_cands:
-                if cand != low and _is_custom_model_available(llm, cand) and not _is_style_model_cooled(llm, cand):
-                    return cand
+                raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
+            alt_cands = (
+                ("custom/gemini-4-helium", "custom/gemini-4-hydrogen", "custom/gemini-4-carbon", "custom/glm-5.3-flash")
+                if wire == "glm-5.4"
+                else ("custom/glm-5.4", "custom/gemini-4-helium", "custom/gemini-4-hydrogen", "custom/gemini-4-carbon")
+            )
             for cand in alt_cands:
                 if cand != low and _is_custom_model_available(llm, cand):
-                    return cand
-            return ""
+                    raw.append(cand)
+        else:
+            for cand in ("custom/gemini-4-hydrogen", "custom/glm-5.3-flash", "custom/glm-5.4"):
+                if cand != low and _is_custom_model_available(llm, cand):
+                    raw.append(cand)
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
             pref = f"custom/{wire}"
-            if _is_custom_model_available(llm, pref) and not _is_style_model_cooled(llm, pref):
-                return pref
-            for cand in ("custom/glm-5.4", "custom/gemini-4-helium", "custom/glm-5.3-flash"):
-                if _is_custom_model_available(llm, cand) and not _is_style_model_cooled(llm, cand):
-                    return cand
-            return pref
-    return ""
+            for cand in (pref, "custom/glm-5.4", "custom/gemini-4-helium", "custom/gemini-4-hydrogen", "custom/gemini-4-carbon", "custom/glm-5.3-flash"):
+                if cand == pref or _is_custom_model_available(llm, cand):
+                    raw.append(cand)
+    dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
+    uncooled = [c for c in dedup if not _is_style_model_cooled(llm, c)]
+    cooled = [c for c in dedup if _is_style_model_cooled(llm, c)]
+    return uncooled + cooled
+
+
+def _style_coach_fallback_model(mdl: str, llm: Any) -> str:
+    """First healthy fallback model for StyleCoach (backwards-compatible wrapper over `_style_coach_fallback_chain`)."""
+    chain = _style_coach_fallback_chain(mdl, llm)
+    return chain[0] if chain else ""
 
 
 def _style_effort_for_model(mdl: str, *, is_consult: bool = False) -> str:
@@ -702,107 +712,84 @@ async def _call_style_llm(
     session_key: str,
     timeout: float,
 ) -> dict[str, Any]:
-    """Call primary StyleCoach model with cooldown-aware fast cross-provider fail-over.
+    """Call primary StyleCoach model with cooldown-aware multi-step fail-over (up to 3 models).
 
-    - If primary recently timed out or hit rate_limit (5-min cooldown), skips it in 0ms so fallback
-      gets the full step-1 window instead of burning 3.5-4s every turn.
-    - Otherwise caps primary timeout so fail-over still completes within Terra's 8s step-1 window.
+    - Cooldown-skips models that recently returned 404/403/402 (30 min) or timeout/429/5xx (5 min) in 0ms.
+    - Walks up to 3 candidates within `timeout` budget so a single dead/slow model never leaves Slavik uncoached.
     """
-    fb = _style_coach_fallback_model(mdl, llm)
-    has_fb = bool(fb and fb != mdl)
+    chain = _style_coach_fallback_chain(mdl, llm)
     eff_total = max(2.0, float(timeout))
-    low_m = mdl.lower()
-    primary_strong = low_m.endswith("/glm-5.4") or low_m == "glm-5.4"
+    all_cands = [mdl, *[c for c in chain if c.lower() != mdl.lower()]]
+    uncooled = [c for c in all_cands if not _is_style_model_cooled(llm, c)]
+    plan = (uncooled if uncooled else all_cands)[:3]
+    skipped_primary = bool(plan and plan[0].lower() != mdl.lower())
 
-    # 0ms fast-skip if primary is on StyleCoach cooldown while fallback is healthy!
-    if has_fb and _is_style_model_cooled(llm, mdl) and not _is_style_model_cooled(llm, fb):
-        fb_strong = fb.lower() == "opencode-go/glm-5.4"
-        fb_to = min(eff_total, 8.0 if fb_strong else 7.0)
-        res_skip = await asyncio.wait_for(
-            llm.chat_complete(
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": user_msg},
-                ],
-                model=fb,
-                tools=None,
-                temperature=temperature,
-                reasoning_effort=_style_effort_for_model(fb),
-                max_tokens=max_tokens,
-                session_key=session_key,
-                allow_fallback=False,
-                allow_empty=True,
-                timeout=fb_to,
-            ),
-            timeout=fb_to + 0.35,
-        )
-        if isinstance(res_skip, dict):
-            res_skip = dict(res_skip)
-            res_skip["_fallback_used"] = True
-            res_skip["_primary_model"] = mdl
-            res_skip["_primary_error"] = "style_cooldown_skip"
-        return res_skip
+    def _cap_for(cand_m: str, *, is_first: bool, has_next: bool) -> float:
+        lm = cand_m.lower()
+        if not has_next:
+            return eff_total
+        if lm == "opencode-go/glm-5.4":
+            return 8.0
+        if lm.endswith("/glm-5.4") or lm == "glm-5.4":
+            return 5.5 if is_first else 6.0
+        if "gemini-" in lm:
+            return 5.0
+        if lm.startswith("opencode-go/"):
+            return 6.5
+        return 4.5
 
-    fb_cooled = has_fb and _is_style_model_cooled(llm, fb)
-    primary_cap = (
-        8.0 if low_m == "opencode-go/glm-5.4"
-        else (4.5 if primary_strong else (5.5 if "gemini-" in low_m else (6.5 if low_m.startswith("opencode-go/") else 3.8)))
-    )
-    primary_to = min(eff_total, primary_cap) if (has_fb and not fb_cooled and eff_total > 4.5) else eff_total
-    try:
-        return await asyncio.wait_for(
-            llm.chat_complete(
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": user_msg},
-                ],
-                model=mdl,
-                tools=None,
-                temperature=temperature,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
-                session_key=session_key,
-                allow_fallback=False,
-                allow_empty=True,
-                timeout=primary_to,
-            ),
-            timeout=primary_to + 0.35,
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as first_err:
-        err_low = f"{type(first_err).__name__} {first_err}".lower()
-        if any(k in err_low for k in ("timeout", "rate_limit", "429", "502", "503", "504", "error payload")):
-            _mark_style_model_cooled(llm, mdl, sec=300.0)
-        if not has_fb:
+    started = time.monotonic()
+    first_err_str = "style_cooldown_skip" if skipped_primary else ""
+    last_exc: Optional[Exception] = None
+    for idx, cand in enumerate(plan):
+        elapsed = time.monotonic() - started
+        rem = eff_total - elapsed
+        if idx > 0 and rem < 1.8:
+            break
+        has_next = idx < len(plan) - 1
+        cap = _cap_for(cand, is_first=(idx == 0), has_next=has_next)
+        cand_to = min(max(1.8, rem), cap) if (has_next and rem > 4.5) else max(1.8, rem)
+        eff_reas = reasoning_effort if cand.lower() == mdl.lower() else _style_effort_for_model(cand)
+        try:
+            res = await asyncio.wait_for(
+                llm.chat_complete(
+                    messages=[
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    model=cand,
+                    tools=None,
+                    temperature=temperature,
+                    reasoning_effort=eff_reas,
+                    max_tokens=max_tokens,
+                    session_key=session_key,
+                    allow_fallback=False,
+                    allow_empty=True,
+                    timeout=cand_to,
+                ),
+                timeout=cand_to + 0.35,
+            )
+            if isinstance(res, dict) and (idx > 0 or skipped_primary):
+                res = dict(res)
+                res["_fallback_used"] = True
+                res["_primary_model"] = mdl
+                res["_primary_error"] = first_err_str or "fallback"
+            return res
+        except asyncio.CancelledError:
             raise
-        log.warning("StyleCoach %s failed (%s); falling back to %s", mdl, str(first_err)[:120], fb)
-        fb_strong = fb.lower() == "opencode-go/glm-5.4"
-        fb_to = min(max(3.8, eff_total - primary_to), 8.0 if fb_strong else 5.2)
-        res_fb = await asyncio.wait_for(
-            llm.chat_complete(
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": user_msg},
-                ],
-                model=fb,
-                tools=None,
-                temperature=temperature,
-                reasoning_effort=_style_effort_for_model(fb),
-                max_tokens=max_tokens,
-                session_key=session_key,
-                allow_fallback=False,
-                allow_empty=True,
-                timeout=fb_to,
-            ),
-            timeout=fb_to + 0.35,
-        )
-        if isinstance(res_fb, dict):
-            res_fb = dict(res_fb)
-            res_fb["_fallback_used"] = True
-            res_fb["_primary_model"] = mdl
-            res_fb["_primary_error"] = f"{type(first_err).__name__}: {str(first_err)[:100]}"
-        return res_fb
+        except Exception as err:
+            last_exc = err
+            err_low = f"{type(err).__name__} {err}".lower()
+            if any(k in err_low for k in ("404", "model_not_found", "403", "402", "insufficient_balance", "insufficient credits")):
+                _mark_style_model_cooled(llm, cand, sec=1800.0)
+            elif any(k in err_low for k in ("timeout", "rate_limit", "429", "502", "503", "504", "error payload")):
+                _mark_style_model_cooled(llm, cand, sec=300.0)
+            if not first_err_str:
+                first_err_str = f"{type(err).__name__}: {str(err)[:100]}"
+            if has_next:
+                log.warning("StyleCoach %s failed (%s); falling back to %s", cand, str(err)[:120], plan[idx + 1])
+    assert last_exc is not None
+    raise last_exc
 
 
 async def generate_style_coach_hint(

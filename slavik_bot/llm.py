@@ -617,10 +617,15 @@ class LLMClient:
 
     def _cooldown_remaining(self, mdl_spec: str) -> float:
         rem = 0.0
-        if str(mdl_spec or "").strip().lower().startswith("openrouter/"):
+        low_spec = str(mdl_spec or "").strip().lower()
+        if low_spec.startswith("openrouter/"):
             or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - time.monotonic()
             if or_rem > rem:
                 rem = or_rem
+        elif low_spec.startswith("opencode-go/"):
+            oc_rem = float(getattr(self, "_opencode_429_until", 0.0) or 0.0) - time.monotonic()
+            if oc_rem > rem:
+                rem = oc_rem
         key = self._cooldown_key(mdl_spec)
         entry = getattr(self, "_model_cooldowns", {}).get(key)
         if not entry:
@@ -721,7 +726,23 @@ class LLMClient:
     def effective_dialogue_route(self, primary: str = "") -> str:
         """Predict which dialogue model will actually run right now given active cooldowns."""
         prim = (primary or self.settings.default_chat_model or TERRA).strip()
-        pool = (FLASH, "opencode-go/deepseek-v4.1-flash") if prim in (TERRA, FLASH) else FALLBACK_CHAT_MODELS
+        has_custom = bool(self.custom_base_url and self.custom_api_key)
+        if prim in (TERRA, "custom/gpt-6.1-terra", FLASH):
+            if has_custom:
+                pool = (
+                    "custom/gpt-6.1-terra",
+                    TERRA,
+                    "custom/gpt-6.2-sol",
+                    "gpt-6.2-sol",
+                    "custom/glm-5.3-flash",
+                    "custom/deepseek-v4.1-flash-1214",
+                    FLASH,
+                    "opencode-go/deepseek-v4.1-flash",
+                )
+            else:
+                pool = (FLASH, "opencode-go/deepseek-v4.1-flash")
+        else:
+            pool = FALLBACK_CHAT_MODELS
         cands = [prim] + [m for m in pool if m != prim]
         ordered = self._order_candidates_by_cooldown(cands)
         return ordered[0] if ordered else prim
@@ -1831,7 +1852,14 @@ class LLMClient:
             or session_key.startswith(("agenda_", "browser_bg_out_"))
         )
         custom_dialogue_fb = (
-            ("custom/gpt-6.1-terra", "custom/gpt-6.2-sol", "custom/glm-5.3-flash", "custom/deepseek-v4.1-flash-1214")
+            (
+                "custom/gpt-6.1-terra",
+                TERRA,
+                "custom/gpt-6.2-sol",
+                "gpt-6.2-sol",
+                "custom/glm-5.3-flash",
+                "custom/deepseek-v4.1-flash-1214",
+            )
             if has_custom
             else ()
         )
@@ -1845,10 +1873,11 @@ class LLMClient:
             if has_custom:
                 pool = (
                     "custom/gpt-6.1-terra",
+                    TERRA,
                     "custom/gpt-6.2-sol",
+                    "gpt-6.2-sol",
                     "custom/glm-5.3-flash",
                     "custom/deepseek-v4.1-flash-1214",
-                    TERRA,
                     FLASH,
                     "opencode-go/deepseek-v4.1-flash",
                 )
@@ -2207,7 +2236,7 @@ class LLMClient:
         ]
         cands: list[str] = [mdl]
         _mdl_low = str(mdl or "").lower()
-        if "muse-ember" in _mdl_low or "muse-spark" in _mdl_low:
+        if allow_fallback and ("muse-ember" in _mdl_low or "muse-spark" in _mdl_low):
             if str(mdl or "").endswith(":free"):
                 for _fb_m in (
                     (DEFAULT_MUSE_OPENCODE_MODEL if self.settings.opencode_go_api_key else ""),
@@ -3339,6 +3368,10 @@ class LLMClient:
             if bms.startswith("opencode-go/") and not self.settings.opencode_go_api_key:
                 continue
             backup_cands.append(bms)
+        backup_cands = self._order_candidates_by_cooldown(backup_cands)
+        _has_non_oc = any(not m.startswith("opencode-go/") for m in backup_cands)
+        if self.is_opencode_go_cooled() and _has_non_oc:
+            opencode_rate_limited = True
         for cand_m in backup_cands:
             if opencode_rate_limited and cand_m.startswith("opencode-go/"):
                 continue
@@ -4652,7 +4685,8 @@ class LLMClient:
             if resolved_vc:
                 vc = resolved_vc
 
-        # Check whether multi-speaker `speakers` uses Fish Audio voices (hex IDs or Neuroshow character names)
+        # Check whether multi-speaker `speakers` uses Fish Audio voices (hex IDs or Neuroshow character names).
+        # A 1-speaker list is NOT a dialogue — unwrap it into single-voice so meta_out keeps the real voice_id (never "multi(1)").
         fish_speakers_map: dict[str, str] = {}
         if speakers and self.settings.fish_audio_api_key:
             for sp in speakers:
@@ -4663,6 +4697,15 @@ class LLMClient:
                 sp_vid = sp_v if is_fish_voice_id(sp_v) else resolve_fish_character_voice(sp_v or sp_name)
                 if sp_name and sp_vid:
                     fish_speakers_map[sp_name.lower()] = sp_vid
+        if len(fish_speakers_map) == 1:
+            _only_sp_name, _only_sp_vid = next(iter(fish_speakers_map.items()))
+            if not is_fish_voice_id(vc):
+                vc = _only_sp_vid
+            if _only_sp_name:
+                raw_txt = re.sub(rf"^(?:{re.escape(_only_sp_name)})\s*:\s*", "", raw_txt, flags=re.I | re.M).strip() or raw_txt
+            fish_speakers_map.clear()
+            prov = "fish"
+            explicit_voice = True
 
         # Smart provider routing: Fish multi-speaker OR explicit Fish hex ID -> fish;
         # Edge neural ID -> edge; Gemini 2-speaker or explicit Gemini name -> gemini; otherwise honor prov!

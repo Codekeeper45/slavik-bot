@@ -94,6 +94,9 @@ _SYS_REFLECT_EPISODE = (
     "- Если именно Embro (владелец) по смыслу указал на ошибку, повтор, стиль, поведение или косяк Славика — "
     "поставь \"is_owner_correction\": true, \"scope\": \"global\", \"episode_type\": \"correction\", \"salience\": 8 или 9.\n"
     "- Если были сбои инструментов — выжми конкретный технический урок, как избежать этого сбоя в следующий раз.\n"
+    "- ФАКТИЧЕСКИЕ ДЕЙСТВИЯ ИНСТРУМЕНТОВ: если в блоке «ФАКТИЧЕСКИ ВЫПОЛНЕННЫЕ ДЕЙСТВИЯ» указано, что инструмент реально "
+    "отправил голосовое, арт, фото, стикер или файл — считай это фактом доставки, НИКОГДА не пиши, что Славик «соврал» или "
+    "«не отправил». Не додумывай обратный смысл у коротких фраз без запятых (напр. «не шепотом со смехом» = не шёпотом, а со смехом).\n"
     "- ЗАПРЕТ НА РАЗМЯГЧЕНИЕ ХАРАКТЕРА: НИКОГДА не сохраняй «терапевтические» или соглашательские уроки вроде "
     "«сначала фиксирую сближение и мягко уточняю», «будь вежливее», «сглаживай углы в споре» — острый, дерзкий и "
     "неудобный стиль Славика это его суть, а не ошибка! Сохраняй только уроки про точность фактов, дословное чтение "
@@ -1581,6 +1584,7 @@ class MemoryManager:
         owner_id: int = 0,
         had_error: bool = False,
         failed_steps: Optional[list[dict[str, Any]]] = None,
+        executed_actions: Optional[list[str]] = None,
         msg_id: int = 0,
         aux_model: str = "",
         force: bool = False,
@@ -1595,13 +1599,14 @@ class MemoryManager:
         trig = (trigger_text or "").strip()
         rep = (bot_reply or "").strip()
         f_steps = [s for s in (failed_steps or []) if isinstance(s, dict)][:5]
+        e_actions = [str(a).strip()[:280] for a in (executed_actions or []) if str(a).strip()][:6]
         has_tool_fails = len(f_steps) >= 2
-        if not trig and not rep and not has_tool_fails and not force:
+        if not trig and not rep and not e_actions and not has_tool_fails and not force:
             return None
 
         tail12 = (recent_msgs or [])[-12:]
         # Current turn already constitutes a live exchange (user triggered + bot replied); drop arbitrary 24-char gate!
-        is_active_exchange = bool(len(trig) >= 8 and rep)
+        is_active_exchange = bool(len(trig) >= 8 and (rep or e_actions))
         is_meaningful_owner = bool(is_owner and len(trig) >= 4)
 
         if not force and not (had_error or has_tool_fails or is_meaningful_owner or is_active_exchange):
@@ -1630,6 +1635,7 @@ class MemoryManager:
                 owner_id=owner_id,
                 had_error=had_error,
                 failed_steps=f_steps,
+                executed_actions=e_actions,
                 msg_id=int(msg_id or 0),
                 aux_model=aux_model,
                 source_turn_id=str(source_turn_id or ""),
@@ -1653,6 +1659,7 @@ class MemoryManager:
         owner_id: int,
         had_error: bool,
         failed_steps: Optional[list[dict[str, Any]]] = None,
+        executed_actions: Optional[list[str]] = None,
         msg_id: int = 0,
         aux_model: str = "",
         source_turn_id: str = "",
@@ -1683,13 +1690,18 @@ class MemoryManager:
             f"- {s.get('tool')}: {str(s.get('out') or s.get('error') or '')[:180]}"
             for s in (failed_steps or [])
         )
+        actions_txt = "\n".join(f"- {a}" for a in (executed_actions or []) if a)
+        reply_display = bot_reply[:500] if bot_reply else (
+            "(текстовый хвост не отправлялся — ответ ушёл через действия ниже)" if actions_txt else "(пусто)"
+        )
 
         who_lbl = "Embro (владелец и давний друг)" if is_owner else sender_name
         user_payload = (
             f"УЖЕ АКТИВНЫЕ УРОКИ (не дублируй!):\n{ex_list}\n\n"
             f"НЕДАВНИЙ ДИАЛОГ:\n{transcript or '(нет)'}\n\n"
             f"ПОСЛЕДНЯЯ РЕПЛИКА ({who_lbl}): {trigger_text[:400]}\n"
-            f"ОТВЕТ СЛАВИКА: {bot_reply[:500]}\n"
+            f"ОТВЕТ СЛАВИКА: {reply_display}\n"
+            + (f"ФАКТИЧЕСКИ ВЫПОЛНЕННЫЕ ДЕЙСТВИЯ В ЭТОМ ХОДЕ (реально доставлено):\n{actions_txt}\n" if actions_txt else "")
             + (f"СБОИ ИНСТРУМЕНТОВ:\n{fails_txt}\n" if fails_txt else "")
             + ("ПРИМЕЧАНИЕ: в этом ходе была техническая ошибка/сбой.\n" if had_error else "")
         )

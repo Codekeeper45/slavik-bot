@@ -202,8 +202,12 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
         if cfg_model and not cfg_is_muse:
             if not cfg_low.startswith("custom/") or _is_custom_model_available(llm, cfg_model):
                 cands.append(cfg_model)
-        elif _is_custom_model_available(llm, DEFAULT_CREATIVE_ADVISOR_MODEL):
-            cands.append(DEFAULT_CREATIVE_ADVISOR_MODEL)
+        else:
+            cfg_creative = str(await db.get_setting("creative_consult_model", "") or "").strip()
+            for _cm in (DEFAULT_CREATIVE_ADVISOR_MODEL, cfg_creative, "custom/gemini-4-hydrogen", "custom/gemini-4-carbon"):
+                if _cm and _cm not in cands and (not _cm.lower().startswith("custom/") or _is_custom_model_available(llm, _cm)):
+                    cands.append(_cm)
+                    break
         if glm_fallback not in cands:
             cands.append(glm_fallback)
 

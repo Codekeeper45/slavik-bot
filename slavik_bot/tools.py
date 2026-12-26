@@ -1282,6 +1282,18 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         p_voice = str((c.persona or {}).get("voice_id") or "").strip()
         p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
         explicit_v = (voice_id or "").strip()
+        # A 1-speaker list is a single voice, not a multi-speaker dialogue — unwrap cleanly so display/meta keeps the real voice name.
+        if speakers and isinstance(speakers, list) and len(speakers) == 1 and isinstance(speakers[0], dict):
+            _sp0 = speakers[0]
+            _sp0_name = str(_sp0.get("name") or "").strip()
+            _sp0_v = str(_sp0.get("voice") or _sp0.get("voice_id") or "").strip()
+            if not explicit_v and (_sp0_v or _sp0_name):
+                explicit_v = _sp0_v or _sp0_name
+            if _sp0_name:
+                _stripped_sp0 = re.sub(rf"^(?:{re.escape(_sp0_name)})\s*:\s*", "", txt, flags=re.I | re.M).strip()
+                if _stripped_sp0:
+                    txt = _stripped_sp0
+            speakers = None
         if explicit_v:
             c.last_voice_id_in_turn = explicit_v
         elif c.last_voice_id_in_turn:
@@ -1429,8 +1441,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         return (
             f"Голосовое отправлено ({' | '.join(echo_bits)}).\n"
             f"Фактически переданный в синтезатор текст: «{spoken_echo}»\n"
-            "НЕ пиши отдельный текст-подтверждение («голосовое улетело», «записал войс») и не дублируй сказанное текстом — "
-            "если в запросе не было отдельных текстовых вопросов и озвученный текст/параметры выше корректны, верни пустой финальный ответ."
+            "НЕ пиши отдельный текст-подтверждение («голосовое улетело», «записал войс», «[отправил голосовое: ...]») и не дублируй сказанное текстом — "
+            "если в запросе не было отдельных текстовых вопросов и озвученный текст/параметры выше корректны, верни ровно [SILENT] (или пустой финальный ответ)."
         )
 
     async def _refresh_sticker_ref(self, row: dict[str, Any]) -> Optional[InputDocument]:
