@@ -4965,61 +4965,22 @@ class SlavikUserbot:
             from .sticker_gif_engine import get_recent_sent_docs, is_blind_sticker_desc, is_junk_sticker, is_nsfw_media_row
 
             _recent_sent_m = get_recent_sent_docs(chat_id)
-            matched_stickers = [s for s in matched_stickers if not is_junk_sticker(s)]
-            if stickers and len(matched_stickers) < 5:
-                # Few meaning hits: pick a diverse rotating fan of quality expressive stickers across packs (never stuck on the same 2 cats!).
-                seen_ms = {int(x["doc_id"]) for x in matched_stickers}
-                _react_em = set("😂🤣😏😎🔥🤡💀🤔😅😭🙄👀❤️👍🤨😱😈🗿🫡🎉🤝😤🫠")
-                by_pk_r: dict[str, list[dict[str, Any]]] = {}
-                for st_r in stickers:
-                    did_r = int(st_r["doc_id"])
-                    if did_r in seen_ms or did_r in _recent_sent_m or is_junk_sticker(st_r) or is_blind_sticker_desc(st_r):
-                        continue
-                    if not bool(chat.get("allow_nsfw", 0)) and is_nsfw_media_row(st_r):
-                        continue
-                    by_pk_r.setdefault(str(st_r.get("pack_short") or ""), []).append(st_r)
-                _pk_list = list(by_pk_r.values())
-                random.shuffle(_pk_list)
-                for bucket_r in _pk_list:
-                    if len(matched_stickers) >= 6:
-                        break
-                    # Prefer expressive reaction stickers; rotate randomly within the top pool so variety stays fresh
-                    bucket_r.sort(
-                        key=lambda x: (
-                            0 if (str(x.get("alt_emoji") or "").strip()[:1] in _react_em) else 1,
-                            int(x.get("use_count") or 0),
-                        )
-                    )
-                    pick_pool = bucket_r[: min(8, len(bucket_r))]
-                    if pick_pool:
-                        matched_stickers.append(random.choice(pick_pool))
-            if len(matched_gifs) < 2 and hasattr(self.db, "list_saved_gifs"):
-                try:
-                    _allow_nsfw_g = bool(chat.get("allow_nsfw", 0))
-                    try:
-                        _all_gf = await self.db.list_saved_gifs(approved_only=True, chat_id=chat_id, include_public_groups=True)
-                    except TypeError:
-                        _all_gf = await self.db.list_saved_gifs(approved_only=True, chat_id=chat_id)
-                    _seen_gf = {int(x["doc_id"]) for x in matched_gifs}
-                    _gf_pool = [
-                        g for g in _all_gf
-                        if int(g.get("doc_id") or 0) not in _seen_gf
-                        and int(g.get("doc_id") or 0) not in _recent_sent_m
-                        and int(g.get("vision_done") or 0) == 1
-                        and len(str(g.get("description") or "").strip()) >= 12
-                        and (_allow_nsfw_g or not is_nsfw_media_row(g))
-                    ]
-                    if _gf_pool:
-                        # Prefer same-chat/global GIFs first, then diverse public-group reaction GIFs
-                        _local_gf = [g for g in _gf_pool if int(g.get("chat_scope") or 0) in (0, int(chat_id))]
-                        _cand_gf = _local_gf[:16] if len(_local_gf) >= 4 else _gf_pool[:24]
-                        random.shuffle(_cand_gf)
-                        for _g in _cand_gf:
-                            if len(matched_gifs) >= 2:
-                                break
-                            matched_gifs.append(_g)
-                except Exception:
-                    pass
+            _allow_nsfw_m = bool(chat.get("allow_nsfw", 0))
+            # v37.5 (r25_8): Strictly preserve semantic matches only — NO random.shuffle/random.choice filler noise!
+            matched_stickers = [
+                s for s in matched_stickers
+                if not is_junk_sticker(s)
+                and not is_blind_sticker_desc(s)
+                and int(s.get("doc_id") or 0) not in _recent_sent_m
+                and (_allow_nsfw_m or not is_nsfw_media_row(s))
+            ][:6]
+            matched_gifs = [
+                g for g in matched_gifs
+                if int(g.get("doc_id") or 0) not in _recent_sent_m
+                and int(g.get("vision_done") or 0) == 1
+                and len(str(g.get("description") or "").strip()) >= 12
+                and (_allow_nsfw_m or not is_nsfw_media_row(g))
+            ][:3]
             # A fact, not a rule: which stickers/GIFs he has already sent here lately.
             _sent_media_facts: list[str] = []
             _bot_steps = 0
@@ -6523,6 +6484,15 @@ class SlavikUserbot:
                         else:
                             if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
                                 out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
+                        _search_calls_so_far = sum(
+                            1 for st_s in trace_steps
+                            if str(st_s.get("tool") or "") in ("web_search", "web_image_search", "web_research", "chat_search", "chat_ant_search", "hybrid_search")
+                        )
+                        if _search_calls_so_far == 4 and _elapsed_turn >= 35.0:
+                            out_s += (
+                                "\n[Поиск идёт уже 4+ шага: не крути похожие запросы по кругу — "
+                                "синтезируй, что реально нашёл, и если не хватает зацепки, коротко уточни у собеседника.]"
+                            )
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -7284,6 +7254,21 @@ class SlavikUserbot:
             "style_coach_step1_injected": bool(style_coach_block),
             "queue_wait_ms": int(_queue_wait_ms),
             "ttfr_ms": int(getattr(tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
+            "media_funnel": {
+                "stickers_shown": len(matched_stickers),
+                "gifs_shown": len(matched_gifs),
+                "inline_media_parsed": len(inline_media_tags),
+                "inline_media_sent": sum(
+                    1 for st_m in trace_steps
+                    if str(st_m.get("tool") or "").startswith("inline_") and st_m.get("ok")
+                ),
+                "tool_media_sent": sum(
+                    1 for st_m in trace_steps
+                    if str(st_m.get("tool") or "") in ("send_sticker", "send_sticker_file", "media_vault") and st_m.get("ok")
+                ),
+                "burst_separator_present": "||" in str(final_text or ""),
+                "burst_msgs_sent": len(sent_receipts),
+            },
             "style_coach_error_kind": str(style_coach_res.get("error_kind") or ""),
             "llm_ms": int(total_ms),
             "tools_ms": int(total_tools_ms),

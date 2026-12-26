@@ -1418,6 +1418,13 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_tag}{style_tag}{src_tag}): {desc_txt}")
         c.sent_media_in_turn = True
         c.sent_voice_in_turn = True
+        try:
+            from .harness import record_call_effect
+            record_call_effect("delivery_status", "delivered")
+            if sent_id:
+                record_call_effect("sent_media_ids", [int(sent_id)])
+        except Exception:
+            pass
         if getattr(c, "ledger", None) is not None and hasattr(c.ledger, "record_artifact"):
             c.ledger.record_artifact(
                 kind="voice_ogg",

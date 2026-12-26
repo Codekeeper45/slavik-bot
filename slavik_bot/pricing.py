@@ -375,7 +375,11 @@ def evaluate_turn_anomalies(
         flags.append("broken_link")
         score += 15
 
-    if trigger_kind in ("context_ai", "spontaneous") and suppressed_reason == "silent_opt_out":
+    if (
+        trigger_kind in ("context_ai", "spontaneous")
+        and suppressed_reason == "silent_opt_out"
+        and (tcalls >= 2 or rounds >= 2 or wall >= 15_000 or burn_tok >= 12_000)
+    ):
         flags.append("wasted_autonomy")
         score += 15
 

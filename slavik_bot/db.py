@@ -5200,16 +5200,20 @@ class Database:
         if chat_id > 0 and error:
             error = "error"
         if cost_usd is None or cost_rub is None:
-            from .pricing import estimate_usage_cost
-            pcfg = await self.get_pricing_config()
-            c_usd, c_rub = estimate_usage_cost(
-                model=model,
-                input_tokens=input_tokens,
-                cached_tokens=cached_tokens,
-                output_tokens=output_tokens,
-                images=images_count,
-                pricing_cfg=pcfg,
-            )
+            # Pre-execution rejections (e.g. HTTP 402/401/403/429 with 0 tokens & 0 images) must not bill phantom per_request costs.
+            if not ok and int(input_tokens or 0) <= 0 and int(output_tokens or 0) <= 0 and int(images_count or 0) <= 0:
+                c_usd, c_rub = 0.0, 0.0
+            else:
+                from .pricing import estimate_usage_cost
+                pcfg = await self.get_pricing_config()
+                c_usd, c_rub = estimate_usage_cost(
+                    model=model,
+                    input_tokens=input_tokens,
+                    cached_tokens=cached_tokens,
+                    output_tokens=output_tokens,
+                    images=images_count,
+                    pricing_cfg=pcfg,
+                )
             if cost_usd is None:
                 cost_usd = c_usd
             if cost_rub is None:

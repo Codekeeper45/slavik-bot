@@ -428,6 +428,7 @@ class Recorder:
                 cand_rows[int(r[0])] = r
 
         hit = []
+        id_pat = re.compile(rf"(?<!\d)#(?:{'|'.join(str(m) for m in sorted(gone))})(?!\d)") if gone else None
         for row_id, trig_mid, sent_raw, trig_txt, fin_txt, steps_raw in cand_rows.values():
             if not (trig_txt or fin_txt or (steps_raw and steps_raw != "[]")):
                 continue
@@ -440,7 +441,7 @@ class Recorder:
                 hit.append((row_id,))
                 continue
             blob = f"{trig_txt or ''} {fin_txt or ''} {steps_raw or ''}"
-            if any(f"#{m}" in blob for m in gone):
+            if id_pat is not None and id_pat.search(blob):
                 hit.append((row_id,))
                 continue
             if words:
@@ -450,7 +451,7 @@ class Recorder:
         if hit:
             await con.executemany(
                 """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
-                reasoning_preview='' WHERE id=?""",
+                reasoning_preview='',suppressed_reason='redacted' WHERE id=?""",
                 hit,
             )
 
@@ -473,7 +474,7 @@ class Recorder:
             await con.execute("UPDATE task_runs SET incomplete=1 WHERE chat_id=? OR ?=0", (cid, cid))
             await con.execute(
                 """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
-                reasoning_preview='' WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1 AND (chat_id=? OR ?=0))""",
+                reasoning_preview='',suppressed_reason='redacted' WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1 AND (chat_id=? OR ?=0))""",
                 (cid, cid),
             )
         await con.execute(
