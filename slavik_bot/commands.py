@@ -9,6 +9,7 @@ import mimetypes
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -106,6 +107,93 @@ ADMIN_HELP_TEXT = """<blockquote expandable><b>👑 Справочник вла�
 • <code>/слречь</code> показывает манеру речи и настройки коуча
 • <code>/слартопыт вкл|выкл</code> — ночной разбор артов: что зашло и что ругали, уроки для арт-директора
 • <code>/слигнор</code> · <code>/слразигнор</code> · <code>/слчс</code> · <code>/слалив</code> · <code>/слпинг</code> · панель <b>Slavik Control Panel</b></blockquote>"""
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    primary: str
+    aliases: tuple[str, ...]
+    category: str
+    usage: str
+    description: str
+    owner_only: bool = False
+    chat_flag: str = ""  # optional chat feature flag e.g. allow_art, allow_voice, allow_stickers
+
+
+# Single source of truth for real Slavik commands (handlers, help text & agent self-description).
+COMMAND_REGISTRY: tuple[CommandSpec, ...] = (
+    CommandSpec("/слгайд", ("/слкоманды", "/слпомощь", "/слсправочник", "/слменю", "/слхелп", "/slhelp", "/slguide"), "Справка", "/слгайд", "полный справочник функций и команд"),
+    CommandSpec("/сллимит", ("/sllimit",), "Квоты и профиль", "/сллимит", "показать свои оставшиеся лимиты сообщений/артов и время сброса (владелец: +N/-N/=N/арт +N/сброс реплаем)"),
+    CommandSpec("/слтариф", ("/sltier",), "Квоты и профиль", "/слтариф", "информация о тарифе (владелец: выдать plus/pro/pro10/max/free)"),
+    CommandSpec("/слподписки", ("/slsubs",), "Квоты и профиль", "/слподписки", "список активных подписок"),
+    CommandSpec("/слпамять", ("/slmemory",), "Память и приватность", "/слпамять", "что Славик запомнил о тебе в этом чате"),
+    CommandSpec("/слзабудь", ("/slforget",), "Память и приватность", "/слзабудь", "удалить личные факты о себе из памяти"),
+    CommandSpec("/слудали", ("/sldel",), "Уборка", "/слудали", "удалить последнее сообщение Славика (или реплаем)"),
+    CommandSpec("/сларт", ("/slart",), "Арты и стикеры", "/сларт <описание>", "нарисовать арт или мем", chat_flag="allow_art"),
+    CommandSpec("/слстикер", ("/slsticker",), "Арты и стикеры", "/слстикер [описание]", "сделать Telegram-стикер из фото или по описанию", chat_flag="allow_stickers"),
+    CommandSpec("/слсет", ("/slset",), "Арты и стикеры", "/слсет [4|6] <описание>", "серия стикеров в едином стиле", chat_flag="allow_stickers"),
+    CommandSpec("/слпак", ("/slpack",), "Арты и стикеры", "/слпак [добавить [эмодзи]]", "ссылка на стикерпак Славика или добавление стикера", chat_flag="allow_stickers"),
+    CommandSpec("/слпин", ("/slpin",), "Арты и стикеры", "/слпин <запрос|ссылка>", "поиск эстетики и референсов в Pinterest"),
+    CommandSpec("/слскажи", ("/слсай", "/slsay"), "Голосовые", "/слскажи [Голос | стиль] <текст>", "озвучить текст голосовым сообщением", chat_flag="allow_voice"),
+    CommandSpec("/слсбор", ("/slcollect",), "История и сейф", "/слсбор [N] <вопрос>", "разобрать последние N сообщений чата со ссылками"),
+    CommandSpec("/слначало", ("/slstart",), "История и сейф", "/слначало [N]", "показать самые первые сообщения чата"),
+    CommandSpec("/слсейф", ("/slvault",), "История и сейф", "/слсейф [поиск]", "поиск сохранённых мемов и картинок в медиа-сейфе"),
+    CommandSpec("/слнапомни", ("/slremind",), "Напоминания", "/слнапомни <когда> | <текст>", "поставить напоминание (UTC+5)"),
+    CommandSpec("/слнапоминания", ("/slreminders",), "Напоминания", "/слнапоминания [отмена ID]", "список или отмена напоминаний"),
+    CommandSpec("/слигра", ("/slgame",), "Игры", "/слигра башня|шпион|данетки|викторина|кроп|шоу|подсказка|дальше|стоп|топ", "запуск и управление играми в чате"),
+    CommandSpec("/слрежим", ("/slmode",), "Режимы", "/слрежим список|<режим>", "посмотреть или переключить ролевой режим"),
+    CommandSpec("/слалив", ("/slalive",), "Диагностика", "/слалив", "аптайм и статистика бота"),
+    CommandSpec("/слпинг", ("/slping",), "Диагностика", "/слпинг", "проверка задержки до Telegram"),
+    # Owner-only commands
+    CommandSpec("/слвкл", (), "Владелец", "/слвкл", "включить Славика в чате", owner_only=True),
+    CommandSpec("/слвыкл", (), "Владелец", "/слвыкл", "выключить Славика в чате", owner_only=True),
+    CommandSpec("/славик", (), "Владелец", "/славик on|off|status|reset|list|pulse|model|динамика", "админ-управление ботом", owner_only=True),
+    CommandSpec("/слчатлимит", (), "Владелец", "/слчатлимит +N|=N", "изменить дневной лимит сообщений чата", owner_only=True),
+    CommandSpec("/слартлимит", (), "Владелец", "/слартлимит +N|=N", "изменить дневной лимит артов чата", owner_only=True),
+    CommandSpec("/сллимиты", ("/sllimits",), "Владелец", "/сллимиты сброс", "сбросить лимиты чата", owner_only=True),
+    CommandSpec("/слголос", (), "Владелец", "/слголос [список|имя|стиль|сброс]", "настройка TTS-голоса", owner_only=True),
+    CommandSpec("/слречь", (), "Владелец", "/слречь", "манера речи и настройки коуча", owner_only=True),
+    CommandSpec("/слартопыт", (), "Владелец", "/слартопыт вкл|выкл", "ночной разбор опыта по артам", owner_only=True),
+    CommandSpec("/слигнор", ("/слразигнор", "/слчс"), "Владелец", "/слигнор / /слразигнор / /слчс", "игнор-лист и ЧС", owner_only=True),
+)
+
+_COMMANDS_QUESTION_RE = re.compile(
+    r"(?:какие\s+(?:у\s+тебя\s+|есть\s+|тут\s+)?команд|список\s+(?:твоих\s+)?команд|твои\s+команд"
+    r"|команды\s+у\s+тебя|как\s+(?:узнать|проверить|посмотреть)\s+(?:свой\s+)?лимит"
+    r"|через\s+какую\s+команду|какой\s+командой|как\s+вызвать\s+(?:гайд|справочник|помощь|команды))",
+    re.I,
+)
+
+
+def looks_like_commands_question(text: str) -> bool:
+    return bool(_COMMANDS_QUESTION_RE.search(str(text or "")))
+
+
+def render_commands_for_agent(
+    chat: Optional[dict[str, Any]] = None,
+    *,
+    is_owner: bool = False,
+    is_dm: bool = False,
+) -> str:
+    """Authoritative, chat-and-role-scoped list of real Slavik commands (zero hallucinated aliases like /сл_лимит)."""
+    ch = chat or {}
+    lines = [
+        "РЕЕСТР РЕАЛЬНЫХ КОМАНД СЛАВИКА (префикс `/` или `.`, БЕЗ подчёркивания — например `/сллимит`, НЕ `/сл_лимит`!):"
+    ]
+    disabled_notes: list[str] = []
+    for spec in COMMAND_REGISTRY:
+        if spec.owner_only and not is_owner:
+            continue
+        if spec.chat_flag and not is_dm and not bool(ch.get(spec.chat_flag, 1)):
+            disabled_notes.append(f"{spec.primary} (выкл в этом чате)")
+            continue
+        al = f" (алиасы: {', '.join(spec.aliases[:3])})" if spec.aliases else ""
+        own = " [только Embro]" if spec.owner_only else ""
+        lines.append(f"• `{spec.usage}`{al}{own} — {spec.description}")
+    if disabled_notes:
+        lines.append("Отключено настройками текущего чата: " + ", ".join(disabled_notes))
+    lines.append("Полный справочник для пользователей открывается командой `/слгайд` или `/слкоманды`.")
+    return "\n".join(lines)
 
 class CommandHandler:
     def __init__(

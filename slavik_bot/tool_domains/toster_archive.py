@@ -74,7 +74,10 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8,
                             "description": "разные формулировки одного вопроса: search, find, scan, events"},
                 "players": {"type": "array", "items": {"type": "string"}, "description": "compare: точные имена группы, без объединения разных персонажей"},
-                "role": {"type": "string", "enum": ["дон", "мафия", "шериф", "доктор", "маньяк", "мирный"], "description": "для games"},
+                "role": {"type": "string", "enum": ["дон", "мафия", "шериф", "доктор", "маньяк", "мирный"], "description": "для games: точная роль (для всей команды города бери team='город')"},
+                "team": {"type": "string", "enum": ["город", "мафия", "маньяк"], "description": "для games: команда игрока (город=мирный+шериф+доктор, мафия=мафия+дон)"},
+                "player_won": {"type": "boolean", "description": "для games: индивидуальный исход игрока (true=победил, false=проиграл)"},
+                "survived": {"type": "boolean", "description": "для games: выжил ли игрок до конца партии (true=не выбывал)"},
                 "tie": {"type": "boolean", "description": "для games: только партии с ничьей в голосовании"},
                 "nominated_min": {"type": "integer", "description": "для games: в один день выставили не меньше N игроков"},
                 "winner": {"type": "string", "enum": ["мафия", "мирные", "маньяк", "ничья", "неизвестно"], "description": "для games"},
@@ -1754,9 +1757,15 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": "error" not in out, **({"ignored": ignored} if ignored else {}), **out}
         if action == "games":
             from .archive_games import query_games
+            _pw = args.get("player_won")
+            _sv = args.get("survived")
             filters = dict(
                 **_search_kw(args),
-                role=str(args.get("role") or "").strip().lower(), winner=str(args.get("winner") or "").strip().lower(),
+                role=str(args.get("role") or "").strip().lower(),
+                team=str(args.get("team") or "").strip().lower(),
+                winner=str(args.get("winner") or "").strip().lower(),
+                player_won=(bool(_pw) if isinstance(_pw, bool) else None),
+                survived=(bool(_sv) if isinstance(_sv, bool) else None),
                 tie=bool(args.get("tie")), nominated_min=_safe_int(args.get("nominated_min"), 0),
             )
             speaker = str(args.get("speaker") or "").strip()

@@ -11,7 +11,7 @@ import os
 import re
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -1071,6 +1071,10 @@ class ArtPipeline:
         self._task_specs: dict[asyncio.Task, tuple[ArtJob, dict[str, Any]]] = {}
         self._art_orig_cache_max_files = 60
         self._art_orig_cache_max_bytes = 120 * 1024 * 1024
+        self._ref_bytes_cache: OrderedDict[tuple[int, int], tuple[float, bytes, str]] = OrderedDict()
+        self._ref_bytes_cache_max = 48
+        self._ref_bytes_cache_ttl = 180.0
+        self._ref_fetch_inflight: dict[tuple[int, int], asyncio.Future] = {}
         if getattr(settings, "db_path", None) is not None:
             self.fandom_dir = settings.db_path.parent / "fandom"
             self.fandom_dir.mkdir(parents=True, exist_ok=True)
@@ -1629,37 +1633,67 @@ class ArtPipeline:
             selected_ranked = ranked[:pool_n]
         need_bytes = bool(download or verify_canon)
         results: list[dict[str, Any]] = []
-        judge_blobs: list[tuple[int, bytes]] = []
         for cand, prob in selected_ranked:
-            item = {
+            results.append({
                 "source": cand["source"],
                 "vault_id": cand.get("vault_id", 0),
                 "msg_id": cand.get("msg_id", 0),
                 "prob": round(prob, 4),
                 "label": cand["label"],
                 "is_self_generated": bool(cand.get("is_self_generated", False)),
-            }
-            raw_b = b""
-            mime_b = "image/jpeg"
-            if need_bytes:
-                if cand["source"] == "vault" and cand.get("file_path") and Path(cand["file_path"]).is_file():
-                    raw_b = await asyncio.to_thread(Path(cand["file_path"]).read_bytes)
-                    mime_b = cand.get("mime_type") or _sniff_image_mime(raw_b) or "image/jpeg"
-                elif cand["source"] == "msg" and client is not None and cand.get("msg_id"):
+            })
+        judge_blobs: list[tuple[int, bytes]] = []
+        if need_bytes and selected_ranked:
+            # 1) Batch-fetch missing Telegram message objects in ONE RPC instead of N sequential round-trips.
+            batch_msgs: dict[int, Any] = {}
+            if client is not None:
+                missing_mids = list(dict.fromkeys(
+                    int(cand["msg_id"])
+                    for cand, _ in selected_ranked
+                    if cand["source"] == "msg"
+                    and cand.get("msg_id")
+                    and not cand.get("tg_msg")
+                    and self._get_cached_ref_bytes(chat_id, int(cand["msg_id"])) is None
+                ))
+                if missing_mids:
                     try:
-                        m_obj = cand.get("tg_msg") or await client.get_messages(chat_id, ids=int(cand["msg_id"]))
-                        if m_obj and m_obj.media:
-                            raw_b, mime_b = await download_best_visual(client, m_obj, max_bytes=16_000_000)
-                            mime_b = _sniff_image_mime(raw_b) or mime_b or "image/jpeg"
+                        fetched = await client.get_messages(chat_id, ids=missing_mids)
+                        if isinstance(fetched, list):
+                            for m_f in fetched:
+                                if m_f is not None and getattr(m_f, "id", None):
+                                    batch_msgs[int(m_f.id)] = m_f
+                        elif fetched is not None and getattr(fetched, "id", None):
+                            batch_msgs[int(fetched.id)] = fetched
+                    except Exception:
+                        pass
+
+            # 2) Download & deduplicate blobs concurrently (bounded concurrency=4) and warm shared bundle for art_bg.
+            sem = asyncio.Semaphore(4)
+
+            async def _load_one(r_idx: int, cand: dict[str, Any]) -> tuple[int, bytes, str]:
+                async with sem:
+                    raw_b = b""
+                    mime_b = "image/jpeg"
+                    try:
+                        if cand["source"] == "vault" and cand.get("file_path") and Path(cand["file_path"]).is_file():
+                            raw_b = await asyncio.to_thread(Path(cand["file_path"]).read_bytes)
+                            mime_b = cand.get("mime_type") or _sniff_image_mime(raw_b) or "image/jpeg"
+                        elif cand["source"] == "msg" and client is not None and cand.get("msg_id"):
+                            mid_c = int(cand["msg_id"])
+                            m_obj = cand.get("tg_msg") or batch_msgs.get(mid_c)
+                            raw_b, mime_b = await self._fetch_ref_bytes_dedup(client, chat_id, mid_c, tg_msg=m_obj)
                     except Exception:
                         raw_b = b""
+                    return r_idx, raw_b, mime_b
+
+            loaded_blobs = await asyncio.gather(*(_load_one(i, c) for i, (c, _) in enumerate(selected_ranked)))
+            for r_idx, raw_b, mime_b in sorted(loaded_blobs, key=lambda x: x[0]):
                 if raw_b and _sniff_image_mime(raw_b):
                     if download:
-                        item["bytes"] = raw_b
-                        item["mime"] = mime_b
+                        results[r_idx]["bytes"] = raw_b
+                        results[r_idx]["mime"] = mime_b
                     if verify_canon:
-                        judge_blobs.append((len(results), raw_b))
-            results.append(item)
+                        judge_blobs.append((r_idx, raw_b))
 
         # Optional 1-call Vision Contact-Sheet Inspector: reports factual pixel observations & canon vs fanart tags!
         if verify_canon and judge_blobs and hasattr(self.llm, "vision_describe"):
@@ -1736,6 +1770,73 @@ class ArtPipeline:
                 log.debug("find_chat_visual_refs verify_canon skipped: %s", je)
 
         return results[:lim_n]
+
+    def _get_cached_ref_bytes(self, chat_id: int, msg_id: int) -> Optional[tuple[bytes, str]]:
+        key = (int(chat_id), int(msg_id))
+        entry = self._ref_bytes_cache.get(key)
+        if not entry:
+            return None
+        ts_c, raw_b, mime_b = entry
+        if (time.monotonic() - ts_c) > self._ref_bytes_cache_ttl:
+            self._ref_bytes_cache.pop(key, None)
+            return None
+        self._ref_bytes_cache.move_to_end(key)
+        return raw_b, mime_b
+
+    def _put_cached_ref_bytes(self, chat_id: int, msg_id: int, raw_b: bytes, mime_b: str) -> None:
+        if not raw_b or len(raw_b) >= 16_000_000:
+            return
+        key = (int(chat_id), int(msg_id))
+        self._ref_bytes_cache[key] = (time.monotonic(), raw_b, mime_b or "image/jpeg")
+        self._ref_bytes_cache.move_to_end(key)
+        while len(self._ref_bytes_cache) > self._ref_bytes_cache_max:
+            self._ref_bytes_cache.popitem(last=False)
+
+    async def _fetch_ref_bytes_dedup(
+        self,
+        client: Any,
+        chat_id: int,
+        msg_id: int,
+        *,
+        tg_msg: Any = None,
+    ) -> tuple[bytes, str]:
+        """Download visual ref bytes once per (chat_id, msg_id) with in-flight deduplication and short-TTL reuse for art_bg."""
+        cid, mid = int(chat_id), int(msg_id)
+        if not mid:
+            return b"", "image/jpeg"
+        cached = self._get_cached_ref_bytes(cid, mid)
+        if cached:
+            return cached
+        key = (cid, mid)
+        inflight = self._ref_fetch_inflight.get(key)
+        if inflight is not None:
+            try:
+                return await asyncio.shield(inflight)
+            except Exception:
+                return b"", "image/jpeg"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[bytes, str]] = loop.create_future()
+        self._ref_fetch_inflight[key] = fut
+        try:
+            raw_b, mime_b = b"", "image/jpeg"
+            m_obj = tg_msg
+            if m_obj is None and client is not None:
+                m_obj = await client.get_messages(cid, ids=mid)
+            if m_obj and getattr(m_obj, "media", None):
+                raw_b, mime_b = await download_best_visual(client, m_obj, max_bytes=16_000_000)
+                mime_b = _sniff_image_mime(raw_b) or mime_b or "image/jpeg"
+            if raw_b and _sniff_image_mime(raw_b):
+                self._put_cached_ref_bytes(cid, mid, raw_b, mime_b)
+            res = (raw_b, mime_b)
+            if not fut.done():
+                fut.set_result(res)
+            return res
+        except Exception as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            return b"", "image/jpeg"
+        finally:
+            self._ref_fetch_inflight.pop(key, None)
 
     def list_jobs(self, limit: int = 25) -> list[dict[str, Any]]:
         return [j.to_dict() for j in reversed(self.jobs[-limit:])]
@@ -3173,19 +3274,24 @@ class ArtPipeline:
                     raw_m: Optional[bytes] = None
                     sniffed: Optional[str] = None
                     m: Any = None
-                    # v32.0: Prefer native-format cached original bytes for recent Slavik arts to avoid Telegram JPEG degradation!
+                    # v32.0 / v37.4: Prefer native-format cached original OR warm ref bundle from find_chat_references!
                     cached_orig = await asyncio.to_thread(self.load_art_original_sync, job.chat_id, int(mid))
+                    cached_bundle = None if cached_orig else self._get_cached_ref_bytes(job.chat_id, int(mid))
                     if cached_orig:
                         raw_m, sniffed = cached_orig
                         try:
                             m = await client.get_messages(job.chat_id, ids=int(mid))
                         except Exception:
                             m = None
+                    elif cached_bundle:
+                        raw_m, sniffed = cached_bundle
                     else:
-                        m = await client.get_messages(job.chat_id, ids=int(mid))
-                        if m and m.media:
-                            raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
-                            sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
+                        raw_m, sniffed = await self._fetch_ref_bytes_dedup(client, job.chat_id, int(mid))
+                        if not raw_m:
+                            m = await client.get_messages(job.chat_id, ids=int(mid))
+                            if m and m.media:
+                                raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
+                                sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
                     if raw_m and sniffed and sniffed.startswith("image/") and len(raw_m) < 16_000_000:
                         mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
                         mr_db = cached_msg_rows.get(int(mid))

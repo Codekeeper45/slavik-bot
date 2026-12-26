@@ -492,6 +492,9 @@ async def exec_chat_info(
 ) -> str:
     c = executor.ctx
     act = str(action or "info").strip().lower()
+    if act in ("commands", "capabilities", "help", "guide"):
+        from ..commands import render_commands_for_agent
+        return render_commands_for_agent(c.chat, is_owner=bool(c.is_owner), is_dm=(int(c.chat_id) > 0))
     if act in ("my_chats", "chats", "groups", "list"):
         include_dms = bool(c.is_owner)
         rows = await _collect_my_chats(executor, include_dms=include_dms, query=query, limit=limit)

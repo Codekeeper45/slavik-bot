@@ -24,6 +24,20 @@ LONG = "subq"              # SubQ Savant: whole streams in one request, free; "s
 GAMES_DB = "toster_games.db"
 CHUNK_CHARS = 450_000     # SubQ reads one stream whole; GLM as a fallback sees at most this much
 ROLES = ("дон", "мафия", "шериф", "доктор", "маньяк", "мирный", "другое")
+TEAM_ROLES: dict[str, tuple[str, ...]] = {
+    "город": ("мирный", "шериф", "доктор"),
+    "мафия": ("мафия", "дон"),
+    "маньяк": ("маньяк",),
+}
+_TEAM_ALIASES: dict[str, str] = {
+    "город": "город",
+    "мирные": "город",
+    "красные": "город",
+    "мафия": "мафия",
+    "чёрные": "мафия",
+    "черные": "мафия",
+    "маньяк": "маньяк",
+}
 _WORD = re.compile(r"[0-9a-zа-я]+")
 
 DDL = """
@@ -105,11 +119,37 @@ def games_by_video(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
-def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = "", tie: bool = False, nominated_min: int = 0, video: str = "", date_from: str = "",
+def _normalize_team(raw: str) -> str:
+    return _TEAM_ALIASES.get(str(raw or "").strip().lower(), "")
+
+
+def _player_matches_team(x: dict[str, Any], team: str) -> bool:
+    if not team:
+        return True
+    r = str(x.get("role") or "").strip().lower()
+    if r in TEAM_ROLES.get(team, ()):
+        return True
+    side = str(x.get("side") or "").strip().lower()
+    if team == "город" and side in ("город", "мирные", "красные"):
+        return True
+    if team == "мафия" and side in ("мафия", "чёрные", "черные"):
+        return True
+    if team == "маньяк" and side == "маньяк":
+        return True
+    return False
+
+
+def query_games(arch: Any, *, player: str = "", role: str = "", team: str = "", winner: str = "",
+                player_won: Optional[bool] = None, survived: Optional[bool] = None,
+                tie: bool = False, nominated_min: int = 0, video: str = "", date_from: str = "",
                 date_to: str = "", order: str = "newest", offset: int = 0, limit: int = 25) -> dict[str, Any]:
-    """Games by player, role and winner with evidence links, and win statistics over the whole selection."""
+    """Games by player, role/team, winner, individual outcome and survival, with pre-filter win denominators."""
     from .toster_archive import _clock, _date_h, _link
     role, winner = role.strip().lower(), winner.strip().lower()
+    raw_team = str(team or "").strip().lower()
+    norm_team = _normalize_team(raw_team) if raw_team else ""
+    if raw_team and not norm_team:
+        return {"error": f"команда «{raw_team}» не знаю, есть: город, мафия, маньяк"}
     if role and role not in ROLES:
         return {"error": f"роль «{role}» не знаю, есть: {', '.join(ROLES)}"}
     with arch._lock, closing(arch._conn()) as conn:
@@ -145,13 +185,52 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
             counts[x["role"] or "unknown"] += 1
             counts["uncertain"] += int(not x["sure"] or bool(g["check_note"]))
             counts["black"] += int(x["role"] in ("дон","мафия","маньяк"))
+    def _matches_role_or_team(x: dict[str, Any]) -> bool:
+        if norm_team and not _player_matches_team(x, norm_team):
+            return False
+        if role:
+            if norm_team:
+                if x["role"] != role:
+                    return False
+            elif not (x["role"] == role or (role == "мафия" and x["role"] == "дон")):
+                return False
+        return True
+
+    # Pre-filter player denominators for (player, role, team) BEFORE winner / player_won / survived filters!
+    pre_filter_tbl: dict[str, dict[str, int]] = {}
+    for g in cohort:
+        for x in by_game.get(g["game_id"], []):
+            if player and not arch._speaker_match(player, x["player"]):
+                continue
+            if not _matches_role_or_team(x):
+                continue
+            pt = pre_filter_tbl.setdefault(
+                x["player"], {"games_total": 0, "known_outcomes": 0, "wins": 0, "losses": 0, "survived": 0}
+            )
+            pt["games_total"] += 1
+            if x["won"] is not None:
+                pt["known_outcomes"] += 1
+                if int(x["won"]) == 1:
+                    pt["wins"] += 1
+                else:
+                    pt["losses"] += 1
+            if not x.get("out_how"):
+                pt["survived"] += 1
+
     sel = []
     for g in cohort:
         if winner and g["winner"] != winner:
             continue
-        who = [x for x in by_game.get(g["game_id"], []) if (not player or arch._speaker_match(player, x["player"]))
-               and (not role or x["role"] == role or (role == "мафия" and x["role"] == "дон"))]
-        if ((player or role) and not who) or ((tie or nominated_min) and g["game_id"] not in days):
+        who = [
+            x for x in by_game.get(g["game_id"], [])
+            if (not player or arch._speaker_match(player, x["player"]))
+            and _matches_role_or_team(x)
+            and (player_won is None or (x["won"] is not None and bool(int(x["won"])) is bool(player_won)))
+            and (survived is None or ((not bool(x.get("out_how"))) is bool(survived)))
+        ]
+        if ((player or role or norm_team or player_won is not None or survived is not None) and not who) or (
+            (tie or nominated_min) and g["game_id"] not in days
+        ):
             continue
         sel.append((g, who))
     ord_low = str(order or "newest").strip().lower()
@@ -162,8 +241,9 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
     else:
         sel.sort(key=lambda t: (str(vids[t[0]["video_id"]]["upload_date"] or ""), t[0]["video_id"], t[0]["n"]), reverse=True)
     table: dict[str, dict[str, int]] = {}
+    has_player_filter = bool(player or role or norm_team or player_won is not None or survived is not None)
     for g, who in sel:
-        for x in (who if player or role else by_game.get(g["game_id"], [])):
+        for x in (who if has_player_filter else by_game.get(g["game_id"], [])):
             t = table.setdefault(x["player"], {"games": 0, "known": 0, "wins": 0})
             t["games"] += 1
             if x["won"] is not None:
@@ -176,6 +256,18 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
               "win_pct": round(100 * t["wins"] / t["known"]) if t["known"] else None,
               "by_role": {r: f"{t[r]} (побед {t[r + '_wins']})" for r in ROLES if t.get(r)}}
              for k, t in sorted(table.items(), key=lambda kv: -kv[1]["games"])]
+    pre_filter_stats = [
+        {
+            "player": k,
+            "games_total": pt["games_total"],
+            "wins": pt["wins"],
+            "losses": pt["losses"],
+            "outcome_unknown": pt["games_total"] - pt["known_outcomes"],
+            "survived_no_out_record": pt["survived"],
+            "win_pct": round(100 * pt["wins"] / pt["known_outcomes"]) if pt["known_outcomes"] else None,
+        }
+        for k, pt in sorted(pre_filter_tbl.items(), key=lambda kv: -kv[1]["games_total"])
+    ]
     out = []
     for g, who in sel[offset:offset + max(1, min(200, limit))]:
         v = vids[g["video_id"]]
@@ -184,8 +276,9 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
                                 "at": _clock(g["start"] or 0), "end": _clock(g["end"]) if g["end"] else None,
                                 "link": _link(g["video_id"], g["start"] or 0),
                                 "cast": casts.get(g["game_id"], "")}
-        if player or role:
-            item["found"] = [{"player": x["player"], "role": x["role"], "link": _link(g["video_id"], (x["start"] or g["start"] or 0) - 2),
+        if has_player_filter:
+            item["found"] = [{"player": x["player"], "role": x["role"], "survived": not bool(x.get("out_how")),
+                              "link": _link(g["video_id"], (x["start"] or g["start"] or 0) - 2),
                               **({"evidence_position": "after_game"} if g["end"] and (x["start"] or 0) > g["end"] else {}),
                               "quote": x["quote"], "basis": x["basis"], "sure": bool(x["sure"]), "won": x["won"],
                               **({"out": f"{x['out_how']}, {x['out_day']}-й круг"} if x["out_how"] else {})} for x in who]
@@ -219,7 +312,17 @@ def query_games(arch: Any, *, player: str = "", role: str = "", winner: str = ""
                      **({"not_indexed": missing} if missing else {})},
         "found": len(sel), "has_more": (offset + len(out)) < len(sel),
         "shown": f"{offset + 1}–{offset + len(out)} из {len(sel)}" if out else "0",
-        "stats": stats, "games": out,
+        "stats": stats,
+        "pre_filter_player_stats": pre_filter_stats,
+        "games": out,
+        **({"filter_warning": (
+            "ВНИМАНИЕ: выборка заранее отфильтрована по winner/player_won/survived! "
+            "Не выдавай stats (вроде N/N) за общий процент побед игрока — для честного винрейта и общего числа партий используй pre_filter_player_stats."
+        )} if (winner or player_won is not None or survived is not None) else {}),
+        **({"role_hint": (
+            "role='мирный' включает ТОЛЬКО обычных мирных жителей (без шерифа и доктора). "
+            "Если нужны все игры за команду города (мирный + шериф + доктор), используй team='город'."
+        )} if (role == "мирный" and not norm_team) else {}),
         "role_scope": "Все участия за выбранные видео и даты до фильтров партий. black = дон + мафия + маньяк. Интервал учитывает пустые роли, uncertain отдельно.",
         "role_table": [{"player":name, **counts,
                         "black_pct_range":[round(100*n/counts["played"],2) for n in

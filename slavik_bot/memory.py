@@ -96,7 +96,11 @@ _SYS_REFLECT_EPISODE = (
     "- Если были сбои инструментов — выжми конкретный технический урок, как избежать этого сбоя в следующий раз.\n"
     "- ФАКТИЧЕСКИЕ ДЕЙСТВИЯ ИНСТРУМЕНТОВ: если в блоке «ФАКТИЧЕСКИ ВЫПОЛНЕННЫЕ ДЕЙСТВИЯ» указано, что инструмент реально "
     "отправил голосовое, арт, фото, стикер или файл — считай это фактом доставки, НИКОГДА не пиши, что Славик «соврал» или "
-    "«не отправил». Не додумывай обратный смысл у коротких фраз без запятых (напр. «не шепотом со смехом» = не шёпотом, а со смехом).\n"
+    "«не отправил». Если указано `not_delivered`/`failed` — наоборот, считай что доставка не состоялась.\n"
+    "- АДРЕСНОСТЬ ИСПОЛНИТЕЛЯ: ты рефлексируешь от лица ДИАЛОГОВОЙ модели. НИКОГДА не сохраняй невыполнимые уроки вроде "
+    "«пересчитывай пальцы/руки/ноги на готовом арте перед отправкой» — пиксели и анатомию проверяет Visual QA арт-конвейера (`art_bg`), "
+    "а не диалоговая модель.\n"
+    "- Не додумывай обратный смысл у коротких фраз без запятых (напр. «не шепотом со смехом» = не шёпотом, а со смехом).\n"
     "- ЗАПРЕТ НА РАЗМЯГЧЕНИЕ ХАРАКТЕРА: НИКОГДА не сохраняй «терапевтические» или соглашательские уроки вроде "
     "«сначала фиксирую сближение и мягко уточняю», «будь вежливее», «сглаживай углы в споре» — острый, дерзкий и "
     "неудобный стиль Славика это его суть, а не ошибка! Сохраняй только уроки про точность фактов, дословное чтение "
@@ -116,6 +120,18 @@ _SYS_REFLECT_EPISODE = (
     '  "portrait_nudge": {"dynamic_note": "опционально короткая заметка о динамике", "respect_delta": -2..2, "trust_delta": -2..2, "friction_delta": -2..2}\n'
     "}"
 )
+_WRONG_ACTOR_ART_QA_RE = re.compile(
+    r"(?:пересчит\w*|провер\w*|осматрив\w*|контролир\w*|свер\w*).{0,50}"
+    r"(?:пальц|конечност|анатоми|лишн\w*\s+(?:рук|ног|пальц)|пиксел\w*\s+(?:арт|картинк)|готов\w*\s+арт\w*\s+перед\s+отправк)",
+    re.I,
+)
+
+
+def _is_wrong_actor_art_qa_lesson(text: str) -> bool:
+    """Dialogue LLM cannot inspect pixels/fingers of background-generated arts before sending (that belongs to art_bg Visual QA)."""
+    return bool(_WRONG_ACTOR_ART_QA_RE.search(str(text or "")))
+
+
 _SYS_SLEEP_CONSOLIDATE = (
     "Ночная консолидация памяти Славика: оставь самые сильные активные уроки в пределах указанного лимита, убери дубликаты и устаревший шум.\n"
     "Для каждого обобщения укажи собственные source_ids исходных уроков. Не повторяй ID между группами. НИКОГДА не включай в source_ids записи с меткой [PROTECTED] (закреплённые/админские правила Embro).\n"
@@ -1760,6 +1776,18 @@ class MemoryManager:
         situation = normalize_owner_name(str(obj.get("situation") or "").strip())[:300]
         if not lesson:
             return None
+        if not is_owner and _is_wrong_actor_art_qa_lesson(lesson):
+            emit_event(
+                "memory_reflect",
+                chat_id=chat_id,
+                user_id=sender_id,
+                msg_id=msg_id,
+                turn_id=source_turn_id or None,
+                ok=True,
+                echo_info=False,
+                data={"saved": False, "reason": "wrong_actor_lesson", "source_turn_id": source_turn_id},
+            )
+            return None
 
         # Strict architectural privilege boundary: ONLY verified owner turns may write global (chat_id=0) / ADMIN_POLICY!
         ai_owner_corr = bool(is_owner and (obj.get("is_owner_correction") or str(obj.get("episode_type") or "").lower() == "correction"))
@@ -1770,6 +1798,9 @@ class MemoryManager:
             sal = max(1, min(10, int(obj.get("salience") or (9 if ai_owner_corr else 6))))
         except (TypeError, ValueError):
             sal = 8 if ai_owner_corr else 6
+        if not ai_owner_corr:
+            # A single non-owner episode must not mint a universal salience 8-10 rule on its own.
+            sal = min(sal, 7)
         raw_cues = [str(x).strip()[:40] for x in (obj.get("cues") or []) if str(x).strip()][:5]
         cues = list(dict.fromkeys([etype, ("Embro" if is_owner else sender_name)[:40], *raw_cues]))[:7]
 

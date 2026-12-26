@@ -113,6 +113,8 @@ def assemble_chat_messages(
     style_coach_block: str = "",
     affect_anchor: str = "",
     forwarded: bool = False,
+    queue_wait_ms: int = 0,
+    joined_authors: Optional[list[str]] = None,
 ) -> AssembledPrompt:
     """Build strictly-alternating multi-turn OpenAI messages with cache-stable prefix."""
     from .memory import format_history_lines
@@ -144,6 +146,10 @@ def assemble_chat_messages(
     )
 
     shortened: set[int] = set()
+    _visual_tail_count = sum(
+        1 for m in tail
+        if _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "") in ("гифка", "фото", "видео", "стикер")
+    )
 
     def _fmt_one_user_msg(m: dict[str, Any]) -> str:
         dt = datetime.fromtimestamp(m["ts"], TZ_LOCAL).strftime("%d.%m %H:%M")
@@ -185,13 +191,18 @@ def assemble_chat_messages(
                 re_part = f" [ответ на #{rid_int}]"
         media_part = ""
         mtype = _MEDIA_LABELS.get(m.get("media_type") or "", m.get("media_type") or "")
+        _vis_id_tag = (
+            f" #{m.get('msg_id')} от {who}"
+            if (_visual_tail_count >= 2 and mtype in ("гифка", "фото", "видео", "стикер") and m.get("msg_id"))
+            else ""
+        )
         if m.get("media_desc"):
             clean_md = re.sub(r"[\r\n]+", " ", str(m["media_desc"])).strip()[:280]
-            media_part = f" [{mtype or 'медиа'}: {clean_md}]"
+            media_part = f" [{mtype or 'медиа'}{_vis_id_tag}: {clean_md}]"
             if m.get("msg_id") == msg_id and not m.get("is_bot"):
                 media_part += " (визуальный контекст, пересказ нужен лишь по просьбе)"
         elif mtype:
-            media_part = f" [{mtype}]"
+            media_part = f" [{mtype}{_vis_id_tag}]"
         txt = (m.get("text") or "").replace("\n", " ").strip()
         if is_pure_win and len(txt)>1200 and m.get("msg_id") != msg_id:
             shortened.add(int(m.get("msg_id") or 0))
@@ -342,8 +353,19 @@ def assemble_chat_messages(
             "Если кликать не нужно или одного нажатия достаточно без лишней болтовни в чат — после действия (или сразу) верни `[SILENT]`."
         )
     else:
+        _wait_note = ""
+        if int(queue_wait_ms or 0) >= 5000:
+            _wsec = round(int(queue_wait_ms) / 1000.0, 1)
+            _wait_note = (
+                f" (Внимание: ход ждал в очереди {_wsec}с после прошлой ветки — "
+                f"сейчас актуальный триггер #{msg_id} именно от {safe_sender}, не путай адресата с предыдущим собеседником!)"
+            )
+        if joined_authors:
+            _ja = ", ".join(dict.fromkeys(_safe_display_name(a) for a in joined_authors if a))[:120]
+            if _ja:
+                _wait_note += f" (Присоединённые реплики от: {_ja}.)"
         volatile_parts.append(
-            f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{speaker_sep_note} "
+            f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{_wait_note}{speaker_sep_note} "
             "Обращайся естественно тому, кому уместно по ситуации (автору, другому участнику или всему чату). "
             "На прикладную задачу отвечай чётко без лишних лекций."
         )

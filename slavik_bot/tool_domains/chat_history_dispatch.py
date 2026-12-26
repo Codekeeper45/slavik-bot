@@ -6,13 +6,71 @@ formatting, untrusted-data wrapping, thread-aware forum links, and cursor/covera
 from __future__ import annotations
 
 import asyncio
-from datetime import timezone
+import calendar
+import re
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from ..burst_sender import build_tg_msg_url
 from ..time_parser import TZ_LOCAL
 from .batch_helpers import format_reactions_inline
 from ._shared import wrap_untrusted
+
+_SAME_DAY_TIME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::\d{2})?$")
+
+
+async def _ambiguous_time_vs_date_hint(
+    executor: Any,
+    df: str,
+    dt_: str,
+    snd_f: str,
+) -> str:
+    """When an intra-day HH:MM..HH:MM query returns 0 rows and hours look like day-of-month numbers (e.g. 12..14),
+    hint the agent that Russian «от 12 до 14» often means calendar dates (12–14 of the month) rather than hours."""
+    m1 = _SAME_DAY_TIME_RE.match(df)
+    m2 = _SAME_DAY_TIME_RE.match(dt_)
+    if not (m1 and m2):
+        return ""
+    y1, mo1, d1, h1, min1 = (int(x) for x in m1.groups())
+    y2, mo2, d2, h2, min2 = (int(x) for x in m2.groups())
+    if (y1, mo1, d1) != (y2, mo2, d2) or min1 != 0 or min2 != 0:
+        return ""
+    if not (1 <= h1 < h2 <= 31):
+        return ""
+    # Candidate calendar dates: same month if h1 <= queried day, else previous month
+    cy, cmo = y1, mo1
+    if h1 > d1:
+        cmo -= 1
+        if cmo <= 0:
+            cmo = 12
+            cy -= 1
+    max_day = calendar.monthrange(cy, cmo)[1]
+    if h1 > max_day:
+        return ""
+    end_day = min(h2, max_day)
+    cand_from = f"{cy:04d}-{cmo:02d}-{h1:02d}"
+    cand_to = f"{cy:04d}-{cmo:02d}-{end_day:02d}"
+    cache_note = ""
+    c = executor.ctx
+    if c.db is not None and getattr(c.db, "ro_conn", None) is not None:
+        try:
+            cur_c = await c.db.ro_conn.execute(
+                "SELECT MIN(ts) AS mn, MAX(ts) AS mx FROM messages WHERE chat_id = ?",
+                (int(c.chat_id),),
+            )
+            crow = await cur_c.fetchone()
+            if crow and crow["mn"]:
+                mn_s = datetime.fromtimestamp(float(crow["mn"]), TZ_LOCAL).strftime("%Y-%m-%d")
+                cache_note = f" (локальный кэш чата с {mn_s}, но date_from сам дозагрузит старые даты из Telegram)"
+        except Exception:
+            pass
+    snd_arg = f", sender={snd_f!r}" if snd_f else ""
+    return (
+        f"\n💡 Подсказка: запрос «от {h1} до {h2}» без «часов/:00» часто означает КАЛЕНДАРНЫЕ ДАТЫ "
+        f"({cand_from}..{cand_to}), а не время суток {h1:02d}:00–{h2:02d}:00! "
+        f"Если пользователь имел в виду числа месяца — проверь "
+        f"chat_read_history(mode='range', date_from='{cand_from}', date_to='{cand_to}'{snd_arg}){cache_note}."
+    )
 
 
 async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, Any]) -> Optional[str]:
@@ -76,7 +134,8 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
         if not rows:
             if "не найден среди текущих участников" in lbl:
                 return f"Не найдено: {lbl}."
-            return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено."
+            hint = await _ambiguous_time_vs_date_hint(executor, df, dt_, snd_f)
+            return f"По заданным параметрам (mode={mode}, {lbl}) сообщений в истории чата не найдено.{hint}"
         allow_links = bool(c.chat.get("allow_tg_links", 1))
         sample_link = (
             build_tg_msg_url(

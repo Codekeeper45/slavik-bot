@@ -5213,6 +5213,7 @@ class SlavikUserbot:
             _sc_delivery_stage = ""
             _sc_generated = False
             _sc_overlap_ms = 0
+            _sc_blocked_ms = 0
             _sc_ctx_chars = 0
             _sc_started_t0 = 0.0
             _pre_marks.append(("reply_visual_series", time.monotonic()))
@@ -5623,15 +5624,25 @@ class SlavikUserbot:
             except Exception as _mc_e:
                 log.debug("Marinara context blocks skipped: %s", _mc_e)
             dyn_ctx += _memory_tail
+            try:
+                from .commands import looks_like_commands_question, render_commands_for_agent
+                if looks_like_commands_question(trigger_text):
+                    dyn_ctx = dyn_ctx + "\n\n" + render_commands_for_agent(chat, is_owner=eff_is_owner, is_dm=is_dm)
+            except Exception:
+                pass
             if _sc_bg_task is not None:
                 _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)
+                _sc_wait_t0 = time.monotonic()
                 try:
-                    remaining = max(0.0, 8.0 - (time.monotonic() - _sc_started_t0))
+                    # Cap synchronous wait before step 1 so slow/failing StyleCoach never stalls banter_0tool by 6.5s!
+                    remaining = min(2.2, max(0.0, 3.8 - (time.monotonic() - _sc_started_t0)))
                     style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=remaining)
                 except asyncio.TimeoutError:
                     pass
                 except Exception as exc:
                     style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
+                finally:
+                    _sc_blocked_ms = int((time.monotonic() - _sc_wait_t0) * 1000)
                 if style_coach_res.get("ok") and style_coach_res.get("silent_recommend") and trigger_kind == "context_ai" and not str(trigger_reason or "").startswith("context_ai:addressed("):
                     _sc_generated = True
                     style_coach_block = (
@@ -5666,6 +5677,14 @@ class SlavikUserbot:
                     style_coach_block = "\n\n".join(filter(None, (style_coach_block, pinned)))
             elif mode == "coach" and not _sc_generated and appraisal.pins and affect.coach:
                 style_coach_block = "\n\n".join(filter(None, (style_coach_block, affect.coach[:240])))
+        _trig_row_ts = 0.0
+        for _rm_q in (recent or ()):
+            if int(_rm_q.get("msg_id") or 0) == int(msg_id or 0) and float(_rm_q.get("ts") or 0.0) > 0:
+                _trig_row_ts = float(_rm_q["ts"])
+                break
+        _queue_wait_ms = max(0, int((time.time() - _trig_row_ts) * 1000)) if _trig_row_ts > 0 and not getattr(self, "_historical_shadow", False) else 0
+        if _queue_wait_ms > 600_000:
+            _queue_wait_ms = 0
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
@@ -5686,6 +5705,7 @@ class SlavikUserbot:
             trigger_reason=trigger_reason,
             style_coach_block=style_coach_block, affect_anchor=affect.anchor,
             forwarded=forwarded,
+            queue_wait_ms=_queue_wait_ms,
         )
         messages = assembled.messages
         flight.record("context", dict(tail=sorted(assembled.tail_ids),
@@ -7260,6 +7280,10 @@ class SlavikUserbot:
             "style_coach_generated": _sc_generated,
             "style_coach_delivery_stage": _sc_delivery_stage,
             "style_coach_overlap_ms": min(_sc_overlap_ms, int(style_coach_res.get("latency_ms") or _sc_overlap_ms)),
+            "style_coach_blocked_ms": int(_sc_blocked_ms),
+            "style_coach_step1_injected": bool(style_coach_block),
+            "queue_wait_ms": int(_queue_wait_ms),
+            "ttfr_ms": int(getattr(tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
             "style_coach_error_kind": str(style_coach_res.get("error_kind") or ""),
             "llm_ms": int(total_ms),
             "tools_ms": int(total_tools_ms),
@@ -7433,18 +7457,21 @@ class SlavikUserbot:
                 "send_sticker", "send_sticker_file", "send_web_image", "generate_art",
                 "generate_music", "generate_sticker_set", "react_to_message",
                 "reply_to_message", "media_vault", "send_message", "python_repl",
+                "video_director",
             })
             for _st in trace_steps:
-                if not isinstance(_st, dict) or not _st.get("ok"):
+                if not isinstance(_st, dict):
                     continue
                 _tn = str(_st.get("tool") or "").strip()
                 if _tn not in _ACTION_TOOLS:
                     continue
                 _sids = _st.get("sent_ids") or []
                 _sid_tag = f" msg_ids={_sids[:4]}" if _sids else ""
-                _st_tag = str(_st.get("status") or "ok")
+                _ok_flag = bool(_st.get("ok"))
+                _st_tag = str(_st.get("status") or ("ok" if _ok_flag else "failed"))
+                _deliv_mark = "DELIVERED" if _ok_flag else "FAILED/NOT_DELIVERED"
                 _out_prev = re.sub(r"\s+", " ", str(_st.get("out") or "")).strip()[:200]
-                _reflect_actions.append(f"{_tn} ({_st_tag}{_sid_tag}): {_out_prev}")
+                _reflect_actions.append(f"{_tn} [{_deliv_mark}] ({_st_tag}{_sid_tag}): {_out_prev}")
             if sent_inline_reaction and not any(a.startswith("react_to_message") for a in _reflect_actions):
                 _reflect_actions.append("react_to_message (ok): поставлена реакция")
             self._spawn_bg(

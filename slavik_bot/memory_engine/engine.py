@@ -130,6 +130,37 @@ def _same_statement(a: str, b: str) -> bool:
     return bool(na) and na == nb
 
 
+_NEG_TOKENS = frozenset({"не", "ни", "нет", "никогда", "без", "запрещено", "нельзя", "not", "never", "no"})
+_STOP_TOKENS = frozenset({
+    "и", "в", "во", "на", "по", "с", "со", "к", "ко", "от", "до", "из", "за", "про", "при", "для", "или", "а", "но",
+    "что", "как", "это", "то", "же", "ли", "бы", "если", "когда", "чтобы", "чтоб", "все", "всё", "свой", "свои",
+    "своих", "тут", "там", "уже", "еще", "ещё", "так", "очень", "просто", "лишь", "только", "ситуация", "обобщение",
+})
+
+
+def _experience_content_stems(s: str) -> tuple[set[str], bool]:
+    norm = re.sub(r"[^\w\s]+", " ", str(s or "").lower().replace("ё", "е"))
+    toks = [t for t in norm.split() if len(t) >= 2]
+    has_neg = any(t in _NEG_TOKENS for t in toks)
+    stems = {t[:6] for t in toks if len(t) >= 3 and t not in _STOP_TOKENS and t not in _NEG_TOKENS}
+    return stems, has_neg
+
+
+def _similar_experience_statement(a: str, b: str) -> bool:
+    """Lightweight paraphrase deduplication for experience lessons: requires same polarity, identical number sets, and Jaccard >= 0.68 on >= 4 stems."""
+    if _same_statement(a, b):
+        return True
+    if set(re.findall(r"\d+", str(a or ""))) != set(re.findall(r"\d+", str(b or ""))):
+        return False
+    sa, na = _experience_content_stems(a)
+    sb, nb = _experience_content_stems(b)
+    if na != nb or len(sa) < 4 or len(sb) < 4:
+        return False
+    inter = len(sa & sb)
+    union = len(sa | sb)
+    return union > 0 and (inter / union) >= 0.68
+
+
 _CODE_EXP_STMT_RE = re.compile(
     r"(?:python_repl|matplotlib|keyerror|dataframe|traceback|seaborn|pillow|\bplt\.|\bdf\[|агрегаци|рендер\w*\s+график)",
     re.I,
@@ -962,7 +993,9 @@ class MemoryEngine:
                         (cid, family, kind, sub_uid),
                     )
                     for row_d in await cur_dup.fetchall():
-                        if _same_statement(row_d["statement"], statement):
+                        is_exact = _same_statement(row_d["statement"], statement)
+                        is_sem_dup = (not batching and family == "experience" and _similar_experience_statement(row_d["statement"], statement))
+                        if is_exact or is_sem_dup:
                             if batching:
                                 raise ValueError("Merged lesson already exists")
                             new_sal = max(int(row_d["salience"] or 5), max(1, min(10, int(salience))))
