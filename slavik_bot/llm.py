@@ -32,6 +32,46 @@ class DialogueUnavailable(RuntimeError):
     """No model accepted the next step. The caller owns any existing effects."""
 
 
+_TEXT_ONLY_MODEL_TOKENS = ("deepseek-", "glm-5.2", "glm-5.3", "glm-5.4", "minimax-")
+
+
+def _has_inline_images(messages: Sequence[dict[str, Any]]) -> bool:
+    for m in (messages or ()):
+        if isinstance(m, dict) and isinstance(m.get("content"), list):
+            if any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"]):
+                return True
+    return False
+
+
+def _model_supports_inline_images(model_spec: str) -> bool:
+    wire = str(model_spec or "").strip().lower().rsplit("/", 1)[-1]
+    if not wire:
+        return False
+    return not any(tok in wire for tok in _TEXT_ONLY_MODEL_TOKENS)
+
+
+def strip_inline_images(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fail-open downgrade: strip `image_url` blocks while keeping all text content intact."""
+    out: list[dict[str, Any]] = []
+    for m in (messages or ()):
+        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            out.append(m)
+            continue
+        if not any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"]):
+            out.append(m)
+            continue
+        texts: list[str] = []
+        for p in m["content"]:
+            if isinstance(p, dict) and p.get("type") == "text":
+                t = str(p.get("text") or "")
+                if t and not t.startswith("[Прямое зрение:"):
+                    texts.append(t)
+        nm = dict(m)
+        nm["content"] = "\n\n".join(texts)
+        out.append(nm)
+    return out
+
+
 def dialogue_messages(messages, route):
     """Inject/update actual route in the volatile tail WITHOUT mutating messages[0] (preserves KV-cache prefix!)."""
     if not messages:
@@ -51,6 +91,22 @@ def dialogue_messages(messages, route):
                 flags=re.M,
             )
             return out
+        if isinstance(c, list):
+            for p_idx, part in enumerate(c):
+                if isinstance(part, dict) and part.get("type") == "text" and "Твоя активная модель в этом ходе:" in str(part.get("text") or ""):
+                    new_parts = list(c)
+                    new_parts[p_idx] = {
+                        **part,
+                        "text": re.sub(
+                            r"^-?\s*Твоя активная модель в этом ходе:.*$",
+                            f"- {line}",
+                            str(part.get("text") or ""),
+                            count=1,
+                            flags=re.M,
+                        ),
+                    }
+                    out[idx]["content"] = new_parts
+                    return out
     # Otherwise insert right before the last user message (or append) so messages[0] stays byte-identical
     note = {"role": "system", "content": line}
     if len(out) >= 2:
@@ -2460,9 +2516,12 @@ class LLMClient:
                     last_err = RuntimeError("GOOGLE_GENAI_API_KEYS: нет доступных ключей для " + wire_model)
                     continue
                 g_key_idx = self._google_key_turn
+            eff_msgs = dialogue_messages(messages, mdl_spec) if dialogue else messages
+            if _has_inline_images(eff_msgs) and not _model_supports_inline_images(mdl_spec):
+                eff_msgs = strip_inline_images(eff_msgs)
             payload: dict[str, Any] = {
                 "model": wire_model,
-                "messages": dialogue_messages(messages, mdl_spec) if dialogue else messages,
+                "messages": eff_msgs,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
@@ -2530,6 +2589,13 @@ class LLMClient:
                         r = await chat_post(self._provider_post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
+                if r.status_code == 400 and _has_inline_images(payload.get("messages") or []):
+                    # Fail-open downgrade: if upstream rejects inline image_url (format/size/safety), retry seamlessly with text context only.
+                    log.debug("Inline image_url rejected (400) by %s; retrying text-only.", mdl_spec)
+                    payload["messages"] = strip_inline_images(payload["messages"])
+                    r = await chat_post(self._provider_post,
+                        f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
+                    )
                 if r.status_code >= 400:
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.

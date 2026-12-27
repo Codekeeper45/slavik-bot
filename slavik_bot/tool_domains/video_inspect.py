@@ -202,4 +202,10 @@ class VideoInspectMixin:
                 )
             except Exception:
                 pass
+        trig_mid = int(getattr(self.ctx, "msg_id", 0) or 0)
+        if mid_inspected > 0 and trig_mid > 0 and mid_inspected != trig_mid:
+            out_txt += (
+                f"\n[Факт среды: осмотрено видео из сообщения #{mid_inspected}; триггер текущего хода — #{trig_mid}, "
+                f"поэтому обычный текстовый ответ уйдёт реплаем на #{trig_mid}.]"
+            )
         return out_txt

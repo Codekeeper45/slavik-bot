@@ -517,3 +517,36 @@ def assemble_chat_messages(
             },
         },
     )
+
+
+def attach_inline_images_to_messages(
+    messages: list[dict[str, Any]],
+    inline_images: Optional[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Attach up to 2 compact inline JPEG images strictly to the last `user` message (volatile tail only).
+
+    Leaves `messages[0..-2]` byte-identical so prompt caching stays intact.
+    """
+    imgs = [x for x in (inline_images or ()) if isinstance(x, dict) and x.get("b64")]
+    if not imgs or not messages:
+        return messages
+    out = list(messages)
+    last = out[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return out
+    c = last.get("content")
+    parts: list[dict[str, Any]]
+    if isinstance(c, list):
+        parts = list(c)
+    else:
+        parts = [{"type": "text", "text": str(c or "")}]
+    for img in imgs[:2]:
+        lbl = str(img.get("label") or f"#{img.get('msg_id', '?')}").strip()
+        mime = str(img.get("mime") or "image/jpeg").strip()
+        b64 = str(img.get("b64") or "").strip()
+        if not b64:
+            continue
+        parts.append({"type": "text", "text": f"[Прямое зрение: {lbl} — ты видишь эту картинку глазами; пересказывать её вслух нужно только по просьбе]"})
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}", "detail": "auto"}})
+    out[-1] = {**last, "content": parts}
+    return out

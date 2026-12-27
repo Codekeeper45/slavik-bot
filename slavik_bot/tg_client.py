@@ -34,9 +34,13 @@ from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     Channel,
+    SendMessageCancelAction,
+    UpdateChannelUserTyping,
+    UpdateChatUserTyping,
     UpdateMessagePoll,
     UpdateMessagePollVote,
     UpdateMessageReactions,
+    UpdateUserTyping,
     DocumentAttributeAnimated,
     DocumentAttributeAudio,
     DocumentAttributeFilename,
@@ -100,7 +104,7 @@ from .style_coach import (
 from .media_gate import MediaEgressGate, compute_dhash
 from .memory import MemoryManager, format_history_lines, mark_other_topic_rows, name_match_score
 from .memory_engine import AssociationEngine, MemoryEngine
-from .prompt_assembler import _safe_display_name, assemble_chat_messages
+from .prompt_assembler import _safe_display_name, assemble_chat_messages, attach_inline_images_to_messages
 from .ref_engine import RefEngine
 from . import visual_identity
 from .persona import (
@@ -350,6 +354,8 @@ class SlavikUserbot:
         self._user_inflight: dict[tuple[int, int], dict[str, Any]] = {}
         # Messages one answer already covered as part of a series: (chat_id, msg_id) -> {"turn", "done", "ts"}
         self._series_cover: dict[tuple[int, int], dict[str, Any]] = {}
+        # Active Telegram typing pings: (chat_id, user_id) -> (monotonic_ts, is_typing)
+        self._typing_state: dict[tuple[int, int], tuple[float, bool]] = {}
         # Telegram media album coalescing buffer: (chat_id, grouped_id) -> {"items": [...]}
         self._album_buf: dict[tuple[int, int], dict[str, Any]] = {}
         # Incoming message de-dup against Telethon reconnect replays
@@ -495,6 +501,201 @@ class SlavikUserbot:
     def _series_answered(self, chat_id: int, msg_id: int) -> bool:
         ent = self._series_map().get((int(chat_id), int(msg_id)))
         return bool(ent and ent.get("done"))
+
+    def _record_typing_update(self, upd: Any) -> None:
+        """Track live Telegram typing pings so short/split multi-message bursts coalesce cleanly."""
+        cid = 0
+        uid = 0
+        if isinstance(upd, UpdateUserTyping):
+            uid = int(getattr(upd, "user_id", 0) or 0)
+            cid = uid
+        elif isinstance(upd, UpdateChatUserTyping):
+            raw_cid = int(getattr(upd, "chat_id", 0) or 0)
+            cid = -raw_cid if raw_cid > 0 else raw_cid
+            uid = int(getattr(getattr(upd, "from_id", None), "user_id", 0) or 0)
+        elif isinstance(upd, UpdateChannelUserTyping):
+            raw_ch = int(getattr(upd, "channel_id", 0) or 0)
+            cid = int(f"-100{raw_ch}") if raw_ch > 0 else raw_ch
+            uid = int(getattr(getattr(upd, "from_id", None), "user_id", 0) or 0)
+        if not cid or not uid:
+            return
+        act = getattr(upd, "action", None)
+        is_typing = not isinstance(act, SendMessageCancelAction)
+        ts_map = getattr(self, "_typing_state", None)
+        if ts_map is None:
+            ts_map = self._typing_state = {}
+        if len(ts_map) > 512:
+            cutoff = time.monotonic() - 30.0
+            for k in [k for k, (t_v, _) in ts_map.items() if t_v < cutoff]:
+                ts_map.pop(k, None)
+        ts_map[(cid, uid)] = (time.monotonic(), is_typing)
+
+    def _is_sender_actively_typing(self, chat_id: int, sender_id: int, *, max_age_sec: float = 4.5) -> bool:
+        ts_map = getattr(self, "_typing_state", None)
+        if not ts_map or not sender_id:
+            return False
+        rec = ts_map.get((int(chat_id), int(sender_id)))
+        if not rec:
+            return False
+        t_v, is_t = rec
+        return bool(is_t and (time.monotonic() - t_v) <= max_age_sec)
+
+    async def _wait_for_burst_completion(
+        self,
+        chat_id: int,
+        sender_id: int,
+        msg_id: int,
+        text: str,
+        *,
+        has_media: bool = False,
+        thread_id: int = 0,
+    ) -> int:
+        """Brief typing-aware coalesce wait before acquiring the chat lock for rapid multi-message bursts.
+
+        Triggers ONLY on objective physical signals:
+        - sender is actively typing right now (live Telegram typing ping <= 4.5s), OR
+        - ultra-short unfinished text fragment (<= 14 chars without '?'/'!' and no media, or trailing '...' / ',').
+        Returns waited ms (0ms for normal complete messages when sender is not typing).
+        """
+        if not sender_id or getattr(self, "_historical_shadow", False):
+            return 0
+        clean = (text or "").strip()
+        short_frag = bool(
+            (not has_media)
+            and (
+                (0 < len(clean) <= 14 and not clean.endswith(("?", "!")))
+                or clean.endswith(("...", "…", ","))
+            )
+        )
+        actively_typing = self._is_sender_actively_typing(chat_id, sender_id)
+        if not actively_typing and not short_frag:
+            return 0
+
+        t0 = time.monotonic()
+        soft_cap = 2.4 if actively_typing else 1.0
+        hard_cap = 3.6
+        last_seen_id = int(msg_id)
+        while True:
+            elapsed = time.monotonic() - t0
+            if elapsed >= hard_cap:
+                break
+            cur_typing = self._is_sender_actively_typing(chat_id, sender_id)
+            if cur_typing:
+                soft_cap = max(soft_cap, min(hard_cap, elapsed + 1.1))
+            if elapsed >= soft_cap and not cur_typing:
+                break
+            await asyncio.sleep(0.25)
+            # Check if a follow-up from the same sender already landed in DB
+            if self.db is not None and hasattr(self.db, "get_messages_since"):
+                try:
+                    newer = await self.db.get_messages_since(chat_id, last_seen_id, limit=8)
+                    same = [
+                        r for r in newer
+                        if not r.get("is_bot")
+                        and int(r.get("sender_id") or 0) == int(sender_id)
+                        and int(r.get("thread_id") or 0) == int(thread_id or 0)
+                    ]
+                    if same:
+                        last_seen_id = max(int(r.get("msg_id") or 0) for r in same)
+                        # If they sent the follow-up and stopped typing, we have the full burst!
+                        if not self._is_sender_actively_typing(chat_id, sender_id, max_age_sec=2.5):
+                            break
+                        soft_cap = min(hard_cap, (time.monotonic() - t0) + 1.0)
+                except Exception:
+                    pass
+            # Explicit SendMessageCancelAction -> exit immediately once >= 0.35s passed
+            rec_now = (getattr(self, "_typing_state", None) or {}).get((int(chat_id), int(sender_id)))
+            if rec_now and (not rec_now[1]) and (time.monotonic() - t0) >= 0.35:
+                break
+        return int((time.monotonic() - t0) * 1000)
+
+    _NATIVE_VISUAL_MEDIA_TYPES = frozenset({
+        "фото", "картинка-файл", "стикер", "гифка", "видео", "кружок",
+        "photo", "sticker", "gif", "video",
+    })
+
+    async def _prepare_turn_inline_images(
+        self,
+        chat_id: int,
+        msg_id: int,
+        reply_to_id: Optional[int],
+        recent: Sequence[dict[str, Any]],
+        tgt_row: Optional[dict[str, Any]],
+        *,
+        max_images: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Fetch & compress up to 2 compact JPEG images (trigger + reply_target) for Terra's direct native vision."""
+        if self.client is None or getattr(self, "_historical_shadow", False):
+            return []
+        cand_ids: list[tuple[int, str]] = []
+        trig_row = next((r for r in reversed(recent or ()) if int(r.get("msg_id") or 0) == int(msg_id)), None)
+        t_mt = str((trig_row or {}).get("media_type") or "").strip().lower()
+        if t_mt in self._NATIVE_VISUAL_MEDIA_TYPES:
+            cand_ids.append((int(msg_id), f"{t_mt} из #{int(msg_id)}"))
+        rep_mid = int(reply_to_id or 0)
+        if rep_mid > 0 and rep_mid != int(msg_id) and len(cand_ids) < max_images:
+            r_row = tgt_row or next((r for r in reversed(recent or ()) if int(r.get("msg_id") or 0) == rep_mid), None)
+            r_mt = str((r_row or {}).get("media_type") or "").strip().lower()
+            if r_mt in self._NATIVE_VISUAL_MEDIA_TYPES:
+                cand_ids.append((rep_mid, f"{r_mt} из реплая #{rep_mid}"))
+        if not cand_ids:
+            return []
+
+        from .media_cache import download_media_cached
+
+        def _compress_jpeg(raw_b: bytes) -> str:
+            try:
+                with Image.open(io.BytesIO(raw_b)) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode in ("RGBA", "LA", "P"):
+                        im = im.convert("RGBA")
+                        bg = Image.new("RGB", im.size, (240, 240, 240))
+                        bg.paste(im, mask=im.split()[-1])
+                        im = bg
+                    elif im.mode != "RGB":
+                        im = im.convert("RGB")
+                    if max(im.size) > 768:
+                        im.thumbnail((768, 768))
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=80, optimize=True)
+                    out_b = buf.getvalue()
+                    if len(out_b) > 220_000:
+                        im.thumbnail((512, 512))
+                        buf = io.BytesIO()
+                        im.save(buf, format="JPEG", quality=72, optimize=True)
+                        out_b = buf.getvalue()
+                    if 64 <= len(out_b) <= 260_000:
+                        return base64.b64encode(out_b).decode("ascii")
+            except Exception:
+                return ""
+            return ""
+
+        out: list[dict[str, Any]] = []
+        for mid_c, lbl_c in cand_ids[:max_images]:
+            try:
+                tg_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=mid_c), timeout=2.5)
+                if not tg_msg or not getattr(tg_msg, "media", None):
+                    continue
+                raw_vis: Optional[bytes] = None
+                if isinstance(tg_msg.media, MessageMediaPhoto):
+                    raw_vis = await download_media_cached(
+                        self.client, tg_msg, chat_id=int(chat_id), msg_id=mid_c, timeout=2.5
+                    )
+                else:
+                    # Handles static stickers, video/GIF thumbnails, image documents cleanly
+                    vis_b, _ = await asyncio.wait_for(
+                        download_best_visual(self.client, tg_msg, max_bytes=8_000_000),
+                        timeout=2.5,
+                    )
+                    raw_vis = vis_b
+                if not raw_vis or len(raw_vis) < 64:
+                    continue
+                b64 = await asyncio.to_thread(_compress_jpeg, raw_vis)
+                if b64:
+                    out.append({"msg_id": mid_c, "label": lbl_c, "mime": "image/jpeg", "b64": b64})
+            except Exception as _nve:
+                log.debug("Native inline visual skipped chat=%s msg=%s: %s", chat_id, mid_c, _nve)
+        return out
 
     async def _series_followups(self, chat_id: int, sender_id: int, msg_id: int, thread_id: int = 0) -> list[dict[str, Any]]:
         """What the same person wrote after #msg_id (facts only). The series ends where they turned to someone else
@@ -1327,6 +1528,13 @@ class SlavikUserbot:
                         )
             except Exception as e:
                 log.debug("edit sync failed: %s", e)
+
+        @self.client.on(events.Raw(types=(UpdateUserTyping, UpdateChatUserTyping, UpdateChannelUserTyping)))
+        async def on_user_typing(upd):
+            try:
+                self._record_typing_update(upd)
+            except Exception:
+                pass
 
         @self.client.on(events.Raw(types=UpdateMessageReactions))
         async def on_reactions(upd):
@@ -4172,6 +4380,17 @@ class SlavikUserbot:
             self._user_inflight[ukey] = st_inf
 
         try:
+            if not is_unsolicited_trigger:
+                _burst_wait_ms = await self._wait_for_burst_completion(
+                    chat_id, sender_id, int(event.id), stored_text,
+                    has_media=bool(event.media), thread_id=thread_id,
+                )
+                if _burst_wait_ms > 0:
+                    emit_event(
+                        "typing_burst_wait", chat_id=chat_id, user_id=sender_id, msg_id=event.id,
+                        ms=_burst_wait_ms, ok=True, echo_info=False,
+                        data={"waited_ms": _burst_wait_ms, "text_len": len(stored_text)},
+                    )
             is_game_turn = bool(self.games and await self.games.is_active_game_turn(chat_id, sender_id, is_dm))
             # Spontaneous & Gemini Decision-1 (`context_ai`) triggers are billed to the owner (Embro),
             # NEVER deducted from the triggering user's personal daily / 5h limits!
@@ -4763,10 +4982,23 @@ class SlavikUserbot:
             finally:
                 gather_branch_ms[bname] = int((time.monotonic() - bt0) * 1000)
 
-        # The coach uses pins and edits already in hand. Terra always joins the full enrichment.
+        # The coach uses pins, edits and recent traces already in hand. Terra always joins the full enrichment.
+        _traces_task = asyncio.create_task(
+            _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list)
+        )
+        _native_vis_task = asyncio.create_task(
+            _timed_gather_branch(
+                "native_vision",
+                self._prepare_turn_inline_images(chat_id, msg_id, reply_to_id, recent, tgt_for_recall)
+                if (not str(trigger_reason or "").startswith("shadow_bench:") and not getattr(self, "_historical_shadow", False))
+                else _empty_list(),
+                default=list,
+                timeout_sec=3.0,
+            )
+        )
         _terra_inputs = asyncio.gather(
             _timed_gather_branch("active_game", (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)), default=None),
-            _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list),
+            _traces_task,
             _timed_gather_branch("recent_music", self.db.list_recent_music_tracks(chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(), default=list),
         )
         _enrichment = asyncio.create_task(
@@ -5032,7 +5264,7 @@ class SlavikUserbot:
                 matched_stickers, matched_gifs = await _media_task
             except BaseException as _me:
                 if not isinstance(_me, Exception):
-                    for _t in (_art_orig_task, _terra_inputs, _enrichment):
+                    for _t in (_art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
                         if _t is not None and not _t.done():
                             _t.cancel()
                     raise
@@ -5282,7 +5514,7 @@ class SlavikUserbot:
             _sc_extra_ctx = ""
             _skip_sc = False
         except BaseException:
-            for _t in (_s1_bg_task, _art_orig_task, _terra_inputs, _enrichment):
+            for _t in (_s1_bg_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
                 if _t is not None and not _t.done():
                     _t.cancel()
             raise
@@ -5458,6 +5690,15 @@ class SlavikUserbot:
                             and str(lr.get("content") or "").strip()[:48].lower() in _seen_mem_blob
                         )
                     ]
+                    _sc_raw_traces = (
+                        _traces_task.result()
+                        if (_traces_task.done() and not _traces_task.cancelled() and _traces_task.exception() is None)
+                        else []
+                    )
+                    _sc_recent_actions = [
+                        tr for tr in (_sc_raw_traces or ())
+                        if any(s.get("tool") not in ("final_answer", "") for s in (tr.get("steps") or []))
+                    ][:3]
                     _sc_extra_ctx = build_style_coach_context(
                         chat_custom_note=str(chat.get("custom_note") or ""),
                         chat_domain_brief=_domain_brief,
@@ -5474,6 +5715,7 @@ class SlavikUserbot:
                         matched_lore=_sc_lore_hits,
                         enrichment_bundle=enrichment_bundle,
                         recent_art_generations=recent_art_gens,
+                        recent_actions=_sc_recent_actions,
                         recent_reactions=recent_react_rows,
                         meme_hits=meme_hits,
                         recalled_memory=shared_recall,
@@ -5486,7 +5728,7 @@ class SlavikUserbot:
                         owner_id=int(self.settings.owner_id or 0),
                         sender_id=sender_id,
                         include_profiles=False,
-                        max_chars=4800,
+                        max_chars=5600,
                     )
                     _sc_ctx_chars = len(_sc_extra_ctx)
                     _sc_started_t0 = time.monotonic()
@@ -5725,7 +5967,7 @@ class SlavikUserbot:
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
         except BaseException:
-            for _t in (_sc_bg_task, _s1_bg_task, _art_orig_task, _terra_inputs, _enrichment):
+            for _t in (_sc_bg_task, _s1_bg_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
                 if _t is not None and not _t.done():
                     _t.cancel()
             raise
@@ -5786,9 +6028,20 @@ class SlavikUserbot:
             queue_wait_ms=_queue_wait_ms,
         )
         messages = assembled.messages
+        inline_images: list[dict[str, Any]] = []
+        if _native_vis_task is not None:
+            try:
+                inline_images = list(await asyncio.wait_for(_native_vis_task, timeout=1.5) or [])
+            except Exception:
+                if not _native_vis_task.done():
+                    _native_vis_task.cancel()
+                inline_images = []
+        if inline_images:
+            messages = attach_inline_images_to_messages(messages, inline_images)
         flight.record("context", dict(tail=sorted(assembled.tail_ids),
                 candidates=[m.get("msg_id") for m in recent], prefix=assembled.prefix_hash,
                 dynamic=assembled.dynamic_hash, memory=list(getattr(s1_res,"shown_refs",()) or ()),
+                inline_images=[int(x.get("msg_id") or 0) for x in inline_images],
                 coach=style_coach_block, voice_profile="peak8" if not automatic else mode), sources=[m.get("msg_id") for m in recent] + voice_sources)
         series_rows: list[dict[str, Any]] = []
         if trigger_kind in ("direct", "context_ai") and not str(trigger_reason or "").startswith("shadow_bench:"):

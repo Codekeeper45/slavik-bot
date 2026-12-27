@@ -319,6 +319,7 @@ def build_style_coach_context(
     matched_lore: Optional[Sequence[dict[str, Any]]] = None,
     enrichment_bundle: Optional[dict[str, Any]] = None,
     recent_art_generations: Optional[Sequence[dict[str, Any]]] = None,
+    recent_actions: Optional[Sequence[dict[str, Any]]] = None,
     recent_reactions: Optional[Sequence[dict[str, Any]]] = None,
     meme_hits: Optional[Sequence[dict[str, Any]]] = None,
     recalled_memory: str = "",
@@ -346,7 +347,7 @@ def build_style_coach_context(
     if chat_custom_note and str(chat_custom_note).strip():
         lead.append(f"• Вайб/правила чата: {str(chat_custom_note).strip()[:240]}")
     if chat_domain_brief and str(chat_domain_brief).strip():
-        lead.append(f"### ПРОФИЛЬ И СПЕЦИФИКА ЭТОГО ЧАТА\n{str(chat_domain_brief).strip()[:300]}")
+        lead.append(f"### ПРОФИЛЬ И СПЕЦИФИКА ЭТОГО ЧАТА\n{str(chat_domain_brief).strip()[:650]}")
     if visual_note and str(visual_note).strip():
         media.append(f"### ТЕКУЩАЯ КАРТИНКА / МЕДИА В КОНТЕКСТЕ\n{str(visual_note).strip()[:760]}")
     if self_core and str(self_core).strip():
@@ -478,6 +479,19 @@ def build_style_coach_context(
         ag_lines = [x for x in ag_lines if x]
         if ag_lines:
             arts.append("### НЕДАВНИЕ АРТЫ\n" + "\n".join(ag_lines))
+    if recent_actions:
+        act_lines: list[str] = []
+        for tr in list(recent_actions)[:3]:
+            steps_tr = [s for s in (tr.get("steps") or []) if str(s.get("tool") or "") not in ("", "final_answer")]
+            if not steps_tr:
+                continue
+            t_names = ", ".join(dict.fromkeys(str(s.get("tool") or "") for s in steps_tr))[:90]
+            trig_s = re.sub(r"\s+", " ", str(tr.get("trigger") or "")).strip()[:80]
+            ans_s = re.sub(r"\s+", " ", str(tr.get("final_reply") or "")).strip()[:100]
+            line_a = f"• {t_names}" + (f" (запрос: «{trig_s}»)" if trig_s else "") + (f" → {ans_s}" if ans_s else "")
+            act_lines.append(line_a)
+        if act_lines:
+            arts.append("### НЕДАВНИЕ ДЕЙСТВИЯ/ПРАВКИ СЛАВИКА\n" + "\n".join(act_lines))
     if meme_hits:
         from .persona import vault_title
         m_lines = []

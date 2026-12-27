@@ -1460,7 +1460,14 @@ class ChatHistoryMixin:
             except Exception:
                 pass
         if full_desc:
-            return f"{vault_fallback_note}{full_desc}"
+            anchor_note = ""
+            trig_mid = int(getattr(self.ctx, "msg_id", 0) or 0)
+            if mid_inspected > 0 and trig_mid > 0 and mid_inspected != trig_mid:
+                anchor_note = (
+                    f"\n[Факт среды: осмотрено сообщение #{mid_inspected}; триггер текущего хода — #{trig_mid}, "
+                    f"поэтому обычный текстовый ответ уйдёт реплаем на #{trig_mid}.]"
+                )
+            return f"{vault_fallback_note}{full_desc}{anchor_note}"
         return "Не удалось распознать изображение."
 
     @classmethod
