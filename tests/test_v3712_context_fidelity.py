@@ -31,9 +31,12 @@ def test_is_usable_vision_desc_blocks_real_toster_823128_boilerplate():
     assert is_usable_vision_desc("No image was provided in the message.") is False
     assert is_usable_vision_desc("") is False
 
-    # Valid descriptions MUST pass (including screenshots showing chat text or "текст отсутствует")
+    # Valid descriptions MUST pass (including "Текст на картинке/изображении/фото/стикере отсутствует")
     assert is_usable_vision_desc("Маленький рыжий котёнок сладко зевает на руках, реакция умиления.") is True
     assert is_usable_vision_desc("Нацуки сердится, текст отсутствует, подходит для выражения недовольства и раздражения.") is True
+    assert is_usable_vision_desc("На фото изображён зимний пейзаж. Текст на изображении отсутствует.") is True
+    assert is_usable_vision_desc("Аниме-девушка с косичками. Текст на картинке отсутствует.") is True
+    assert is_usable_vision_desc("Мужчина в чёрном худи. Текст на стикере отсутствует.") is True
     assert is_usable_vision_desc("Скриншот демо-магазина: корзина пуста 0 ₽, внизу зелёный баннер заказа на 12 857 ₽.") is True
 
 
