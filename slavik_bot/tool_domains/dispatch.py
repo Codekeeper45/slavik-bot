@@ -78,20 +78,27 @@ class ToolDispatchMixin:
 
             if name == "style_consult":
                 from ..style_coach import (
+                    DEFAULT_CREATIVE_ADVISOR_MODEL,
                     DEFAULT_STYLE_COACH_INTENSITY,
                     DEFAULT_STYLE_COACH_MODEL,
                     DEFAULT_STYLE_CONSULT_MODEL,
+                    generate_multimodal_advisor_advice,
                     generate_style_coach_hint,
                 )
+                mode_sc = str(args.get("mode") or "style").strip().lower()
                 sc_on = str(await c.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
-                if not sc_on:
+                if mode_sc not in ("world", "intent") and not sc_on:
                     return "ОТКАЗ: StyleCoach отключён в глобальных настройках Embro — формулируй сам."
                 facts_sc = str(args.get("facts") or "").strip()
                 draft_sc = str(args.get("draft") or "").strip()
                 goal_sc = str(args.get("goal") or args.get("question") or "").strip()
-                if not (facts_sc or draft_sc or goal_sc):
-                    return "Ошибка: передай goal (вопрос «что сделать» / где нужна догадка / цель подачи), facts и/или draft."
-                if args.get("mode") == "muse":
+                msg_id_sc = int(args.get("message_id") or 0)
+                media_id_sc = int(args.get("media_id") or 0)
+                fpath_sc = str(args.get("file_path") or "").strip()
+                has_media_arg = bool(msg_id_sc > 0 or media_id_sc > 0 or fpath_sc)
+                if not (facts_sc or draft_sc or goal_sc or has_media_arg):
+                    return "Ошибка: передай goal (вопрос / цель), facts, draft или медиа (message_id / media_id / file_path)."
+                if mode_sc == "muse":
                     if c.chat_id >= 0:
                         return "Совет Muse доступен в группах."
                     brief = "\n".join((goal_sc[:450], facts_sc[:2500], draft_sc[:800]))
@@ -101,40 +108,67 @@ class ToolDispatchMixin:
                         return "Совет Muse не получен."
                     return wrap_untrusted("Идея Muse, факты не проверены", idea)
                 card = getattr(c, "affect_card", "")
-                if args.get("mode") == "creative":
-                    from ..style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, generate_creative_advice
-                    cr_mdl = (
+                if mode_sc in ("creative", "world", "intent"):
+                    adv_atts: list[dict[str, Any]] = []
+                    if has_media_arg:
+                        adv_atts, att_err = await self._load_advisor_attachments(
+                            message_id=msg_id_sc, media_id=media_id_sc, file_path=fpath_sc
+                        )
+                        if att_err and not adv_atts:
+                            set_call_ok(False)
+                            return f"Не удалось загрузить вложение для советника: {att_err}"
+                    if not goal_sc and adv_atts:
+                        goal_sc = (
+                            "Опознай, что это (песня/игра/персонаж/мем/сцена), и дай ключевые факты."
+                            if mode_sc == "world"
+                            else ("Разбери подтекст и намерение с учётом этого вложения." if mode_sc == "intent" else "Придумай нестандартный творческий ход по этому вложению.")
+                        )
+                    adv_mdl = (
                         str(await c.db.get_setting("creative_consult_model", DEFAULT_CREATIVE_ADVISOR_MODEL) or "").strip()
                         or DEFAULT_CREATIVE_ADVISOR_MODEL
                     )
-                    cr_fb = (
+                    adv_fb = (
                         str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
                         or str(await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
                         or DEFAULT_STYLE_COACH_MODEL
                     )
-                    recent_cr = await c.db.get_recent_messages(
-                        c.chat_id, limit=10, thread_id=(int(c.thread_id) if c.thread_id else None)
+                    recent_adv = await c.db.get_recent_messages(
+                        c.chat_id, limit=12, thread_id=(int(c.thread_id) if c.thread_id else None)
                     )
-                    res_cr = await generate_creative_advice(
+                    res_adv = await generate_multimodal_advisor_advice(
                         c.llm,
+                        mode=mode_sc,
                         chat_id=c.chat_id,
                         chat_title=str(c.chat.get("title") or c.chat_id),
-                        goal=goal_sc, affect_card=card,
+                        goal=goal_sc,
+                        affect_card=card,
                         facts=facts_sc,
                         draft=draft_sc,
-                        recent_msgs=recent_cr,
-                        model=cr_mdl,
-                        fallback_model=cr_fb,
+                        recent_msgs=recent_adv,
+                        attachments=adv_atts,
+                        model=adv_mdl,
+                        fallback_model=adv_fb,
                         allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
                         owner_id=int(c.settings.owner_id or 0),
+                        timeout=(24.0 if adv_atts else 16.0),
+                        trigger_text=str(getattr(c, "trigger_text", "") or ""),
+                        sender_name=str(getattr(c, "sender_name", "") or ""),
                     )
-                    if not res_cr.get("ok") or not res_cr.get("idea"):
+                    if not res_adv.get("ok") or not res_adv.get("idea"):
                         set_call_ok(False)
-                        return f"Творческий совет не получен ({res_cr.get('error') or 'unavailable'})."
-                    return wrap_untrusted(
-                        f"Творческий совет ({res_cr.get('model') or cr_mdl}), факты не проверены",
-                        str(res_cr["idea"]),
-                    )
+                        err_label = {
+                            "world": "Энциклопедический совет не получен",
+                            "intent": "Разбор намерения не получен",
+                            "creative": "Творческий совет не получен",
+                        }[mode_sc]
+                        return f"{err_label} ({res_adv.get('error') or 'unavailable'})."
+                    used_m = str(res_adv.get("model") or adv_mdl)
+                    wrap_lbl = {
+                        "world": f"Советник по миру ({used_m}), при сомнении сверь факты сам",
+                        "intent": f"Разбор намерения и подтекста ({used_m}), решение твоё",
+                        "creative": f"Творческий совет ({used_m}), факты не проверены",
+                    }[mode_sc]
+                    return wrap_untrusted(wrap_lbl, str(res_adv["idea"]))
                 mdl_sc = (
                     str(c.chat.get("style_coach_model_override") or "").strip()
                     or str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()

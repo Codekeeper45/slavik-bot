@@ -213,6 +213,12 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "chat_digest"
     if sk.startswith("emotion_v35"):
         return "emotion_v35"
+    if sk.startswith("advisor_world"):
+        return "advisor_world"
+    if sk.startswith("advisor_intent"):
+        return "advisor_intent"
+    if sk.startswith("creative_consult"):
+        return "creative_consult"
     if sk.startswith("chat_"):
         return "main_llm"
     if "vision" in sk:
@@ -223,7 +229,7 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "image_safety"
     if "scout" in sk or "search_fallback" in sk:
         return "chunk_scout"
-    if "style_coach" in sk:
+    if "style_coach" in sk or sk.startswith("style_post"):
         return "style_coach"
     if "decision" in sk or "context_ai" in sk:
         return "decision_1"

@@ -58,22 +58,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "exact_caption": {"type":"string", "maxLength":180, "description":"Надпись полосой, если человек просил."},
+                    "exact_caption": {"type":"string", "maxLength":180, "description":"Надпись полосой."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "3:2", "2:3"]},
                     "composition": {
                         "type": "string",
                         "enum": ["solo", "creative", "muse", "glm"],
-                        "description": "muse=по умолч. в группах (шарм/гэг); creative=Helium ракурс/ЛС; glm=мем; solo=правка.",
+                        "description": "muse=группы; creative=Helium/ЛС; glm=мем; solo=правка.",
                     },
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
                     "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},
-                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Авы только действующих (себя: «Славик»)."},
-                    "include_sender_avatar": {"type": "boolean", "description": "Ава автора (если в кадре)."},
+                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Авы участников («Славик»=себя)."},
+                    "include_sender_avatar": {"type": "boolean", "description": "Ава автора."},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
-                    "ref_notes": {"type": "string", "description": "Роли рефов (TAKE/IGNORE): кто на каком, что брать/отбросить; при правке — что и где менять."},
+                    "ref_notes": {"type": "string", "description": "Роли рефов (TAKE/IGNORE); при правке — что и где менять."},
                     "no_refs": {"type": "boolean"},
                     "edit_mode": {"type": "boolean"},
                 },
@@ -137,9 +137,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "send_voice",
             "description": (
-                "КОГДА: ГС/войс, озвучка или песня (Fish Audio s3-pro-free; резерв Gemini TTS). "
-                "Голос → voice_settings(action='search'); многоголосие speakers=[...]. Песня: найди текст через web_search. "
-                "Теги: [chuckle], [laugh], [whisper], [sigh], [excited], [sad], [singing], [pause]."
+                "КОГДА: ГС/озвучка/песня (Fish s3-pro-free; резерв Gemini TTS). "
+                "Голос → voice_settings(action='search'); speakers=[...]. Песня: текст через web_search. "
+                "Теги: [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause]."
             ),
             "parameters": {
                 "type": "object",
@@ -386,8 +386,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["info", "members", "admins", "user", "my_chats"]},
-                    "chat_query": {"type": "string", "description": "Название/@nick/chat_id (пусто = текущий)."},
-                    "query": {"type": "string", "description": "Поиск по имени/@nick или цель user."},
+                    "chat_query": {"type": "string", "description": "Название/@nick/id."},
+                    "query": {"type": "string", "description": "Поиск/@nick/user."},
                     "limit": {"type": "integer", "default": 100},
                 },
             },
@@ -947,14 +947,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "КОГДА: style (GLM подача), theory (гипотезы/контрпримеры), creative (Gemini 4 Helium — боковой ход, абсурд, байка, угадайка), muse (образ Muse). Дай goal и facts.",
+            "description": "КОГДА: world (узнать песню/игру/перса/мем/факт по фото/аудио/видео/тексту), intent (подтекст/намерение/ход), creative (боковой ход/байка), style (GLM), theory (гипотезы), muse. Медиа: message_id/media_id/file_path.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["style", "theory", "creative", "muse"]},
+                    "mode": {"type": "string", "enum": ["style", "theory", "creative", "world", "intent", "muse"]},
                     "facts": {"type": "string"},
                     "draft": {"type": "string"},
                     "goal": {"type": "string"},
+                    "message_id": {"type": "integer"},
+                    "media_id": {"type": "integer"},
+                    "file_path": {"type": "string"},
                     "intensity": {"type": "string", "enum": ["soft", "balanced", "sharp", "spicy"]},
                 },
             },
@@ -972,11 +975,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "sql": {"type": "string", "description": "Read-only SELECT/WITH."},
+                    "sql": {"type": "string", "description": "SELECT/WITH."},
                     "period": {"type": "string", "description": "today|yesterday|last_24h|last_3d|last_7d|last_30d"},
                     "date_from": {"type": "string", "description": "YYYY-MM-DD[ HH:MM]"},
                     "date_to": {"type": "string"},
-                    "params": {"type": "array", "items": {"type": "string"}, "description": "Параметры `?`."},
+                    "params": {"type": "array", "items": {"type": "string"}, "description": "`?`."},
                     "limit": {"type": "integer", "default": 100},
                 },
                 "required": ["sql"],

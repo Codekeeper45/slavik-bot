@@ -649,6 +649,27 @@ CUSTOM_PREFIX = "custom/"   # models of the OpenAI-compatible provider set in th
 # Muse Image 2 through Embro's muse2api gateway (settings.muse_image_*); takes at most 4 references
 MUSE_IMAGE_SPEC = "muse/image"
 MUSE_IMAGE_MAX_REFS = 4
+_GOOGLE_FREE_STT_EXTRA_MODELS = frozenset({"gemini-2.5-flash"})
+
+
+def is_allowed_on_free_google_keys(wire_model: str, *, purpose: str = "") -> bool:
+    """Hard ceiling protecting the free `GOOGLE_GENAI_API_KEYS` pool (<= flash-lite + decision/embedding/STT).
+
+    Heavy models (`gemini-4-*`, `gemini-3.8-flash`, `gemini-3.5-flash`, `*-pro*`) MUST NEVER consume
+    the free Google API keys — route them via `custom/*` (e.g. `ikhdev`) or other gateways instead.
+    """
+    wire = str(wire_model or "").strip().lower().rsplit("/", 1)[-1]
+    if not wire:
+        return False
+    if wire.startswith(("gemini-decision-", "gemini-embedding-")):
+        return True
+    if "flash-lite" in wire:
+        return True
+    if wire.startswith("gemini-") and ("-tts" in wire or "transcribe" in wire):
+        return True
+    if purpose == "audio_stt" and wire in _GOOGLE_FREE_STT_EXTRA_MODELS:
+        return True
+    return False
 
 
 def _infer_aspect_ratio_from_bytes(raw: bytes) -> str:
@@ -1039,8 +1060,14 @@ class LLMClient:
             h["Authorization"] = f"Bearer {self.custom_api_key}"
         return h
 
-    def _pick_google_key(self, wire_model: str = "") -> tuple[int, dict[str, str]]:
-        """Pick the next non-cooled official Google API key for `wire_model`."""
+    def _pick_google_key(self, wire_model: str = "", *, purpose: str = "") -> tuple[int, dict[str, str]]:
+        """Pick the next non-cooled official Google API key for `wire_model` (enforcing free-key ceiling)."""
+        if wire_model and not is_allowed_on_free_google_keys(wire_model, purpose=purpose):
+            log.warning(
+                "Google free-key ceiling blocked %s (purpose=%s); keep heavy Gemini models on custom/*.",
+                wire_model, purpose or "chat",
+            )
+            return -1, {}
         keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
         if not keys:
             return -1, {"Content-Type": "application/json"}
@@ -3978,6 +4005,143 @@ class LLMClient:
             "reason": "Фильтр безопасности временно недоступен — картинка заблокирована по умолчанию.",
         }
 
+    async def gemini_multimodal_generate(
+        self,
+        *,
+        system_prompt: str = "",
+        user_text: str = "",
+        attachments: Sequence[dict[str, Any]] = (),
+        model: str = "gemini-3.5-flash-lite",
+        temperature: float = 0.4,
+        max_tokens: int = 1200,
+        timeout: float = 25.0,
+        session_key: str = "advisor_world",
+    ) -> dict[str, Any]:
+        """Direct Google GenAI multimodal generateContent (text + images + audio) over rotating free keys.
+
+        Strictly enforces `is_allowed_on_free_google_keys` (<= flash-lite ceiling).
+        """
+        t0 = time.monotonic()
+        wire = str(model or "gemini-3.5-flash-lite").strip().rsplit("/", 1)[-1]
+        if not is_allowed_on_free_google_keys(wire):
+            return {
+                "ok": False,
+                "content": "",
+                "model": wire,
+                "latency_ms": 0,
+                "error": f"google_key_ceiling_blocked:{wire}",
+            }
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not keys:
+            return {"ok": False, "content": "", "model": wire, "latency_ms": 0, "error": "no_google_keys"}
+
+        parts: list[dict[str, Any]] = []
+        if (user_text or "").strip():
+            parts.append({"text": user_text.strip()})
+        for att in (attachments or ()):
+            if not isinstance(att, dict):
+                continue
+            raw_b = att.get("data")
+            mime_a = str(att.get("mime") or "").split(";")[0].strip().lower()
+            if not isinstance(raw_b, (bytes, bytearray)) or not raw_b or not mime_a:
+                continue
+            parts.append({
+                "inlineData": {
+                    "mimeType": mime_a,
+                    "data": base64.b64encode(bytes(raw_b)).decode("ascii"),
+                }
+            })
+        if not parts:
+            return {"ok": False, "content": "", "model": wire, "latency_ms": 0, "error": "empty_prompt"}
+
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": float(temperature),
+                "maxOutputTokens": max(128, int(max_tokens)),
+            },
+        }
+        if (system_prompt or "").strip():
+            payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{wire}:generateContent"
+        sub = infer_subsystem_from_session(session_key, default="advisor_world")
+        req_to = max(3.0, float(timeout))
+        last_err = "no_available_google_keys"
+        for _ in range(len(keys)):
+            g_idx, _ = self._pick_google_key(wire)
+            if g_idx < 0:
+                break
+            key = keys[g_idx]
+            t_req = time.monotonic()
+            try:
+                r = await self._http.post(
+                    url,
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=req_to,
+                )
+            except Exception as e:
+                lat_ms = int((time.monotonic() - t_req) * 1000)
+                last_err = f"{type(e).__name__}: {str(e)[:120]}"
+                if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)):
+                    self._cool_google_key(g_idx, wire, 429)
+                self._dispatch_usage(
+                    subsystem=sub, model=wire, latency_ms=lat_ms, ok=False,
+                    error_kind=type(e).__name__, error=last_err,
+                )
+                continue
+            lat_ms = int((time.monotonic() - t_req) * 1000)
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except Exception as je:
+                    last_err = f"bad_json: {je}"
+                    continue
+                cand0 = (data.get("candidates") or [{}])[0]
+                out_parts = ((cand0.get("content") or {}).get("parts")) or []
+                txt = "".join(
+                    str(p.get("text") or "")
+                    for p in out_parts
+                    if isinstance(p, dict) and not p.get("thought")
+                ).strip()
+                um = data.get("usageMetadata") or {}
+                self._dispatch_usage(
+                    subsystem=sub,
+                    model=wire,
+                    input_tokens=int(um.get("promptTokenCount") or 0),
+                    output_tokens=int(um.get("candidatesTokenCount") or 0),
+                    latency_ms=lat_ms,
+                    ok=bool(txt),
+                    error="" if txt else "empty_response",
+                )
+                if txt:
+                    return {
+                        "ok": True,
+                        "content": txt,
+                        "model": wire,
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "error": "",
+                    }
+                last_err = "empty_response"
+                continue
+            last_err = f"HTTP {r.status_code}: {(r.text or '')[:160]}"
+            self._dispatch_usage(
+                subsystem=sub, model=wire, http_status=r.status_code,
+                error_kind=f"http_{r.status_code}", latency_ms=lat_ms, ok=False, error=last_err,
+            )
+            if r.status_code in (401, 402, 403, 404, 429, 503):
+                self._cool_google_key(g_idx, wire, r.status_code)
+                continue
+            break
+        return {
+            "ok": False,
+            "content": "",
+            "model": wire,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": last_err,
+        }
+
     async def _vision_gemini_direct(
         self, image_bytes: bytes, mime_type: str = "image/jpeg", prompt: str = ""
     ) -> tuple[str, str]:
@@ -3998,7 +4162,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
         }
-        vision_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
+        vision_models = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
         dead_km = getattr(self, "_gemini_dead_km", None)
         if dead_km is None:
             dead_km = self._gemini_dead_km = set()
@@ -4072,7 +4236,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1536 if timestamps else 1024},
         }
-        stt_models = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
+        stt_models = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash")
         dead_km = getattr(self, "_gemini_dead_km", None)
         if dead_km is None:
             dead_km = self._gemini_dead_km = set()

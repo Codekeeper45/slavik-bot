@@ -761,4 +761,199 @@ class MediaSocialMixin:
             "size_kb": round(built["size_bytes"] / 1024.0, 1),
         }
 
+    async def _load_advisor_attachments(
+        self,
+        *,
+        message_id: int = 0,
+        media_id: int = 0,
+        file_path: str = "",
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Load real image/audio/video attachments for multimodal `style_consult` (world/intent/creative).
+
+        Returns `(attachments, error_or_empty)` where each item is
+        `{"kind": "image" | "audio", "mime": str, "data": bytes, "label": str}`.
+        Videos/circles/GIFs extract both a keyframe contact sheet (<=4 frames) AND the audio track (<=60s) when present.
+        """
+        from ..media_cache import download_media_cached
+        from ..video_meme import extract_clip_audio_ogg
+
+        _DIRECT_AUDIO_MIMES = {
+            "audio/ogg", "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav",
+            "audio/mp4", "audio/m4a", "audio/aac", "audio/flac", "audio/webm", "audio/opus",
+        }
+        _AUDIO_EXT_MIME = {
+            ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
+            ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+            ".aac": "audio/aac", ".flac": "audio/flac",
+        }
+        _IMAGE_EXT_MIME = {
+            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+        }
+
+        def _compact_image_bytes(raw_b: bytes, mime_in: str) -> tuple[bytes, str]:
+            m_clean = (sniff_image_mime(raw_b) or mime_in or "image/jpeg").split(";")[0].strip().lower()
+            if m_clean in ("image/jpeg", "image/png", "image/webp") and len(raw_b) <= 2_500_000:
+                return raw_b, m_clean
+            try:
+                from PIL import Image as _PilImg, ImageOps as _PilOps
+                with _PilImg.open(io.BytesIO(raw_b)) as im:
+                    im = _PilOps.exif_transpose(im)
+                    if im.mode not in ("RGB", "L"):
+                        im = im.convert("RGB")
+                    if max(im.size) > 1280:
+                        im.thumbnail((1280, 1280))
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=85)
+                    return buf.getvalue(), "image/jpeg"
+            except Exception:
+                return raw_b, (m_clean if m_clean.startswith("image/") else "image/jpeg")
+
+        async def _compact_audio_bytes(raw_b: bytes, mime_in: str) -> tuple[bytes, str]:
+            m_clean = (mime_in or "").split(";")[0].strip().lower()
+            if m_clean == "audio/mp3":
+                m_clean = "audio/mpeg"
+            elif m_clean == "audio/m4a":
+                m_clean = "audio/mp4"
+            elif m_clean == "audio/opus":
+                m_clean = "audio/ogg"
+            if m_clean in _DIRECT_AUDIO_MIMES and len(raw_b) <= 6_500_000:
+                return raw_b, m_clean
+            try:
+                with tempfile.TemporaryDirectory(prefix="slavik_adva_") as td:
+                    inp = Path(td) / "in.bin"
+                    out_ogg = Path(td) / "out.ogg"
+                    inp.write_bytes(raw_b)
+                    p = await asyncio.create_subprocess_exec(
+                        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        "-i", str(inp), "-t", "90", "-vn", "-ac", "1", "-ar", "24000",
+                        "-c:a", "libopus", "-b:a", "32k", str(out_ogg),
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    try:
+                        await asyncio.wait_for(p.wait(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                        return b"", ""
+                    if out_ogg.is_file() and 200 <= out_ogg.stat().st_size <= 6_500_000:
+                        return out_ogg.read_bytes(), "audio/ogg"
+            except Exception:
+                return b"", ""
+            return b"", ""
+
+        async def _package_bytes(raw_b: bytes, mime_in: str, *, filename: str = "", label: str = "media") -> list[dict[str, Any]]:
+            if not raw_b:
+                return []
+            m_low = (mime_in or "").split(";")[0].strip().lower()
+            ext_l = Path(filename or "").suffix.lower()
+            if not m_low or m_low == "application/octet-stream":
+                m_low = sniff_image_mime(raw_b) or _AUDIO_EXT_MIME.get(ext_l) or _IMAGE_EXT_MIME.get(ext_l) or ""
+            out_items: list[dict[str, Any]] = []
+            # 1) Static image / static sticker
+            if (m_low in ("image/jpeg", "image/png", "image/webp") or ext_l in _IMAGE_EXT_MIME) and not is_animated_bytes(raw_b, filename=filename):
+                img_b, img_m = _compact_image_bytes(raw_b, m_low)
+                out_items.append({"kind": "image", "mime": img_m, "data": img_b, "label": f"{label} ({img_m})"})
+                return out_items
+            # 2) Audio / voice / song
+            if m_low.startswith("audio/") or ext_l in _AUDIO_EXT_MIME:
+                aud_b, aud_m = await _compact_audio_bytes(raw_b, m_low or _AUDIO_EXT_MIME.get(ext_l, "audio/ogg"))
+                if aud_b:
+                    out_items.append({"kind": "audio", "mime": aud_m, "data": aud_b, "label": f"{label} ({aud_m})"})
+                return out_items
+            # 3) Video / circle / GIF / animated sticker -> keyframes + audio track
+            if m_low.startswith("video/") or m_low in ("image/gif", "application/x-tgsticker") or is_animated_bytes(raw_b, filename=filename):
+                try:
+                    sheet_b, sheet_m, _ = await extract_video_keyframes_sheet(
+                        raw_b, mime=m_low, filename=filename, max_frames=4
+                    )
+                    if sheet_b:
+                        out_items.append({"kind": "image", "mime": sheet_m or "image/jpeg", "data": sheet_b, "label": f"{label} (кадры)"})
+                except Exception:
+                    pass
+                if m_low != "image/gif" and m_low != "application/x-tgsticker":
+                    try:
+                        ogg_b = await extract_clip_audio_ogg(raw_b, duration_sec=60.0)
+                        if ogg_b and len(ogg_b) >= 300:
+                            out_items.append({"kind": "audio", "mime": "audio/ogg", "data": ogg_b, "label": f"{label} (аудиодорожка)"})
+                    except Exception:
+                        pass
+                return out_items
+            return out_items
+
+        async def _load_vault_item(vid: int) -> tuple[list[dict[str, Any]], str]:
+            if self.ctx.db is None or vid <= 0:
+                return [], f"В медиа-сейфе не найден media_id={vid}."
+            item = await self.ctx.db.get_media_item_for_chat(int(vid), self.ctx.chat_id)
+            if not item:
+                return [], f"В медиа-сейфе этого чата не найден media_id={vid}."
+            fp_s = str(item.get("file_path") or "").strip()
+            fp_v = Path(fp_s) if fp_s else None
+            if not fp_v or not fp_v.is_file():
+                return [], f"Файл медиа-сейфа media_id={vid} недоступен на диске."
+            raw_v = fp_v.read_bytes()
+            packed = await _package_bytes(
+                raw_v,
+                str(item.get("mime_type") or ""),
+                filename=fp_v.name,
+                label=f"media_id={vid}",
+            )
+            if not packed:
+                return [], f"Не удалось прочитать медиа-файл media_id={vid} ({fp_v.name})."
+            return packed, ""
+
+        # Priority: explicit media_id -> message_id -> file_path
+        if int(media_id or 0) > 0:
+            return await _load_vault_item(int(media_id))
+
+        if int(message_id or 0) > 0:
+            mid = int(message_id)
+            if self.ctx.client is None:
+                return [], f"Клиент Telegram недоступен для чтения медиа сообщения #{mid}."
+            msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+            if not msg or not msg.media:
+                # Auto-disambiguate if model passed vault media_id into message_id
+                v_atts, _ = await _load_vault_item(mid)
+                if v_atts:
+                    return v_atts, ""
+                return [], f"В сообщении #{mid} нет медиа-вложения."
+            if type(msg.media).__name__ == "MessageMediaStory":
+                msg = await unwrap_story_media(self.ctx.client, msg)
+            kind, ext, mime = await self._detect_media_meta(msg)
+            f_sz = _msg_file_size(msg)
+            if f_sz > 25_000_000:
+                # Try best visual thumbnail when video is huge
+                if kind in ("video", "gif"):
+                    thumb, t_mime = await download_best_visual(self.ctx.client, msg, max_bytes=16_000_000)
+                    if thumb:
+                        return [{"kind": "image", "mime": t_mime or "image/jpeg", "data": thumb, "label": f"#{mid} (превью)"}], ""
+                return [], f"Медиа в сообщении #{mid} слишком большое ({round(f_sz / 1048576, 1)} МБ > 25 МБ)."
+            raw_m = await download_media_cached(
+                self.ctx.client, msg, chat_id=int(self.ctx.chat_id), msg_id=mid, timeout=35.0
+            )
+            if not raw_m:
+                if kind in ("photo", "sticker", "video", "gif"):
+                    thumb, t_mime = await download_best_visual(self.ctx.client, msg, max_bytes=16_000_000)
+                    if thumb:
+                        return [{"kind": "image", "mime": t_mime or "image/jpeg", "data": thumb, "label": f"#{mid}"}], ""
+                return [], f"Не удалось скачать медиа из сообщения #{mid}."
+            packed = await _package_bytes(raw_m, mime, filename=f"msg_{mid}.{ext}", label=f"#{mid}")
+            if not packed:
+                return [], f"Формат медиа в сообщении #{mid} ({kind}/{mime}) не поддерживается для мультимодального анализа."
+            return packed, ""
+
+        fp_clean = str(file_path or "").strip()
+        if fp_clean:
+            try:
+                fp_obj, raw_f = self._read_ws_file(fp_clean)
+            except Exception as e:
+                return [], f"Не удалось прочитать файл {fp_clean}: {e}"
+            packed = await _package_bytes(raw_f, "", filename=fp_obj.name, label=fp_obj.name)
+            if not packed:
+                return [], f"Файл {fp_obj.name} не является поддерживаемым изображением, аудио или видео."
+            return packed, ""
+
+        return [], ""
+
     # ---------- Host-Side RPC Handler for Persistent IPython Sandbox ----------

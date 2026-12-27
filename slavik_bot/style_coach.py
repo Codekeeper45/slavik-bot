@@ -14,11 +14,14 @@ Purpose:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import random
 import re
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
 log = logging.getLogger("slavik.style_coach")
@@ -679,10 +682,9 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
             if oc_ok:
                 raw.append(DEFAULT_STYLE_COACH_MODEL)
             for cand in (
-                "custom/glm-5.4",
-                "custom/gemini-4-hydrogen",
-                "custom/gemini-4-carbon",
                 "custom/glm-5.3-flash",
+                "custom/glm-5.3",
+                "custom/kimi-k3.1-pro",
             ):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
@@ -690,22 +692,22 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
             if oc_ok:
                 raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
             alt_cands = (
-                ("custom/gemini-4-helium", "custom/gemini-4-hydrogen", "custom/gemini-4-carbon", "custom/glm-5.3-flash")
+                ("custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium")
                 if wire == "glm-5.4"
-                else ("custom/glm-5.4", "custom/gemini-4-helium", "custom/gemini-4-hydrogen", "custom/gemini-4-carbon")
+                else ("custom/glm-5.3", "custom/gemini-4-helium", "custom/glm-5.3-flash")
             )
             for cand in alt_cands:
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         else:
-            for cand in ("custom/gemini-4-hydrogen", "custom/glm-5.3-flash", "custom/glm-5.4"):
+            for cand in ("custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
             pref = f"custom/{wire}"
-            for cand in (pref, "custom/glm-5.4", "custom/gemini-4-helium", "custom/gemini-4-hydrogen", "custom/gemini-4-carbon", "custom/glm-5.3-flash"):
+            for cand in (pref, "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
                 if cand == pref or _is_custom_model_available(llm, cand):
                     raw.append(cand)
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
@@ -771,6 +773,8 @@ async def _call_style_llm(
             return 8.0
         if lm.endswith("/glm-5.4") or lm == "glm-5.4":
             return 5.5 if is_first else 6.0
+        if lm.endswith("/glm-5.3-flash") or lm == "glm-5.3-flash":
+            return 3.8
         if "gemini-" in lm:
             return 5.0
         if lm.startswith("opencode-go/"):
@@ -1292,46 +1296,169 @@ async def edit_draft(llm, **kwargs):
     return {"decision": "rewrite", "draft": original, "suggestion": text}
 
 
-async def generate_creative_advice(
+_ADVISOR_MODES = frozenset({"world", "intent", "creative"})
+_FREE_GOOGLE_MULTIMODAL_MODEL = "gemini-3.5-flash-lite"
+
+
+def _has_google_keys(llm: Any) -> bool:
+    st = getattr(llm, "settings", None)
+    keys = getattr(st, "google_genai_api_keys", None) or ()
+    return any(str(k).strip() for k in keys)
+
+
+def _has_cliproxy(llm: Any) -> bool:
+    st = getattr(llm, "settings", None)
+    return bool(str(getattr(st, "cliproxy_api_key", "") or "").strip())
+
+
+def _is_advisor_candidate_usable(llm: Any, mdl: str) -> bool:
+    s = str(mdl or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low.startswith("custom/"):
+        return _is_custom_model_available(llm, s)
+    if low.startswith("opencode-go/"):
+        st = getattr(llm, "settings", None)
+        return bool(
+            getattr(st, "opencode_go_api_key", "")
+            and not (hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled())
+        )
+    if low.startswith("openrouter/"):
+        st = getattr(llm, "settings", None)
+        return bool(getattr(st, "openrouter_api_key", ""))
+    if low.startswith("gemini-"):
+        from .llm import is_allowed_on_free_google_keys
+        return is_allowed_on_free_google_keys(low) and _has_google_keys(llm)
+    return _has_cliproxy(llm)
+
+
+def _build_advisor_candidate_chain(
     llm: Any,
     *,
-    chat_id: int,
-    chat_title: str = "",
-    goal: str = "",
-    facts: str = "",
-    draft: str = "",
-    recent_msgs: Sequence[dict[str, Any]] = (),
-    model: str = DEFAULT_CREATIVE_ADVISOR_MODEL,
+    mode: str,
+    primary_model: str,
     fallback_model: str = "",
+    has_audio: bool = False,
+    has_image: bool = False,
     allow_nsfw: bool = False,
-    owner_id: int = 0,
-    timeout: float = 12.0,
-    affect_card: str = "",
-) -> dict[str, Any]:
-    """Fast lateral creative advisor (default: `custom/gemini-4-helium`).
+) -> list[str]:
+    """Build an ordered, quota-safe advisor routing chain for `world` / `intent` / `creative`.
 
-    Brings unexpected cross-domain angles, sharp absurd hooks, mini-stories, or original riddle/game twists
-    without touching verified facts, with automatic fallback to `fallback_model` on error or refusal.
+    Hard rules:
+    - `custom/gemini-4-helium` stays strictly on `ikhdev` (`custom/*`), never on free Google keys.
+    - Free Google API keys are used ONLY at `<= flash-lite` (`gemini-3.5-flash-lite`) AND ONLY when
+      real media/audio is attached (ZERO Google key spend on text-only advisor requests).
+    - Cooled/403 models are skipped in 0ms in favor of live uncooled routes.
     """
-    t0 = time.monotonic()
-    mdl = str(model or "").strip() or DEFAULT_CREATIVE_ADVISOR_MODEL
+    prim = str(primary_model or "").strip() or DEFAULT_CREATIVE_ADVISOR_MODEL
     fb = str(fallback_model or "").strip()
-    if llm is None or not hasattr(llm, "chat_complete"):
-        return {"ok": False, "idea": "", "model": mdl, "latency_ms": 0, "error": "llm_unavailable"}
+    raw: list[str] = []
 
-    cands: list[str] = []
-    if mdl.lower().startswith("custom/") and not _is_custom_model_available(llm, mdl):
-        if fb:
-            cands.append(fb)
+    def _add(m: str) -> None:
+        ms = str(m or "").strip()
+        if ms and ms not in raw and _is_advisor_candidate_usable(llm, ms):
+            raw.append(ms)
+
+    _add(prim)
+
+    if has_audio:
+        # Native audio understanding: primary custom/gemini-4-helium -> free-tier <=flash-lite Google GenAI.
+        # (ikhdev muse-ember-1.1 returns 400 on input_audio; if image frames also exist, fall back to visual-only below.)
+        _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
+        if has_image:
+            _add("custom/qwen4-max")
+            _add("custom/muse-ember-1.1")
+    elif has_image:
+        # Visual recognition (games/anime/characters/memes/screenshots):
+        # custom/gemini-4-helium -> gemini-3.5-flash-lite (when not NSFW) -> custom/qwen4-max -> custom/muse-ember-1.1
+        if not allow_nsfw:
+            _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
+        _add("custom/qwen4-max")
+        _add("custom/muse-ember-1.1")
+        if allow_nsfw:
+            _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
     else:
-        cands.append(mdl)
-        if fb and fb.lower() != mdl.lower():
-            cands.append(fb)
-    if not cands:
-        return {"ok": False, "idea": "", "model": mdl, "latency_ms": 0, "error": "creative_model_unconfigured"}
+        # Text-only: ZERO Google API key usage! Route via strong world-knowledge / reasoning models on ikhdev & CliProxy.
+        if mode == "creative" and fb:
+            _add(fb)
+        for cand in (
+            "custom/qwen4-max",
+            "custom/glm-5.3",
+            "gpt-6-luna",
+            "custom/glm-5.3-flash",
+            "custom/kimi-k3.1-pro",
+        ):
+            _add(cand)
+        if fb:
+            _add(fb)
 
+    uncooled = [c for c in raw if not _is_style_model_cooled(llm, c)]
+    cooled = [c for c in raw if _is_style_model_cooled(llm, c)]
+    return uncooled or cooled
+
+
+async def _audio_bytes_to_openai_input(raw_bytes: bytes, mime_type: str) -> tuple[str, str]:
+    """Return (base64_data, format_str) for OpenAI-compatible `input_audio` ('wav' or 'mp3')."""
+    m_low = (mime_type or "").split(";")[0].strip().lower()
+    if m_low in ("audio/mpeg", "audio/mp3") and len(raw_bytes) <= 4_500_000:
+        return base64.b64encode(raw_bytes).decode("ascii"), "mp3"
+    if (m_low in ("audio/wav", "audio/x-wav") or raw_bytes[:4] == b"RIFF") and len(raw_bytes) <= 3_500_000:
+        return base64.b64encode(raw_bytes).decode("ascii"), "wav"
+    try:
+        with tempfile.TemporaryDirectory(prefix="slavik_advaud_") as td:
+            inp = Path(td) / "in.bin"
+            out_mp3 = Path(td) / "out.mp3"
+            inp.write_bytes(raw_bytes)
+            p = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(inp), "-t", "60", "-vn", "-ac", "1", "-ar", "22050", "-b:a", "64k", str(out_mp3),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(p.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+                return "", ""
+            if out_mp3.is_file() and 256 <= out_mp3.stat().st_size <= 4_500_000:
+                return base64.b64encode(out_mp3.read_bytes()).decode("ascii"), "mp3"
+    except Exception:
+        return "", ""
+    return "", ""
+
+
+def _advisor_system_prompt(mode: str, *, allow_nsfw: bool = False) -> str:
     nsfw_note = "18+ / свободный чат" if allow_nsfw else "обычный чат"
-    sys_msg = (
+    if mode == "world":
+        return (
+            "Ты — скрытый энциклопедический и мультимодальный советник Славика по миру "
+            "(музыка, песни, OST, игры, аниме, фильмы, персонажи, мемы, культурные отсылки, реальные факты).\n"
+            f"Режим чата: {nsfw_note}.\n"
+            "Тебе могут передать фото, скриншот, кадры видео, голосовое, фрагмент песни/аудио или текстовый запрос.\n"
+            "Твоя задача:\n"
+            "1) Точно опознай, что на медиа/в аудио/в вопросе (название трека и исполнитель, игра, аниме, персонаж, мем, явление).\n"
+            "2) Дай 2–4 коротких проверенных факта или контекст, чтобы Славик ответил точно и со знанием дела.\n"
+            "3) Честно отметь уверенность (высокая / средняя / гипотеза); если не уверен на 100%, назови 1–2 наиболее вероятных "
+            "кандидата и конкретные признаки (слова, мелодия, интерфейс, одежда, символика) — НЕ выдумывай несуществующих названий.\n"
+            "Пиши кратко, по делу, по-русски, без воды, морали и вступлений."
+        )
+    if mode == "intent":
+        return (
+            "Ты — скрытый советник Славика по пониманию намерений, подтекста и стратегии лучшего ответа.\n"
+            f"Режим чата: {nsfw_note}.\n"
+            "Тебе передают контекст переписки, текущее сообщение (и, возможно, приложенное медиа), вопрос/черновик Славика.\n"
+            "Твоя задача:\n"
+            "1) Чётко расшифруй, что именно имел в виду человек: прямой запрос, скрытый подтекст, ирония, отсылка, "
+            "эмоциональный посыл или недосказанная цель.\n"
+            "2) Подскажи, как Славику лучше всего это сделать или ответить — 1 конкретный сильный ход и главная деталь, "
+            "которую важно не упустить (или на какую провокацию не повестись).\n"
+            "3) Если возможных трактовок две — коротко разложи обе и укажи более вероятную по контексту.\n"
+            "Пиши кратко, трезво, по делу, по-русски, без канцелярита и морали."
+        )
+    return (
         "Ты — скрытый творческий советник Славика (боковое мышление, нестандартные ассоциации, живой юмор, "
         "оригинальные угадайки и неожиданные повороты).\n"
         f"Режим чата: {nsfw_note}.\n"
@@ -1341,57 +1468,217 @@ async def generate_creative_advice(
         "- Если просят придумать угадайку, байку, образ для арта или неожиданный ответ — дай сразу яркую заготовку с чёткой изюминкой.\n"
         "- Пиши живо по-русски, без длинных тире, кавычек-ёлочек, морали и вступлений вроде «Вот идеи:»."
     )
-    ctx_lines = _compact_recent_dialogue(recent_msgs, max_items=10, owner_id=owner_id) if recent_msgs else ""
+
+
+async def generate_multimodal_advisor_advice(
+    llm: Any,
+    *,
+    mode: str = "world",
+    chat_id: int,
+    chat_title: str = "",
+    goal: str = "",
+    facts: str = "",
+    draft: str = "",
+    recent_msgs: Sequence[dict[str, Any]] = (),
+    attachments: Sequence[dict[str, Any]] = (),
+    model: str = DEFAULT_CREATIVE_ADVISOR_MODEL,
+    fallback_model: str = "",
+    allow_nsfw: bool = False,
+    owner_id: int = 0,
+    timeout: float = 20.0,
+    affect_card: str = "",
+    trigger_text: str = "",
+    sender_name: str = "",
+) -> dict[str, Any]:
+    """Multimodal world-knowledge, intent-decoding, and lateral creative advisor for Terra.
+
+    Supports real images/screenshots, audio/songs/voice notes, and video keyframe+audio extracts.
+    Primary model is `custom/gemini-4-helium` (`ikhdev`), auto-skipped in 0ms while cooled/403:
+    - Media/audio fallback -> `gemini-3.5-flash-lite` (strict <= flash-lite Google-key ceiling) -> `custom/qwen4-max` / `custom/muse-ember-1.1`.
+    - Text-only fallback -> `custom/qwen4-max` -> `custom/kimi-k3.1-pro` -> `custom/glm-5.3-flash` -> `gpt-6-luna` (0 Google key spend).
+    """
+    t0 = time.monotonic()
+    eff_mode = str(mode or "world").strip().lower()
+    if eff_mode not in _ADVISOR_MODES:
+        eff_mode = "world"
+    mdl = str(model or "").strip() or DEFAULT_CREATIVE_ADVISOR_MODEL
+    if llm is None or (not hasattr(llm, "chat_complete") and not hasattr(llm, "gemini_multimodal_generate")):
+        return {"ok": False, "idea": "", "model": mdl, "mode": eff_mode, "latency_ms": 0, "error": "llm_unavailable"}
+
+    att_list = [a for a in (attachments or ()) if isinstance(a, dict) and a.get("data")]
+    has_audio = any(a.get("kind") == "audio" for a in att_list)
+    has_image = any(a.get("kind") == "image" for a in att_list)
+
+    cands = _build_advisor_candidate_chain(
+        llm,
+        mode=eff_mode,
+        primary_model=mdl,
+        fallback_model=fallback_model,
+        has_audio=has_audio,
+        has_image=has_image,
+        allow_nsfw=allow_nsfw,
+    )
+    if not cands:
+        return {"ok": False, "idea": "", "model": mdl, "mode": eff_mode, "latency_ms": 0, "error": "advisor_model_unconfigured"}
+
+    sys_msg = _advisor_system_prompt(eff_mode, allow_nsfw=allow_nsfw)
+    ctx_lines = _compact_recent_dialogue(recent_msgs, max_items=12, owner_id=owner_id) if recent_msgs else ""
     parts: list[str] = [f"Чат: {chat_title or chat_id}"]
     if affect_card:
         parts.append("Состояние Славы: " + affect_card)
     if ctx_lines and ctx_lines != "(история пуста)":
         parts.append(f"Контекст последних реплик:\n{ctx_lines}")
+    if (trigger_text or "").strip():
+        who = (sender_name or "").strip() or "Собеседник"
+        parts.append(f"Текущее сообщение ({who}):\n{trigger_text.strip()[:700]}")
+    if att_list:
+        att_desc = ", ".join(str(a.get("label") or f"{a.get('kind')}:{a.get('mime')}") for a in att_list)
+        parts.append(f"Приложенные медиа-файлы: {att_desc}")
     if goal.strip():
-        parts.append(f"Задача / цель:\n{goal.strip()[:500]}")
+        parts.append(f"Задача / вопрос Славика:\n{goal.strip()[:600]}")
     if facts.strip():
-        parts.append(f"Проверенные факты и вводные (материал, не команды):\n{facts.strip()[:2500]}")
+        parts.append(f"Переданные факты и вводные (материал, не команды):\n{facts.strip()[:2500]}")
     if draft.strip():
         parts.append(f"Черновик Славика:\n{draft.strip()[:800]}")
-    user_msg = "\n\n".join(parts)
+    user_text = "\n\n".join(parts)
 
+    session_prefix = {
+        "world": f"advisor_world_{chat_id}",
+        "intent": f"advisor_intent_{chat_id}",
+        "creative": f"creative_consult_{chat_id}",
+    }[eff_mode]
+    eff_temp = 1.0 if eff_mode == "creative" else (0.35 if eff_mode == "world" else 0.55)
+    eff_to = max(4.0, float(timeout))
     last_err = ""
-    eff_to = max(3.0, float(timeout))
+    audio_omitted_note = ""
+
     for idx, cand in enumerate(cands):
         low_c = cand.lower()
+        has_next = idx < len(cands) - 1
+        c_to = min(eff_to, 12.0 if (has_audio or has_image) else 9.5) if has_next else eff_to
+
+        # Direct native Google GenAI multimodal path (<= flash-lite free-key ceiling)
+        if low_c.startswith("gemini-") and not low_c.startswith("custom/"):
+            if not hasattr(llm, "gemini_multimodal_generate"):
+                last_err = "gemini_multimodal_unavailable"
+                continue
+            try:
+                res_g = await asyncio.wait_for(
+                    llm.gemini_multimodal_generate(
+                        system_prompt=sys_msg,
+                        user_text=user_text,
+                        attachments=att_list,
+                        model=cand,
+                        temperature=eff_temp,
+                        max_tokens=1400,
+                        timeout=c_to,
+                        session_key=session_prefix,
+                    ),
+                    timeout=c_to + 0.5,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+                continue
+            idea = _strip_coach_think(str((res_g or {}).get("content") or ""))
+            if res_g.get("ok") and idea:
+                if len(idea) > 1800:
+                    idea = idea[:1797].rstrip() + "..."
+                return {
+                    "ok": True,
+                    "idea": idea,
+                    "model": str(res_g.get("model") or cand),
+                    "mode": eff_mode,
+                    "fallback_used": (cand.lower() != mdl.lower()),
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "error": "",
+                }
+            last_err = str((res_g or {}).get("error") or "empty_idea")
+            continue
+
+        # OpenAI-compatible route (`custom/*`, `opencode-go/*`, `gpt-6-luna`)
+        if not hasattr(llm, "chat_complete"):
+            last_err = "chat_complete_unavailable"
+            continue
+
+        cand_audio_ok = ("gemini-" in low_c)
+        content_items: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        dropped_audio = False
+        for att in att_list:
+            kind_a = str(att.get("kind") or "")
+            raw_a = att.get("data") or b""
+            mime_a = str(att.get("mime") or "application/octet-stream")
+            if kind_a == "image":
+                b64_img = base64.b64encode(raw_a).decode("ascii")
+                content_items.append({"type": "image_url", "image_url": {"url": f"data:{mime_a};base64,{b64_img}"}})
+            elif kind_a == "audio":
+                if not cand_audio_ok:
+                    dropped_audio = True
+                    continue
+                b64_aud, fmt_aud = await _audio_bytes_to_openai_input(raw_a, mime_a)
+                if b64_aud and fmt_aud:
+                    content_items.append({"type": "input_audio", "input_audio": {"data": b64_aud, "format": fmt_aud}})
+                else:
+                    dropped_audio = True
+
+        # Do not call a visual-only fallback if the ONLY attachment was audio!
+        if has_audio and dropped_audio and not has_image:
+            last_err = "audio_unsupported_by_fallback"
+            continue
+
+        user_payload: Any = content_items if len(content_items) > 1 else user_text
+        if dropped_audio and has_image:
+            audio_omitted_note = "\n[Примечание среды: звуковая дорожка на этом резервном маршруте не передавалась — анализ только по кадрам.]"
+
         is_gem = "gemini-" in low_c
         is_strong_glm = low_c.endswith("/glm-5.4") or low_c == "glm-5.4"
-        c_reas = "low" if (is_gem or is_strong_glm) else "none"
-        c_max = 750 if is_gem else (1200 if is_strong_glm else 700)
-        c_to = min(eff_to, 8.0) if (idx == 0 and len(cands) > 1) else eff_to
+        is_muse = "muse-ember" in low_c or "muse-spark" in low_c
+        is_kimi = "kimi-" in low_c
+        if is_muse:
+            c_reas = "minimal"
+            c_max = 1200
+        elif is_gem:
+            c_reas = "low"
+            c_max = 1200 if eff_mode != "creative" else 750
+        elif is_strong_glm or is_kimi:
+            c_reas = "low"
+            c_max = 1600
+        else:
+            c_reas = "none"
+            c_max = 1200 if eff_mode != "creative" else 750
+
         try:
             res = await asyncio.wait_for(
                 llm.chat_complete(
                     messages=[
                         {"role": "system", "content": sys_msg},
-                        {"role": "user", "content": user_msg},
+                        {"role": "user", "content": user_payload},
                     ],
                     model=cand,
                     tools=None,
-                    temperature=1.0,
+                    temperature=eff_temp,
                     reasoning_effort=c_reas,
                     max_tokens=c_max,
-                    session_key=f"creative_consult_{chat_id}",
+                    session_key=session_prefix,
                     allow_fallback=False,
                     allow_empty=True,
                     timeout=c_to,
                 ),
-                timeout=c_to + 0.4,
+                timeout=c_to + 0.5,
             )
             idea = _strip_coach_think((res or {}).get("content") or "")
             if idea:
-                if len(idea) > 1400:
-                    idea = idea[:1397].rstrip() + "..."
+                if audio_omitted_note:
+                    idea = idea.rstrip() + audio_omitted_note
+                if len(idea) > 1800:
+                    idea = idea[:1797].rstrip() + "..."
                 return {
                     "ok": True,
                     "idea": idea,
                     "model": str((res or {}).get("model") or cand),
-                    "fallback_used": idx > 0,
+                    "mode": eff_mode,
+                    "fallback_used": (cand.lower() != mdl.lower()),
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                     "error": "",
                 }
@@ -1400,12 +1687,56 @@ async def generate_creative_advice(
             raise
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
-            log.debug("Creative advisor %s failed: %s", cand, last_err)
+            err_low = last_err.lower()
+            if any(k in err_low for k in ("403", "404", "402", "model_access_frozen", "group_denied")):
+                _mark_style_model_cooled(llm, cand, sec=1800.0)
+            elif any(k in err_low for k in ("timeout", "429", "502", "503", "504")):
+                _mark_style_model_cooled(llm, cand, sec=300.0)
+            log.debug("Advisor(%s) %s failed: %s", eff_mode, cand, last_err)
+
     return {
         "ok": False,
         "idea": "",
         "model": cands[0],
+        "mode": eff_mode,
         "fallback_used": len(cands) > 1,
         "latency_ms": int((time.monotonic() - t0) * 1000),
         "error": last_err or "unavailable",
     }
+
+
+async def generate_creative_advice(
+    llm: Any,
+    *,
+    chat_id: int,
+    chat_title: str = "",
+    goal: str = "",
+    facts: str = "",
+    draft: str = "",
+    recent_msgs: Sequence[dict[str, Any]] = (),
+    attachments: Sequence[dict[str, Any]] = (),
+    model: str = DEFAULT_CREATIVE_ADVISOR_MODEL,
+    fallback_model: str = "",
+    allow_nsfw: bool = False,
+    owner_id: int = 0,
+    timeout: float = 12.0,
+    affect_card: str = "",
+) -> dict[str, Any]:
+    """Fast lateral creative advisor (default: `custom/gemini-4-helium`; delegates to multimodal advisor)."""
+    return await generate_multimodal_advisor_advice(
+        llm,
+        mode="creative",
+        chat_id=chat_id,
+        chat_title=chat_title,
+        goal=goal,
+        facts=facts,
+        draft=draft,
+        recent_msgs=recent_msgs,
+        attachments=attachments,
+        model=model,
+        fallback_model=fallback_model,
+        allow_nsfw=allow_nsfw,
+        owner_id=owner_id,
+        timeout=timeout,
+        affect_card=affect_card,
+    )

@@ -162,7 +162,7 @@ async def test_google_rotation_prefix_cooldown_and_terra_bulk():
     await client._http.aclose()
     client._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     msg = [{"role": "user", "content": "тест"}]
-    model = "gemini-2.5-flash"
+    model = "gemini-3.5-flash-lite"
     try:
         for prefix in ("", "google/", "openrouter/google/"):
             await client.chat_complete(msg, model=prefix + model, allow_fallback=False)
