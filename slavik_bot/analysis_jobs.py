@@ -10,20 +10,22 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import flight
+from .llm import DecisionProviderCooldownError
 from .burst_sender import extract_text_with_entity_urls
 from .telemetry import current_turn_id, telemetry_scope
 from .turn_context import resolve, schema, topic_of
 
 log = logging.getLogger(__name__)
 MODEL = "gpt-6.1-terra"
+MAP_MODEL = "gemini-3.5-flash-lite"
+FINAL_MODEL = MODEL
 MAP_PAGE_SIZE = 80
 MAP_BATCH_CHARS = 48_000
-MAP_WIDTH = 6
-REDUCE_WIDTH = 4
+MAP_WIDTH = 2
+REDUCE_WIDTH = 2
 JOB = schema(
     "analysis_job",
-    "Запусти долгий разбор истории по поручению автора через start. Сам вернёшься с итогом по адресу "
-    "delivery_target после обработки, даже при лимите. limit — последние N записей до запроса, "
+    "Анализ истории. start требует limit (последние N) или since. Итог по delivery_target. "
     "since/until — интервал ISO с часовым поясом [от,до), topic_id — область выборки (по умолчанию весь чат), "
     "sender — фильтр по автору. "
     "amend меняет инструкции отчёта, reclassify=true пересчитывает оценки по новому критерию. "
@@ -172,6 +174,41 @@ async def pending_brief(db, cid, actor):
     return "\n".join(lines)
 
 
+def google_count(llm):
+    return sum(bool(k.strip()) for k in (getattr(getattr(llm, "settings", None), "google_genai_api_keys", ()) or ()))
+
+
+async def map_model(db, llm):
+    override = (await db.get_setting("analysis_map_model", "") or "").strip()
+    return override or (MAP_MODEL if google_count(llm) else MODEL)
+
+
+def map_width(bot, model):
+    width = 1 if getattr(bot, "_active_turns_count", 0) else MAP_WIDTH
+    if model.startswith(("gemini-", "google/gemini-")):
+        n = google_count(bot.llm)
+        if not n:
+            raise DecisionProviderCooldownError("no_google_keys", retry_after_s=300)
+        available, delay = bot.llm.health.google_map_capacity(model.split("/")[-1], n)
+        if delay:
+            raise DecisionProviderCooldownError("google_reserve", retry_after_s=delay)
+        width = min(width, available)
+    return width
+
+
+async def progress(db, job, spec, counts, llm):
+    local = (await rows(db, "SELECT count(*) n FROM messages WHERE chat_id=? AND msg_id<?",
+                        job["chat_id"], job["trigger"]))[0]["n"]
+    remaining = counts["collected"] - counts["processed"]
+    estimate = remaining
+    if job["stage"] == "collect":
+        estimate = max(remaining, (spec.get("limit") or local) - counts["processed"])
+    return dict(rows_local=local, rows_collected=counts["collected"], rows_classified=counts["processed"],
+                rows_remaining=remaining, map_calls_estimate=(estimate + MAP_PAGE_SIZE - 1) // MAP_PAGE_SIZE,
+                model=spec.get("map_model") or (MODEL if counts["processed"] else await map_model(db, llm)),
+                blocked_reason=job["error"], next_retry_at=job["wake"] or None)
+
+
 async def command(c, args):
     if not c.jobs_enabled or c.trigger_kind != "direct":
         raise PermissionError("Нужен прямой запрос в действующем чате")
@@ -195,7 +232,7 @@ async def command(c, args):
         lo, hi = timestamp(args.get("since")), timestamp(args.get("until"))
         topic = args.get("topic_id")
         if n < 0 or (not n and lo is None) or (lo is not None and hi is not None and lo >= hi):
-            raise ValueError("Укажи число сообщений или начало периода и проверь границы")
+            raise ValueError("start: нужен limit > 0 или since, интервал since < until")
         if topic is not None and (type(topic) is not int or topic < 1):
             raise ValueError("Неверная тема")
         sender_raw = str(args.get("sender") or "").strip()
@@ -284,6 +321,7 @@ async def command(c, args):
                         "requested_limit": pspec.get("limit"),
                         "version": pspec.get("version", 1),
                         "other_author": True,
+                        **await progress(db, pjob, pspec, pstats, c.llm),
                         "note": "Разбор запущен другим участником этого чата; менять или отменять его может только автор или владелец.",
                     }
                 )
@@ -325,6 +363,7 @@ async def command(c, args):
             if not note:
                 raise ValueError("Для пересчёта укажи новый критерий")
             spec["instructions"] = note
+            spec.pop("map_model", None)
         stage = (
             job["stage"]
             if job["stage"] == "collect"
@@ -377,6 +416,7 @@ async def command(c, args):
     spec = json.loads(job["spec"])
     out = {k: job[k] for k in ("id", "stage", "wake", "error", "result", "receipts")}
     out.update(await stats(db, jid))
+    out.update(await progress(db, job, spec, out, c.llm))
     out.update(
         version=spec.get("version", 1), changes=spec.get("changes", []), instructions=spec["instructions"]
     )
@@ -390,17 +430,21 @@ async def command(c, args):
 
 
 async def checkpoint(db, job, stage, *, inserts=(), result=None):
+    updated = time.time()
     # Commit the cursor and its rows together. A concurrent cancellation wins.
     async with db._write_lock:
         cur = await db.conn.execute(
             """UPDATE analysis_jobs SET stage=?,updated=?,cursor=?,error='',
             wake=0,attempts=0,result=coalesce(?,result) WHERE id=? AND stage=? AND updated=?""",
-            (stage, time.time(), job["cursor"], result, job["id"], job["stage"], job["updated"]),
+            (stage, updated, job["cursor"], result, job["id"], job["stage"], job["updated"]),
         )
         if cur.rowcount:
             for sql, data in inserts:
                 await db.conn.executemany(sql, data)
         await db.conn.commit()
+        if cur.rowcount:
+            # A sibling page can fail after this partial checkpoint.
+            job["updated"] = updated
         return bool(cur.rowcount)
 
 
@@ -563,7 +607,7 @@ async def collect(bot, job, spec):
     )
 
 
-async def ask(bot, job, spec, instruction, data, *, effort="medium", max_tokens=5000):
+async def ask(bot, job, spec, instruction, data, *, final=False, effort="medium", max_tokens=5000):
     changes = []
     for update in spec.get("changes", []) if job["stage"] == "reduce" else ():
         info = dict(update)
@@ -579,6 +623,9 @@ async def ask(bot, job, spec, instruction, data, *, effort="medium", max_tokens=
                 info["compare"],
             )
         changes.append(info)
+    model = FINAL_MODEL if final else spec["map_model"]
+    if not final:
+        map_width(bot, model)
     res = await bot.llm.chat_complete(
         [
             {
@@ -598,7 +645,7 @@ async def ask(bot, job, spec, instruction, data, *, effort="medium", max_tokens=
                 ),
             },
         ],
-        model=MODEL,
+        model=model,
         allow_fallback=False,
         reasoning_effort=effort,
         temperature=0.2,
@@ -615,7 +662,16 @@ async def classify(bot, job, spec):
         if job["error"].strip() in ("JSONDecodeError", "ValueError", "TypeError", "KeyError")
         else MAP_PAGE_SIZE
     )
-    width = 1 if job["attempts"] or not (await stats(bot.db, jid))["processed"] else MAP_WIDTH
+    # Pin one scoring model per snapshot. Legacy partial jobs were classified by Terra.
+    if not spec.get("map_model"):
+        processed = (await stats(bot.db, jid))["processed"]
+        spec["map_model"] = MODEL if processed else await map_model(bot.db, bot.llm)
+        if not await write(bot.db, "UPDATE analysis_jobs SET spec=? WHERE id=? AND stage='map' AND updated=?",
+                           dump(spec), jid, job["updated"]):
+            return
+    width = map_width(bot, spec["map_model"])
+    if job["attempts"] or not await rows(bot.db, "SELECT 1 FROM analysis_notes WHERE job_id=? LIMIT 1", jid):
+        width = 1
     batch = await rows(
         bot.db,
         """SELECT msg_id,sender_id,sender_name,ts,thread_id,reply_to_msg_id,
@@ -667,21 +723,33 @@ async def classify_page(bot, job, spec, batch):
         effort="low",
         max_tokens=6000,
     )
+    if raw.startswith(chr(96) * 3) and raw.endswith(chr(96) * 3):
+        raw = raw[3:-3].strip()
+        if raw[:4].lower() == "json":
+            raw = raw[4:].strip()
     data = json.loads(raw)
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        raise ValueError("missing analysis rows")
     pending = {r["msg_id"] for r in batch}
     values = []
-    for mid, score, label in data["rows"]:
+    for row in data["rows"]:
+        if not isinstance(row, list) or len(row) != 3:
+            continue
+        mid, score, label = row
         if type(mid) is not int or mid not in pending or not isinstance(label, str) or not label.strip():
-            raise ValueError("bad analysis row")
+            continue
         if score is not None and (type(score) not in (float, int) or not -10 <= score <= 10):
-            raise ValueError("invalid score")
+            continue
         pending.remove(mid)
         values.append((score, label, jid, mid))
-    if pending or not isinstance(data["note"], str) or not data["note"].strip():
-        raise ValueError("incomplete analysis")
+    if not values:
+        raise ValueError("no valid analysis rows")
+    note = data.get("note")
+    if not isinstance(note, str) or not note.strip():
+        note = dump([[mid, score, label] for score, label, _, mid in values])[:1000]
     return [
         ("UPDATE analysis_rows SET score=?,label=? WHERE job_id=? AND msg_id=?", values),
-        ("INSERT INTO analysis_notes VALUES(?,?,?,?)", [(jid, 0, batch[0]["msg_id"], data["note"])]),
+        ("INSERT INTO analysis_notes VALUES(?,?,?,?)", [(jid, 0, min(v[-1] for v in values), note)]),
     ]
 
 
@@ -727,7 +795,8 @@ async def reduce_notes(bot, job, spec):
                 ),
             ]
 
-        width = 1 if job["attempts"] else len(groups)
+        spec.setdefault("map_model", MODEL)
+        width = min(map_width(bot, spec["map_model"]), 1 if job["attempts"] else len(groups))
         results = await asyncio.gather(*(_merge_group(g) for g in groups[:width]), return_exceptions=True)
         inserts = []
         for res in results:
@@ -763,6 +832,7 @@ async def reduce_notes(bot, job, spec):
         "сколько раз встретилась каждая метка. На вопросы «сколько / кто больше» отвечай этими числами, "
         "а не по заметкам. Охват будет добавлен автоматически.",
         payload,
+        final=True,
         effort="medium",
         max_tokens=5000,
     )
@@ -887,6 +957,7 @@ async def tick(bot):
     spec = json.loads(job["spec"])
     with (
         telemetry_scope(
+            subsystem="analysis_" + job["stage"],
             turn_id="analysis-" + str(job["id"]),
             chat_id=job["chat_id"],
             msg_id=job["trigger"],
@@ -925,6 +996,12 @@ async def run_stage(bot, job, spec):
                 job["stage"],
             )
             return True
+        if isinstance(exc, DecisionProviderCooldownError):
+            delay = max(30, min(300, exc.retry_after_s))
+            await write(bot.db, """UPDATE analysis_jobs SET error=?,wake=?,updated=?
+                        WHERE id=? AND stage=? AND updated=?""",
+                        type(exc).__name__, time.time() + delay, time.time(), job["id"], job["stage"], job["updated"])
+            return True
         response = getattr(exc, "response", None)
         retry = getattr(response, "headers", {}).get("retry-after", "")
         delay = max(
@@ -937,11 +1014,11 @@ async def run_stage(bot, job, spec):
         log.warning("analysis job=%s step=%s error=%s", job["id"], job["stage"], reason)
         await write(
             bot.db,
-            """UPDATE analysis_jobs SET attempts=attempts+1,error=?,wake=?,
+            """UPDATE analysis_jobs SET attempts=attempts+1,error=?,wake=?,updated=?,
             stage=CASE stage WHEN 'sending' THEN 'uncertain' ELSE stage END
             WHERE id=? AND stage IN (?, 'sending')""",
             reason,
-            time.time() + delay,
+            time.time() + delay, time.time(),
             job["id"],
             job["stage"],
         )

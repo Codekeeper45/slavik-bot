@@ -151,6 +151,34 @@ class TurnLedger:
                 if isinstance(rx, (list, tuple)) and len(rx) == 2:
                     self.reactions_sent.append((int(rx[0]), str(rx[1])))
 
+    def delivery_facts(self, steps, *, text=False, reaction=False, media=False, voice=False, clicked=False):
+        """Observed sends and failures coexist, e.g. a reaction following a failed GIF."""
+        kinds = {a["kind"] for a in self.artifacts if a.get("msg_id")}
+        missing = []
+        for step in steps:
+            tool = step.get("tool", "")
+            if tool in ("inline_gif", "inline_sticker"):
+                kind = tool.removeprefix("inline_")
+                if step.get("ok"):
+                    kinds.add(kind)
+                else:
+                    missing.append(kind)
+            elif tool == "chat_update" and step.get("sent_ids"):
+                kinds.add("progress")
+            elif step.get("status") in ("not_delivered", "partial", "uncertain"):
+                missing.append(tool)
+        if media and not kinds.difference({"progress"}):
+            kinds.add("media")
+        if text or self.sent_text_ids:
+            kinds.add("text")
+        if reaction or self.has_reaction():
+            kinds.add("reaction")
+        if voice:
+            kinds.add("voice")
+        if clicked:
+            kinds.add("button")
+        return {"delivered_kinds": sorted(kinds), "undelivered": sorted(set(missing))}
+
     def ok_tool_names(self) -> set[str]:
         return {o.tool for o in self.outcomes if o.ok}
 

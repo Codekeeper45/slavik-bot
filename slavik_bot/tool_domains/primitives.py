@@ -76,24 +76,46 @@ def exec_read_skill(
         else:
             all_files = sorted(sdir.glob("*.md"))
             for raw_q in req_names[:5]:
-                q = raw_q.lower().removesuffix(".md")
-                exact = sdir / f"{q}.md"
-                matched_fp: Optional[Path] = exact if exact.is_file() else None
-                if matched_fp is None:
+                base, _, section = raw_q.partition("#")
+                q = base.lower().removesuffix(".md")
+                matches = [fp for fp in all_files if fp.stem.lower() == q]
+                if not matches and q:
+                    matches = [fp for fp in all_files if q in fp.stem.lower()]
+                if not matches and q:
                     for fp in all_files:
                         try:
-                            head = fp.read_text(encoding="utf-8")[:260].lower()
-                        except Exception:
-                            head = ""
-                        if q in fp.stem.lower() or q in head:
-                            matched_fp = fp
-                            break
-                if matched_fp is not None:
+                            with fp.open(encoding="utf-8") as stream:
+                                if q in stream.read(260).lower():
+                                    matches.append(fp)
+                        except (OSError, UnicodeError):
+                            continue
+                if len(matches) > 1:
+                    sections.append("Совпадения: " + ", ".join(fp.stem for fp in matches))
+                elif matches:
+                    fp = matches[0]
                     try:
-                        txt = matched_fp.read_text(encoding="utf-8")
-                        sections.append(f"═══ SKILL: {matched_fp.stem} ═══\n{txt[:9000]}")
-                    except Exception as e:
+                        txt = fp.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError) as e:
                         sections.append(f"Ошибка чтения скилла '{raw_q}': {e}")
+                        continue
+                    headings = list(re.finditer(r"^##[ \t]+(.+)$", txt, re.M))
+                    toc = {}
+                    for i, heading in enumerate(headings):
+                        label = heading[1].strip()
+                        number = re.match(r"(\d+)[.)]\s", label)
+                        key = number[1] if number else label
+                        end = headings[i + 1].start() if i + 1 < len(headings) else len(txt)
+                        toc[key] = (label, heading.start(), end)
+                    body = txt
+                    if section:
+                        if section in toc:
+                            _, start, end = toc[section]
+                            body = txt[start:end]
+                        else:
+                            body = "Раздел отсутствует"
+                    titles = [v[0] for v in toc.values()]
+                    sections.append(f"═══ SKILL: {fp.stem} ═══\ntotal_chars={len(txt)} "
+                                    f"available_sections={titles}\n{body}")
                 else:
                     avail = ", ".join(fp.stem for fp in all_files)
                     sections.append(f"Скилл '{raw_q}' не найден. Доступны: {avail}")
@@ -138,7 +160,15 @@ def exec_read_skill(
         except Exception as e:
             sections.append(f"Не удалось прочитать сигнатуры SDK: {e}")
 
-    return "\n\n".join(sections)
+    from ._shared import MAX_TOOL_OUTPUT_CHARS
+    from ..harness import set_call_raw_out
+
+    body = "\n\n".join(sections)
+    set_call_raw_out(body)
+    if len(body) + 16 <= MAX_TOOL_OUTPUT_CHARS:
+        return "truncated=false\n" + body
+    header = f"truncated=true total_chars={len(body)} next_offset={MAX_TOOL_OUTPUT_CHARS - 80}\n"
+    return header + body[:MAX_TOOL_OUTPUT_CHARS - 80]
 
 
 # ==============================================================================

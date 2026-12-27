@@ -394,7 +394,9 @@ async def test_peak_voice_preserves_december_character_and_optional_second_idea(
         trigger_text="Спасибо", recent_msgs=[])
     assert hint["ok"] and hint["hint"].startswith("Первый заход")
     sys_msg, user_msg = llm.chat_complete.call_args.kwargs["messages"]
-    assert "Если есть совсем другой ход" in user_msg["content"]
+    # The director now gets the current turn; preserve both optional ideas in its result.
+    assert "Спасибо" in user_msg["content"]
+    assert "Второй заход." in hint["hint"]
     assert "продолжение игры" in sys_msg["content"]
 
 

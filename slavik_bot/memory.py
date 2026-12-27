@@ -941,16 +941,16 @@ class MemoryManager:
                             upd_sid = 0
                         try:
                             if fam == "situation" and upd_sid in active_sit_ids:
-                                sup_res = await self.memory_engine.change_item(
-                                    item_id=upd_sid,
-                                    op="supersede",
-                                    statement=it["quote"],
-                                    associative_cues=cues or None,
-                                    source_msg_id=src_prov["source_msg_id"],
-                                    authority_tier=int(AuthorityTier.ADMIN_POLICY),
-                                    reason="compress_situation_update",
-                                    expected_chat_id=chat_id,
-                                )
+                                try:
+                                    sup_res = await self.memory_engine.update_inferred_item(
+                                        item_id=upd_sid, statement=it["quote"], associative_cues=cues or None,
+                                        source_msg_id=src_prov["source_msg_id"], expected_chat_id=chat_id,
+                                    )
+                                except PermissionError:
+                                    # Preserve protected versions (including pre-migration T4). Record
+                                    # the new observation separately via the inferred insert below.
+                                    log.warning("S2 protected situation chat=%s id=%s; separate observation", chat_id, upd_sid)
+                                    sup_res = {}
                                 if sup_res.get("ok"):
                                     new_sid = int(sup_res.get("new_id") or 0)
                                     if new_sid:
@@ -958,7 +958,7 @@ class MemoryManager:
                                         active_sit_ids.add(new_sid)
                                         updated_sit_ids.append(new_sid)
                                     added_items.append({"id": new_sid, "hall": hall, "quote": it["quote"]})
-                                continue
+                                    continue
                             _auto_sub_uid = (
                                 int(src_prov["speaker_user_id"] or (src_prov["people"][0] if src_prov["people"] else 0))
                                 if kind == "open_loop"
@@ -1237,12 +1237,12 @@ class MemoryManager:
                     await self.memory_engine.change_item(
                         item_id=int(r_old["id"]),
                         op="archive",
-                        authority_tier=int(AuthorityTier.ADMIN_POLICY),
+                        authority_tier=int(AuthorityTier.PEER_ASSERTION),
                         expected_chat_id=cid,
                     )
                     archived_cnt += 1
                 except Exception:
-                    pass
+                    log.exception("S2 fact archive failed chat=%s id=%s", cid, r_old["id"])
         last_msg_id = int(user_msgs[-1].get("msg_id") or 0) if user_msgs else 0
         max_msg_ts = max((float(x.get("ts") or 0) for x in user_msgs), default=time.time())
         cues = [x for x in (display_name, username) if x and len(str(x)) >= 2]

@@ -213,8 +213,7 @@ def test_parse_limit_op_supports_music_commands():
 def test_songwriting_and_genres_skill_loads_cleanly_without_truncation():
     fp = Path("skills/songwriting_and_genres.md")
     raw = fp.read_text(encoding="utf-8")
-    assert len(raw) < 9000, f"Skill exceeds exec_read_skill 9000-char limit: {len(raw)}"
-
+    assert raw in exec_read_skill(name="songwriting_and_genres")
     out = exec_read_skill(names=["songwriting_and_genres", "lyria_music_studio"])
     assert "SKILL: songwriting_and_genres" in out
     assert "SKILL: lyria_music_studio" in out

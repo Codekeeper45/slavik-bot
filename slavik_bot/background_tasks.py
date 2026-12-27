@@ -1315,10 +1315,6 @@ class BackgroundTaskManager:
             "job_id": jid,
             "status": "running",
             "focus": eff_focus,
-            "note": (
-                f"Фоновая задача {jid} запущена. Коротко и естественно скажи в чате (1 фраза без канцелярита и слова «субагент»), "
-                "что взялся за дело, и завершай ход — чат свободен, с готовым результатом ты сам вернёшься сюда."
-            ),
         }
 
     async def _resolve_model_and_effort(self, ctx: Any, chat: dict[str, Any]) -> tuple[str, str]:

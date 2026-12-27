@@ -919,7 +919,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "КОГДА: пусто→список 25 скиллов (<1мс); deep_research_and_context, character_riddles, video_studio, art_and_references, web_and_files; include_api_help→SDK.",
+            "description": "Пусто→список, name#раздел (video_studio#7), deep_research_and_context, character_riddles, art_and_references, web_and_files, include_api_help→SDK.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -728,8 +728,9 @@ async def _call_style_llm(
     uncooled = [c for c in all_cands if not _is_style_model_cooled(llm, c)]
     reserve = "gpt-6-luna"
     if (getattr(getattr(llm, "settings", None), "cliproxy_api_key", "")
-            and reserve not in uncooled and not _is_style_model_cooled(llm, reserve)):
-        uncooled.append(reserve)
+            and mdl != reserve and not _is_style_model_cooled(llm, reserve)):
+        uncooled = [c for c in uncooled if c != reserve]
+        uncooled.insert(int(mdl in uncooled), reserve)
     if not uncooled:
         raise RuntimeError("all_providers_cooled")
     plan = uncooled
@@ -799,6 +800,8 @@ async def _call_style_llm(
         except Exception as err:
             last_exc = err
             err_low = f"{type(err).__name__} {err}".lower()
+            if "403" in err_low or "all_providers_cooled" in err_low:
+                attempts -= 1
             if "402" in err_low and cand.startswith("custom/") and hasattr(llm, "_mark_model_cooldown"):
                 llm._mark_model_cooldown(cand, 402)
             elif any(k in err_low for k in ("404", "model_not_found", "403", "402", "insufficient_balance", "insufficient credits")):

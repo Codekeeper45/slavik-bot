@@ -18,6 +18,7 @@ import httpx
 
 from .config import Settings
 from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, resolve_gemini_voice
+from .provider_health import ProviderHealth
 from .pricing import infer_subsystem_from_session
 from .telemetry import current_scope, emit_event
 
@@ -277,7 +278,11 @@ def _opencode_cooldown_duration(body_text: str, default_sec: float = 180.0) -> f
 
 
 class DecisionProviderCooldownError(RuntimeError):
-    """Raised when Decision-1 (SystemOne) is skipped/blocked by HTTP 429 cooldown (never meaningful silence)."""
+    """No usable route now. Scheduling retries must not consume a model attempt."""
+
+    def __init__(self, message="all_providers_cooled", *, retry_after_s=30):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
 
 
 class DecisionSafetyRefusalError(RuntimeError):
@@ -388,6 +393,18 @@ def is_policy_refusal(err_or_text: Any, *, is_error: bool = True) -> bool:
     if not is_error and len(s) <= 280 and _POLICY_REFUSAL_TXT_RE.search(s):
         return True
     return False
+
+
+def _has_media_observation(text: str) -> bool:
+    """Handle missing-input responses from legacy providers without refusal metadata."""
+    body = " ".join((text or "").casefold().split())
+    if not body or is_policy_refusal(body, is_error=False):
+        return False
+    return not body.startswith((
+        "не могу выполнить этот запрос: изображение/видео не было приложено",
+        "изображение/видео не приложено", "изображение/видео не было приложено",
+        "видео не приложено", "файл не читается", "no video was provided",
+    ))
 
 
 HARD_BANNED_DOMAINS = (
@@ -676,6 +693,8 @@ class LLMClient:
         self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._usage_cb: Optional[Any] = None
+        self.health = ProviderHealth()
+        self._google_key_cooldowns = self.health.google_keys
         self.configure_custom_provider()
 
     def configure_custom_provider(self, base_url: str = "", api_key: str = "", models: str = "") -> None:
@@ -689,37 +708,59 @@ class LLMClient:
 
         if previous != (self.custom_base_url, self.custom_api_key):
             # The shared LLMClient owns this account. Never leak credit state to another account/test.
-            self._custom_402_until = 0.0
-            self._custom_probe = False
+            self.health.reset("custom")
             for key in list(self._model_cooldowns):
                 if key.startswith(CUSTOM_PREFIX):
                     self._model_cooldowns.pop(key)
 
     async def _provider_post(self, url: str, **kwargs: Any) -> httpx.Response:
         """One half-open request for the entire custom account, including SystemOne and image APIs."""
-        if not self.custom_base_url or not url.startswith(self.custom_base_url + "/"):
+        if url.startswith(GOOGLE_OPENAI_URL + "/"):
+            auth = (kwargs.get("headers") or {}).get("Authorization")
+            model = (kwargs.get("json") or {}).get("model", "")
+            keys = [k.strip() for k in self.settings.google_genai_api_keys if k.strip()]
+            idx = next((i for i, key in enumerate(keys) if auth == f"Bearer {key}"), -1)
+            busy = self.health.google_busy
+            if current_scope().get("subsystem") in ("analysis_map", "analysis_reduce"):
+                _, retry = self.health.google_map_capacity(model, len(keys))
+                if retry or busy.get(idx):
+                    raise DecisionProviderCooldownError("google_reserve", retry_after_s=retry or 30)
+            busy[idx] = busy.get(idx, 0) + 1
+            try:
+                response = await self._http.post(url, **kwargs)
+                if response.status_code == 503:
+                    self._cool_google_key(idx, model, 503)
+                return response
+            finally:
+                busy[idx] -= 1
+        if not getattr(self, "custom_base_url", "") or not url.startswith(self.custom_base_url + "/"):
             return await self._http.post(url, **kwargs)
-        if self._custom_probe or self._custom_402_until > time.monotonic():
-            raise DecisionProviderCooldownError("provider_402")
-        probe = bool(self._custom_402_until)
+        model = (kwargs.get("json") or kwargs.get("data") or {}).get("model", "")
+        spec = CUSTOM_PREFIX + model
+        if self._cooldown_remaining(spec) or not self.health.acquire("custom"):
+            raise DecisionProviderCooldownError("provider_402" if self.health.remaining("custom") else "all_providers_cooled",
+                                                retry_after_s=self._cooldown_remaining(spec))
         account = (self.custom_base_url, self.custom_api_key)
-        if probe:
-            self._custom_probe = True
         response = None
         try:
             response = await self._http.post(url, **kwargs)
             return response
         finally:
             if account == (self.custom_base_url, self.custom_api_key):
-                if response is not None and response.status_code == 402:
-                    self._custom_402_until = time.monotonic() + 180.0
-                elif probe:
-                    self._custom_402_until = (
-                        0.0 if response is not None and 200 <= response.status_code < 300
-                        else time.monotonic() + 30.0
-                    )
-                if probe:
-                    self._custom_probe = False
+                self.health.finish("custom", response.status_code if response is not None else 0)
+                if response is not None and response.status_code == 403 and model:
+                    self._mark_model_cooldown(spec, 403, response.text[:400])
+
+    async def _muse_post(self, route, url, **kwargs):
+        if not self.health.acquire(route):
+            raise DecisionProviderCooldownError(retry_after_s=self.health.remaining(route))
+        response = None
+        try:
+            response = await self._http.post(url, **kwargs)
+            return response
+        finally:
+            self.health.finish(route, response.status_code if response is not None else 0,
+                               response.text[:600] if response is not None and response.status_code >= 400 else "")
 
     @staticmethod
     def _cooldown_key(mdl_spec: str) -> str:
@@ -730,8 +771,9 @@ class LLMClient:
         rem = 0.0
         low_spec = str(mdl_spec or "").strip().lower()
         if low_spec.startswith(CUSTOM_PREFIX):
-            rem = max(0.0, getattr(self, "_custom_402_until", 0.0) - time.monotonic(),
-                      float(getattr(self, "_custom_probe", False)))
+            rem = self.health.remaining("custom")
+        elif low_spec in ("muse-chat", MUSE_IMAGE_SPEC):
+            rem = self.health.remaining(low_spec)
         elif low_spec.startswith("openrouter/"):
             or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - time.monotonic()
             if or_rem > rem:
@@ -776,7 +818,9 @@ class LLMClient:
         if not key:
             return
         low = str(body_text or "").lower()
-        dur = 0.0
+        if key.startswith(("gemini-", "google/gemini-")) and status_code == 503:
+            return  # Google failure belongs to the key that issued this request.
+        dur = self.health.model_pause(status_code, low)
         reason = f"HTTP {status_code}"
         if key.endswith(":free") and status_code == 429:
             dur = 1800.0 if ("free-models-per-day" in low or '"x-ratelimit-remaining":"0"' in low) else 600.0
@@ -786,7 +830,7 @@ class LLMClient:
             reason = "free_5xx"
         elif status_code == 402:
             if key.startswith(CUSTOM_PREFIX):
-                self._custom_402_until = time.monotonic() + 180.0
+                self.health.finish("custom", 402)
                 return
             dur = 3600.0
             reason = "insufficient_credits_402"
@@ -908,6 +952,9 @@ class LLMClient:
         *,
         subsystem: str,
         model: str,
+        operation: str = "",
+        error_kind: str = "",
+        http_status: Optional[int] = None,
         input_tokens: int = 0,
         cached_tokens: int = 0,
         output_tokens: int = 0,
@@ -922,7 +969,10 @@ class LLMClient:
             return
         sc = current_scope()
         rec = {
-            "subsystem": subsystem,
+            "subsystem": sc.get("subsystem") or subsystem,
+            "operation": operation or sc.get("subsystem") or subsystem,
+            "error_kind": error_kind,
+            "http_status": http_status,
             "model": str(model or ""),
             "chat_id": int(sc.get("chat_id") or 0),
             "user_id": int(sc.get("user_id") or 0),
@@ -991,13 +1041,13 @@ class LLMClient:
         keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
         if not keys:
             return -1, {"Content-Type": "application/json"}
-        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        cds: dict[tuple[int, str], float] = self.health.google_keys
         self._google_key_cooldowns = cds
         now = time.monotonic()
         n = len(keys)
         start = (getattr(self, "_google_key_turn", -1) + 1) % n
-        for off in range(n):
-            idx = (start + off) % n
+        indices = [(start + off) % n for off in range(n)]
+        for idx in sorted(indices, key=lambda i: self.health.google_busy.get(i, 0)):
             if float(cds.get((idx, wire_model), 0.0) or 0.0) <= now:
                 chosen = idx
                 break
@@ -1009,7 +1059,7 @@ class LLMClient:
     def _cool_google_key(self, key_idx: int, wire_model: str, status_code: int) -> None:
         if key_idx < 0:
             return
-        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        cds: dict[tuple[int, str], float] = self.health.google_keys
         self._google_key_cooldowns = cds
         if status_code == 404:
             dur = 86400.0
@@ -1446,6 +1496,15 @@ class LLMClient:
                 saw_cooldown = True
                 break
             key_val = keys[g_idx]
+            attempt_start = time.monotonic()
+
+            def failed(kind, status=None):
+                self._dispatch_usage(
+                    subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
+                    operation="google_decision", model=f"google/{wire_model}", ok=False,
+                    error=kind, error_kind=kind, http_status=status,
+                    latency_ms=int((time.monotonic() - attempt_start) * 1000),
+                )
             per_try = min(rem, max(2.0, float(timeout) * 0.65 if _attempt == 0 and max_tries > 1 else rem))
             try:
                 r = await asyncio.wait_for(
@@ -1457,11 +1516,27 @@ class LLMClient:
                     ),
                     timeout=per_try + 0.4,
                 )
+            except asyncio.CancelledError:
+                failed("cancelled")
+                raise
             except Exception as e:
+                failed("timeout" if isinstance(e, (TimeoutError, httpx.TimeoutException)) else type(e).__name__)
                 last_err = RuntimeError(type(e).__name__) if redact_telemetry else e
                 continue
+            if r.status_code != 200:
+                failed(f"http_{r.status_code}", r.status_code)
             if r.status_code == 200:
-                data = r.json()
+                try:
+                    data = r.json()
+                    if isinstance(data, dict) and isinstance(data.get("answers"), dict):
+                        for answer in data["answers"].values():
+                            if isinstance(answer, dict) and answer.get("noul") is not None:
+                                if not 0 <= float(answer["noul"]) <= 1:
+                                    raise ValueError("invalid probability")
+                except (ValueError, TypeError) as exc:
+                    failed("invalid_json" if isinstance(exc, json.JSONDecodeError) else "invalid_probability", 200)
+                    last_err = RuntimeError("invalid Google decision")
+                    continue
                 if isinstance(data, dict) and isinstance(data.get("answers"), dict) and data["answers"]:
                     out_data = dict(data)
                     dec_mdl = f"google/{wire_model}"
@@ -1478,7 +1553,7 @@ class LLMClient:
                         )
                         for k, v in list(data["answers"].items())[:24]
                     }
-                    dec_ms = int((time.monotonic() - t0) * 1000)
+                    dec_ms = int((time.monotonic() - attempt_start) * 1000)
                     emit_event(
                         "decision_api_call",
                         ok=True,
@@ -1494,13 +1569,14 @@ class LLMClient:
                     )
                     self._dispatch_usage(
                         subsystem=infer_subsystem_from_session(session_key, default="decision_1"),
-                        model=dec_mdl,
+                        model=dec_mdl, operation="google_decision", http_status=200,
                         input_tokens=dec_in_tok,
                         output_tokens=0,
                         latency_ms=dec_ms,
                         ok=True,
                     )
                     return out_data
+                failed("empty_answers", 200)
                 last_err = RuntimeError(f"Google Decisions {wire_model} empty answers")
                 continue
             if r.status_code in (401, 402, 403, 404, 429):
@@ -1511,6 +1587,8 @@ class LLMClient:
                 )
                 continue
             if r.status_code >= 500:
+                if r.status_code == 503:
+                    self._cool_google_key(g_idx, wire_model, 503)
                 last_err = RuntimeError(
                     f"Google Decisions {wire_model} HTTP {r.status_code}: {r.text[:180] if not redact_telemetry else 'redacted'}"
                 )
@@ -1576,6 +1654,7 @@ class LLMClient:
 
     async def _cliproxy_decision(self, state, questions, model, session_key, timeout):
         # Never send private emotion inputs/outputs through the flight recorder.
+        status, kind = None, "cancelled"
         started = time.monotonic()
         usage = {}
         ok = False
@@ -1596,7 +1675,8 @@ class LLMClient:
                 f"{self.settings.cliproxy_base_url}/chat/completions",
                 headers=self._cliproxy_headers(session_key=session_key), json=payload, timeout=timeout,
             ), timeout)
-            if response.status_code != 200:
+            status = response.status_code
+            if status != 200:
                 self._mark_model_cooldown(model, response.status_code, response.text[:400])
                 raise RuntimeError(f"Decision reserve HTTP {response.status_code}")
             data = response.json()
@@ -1617,12 +1697,25 @@ class LLMClient:
                     raise ValueError("Invalid choice distribution")
             ok = True
             return {"answers": answers, "model": model, "usage": usage}
+        except Exception as exc:
+            if status is not None and status != 200:
+                kind = f"http_{status}"
+            elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                kind = "timeout"
+            elif isinstance(exc, json.JSONDecodeError):
+                kind = "invalid_json"
+            elif isinstance(exc, (KeyError, IndexError, TypeError)) or str(exc) == "Incomplete decision":
+                kind = "missing_answer"
+            else:
+                kind = "invalid_probability" if isinstance(exc, ValueError) else type(exc).__name__
+            raise
         finally:
             self._dispatch_usage(
                 subsystem=infer_subsystem_from_session(session_key, default="decision_1"), model=model,
                 input_tokens=int(usage.get("prompt_tokens") or 0), output_tokens=int(usage.get("completion_tokens") or 0),
                 latency_ms=int((time.monotonic() - started) * 1000), ok=ok,
-                error="" if ok else "decision_reserve_failed",
+                operation="decision_reserve", http_status=status,
+                error="" if ok else kind, error_kind="" if ok else kind,
             )
 
     async def _native_decision(
@@ -2294,8 +2387,8 @@ class LLMClient:
             # A sibling candidate may have exhausted the shared account since planning.
             if self._cooldown_remaining(mdl_spec) > 0:
                 if last_err is None:
-                    kind = "provider_402" if mdl_spec.startswith(CUSTOM_PREFIX) and self._custom_402_until else "all_providers_cooled"
-                    last_err = DecisionProviderCooldownError(kind)
+                    kind = "provider_402" if mdl_spec.startswith(CUSTOM_PREFIX) and self.health.remaining("custom") else "all_providers_cooled"
+                    last_err = DecisionProviderCooldownError(kind, retry_after_s=self._cooldown_remaining(mdl_spec))
                 continue
             if dialogue:
                 record("route.attempt", {"requested": primary, "selected": mdl_spec,
@@ -2364,6 +2457,11 @@ class LLMClient:
                         g_key_idx, headers = self._pick_google_key(wire_model)  # a spent or older key: the next one may still have the model
                         if g_key_idx < 0:
                             break
+                        self._dispatch_usage(
+                            subsystem=infer_subsystem_from_session(session_key), model=mdl_spec,
+                            http_status=r.status_code, ok=False, error_kind=f"http_{r.status_code}",
+                            error=f"http_{r.status_code}", operation="google_rotation",
+                        )
                         r = await chat_post(self._provider_post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
@@ -2586,7 +2684,9 @@ class LLMClient:
                 continue
             finally:
                 if last_err is not None and last_err is not previous_error:
+                    status = getattr(getattr(last_err, "response", None), "status_code", None)
                     self._dispatch_usage(subsystem=infer_subsystem_from_session(session_key, default="main_llm"),
+                        http_status=status, error_kind=f"http_{status}" if status else type(last_err).__name__,
                         model=mdl_spec, latency_ms=int((time.monotonic()-t0)*1000),
                         ok=False, error=str(last_err or type(last_err).__name__)[:240])
 
@@ -2605,6 +2705,7 @@ class LLMClient:
         allow_nsfw: bool = False,
         reasoning_effort: str = "none",
         session_key: str = "vision",
+        observation: Optional[dict[str, Any]] = None,
     ) -> str:
         mdl = model or ("gemini-3.5-flash-lite" if self.settings.google_genai_api_keys else self.settings.default_aux_model)
         b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -2684,6 +2785,8 @@ class LLMClient:
                     session_key=session_key or "vision",
                     allow_fallback=(allow_fallback and idx_c == len(cands) - 1),
                 )
+                if observation is not None:
+                    observation["model"] = res.get("model") or cand
                 txt = (res.get("content") or "").strip()
                 if txt and not is_policy_refusal(txt, is_error=False):
                     return txt
@@ -3078,6 +3181,7 @@ class LLMClient:
         start_sec: float = 0.0,
         end_sec: float = 0.0,
         num_frames: int = 8,
+        observation: Optional[dict[str, Any]] = None,
     ) -> bytes:
         """Build a JPEG grid of evenly spaced video frames with crisp MM:SS.t timestamps burned in."""
         import io as _io
@@ -3118,6 +3222,8 @@ class LLMClient:
                             tiles.append((ts, rgb.copy()))
                     except Exception:
                         continue
+            if observation is not None:
+                observation["frames_decoded"] = len(tiles)
             if not tiles:
                 return b""
             cols = 2 if len(tiles) <= 4 else (3 if len(tiles) <= 6 else 4)
@@ -3174,8 +3280,11 @@ class LLMClient:
         from .video_meme import extract_clip_audio_ogg
 
         t0 = time.monotonic()
+        observations = dict(native_video=False, frames_decoded=0, visual_status="unavailable",
+                            audio_status="unavailable" if include_audio else "not_requested",
+                            model=None, error_kind="empty_video")
         if not video_bytes or len(video_bytes) < 256:
-            return {"ok": False, "error": "Пустой видеофайл", "visual": "", "audio_transcript": "", "engine": "none", "meta": {}}
+            return {**observations, "ok": False, "error": "Пустой видеофайл", "visual": "", "audio_transcript": "", "engine": "none", "meta": {}}
 
         spec = str(model or self.settings.default_video_model or DEFAULT_MUSE_OPENCODE_MODEL).strip()
         max_bytes = max(2 * 1024 * 1024, int(float(max_mb or 12.0) * 1024 * 1024))
@@ -3283,7 +3392,7 @@ class LLMClient:
                 return "", "", "nsfw_bypass_moderated_video_model"
 
             cand_specs: list[str] = []
-            has_custom = bool(self.custom_base_url and self.custom_api_key)
+            has_custom = bool(getattr(self, "custom_base_url", "") and getattr(self, "custom_api_key", ""))
             has_oc = bool(getattr(self.settings, "opencode_go_api_key", ""))
             has_or = bool(getattr(self.settings, "openrouter_api_key", ""))
             if norm_spec.startswith(CUSTOM_PREFIX):
@@ -3331,6 +3440,8 @@ class LLMClient:
             last_err = ""
 
             for mdl_spec in cand_specs:
+                if self._cooldown_remaining(mdl_spec):
+                    continue
                 is_oc = mdl_spec.startswith("opencode-go/")
                 is_muse = "muse-ember" in mdl_spec.lower() or "muse-spark" in mdl_spec.lower()
                 base_url, headers, wire_mdl = self._resolve_endpoint(mdl_spec, session_key="video_vision")
@@ -3370,6 +3481,9 @@ class LLMClient:
                         payload["reasoning"] = {"effort": "low"}
 
                 for attempt in range(2):
+                    if self._cooldown_remaining(mdl_spec):
+                        break
+                    observations["model"] = mdl_spec
                     t_req = time.monotonic()
                     try:
                         resp = await self._provider_post(url, headers=headers, json=payload, timeout=req_timeout)
@@ -3395,7 +3509,7 @@ class LLMClient:
                             subsystem="video_vision", model=mdl_spec,
                             latency_ms=lat_ms, ok=False, error=last_err,
                         )
-                        if resp.status_code in (404, 410, 429) and len(cand_specs) > 1:
+                        if self._cooldown_remaining(mdl_spec) or (resp.status_code in (404, 410, 429) and len(cand_specs) > 1):
                             break
                         if resp.status_code >= 500 and attempt == 0 and lat_ms < 15000:
                             await asyncio.sleep(2.5)
@@ -3423,6 +3537,8 @@ class LLMClient:
                     ch = (data.get("choices") or [{}])[0]
                     msg_obj = ch.get("message") or {}
                     txt = (msg_obj.get("content") or "").strip()
+                    if msg_obj.get("refusal") or not _has_media_observation(txt):
+                        txt = ""
                     self._dispatch_usage(
                         subsystem="video_vision",
                         model=mdl_spec,
@@ -3444,10 +3560,13 @@ class LLMClient:
             _run_audio_stt(),
         )
 
+        observations["native_video"] = bool(visual_txt)
+        if not _has_media_observation(audio_txt):
+            audio_txt = ""
         # Fallback: timestamped 8-frame contact sheet via vision_describe
         if not visual_txt:
             sheet_jpg = await self._build_timestamped_contact_sheet(
-                video_bytes, start_sec=start_sec, end_sec=end_sec, num_frames=8
+                video_bytes, start_sec=start_sec, end_sec=end_sec, num_frames=8, observation=observations
             )
             if sheet_jpg:
                 fb_prompt = (
@@ -3460,7 +3579,7 @@ class LLMClient:
                             sheet_jpg,
                             mime_type="image/jpeg",
                             prompt=fb_prompt,
-                            model=vision_fallback_model or self.settings.default_aux_model,
+                            model=vision_fallback_model, observation=observations,
                             allow_nsfw=allow_nsfw,
                         )
                         or ""
@@ -3469,7 +3588,14 @@ class LLMClient:
                 except Exception as fe:
                     or_err = f"{or_err}; fallback failed: {fe}"
 
-        ok = bool(visual_txt or audio_txt)
+        if not _has_media_observation(visual_txt):
+            visual_txt = ""
+        if visual_txt:
+            observations["visual_status"] = "observed"
+        if audio_txt:
+            observations["audio_status"] = "transcribed"
+        ok = observations["visual_status"] == "observed" or observations["audio_status"] == "transcribed"
+        observations["error_kind"] = "" if ok else "no_observations"
         parts: list[str] = []
         if visual_txt:
             parts.append(visual_txt)
@@ -3478,6 +3604,7 @@ class LLMClient:
         combined = "\n\n".join(parts).strip()
         return {
             "ok": ok,
+            **observations,
             "text": combined,
             "visual": visual_txt,
             "audio_transcript": audio_txt,
@@ -4737,7 +4864,7 @@ class LLMClient:
     async def muse_idea(self, brief: str, *, timeout: float = 16, system_prompt: str = "") -> str:
         """Optional creative advice via local muse2api gateway (`muse-chat`). No paid fallback or chat history."""
         s = self.settings
-        if not s.muse_image_api_key:
+        if not s.muse_image_api_key or self.health.remaining("muse-chat"):
             return ""
         sys_txt = str(system_prompt or "").strip() or (
             "Одна яркая неожиданная идея до 60 слов. В рисунке вырази замысел через живую деталь, контраст или действие. "
@@ -4746,7 +4873,7 @@ class LLMClient:
         started, error = time.monotonic(), "cancelled"
         try:
             async with asyncio.timeout(timeout):
-                r = await self._http.post(
+                r = await self._muse_post("muse-chat",
                     f"{s.muse_image_base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {s.muse_image_api_key}"},
                     json={"model": "muse-chat", "stream": False, "store": False, "messages": [
@@ -4795,7 +4922,7 @@ class LLMClient:
                         ("image", (f"ref_{idx}.{rext or 'jpg'}", rb, rm or "image/jpeg"))
                         for idx, (rb, rm, rext) in enumerate(refs[:MUSE_IMAGE_MAX_REFS], 1)
                     ]
-                    r = await self._http.post(
+                    r = await self._muse_post(MUSE_IMAGE_SPEC,
                         f"{s.muse_image_base_url}/images/edits",
                         headers={"Authorization": f"Bearer {s.muse_image_api_key}"},
                         data=form_data,
@@ -4816,7 +4943,7 @@ class LLMClient:
                             f"data:{rm};base64,{base64.b64encode(rb).decode('ascii')}"
                             for rb, rm, _ in refs[:MUSE_IMAGE_MAX_REFS]
                         ]
-                    r = await self._http.post(
+                    r = await self._muse_post(MUSE_IMAGE_SPEC,
                         f"{s.muse_image_base_url}/images/generations",
                         headers={"Authorization": f"Bearer {s.muse_image_api_key}", "Content-Type": "application/json"},
                         json=body,
@@ -4853,6 +4980,8 @@ class LLMClient:
                 else:
                     clean_msg = str(e_msg or r.text or "").strip()
                     err = f"Muse HTTP {r.status_code}: {clean_msg[:200]}" if clean_msg else f"Muse HTTP {r.status_code}"
+                if self.health.remaining(MUSE_IMAGE_SPEC):
+                    break
                 # One retry on Muse Image 2 itself for transient upstream hiccups (not safety refusals).
                 # If Muse's chat layer slipped into a benign text-only ack, reframe cleanly as a direct scene prompt.
                 if attempt == 0 and r.status_code in (500, 502, 503, 504):

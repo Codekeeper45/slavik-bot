@@ -35,6 +35,7 @@ from typing import Any, Iterator, Optional
 TZ_LOCAL = timezone(timedelta(hours=5))
 log = logging.getLogger("slavik.telemetry")
 
+_CV_SUBSYSTEM = contextvars.ContextVar("slavik_subsystem", default="")
 _CV_TURN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("slavik_turn_id", default="")
 _CV_CHAT_ID: contextvars.ContextVar[int] = contextvars.ContextVar("slavik_chat_id", default=0)
 _CV_USER_ID: contextvars.ContextVar[int] = contextvars.ContextVar("slavik_user_id", default=0)
@@ -52,6 +53,7 @@ _REDACT_PATTERNS = (
 @contextlib.contextmanager
 def telemetry_scope(
     *,
+    subsystem: Optional[str] = None,
     turn_id: Optional[str] = None,
     chat_id: Optional[int] = None,
     user_id: Optional[int] = None,
@@ -59,6 +61,8 @@ def telemetry_scope(
 ) -> Iterator[None]:
     """Bind active turn/chat/user/msg context so deep subsystem emit_event() calls auto-correlate."""
     tokens: list[tuple[contextvars.ContextVar, contextvars.Token]] = []
+    if subsystem is not None:
+        tokens.append((_CV_SUBSYSTEM, _CV_SUBSYSTEM.set(subsystem)))
     if turn_id is not None:
         tokens.append((_CV_TURN_ID, _CV_TURN_ID.set(str(turn_id))))
     if chat_id is not None:
@@ -84,6 +88,7 @@ def current_turn_id() -> str:
 def current_scope() -> dict[str, Any]:
     """Return active turn/chat/user/msg contextvar bindings for nested instrumentation."""
     return {
+        "subsystem": _CV_SUBSYSTEM.get(),
         "turn_id": _CV_TURN_ID.get(),
         "chat_id": int(_CV_CHAT_ID.get() or 0),
         "user_id": int(_CV_USER_ID.get() or 0),

@@ -1645,6 +1645,16 @@ class MemoryEngine:
             self._schedule_vec_index(chat_id=chat_id, item_id=item_id, family="experience",
                                      kind=proposal["kind"], statement=proposal["statement"], authored_at=now)
 
+    async def update_inferred_item(self, *, item_id: int, expected_chat_id: int, statement: str,
+                                   source_msg_id: int, associative_cues=None):
+        """Only the compressor can create a low-authority revision of a situation."""
+        return await self.change_item(
+            item_id=item_id, op="supersede", expected_chat_id=expected_chat_id,
+            statement=statement, source_msg_id=source_msg_id, associative_cues=associative_cues,
+            authority_tier=int(AuthorityTier.PEER_ASSERTION),
+            reason="compress_situation_update", _inferred=True,
+        )
+
     async def change_item(
         self,
         *,
@@ -1659,6 +1669,7 @@ class MemoryEngine:
         reason: str = "",
         expected_chat_id: Optional[int] = None,
         merge_ids: Optional[Sequence[int]] = None,
+        _inferred: bool = False,
     ) -> dict[str, Any]:
         """Exact-version mutation (`pin`, `unpin`, `supersede`, `archive`, `resolve_loop`, `merge`)
         with 409 Conflict & scope/authority guards."""
@@ -1702,6 +1713,13 @@ class MemoryEngine:
                 raise PermissionError(f"Cross-chat mutation blocked: item #{item_id} belongs to chat {cid}")
             sub_uid = int(row["subject_user_id"] or 0)
             eff_tier = int(authority_tier)
+            if _inferred:
+                if (op_l != "supersede" or row["family"] != "situation"
+                        or row["status"] not in ("active", "cooling") or row["pinned"]
+                        or row["superseded_by_id"] or eff_tier > int(AuthorityTier.PEER_ASSERTION)):
+                    raise PermissionError("ineligible automatic revision")
+            if op_l == "archive" and row["pinned"] and eff_tier < int(AuthorityTier.ADMIN_POLICY):
+                raise PermissionError("pinned memory")
             if eff_tier < int(AuthorityTier.ADMIN_POLICY):
                 # Self-authority (T2/T3) applies ONLY to items whose subject is the actor themselves!
                 # Chat-level items (sub_uid == 0: culture/situation/experience/open_loop) downgrade to PEER_ASSERTION.
@@ -1799,8 +1817,10 @@ class MemoryEngine:
                     (
                         row["series_id"], cid, row_origin, row["visibility_scope"], row_share, row["family"], row["kind"],
                         int(row["subject_user_id"]), row["slot_key"], statement.strip()[:1200], cues_str,
-                        "admin_policy" if eff_tier >= 4 else ("self_confirmed" if eff_tier >= 3 else "peer_report"),
-                        int(eff_tier), "active", 0.9, int(row["salience"]), int(row["pinned"]),
+                        "inferred" if _inferred else (
+                            "admin_policy" if eff_tier >= 4 else ("self_confirmed" if eff_tier >= 3 else "peer_report")
+                        ),
+                        int(eff_tier), "active", min(float(row["confidence"]), 0.9) if _inferred else 0.9, int(row["salience"]), int(row["pinned"]),
                         float(row["authored_at"]), now, now, now, now, float(row["last_verified_use_at"]),
                         int(row["verified_use_count"]), new_ver,
                     ),

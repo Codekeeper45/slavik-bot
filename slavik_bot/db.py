@@ -773,6 +773,9 @@ CREATE INDEX IF NOT EXISTS idx_group_calls_chat_ts ON chat_group_calls(chat_id, 
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
+    ("model_usage_log", "operation", "TEXT NOT NULL DEFAULT ''"),
+    ("model_usage_log", "error_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("model_usage_log", "http_status", "INTEGER"),
     ("chats", "user_daily_msg_limit", "INTEGER NOT NULL DEFAULT 10"),
     ("chats", "user_daily_art_limit", "INTEGER NOT NULL DEFAULT 2"),
     ("chats", "art_cooldown_sec", "INTEGER NOT NULL DEFAULT 30"),
@@ -5180,6 +5183,9 @@ class Database:
         *,
         subsystem: str,
         model: str,
+        operation: str = "",
+        error_kind: str = "",
+        http_status: Optional[int] = None,
         chat_id: int = 0,
         user_id: int = 0,
         turn_id: str = "",
@@ -5227,9 +5233,9 @@ class Database:
                 INSERT INTO model_usage_log(
                     ts, chat_id, user_id, turn_id, subsystem, model,
                     input_tokens, cached_tokens, output_tokens, reasoning_tokens,
-                    images_count, latency_ms, ok, error, cost_usd, cost_rub, bot_version
+                    images_count, latency_ms, ok, error, cost_usd, cost_rub, bot_version, operation, error_kind, http_status
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(), int(chat_id or 0), int(user_id or 0), str(turn_id or "")[:40],
@@ -5239,7 +5245,7 @@ class Database:
                     max(0, int(images_count or 0)), max(0, int(latency_ms or 0)),
                     1 if ok else 0, str(error or "")[:240],
                     round(float(cost_usd or 0.0), 6), round(float(cost_rub or 0.0), 4),
-                    str(bot_version or "")[:24],
+                    str(bot_version or "")[:24], operation[:64], error_kind[:64], http_status,
                 ),
             )
             await self.conn.commit()

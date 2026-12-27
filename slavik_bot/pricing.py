@@ -203,6 +203,16 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
     sk = (session_key or "").strip().lower()
     if not sk:
         return default
+    if sk.startswith(("analysis:", "analysis_map:")):
+        return "analysis_map"
+    if sk.startswith("analysis_reduce:"):
+        return "analysis_reduce"
+    if sk.startswith(("bg_task_", "background_task", "finalize_background")):
+        return "background_task"
+    if sk.startswith("chat_digest"):
+        return "chat_digest"
+    if sk.startswith("emotion_v35"):
+        return "emotion_v35"
     if sk.startswith("chat_"):
         return "main_llm"
     if "vision" in sk:

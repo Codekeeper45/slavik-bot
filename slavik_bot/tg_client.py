@@ -1464,6 +1464,9 @@ class SlavikUserbot:
         try:
             await self.db.log_model_usage(
                 subsystem=str(rec.get("subsystem") or "main_llm"),
+                operation=rec.get("operation") or "",
+                error_kind=rec.get("error_kind") or "",
+                http_status=rec.get("http_status"),
                 model=str(rec.get("model") or ""),
                 chat_id=int(rec.get("chat_id") or 0),
                 user_id=int(rec.get("user_id") or 0),
@@ -7238,6 +7241,11 @@ class SlavikUserbot:
         recall_ms_int = int(round(float(recall_summary.get("elapsed_ms") or 0.0)))
         turn_phases = {
             "delivery_status": delivery_status,
+            **tctx.ledger.delivery_facts(
+                trace_steps, text=bool(sent_receipts), reaction=sent_inline_reaction,
+                media=tctx.sent_media_in_turn, voice=tctx.sent_voice_in_turn,
+                clicked=tctx.clicked_bot_button_in_turn,
+            ),
             "pre_turn_db_ms": max(0, pre_turn_db_only_ms),
             "pre_steps_ms": pre_steps_ms,
             "gather_branch_ms": gather_branch_ms,
@@ -7666,7 +7674,19 @@ class SlavikUserbot:
                 if _m_spam and _m_spam.group(1).lower() not in _trig_s.lower():
                     t = t[: _m_spam.start()].rstrip()
                 if "```" not in t and not t.rstrip().endswith(("`", "/", ")", "]")):
+                    import unicodedata
                     from .typos import is_bpe_latin_eos_glitch
+                    tail = t.rsplit(None, 1)
+                    if len(tail) == 2:
+                        prefix, word = tail
+                        if (len(word) >= 3 and word.isalpha()
+                                and not prefix.rstrip().endswith((":", "—", "–", "-", "=", "«", "\"", "'", "(", "→"))
+                                and word.casefold() not in _trig_s.casefold()
+                                and all(not unicodedata.name(ch, "").startswith(("CYRILLIC", "LATIN"))
+                                        for ch in word)
+                                and all(not ch.isalpha() or unicodedata.name(ch, "").startswith(("CYRILLIC", "LATIN"))
+                                        for ch in prefix)):
+                            t = prefix.rstrip()
                     _m_lat_tail = re.search(r"(?<=[А-Яа-яЁё0-9,.!?»\"])[\s]+([a-z]{4,12})$", t)
                     if _m_lat_tail:
                         _ltok = _m_lat_tail.group(1)
@@ -7685,7 +7705,7 @@ class SlavikUserbot:
                     data={"stripped_tail": _t_before_eos[len(t):][:60], "before_len": len(_t_before_eos), "after_len": len(t)},
                 )
         # 5. Empty markdown/code-fence artifacts (e.g. "``", "```", invisible zero-width chars after send_voice)
-        if not re.sub(r"[`\s\u200b-\u200f\ufeff]+", "", t):
+        if re.sub(r"[`\s\u200b-\u200f\ufeff]+", "", t) in ("", "[]", "()"):
             return ""
         return t
 

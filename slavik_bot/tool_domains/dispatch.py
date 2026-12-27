@@ -701,16 +701,9 @@ class ToolDispatchMixin:
                 )
                 record_call_effect("status", "queued")
                 record_call_effect("art_job", job.job_id)
-                if c.progress_sent_in_turn and not unresolved_names:
-                    return (
-                        f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{prm_echo}.{batch_note} "
-                        "Промежуточный статус в чат УЖЕ отправлен — НЕ дублируй однотипное «ща рисую / минуту» (верни пустой ответ, арт придёт сам!)."
-                    )
                 return (
                     f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{miss_note}{prm_echo}.{batch_note} "
-                    "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу "
-                    "(загрузка аватаров ещё не подтверждена). О рефах и результате верно только написанное здесь и в art_delivered — "
-                    "свои прошлые сообщения о прошлых генерациях не повторяй."
+                    f"job_id={job.job_id} status=queued progress_sent={c.progress_sent_in_turn}"
                 )
 
             if name == "generate_sticker_set":
@@ -1256,7 +1249,7 @@ class ToolDispatchMixin:
                 if not any(rc.get("msg_id") for rc in norm_p):
                     set_call_ok(False)
                     record_call_effect("status", "uncertain")
-                    return "Нет квитанции промежуточной реплики. Проверь чат перед повтором."
+                    return "Нет квитанции промежуточной реплики."
                 for rc in norm_p:
                     if rc.get("msg_id"):
                         await self._record_bot_media(
@@ -1273,7 +1266,9 @@ class ToolDispatchMixin:
                     "chat_update", chat_id=c.chat_id, user_id=c.sender_id, msg_id=c.msg_id,
                     turn_id=c.turn_id, ok=True, data={"preview": p_txt[:120], "count": len(c.progress_texts_in_turn)},
                 )
-                return f"Промежуточная реплика #{len(c.progress_texts_in_turn)}/{max_prog} отправлена в чат. Продолжай задачу и обязательно дай итоговый результат!"
+                return json.dumps({"kind": "progress", "status": "delivered",
+                                   "sent_msg_ids": [r["msg_id"] for r in norm_p if r.get("msg_id")],
+                                   "count": len(c.progress_texts_in_turn), "limit": max_prog})
 
             if name == "delete_my_message" and "new_text" in args:
                 from ._shared import edit_own_message

@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Optional
 
 from ._shared import msg_mime_and_size
+from ..harness import record_call_effect, set_call_ok
+from ..image_utils import resolve_vision_model
 
 
 class VideoInspectMixin:
@@ -35,6 +37,7 @@ class VideoInspectMixin:
         if int(media_id or 0) > 0 and self.ctx.db is not None:
             item = await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
             if not item or not item.get("file_path") or not Path(str(item["file_path"])).is_file():
+                set_call_ok(False)
                 return f"В медиа-сейфе этого чата не найден видеофайл media_id={int(media_id)}."
             fp = Path(str(item["file_path"]))
             raw_video = await asyncio.to_thread(fp.read_bytes)
@@ -55,10 +58,12 @@ class VideoInspectMixin:
             mid_inspected = mid
             msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
             if not msg or not msg.media:
+                set_call_ok(False)
                 return f"В сообщении #{mid} нет видео/медиа."
             dm, dsize = msg_mime_and_size(msg)
             if dsize and dsize > 55_000_000:
-                return f"Видео в сообщении #{mid} слишком тяжёлое ({dsize / 1_048_576:.1f} МБ > 55 МБ) — скачай нужный отрезок через download_media в python_repl."
+                set_call_ok(False)
+                return f"Видео в сообщении #{mid} слишком тяжёлое ({dsize / 1_048_576:.1f} МБ > 55 МБ)."
             raw_video = await self._download_msg_media(msg, max_bytes=55_000_000)
             mime = dm or "video/mp4"
             source_label = f"сообщение #{mid}"
@@ -113,6 +118,7 @@ class VideoInspectMixin:
                 audio_only=False,
             )
             if not dl.get("ok") or not dl.get("path"):
+                set_call_ok(False)
                 return f"Не удалось загрузить видео по ссылке: {dl.get('error') or 'ошибка источника'}."
             fp = Path(dl["path"])
             raw_video = await asyncio.to_thread(fp.read_bytes)
@@ -121,19 +127,18 @@ class VideoInspectMixin:
             source_label = f"{dl.get('platform', 'web')} ({dl.get('title') or url_s[:60]})"
             s0, e0 = 0.0, 0.0
         else:
-            return "Укажи один из источников для inspect_video: message_id, url, file_path (из /workspace) или media_id."
+            set_call_ok(False)
+            return "Источник не задан (message_id, url, file_path, media_id)."
 
         if not raw_video or len(raw_video) < 256:
+            set_call_ok(False)
             return f"Не удалось прочитать байты видео ({source_label})."
 
         vid_mdl = (
             await self.ctx.db.get_setting("video_model", getattr(self.ctx.settings, "default_video_model", "opencode-go/muse-ember-1.1"))
             if self.ctx.db else getattr(self.ctx.settings, "default_video_model", "opencode-go/muse-ember-1.1")
         )
-        vis_mdl = self.ctx.chat.get("vision_model_override") or (
-            await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)
-            if self.ctx.db else self.ctx.settings.default_aux_model
-        )
+        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         aud_mdl = self.ctx.chat.get("audio_model_override") or self.ctx.settings.default_audio_model
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         in_director = bool(getattr(self.ctx, "_in_video_director", False))
@@ -161,12 +166,16 @@ class VideoInspectMixin:
             allow_nsfw=allow_nsfw,
             video_timeout_sec=(42.0 if in_director else 55.0),
         )
+        record_call_effect("video", {key: res.get(key) for key in (
+            "native_video", "frames_decoded", "visual_status", "audio_status", "model", "error_kind"
+        )})
         if not res.get("ok") or not str(res.get("text") or "").strip():
-            return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('fallback_reason') or 'ошибка модели'}."
+            set_call_ok(False)
+            return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('error_kind') or res.get('fallback_reason') or 'ошибка модели'}."
         meta = res.get("meta") or {}
         hdr = (
             f"[ВИДЕО: {source_label} | {meta.get('duration', '?')}с, {meta.get('width', '?')}x{meta.get('height', '?')}, "
-            f"звук={'да' if meta.get('has_audio') else 'нет'} | модель={res.get('engine')}]"
+            f"звук={'да' if meta.get('has_audio') else 'нет'} | модель={res.get('model') or res.get('engine')}, визуал={res.get('visual_status')}, аудио={res.get('audio_status')}]"
         )
         out_txt = f"{hdr}\n{res.get('text') or ''}".strip()
         if mid_inspected > 0 and self.ctx.db is not None and res.get("text"):

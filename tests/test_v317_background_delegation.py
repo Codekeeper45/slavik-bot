@@ -393,8 +393,10 @@ async def test_analysis_jobs_peer_status_and_parallel_speedup(tmp_path):
         # Warmup map tick: 1 page of 80
         assert await jobs.tick(bot)
         assert (await jobs.stats(db, jid))["processed"] == 80
-        # Full parallel map tick: 6 pages x 80 = 480 in ONE tick (total 560/560)!
-        assert await jobs.tick(bot)
+        # Three bounded waves of two 80-row pages.
+        for expected in (240, 400, 560):
+            assert await jobs.tick(bot)
+            assert (await jobs.stats(db, jid))["processed"] == expected
         assert (await jobs.stats(db, jid))["processed"] == 560
         # Transition map -> reduce, then final reduce
         assert await jobs.tick(bot)

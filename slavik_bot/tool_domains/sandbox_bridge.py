@@ -1099,10 +1099,7 @@ class SandboxBridgeMixin:
                     await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=1)
                 except Exception:
                     pass
-            ret_obj: dict[str, Any] = {"ok": True, "sent_msg_id": sent_id}
-            if cap:
-                ret_obj["note"] = "Файл с подписью УЖЕ отправлен в чат — НЕ дублируй подпись вторым текстовым сообщением!"
-            return ret_obj
+            return {"ok": True, "sent_msg_id": sent_id, "caption_sent": bool(cap)}
 
         if method == "list_artifacts":
             if c.memory_engine is None:
@@ -1321,13 +1318,13 @@ class SandboxBridgeMixin:
                     "sent_msg_ids": sent_ids,
                     "error": (
                         f"Частичная доставка: {len(sent_ids)} ч. сообщения УЖЕ отправлено (#{sent_ids}) — "
-                        f"НЕ повторяй отправленное! ({type(partial_err).__name__}: {str(partial_err)[:140]})"
+                        f"({type(partial_err).__name__}: {str(partial_err)[:140]})"
                     ),
                 }
             return {
                 "ok": bool(sent_ids),
                 "sent_msg_ids": sent_ids,
-                "note": "Сообщение УЖЕ отправлено в чат — НЕ дублируй этот текст в финальном ответе!",
+                "kind": "text",
             }
 
         if method == "pinterest_search":
