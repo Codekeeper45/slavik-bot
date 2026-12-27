@@ -330,6 +330,7 @@ class MemoryEngine:
         self._vec_sem_cache: dict[int, tuple[int, int, int, float, list[int], Any]] = {}
         self._null_cache: dict[tuple[str, str], tuple[int, float, int, list[float]]] = {}
         self._fed_peers_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+        self._alias_cache: dict[tuple[int, ...], tuple[float, list[tuple[str, int]]]] = {}
         self._eligible_refresh_inflight: set[tuple[int, tuple[int, ...]]] = set()
         self._eligible_cache: dict[
             tuple[int, tuple[int, ...]],
@@ -1329,6 +1330,7 @@ class MemoryEngine:
                             (cid, an, alias_raw[:64], uid, now),
                         )
                 await self.conn.commit()
+            self.invalidate_alias_cache(cid)
             emit_event(
                 "portrait_write",
                 chat_id=cid,
@@ -2524,6 +2526,31 @@ class MemoryEngine:
             log.info("System 1 startup warmup complete for %d active chat(s)", warmed)
         return warmed
 
+    def invalidate_alias_cache(self, chat_id: Optional[int] = None) -> None:
+        if chat_id is None:
+            self._alias_cache.clear()
+            return
+        cid = int(chat_id)
+        for k in [key for key in self._alias_cache if cid in key]:
+            self._alias_cache.pop(k, None)
+
+    async def _load_entity_aliases(self, scopes: Sequence[int]) -> list[tuple[str, int]]:
+        key = tuple(sorted({int(c) for c in scopes}))
+        now_m = time.monotonic()
+        cached = self._alias_cache.get(key)
+        if cached is not None and (now_m - cached[0]) < 120.0:
+            return cached[1]
+        ph_sc = ",".join("?" for _ in key)
+        cur_al = await self.ro_conn.execute(
+            f"SELECT alias_norm, user_id FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND (valid_to IS NULL OR valid_to > ?)",
+            (*key, time.time()),
+        )
+        rows = [(str(ar["alias_norm"] or ""), int(ar["user_id"])) for ar in await cur_al.fetchall()]
+        if len(self._alias_cache) >= 64:
+            self._alias_cache.clear()
+        self._alias_cache[key] = (now_m, rows)
+        return rows
+
     async def _load_eligible_bundle(
         self,
         chat_id: int,
@@ -2548,7 +2575,7 @@ class MemoryEngine:
         if not force_refresh and cached_el and cached_el[1] == self._fence_rev:
             if cached_el[0] == rev_sig:
                 return cached_el[2], cached_el[3], cached_el[4]
-            if self._prefer_bg_cold_dense and len(cached_el[2]) >= 400:
+            if self._prefer_bg_cold_dense:
                 self._schedule_bg_eligible_refresh(cid, peers_t)
                 return cached_el[2], cached_el[3], cached_el[4]
 
@@ -2844,23 +2871,18 @@ class MemoryEngine:
             if int(fuid or 0) > 0:
                 mentioned_uids.add(int(fuid))
         ph_sc = ",".join("?" for _ in allowed_scopes)
-        cur_al = await self.ro_conn.execute(
-            f"SELECT alias_norm, user_id FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND (valid_to IS NULL OR valid_to > ?)",
-            (*allowed_scopes, time.time()),
-        )
         q_toks = set(_TOKEN_RE.findall(q_low))
-        for ar in await cur_al.fetchall():
-            an = str(ar["alias_norm"] or "")
+        for an, a_uid in await self._load_entity_aliases(allowed_scopes):
             if len(an) < 2:
                 continue
             if " " in an:
                 if an in q_low and re.search(rf"(?<!\w){re.escape(an)}(?!\w)", q_low):
-                    mentioned_uids.add(int(ar["user_id"]))
+                    mentioned_uids.add(a_uid)
             elif len(an) >= 4:
                 if an in q_toks or any(tok.startswith(an) for tok in q_toks):
-                    mentioned_uids.add(int(ar["user_id"]))
+                    mentioned_uids.add(a_uid)
             elif an in q_toks:
-                mentioned_uids.add(int(ar["user_id"]))
+                mentioned_uids.add(a_uid)
 
         # --- Channel 1: Facts, Situations, Culture & Lessons (Multi-scope FTS5 + optional Local Dense + Eq. 1) ---
         search_q = clean_recall_query(query)
@@ -4332,10 +4354,12 @@ class MemoryEngine:
         return snap_res
 
     async def forget_user(self, *, chat_id: int, user_id: int, all_chats: bool = False) -> dict[str, Any]:
-        return await _maint.forget_user(
+        res = await _maint.forget_user(
             self, chat_id=chat_id, user_id=user_id, all_chats=all_chats,
             norm_alias_fn=_norm_alias, scope_token_fn=_scope_token,
         )
+        self.invalidate_alias_cache(None if all_chats else chat_id)
+        return res
 
     async def purge_legacy_and_reset_chatter_memory(self, *, wipe_memory_items: bool = False) -> dict[str, Any]:
         return await _maint.purge_legacy_and_reset_chatter_memory(self, wipe_memory_items=wipe_memory_items)

@@ -101,6 +101,7 @@ class CappedIO(io.TextIOBase):
 
 
 _CURRENT_EXEC_ID: str = ""
+_CURRENT_IS_OWNER: bool = False
 _RPC_LOCK = threading.Lock()
 
 
@@ -1632,7 +1633,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "cli_tools": [b for b in bins if shutil.which(b)],
             "cyrillic_fonts_count": len(fonts),
             "sample_cyrillic_fonts": [f["name"] for f in fonts[:24]],
-            "workspace_files": _workspace_listing()[:30],
+            "workspace_files": _workspace_listing(is_owner=_CURRENT_IS_OWNER)[:30],
             "limits": {"ram_mb": 1024, "cpus": 2, "network": "offline (use RPC web_*/fetch_file for web)", "max_rpc_per_exec": 50},
         }
 
@@ -2011,22 +2012,23 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
 
 
-def _workspace_listing() -> list[str]:
+def _workspace_listing(is_owner: bool = False) -> list[str]:
     out: list[str] = []
     try:
         out.extend(sorted(p.name for p in WORKSPACE.iterdir() if not p.name.startswith("."))[:35])
     except Exception:
         pass
-    chat_ws = Path("/chat_workspace")
-    try:
-        if chat_ws.is_dir():
-            for p in sorted(chat_ws.iterdir(), key=lambda x: x.name):
-                if not p.name.startswith("."):
-                    out.append(f"/chat_workspace/{p.name}")
-                    if len(out) >= 45:
-                        break
-    except Exception:
-        pass
+    if is_owner:
+        chat_ws = Path("/chat_workspace")
+        try:
+            if chat_ws.is_dir():
+                for p in sorted(chat_ws.iterdir(), key=lambda x: x.name):
+                    if not p.name.startswith("."):
+                        out.append(f"/chat_workspace/{p.name}")
+                        if len(out) >= 45:
+                            break
+        except Exception:
+            pass
     return out
 
 
@@ -2157,11 +2159,12 @@ def main() -> None:
         if req.get("type") != "exec":
             continue
 
-        global _CURRENT_EXEC_ID
+        global _CURRENT_EXEC_ID, _CURRENT_IS_OWNER
         exec_id = str(req.get("id", "0"))
         _CURRENT_EXEC_ID = exec_id
         code = str(req.get("code", ""))
         ctx = req.get("context") or {}
+        _CURRENT_IS_OWNER = bool(ctx.get("is_owner", False))
         shell.push(
             {
                 **protected_sdk,
@@ -2239,7 +2242,7 @@ def main() -> None:
                 "stdout": out_buf.getvalue(),
                 "stderr": err_buf.getvalue(),
                 "repr": result_repr,
-                "files": _workspace_listing(),
+                "files": _workspace_listing(is_owner=_CURRENT_IS_OWNER),
                 "vars": user_vars,
                 "resources": resources,
             }

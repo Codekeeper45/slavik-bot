@@ -336,6 +336,35 @@ async def run_browser_subagent(
             },
         ]
 
+        partial_candidates: list[dict[str, str]] = []
+        seen_cand_urls: set[str] = set()
+
+        def _capture_partial(raw_json_str: str) -> None:
+            try:
+                obj = json.loads(raw_json_str)
+            except Exception:
+                return
+            if not isinstance(obj, dict):
+                return
+            for cand_u in (obj.get("url"),):
+                u_s = str(cand_u or "").strip()
+                if u_s.startswith(("http://", "https://")) and u_s not in seen_cand_urls and len(partial_candidates) < 20:
+                    seen_cand_urls.add(u_s)
+                    partial_candidates.append({
+                        "url": u_s[:300],
+                        "title": str(obj.get("title") or "")[:140],
+                        "snippet": str(obj.get("text") or obj.get("snippet") or "")[:180],
+                    })
+            for lnk in (obj.get("links") or obj.get("results") or [])[:12]:
+                if isinstance(lnk, dict):
+                    lu = str(lnk.get("url") or lnk.get("href") or "").strip()
+                    if lu.startswith(("http://", "https://")) and lu not in seen_cand_urls and len(partial_candidates) < 20:
+                        seen_cand_urls.add(lu)
+                        partial_candidates.append({
+                            "url": lu[:300],
+                            "title": str(lnk.get("text") or lnk.get("title") or "")[:140],
+                        })
+
         for step in range(cap_steps):
             rem = deadline - time.monotonic()
             if rem <= 4.0:
@@ -390,6 +419,7 @@ async def run_browser_subagent(
                     out_s = json.dumps({"error": f"Доступен только инструмент browse (передан {fn})"}, ensure_ascii=False)
                 else:
                     out_s = await _call_browse(parsed)
+                    _capture_partial(out_s)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
 
         if want_screenshot and not screenshots and active_tab and (deadline - time.monotonic()) > 2.0:
@@ -400,7 +430,14 @@ async def run_browser_subagent(
                 pass
 
         if not summary:
-            summary = "Не удалось собрать связный итог за отведённое время."
+            if partial_candidates or visited_urls:
+                cand_lines = [
+                    f"- {c.get('title') or c['url']}: {c['url']}"
+                    for c in partial_candidates[:6]
+                ] or [f"- {u}" for u in visited_urls[:6]]
+                summary = "Таймаут браузер-агента; частичные найденные URL:\n" + "\n".join(cand_lines)
+            else:
+                summary = "Не удалось собрать связный итог за отведённое время."
             if status == "done":
                 status = "timeout"
     except asyncio.CancelledError:
@@ -434,6 +471,7 @@ async def run_browser_subagent(
         "status": status,
         "summary": summary[:3200],
         "urls": visited_urls[:10],
+        "partial_candidates": partial_candidates[:12],
         "artifacts": artifacts[:4],
         "screenshot": screenshots[-1] if screenshots else None,
         "steps_used": steps_used,

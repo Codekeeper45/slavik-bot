@@ -497,7 +497,7 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
         before_n = int(args.get("before") or 8)
         after_n = int(args.get("after") or 8)
         ctx_mode = str(args.get("mode") or "window").strip().lower()
-        if ctx_mode not in ("window", "thread"):
+        if ctx_mode not in ("window", "thread", "full"):
             ctx_mode = "window"
         mids_ctx: list[int] = []
         if isinstance(args.get("message_ids"), list):
@@ -581,6 +581,16 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
                     ctx_body += f"\n(Сохранено в рабочую тетрадь: F-{fid_c})"
         except Exception:
             pass
-        return wrap_untrusted("контекст чата", link_hdr + ctx_body)
+        from ..harness import set_call_raw_out
+        from ._shared import MAX_TOOL_OUTPUT_CHARS
+
+        full_payload = link_hdr + ctx_body
+        set_call_raw_out(full_payload)
+        wrapped_cap = max(4000, MAX_TOOL_OUTPUT_CHARS - 200)
+        if len(full_payload) <= wrapped_cap:
+            meta_line = f"total_chars={len(full_payload)} truncated=false\n"
+            return wrap_untrusted("контекст чата", meta_line + full_payload)
+        meta_line = f"total_chars={len(full_payload)} truncated=true next_offset={wrapped_cap}\n"
+        return wrap_untrusted("контекст чата", meta_line + full_payload[:wrapped_cap])
 
     return None

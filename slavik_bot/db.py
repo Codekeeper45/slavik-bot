@@ -776,6 +776,12 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("model_usage_log", "operation", "TEXT NOT NULL DEFAULT ''"),
     ("model_usage_log", "error_kind", "TEXT NOT NULL DEFAULT ''"),
     ("model_usage_log", "http_status", "INTEGER"),
+    ("saved_gifs", "source_chat_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("saved_gifs", "source_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("saved_gifs", "ref_checked_at", "REAL NOT NULL DEFAULT 0"),
+    ("saved_gifs", "ref_retry_after", "REAL NOT NULL DEFAULT 0"),
+    ("saved_gifs", "ref_fail_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("saved_gifs", "ref_error_kind", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "user_daily_msg_limit", "INTEGER NOT NULL DEFAULT 10"),
     ("chats", "user_daily_art_limit", "INTEGER NOT NULL DEFAULT 2"),
     ("chats", "art_cooldown_sec", "INTEGER NOT NULL DEFAULT 30"),
@@ -976,6 +982,10 @@ class Database:
         self._lore_cache_ver = 0
         self._lore_load_lock = asyncio.Lock()
         self._lore_cache: Optional[list[dict[str, Any]]] = None
+        self._sticker_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
+
+    def _invalidate_sticker_cache(self) -> None:
+        self._sticker_cache.clear()
 
     @property
     def ro_conn(self) -> aiosqlite.Connection:
@@ -2349,6 +2359,7 @@ class Database:
                 ),
             )
             await self.conn.commit()
+        self._invalidate_sticker_cache()
 
     async def list_stickers(
         self,
@@ -2357,6 +2368,11 @@ class Database:
         chat_id: Optional[int] = None,
         account_only: bool = False,
     ) -> list[dict[str, Any]]:
+        ckey = (bool(approved_only), int(chat_id) if chat_id is not None else None, bool(account_only))
+        cached = self._sticker_cache.get(ckey)
+        now_m = time.monotonic()
+        if cached is not None and (now_m - cached[0]) < 60.0:
+            return [dict(r) for r in cached[1]]
         clauses: list[str] = []
         params: list[Any] = []
         if approved_only:
@@ -2369,7 +2385,11 @@ class Database:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"SELECT * FROM stickers{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC"
         cur = await self.ro_conn.execute(sql, params)
-        return [dict(r) for r in await cur.fetchall()]
+        rows_out = [dict(r) for r in await cur.fetchall()]
+        if len(self._sticker_cache) >= 64:
+            self._sticker_cache.clear()
+        self._sticker_cache[ckey] = (now_m, [dict(r) for r in rows_out])
+        return rows_out
 
     async def get_sticker(self, doc_id: int) -> Optional[dict[str, Any]]:
         cur = await self.ro_conn.execute("SELECT * FROM stickers WHERE doc_id = ?", (doc_id,))
@@ -2409,6 +2429,7 @@ class Database:
                 ),
             )
             await self.conn.commit()
+        self._invalidate_sticker_cache()
 
     async def record_discovered_sticker_pack(
         self,
@@ -2597,11 +2618,13 @@ class Database:
         async with self._write_lock:
             await self.conn.execute("UPDATE stickers SET use_count = use_count + 1 WHERE doc_id = ?", (doc_id,))
             await self.conn.commit()
+        self._invalidate_sticker_cache()
 
     async def bump_sticker_like(self, doc_id: int, delta: int = 1) -> None:
         async with self._write_lock:
             await self.conn.execute("UPDATE stickers SET likes_count = MAX(0, likes_count + ?) WHERE doc_id = ?", (int(delta), int(doc_id)))
             await self.conn.commit()
+        self._invalidate_sticker_cache()
 
     async def update_sticker_meta(
         self,
@@ -2631,6 +2654,7 @@ class Database:
                     (description, mood_tags, approved, doc_id),
                 )
             await self.conn.commit()
+        self._invalidate_sticker_cache()
 
     async def upsert_saved_gif(
         self,
@@ -2646,17 +2670,21 @@ class Database:
         mime_type: str = "video/mp4",
         approved: int = 1,
         vision_done: int = 0,
+        source_chat_id: int = 0,
+        source_msg_id: int = 0,
     ) -> None:
         scope_expr = "CASE WHEN saved_gifs.chat_scope = 0 OR excluded.chat_scope = 0 THEN 0 ELSE saved_gifs.chat_scope END"
+        fref_str = str(file_reference_b64 or "")
+        now = time.time()
         async with self._write_lock:
             await self.conn.execute(
                 f"""
                 INSERT INTO saved_gifs
-                (doc_id, access_hash, file_reference_b64, chat_scope, source, query_hint, description, mood_tags, mime_type, approved, vision_done, created_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (doc_id, access_hash, file_reference_b64, chat_scope, source, query_hint, description, mood_tags, mime_type, approved, vision_done, created_at, source_chat_id, source_msg_id, ref_checked_at, ref_retry_after, ref_fail_count, ref_error_kind)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '')
                 ON CONFLICT(doc_id) DO UPDATE SET
                     access_hash=excluded.access_hash,
-                    file_reference_b64=excluded.file_reference_b64,
+                    file_reference_b64=CASE WHEN excluded.file_reference_b64 != '' THEN excluded.file_reference_b64 ELSE saved_gifs.file_reference_b64 END,
                     chat_scope={scope_expr},
                     source=CASE WHEN saved_gifs.source = 'account' THEN 'account' ELSE excluded.source END,
                     query_hint=CASE WHEN excluded.query_hint != '' THEN excluded.query_hint ELSE saved_gifs.query_hint END,
@@ -2664,13 +2692,20 @@ class Database:
                     mood_tags=CASE WHEN excluded.mood_tags != '' THEN excluded.mood_tags ELSE saved_gifs.mood_tags END,
                     mime_type=excluded.mime_type,
                     approved=CASE WHEN saved_gifs.approved = 0 THEN 0 ELSE excluded.approved END,
-                    vision_done=CASE WHEN excluded.vision_done = 1 THEN 1 ELSE saved_gifs.vision_done END
+                    vision_done=CASE WHEN excluded.vision_done = 1 THEN 1 ELSE saved_gifs.vision_done END,
+                    source_chat_id=CASE WHEN excluded.source_chat_id != 0 THEN excluded.source_chat_id ELSE saved_gifs.source_chat_id END,
+                    source_msg_id=CASE WHEN excluded.source_msg_id != 0 THEN excluded.source_msg_id ELSE saved_gifs.source_msg_id END,
+                    ref_checked_at=CASE WHEN excluded.file_reference_b64 != '' THEN excluded.ref_checked_at ELSE saved_gifs.ref_checked_at END,
+                    ref_retry_after=CASE WHEN excluded.file_reference_b64 != '' THEN 0 ELSE saved_gifs.ref_retry_after END,
+                    ref_fail_count=CASE WHEN excluded.file_reference_b64 != '' THEN 0 ELSE saved_gifs.ref_fail_count END,
+                    ref_error_kind=CASE WHEN excluded.file_reference_b64 != '' THEN '' ELSE saved_gifs.ref_error_kind END
                 """,
                 (
-                    int(doc_id), int(access_hash), str(file_reference_b64 or ""), int(chat_scope or 0),
+                    int(doc_id), int(access_hash), fref_str, int(chat_scope or 0),
                     str(source or "account")[:24], str(query_hint or "")[:160],
                     str(description or "")[:280], str(mood_tags or "")[:220],
-                    str(mime_type or "video/mp4")[:64], int(approved), int(1 if vision_done else 0), time.time(),
+                    str(mime_type or "video/mp4")[:64], int(approved), int(1 if vision_done else 0), now,
+                    int(source_chat_id or 0), int(source_msg_id or 0), now if fref_str else 0.0,
                 ),
             )
             await self.conn.commit()
@@ -2681,11 +2716,15 @@ class Database:
         approved_only: bool = True,
         chat_id: Optional[int] = None,
         include_public_groups: bool = False,
+        exclude_cooled: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if approved_only:
             clauses.append("approved = 1")
+        if exclude_cooled:
+            clauses.append("(ref_retry_after IS NULL OR ref_retry_after <= ?)")
+            params.append(time.time())
         if chat_id is not None:
             if include_public_groups:
                 # Include account-global (0), current chat, and public group GIFs (<0); NEVER leak private DMs (>0)!
@@ -2707,12 +2746,37 @@ class Database:
         return dict(row) if row else None
 
     async def update_saved_gif_ref(self, doc_id: int, access_hash: int, file_reference_b64: str) -> None:
+        now = time.time()
         async with self._write_lock:
             await self.conn.execute(
-                "UPDATE saved_gifs SET access_hash = ?, file_reference_b64 = ? WHERE doc_id = ?",
-                (int(access_hash), str(file_reference_b64 or ""), int(doc_id)),
+                """UPDATE saved_gifs
+                   SET access_hash = ?, file_reference_b64 = ?,
+                       ref_checked_at = ?, ref_retry_after = 0, ref_fail_count = 0, ref_error_kind = ''
+                   WHERE doc_id = ?""",
+                (int(access_hash), str(file_reference_b64 or ""), now, int(doc_id)),
             )
             await self.conn.commit()
+
+    async def mark_saved_gif_ref_failure(self, doc_id: int, error_kind: str = "file_reference_expired") -> dict[str, Any]:
+        """Cool down a saved GIF whose Telegram file_reference could not be refreshed (30m -> 2h -> 6h).
+        Never modifies `approved`."""
+        now = time.time()
+        backoffs = (1800.0, 7200.0, 21600.0)
+        async with self._write_lock:
+            cur = await self.conn.execute("SELECT ref_fail_count FROM saved_gifs WHERE doc_id = ?", (int(doc_id),))
+            row = await cur.fetchone()
+            prev = int(row["ref_fail_count"] or 0) if row else 0
+            fails = prev + 1
+            delay = backoffs[min(fails - 1, len(backoffs) - 1)]
+            retry_after = now + delay
+            await self.conn.execute(
+                """UPDATE saved_gifs
+                   SET ref_checked_at = ?, ref_retry_after = ?, ref_fail_count = ?, ref_error_kind = ?
+                   WHERE doc_id = ?""",
+                (now, retry_after, fails, str(error_kind or "file_reference_expired")[:64], int(doc_id)),
+            )
+            await self.conn.commit()
+        return {"doc_id": int(doc_id), "ref_fail_count": fails, "ref_retry_after": retry_after, "cooldown_sec": int(delay)}
 
     async def update_saved_gif_meta(
         self,
@@ -2762,6 +2826,7 @@ class Database:
             approved_only=True,
             chat_id=chat_id,
             include_public_groups=include_public_groups,
+            exclude_cooled=True,
         )
         if not all_rows:
             return []

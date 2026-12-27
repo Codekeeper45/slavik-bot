@@ -178,10 +178,47 @@ def exec_read_skill(
 _MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 _TEXT_EXTS = {
     ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonl",
-    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".sh", ".bash", ".sql",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".sh", ".bash", ".bat", ".cmd", ".sql",
     ".html", ".htm", ".css", ".xml", ".log", ".env", ".c", ".cpp", ".h",
     ".rs", ".go", ".java", ".kt", ".swift", ".rb", ".php",
 }
+
+
+def _decode_text_bytes(raw: bytes, *, prefer_oem: bool = False) -> tuple[str, str]:
+    """Decode text attachments safely across UTF-8 BOM, UTF-16 BOM, UTF-8, CP1251, CP866, Latin-1."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except Exception:
+            pass
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except Exception:
+            pass
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    # Heuristic for non-UTF-8 Cyrillic Windows files: compare cp866 vs cp1251 Cyrillic/ASCII score.
+    if prefer_oem:
+        cands = ("cp866", "cp1251", "latin-1")
+    else:
+        cands = ("cp1251", "cp866", "latin-1")
+    best_txt, best_enc, best_score = "", "latin-1", -1
+    for enc in cands[:2]:
+        try:
+            txt = raw.decode(enc)
+        except Exception:
+            continue
+        cyr = sum(1 for ch in txt if "А" <= ch <= "я" or ch in "Ёё")
+        box_junk = sum(1 for ch in txt if "\u2500" <= ch <= "\u259f")
+        score = cyr * 2 - box_junk * 3
+        if score > best_score:
+            best_txt, best_enc, best_score = txt, enc, score
+    if best_txt:
+        return best_txt, best_enc
+    return raw.decode("latin-1", errors="replace"), "latin-1"
 
 
 def _extract_docx_text(raw: bytes, max_chars: int = 6000) -> str:
@@ -288,7 +325,7 @@ def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", 
             f"Содержимое (первые записи): {', '.join(entries)}"
         )
 
-    if ext in (".exe", ".msi", ".bat", ".dmg", ".deb", ".appimage"):
+    if ext in (".exe", ".msi", ".dmg", ".deb", ".appimage"):
         return f"{header}\n⚠️ Исполняемый/установочный бинарный файл ({ext}). Не запускается; проверяй источник."
 
     if ext == ".pdf" or "pdf" in (mime_type or "").lower():
@@ -348,19 +385,12 @@ def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", 
             return f"{header}\nОшибка разбора TAR: {e}"
 
     if ext in _TEXT_EXTS or (mime_type or "").startswith("text/") or "json" in (mime_type or "").lower():
-        decoded = ""
-        used_enc = "utf-8"
-        for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
-            try:
-                decoded = raw.decode(enc)
-                used_enc = enc
-                break
-            except Exception:
-                continue
+        decoded, used_enc = _decode_text_bytes(raw, prefer_oem=(ext in (".bat", ".cmd")))
         total_lines = decoded.count("\n") + 1
         body = decoded[:max_chars]
         trunc = f"\n...[обрезано, всего {len(decoded):,} симв. / {total_lines} строк]" if len(decoded) > max_chars else ""
-        return f"{header} | текст ({used_enc}, {total_lines} строк)\n{body}{trunc}"
+        script_note = " | script_type=windows_batch, executed=false" if ext in (".bat", ".cmd") else ""
+        return f"{header} | текст ({used_enc}, {total_lines} строк){script_note}\n{body}{trunc}"
 
     # Fallback: check if mostly printable UTF-8 text
     sample = raw[:2048]

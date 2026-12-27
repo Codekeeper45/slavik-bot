@@ -6,6 +6,7 @@ from ..chat_scan import ScanReport
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Any, Optional
 
@@ -193,7 +194,12 @@ async def run_chat_digest(
         chunk_models = [aux_mdl]
         if str(aux_mdl or "").strip().lower() != "gpt-6-luna":
             chunk_models.append("gpt-6-luna")
+        chunk_deadline = time.monotonic() + 32.0
         for _cm_idx, _cm in enumerate(chunk_models):
+            rem_chunk = chunk_deadline - time.monotonic()
+            if rem_chunk <= 2.0:
+                break
+            req_to = min(28.0 if _cm_idx == 0 else rem_chunk, max(2.0, rem_chunk - 0.5))
             try:
                 res = await asyncio.wait_for(
                     executor.ctx.llm.chat_complete(
@@ -202,10 +208,10 @@ async def run_chat_digest(
                         temperature=0.15,
                         reasoning_effort="none",
                         max_tokens=2400,
-                        timeout=28.0,
+                        timeout=req_to,
                         session_key="chat_digest",
                     ),
-                    timeout=32.0,
+                    timeout=max(2.5, rem_chunk),
                 )
                 body = (res.get("content") or "").strip()
                 if body:
@@ -239,8 +245,28 @@ async def run_chat_digest(
         processed_rows = [r for r in fetched_unique_rows if r["msg_id"] in processed_ids]
         uncovered_rows = [r for r in fetched_unique_rows if r["msg_id"] not in processed_ids]
         processed_n = len(processed_ids)
+    covered_ranges = [
+        f"#{group[0]['msg_id']}..#{group[-1]['msg_id']}"
+        for idx, (group, _) in enumerate(use_entries)
+        if group and idx not in failed_chunks
+    ]
+    failed_ranges = [
+        f"#{group[0]['msg_id']}..#{group[-1]['msg_id']}"
+        for idx, (group, _) in enumerate(use_entries)
+        if group and idx in failed_chunks
+    ]
+    from ..harness import record_call_effect
+    record_call_effect(
+        "digest_coverage",
+        {
+            "partial": bool(uncovered_rows),
+            "covered_ranges": covered_ranges,
+            "failed_ranges": failed_ranges,
+            "processed_messages": processed_n,
+            "fetched_messages": fetched_n,
+        },
+    )
     if uncovered_rows:
-        from ..harness import record_call_effect
         record_call_effect("status", "partial")
         proc_first = processed_rows[0] if processed_rows else rows[0]
         proc_last = processed_rows[-1] if processed_rows else rows[-1]

@@ -447,6 +447,17 @@ class ToolDispatchMixin:
                     error=(res.get("stderr") or "")[:200] if not res.get("ok") else "",
                 )
                 set_call_ok(bool(res.get("ok", True)))
+                _rsrc = res.get("resources") if isinstance(res.get("resources"), dict) else {}
+                if _rsrc:
+                    record_call_effect(
+                        "sandbox_timing",
+                        {
+                            "boot_ms": int(_rsrc.get("boot_ms") or 0),
+                            "acquire_ms": int(_rsrc.get("acquire_ms") or 0),
+                            "execution_ms": int(_rsrc.get("execution_ms") or 0),
+                            "warm_reused": bool(_rsrc.get("warm_reused", int(_rsrc.get("boot_ms") or 0) == 0)),
+                        },
+                    )
                 raw_parts = []
                 if res.get("stdout"):
                     raw_parts.append(f"STDOUT:\n{res['stdout'][:220000]}")

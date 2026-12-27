@@ -1855,6 +1855,8 @@ class SlavikUserbot:
                         mime_type=str(getattr(msg_doc, "mime_type", None) or "video/mp4"),
                         approved=1,
                         vision_done=1,
+                        source_chat_id=int(chat_id),
+                        source_msg_id=int(msg.id),
                     )
                     try:
                         await self.db.update_message_media_desc(chat_id, int(msg.id), gdesc[:500])
@@ -3626,6 +3628,7 @@ class SlavikUserbot:
             return
         if not self.me:
             return
+        _ev_received_mono = time.monotonic()
         chat_id = event.chat_id
         msg_dedup_key = (int(chat_id or 0), int(getattr(event, "id", 0) or 0))
         if msg_dedup_key[0] and msg_dedup_key[1]:
@@ -3981,6 +3984,7 @@ class SlavikUserbot:
             triggered = await self._is_triggered(event, text, chat, is_dm)
             if not is_ignored_sender:
                 flight.record("triggered" if triggered else "no_trigger")
+        _trig_completed_mono = time.monotonic()
         trigger_kind = self._trigger_kinds.pop((chat_id, int(event.id)), "direct") if triggered else ""
         tmeta = self._pop_trigger_meta(chat_id, int(event.id))
         trigger_reason = str(tmeta.get("reason") or "")
@@ -4166,6 +4170,7 @@ class SlavikUserbot:
                 else sender_id
             )
             async with self._chat_lock(chat_id):
+                _lock_acquired_mono = time.monotonic()
                 # Re-read chat config after waiting for lock so /слвыкл or settings edits apply immediately!
                 fresh_chat = await self.db.get_chat(chat_id)
                 if fresh_chat:
@@ -4349,6 +4354,9 @@ class SlavikUserbot:
                     repeat_note=repeat_note,
                     message_charge=q if quota_uid == sender_id else None,
                     forwarded=bool(getattr(event.message, "fwd_from", None)),
+                    event_received_mono=_ev_received_mono,
+                    trigger_completed_mono=_trig_completed_mono,
+                    chat_lock_acquired_mono=_lock_acquired_mono,
                 )
         finally:
             cur_inf = self._user_inflight.get(ukey)
@@ -4439,6 +4447,47 @@ class SlavikUserbot:
             except Exception:
                 pass
 
+    async def _build_self_capabilities_fact(
+        self,
+        *,
+        chat: dict[str, Any],
+        sender_id: int,
+        is_dm: bool,
+        is_owner: bool,
+        sandbox_allowed: bool,
+    ) -> str:
+        """Objective live capability & DM-policy facts for the current sender/chat (never hardcoded lore)."""
+        bits: list[str] = []
+        if is_owner:
+            bits.append("ЛС с Embro: открыты")
+        elif is_dm:
+            bits.append("ЛС с этим собеседником: открыты")
+        elif sender_id > 0 and self.db is not None and hasattr(self.db, "get_chat"):
+            try:
+                dm_row = await self.db.get_chat(int(sender_id))
+                dm_on = bool(dm_row and dm_row.get("enabled"))
+                if not dm_on and self.games is not None:
+                    from .clocktower.tg_bridge import is_active_game_dm_player
+                    dm_on = bool(await is_active_game_dm_player(self.games, sender_id))
+                bits.append(
+                    "ЛС с этим собеседником: открыты"
+                    if dm_on
+                    else "ЛС с этим собеседником: выключены по умолчанию (отвечаю в ЛС только тем, кому включил Embro, или игрокам активной партии)"
+                )
+            except Exception:
+                pass
+        if sandbox_allowed:
+            bits.append("песочница python_repl (/workspace): доступна" + (" (+ /chat_workspace ro)" if is_owner else ""))
+        else:
+            bits.append("песочница python_repl: недоступна для этого отправителя")
+        if bool(chat.get("allow_art", 1)):
+            bits.append("арты: вкл")
+        if bool(chat.get("allow_voice", 1)):
+            bits.append("голос: вкл")
+        if bool(chat.get("allow_stickers", 1)):
+            bits.append("стикеры/GIF: вкл")
+        return "; ".join(bits)
+
     @_track_turn
     async def _generate_and_send_reply(
         self,
@@ -4461,6 +4510,9 @@ class SlavikUserbot:
         repeat_note: str = "",
         forwarded: bool = False,
         message_charge=None,
+        event_received_mono: float = 0.0,
+        trigger_completed_mono: float = 0.0,
+        chat_lock_acquired_mono: float = 0.0,
     ) -> None:
         from . import flight
         from .telemetry import current_scope
@@ -4621,38 +4673,46 @@ class SlavikUserbot:
             ])).strip()[:240] or recall_query[:220]
 
             async def _match_media() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-                fav_st_ids: set[int] = set()
-                try:
-                    from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
-                    if self.memory_engine is not None:
-                        fav_st_ids = await list_favorite_sticker_doc_ids(self.memory_engine, chat_id)
-                except Exception:
-                    fav_st_ids = set()
+                _m_deadline = time.monotonic() + 1.0
 
-                async def _find_media(use_vector: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-                    _allow_nsfw_m = bool(chat.get("allow_nsfw", 0))
-                    (st_hits, _), (gf_hits, _) = await asyncio.gather(
-                        search_stickers_hybrid(
-                            self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8,
-                            favorite_doc_ids=fav_st_ids, use_vector=use_vector,
-                        ),
-                        search_gifs_hybrid(
-                            self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3,
-                            use_vector=use_vector, allow_cross_chat_safe=True, allow_nsfw=_allow_nsfw_m,
+                async def _run_match() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                    fav_st_ids: set[int] = set()
+                    try:
+                        from .memory_engine.visual_memory import list_favorite_sticker_doc_ids
+                        if self.memory_engine is not None:
+                            fav_st_ids = await asyncio.wait_for(
+                                list_favorite_sticker_doc_ids(self.memory_engine, chat_id),
+                                timeout=max(0.15, min(0.35, _m_deadline - time.monotonic())),
+                            )
+                    except Exception:
+                        fav_st_ids = set()
+
+                    async def _find_media(use_vector: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                        _allow_nsfw_m = bool(chat.get("allow_nsfw", 0))
+                        (st_hits, _), (gf_hits, _) = await asyncio.gather(
+                            search_stickers_hybrid(
+                                self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=8,
+                                favorite_doc_ids=fav_st_ids, use_vector=use_vector,
+                            ),
+                            search_gifs_hybrid(
+                                self.db, self.vec_mem, query=st_q, chat_id=chat_id, limit=3,
+                                use_vector=use_vector, allow_cross_chat_safe=True, allow_nsfw=_allow_nsfw_m,
+                            )
+                            if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
                         )
-                        if hasattr(self.db, "search_saved_gifs") else asyncio.sleep(0, result=([], 0.0)),
-                    )
-                    return st_hits, gf_hits
+                        return st_hits, gf_hits
 
-                try:
-                    # Lexical/FTS5 first (0 embedding calls); trigger vector leg whenever stickers OR gifs are sparse!
                     found = await _find_media(False)
-                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 8:
+                    _rem_v = _m_deadline - time.monotonic()
+                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 8 and _rem_v > 0.15:
                         try:
-                            found = await asyncio.wait_for(_find_media(True), timeout=1.8)
+                            found = await asyncio.wait_for(_find_media(True), timeout=_rem_v)
                         except asyncio.TimeoutError:
                             pass
                     return found
+
+                try:
+                    return await asyncio.wait_for(_run_match(), timeout=1.0)
                 except Exception:
                     return [], []
 
@@ -5551,6 +5611,13 @@ class SlavikUserbot:
                 search_notebook_block=_search_nb_blk,
                 visible_msg_ids={int(m.get("msg_id") or 0) for m in (recent or ()) if m.get("msg_id")},
                 active_model=str(model or ""),
+                self_capabilities_note=await self._build_self_capabilities_fact(
+                    chat=chat,
+                    sender_id=sender_id,
+                    is_dm=is_dm,
+                    is_owner=eff_is_owner,
+                    sandbox_allowed=sandbox_allowed,
+                ),
             )
             _pre_marks.append(("context", time.monotonic()))
             pre_steps_ms = {name: int((t - _pre_marks[i - 1][1]) * 1000) for i, (name, t) in enumerate(_pre_marks) if i}
@@ -5647,7 +5714,22 @@ class SlavikUserbot:
             if int(_rm_q.get("msg_id") or 0) == int(msg_id or 0) and float(_rm_q.get("ts") or 0.0) > 0:
                 _trig_row_ts = float(_rm_q["ts"])
                 break
-        _queue_wait_ms = max(0, int((time.time() - _trig_row_ts) * 1000)) if _trig_row_ts > 0 and not getattr(self, "_historical_shadow", False) else 0
+        _trigger_eval_ms = (
+            max(0, int((trigger_completed_mono - event_received_mono) * 1000))
+            if (event_received_mono > 0 and trigger_completed_mono >= event_received_mono)
+            else 0
+        )
+        _lock_wait_ms = (
+            max(0, int((chat_lock_acquired_mono - trigger_completed_mono) * 1000))
+            if (trigger_completed_mono > 0 and chat_lock_acquired_mono >= trigger_completed_mono)
+            else 0
+        )
+        if chat_lock_acquired_mono > 0 and trigger_completed_mono > 0:
+            _queue_wait_ms = _lock_wait_ms
+        else:
+            # Fallback when invoked outside handle_message: subtract pre-turn work so we never double-count it.
+            _wall_since_trig = max(0, int((time.time() - _trig_row_ts) * 1000)) if _trig_row_ts > 0 and not getattr(self, "_historical_shadow", False) else 0
+            _queue_wait_ms = max(0, _wall_since_trig - max(0, pre_turn_db_only_ms))
         if _queue_wait_ms > 600_000:
             _queue_wait_ms = 0
         assembled = assemble_chat_messages(
@@ -5863,6 +5945,7 @@ class SlavikUserbot:
         tctx.max_turn_wall_sec = MAX_TURN_WALL_SEC
         last_effort_chosen = str(effort or "medium")
         sandbox_boot_ms_total = 0
+        first_llm_started_ms = 0
         sender_pacing_ms = 0
         _hidden_tools: set[str] = set()
         if not sandbox_allowed:
@@ -5990,6 +6073,8 @@ class SlavikUserbot:
                         _sc_delivery_stage = "step2_late_join" if step else "step1"
                 if getattr(self, "_historical_shadow", False):
                     self._historical_voice.update(director_ok=bool(_sc_delivery_stage))
+                if llm_rounds == 0 and first_llm_started_ms == 0:
+                    first_llm_started_ms = max(0, int((time.monotonic() - _pre_t0) * 1000))
                 res = await self.llm.chat_complete(
                     messages,
                     model=model,
@@ -6199,6 +6284,7 @@ class SlavikUserbot:
                             )
                         out_val, raw_val, tc_ok = outcome.display_out, outcome.raw_out, outcome.ok
                         item["status"] = outcome.status
+                        item["effects"] = dict(outcome.side_effects or {})
                         finding = outcome.side_effects.get("finding")
                         if not item.get("read_only"):
                             item["sent_ids"] = sorted(set(tctx.sent_msg_ids_in_turn) - sent_before)
@@ -6417,9 +6503,9 @@ class SlavikUserbot:
                     else:
                         seen_tool_sigs.add(tsig)
                     if fn == "python_repl":
-                        _sb_bms = int(getattr(self.sandbox, "_last_boot_ms", 0) or 0)
-                        if _sb_bms > 0 and sandbox_boot_ms_total == 0:
-                            sandbox_boot_ms_total = _sb_bms
+                        _sb_fx = (item.get("effects") or {}).get("sandbox_timing") if isinstance(item.get("effects"), dict) else None
+                        if isinstance(_sb_fx, dict):
+                            sandbox_boot_ms_total += max(0, int(_sb_fx.get("boot_ms") or 0))
                         py_code = str((item.get("parsed_args") or {}).get("code") or "")
                         if py_code.strip():
                             python_runs.append({
@@ -7262,6 +7348,11 @@ class SlavikUserbot:
             "style_coach_blocked_ms": int(_sc_blocked_ms),
             "style_coach_step1_injected": bool(style_coach_block),
             "queue_wait_ms": int(_queue_wait_ms),
+            "trigger_eval_ms": int(_trigger_eval_ms),
+            "lock_wait_ms": int(_lock_wait_ms),
+            "pre_turn_completed_ms": max(0, pre_turn_db_only_ms),
+            "first_llm_started_ms": int(first_llm_started_ms),
+            "first_useful_delivery_ms": int(getattr(tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
             "ttfr_ms": int(getattr(tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
             "media_funnel": {
                 "stickers_shown": len(matched_stickers),

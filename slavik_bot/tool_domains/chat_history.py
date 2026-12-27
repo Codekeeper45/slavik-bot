@@ -905,6 +905,8 @@ class ChatHistoryMixin:
             return []
         eff_mode = str(mode or "window").strip().lower()
         is_thread = (eff_mode == "thread")
+        is_full = (eff_mode == "full")
+        msg_text_cap = 4096 if is_full else 420
         b = max(1, min(80, int(before or (6 if is_thread else 8))))
         a = max(1, min(80, int(after or (6 if is_thread else 8))))
         neighbor_b = min(b, 8) if is_thread else b
@@ -954,7 +956,7 @@ class ChatHistoryMixin:
                 "username": suname,
                 "reply_to": int(rep_id) if rep_id else None,
                 "topic_id": mtid,
-                "text": extract_text_with_entity_urls(m)[:420],
+                "text": extract_text_with_entity_urls(m)[:msg_text_cap],
                 "has_media": bool(m.media),
                 "media_type": type(m.media).__name__ if m.media else "",
                 "buttons_json": serialize_buttons_json(extract_buttons_from_message(m)),
@@ -968,12 +970,12 @@ class ChatHistoryMixin:
                 sn = str(r["sender_name"] or "")
                 su = str(r["sender_username"] or "")
                 rep = r["reply_to_msg_id"]
-                txt = str(r["text"] or "")[:420]
+                txt = str(r["text"] or "")[:msg_text_cap]
                 mt = str(r["media_type"] or "")
                 ts_v = float(r["ts"] or 0)
                 tid_v = int(r["thread_id"] or 0) if "thread_id" in r.keys() else 0
             else:
-                rid, sn, su, rep, txt, mt, ts_v = int(r[0]), str(r[1] or ""), str(r[2] or ""), r[3], str(r[4] or "")[:420], str(r[5] or ""), float(r[6] or 0)
+                rid, sn, su, rep, txt, mt, ts_v = int(r[0]), str(r[1] or ""), str(r[2] or ""), r[3], str(r[4] or "")[:msg_text_cap], str(r[5] or ""), float(r[6] or 0)
                 tid_v = int(r[7] or 0) if len(r) > 7 else 0
             if tid_v > 0 and rep and int(rep) == tid_v:
                 rep = None

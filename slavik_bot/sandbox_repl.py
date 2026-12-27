@@ -546,6 +546,7 @@ class SandboxManager:
         is_owner: bool = False,
     ) -> dict[str, Any]:
         skey = self._skey(chat_id, is_owner)
+        t_acq0 = time.monotonic()
         boot_ms = 0
         # Acquire the CURRENT session's lock; if it was replaced/killed meanwhile, retry on the new one
         for _ in range(3):
@@ -557,10 +558,23 @@ class SandboxManager:
         else:
             return {"ok": False, "stdout": "", "stderr": "Песочница не смогла стартовать", "repr": "", "files": [], "vars": []}
 
+        acquire_ms = int((time.monotonic() - t_acq0) * 1000)
+        warm_reused = (boot_ms == 0)
+        exec_ctx = dict(context or {})
+        exec_ctx["is_owner"] = bool(is_owner)
+        t_exec0 = time.monotonic()
         try:
-            res = await self._execute_locked(sess, chat_id, code, context, rpc_handler, timeout_sec)
-            if isinstance(res, dict) and isinstance(res.get("resources"), dict):
-                res["resources"]["boot_ms"] = int(boot_ms)
+            res = await self._execute_locked(sess, chat_id, code, exec_ctx, rpc_handler, timeout_sec)
+            execution_ms = int((time.monotonic() - t_exec0) * 1000)
+            if isinstance(res, dict):
+                rsrc = res.get("resources")
+                if not isinstance(rsrc, dict):
+                    rsrc = {}
+                    res["resources"] = rsrc
+                rsrc["boot_ms"] = int(boot_ms)
+                rsrc["acquire_ms"] = int(acquire_ms)
+                rsrc["execution_ms"] = int(execution_ms)
+                rsrc["warm_reused"] = bool(warm_reused)
             return res
         finally:
             sess.lock.release()

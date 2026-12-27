@@ -1383,10 +1383,8 @@ async def send_gif_from_tool(
     if not c.chat.get("allow_stickers", 1):
         return "Стикеры и гифки выключены в этом чате."
     allow_nsfw = bool(c.chat.get("allow_nsfw", 0))
-    vis_mdl = c.chat.get("vision_model_override") or (
-        await c.db.get_setting("aux_model", c.settings.default_aux_model)
-        if c.db is not None else c.settings.default_aux_model
-    )
+    from .llm import resolve_vision_model
+    vis_mdl = await resolve_vision_model(c.db, c.chat, c.settings)
 
     match: Optional[dict[str, Any]] = None
     if int(doc_id or 0) > 0 and c.db is not None and hasattr(c.db, "get_saved_gif"):
@@ -1426,25 +1424,47 @@ async def send_gif_from_tool(
                 thread_id=c.delivery_topic, allow_tg_links=allow_links,
             )
         except FileReferenceExpiredError:
-            # Refresh from account's Saved GIFs
             refreshed: Optional[InputDocument] = None
-            try:
-                sg = await c.client(GetSavedGifsRequest(hash=0))
-                for gdoc in (getattr(sg, "gifs", None) or []):
-                    if int(getattr(gdoc, "id", 0) or 0) == eff_did:
-                        fr_b = getattr(gdoc, "file_reference", b"") or b""
-                        await c.db.update_saved_gif_ref(eff_did, int(gdoc.access_hash), base64.b64encode(fr_b).decode("ascii"))
-                        refreshed = InputDocument(id=eff_did, access_hash=int(gdoc.access_hash), file_reference=fr_b)
-                        break
-            except Exception:
-                refreshed = None
+            # 1) Refresh from original source message (chat_id, msg_id) if recorded
+            src_cid = int(match.get("source_chat_id") or 0)
+            src_mid = int(match.get("source_msg_id") or 0)
+            if src_cid and src_mid and hasattr(c.client, "get_messages"):
+                try:
+                    src_msg = await c.client.get_messages(src_cid, ids=src_mid)
+                    src_doc = getattr(src_msg, "document", None) if src_msg is not None else None
+                    if src_doc is not None and int(getattr(src_doc, "id", 0) or 0) == eff_did:
+                        fr_b = getattr(src_doc, "file_reference", b"") or b""
+                        await c.db.update_saved_gif_ref(eff_did, int(src_doc.access_hash), base64.b64encode(fr_b).decode("ascii"))
+                        refreshed = InputDocument(id=eff_did, access_hash=int(src_doc.access_hash), file_reference=fr_b)
+                except Exception:
+                    refreshed = None
+            # 2) Fallback: refresh from account's Saved GIFs
+            if refreshed is None:
+                try:
+                    sg = await c.client(GetSavedGifsRequest(hash=0))
+                    for gdoc in (getattr(sg, "gifs", None) or []):
+                        if int(getattr(gdoc, "id", 0) or 0) == eff_did:
+                            fr_b = getattr(gdoc, "file_reference", b"") or b""
+                            await c.db.update_saved_gif_ref(eff_did, int(gdoc.access_hash), base64.b64encode(fr_b).decode("ascii"))
+                            refreshed = InputDocument(id=eff_did, access_hash=int(gdoc.access_hash), file_reference=fr_b)
+                            break
+                except Exception:
+                    refreshed = None
             if refreshed is not None:
-                sent_sid = await c.sender.send_file_safe(
-                    c.client, c.chat_id, refreshed, caption=caption, reply_to=c.delivery_reply, action="video",
-                    thread_id=c.delivery_topic, allow_tg_links=allow_links,
-                )
+                try:
+                    sent_sid = await c.sender.send_file_safe(
+                        c.client, c.chat_id, refreshed, caption=caption, reply_to=c.delivery_reply, action="video",
+                        thread_id=c.delivery_topic, allow_tg_links=allow_links,
+                    )
+                except FileReferenceExpiredError:
+                    expired = True
             else:
                 expired = True
+            if expired and c.db is not None and hasattr(c.db, "mark_saved_gif_ref_failure"):
+                try:
+                    await c.db.mark_saved_gif_ref_failure(eff_did, "file_reference_expired")
+                except Exception:
+                    pass
         if not expired:
             if not sent_sid:
                 raise RuntimeError("У GIF нет подтверждения отправки")

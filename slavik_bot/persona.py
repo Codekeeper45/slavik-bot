@@ -562,6 +562,7 @@ def build_dynamic_context_block(
     personality_guidance_block: str = "",
     visible_msg_ids: Optional[set[int]] = None,
     active_model: str = "",
+    self_capabilities_note: str = "",
 ) -> str:
     """Volatile per-turn context placed in user message so system prompt stays cached.
 
@@ -620,6 +621,8 @@ def build_dynamic_context_block(
         parts.append(f"- Лимиты отправителя сейчас: {sender_quota_hint}. У других свои счётчики (check_my_quota).")
     if bool(chat.get("allow_nsfw", 0)):
         parts.append("- Режим чата: 18+ / NSFW включён (свободное обсуждение взрослых/пошлых тем и просмотр откровенных артов/фуллов разрешены)")
+    if self_capabilities_note and self_capabilities_note.strip():
+        parts.append(f"- Фактические возможности и права здесь: {self_capabilities_note.strip()}")
     allow_tg_links = bool(chat.get("allow_tg_links", 1))
     if not allow_tg_links:
         parts.append(
