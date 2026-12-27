@@ -79,13 +79,11 @@ async def test_empty_media_tail_and_foreign_word():
     clean = SlavikUserbot._clean_final_text
     for s in ("[]", "[\u200b]", "()", "(\ufeff )"):
         assert clean(s) == ""
-    for s in ("?", "...", "😍", "Это обычный ответ", "Это слово сәлем", "Нужен Python"):
-        assert clean(s) == s
-    s = "Так оно и получилось կառավար"
-    assert clean(s, trigger_text="Что?") == "Так оно и получилось"
-    assert clean(s, trigger_text="Что такое կառավար") == s
-    assert clean("По-японски: ありがとう", trigger_text="Как спасибо по-японски?") == "По-японски: ありがとう"
-    assert clean("Угловая скорость ω", trigger_text="Какая буква?") == "Угловая скорость ω"
+    for s in (
+        "?", "...", "😍", "Это обычный ответ", "Это слово сәлем", "Нужен Python",
+        "Спасибо по-японски будет ありがとう", "По-японски: ありがとう", "Угловая скорость ω",
+    ):
+        assert clean(s, trigger_text="Как сказать спасибо?") == s
 
 
 async def test_price_and_scope(db, llm):
@@ -125,7 +123,7 @@ async def test_round_robin_partial_pages_and_models(db, llm):
     async def complete(messages, **kw):
         calls.append((kw["model"], current_scope()["subsystem"]))
         assert not kw["allow_fallback"]
-        if kw["model"] == jobs.FINAL_MODEL:
+        if current_scope()["subsystem"] == "analysis_reduce":
             return {"content": "отчёт"}
         batch = json.loads(messages[-1]["content"])["data"]
         records = [[r["msg_id"], 1, "ok"] for r in batch]
@@ -156,9 +154,10 @@ async def test_round_robin_partial_pages_and_models(db, llm):
 
 async def test_map_reserve_does_not_raise_attempts(db, llm):
     await add_map(db, 6)
+    await db.set_setting("analysis_map_model", "gemini-3.5-flash-lite")
     await jobs.write(db, "UPDATE analysis_jobs SET attempts=8")
     for i in range(11):
-        llm._cool_google_key(i, jobs.MAP_MODEL, 429)
+        llm._cool_google_key(i, "gemini-3.5-flash-lite", 429)
     await jobs.tick(NS(db=db, llm=llm))
     job = (await jobs.rows(db, "SELECT * FROM analysis_jobs"))[0]
     assert job["attempts"] == 8 and 85 < job["wake"] - time.time() <= 90
@@ -167,6 +166,16 @@ async def test_map_reserve_does_not_raise_attempts(db, llm):
     llm.chat_complete = AsyncMock(return_value=dict(content='{"rows":[[0,1,"bad"]]}'))
     with pytest.raises(ValueError, match="no valid"):
         await jobs.classify_page(NS(llm=llm), job, json.loads(job["spec"]), [{"msg_id": 1}])
+
+
+async def test_poison_row_shrinks_and_skips_instead_of_stalling(db, llm):
+    await add_map(db, 9, size=2)
+    await jobs.write(db, "UPDATE analysis_jobs SET attempts=7, error='RuntimeError ' WHERE id=9")
+    llm.chat_complete = AsyncMock(side_effect=RuntimeError("empty_response"))
+    await jobs.tick(NS(db=db, llm=llm))
+    rows_after = await jobs.rows(db, "SELECT msg_id, label FROM analysis_rows WHERE job_id=9 ORDER BY msg_id")
+    assert rows_after[0]["label"] == "skipped:RuntimeError"
+    assert rows_after[1]["label"] is None
 
 
 async def test_account_probe_per_model_and_google503(llm, monkeypatch):
@@ -188,8 +197,8 @@ async def test_account_probe_per_model_and_google503(llm, monkeypatch):
         assert not llm._cooldown_remaining("custom/b")
     llm._http.post = AsyncMock(return_value=httpx.Response(503, request=httpx.Request("POST", "https://test")))
     with pytest.raises(httpx.HTTPStatusError):
-        await llm.chat_complete([{"role":"user","content":"x"}], model=jobs.MAP_MODEL, allow_fallback=False)
-    assert len(h.google_keys) == 1 and not llm._cooldown_remaining(jobs.MAP_MODEL)
+        await llm.chat_complete([{"role":"user","content":"x"}], model="gemini-3.5-flash-lite", allow_fallback=False)
+    assert len(h.google_keys) == 1 and not llm._cooldown_remaining("gemini-3.5-flash-lite")
     assert await jobs.map_model(NS(get_setting=AsyncMock(return_value="")), llm) == jobs.MAP_MODEL
 
 
@@ -323,7 +332,7 @@ async def test_job_start_and_status_estimate(db, llm):
 
 
 async def test_google_reserve_includes_busy_keys_and_rotations(llm):
-    model = jobs.MAP_MODEL
+    model = "gemini-3.5-flash-lite"
     for idx in range(9):
         llm._cool_google_key(idx, model, 503)
     llm.health.google_busy[9] = 1

@@ -683,6 +683,8 @@ class SlavikStickerPackManager:
                         async with self.db._write_lock:
                             await self.db.conn.execute("DELETE FROM stickers WHERE doc_id = ?", (int(doc.id),))
                             await self.db.conn.commit()
+                        if hasattr(self.db, "_invalidate_sticker_cache"):
+                            self.db._invalidate_sticker_cache()
                     except Exception:
                         pass
                 return {"ok": ok, "reply": txt[:200]}

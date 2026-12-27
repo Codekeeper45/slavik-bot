@@ -404,80 +404,132 @@ class SandboxBridgeMixin:
                     "aspect_ratio": str(raw_it.get("aspect_ratio") or ""),
                 })
 
-            # Charge quotas upfront sequentially so per-item limits & refunds are exact.
+            # Deduplicate identical requested filenames inside the same batch so outputs never overwrite each other.
+            used_fnames: set[str] = set()
             for entry in prepared:
                 if entry.get("error"):
                     continue
-                q_it = await consume_art_when_ready(
-                    lambda: c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
-                )
-                if not q_it.allowed:
-                    for p_t in entry.get("tmp_refs") or ():
-                        p_t.unlink(missing_ok=True)
-                    entry["error"] = format_quota_denial_reason(q_it) or "Лимит картинок исчерпан"
-                else:
-                    entry["quota"] = q_it
+                raw_fn = str(entry.get("filename") or "").strip()
+                if raw_fn:
+                    p_fn = Path(raw_fn)
+                    stem, suf = p_fn.stem, p_fn.suffix
+                    cand_fn = p_fn.name
+                    seq = 2
+                    while cand_fn.lower() in used_fnames:
+                        cand_fn = f"{stem}_{seq}{suf}"
+                        seq += 1
+                    used_fnames.add(cand_fn.lower())
+                    entry["filename"] = cand_fn
 
-            sem = asyncio.Semaphore(width)
-
-            async def _run_item(entry: dict[str, Any]) -> dict[str, Any]:
-                idx_it = entry["index"]
-                if entry.get("error"):
-                    return {"index": idx_it, "ok": False, "error": entry["error"], "quota_refunded": False}
-                q_it = entry["quota"]
-                art_report: dict[str, Any] = {}
-                try:
-                    async with sem:
-                        img_bytes, mime = await c.art.generate_sync(
-                            report=art_report,
-                            client=c.client,
-                            chat=c.chat,
-                            user_id=c.sender_id,
-                            user_name=c.sender_name,
-                            raw_request=entry["prompt"],
-                            extra_ref_paths=entry["ref_paths"],
-                            ref_msg_ids=entry["ref_msg_ids"],
-                            ref_media_ids=entry["ref_media_ids"],
-                            ref_urls=entry["ref_urls"],
-                            ref_notes=entry["ref_notes"],
-                            edit_mode=entry["edit_mode"],
-                            use_prompt_master=entry["use_prompt_master"],
-                            aspect_ratio=entry["aspect_ratio"],
-                        )
-                    ext = "png" if "png" in mime else "jpg"
-                    fname = _safe_fname(entry["filename"], f"gen_{idx_it + 1}_{uuid.uuid4().hex[:8]}.{ext}")
-                    dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
-                    safe_write_workspace(dest, img_bytes, root=self._ws_root())
-                    remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
-                    out_i: dict[str, Any] = {
-                        "index": idx_it,
-                        "ok": True,
-                        "path": f"/workspace/{dest.name}",
-                        "mime": mime,
-                        "size_bytes": len(img_bytes),
-                    }
-                    if remark:
-                        out_i["self_check"] = remark
-                    return out_i
-                except Exception as exc:
-                    refunded = False
-                    if hasattr(c.quotas, "refund_art"):
+            # Charge quotas upfront sequentially (skip_cooldown for 2nd+ items in the same batch so a 5-page series
+            # doesn't stall 150s on per-chat cooldown!). Track uncompleted charges for cancel-safe refunds!
+            charged_entries: list[dict[str, Any]] = []
+            try:
+                for entry in prepared:
+                    if entry.get("error"):
+                        continue
+                    skip_cd = bool(charged_entries)
+                    async def _consume(sc=skip_cd):
                         try:
-                            await c.quotas.refund_art(c.chat_id, c.quota_user_id, q_it)
-                            refunded = True
+                            return await c.quotas.check_and_consume(
+                                c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm, skip_cooldown=sc
+                            )
+                        except TypeError:
+                            return await c.quotas.check_and_consume(
+                                c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm
+                            )
+                    q_it = await consume_art_when_ready(_consume)
+                    if not q_it.allowed:
+                        for p_t in entry.get("tmp_refs") or ():
+                            p_t.unlink(missing_ok=True)
+                        entry["error"] = format_quota_denial_reason(q_it) or "Лимит картинок исчерпан"
+                    else:
+                        entry["quota"] = q_it
+                        entry["_done_or_refunded"] = False
+                        charged_entries.append(entry)
+
+                sem = asyncio.Semaphore(width)
+
+                async def _run_item(entry: dict[str, Any]) -> dict[str, Any]:
+                    idx_it = entry["index"]
+                    if entry.get("error"):
+                        return {"index": idx_it, "ok": False, "error": entry["error"], "quota_refunded": False}
+                    q_it = entry["quota"]
+                    art_report: dict[str, Any] = {}
+                    try:
+                        async with sem:
+                            img_bytes, mime = await c.art.generate_sync(
+                                report=art_report,
+                                client=c.client,
+                                chat=c.chat,
+                                user_id=c.sender_id,
+                                user_name=c.sender_name,
+                                raw_request=entry["prompt"],
+                                extra_ref_paths=entry["ref_paths"],
+                                ref_msg_ids=entry["ref_msg_ids"],
+                                ref_media_ids=entry["ref_media_ids"],
+                                ref_urls=entry["ref_urls"],
+                                ref_notes=entry["ref_notes"],
+                                edit_mode=entry["edit_mode"],
+                                use_prompt_master=entry["use_prompt_master"],
+                                aspect_ratio=entry["aspect_ratio"],
+                            )
+                        ext = "png" if "png" in mime else "jpg"
+                        fname = _safe_fname(entry["filename"], f"gen_{idx_it + 1}_{uuid.uuid4().hex[:8]}.{ext}")
+                        dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+                        safe_write_workspace(dest, img_bytes, root=self._ws_root())
+                        entry["_done_or_refunded"] = True
+                        remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
+                        out_i: dict[str, Any] = {
+                            "index": idx_it,
+                            "ok": True,
+                            "path": f"/workspace/{dest.name}",
+                            "mime": mime,
+                            "size_bytes": len(img_bytes),
+                        }
+                        if remark:
+                            out_i["self_check"] = remark
+                        return out_i
+                    except asyncio.CancelledError:
+                        if not entry.get("_done_or_refunded") and hasattr(c.quotas, "refund_art"):
+                            entry["_done_or_refunded"] = True
+                            try:
+                                await asyncio.shield(c.quotas.refund_art(c.chat_id, c.quota_user_id, q_it))
+                            except Exception:
+                                pass
+                        raise
+                    except Exception as exc:
+                        refunded = False
+                        if not entry.get("_done_or_refunded") and hasattr(c.quotas, "refund_art"):
+                            entry["_done_or_refunded"] = True
+                            try:
+                                await c.quotas.refund_art(c.chat_id, c.quota_user_id, q_it)
+                                refunded = True
+                            except Exception:
+                                pass
+                        return {
+                            "index": idx_it,
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                            "quota_refunded": refunded,
+                        }
+                    finally:
+                        for p_t in entry.get("tmp_refs") or ():
+                            p_t.unlink(missing_ok=True)
+
+                results = list(await asyncio.gather(*(_run_item(e) for e in prepared)))
+            except BaseException:
+                # Refund any pre-charged items that were cancelled before completing.
+                for entry in charged_entries:
+                    if not entry.get("_done_or_refunded") and hasattr(c.quotas, "refund_art"):
+                        entry["_done_or_refunded"] = True
+                        try:
+                            await asyncio.shield(c.quotas.refund_art(c.chat_id, c.quota_user_id, entry["quota"]))
                         except Exception:
                             pass
-                    return {
-                        "index": idx_it,
-                        "ok": False,
-                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                        "quota_refunded": refunded,
-                    }
-                finally:
                     for p_t in entry.get("tmp_refs") or ():
                         p_t.unlink(missing_ok=True)
-
-            results = list(await asyncio.gather(*(_run_item(e) for e in prepared)))
+                raise
             succeeded = sum(1 for r in results if r.get("ok"))
             return {
                 "ok": succeeded > 0,

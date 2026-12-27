@@ -741,26 +741,29 @@ class LLMClient:
             raise DecisionProviderCooldownError("provider_402" if self.health.remaining("custom") else "all_providers_cooled",
                                                 retry_after_s=self._cooldown_remaining(spec))
         account = (self.custom_base_url, self.custom_api_key)
+        req_started = time.monotonic()
         response = None
         try:
             response = await self._http.post(url, **kwargs)
             return response
         finally:
             if account == (self.custom_base_url, self.custom_api_key):
-                self.health.finish("custom", response.status_code if response is not None else 0)
+                self.health.finish("custom", response.status_code if response is not None else 0, started_at=req_started)
                 if response is not None and response.status_code == 403 and model:
                     self._mark_model_cooldown(spec, 403, response.text[:400])
 
     async def _muse_post(self, route, url, **kwargs):
         if not self.health.acquire(route):
             raise DecisionProviderCooldownError(retry_after_s=self.health.remaining(route))
+        req_started = time.monotonic()
         response = None
         try:
             response = await self._http.post(url, **kwargs)
             return response
         finally:
             self.health.finish(route, response.status_code if response is not None else 0,
-                               response.text[:600] if response is not None and response.status_code >= 400 else "")
+                               response.text[:600] if response is not None and response.status_code >= 400 else "",
+                               started_at=req_started)
 
     @staticmethod
     def _cooldown_key(mdl_spec: str) -> str:
@@ -3561,8 +3564,7 @@ class LLMClient:
         )
 
         observations["native_video"] = bool(visual_txt)
-        if not _has_media_observation(audio_txt):
-            audio_txt = ""
+        audio_txt = str(audio_txt or "").strip()
         # Fallback: timestamped 8-frame contact sheet via vision_describe
         if not visual_txt:
             sheet_jpg = await self._build_timestamped_contact_sheet(

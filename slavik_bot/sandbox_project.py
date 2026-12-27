@@ -109,6 +109,7 @@ class ProjectCheckMixin:
 
         entries: list[tuple[Path, str]] = []
         seen_arcnames: set[str] = set()
+        skipped: list[str] = []
 
         def _add_file(fp: Path, arcname: str) -> None:
             if fp.is_symlink():
@@ -140,15 +141,21 @@ class ProjectCheckMixin:
                 base_dir = tgt.parent if tgt != root else root
                 for dirpath, dirnames, filenames in os.walk(tgt, followlinks=False):
                     dp = Path(dirpath)
-                    dirnames[:] = sorted(
-                        d for d in dirnames
-                        if d not in _SKIP_DIR_NAMES and not (dp / d).is_symlink()
-                    )
+                    kept_dirs = []
+                    for d in sorted(dirnames):
+                        dp_sub = dp / d
+                        if d in _SKIP_DIR_NAMES or dp_sub.is_symlink():
+                            skipped.append(str(dp_sub.relative_to(base_dir)) + "/")
+                        else:
+                            kept_dirs.append(d)
+                    dirnames[:] = kept_dirs
                     for fname in sorted(filenames):
                         if fname in _SKIP_FILE_NAMES:
+                            skipped.append(str((dp / fname).relative_to(base_dir)))
                             continue
                         fp = dp / fname
                         if fp.resolve() == dest:
+                            skipped.append(str(fp.relative_to(base_dir)))
                             continue
                         rel = str(fp.relative_to(base_dir))
                         _add_file(fp, rel)
@@ -177,6 +184,7 @@ class ProjectCheckMixin:
             "path": f"/workspace/{dest.name}",
             "files": arc_files,
             "file_count": len(arc_files),
+            "skipped": skipped[:50],
             "bytes": len(raw_bytes),
             "sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "archive_verified": True,

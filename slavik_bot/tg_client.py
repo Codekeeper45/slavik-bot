@@ -4674,6 +4674,7 @@ class SlavikUserbot:
 
             async def _match_media() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                 _m_deadline = time.monotonic() + 1.0
+                best: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = [([], [])]
 
                 async def _run_match() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                     fav_st_ids: set[int] = set()
@@ -4682,7 +4683,7 @@ class SlavikUserbot:
                         if self.memory_engine is not None:
                             fav_st_ids = await asyncio.wait_for(
                                 list_favorite_sticker_doc_ids(self.memory_engine, chat_id),
-                                timeout=max(0.15, min(0.35, _m_deadline - time.monotonic())),
+                                timeout=max(0.15, min(0.30, _m_deadline - time.monotonic() - 0.15)),
                             )
                     except Exception:
                         fav_st_ids = set()
@@ -4703,18 +4704,21 @@ class SlavikUserbot:
                         return st_hits, gf_hits
 
                     found = await _find_media(False)
-                    _rem_v = _m_deadline - time.monotonic()
-                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 8 and _rem_v > 0.15:
+                    best[0] = found
+                    # Leave a 0.12s margin inside the outer 1.0s cap so lexical hits are NEVER discarded on vector timeout!
+                    _rem_v = _m_deadline - time.monotonic() - 0.12
+                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 8 and _rem_v > 0.10:
                         try:
                             found = await asyncio.wait_for(_find_media(True), timeout=_rem_v)
+                            best[0] = found
                         except asyncio.TimeoutError:
                             pass
-                    return found
+                    return best[0]
 
                 try:
                     return await asyncio.wait_for(_run_match(), timeout=1.0)
                 except Exception:
-                    return [], []
+                    return best[0]
 
             _media_task = asyncio.create_task(_match_media())
         gather_branch_ms: dict[str, int] = {}
@@ -7765,19 +7769,7 @@ class SlavikUserbot:
                 if _m_spam and _m_spam.group(1).lower() not in _trig_s.lower():
                     t = t[: _m_spam.start()].rstrip()
                 if "```" not in t and not t.rstrip().endswith(("`", "/", ")", "]")):
-                    import unicodedata
                     from .typos import is_bpe_latin_eos_glitch
-                    tail = t.rsplit(None, 1)
-                    if len(tail) == 2:
-                        prefix, word = tail
-                        if (len(word) >= 3 and word.isalpha()
-                                and not prefix.rstrip().endswith((":", "—", "–", "-", "=", "«", "\"", "'", "(", "→"))
-                                and word.casefold() not in _trig_s.casefold()
-                                and all(not unicodedata.name(ch, "").startswith(("CYRILLIC", "LATIN"))
-                                        for ch in word)
-                                and all(not ch.isalpha() or unicodedata.name(ch, "").startswith(("CYRILLIC", "LATIN"))
-                                        for ch in prefix)):
-                            t = prefix.rstrip()
                     _m_lat_tail = re.search(r"(?<=[А-Яа-яЁё0-9,.!?»\"])[\s]+([a-z]{4,12})$", t)
                     if _m_lat_tail:
                         _ltok = _m_lat_tail.group(1)

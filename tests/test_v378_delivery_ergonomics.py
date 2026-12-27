@@ -89,6 +89,7 @@ def test_package_files_verified_zip_and_security_guards(tmp_path):
     assert res["bytes"] == (ws / "rust_cli.zip").stat().st_size
     assert res["sha256"] == hashlib.sha256((ws / "rust_cli.zip").read_bytes()).hexdigest()
     assert set(res["files"]) == {"rust_cli/Cargo.toml", "rust_cli/README.md", "rust_cli/src/main.rs"}
+    assert any(".git" in s for s in res["skipped"]) and any("__pycache__" in s for s in res["skipped"])
 
     # Re-packaging "." into existing archive name never self-includes the destination ZIP.
     res2 = api.package_files(".", output="rust_cli.zip")
@@ -341,3 +342,84 @@ async def test_web_inspect_image_returns_direct_url_and_resolves_tenor_viewer(tm
         }
     finally:
         end_call_scratch(tok)
+
+
+@pytest.mark.asyncio
+async def test_web_inspect_image_redos_safe_on_adversarial_meta_html(tmp_path, monkeypatch):
+    bad_html = ("<meta " * 20_000).encode("utf-8")
+
+    async def _fake_safe_get(u, **kw):
+        return SafeResponse(url=u, status_code=200, headers={"content-type": "text/html"}, content=bad_html)
+
+    monkeypatch.setattr("slavik_bot.tool_domains.web_suite._call_safe_get", _fake_safe_get)
+    ctx = ToolContext(
+        client=NS(), db=NS(log_audit=AsyncMock(), get_setting=AsyncMock(return_value="gemini-3.5-flash-lite")),
+        llm=NS(), memory=None, quotas=None, sender=None, art=None, fish=None, sandbox=None,
+        settings=NS(owner_id=1, google_genai_api_keys=("k1",), default_aux_model="gemini-3.5-flash-lite", default_chat_model="gpt-6.1-terra", db_path=tmp_path / "w2.db"),
+        chat={"chat_id": -10, "allow_nsfw": 0},
+        chat_id=-10, msg_id=1, sender_id=7, sender_name="Embro", sender_username="embro", is_dm=False,
+    )
+    ex = ToolExecutor(ctx)
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="не поддерживаемая картинка"):
+        await ex._do_web_inspect_image("https://example.com/adversarial")
+    assert time.monotonic() - t0 < 1.0, "HTMLParser must stay linear on adversarial <meta input"
+
+
+@pytest.mark.asyncio
+async def test_generate_arts_to_files_dedups_filenames_and_refunds_on_cancel(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    skip_flags: list[bool] = []
+    refunded: list[int] = []
+    seq = 0
+
+    async def _consume(chat_id, uid, kind="art", is_dm=False, skip_cooldown=False):
+        nonlocal seq
+        seq += 1
+        skip_flags.append(bool(skip_cooldown))
+        return NS(allowed=True, ticket=seq)
+
+    async def _refund(chat_id, uid, q):
+        refunded.append(q.ticket)
+
+    async def _gen_ok(**kw):
+        return _make_png(24, 24), "image/png"
+
+    sandbox = NS(
+        workspace_for=lambda cid, is_owner=False: ws,
+        resolve_workspace_path=lambda cid, fname, is_owner=False, for_write=False: ws / Path(fname).name,
+    )
+    ctx = ToolContext(
+        client=NS(), db=None, llm=None, memory=None,
+        quotas=NS(check_and_consume=_consume, refund_art=_refund),
+        sender=None, art=NS(generate_sync=_gen_ok), fish=None, sandbox=sandbox,
+        settings=NS(owner_id=1, cache_dir=cache, db_path=tmp_path / "t2.db"),
+        chat={"chat_id": -10, "allow_art": 1},
+        chat_id=-10, msg_id=1, sender_id=7, sender_name="Embro", sender_username="embro", is_dm=False,
+    )
+    ex = ToolExecutor(ctx)
+    res = await ex._sandbox_rpc(
+        "generate_arts_to_files",
+        {"items": [{"prompt": "a", "filename": "dup.png"}, {"prompt": "b", "filename": "dup.png"}]},
+    )
+    assert skip_flags == [False, True]
+    assert {r["path"] for r in res["results"]} == {"/workspace/dup.png", "/workspace/dup_2.png"}
+
+    # Cancel mid-flight refunds all pre-charged unfinished items
+    gate = asyncio.Event()
+    async def _gen_hang(**kw):
+        gate.set()
+        await asyncio.sleep(10)
+    ctx.art = NS(generate_sync=_gen_hang)
+    task = asyncio.create_task(ex._sandbox_rpc(
+        "generate_arts_to_files",
+        {"items": [{"prompt": "c1"}, {"prompt": "c2"}]},
+    ))
+    await gate.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert set(refunded) == {3, 4}

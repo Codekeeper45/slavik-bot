@@ -6,6 +6,7 @@ import time
 @dataclass
 class _Circuit:
     until: float = 0
+    opened_at: float = 0
     level: int = 0
     probing: bool = False
     text_only: int = 0
@@ -36,9 +37,11 @@ class ProviderHealth:
         state.probing = bool(state.until)
         return True
 
-    def finish(self, route: str, status: int, detail: str = ""):
+    def finish(self, route: str, status: int, detail: str = "", *, started_at: float = 0.0):
         state = self._routes.setdefault(route, _Circuit())
         now = time.monotonic()
+        if started_at and state.opened_at and started_at < state.opened_at:
+            return  # late response from a request started before the circuit opened
         if state.until > now:
             return  # late response from a sibling, or a repeated report
         probe, state.probing = state.probing, False
@@ -48,14 +51,17 @@ class ProviderHealth:
         if (route == "custom" and status == 402) or (
             muse and status == 503 and "no usable account" in detail.lower()
         ):
+            state.opened_at = now
             state.until = now + self.BACKOFF[state.level]
             state.level = min(state.level + 1, len(self.BACKOFF) - 1)
         elif state.text_only >= 2:
+            state.opened_at = now
             state.until = now + 120
             state.text_only = 0
         elif 200 <= status < 300 or (route == "custom" and status == 403):
             self.reset(route)
         elif probe:
+            state.opened_at = now
             state.until = now + 30
 
     @staticmethod

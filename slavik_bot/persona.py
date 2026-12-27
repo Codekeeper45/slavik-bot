@@ -365,7 +365,7 @@ AUTONOMOUS_SKILLS_RULES = """
 2. **100% КАРТА ВОЗМОЖНОСТЕЙ И САМООБНАРУЖЕНИЕ:**
    - **Скиллы/SDK (<1мс):** `read_skill()` → плейбуки (`project_delivery`, DOCX, HTML5, OCR, Lyria 4, стримы, коллажи); `include_api_help=[...]` → методы `python_repl`.
    - **Сеть/браузер:** `web_search`/`web_extract`/`fetch_url`/`web_digest_link`/`live_quote`; JS/CF/клики/скрины/скачивание → **`browser`/`browser_agent`**.
-   - **Файлы/визуал/музыка:** чат-файлы → `inspect_attachment`; PDF/OCR/инпейнт/3D/Office/ZIP → `python_repl`. SVG/HTML-арт → рендери в PNG (`render_preview`)→`send_photo`. Музыка: трек → `download_audio`→`send_file`; спеть → `send_voice` (`[singing]`); сочинить → `generate_music`. Файл ≤48МБ → `fetch_file`→`send_file`; монтаж/дубляж → `video_director` (Тостер → `toster_archive(action='mashup')`).
+   - **Файлы/визуал/музыка:** чат-файлы → `inspect_attachment`; PDF/OCR/инпейнт/3D/Office/ZIP → `python_repl`. SVG/HTML-картинка → рендери в PNG (`render_preview`)→`send_photo`, не голый `<svg>`. Музыка: трек → `download_audio`→`send_file`; спеть → `send_voice` (`[singing]`); сочинить → `generate_music`. Файл ≤48МБ → `fetch_file`→`send_file`; монтаж/дубляж → `video_director` (Тостер → `toster_archive(action='mashup')`).
    - **Фон:** долгий разбор/монтаж/ресерч → **`background_task`** / **`analysis_job`** / **`browser_agent(mode='background')`**.
 
 3. **ПЛАН A → B → C ПРИ СБОЕ И АНТИСЛОП:**

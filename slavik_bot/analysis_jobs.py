@@ -17,12 +17,13 @@ from .turn_context import resolve, schema, topic_of
 
 log = logging.getLogger(__name__)
 MODEL = "gpt-6.1-terra"
-MAP_MODEL = "gemini-3.5-flash-lite"
+MAP_MODEL = MODEL
 FINAL_MODEL = MODEL
 MAP_PAGE_SIZE = 80
 MAP_BATCH_CHARS = 48_000
 MAP_WIDTH = 2
 REDUCE_WIDTH = 2
+_SHRINK_ERRORS = ("JSONDecodeError", "ValueError", "TypeError", "KeyError", "RuntimeError", "HTTPStatusError 400")
 JOB = schema(
     "analysis_job",
     "Анализ истории. start требует limit (последние N) или since. Итог по delivery_target. "
@@ -180,7 +181,7 @@ def google_count(llm):
 
 async def map_model(db, llm):
     override = (await db.get_setting("analysis_map_model", "") or "").strip()
-    return override or (MAP_MODEL if google_count(llm) else MODEL)
+    return override or MAP_MODEL
 
 
 def map_width(bot, model):
@@ -203,10 +204,16 @@ async def progress(db, job, spec, counts, llm):
     estimate = remaining
     if job["stage"] == "collect":
         estimate = max(remaining, (spec.get("limit") or local) - counts["processed"])
+    raw_err = str(job["error"] or "")
+    blocked_reason = (
+        f"permission_blocked_at_{raw_err}"
+        if job["stage"] == "blocked" and raw_err in ("collect", "map", "reduce", "deliver", "verify")
+        else raw_err
+    )
     return dict(rows_local=local, rows_collected=counts["collected"], rows_classified=counts["processed"],
                 rows_remaining=remaining, map_calls_estimate=(estimate + MAP_PAGE_SIZE - 1) // MAP_PAGE_SIZE,
                 model=spec.get("map_model") or (MODEL if counts["processed"] else await map_model(db, llm)),
-                blocked_reason=job["error"], next_retry_at=job["wake"] or None)
+                blocked_reason=blocked_reason, next_retry_at=job["wake"] or None)
 
 
 async def command(c, args):
@@ -657,9 +664,11 @@ async def ask(bot, job, spec, instruction, data, *, final=False, effort="medium"
 
 async def classify(bot, job, spec):
     jid = job["id"]
+    err_s = (job["error"] or "").strip()
+    shrink_err = any(err_s.startswith(pfx) for pfx in _SHRINK_ERRORS)
     page_size = (
-        max(1, MAP_PAGE_SIZE >> min(job["attempts"], 6))
-        if job["error"].strip() in ("JSONDecodeError", "ValueError", "TypeError", "KeyError")
+        max(1, MAP_PAGE_SIZE >> min(job["attempts"], 7))
+        if shrink_err
         else MAP_PAGE_SIZE
     )
     # Pin one scoring model per snapshot. Legacy partial jobs were classified by Terra.
@@ -694,6 +703,24 @@ async def classify(bot, job, spec):
         if not isinstance(result, BaseException):
             inserts.extend(result)
     failure = next((v for v in results if isinstance(v, BaseException)), None)
+    # If a single poison row repeatedly fails with non-cooldown parse/safety errors, mark it skipped
+    # instead of wedging the entire job for 18+ hours!
+    if (
+        failure is not None
+        and not inserts
+        and len(pages) == 1
+        and len(pages[0]) == 1
+        and not isinstance(failure, DecisionProviderCooldownError)
+        and shrink_err
+        and int(job["attempts"] or 0) >= 7
+    ):
+        poison_mid = int(pages[0][0]["msg_id"])
+        err_tag = f"skipped:{type(failure).__name__}"[:48]
+        inserts = [
+            ("UPDATE analysis_rows SET score=?,label=? WHERE job_id=? AND msg_id=?", [(None, err_tag, jid, poison_mid)]),
+            ("INSERT INTO analysis_notes VALUES(?,?,?,?)", [(jid, 0, poison_mid, f"#{poison_mid}: пропущено ({err_tag})")]),
+        ]
+        failure = None
     if inserts:
         await checkpoint(bot.db, job, "map", inserts=inserts)
     if failure:
@@ -998,9 +1025,11 @@ async def run_stage(bot, job, spec):
             return True
         if isinstance(exc, DecisionProviderCooldownError):
             delay = max(30, min(300, exc.retry_after_s))
+            prev_err = str(job["error"] or "").strip()
+            keep_err = prev_err if any(prev_err.startswith(pfx) for pfx in _SHRINK_ERRORS) else type(exc).__name__
             await write(bot.db, """UPDATE analysis_jobs SET error=?,wake=?,updated=?
                         WHERE id=? AND stage=? AND updated=?""",
-                        type(exc).__name__, time.time() + delay, time.time(), job["id"], job["stage"], job["updated"])
+                        keep_err, time.time() + delay, time.time(), job["id"], job["stage"], job["updated"])
             return True
         response = getattr(exc, "response", None)
         retry = getattr(response, "headers", {}).get("retry-after", "")

@@ -315,6 +315,8 @@ def build_router(pctx: PanelContext) -> APIRouter:
                 await eng._sync_fts_row(int(ir["id"]))
             await eng.conn.commit()
         eng._bump_corpus_rev(cid)
+        if hasattr(eng, "invalidate_alias_cache"):
+            eng.invalidate_alias_cache(cid)
         return {"ok": True, "alias_norm": an}
 
     @router.post("/memory/{item_id}/changes")

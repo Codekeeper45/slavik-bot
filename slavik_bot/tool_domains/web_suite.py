@@ -832,20 +832,75 @@ class WebSuiteMixin:
         direct_url = str(getattr(r, "url", "") or u)
         mime, ext = self._sniff_img_bytes(raw)
         if not mime and (r.content_type or "").startswith("text/html"):
-            # Resolve embedded direct image/GIF URL from media viewer pages (e.g. Tenor, Giphy, Imgur).
-            html_head = r.text()[:120_000]
-            cand_urls: list[str] = []
-            for pat in (
-                r"""<meta[^>]+(?:property|name)=['"]og:image(?::secure_url)?['"][^>]+content=['"](https?://[^'"]+)['"]""",
-                r"""<meta[^>]+content=['"](https?://[^'"]+)['"][^>]+(?:property|name)=['"]og:image(?::secure_url)?['"]""",
-                r"""["']contentUrl["']\s*:\s*["'](https?://[^"']+\.(?:gif|webp|png|jpe?g)(?:\?[^"']*)?)["']""",
-            ):
-                for m_u in re.findall(pat, html_head, re.I):
-                    cu = m_u.replace("\\/", "/").replace("&amp;", "&").strip()
-                    if cu.startswith(("http://", "https://")) and cu not in cand_urls:
-                        cand_urls.append(cu)
-            # Prefer animated GIF/WebP direct asset when multiple og:image/contentUrl entries exist.
-            cand_urls.sort(key=lambda x: (0 if re.search(r"\.gif(?:\?|$)", x, re.I) else 1))
+            # Resolve embedded direct image/GIF URL via O(N) HTMLParser off the event loop (ReDoS-safe!).
+            def _extract_html_media_urls(html_s: str) -> list[str]:
+                from html.parser import HTMLParser
+
+                found: list[str] = []
+
+                class _MetaParser(HTMLParser):
+                    def __init__(self) -> None:
+                        super().__init__(convert_charrefs=True)
+                        self._in_json_ld = False
+                        self._json_buf: list[str] = []
+
+                    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+                        t = tag.lower()
+                        if t == "meta":
+                            ad = {k.lower(): (v or "") for k, v in attrs}
+                            key = (ad.get("property") or ad.get("name") or "").strip().lower()
+                            if key in ("og:image", "og:image:secure_url", "twitter:image"):
+                                cu = ad.get("content", "").strip()
+                                if cu.startswith(("http://", "https://")) and cu not in found:
+                                    found.append(cu)
+                        elif t == "script":
+                            ad = {k.lower(): (v or "") for k, v in attrs}
+                            if "ld+json" in (ad.get("type") or "").lower():
+                                self._in_json_ld = True
+                                self._json_buf = []
+
+                    def handle_data(self, data: str) -> None:
+                        if self._in_json_ld and len(self._json_buf) < 64:
+                            self._json_buf.append(data)
+
+                    def handle_endtag(self, tag: str) -> None:
+                        if tag.lower() == "script" and self._in_json_ld:
+                            self._in_json_ld = False
+                            blob = "".join(self._json_buf)
+                            self._json_buf = []
+                            try:
+                                parsed = json.loads(blob)
+                            except Exception:
+                                return
+                            stack = [parsed]
+                            while stack:
+                                cur = stack.pop()
+                                if isinstance(cur, dict):
+                                    for k_u in ("contentUrl", "url"):
+                                        v_u = cur.get(k_u)
+                                        if (
+                                            isinstance(v_u, str)
+                                            and v_u.startswith(("http://", "https://"))
+                                            and re.search(r"\.(?:gif|webp|png|jpe?g)(?:\?|$)", v_u, re.I)
+                                            and v_u not in found
+                                        ):
+                                            found.append(v_u)
+                                    for v_sub in cur.values():
+                                        if isinstance(v_sub, (dict, list)):
+                                            stack.append(v_sub)
+                                elif isinstance(cur, list):
+                                    stack.extend(cur[:20])
+
+                parser = _MetaParser()
+                try:
+                    parser.feed(html_s)
+                    parser.close()
+                except Exception:
+                    pass
+                found.sort(key=lambda x: (0 if re.search(r"\.gif(?:\?|$)", x, re.I) else 1))
+                return found
+
+            cand_urls = await asyncio.to_thread(_extract_html_media_urls, r.text()[:120_000])
             for cand_u in cand_urls[:3]:
                 bad_c, _ = (
                     is_hard_banned_web_query_or_url(f"{cand_u} {context_hint}")
