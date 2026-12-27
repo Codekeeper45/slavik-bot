@@ -15,7 +15,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "КОГДА: графики/гифки, стата, PDF/Office, монтаж (`ffmpeg`, `video_studio`), стримы, OCR, код/ZIP-проекты, скачать песню/файл. "
+                "КОГДА: создать и скинуть файлом/ZIP готовую программу, скрипт, сайт или проект; графики/гифки, стата, PDF/Office, монтаж (`ffmpeg`, `video_studio`), стримы, OCR, скачать песню/файл. "
                 "Docker (/workspace 250МБ). Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
                 "SDK: `package_files`, `inspect_artifact`, `render_preview`, `generate_arts_to_files`, `download_audio`, `download_media`, `fetch_file`, `extract_frames`, `inspect_video`, `media_*`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `compare_records`, `help_api`."
             ),
@@ -468,13 +468,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "КОГДА: прочитать переписку вокруг 1–6 #msg_id или всю цепочку ветки реплаев (mode='thread').",
+            "description": "КОГДА: переписка вокруг 1–6 #msg_id (window), ветка реплаев (thread) или полный текст без обрезки 420 симв. (full).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
                     "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 #msg_id батчем."},
-                    "mode": {"type": "string", "enum": ["window", "thread"]},
+                    "mode": {"type": "string", "enum": ["window", "thread", "full"]},
                     "before": {"type": "integer", "default": 8},
                     "after": {"type": "integer", "default": 8},
                 },
@@ -854,7 +854,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "Vision для 1–6 URL. compare_msg_id сравнит до 5 с фото из чата.",
+            "description": "Vision для 1–6 URL (вкл. страницы Tenor/Giphy → вернёт direct_url для send_web_image). compare_msg_id сравнит до 5 с фото из чата.",
             "parameters": {
                 "type": "object",
                 "properties": {

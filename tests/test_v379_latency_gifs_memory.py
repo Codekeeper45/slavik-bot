@@ -365,3 +365,12 @@ async def test_chat_read_context_full_mode_and_raw_out(tmp_path):
             end_call_scratch(tok)
     finally:
         await db.close()
+
+
+def test_chat_read_context_schema_exposes_full_mode():
+    from slavik_bot.tool_domains.schemas import TOOL_SCHEMAS
+
+    by_name = {t["function"]["name"]: t["function"] for t in TOOL_SCHEMAS}
+    crc = by_name["chat_read_context"]
+    assert "full" in crc["parameters"]["properties"]["mode"]["enum"]
+    assert "direct_url" in by_name["web_inspect_image"]["description"]
