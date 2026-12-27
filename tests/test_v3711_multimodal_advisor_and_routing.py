@@ -171,7 +171,8 @@ def test_style_coach_chain_drops_dead_403_models_and_keeps_live_fast_fallbacks()
         is_opencode_go_cooled=lambda: True,
     )
     chain = sc._style_coach_fallback_chain("custom/glm-5.3-flash", llm)
-    assert "custom/glm-5.3" in chain
+    assert "custom/gemini-4-helium" in chain
+    assert "custom/glm-5.3" not in chain
     assert "custom/glm-5.4" not in chain
     assert "custom/gemini-4-hydrogen" not in chain
     assert "custom/gemini-4-carbon" not in chain

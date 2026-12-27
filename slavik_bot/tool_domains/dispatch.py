@@ -169,18 +169,21 @@ class ToolDispatchMixin:
                         "creative": f"Творческий совет ({used_m}), факты не проверены",
                     }[mode_sc]
                     return wrap_untrusted(wrap_lbl, str(res_adv["idea"]))
-                mdl_sc = (
-                    str(c.chat.get("style_coach_model_override") or "").strip()
-                    or str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
-                    or DEFAULT_STYLE_CONSULT_MODEL
-                )
                 if args.get("mode") == "theory":
                     from .hypotheses import consult_theories
-                    fallback = await c.db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL)
+                    adv_primary = (
+                        str(await c.db.get_setting("creative_consult_model", DEFAULT_CREATIVE_ADVISOR_MODEL) or "").strip()
+                        or DEFAULT_CREATIVE_ADVISOR_MODEL
+                    )
                     return await consult_theories(
-                        c.llm, (mdl_sc, str(fallback or DEFAULT_STYLE_COACH_MODEL).strip()),
+                        c.llm, (adv_primary, "custom/deepseek-v4.1-flash-1017", "gpt-6-luna"),
                         goal=goal_sc, facts=facts_sc, draft=draft_sc,
                     )
+                mdl_sc = (
+                    str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
+                    or str(c.chat.get("style_coach_model_override") or "").strip()
+                    or DEFAULT_STYLE_CONSULT_MODEL
+                )
                 base_int_sc = (
                     str(c.chat.get("style_coach_intensity_override") or "").strip().lower()
                     or str(await c.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip().lower()

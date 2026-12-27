@@ -947,7 +947,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "КОГДА: world (узнать песню/игру/перса/мем/факт по фото/аудио/видео/тексту), intent (подтекст/намерение/ход), creative (боковой ход/байка), style (GLM), theory (гипотезы), muse. Медиа: message_id/media_id/file_path.",
+            "description": "Выбираешь сам: intent/world/creative/theory (Helium: смысл, логика, факты по фото/аудио/видео, ход) | style (GLM: дерзость, острый панч, характер) | muse. В тонком/остром моменте лучше спроси подходящего; если всё ясно — не зови.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -47,7 +47,8 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
    - `msg_id` (якорное сообщение эпизода) и `reaction_msg_id` (если был ответ человека),
    - `refs`: список визуальных/сообщенческих ссылок из эпизода (например `["msg:30265", "art:30341"]`), если реально участвовали.
 6. В `impressions` обновляй `dynamic_note` (короткое пересматриваемое впечатление о человеке до 180 симв., БЕЗ канцелярита «Пока присматриваюсь: …») ТОЛЬКО если реально появилось новое живое понимание этого человека.
-7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы/волнующие истории конкретного человека (`user_id > 0`).
+7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы/волнующие истории конкретного человека (`user_id > 0`), которых ещё нет в списке ОТКРЫТЫХ ХВОСТОВ ниже.
+   В `resolve_open_loops` перечисли числовые ID из списка ОТКРЫТЫХ ХВОСТОВ, которые в этих эпизодах уже выполнены, доставлены или сняты (чтобы закрытые задачи не висели в памяти!).
 8. В `visual_memories` сохраняй картинку/арт/стикер ТОЛЬКО если он реально зацепил Славика или стал локальной шуткой с человеком (НЕ технические скриншоты командной строки!).
 9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
 10. В `used_in_reply` (ОБЯЗАТЕЛЬНО проверь каждый эпизод, где есть строки `Показано для #reply_id M-memory_id`!): укажи КАЖДОЕ показанное воспоминание `M-memory_id`, чей факт, кличка, хобби, прошлый эпизод, черта человека или локальный мем реально отразился в доставленной реплике Славика `#reply_id` (даже если Славик перефразировал его или мягко обыграл в шутке). `reply_id` и `memory_id` — целые числа (например `M-456` → `456`), `quote` — точная дословная подстрока длиной от 6 символов прямо из текста `Доставлено #reply_id`. Не игнорируй это поле! Возвращай `[]` ТОЛЬКО если ни одна деталь показанных воспоминаний вообще не отразилась в ответе.
@@ -64,6 +65,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
   "open_loops": [
     {"user_id": 123, "statement": "что осталось незакрытым", "msg_id": 30340, "salience": 7}
   ],
+  "resolve_open_loops": [32841],
   "visual_memories": [
     {"user_id": 123, "statement": "почему эта картинка/арт/стикер запомнились Славику", "refs": ["msg:30265", "art:30341"], "cues": ["театр", "фурина"], "salience": 7}
   ],
@@ -535,10 +537,28 @@ async def run_chat_afterthought(
         except Exception:
             pass
 
+    active_loop_lines: list[str] = []
+    valid_open_loop_ids: set[int] = set()
+    try:
+        cur_ol = await memory_engine.ro_conn.execute(
+            """SELECT id, statement FROM memory_items
+               WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active' AND superseded_by_id IS NULL
+               ORDER BY id DESC LIMIT 8""",
+            (cid,),
+        )
+        for olr in await cur_ol.fetchall():
+            oid = int(olr["id"] or 0)
+            if oid > 0:
+                valid_open_loop_ids.add(oid)
+                active_loop_lines.append(f"• id={oid}: {str(olr['statement'] or '')[:140]}")
+    except Exception:
+        pass
+
     chat_title = str((chat or {}).get("title") or cid)
     user_payload = (
         f"Чат: {chat_title} (id={cid})\n"
         + ("ТЕКУЩИЕ ВПЕЧАТЛЕНИЯ ОБ УЧАСТНИКАХ:\n" + "\n".join(p_cards) + "\n\n" if p_cards else "")
+        + ("ТЕКУЩИЕ ОТКРЫТЫЕ ХВОСТЫ (закрывай выполненные через resolve_open_loops, не плоди дубли):\n" + "\n".join(active_loop_lines) + "\n\n" if active_loop_lines else "")
         + "=== ВХОДНЫЕ ЭПИЗОДЫ И ИСХОДЫ ===\n"
         + "\n\n".join(ep_blocks)
     )
@@ -580,7 +600,25 @@ async def run_chat_afterthought(
         chat_id=cid,
     )
 
-    applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0}
+    applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "resolved_open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0}
+    raw_res_loops = parsed.get("resolve_open_loops")
+    if isinstance(raw_res_loops, list) and valid_open_loop_ids:
+        for rl_raw in raw_res_loops[:8]:
+            rl_id = _to_int(rl_raw)
+            if rl_id > 0 and rl_id in valid_open_loop_ids:
+                try:
+                    m_res = await memory_engine.change_item(
+                        item_id=rl_id,
+                        op="resolve_loop",
+                        actor_user_id=0,
+                        authority_tier=int(AuthorityTier.PEER_ASSERTION),
+                        reason="afterthought: задача выполнена/снята в диалоге",
+                        expected_chat_id=cid,
+                    )
+                    if m_res.get("ok"):
+                        applied["resolved_open_loops"] += 1
+                except Exception:
+                    pass
     raw_uir = parsed.get("used_in_reply")
     applied["used_in_reply_raw"] = len(raw_uir) if isinstance(raw_uir, list) else 0
     applied["used_in_reply"] = await _credit_replies(memory_engine, parsed, evidence)

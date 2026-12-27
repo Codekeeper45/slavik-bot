@@ -937,19 +937,39 @@ class MemoryEngine:
                     series_id = f"{family}:{cid}:{sub_uid}:{slot_key}"
                     ver_num = 1
             else:
-                # Exact duplicate guard for slotless items (preserves original authored_at, prevents 6x copies!)
+                # Exact + semantic-token duplicate guard for open_loops (prevents 4x copies of the same task!)
                 if kind == "open_loop" or family == "open_loop":
                     norm_new = _norm_alias(statement)
                     if norm_new:
+                        def _ol_stems(txt_s: str) -> set[str]:
+                            return {w[:6] for w in _TOKEN_RE.findall(_norm_alias(txt_s)) if len(w) >= 4}
+
+                        new_stems = _ol_stems(statement)
                         cur_ol = await self.conn.execute(
-                            """SELECT id, series_id, version_num, salience, authored_at, statement
+                            """SELECT id, series_id, version_num, salience, authored_at, statement, subject_user_id
                                FROM memory_items
-                               WHERE scope_chat_id = ? AND family = ? AND kind = ? AND subject_user_id = ?
+                               WHERE scope_chat_id = ? AND family = ? AND kind = ?
                                  AND status = 'active' AND superseded_by_id IS NULL""",
-                            (cid, family, kind, sub_uid),
+                            (cid, family, kind),
                         )
                         for row_ol in await cur_ol.fetchall():
-                            if _same_statement(row_ol["statement"], statement):
+                            ol_uid = int(row_ol["subject_user_id"] or 0)
+                            # Match same subject user, or when either side is chat-wide (0)
+                            if sub_uid > 0 and ol_uid > 0 and ol_uid != sub_uid:
+                                continue
+                            is_dup = _same_statement(row_ol["statement"], statement)
+                            if not is_dup and len(new_stems) >= 2:
+                                old_stems = _ol_stems(row_ol["statement"])
+                                if len(old_stems) >= 2:
+                                    inter = len(new_stems & old_stems)
+                                    min_sz = min(len(new_stems), len(old_stems))
+                                    union_sz = len(new_stems | old_stems)
+                                    if inter >= 2 and (
+                                        (inter / max(1, min_sz)) >= 0.55
+                                        or (inter / max(1, union_sz)) >= 0.45
+                                    ):
+                                        is_dup = True
+                            if is_dup:
                                 new_sal = max(int(row_ol["salience"] or 5), max(1, min(10, int(salience))))
                                 await self.conn.execute(
                                     "UPDATE memory_items SET salience = ?, last_confirmed_at = ?, modified_at = ? WHERE id = ?",

@@ -4706,6 +4706,7 @@ class SlavikUserbot:
         is_owner: bool,
         sandbox_allowed: bool,
         shared_groups: Sequence[dict[str, Any]] = (),
+        consult_only_advisors: bool = False,
     ) -> str:
         """Objective live capability & DM-policy facts for the current sender/chat (never hardcoded lore)."""
         bits: list[str] = []
@@ -4738,6 +4739,12 @@ class SlavikUserbot:
             bits.append("песочница python_repl (/workspace): доступна" + (" (+ /chat_workspace ro)" if is_owner else ""))
         else:
             bits.append("песочница python_repl: недоступна для этого отправителя")
+        if consult_only_advisors:
+            bits.append(
+                "советники style_consult (по твоему выбору, без навязчивых автоподсказок): "
+                "Helium (intent/world/creative/theory — смысл, логика, факты и медиа) и GLM (style — дерзость, острый панч, характер); "
+                "в тонком или остром моменте лучше позвать подходящего советника, а когда всё просто — решай сам"
+            )
         if bool(chat.get("allow_art", 1)):
             bits.append("арты: вкл")
         if bool(chat.get("allow_voice", 1)):
@@ -5956,6 +5963,7 @@ class SlavikUserbot:
                     is_owner=eff_is_owner,
                     sandbox_allowed=sandbox_allowed,
                     shared_groups=shared_groups,
+                    consult_only_advisors=(_sc_enabled and _sc_mode == "consult_only"),
                 ),
             )
             _pre_marks.append(("context", time.monotonic()))

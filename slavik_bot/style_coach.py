@@ -724,41 +724,28 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
     if low.startswith("custom/"):
         wire = low.split("/", 1)[1]
         if wire.startswith("gemini-"):
-            if oc_ok:
-                raw.append(DEFAULT_STYLE_COACH_MODEL)
-            for cand in (
-                "custom/deepseek-v4.1-flash-1017",
-                "custom/glm-5.3-flash",
-                "custom/glm-5.3",
-            ):
+            for cand in ("custom/deepseek-v4.1-flash-1017",):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         elif wire.startswith("deepseek-"):
-            if oc_ok:
-                raw.append(DEFAULT_STYLE_COACH_MODEL)
-            for cand in ("custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
+            for cand in ("custom/gemini-4-helium", "custom/glm-5.3-flash"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         elif wire.startswith("glm-"):
             if oc_ok:
                 raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
-            alt_cands = (
-                ("custom/deepseek-v4.1-flash-1017", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium")
-                if wire == "glm-5.4"
-                else ("custom/deepseek-v4.1-flash-1017", "custom/glm-5.3", "custom/gemini-4-helium", "custom/glm-5.3-flash")
-            )
-            for cand in alt_cands:
+            for cand in ("custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         else:
-            for cand in ("custom/deepseek-v4.1-flash-1017", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
+            for cand in ("custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
             pref = f"custom/{wire}"
-            for cand in (pref, "custom/deepseek-v4.1-flash-1017", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
+            for cand in (pref, "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
                 if cand == pref or _is_custom_model_available(llm, cand):
                     raw.append(cand)
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
@@ -987,12 +974,11 @@ async def generate_style_coach_hint(
         f"[ПОСЛЕДНЕЕ СООБЩЕНИЕ] Автор: {cur_sender}{owner_tag}: {(trigger_text or '').strip()}\n"
         f"ВАЖНО ПРО АВТОРОВ: сейчас тебе пишет именно {cur_sender}. НЕ путай его с другими участниками из «Последние реплики» — не приписывай {cur_sender} чужие слова, покупки или мемы!\n\n"
         + (
-            f"Славик сам советуется с тобой (догадка по контексту, подтекст, смелый ход или живая подача).\n{consult_request.strip()[:3500]}\n\n"
-            "Задача советника (GLM 5.4): GPT часто буксует там, где нет прямой цитаты в источнике, и срывается в «подтверждения нет». "
-            "Помоги ему додумать картину по контексту и здравому смыслу:\n"
-            "1) Если не хватает прямых фактов или ситуация двусмысленная — сформулируй самую правдоподобную живую догадку/вывод "
-            "(честно как догадку: «походу / скорее всего / видимо / 1 из 2»), объясни подтекст в 1–2 фразах и предложи 1 конкретный смелый ход без переспросов.\n"
-            "2) Дай 2 коротких живых варианта ответа в дерзком разговорном голосе Славика (опираясь на переданные факты + явную догадку, но не выдумывая цитат/цифр). "
+            f"Славик сам позвал тебя именно за дерзостью, острым панчем, характером и живой подачей.\n{consult_request.strip()[:3500]}\n\n"
+            "Задача советника по дерзости и панчам (GLM): логику, проверку фактов и смысл Славик разбирает сам или через Helium. "
+            "От тебя НЕ нужна лекция, пересказ или выдуманные факты/цифры — нужен именно характер, искра и хлёсткий слог:\n"
+            "1) Почувствуй нерв момента (подкол, наезд, абсурд, живой флирт, ирония) и сформулируй 1 короткий острый угол/поворот.\n"
+            "2) Дай 2 коротких, дерзких, по-настоящему живых варианта панча/реплики в голосе Славика (через тонкий укол, самоиронию, абсурд или резкий разворот — без тупого «сам дурак», без канцелярита и без выдумывания новых фактов). "
             "Без «подтверждения нет», «я зря», «сорян», «А, точно» и ассистентских штампов."
             if (consult_request or "").strip()
             else (
@@ -1438,18 +1424,17 @@ def _build_advisor_candidate_chain(
         if allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
     else:
-        # Text-only: ZERO Google API key usage! Route via blind-proven models on ikhdev & CliProxy.
-        # Blind A/B bench (v37.13): deepseek-v4.1-flash-1017 scored 8.25 INTENT / 10.00 CONTROLS on intent decoding vs 5.33 qwen4-max.
+        # Text-only: ZERO Google API key usage! Helium primary -> DeepSeek (intent) / Qwen4-Max (world) -> Luna (no 503-prone custom/glm-5.3!).
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (
-            ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/qwen4-max")
+            ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/qwen4-max")
             if mode == "intent"
-            else ("custom/qwen4-max", "custom/deepseek-v4.1-flash-1017", "custom/glm-5.3", "gpt-6-luna", "custom/glm-5.3-flash")
+            else ("custom/qwen4-max", "custom/deepseek-v4.1-flash-1017", "gpt-6-luna")
         )
         for cand in text_cands:
             _add(cand)
-        if fb:
+        if fb and "glm-5.3" != fb.rsplit("/", 1)[-1].lower():
             _add(fb)
 
     uncooled = [c for c in raw if not _is_style_model_cooled(llm, c)]

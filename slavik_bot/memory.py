@@ -30,8 +30,9 @@ _SYS_COMPRESS_HISTORY = (
     "   - hall=\"preferences\": явные правила/вкусы чата.\n"
     "   - hall=\"self\": яркое новое мнение, вкус или принципиальная позиция, которую ты сам (строки «Славик (ты)») чётко сформулировал "
     "(НЕ бытовые реплики про время/статус/модель и НЕ перезапись канона — только кандидат на рассмотрение Славиком). Добавь короткий \"topic\" (2–4 слова).\n"
-    "ВАЖНО (антидубль ситуаций): если событие/спор — это ПРОДОЛЖЕНИЕ уже активной ситуации из списка ниже, "
-    "укажи её числовой \"update_situation_id\" (обнови её вместо создания дубликата!) или пропусти, если ничего существенно нового не произошло.\n"
+    "ВАЖНО (антидубль ситуаций и закрытие хвостов): если событие/спор — это ПРОДОЛЖЕНИЕ уже активной ситуации из списка ниже, "
+    "укажи её числовой \"update_situation_id\" (обнови её вместо создания дубликата!) или пропусти, если ничего существенно нового не произошло. "
+    "Если обещание/просьба из списка ОТКРЫТЫХ ХВОСТОВ уже выполнены или сняты в новых сообщениях — укажи их числовые ID в \"resolve_open_loops\" (и не дублируй открытые хвосты в \"palace\").\n"
     "НЕ выдумывай фактов и не добавляй бытовой мусор (если ярких мемов/обещаний нет — верни \"palace\": []).\n"
     "ИСТОЧНИКИ: в \"src\" перечисли номера (#id) 1–4 сообщений из НОВЫХ СООБЩЕНИЙ, где это реально прозвучало; "
     "людей называй так, как подписаны авторы именно этих строк. Не можешь указать источник — не пиши запись.\n"
@@ -41,7 +42,8 @@ _SYS_COMPRESS_HISTORY = (
     "  \"summary\": \"обновлённая выжимка чата до 1200 симв\",\n"
     "  \"palace\": [\n"
     "    {\"hall\": \"memes|open_loops|events|facts|domain|preferences|self\", \"topic\": \"тема (для hall=self или hall=domain)\", \"quote\": \"краткая самодостаточная запись\", \"keywords\": \"3-6 ключевых слов\", \"salience\": 6, \"update_situation_id\": null, \"src\": [12345]}\n"
-    "  ]\n"
+    "  ],\n"
+    "  \"resolve_open_loops\": []\n"
     "}"
 )
 _SYS_DAILY_PULSE = (
@@ -681,6 +683,33 @@ class MemoryManager:
             return "", []
         return clean, []
 
+    @staticmethod
+    def _parse_resolved_open_loops(raw: str) -> list[int]:
+        txt = (raw or "").strip()
+        if not txt:
+            return []
+        clean = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
+        clean = re.sub(r"\s*```\s*$", "", clean).strip()
+        m = re.search(r"\{.*\}", clean, flags=re.S)
+        if not m:
+            return []
+        try:
+            obj = json.loads(m.group(0))
+        except (ValueError, TypeError):
+            return []
+        vals = obj.get("resolve_open_loops") if isinstance(obj, dict) else None
+        if not isinstance(vals, list):
+            return []
+        out: list[int] = []
+        for x in vals[:10]:
+            try:
+                xi = int(x)
+                if xi > 0 and xi not in out:
+                    out.append(xi)
+            except (TypeError, ValueError):
+                continue
+        return out
+
     async def get_aux_model(self, chat_id: Optional[int] = None) -> str:
         default_aux = getattr(getattr(self.llm, "settings", None), "default_aux_model", "") or "opencode-go/deepseek-v4.1-flash"
         if chat_id is not None and int(chat_id) != 0:
@@ -819,6 +848,8 @@ class MemoryManager:
         prev = summary.get("rolling_summary") or ""
         active_sits_txt = ""
         active_sit_ids: set[int] = set()
+        active_loops_txt = ""
+        active_loop_ids: set[int] = set()
         if self.memory_engine is not None:
             try:
                 await self.memory_engine.ensure_schema()
@@ -835,6 +866,17 @@ class MemoryManager:
                 if s_rows:
                     active_sit_ids = {int(r["id"]) for r in s_rows}
                     active_sits_txt = "\n".join(f"- id={r['id']}: {str(r['title'] or '')[:70]} — {str(r['statement'] or '')[:100]}" for r in s_rows)
+                cur_al = await self.memory_engine.conn.execute(
+                    """SELECT id, statement
+                       FROM memory_items
+                       WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active' AND superseded_by_id IS NULL
+                       ORDER BY id DESC LIMIT 8""",
+                    (int(chat_id),),
+                )
+                l_rows = await cur_al.fetchall()
+                if l_rows:
+                    active_loop_ids = {int(r["id"]) for r in l_rows}
+                    active_loops_txt = "\n".join(f"- id={r['id']}: {str(r['statement'] or '')[:120]}" for r in l_rows)
             except Exception:
                 pass
         # v13: NEVER feed canon self_* titles into compressor (prevented E-8/9/10 worldview overwrites by trivial remarks!)
@@ -842,6 +884,7 @@ class MemoryManager:
         user_payload = (
             (f"О СЕБЕ (темы, которые у тебя уже есть): {self_topics_txt}\n\n" if self_topics_txt else "")
             + (f"УЖЕ АКТИВНЫЕ СИТУАЦИИ ЧАТА (НЕ плоди дубли, обновляй через update_situation_id!):\n{active_sits_txt}\n\n" if active_sits_txt else "")
+            + (f"ОТКРЫТЫЕ ХВОСТЫ ЧАТА (закрывай выполненные через resolve_open_loops, НЕ дублируй в palace!):\n{active_loops_txt}\n\n" if active_loops_txt else "")
             + f"ПРЕДЫДУЩАЯ ВЫЖИМКА:\n{prev or '(пусто)'}\n\n"
             + f"НОВЫЕ СООБЩЕНИЯ:\n{chunk_text}"
         )
@@ -859,7 +902,9 @@ class MemoryManager:
                     max_tokens=2400,
                     session_key=f"compress_{chat_id}",
                 )
-            new_sum, palace_items = self._parse_compress_response(res.get("content") or "")
+            raw_comp_txt = res.get("content") or ""
+            new_sum, palace_items = self._parse_compress_response(raw_comp_txt)
+            resolved_loop_ids = self._parse_resolved_open_loops(raw_comp_txt)
             new_sum = normalize_owner_name(new_sum)
             if new_sum:
                 first_id = int(to_fold[0]["msg_id"])
@@ -873,6 +918,19 @@ class MemoryManager:
                 new_open_loops = 0
                 if self.memory_engine is not None:
                     from .memory_engine.equations import AuthorityTier
+                    for rl_id in resolved_loop_ids:
+                        if rl_id in active_loop_ids:
+                            try:
+                                await self.memory_engine.change_item(
+                                    item_id=rl_id,
+                                    op="resolve_loop",
+                                    actor_user_id=0,
+                                    authority_tier=int(AuthorityTier.PEER_ASSERTION),
+                                    reason="s2_compress: выполнено в новых сообщениях",
+                                    expected_chat_id=int(chat_id),
+                                )
+                            except Exception:
+                                pass
                     fold_by_id = {int(m["msg_id"]): m for m in to_fold}
                     for it in palace_items[:5]:
                         it["quote"] = normalize_owner_name(it["quote"])
