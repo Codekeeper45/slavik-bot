@@ -60,6 +60,20 @@ def test_style_coach_sharp_cards_include_raw_edge():
     assert "мат" in style_coach.INTENSITY_DESCRIPTIONS["spicy"].lower()
 
 
+def test_dynamic_modular_spicy_only_when_raw_edge_active():
+    fn = style_coach.resolve_turn_style_intensity
+    # Normal base slavik on calm/joy/warm turns stays strictly untouched (`sharp`)
+    assert fn("sharp", persona_id="slavik", affect_levels=()) == "sharp"
+    assert fn("sharp", persona_id="slavik", affect_levels=(("joy", 2), ("trickster", 1))) == "sharp"
+    assert fn("sharp", persona_id="slavik", affect_levels=(("warm", 2),)) == "sharp"
+    # Dynamically elevates to `spicy` ONLY when emotion_v35 activates `raw_edge` for this user
+    assert fn("sharp", persona_id="slavik", affect_levels=(("pissed", 2), ("raw_edge", 2))) == "spicy"
+    # Crisis/restraint immediately suppresses elevation
+    assert fn("sharp", persona_id="slavik", affect_levels=(("raw_edge", 2),), affect_stop=True) == "sharp"
+    # Explicit chat override still wins
+    assert fn("sharp", chat_override="soft", persona_id="slavik", affect_levels=(("raw_edge", 2),)) == "soft"
+
+
 def test_glued_bpe_cjk_armenian_tail_stripped_while_legit_languages_kept():
     from slavik_bot.tg_client import SlavikUserbot
 

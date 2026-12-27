@@ -5256,15 +5256,16 @@ class SlavikUserbot:
             _sc_h_ratio_s = str(await self.db.get_setting("style_coach_helium_ratio", "0") or "0").strip()
             _sc_h_mdl = str(await self.db.get_setting("style_coach_helium_model", "") or "").strip()
             _chat_int_ov = str(chat.get("style_coach_intensity_override") or "").strip()
-            _is_raw_mode = (
-                str(chat.get("persona_id") or "").strip() == "slavik_raw"
-                or "raw_edge" in str(chat.get("persona_facets") or "")
-            )
-            _sc_int = (
-                _chat_int_ov
-                or ("spicy" if _is_raw_mode else "")
-                or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
+            _base_sc_int = (
+                str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
                 or DEFAULT_STYLE_COACH_INTENSITY
+            )
+            from .style_coach import resolve_turn_style_intensity
+            _sc_int = resolve_turn_style_intensity(
+                _base_sc_int,
+                chat_override=_chat_int_ov,
+                persona_id=str(chat.get("persona_id") or ""),
+                pinned_facets=str(chat.get("persona_facets") or ""),
             )
             _sc_prm = str(await self.db.get_setting("style_coach_prompt", "") or "").strip()
             _sc_extra_ctx = ""
@@ -5349,6 +5350,14 @@ class SlavikUserbot:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
             affect = await appraisal.snapshot() if appraisal else TurnAffect()
+            _sc_int = resolve_turn_style_intensity(
+                _base_sc_int,
+                chat_override=_chat_int_ov,
+                persona_id=str(chat.get("persona_id") or ""),
+                pinned_facets=str(chat.get("persona_facets") or ""),
+                affect_levels=affect.levels,
+                affect_stop=affect.stop,
+            )
             if appraisal and getattr(self, "_historical_shadow", False):
                 self._historical_voice["affect"] = appraisal.metrics
                 self._historical_voice["anchor_chars"] = len(affect.anchor)

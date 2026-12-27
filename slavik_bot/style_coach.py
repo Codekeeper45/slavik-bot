@@ -527,6 +527,32 @@ _HELIUM_WARM_CARDS = frozenset({"warm", "flustered", "joy", "excited", "trickste
 _HELIUM_SHARP_CARDS = frozenset({"pissed", "rival", "cool_cocky", "raw_edge"})
 
 
+def resolve_turn_style_intensity(
+    base_intensity: str,
+    *,
+    chat_override: str = "",
+    persona_id: str = "",
+    pinned_facets: str = "",
+    affect_levels: Sequence[tuple[str, int]] = (),
+    affect_stop: bool = False,
+) -> str:
+    """Resolve effective StyleCoach intensity for this turn (elevates to `spicy` dynamically while `raw_edge` is active)."""
+    ov = str(chat_override or "").strip().lower()
+    if ov:
+        return ov
+    base = str(base_intensity or "").strip().lower() or DEFAULT_STYLE_COACH_INTENSITY
+    if affect_stop:
+        return base
+    active_ids = {str(k) for k, _ in (affect_levels or ())}
+    if (
+        str(persona_id or "").strip() == "slavik_raw"
+        or "raw_edge" in str(pinned_facets or "")
+        or "raw_edge" in active_ids
+    ):
+        return "spicy"
+    return base
+
+
 def _style_coach_streaks(llm: Any) -> dict[int, tuple[str, int]]:
     st = getattr(llm, "_style_coach_streaks", None)
     if not isinstance(st, dict):
