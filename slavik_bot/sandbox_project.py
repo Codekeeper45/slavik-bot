@@ -450,15 +450,40 @@ class ProjectCheckMixin:
             return _img_result("pymupdf", pages_rendered=req_pages[:6], total_pages=total)
 
         if ext in (".html", ".htm"):
+            html_txt = target.read_text(encoding="utf-8", errors="replace")
+            has_scripts = bool(re.search(r"<script\b", html_txt, re.I))
+            vw = max(200, min(2400, int(viewport[0]))) if (viewport and len(viewport) == 2) else 1280
+            vh = max(200, min(2400, int(viewport[1]))) if (viewport and len(viewport) == 2) else 800
+            rpc_fn = getattr(self, "_rpc_invoke", None)
+            if callable(rpc_fn) and not pages:
+                try:
+                    rel_src = target.relative_to(root).as_posix()
+                    br = rpc_fn(
+                        "render_html_browser",
+                        path=rel_src,
+                        output=dest.name,
+                        width=vw,
+                        height=vh,
+                    )
+                    if isinstance(br, dict) and br.get("ok") and dest.is_file():
+                        return {
+                            "ok": True,
+                            "path": f"/workspace/{dest.name}",
+                            "width": int(br.get("width") or vw),
+                            "height": int(br.get("height") or vh),
+                            "bytes": int(br.get("bytes") or dest.stat().st_size),
+                            "renderer": str(br.get("renderer") or "chromium_headless"),
+                            "js_executed": bool(br.get("js_executed", True)),
+                            "has_scripts": has_scripts,
+                        }
+                except Exception:
+                    pass
+
             import fitz
             import weasyprint
 
-            html_txt = target.read_text(encoding="utf-8", errors="replace")
-            has_scripts = bool(re.search(r"<script\b", html_txt, re.I))
             stylesheets = []
             if viewport and len(viewport) == 2:
-                vw = max(200, min(2400, int(viewport[0])))
-                vh = max(200, min(2400, int(viewport[1])))
                 stylesheets.append(weasyprint.CSS(string=f"@page {{ size: {vw}px {vh}px; margin: 0; }}"))
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
                 tmp_pdf = Path(tf.name)

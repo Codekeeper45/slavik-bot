@@ -170,6 +170,16 @@ class SandboxBridgeMixin:
             self._consume_rpc_budget("vision", non_owner_max=5)
             return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""))
 
+        if method == "render_html_browser":
+            self._consume_rpc_budget("vision", non_owner_max=8, owner_max=20)
+            return await self._do_render_html_browser(
+                path=str(args.get("path") or ""),
+                output=str(args.get("output") or ""),
+                width=int(args.get("width") or 1280),
+                height=int(args.get("height") or 800),
+                wait_ms=int(args.get("wait_ms") or 1500),
+            )
+
         if method == "ocr_vlm":
             self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
             tgt = args.get("target")
@@ -2280,5 +2290,159 @@ class SandboxBridgeMixin:
             }
 
         raise ValueError(f"Неизвестный RPC метод песочницы: {method}")
+
+    @staticmethod
+    def _find_headless_chromium() -> tuple[Optional[Path], bool]:
+        """Locate an already-installed headless Chromium binary on the host (0 extra Docker image size).
+        Returns `(binary_path, needs_headless_new_flag)`."""
+        import shutil as _shutil
+
+        cache_root = Path.home() / ".cache" / "ms-playwright"
+        if cache_root.is_dir():
+            # Prefer lightweight chrome-headless-shell first
+            shells = sorted(
+                cache_root.glob("chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell"),
+                reverse=True,
+            )
+            for p in shells:
+                if p.is_file() and os.access(p, os.X_OK):
+                    return p, False
+            chromes = sorted(cache_root.glob("chromium-*/chrome-*/chrome"), reverse=True)
+            for p in chromes:
+                if p.is_file() and os.access(p, os.X_OK):
+                    return p, True
+        for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+            found = _shutil.which(name)
+            if found:
+                return Path(found), True
+        return None, False
+
+    async def _do_render_html_browser(
+        self,
+        *,
+        path: str,
+        output: str = "",
+        width: int = 1280,
+        height: int = 800,
+        wait_ms: int = 1500,
+    ) -> dict[str, Any]:
+        """Render a workspace HTML file to PNG using host headless Chromium with full CSS/JS
+        while blocking ALL outbound & localhost network access (`--proxy-server=127.0.0.1:1`)."""
+        c = self.ctx
+        if c.sandbox is None:
+            return {"ok": False, "error": "sandbox_unavailable"}
+        bin_path, need_headless_flag = self._find_headless_chromium()
+        if bin_path is None:
+            return {"ok": False, "error": "chromium_unavailable"}
+
+        ws_root = self._ws_root().resolve()
+        src = c.sandbox.resolve_workspace_path(c.chat_id, path, is_owner=c.is_owner, for_write=False)
+        if not src.is_file() or src.is_symlink() or src.suffix.lower() not in (".html", ".htm"):
+            return {"ok": False, "error": "invalid_html_path"}
+        if src.stat().st_size > 8 * 1024 * 1024:
+            return {"ok": False, "error": "html_too_large"}
+
+        vw = max(240, min(2400, int(width or 1280)))
+        vh = max(240, min(2400, int(height or 800)))
+        wms = max(300, min(5000, int(wait_ms or 1500)))
+        out_name = _safe_fname(output, f"preview_{src.stem}.png")
+        if not out_name.lower().endswith(".png"):
+            out_name += ".png"
+
+        asset_exts = frozenset({
+            ".html", ".htm", ".css", ".js", ".mjs", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+            ".woff", ".woff2", ".ttf", ".otf", ".json",
+        })
+        with tempfile.TemporaryDirectory(prefix="slavik_html_shot_") as td:
+            td_p = Path(td)
+            staged_dir = td_p / "site"
+            prof_dir = td_p / "prof"
+            out_png = td_p / "shot.png"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            prof_dir.mkdir(parents=True, exist_ok=True)
+
+            # Copy target HTML + safe sibling local assets (no symlinks, bounded size)
+            src_parent = src.parent.resolve()
+            copied_bytes = 0
+            copied_files = 0
+            staged_html = staged_dir / src.name
+            raw_html = src.read_bytes()
+            staged_html.write_bytes(raw_html)
+            copied_bytes += len(raw_html)
+            copied_files += 1
+            if src_parent.is_relative_to(ws_root):
+                for item in sorted(src_parent.iterdir()):
+                    if copied_files >= 40 or copied_bytes >= 12 * 1024 * 1024:
+                        break
+                    if item == src or item.is_symlink() or not item.is_file():
+                        continue
+                    if item.suffix.lower() not in asset_exts:
+                        continue
+                    try:
+                        sz = item.stat().st_size
+                        if sz <= 0 or sz > 4 * 1024 * 1024 or (copied_bytes + sz) > 12 * 1024 * 1024:
+                            continue
+                        (staged_dir / item.name).write_bytes(item.read_bytes())
+                        copied_bytes += sz
+                        copied_files += 1
+                    except Exception:
+                        continue
+
+            cmd = [str(bin_path)]
+            if need_headless_flag:
+                cmd.append("--headless=new")
+            cmd.extend([
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--hide-scrollbars",
+                f"--user-data-dir={prof_dir}",
+                "--proxy-server=http://127.0.0.1:1",
+                "--proxy-bypass-list=<-loopback>",
+                "--disable-background-networking",
+                "--disable-extensions",
+                f"--virtual-time-budget={wms}",
+                f"--window-size={vw},{vh}",
+                f"--screenshot={out_png}",
+                staged_html.as_uri(),
+            ])
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                return {"ok": False, "error": "chromium_timeout"}
+
+            if proc.returncode != 0 or not out_png.is_file() or out_png.stat().st_size < 64:
+                err_s = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:200]
+                return {"ok": False, "error": f"chromium_failed(rc={proc.returncode}): {err_s}"}
+
+            png_bytes = out_png.read_bytes()
+            if len(png_bytes) > 20 * 1024 * 1024:
+                return {"ok": False, "error": "screenshot_too_large"}
+
+        from PIL import Image
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            real_w, real_h = im.size
+
+        dest = c.sandbox.resolve_workspace_path(c.chat_id, out_name, is_owner=c.is_owner, for_write=True)
+        safe_write_workspace(dest, png_bytes, root=ws_root)
+        return {
+            "ok": True,
+            "path": f"/workspace/{dest.name}",
+            "width": int(real_w),
+            "height": int(real_h),
+            "bytes": len(png_bytes),
+            "renderer": "chromium_headless",
+            "js_executed": True,
+        }
 
     # ---------- Shared guarded actions (direct tools + sandbox RPC) ----------

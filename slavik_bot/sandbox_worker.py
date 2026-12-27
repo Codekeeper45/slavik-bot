@@ -1965,7 +1965,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
             "check_project(path,commands=[['python','-m','pytest','-q']]) проверяет дерево или ZIP, синтаксис Python, импорты и запускает заданные проверки в песочнице. По умолчанию без запуска.",
-            "package_files(paths, output='') -> пакует файлы/папки в проверенный ZIP в корне /workspace (sha256, archive_verified) · inspect_artifact(path) -> факты по ZIP/картинке/видео/PDF/HTML/SVG/коду · render_preview(path, output='', viewport=None, pages=None) -> PNG-превью для SVG/PDF/статичного HTML(WeasyPrint, js_executed=False)/видео/GIF.",
+            "package_files(paths, output='') -> пакует файлы/папки в проверенный ZIP в корне /workspace (sha256, archive_verified) · inspect_artifact(path) -> факты по ZIP/картинке/видео/PDF/HTML/SVG/коду · render_preview(path, output='', viewport=None, pages=None) -> PNG-превью для SVG/PDF/HTML(живой Chromium с JS и CSS -> фолбэк WeasyPrint)/видео/GIF.",
             "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') [2..10 фото/видео одним сообщением] / send_file(path, caption='', filename='', as_gif=False) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
             "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
             "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",

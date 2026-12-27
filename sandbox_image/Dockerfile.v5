@@ -54,7 +54,11 @@ RUN pip install --no-cache-dir \
         weasyprint \
         pydub \
         soundfile \
-        seaborn
+        seaborn \
+        python-pptx \
+        markdown \
+        jinja2 \
+        fpdf2
 
 USER sandbox
 WORKDIR /workspace
