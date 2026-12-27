@@ -307,11 +307,12 @@ _FORBIDDEN_WORKER_TOOLS = frozenset({
 TOOL_SCHEMA = schema(
     "background_task",
     "Долгое поручение в фоне (полный scan в toster_archive, анализ, монтаж, арты, python_repl). "
-    "start: передай в task цель, #msg_id и ожидаемый результат. Воркер сам ответит в чат. "
-    "status: ход и ID. note: уточнение для job_id, для правки конкретного рисунка укажи art_job_id. cancel: отмена.",
+    "start: передай в task цель, #msg_id и ожидаемый результат (опц. deliverables — список ожидаемых артефактов). "
+    "Воркер сам ответит в чат. status: ход и ID. note: уточнение для job_id, для правки рисунка — art_job_id. cancel: отмена.",
     {
         "action": {"type": "string", "enum": ["start", "status", "note", "cancel"]},
         "task": {"type": "string", "maxLength": 2500},
+        "deliverables": {"type": "array", "items": {"type": "string", "maxLength": 160}, "maxItems": 12},
         "note": {"type": "string", "maxLength": 1200},
         "art_job_id": {"type": "string"},
         "focus": {"type": "string", "enum": ["auto", "archive", "video", "music", "sandbox", "research"]},
@@ -354,7 +355,7 @@ def _tool_timeout_sec(fn: str, args: dict[str, Any]) -> float:
     if fn == "video_director":
         return 600.0
     if fn == "python_repl":
-        return 420.0
+        return 690.0
     if fn == "toster_archive" and str(args.get("action") or "").strip().lower() in ("mashup", "scan"):
         return 420.0
     if fn == "generate_music":
@@ -387,6 +388,10 @@ async def slavik_finalize_work_reply(
     delivery_state: Optional[dict[str, Any]] = None,
     max_chars_hint: int = 0,
     is_owner: bool = False,
+    deliverables: Optional[list[str]] = None,
+    elapsed_sec: Optional[float] = None,
+    steps_used: Optional[int] = None,
+    timed_out: bool = False,
 ) -> str:
     """Run Slavik's own finishing turn over a completed background work result.
 
@@ -400,7 +405,15 @@ async def slavik_finalize_work_reply(
     raw = (work_result or "").strip()
     ws_files = list(workspace_files or [])
     br_arts = list(dict.fromkeys([a for a in [*(browser_artifacts or []), browser_screenshot] if str(a or "").strip()]))
-    if (not raw and not ws_files and not br_arts and not failed_art_jobs and not pending_art_jobs) or bot is None or getattr(bot, "llm", None) is None:
+    deliv_list = [str(d).strip()[:160] for d in (deliverables or []) if str(d or "").strip()][:12]
+    if (
+        not raw
+        and not ws_files
+        and not br_arts
+        and not failed_art_jobs
+        and not pending_art_jobs
+        and not deliv_list
+    ) or bot is None or getattr(bot, "llm", None) is None:
         return raw
 
     from .memory import format_history_lines
@@ -577,6 +590,20 @@ async def slavik_finalize_work_reply(
             "ГОТОВЫЕ ФАЙЛЫ В /workspace (ещё НЕ отправлены — отправь нужные через `deliver_workspace_media` "
             "как photo/video/gif/file/voice/sticker/album со своей подписью!):\n" + "\n".join(ws_lines)
         )
+    if deliv_list:
+        media_inventory.append(
+            "ЗАЯВЛЕННЫЕ DELIVERABLES (сверь с фактически отправленным и готовым в /workspace):\n"
+            + "\n".join(f"- {d}" for d in deliv_list)
+        )
+    if elapsed_sec is not None or steps_used is not None or timed_out:
+        run_bits: list[str] = []
+        if elapsed_sec is not None:
+            run_bits.append(f"время={int(elapsed_sec)}с/{int(MAX_BG_WALL_SEC)}с")
+        if steps_used is not None:
+            run_bits.append(f"шагов={int(steps_used)}/{MAX_BG_STEPS}")
+        if timed_out:
+            run_bits.append("timed_out=true")
+        media_inventory.append("ФАКТЫ ПРОГОНА: " + ", ".join(run_bits))
     if br_arts:
         art_lines = [
             f"- {a}" + (" (скриншот)" if a == browser_screenshot else "")
@@ -852,6 +879,7 @@ class BackgroundTaskJob:
     sender_username: str
     task: str
     focus: str = "auto"
+    deliverables: list[str] = field(default_factory=list)
     origin_turn_id: str = ""
     status: str = "running"  # running | delivering | waiting_art | done | timeout | error | cancelled
     created_at: float = field(default_factory=time.time)
@@ -901,6 +929,7 @@ class BackgroundTaskJob:
             "focus": self.focus,
             "sender": self.sender_name,
             "task": self.task[:200],
+            "deliverables": list(self.deliverables),
             "steps_used": self.steps_used,
             "current_tool": self.current_tool,
             "age_sec": age,
@@ -1186,6 +1215,7 @@ class BackgroundTaskManager:
         *,
         task: str,
         focus: str = "auto",
+        deliverables: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         self._prune_old()
         clean_task = (task or "").strip()
@@ -1234,6 +1264,7 @@ class BackgroundTaskManager:
         if eff_focus not in ("auto", "archive", "video", "music", "sandbox", "research"):
             eff_focus = "auto"
 
+        clean_deliv = [str(d).strip()[:160] for d in (deliverables or []) if str(d or "").strip()][:12]
         jid = "bg_" + uuid.uuid4().hex[:8]
         job = BackgroundTaskJob(
             job_id=jid,
@@ -1246,6 +1277,7 @@ class BackgroundTaskManager:
             sender_username=str(ctx.sender_username or ""),
             task=clean_task,
             focus=eff_focus,
+            deliverables=clean_deliv,
             origin_turn_id=str(getattr(ctx, "turn_id", "") or current_turn_id() or ""),
         )
         self._jobs[jid] = job
@@ -1395,6 +1427,10 @@ class BackgroundTaskManager:
             f"Исходный текст сообщения автора:\n{(bg_ctx.trigger_text or '').strip()[:1800]}",
             f"Поручение для фонового выполнения:\n{job.task}",
         ]
+        if job.deliverables:
+            user_parts.append(
+                "Заявленные результаты (deliverables):\n" + "\n".join(f"- {d}" for d in job.deliverables)
+            )
         if turn_findings:
             tf_blocks: list[str] = []
             tf_budget = 16_000
@@ -1429,6 +1465,7 @@ class BackgroundTaskManager:
         t0 = time.monotonic()
         final_text = ""
         timed_out = False
+        budget_notice_sent = False
         ro_sem = asyncio.Semaphore(10)
         res_counter = len(bg_ctx.tool_results)
         tool_msg_handles: dict[int, str] = {}
@@ -1479,6 +1516,23 @@ class BackgroundTaskManager:
             _compact_tool_messages(messages, handle_map=tool_msg_handles)
             job.steps_used = step + 1
             allow_tools = worker_tools if (step < MAX_BG_STEPS and elapsed < MAX_BG_WALL_SEC - 20.0) else None
+
+            if (
+                allow_tools is not None
+                and not budget_notice_sent
+                and step > 0
+                and (step >= MAX_BG_STEPS - 4 or elapsed >= MAX_BG_WALL_SEC - 180.0)
+            ):
+                budget_notice_sent = True
+                cur_ws = [f["name"] for f in _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))]
+                facts = {
+                    "elapsed_sec": int(elapsed),
+                    "remaining_sec": max(0, int(MAX_BG_WALL_SEC - elapsed)),
+                    "steps_remaining": max(0, MAX_BG_STEPS - step),
+                    "sent_msg_ids": list(bg_ctx.sent_msg_ids_in_turn),
+                    "unsent_workspace_files": cur_ws[:15],
+                }
+                messages.append({"role": "user", "content": "Факты бюджета прогона: " + json.dumps(facts, ensure_ascii=False)})
 
             if allow_tools is None and step > 0:
                 messages.append({
@@ -1648,6 +1702,7 @@ class BackgroundTaskManager:
             timed_out=timed_out,
             executor=executor,
             workspace_files=unsent_ws,
+            elapsed_sec=time.monotonic() - t0,
         )
         if job.status != "cancelled":
             job.finish_delivery()
@@ -1664,6 +1719,7 @@ class BackgroundTaskManager:
         timed_out: bool = False,
         executor: Any = None,
         workspace_files: Optional[list[dict[str, Any]]] = None,
+        elapsed_sec: Optional[float] = None,
     ) -> None:
         chat = await self._check_chat_allowed(bg_ctx, job)
         if chat is None:
@@ -1721,13 +1777,22 @@ class BackgroundTaskManager:
             f"арт #{sa['job_id']} (доставлен)" for sa in sent_arts
         ]
 
-        # Skip finishing turn ONLY when worker already delivered everything (or delegated to still-rendering art jobs with no extra text/files)
-        if not txt and (already_sent_something or running_arts) and not ws_files and not failed_arts:
-            job.delivered = bool(already_sent_something)
+        # Skip finishing turn ONLY when worker already delivered everything cleanly (no still-running
+        # arts, no unreviewed deliverables, no unsent workspace files, no failed arts, no timeout).
+        if (
+            not txt
+            and already_sent_something
+            and not running_arts
+            and not job.deliverables
+            and not ws_files
+            and not failed_arts
+            and not timed_out
+        ):
+            job.delivered = True
             job.sent_msg_ids = list(dict.fromkeys(job.sent_msg_ids + list(bg_ctx.sent_msg_ids_in_turn)))
             return
 
-        if not txt and not ws_files and not running_arts and not failed_arts:
+        if not txt and not ws_files and not running_arts and not failed_arts and not job.deliverables:
             if timed_out:
                 txt = "По задаче упёрся в лимит времени и не успел довести до конца — если нужно, разбей на шаг поменьше или перезапусти."
             else:
@@ -1757,6 +1822,10 @@ class BackgroundTaskManager:
                     allow_delivery_tools=True,
                     delivery_state=delivery_state,
                     is_owner=bool(bg_ctx.is_owner),
+                    deliverables=list(job.deliverables),
+                    elapsed_sec=elapsed_sec,
+                    steps_used=job.steps_used,
+                    timed_out=timed_out,
                 )
                 txt = (voiced or "").strip()
                 if re.fullmatch(r"\W*SILENT\W*", txt, re.I):
@@ -1908,7 +1977,8 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
             )
         task = str(args.get("task") or "").strip()
         focus = str(args.get("focus") or "auto").strip().lower()
-        res = mgr.spawn(ctx, task=task, focus=focus)
+        deliverables = args.get("deliverables") if isinstance(args.get("deliverables"), list) else None
+        res = mgr.spawn(ctx, task=task, focus=focus, deliverables=deliverables)
         if res.get("ok"):
             ctx.non_control_work_in_turn = True
         return json.dumps(res, ensure_ascii=False)

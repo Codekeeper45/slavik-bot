@@ -15,10 +15,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "КОГДА: графики/гифки, стата, PDF/Excel/Word, монтаж (`ffmpeg`, `read_skill('video_studio')`), стримы (`stream_moments`), OCR, код, скачать песню/файл из сети. "
-                "Docker (1ГБ, 2CPU, /workspace 250МБ; сеть через SDK). "
-                "Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`/`edit_my_message`. "
-                "SDK: `download_audio`, `download_media`, `fetch_file` (любой файл ≤48МБ), `extract_frames`, `inspect_video`, `media_*`, `generate_art_to_file`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, compare_records, help_api."
+                "КОГДА: графики/гифки, стата, PDF/Office, монтаж (`ffmpeg`, `video_studio`), стримы, OCR, код/ZIP-проекты, скачать песню/файл. "
+                "Docker (/workspace 250МБ). Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
+                "SDK: `package_files`, `inspect_artifact`, `render_preview`, `generate_arts_to_files`, `download_audio`, `download_media`, `fetch_file`, `extract_frames`, `inspect_video`, `media_*`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `compare_records`, `help_api`."
             ),
             "parameters": {
                 "type": "object",
@@ -33,7 +32,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_tool_result",
-            "description": "КОГДА: в истории виден сжатый хэндл 'res#N' и нужно дочитать полный вывод по offset/limit или найти строку по query.",
+            "description": "Дочитать сжатый хэндл 'res#N' по offset/limit или найти строку по query.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -542,7 +541,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "КОГДА: быстрый батчевый скан истории (весь чат или sender, до 6000). Есть несколько тем/пунктов — ВСЕГДА передавай их массивом criteria (до 8 за 1 скан), иначе найдётся лишь 1 тема. Глубже — before_id.",
+            "description": "Батчевый скан истории (до 6000). Несколько тем — передавай массивом criteria (до 8). Глубже — before_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1028,8 +1027,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "video_director",
             "description": (
                 "КОГДА: монтаж, бит-эдит, клип Kimo MCP, мешап (простой: toster_archive mashup) или дубляж "
-                "(субагент GPT 6.2 Sol подбирает исходники/голоса, монтирует, проверяет, шлёт). "
-                "Всегда без пометок «монтаж»; синтез не запрещай без просьбы."
+                "(монтажный субагент подбирает исходники/голоса, монтирует, проверяет, шлёт). "
+                "Без пометок «монтаж»; синтез не запрещай без просьбы."
             ),
             "parameters": {
                 "type": "object",

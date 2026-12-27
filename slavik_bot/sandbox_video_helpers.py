@@ -153,6 +153,7 @@ class SandboxVideoHelpersMixin:
         ref_notes: str = "",
         edit_mode: bool = False,
         use_prompt_master: bool = True,
+        aspect_ratio: str = "",
     ) -> dict[str, Any]:
         """Generate custom art (with full refs + visual self-check) straight into /workspace WITHOUT spamming chat."""
         return self._rpc_invoke(
@@ -166,6 +167,24 @@ class SandboxVideoHelpersMixin:
             ref_notes=str(ref_notes or ""),
             edit_mode=bool(edit_mode),
             use_prompt_master=bool(use_prompt_master),
+            aspect_ratio=str(aspect_ratio or ""),
+        )
+
+    def generate_arts_to_files(
+        self,
+        items: list[dict[str, Any]],
+        concurrency: int = 3,
+    ) -> dict[str, Any]:
+        """Generate 1..6 custom arts in parallel on the host straight into /workspace in ONE RPC call.
+
+        Each item dict supports: prompt (required), filename, refs, ref_msg_ids, ref_media_ids,
+        ref_urls, ref_notes, edit_mode, use_prompt_master, aspect_ratio.
+        Quotas are charged upfront and refunded individually for any failed item.
+        """
+        return self._rpc_invoke(
+            "generate_arts_to_files",
+            items=list(items or []),
+            concurrency=int(concurrency or 3),
         )
 
     def tts_to_file(

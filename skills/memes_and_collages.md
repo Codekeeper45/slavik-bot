@@ -44,11 +44,12 @@ send_photo(p, caption="Держи мем")
 Полная свобода: смешивай свои генерации, отрендеренное кодом и найденное в сети, с файлами или без.
 - **Альбом (как у Нявки — 2–10 фото/видео одним сообщением):** внутри `python_repl` собери файлы в `/workspace` (веб-картинки через `fetch_file(url)`) и отправь `send_album([p1, p2, p3], caption="...")`. Для веб-картинок без обработки вне песочницы есть прямой инструмент `send_web_image(urls=[...])`.
 - **Источники:**
-  - генерация: `p = generate_image("...")` (не шлёт сама);
-  - из сети: `web_image_search("...")` → проверь `web_inspect_image(url)` → `p = fetch_file(url)`;
+  - одиночная генерация: `p = generate_image("...")` / `generate_art_to_file(...)` (не шлёт сама);
+  - **серия из 2–6 картинок / страниц комикса / грамот за 1 вызов (параллельно на хосте!):** `batch = generate_arts_to_files([{"prompt": "...", "filename": "p1.png", "aspect_ratio": "2:3"}, ...], concurrency=3)` — экономит время в 3 раза и автоматически возвращает квоту за упавший элемент;
+  - из сети: `web_image_search("...")` → проверь `web_inspect_image(url)` → `p = fetch_file(url)` (или прямо `send_web_image(url=direct_url)`);
   - из чата: `download_chat_media(msg_id)`, аватарки `download_avatar(...)`;
-  - кодом: график matplotlib/seaborn → `save_image(fig)`; HTML/CSS-карточка → `weasyprint.HTML(string=html).write_pdf("/workspace/c.pdf")`, затем `fitz` (PyMuPDF) рендерит страницу в PNG (`page.get_pixmap(dpi=144).save(...)`); SVG → `cairosvg.svg2png`;
+  - кодом: график matplotlib/seaborn → `save_image(fig)`; статичный HTML/CSS или SVG → `render_preview(path, viewport=(1080, 1080))` (WeasyPrint/CairoSVG → PNG в `/workspace`);
   - клипы со стримов: `media_clip(...)` (скилл stream_moments).
-- **Коллаж в одну картинку:** приведи всё к одной высоте `ImageOps.contain`, склей на холсте `Image.new`, подпиши через `FONT_BOLD`; для «было/стало», «рейтинг», «кто есть кто» — сетка с номерами (`make_contact_sheet(paths, cols=3)`).
+- **Коллаж в одну картинку:** приведи всё к одной высоте `ImageOps.contain`, склей на холсте `Image.new`, подпиши через `FONT_BOLD`; для «было/стало», «рейтинг», «кто есть кто», серии грамот или страниц — сетка с номерами (`make_contact_sheet(paths, cols=3)`), и при нужде исходники альбомом `send_album(...)` или архивом `package_files(...)`.
 - Перед отправкой посмотри результат `inspect_image(path, "Всё читается? нет обрезанных лиц и текста?")`.
 

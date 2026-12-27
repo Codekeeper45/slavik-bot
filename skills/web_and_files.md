@@ -46,7 +46,8 @@ Docker-песочница изолирована от локальной сет�
   ```
   Для текстовых PDF в `/workspace` также доступен `pypdf.PdfReader`, для HTML — `bs4.BeautifulSoup`, для создания документов — `openpyxl`, `python-docx`, `reportlab`, `weasyprint`.
 
-## 4. Соцсети (X / Instagram / TikTok / Pinterest)
+## 4. Соцсети (X / Instagram / TikTok / Pinterest / Tenor / GIF)
 - `web_search(queries=["..."], platform="x"|"instagram"|"tiktok"|"reddit"|"github")` — ищет посты и автоматически раскрывает текст + прямые фото.
 - `web_image_search(query="...", source="x"|"instagram"|"tiktok"|"web", prefer_canon=True)` и `pinterest(action="search"|"board")` — прямые URL картинок для `web_inspect_image` и `send_web_image`.
+- `web_inspect_image(url)` возвращает не только описание Vision, но и блок `[Медиа: {"direct_url": ..., "mime": ..., "animated": true/false, "bytes": ...}]` (включая резолв прямого GIF с viewer-страниц вроде Tenor/Giphy) — найденную гифку или картинку сразу шли самим медиа через `send_web_image(url=direct_url)` и добавляй ссылку на источник, а не оставляй человека с голой ссылкой.
 - Всегда подкрепляй факты кликабельными ссылками `[Название источника](URL)`.

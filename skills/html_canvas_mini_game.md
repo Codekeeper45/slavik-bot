@@ -101,6 +101,11 @@ loop();
 path = '/workspace/canvas_mini_game.html'
 with open(path, 'w', encoding='utf-8') as f:
     f.write(HTML)
-print('written', path, os.path.getsize(path), 'bytes')
-send_file(path)
+print(inspect_artifact(path))  # проверка размера, внешних ссылок и наличия canvas
+send_file(path, caption='Мини-игра на HTML5 Canvas — открой файл в браузере (WASD / стрелки)')
 ```
+
+## Проверка и выдача
+- Проверь файл через `inspect_artifact(path)` — убедись, что нет сломанных внешних CDN-зависимостей (для автономной игры всё должно работать оффлайн в одном `.html`).
+- Если проект состоит из нескольких файлов (`index.html`, `style.css`, `game.js`, ассеты) — положи их в папку с `README.md`, упакуй через `package_files(["my_game"], output="my_game.zip")` и отправь ZIP через `send_file`.
+- После отправки файла с понятной подписью, если добавить нечего — возвращай `[SILENT]`.

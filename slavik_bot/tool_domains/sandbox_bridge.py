@@ -331,6 +331,161 @@ class SandboxBridgeMixin:
                 c.repl_notes.append(f"самопроверка /workspace/{dest.name}: {remark}")
             return f"/workspace/{dest.name}"
 
+        if method == "generate_arts_to_files":
+            if not c.chat.get("allow_art", 1):
+                raise RuntimeError("Генерация картинок выключена в этом чате")
+            raw_items = args.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("items должен быть непустым списком словарей с полем prompt")
+            if len(raw_items) > 6:
+                raise ValueError("За один вызов generate_arts_to_files можно заказать до 6 изображений")
+            width = max(1, min(5, int(args.get("concurrency") or 3)))
+            from ..quotas import consume_art_when_ready, format_quota_denial_reason
+
+            prepared: list[dict[str, Any]] = []
+            for idx_it, raw_it in enumerate(raw_items):
+                if not isinstance(raw_it, dict) or not str(raw_it.get("prompt") or "").strip():
+                    prepared.append({"index": idx_it, "error": "Пустой промпт"})
+                    continue
+                ref_paths: list[Path] = []
+                tmp_refs: list[Path] = []
+                raw_refs = list(raw_it.get("refs") or [])[:4]
+                for rf in raw_refs:
+                    if isinstance(rf, int) or (isinstance(rf, str) and rf.isdigit()):
+                        item_m = await self._get_visible_media(int(rf))
+                        if item_m and Path(item_m["file_path"]).is_file():
+                            ref_paths.append(Path(item_m["file_path"]))
+                    else:
+                        try:
+                            p_rf, data_rf = self._read_ws_file(str(rf))
+                        except Exception:
+                            continue
+                        c.settings.cache_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_rf = c.settings.cache_dir / f"ref_{uuid.uuid4().hex[:10]}{_safe_fname(p_rf.suffix.lower(), '')[:6]}"
+                        tmp_rf.write_bytes(data_rf)
+                        tmp_refs.append(tmp_rf)
+                        ref_paths.append(tmp_rf)
+                ref_msg_ids = [int(x) for x in (raw_it.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
+                ref_media_ids = [int(x) for x in (raw_it.get("ref_media_ids") or []) if str(x).isdigit()][:6]
+                ref_urls = [
+                    str(u).strip() for u in (raw_it.get("ref_urls") or [])
+                    if str(u).strip().startswith(("http://", "https://"))
+                ][:4]
+                incomplete = next(
+                    (
+                        key
+                        for key, loaded in (
+                            ("refs", ref_paths),
+                            ("ref_msg_ids", ref_msg_ids),
+                            ("ref_media_ids", ref_media_ids),
+                            ("ref_urls", ref_urls),
+                        )
+                        if len(loaded) != len(raw_it.get(key) or [])
+                    ),
+                    "",
+                )
+                if incomplete:
+                    for p_t in tmp_refs:
+                        p_t.unlink(missing_ok=True)
+                    prepared.append({"index": idx_it, "error": f"Список {incomplete} неполон, позиции референсов не изменены"})
+                    continue
+                prepared.append({
+                    "index": idx_it,
+                    "prompt": str(raw_it.get("prompt") or "").strip(),
+                    "filename": str(raw_it.get("filename") or ""),
+                    "ref_paths": ref_paths,
+                    "tmp_refs": tmp_refs,
+                    "ref_msg_ids": ref_msg_ids,
+                    "ref_media_ids": ref_media_ids,
+                    "ref_urls": ref_urls,
+                    "ref_notes": str(raw_it.get("ref_notes") or ""),
+                    "edit_mode": bool(raw_it.get("edit_mode", False)),
+                    "use_prompt_master": bool(raw_it.get("use_prompt_master", True)),
+                    "aspect_ratio": str(raw_it.get("aspect_ratio") or ""),
+                })
+
+            # Charge quotas upfront sequentially so per-item limits & refunds are exact.
+            for entry in prepared:
+                if entry.get("error"):
+                    continue
+                q_it = await consume_art_when_ready(
+                    lambda: c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm)
+                )
+                if not q_it.allowed:
+                    for p_t in entry.get("tmp_refs") or ():
+                        p_t.unlink(missing_ok=True)
+                    entry["error"] = format_quota_denial_reason(q_it) or "Лимит картинок исчерпан"
+                else:
+                    entry["quota"] = q_it
+
+            sem = asyncio.Semaphore(width)
+
+            async def _run_item(entry: dict[str, Any]) -> dict[str, Any]:
+                idx_it = entry["index"]
+                if entry.get("error"):
+                    return {"index": idx_it, "ok": False, "error": entry["error"], "quota_refunded": False}
+                q_it = entry["quota"]
+                art_report: dict[str, Any] = {}
+                try:
+                    async with sem:
+                        img_bytes, mime = await c.art.generate_sync(
+                            report=art_report,
+                            client=c.client,
+                            chat=c.chat,
+                            user_id=c.sender_id,
+                            user_name=c.sender_name,
+                            raw_request=entry["prompt"],
+                            extra_ref_paths=entry["ref_paths"],
+                            ref_msg_ids=entry["ref_msg_ids"],
+                            ref_media_ids=entry["ref_media_ids"],
+                            ref_urls=entry["ref_urls"],
+                            ref_notes=entry["ref_notes"],
+                            edit_mode=entry["edit_mode"],
+                            use_prompt_master=entry["use_prompt_master"],
+                            aspect_ratio=entry["aspect_ratio"],
+                        )
+                    ext = "png" if "png" in mime else "jpg"
+                    fname = _safe_fname(entry["filename"], f"gen_{idx_it + 1}_{uuid.uuid4().hex[:8]}.{ext}")
+                    dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+                    safe_write_workspace(dest, img_bytes, root=self._ws_root())
+                    remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
+                    out_i: dict[str, Any] = {
+                        "index": idx_it,
+                        "ok": True,
+                        "path": f"/workspace/{dest.name}",
+                        "mime": mime,
+                        "size_bytes": len(img_bytes),
+                    }
+                    if remark:
+                        out_i["self_check"] = remark
+                    return out_i
+                except Exception as exc:
+                    refunded = False
+                    if hasattr(c.quotas, "refund_art"):
+                        try:
+                            await c.quotas.refund_art(c.chat_id, c.quota_user_id, q_it)
+                            refunded = True
+                        except Exception:
+                            pass
+                    return {
+                        "index": idx_it,
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                        "quota_refunded": refunded,
+                    }
+                finally:
+                    for p_t in entry.get("tmp_refs") or ():
+                        p_t.unlink(missing_ok=True)
+
+            results = list(await asyncio.gather(*(_run_item(e) for e in prepared)))
+            succeeded = sum(1 for r in results if r.get("ok"))
+            return {
+                "ok": succeeded > 0,
+                "succeeded": succeeded,
+                "failed": len(results) - succeeded,
+                "results": results,
+            }
+
         if method == "tts_to_file":
             if not c.chat.get("allow_voice", 1):
                 raise RuntimeError("Озвучка отключена в этом чате")

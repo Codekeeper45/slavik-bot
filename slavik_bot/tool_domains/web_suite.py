@@ -829,11 +829,51 @@ class WebSuiteMixin:
             raise ValueError(f"URL заблокирован защитой SSRF: {e}") from None
         r.raise_for_status()
         raw = r.content
+        direct_url = str(getattr(r, "url", "") or u)
         mime, ext = self._sniff_img_bytes(raw)
+        if not mime and (r.content_type or "").startswith("text/html"):
+            # Resolve embedded direct image/GIF URL from media viewer pages (e.g. Tenor, Giphy, Imgur).
+            html_head = r.text()[:120_000]
+            cand_urls: list[str] = []
+            for pat in (
+                r"""<meta[^>]+(?:property|name)=['"]og:image(?::secure_url)?['"][^>]+content=['"](https?://[^'"]+)['"]""",
+                r"""<meta[^>]+content=['"](https?://[^'"]+)['"][^>]+(?:property|name)=['"]og:image(?::secure_url)?['"]""",
+                r"""["']contentUrl["']\s*:\s*["'](https?://[^"']+\.(?:gif|webp|png|jpe?g)(?:\?[^"']*)?)["']""",
+            ):
+                for m_u in re.findall(pat, html_head, re.I):
+                    cu = m_u.replace("\\/", "/").replace("&amp;", "&").strip()
+                    if cu.startswith(("http://", "https://")) and cu not in cand_urls:
+                        cand_urls.append(cu)
+            # Prefer animated GIF/WebP direct asset when multiple og:image/contentUrl entries exist.
+            cand_urls.sort(key=lambda x: (0 if re.search(r"\.gif(?:\?|$)", x, re.I) else 1))
+            for cand_u in cand_urls[:3]:
+                bad_c, _ = (
+                    is_hard_banned_web_query_or_url(f"{cand_u} {context_hint}")
+                    if allow_nsfw else
+                    is_unsafe_web_query_or_url(f"{cand_u} {context_hint}")
+                )
+                if bad_c:
+                    continue
+                try:
+                    c_hdrs = social_download_headers(cand_u)
+                    r2 = await (
+                        _call_safe_get(cand_u, max_bytes=8_000_000, timeout=18.0, headers=c_hdrs)
+                        if c_hdrs else
+                        _call_safe_get(cand_u, max_bytes=8_000_000, timeout=18.0)
+                    )
+                    r2.raise_for_status()
+                    m2, e2 = self._sniff_img_bytes(r2.content)
+                    if m2:
+                        raw, mime, ext = r2.content, m2, e2
+                        direct_url = str(getattr(r2, "url", "") or cand_u)
+                        break
+                except Exception:
+                    continue
         if not mime:
             raise ValueError(
                 f"По этому URL не поддерживаемая картинка (content-type={r.content_type or 'unknown'}, ожидается JPG/PNG/WEBP/GIF)."
             )
+        animated = bool(ext == "gif" or (ext == "webp" and b"ANIM" in raw[:4096]))
 
         # Layer 3: Fail-closed multimodal safety gate (gemini-decision-1 + Vision backup)
         from ..llm import resolve_vision_model
@@ -860,6 +900,11 @@ class WebSuiteMixin:
                 f"ОТКАЗ_ФИЛЬТРА: картинка не прошла проверку безопасности ({verdict.get('reason') or verdict.get('category')}). "
                 "Отправлять и сохранять такой контент запрещено."
             )
+        verdict = dict(verdict)
+        verdict.setdefault("direct_url", direct_url)
+        verdict.setdefault("mime", mime)
+        verdict.setdefault("animated", animated)
+        verdict.setdefault("bytes", len(raw))
         if len(_img_memo) < 24:
             _img_memo[_memo_key] = (raw, mime, ext, verdict)
         return raw, mime, ext, verdict
@@ -906,7 +951,8 @@ class WebSuiteMixin:
     async def _do_web_inspect_image(self, url: str, question: str = "", *, compare_msg_id: int = 0) -> str:
         if int(compare_msg_id or 0) > 0:
             return await self._do_batch_web_inspect_images([url], question=question, compare_msg_id=int(compare_msg_id))
-        raw, mime, _ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
+        raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
+        from ..harness import record_call_effect
         from ..llm import resolve_vision_model
         vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         q = (question or "").strip() or (
@@ -914,24 +960,43 @@ class WebSuiteMixin:
         )
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
-        return f"[Фильтр безопасности: OK ({verdict.get('model')}, риск={verdict.get('score')})]\n" + (desc or "Не удалось описать картинку.")
+        media_facts = {
+            "direct_url": str(verdict.get("direct_url") or url),
+            "mime": str(verdict.get("mime") or mime),
+            "animated": bool(verdict.get("animated", ext == "gif")),
+            "bytes": int(verdict.get("bytes") or len(raw)),
+        }
+        record_call_effect("web_media", media_facts)
+        facts_json = json.dumps(media_facts, ensure_ascii=False)
+        return (
+            f"[Фильтр безопасности: OK ({verdict.get('model')}, риск={verdict.get('score')})]\n"
+            f"[Медиа: {facts_json}]\n"
+            + (desc or "Не удалось описать картинку.")
+        )
 
     async def _do_batch_web_inspect_images(
         self, urls: list[str], question: str = "", *, compare_msg_id: int = 0
     ) -> str:
         """v9.6+v32.0 Batch Web Vision: concurrently fetch & safety-check up to 6 URLs (or 5 + [TARGET] chat image),
         compose 1 labeled contact sheet, and inspect/compare all of them in ONE Vision LLM call!"""
+        from ..harness import record_call_effect
         from .batch_helpers import build_labeled_contact_sheet
 
         cmp_mid = int(compare_msg_id or 0)
         cap_urls = 5 if cmp_mid > 0 else 6
 
-        async def _one(idx: int, u: str) -> tuple[int, str, Optional[bytes], str]:
+        async def _one(idx: int, u: str) -> tuple[int, str, Optional[bytes], str, Optional[dict[str, Any]]]:
             try:
-                raw, _mime, _ext, verdict = await self._fetch_and_verify_web_image(u, context_hint=question)
-                return idx, u, raw, f"OK ({verdict.get('model')}, риск={verdict.get('score')})"
+                raw, mime, ext, verdict = await self._fetch_and_verify_web_image(u, context_hint=question)
+                facts = {
+                    "direct_url": str(verdict.get("direct_url") or u),
+                    "mime": str(verdict.get("mime") or mime),
+                    "animated": bool(verdict.get("animated", ext == "gif")),
+                    "bytes": int(verdict.get("bytes") or len(raw)),
+                }
+                return idx, u, raw, f"OK ({verdict.get('model')}, риск={verdict.get('score')})", facts
             except Exception as e:
-                return idx, u, None, f"ПРОПУЩЕНО: {str(e)[:140]}"
+                return idx, u, None, f"ПРОПУЩЕНО: {str(e)[:140]}", None
 
         target_raw: Optional[bytes] = None
         if cmp_mid > 0:
@@ -944,6 +1009,7 @@ class WebSuiteMixin:
             fetched = list(await asyncio.gather(*(_one(i, u) for i, u in enumerate(urls[:cap_urls], 1))))
         labeled: list[tuple[str, bytes]] = []
         manifest: list[str] = []
+        media_items: list[dict[str, Any]] = []
         if cmp_mid > 0:
             if target_raw:
                 labeled.append((f"[TARGET #{cmp_mid}]", target_raw))
@@ -951,13 +1017,18 @@ class WebSuiteMixin:
             else:
                 manifest.append(f"[TARGET] ⚠️ Не удалось загрузить картинку из чата #{cmp_mid} — сравниваю только кандидатов")
         number = 0
-        for _, u, raw, st in fetched:
+        for _, u, raw, st, facts in fetched:
             if not raw:
                 manifest.append(f"[пропуск] {u} — {st}")
                 continue
             number += 1
-            manifest.append(f"[{number}] {u} — {st}")
+            f_str = f" | {json.dumps(facts, ensure_ascii=False)}" if facts else ""
+            manifest.append(f"[{number}] {u} — {st}{f_str}")
+            if facts:
+                media_items.append({"index": number, **facts})
             labeled.append((f"[{number}] URL #{number}", raw))
+        if media_items:
+            record_call_effect("web_media", media_items)
         if not any(lbl.startswith("[") and not lbl.startswith("[TARGET") for lbl, _ in labeled):
             return "Ни одна из веб-картинок не прошла загрузку/фильтр безопасности:\n" + "\n".join(manifest)
         sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
@@ -1123,10 +1194,9 @@ class WebSuiteMixin:
         dest.write_bytes(raw)
 
         vision_desc = ""
+        from ..llm import resolve_vision_model
         try:
-            vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-                "aux_model", self.ctx.settings.default_aux_model
-            )
+            vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
             vision_desc = await self.ctx.llm.vision_describe(
                 raw, mime_type=mime,
                 prompt="Кратко (1-2 предложения на русском) опиши, что изображено на картинке/меме.",
@@ -1144,9 +1214,7 @@ class WebSuiteMixin:
             try:
                 chk_bytes = dest.read_bytes()
                 chk_mime = mime if mime.startswith("image/") else "image/jpeg"
-                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-                    "aux_model", self.ctx.settings.default_aux_model
-                )
+                vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
                 verdict = await self.ctx.llm.check_image_safety(
                     chk_bytes, mime_type=chk_mime, context_hint=f"{title} {tags} {note}", vision_model=vis_mdl, allow_nsfw=allow_nsfw
                 )
