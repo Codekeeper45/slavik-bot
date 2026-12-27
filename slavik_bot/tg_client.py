@@ -2620,18 +2620,18 @@ class SlavikUserbot:
                 return None
 
         if is_dm:
-            if event.sender_id == self.settings.owner_id:
-                self._record_trigger_meta(cid, mid, reason="dm_owner")
-                return "direct"
-            if bool(chat.get("enabled")):
-                self._record_trigger_meta(cid, mid, reason="dm_enabled")
-                return "direct"
-            from .clocktower.tg_bridge import is_active_game_dm_player
-            if await is_active_game_dm_player(self.games, snd_id):
-                self._record_trigger_meta(cid, mid, reason="game_dm")
-                return "direct"
-            self._record_trigger_meta(cid, mid, reason="dm_disabled")
-            return None
+            from .dm_bridge import check_dm_incoming_access
+            dm_ok, dm_reason = await check_dm_incoming_access(
+                self.client,
+                self.db,
+                self.games,
+                snd_id,
+                chat,
+                is_owner=(snd_id == int(self.settings.owner_id or 0)),
+                is_bot_sender=bool(getattr(getattr(event, "sender", None), "bot", False)),
+            )
+            self._record_trigger_meta(cid, mid, reason=dm_reason)
+            return "direct" if dm_ok else None
 
         if await self._blocked_for_turn(cid):
             # Muted/restricted: Telegram rejects any send, so a turn would only burn tokens and time.
@@ -4029,6 +4029,25 @@ class SlavikUserbot:
             and not is_owner
             and await self.db.is_user_ignored(sender_id, sender_username)
         )
+        if is_dm and not is_owner:
+            if is_ignored_sender:
+                return
+            from .dm_bridge import check_dm_incoming_access, ensure_dm_chat_provisioned
+            dm_ok, dm_reason = await check_dm_incoming_access(
+                self.client,
+                self.db,
+                self.games,
+                sender_id,
+                chat,
+                is_owner=False,
+                is_bot_sender=bool(getattr(sender, "bot", False)),
+            )
+            if not dm_ok:
+                return
+            if dm_reason in ("dm_shared_group", "dm_bot_initiated") and not chat.get("enabled"):
+                chat = await ensure_dm_chat_provisioned(
+                    self.db, chat_id, title=sender_name, username=sender_username
+                )
         if not is_ignored_sender and (is_owner or not self._is_write_blocked(chat_id)):
             try:
                 if await self.commands.try_handle(
@@ -4039,11 +4058,7 @@ class SlavikUserbot:
                 await self._handle_chat_access_error(chat_id, chat_title, ae)
                 return
 
-        from .clocktower.tg_bridge import is_active_game_dm_player
-        is_scoped_game_dm = bool(
-            is_dm and not is_owner and not chat.get("enabled") and await is_active_game_dm_player(self.games, sender_id)
-        )
-        if not chat.get("enabled") and not (is_dm and is_owner) and not is_scoped_game_dm:
+        if not is_dm and not chat.get("enabled"):
             return
 
         from . import flight
@@ -4405,6 +4420,9 @@ class SlavikUserbot:
                 fresh_chat = await self.db.get_chat(chat_id)
                 if fresh_chat:
                     chat = fresh_chat
+                if is_dm and not is_owner and int(chat.get("dm_opt_out") or 0) == 1:
+                    emit_event("state_change", chat_id=chat_id, msg_id=event.id, state={"aborted": "dm_opt_out"})
+                    return
                 if not chat.get("enabled") and not (is_dm and (is_owner or is_game_turn)):
                     emit_event("state_change", chat_id=chat_id, msg_id=event.id, state={"aborted": "chat_disabled_during_wait"})
                     return
@@ -4685,27 +4703,35 @@ class SlavikUserbot:
         is_dm: bool,
         is_owner: bool,
         sandbox_allowed: bool,
+        shared_groups: Sequence[dict[str, Any]] = (),
     ) -> str:
         """Objective live capability & DM-policy facts for the current sender/chat (never hardcoded lore)."""
         bits: list[str] = []
-        if is_owner:
-            bits.append("ЛС с Embro: открыты")
-        elif is_dm:
-            bits.append("ЛС с этим собеседником: открыты")
-        elif sender_id > 0 and self.db is not None and hasattr(self.db, "get_chat"):
-            try:
-                dm_row = await self.db.get_chat(int(sender_id))
-                dm_on = bool(dm_row and dm_row.get("enabled"))
-                if not dm_on and self.games is not None:
-                    from .clocktower.tg_bridge import is_active_game_dm_player
-                    dm_on = bool(await is_active_game_dm_player(self.games, sender_id))
-                bits.append(
-                    "ЛС с этим собеседником: открыты"
-                    if dm_on
-                    else "ЛС с этим собеседником: выключены по умолчанию (отвечаю в ЛС только тем, кому включил Embro, или игрокам активной партии)"
+        if is_dm:
+            bits.append("ЛС с Embro: открыты" if is_owner else "ЛС: открыты (отдельный лимит запросов/артов от групп, зависит от тарифа)")
+            if shared_groups:
+                g_items = ", ".join(
+                    f"«{str(g.get('title') or g.get('chat_id'))[:40]}» (chat_id={int(g['chat_id'])})"
+                    for g in list(shared_groups)[:10]
                 )
-            except Exception:
-                pass
+                bits.append(
+                    f"общие активные группы с этим собеседником (оба сейчас в них; читать/искать сообщения можно через shared_group_messages): {g_items}"
+                )
+            elif not is_owner:
+                bits.append("общих активных групп с этим собеседником нет (чужие группы недоступны)")
+        else:
+            if is_owner:
+                bits.append("ЛС с Embro: открыты")
+            elif sender_id > 0 and self.db is not None and hasattr(self.db, "get_chat"):
+                try:
+                    dm_row = await self.db.get_chat(int(sender_id))
+                    if dm_row and int(dm_row.get("dm_opt_out") or 0) == 1:
+                        bits.append("ЛС с этим собеседником: отключены вручную")
+                    else:
+                        bits.append("ЛС с участниками общих активных групп: открыты (отдельный лимит от групп)")
+                except Exception:
+                    pass
+            bits.append("инструмент send_dm: можно написать участнику этой группы первым в ЛС, если это нужно/уместно")
         if sandbox_allowed:
             bits.append("песочница python_repl (/workspace): доступна" + (" (+ /chat_workspace ro)" if is_owner else ""))
         else:
@@ -4986,16 +5012,52 @@ class SlavikUserbot:
         _traces_task = asyncio.create_task(
             _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list)
         )
+        from .dm_bridge import is_native_vision_enabled, resolve_verified_shared_groups
+        _use_native_vis = (
+            is_native_vision_enabled(chat)
+            and not str(trigger_reason or "").startswith("shadow_bench:")
+            and not getattr(self, "_historical_shadow", False)
+        )
         _native_vis_task = asyncio.create_task(
             _timed_gather_branch(
                 "native_vision",
                 self._prepare_turn_inline_images(chat_id, msg_id, reply_to_id, recent, tgt_for_recall)
-                if (not str(trigger_reason or "").startswith("shadow_bench:") and not getattr(self, "_historical_shadow", False))
+                if _use_native_vis
                 else _empty_list(),
                 default=list,
                 timeout_sec=3.0,
             )
         )
+        shared_groups: list[dict[str, Any]] = []
+        if is_dm and not getattr(self, "_historical_shadow", False):
+            try:
+                if eff_is_owner:
+                    _all_ch = await self.db.list_chats()
+                    shared_groups = [
+                        {
+                            "chat_id": int(c["chat_id"]),
+                            "title": str(c.get("title") or c["chat_id"]).strip()[:64],
+                            "username": str(c.get("username") or "").strip(),
+                        }
+                        for c in _all_ch
+                        if int(c.get("chat_id") or 0) < 0
+                        and int(c.get("enabled") or 0) == 1
+                        and str(c.get("chat_type") or "group") != "dm"
+                    ]
+                else:
+                    shared_groups = await asyncio.wait_for(
+                        resolve_verified_shared_groups(
+                            self.client,
+                            self.db,
+                            sender_id,
+                            require_user_messages=True,
+                            include_source_chat_id=int(chat.get("dm_source_chat_id") or 0),
+                        ),
+                        timeout=2.5,
+                    )
+            except Exception as _sg_exc:
+                log.debug("Verified shared groups lookup failed user=%s: %s", sender_id, _sg_exc)
+                shared_groups = []
         _terra_inputs = asyncio.gather(
             _timed_gather_branch("active_game", (self.games.get_active_game_for_player(sender_id) if is_dm else self.games.get_active(chat_id)), default=None),
             _traces_task,
@@ -5330,6 +5392,7 @@ class SlavikUserbot:
                 thread_id=thread_id,
                 focused_user_ids=focused_uids,
                 owner_id=int(self.settings.owner_id or 0),
+                extra_peer_chats=(shared_groups if is_dm else ()),
             )
 
         _s1_bg_task = asyncio.create_task(_run_s1_recall())
@@ -5890,6 +5953,7 @@ class SlavikUserbot:
                     is_dm=is_dm,
                     is_owner=eff_is_owner,
                     sandbox_allowed=sandbox_allowed,
+                    shared_groups=shared_groups,
                 ),
             )
             _pre_marks.append(("context", time.monotonic()))
@@ -6171,6 +6235,7 @@ class SlavikUserbot:
             turn_id=turn_id,
             trigger_kind=trigger_kind,
             is_owner_verified=eff_is_owner,
+            shared_groups=shared_groups,
         )
         from .turn_context import DELIVERY, TurnUpdates
         from .analysis_jobs import JOB
@@ -6260,6 +6325,16 @@ class SlavikUserbot:
         from . import bot_buttons as _bb
         if (not is_dm) or _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
+        # v37.15: Stable per-mode DM/group dynamic tools (0 bytes added to static TOOL_SCHEMAS, KV-cache safe!)
+        from .dm_bridge import SEND_DM_SCHEMA, SHARED_GROUP_MESSAGES_SCHEMA
+        if is_dm and shared_groups:
+            turn_tools = list(turn_tools) + [SHARED_GROUP_MESSAGES_SCHEMA]
+        elif (
+            not is_dm
+            and not str(trigger_reason or "").startswith("shadow_bench:")
+            and not getattr(self, "_historical_shadow", False)
+        ):
+            turn_tools = list(turn_tools) + [SEND_DM_SCHEMA]
         if live_direct:
             extras = ([DELIVERY] if not is_dm else []) + [JOB]
             if bg_live and tctx.bg_tasks is not None:

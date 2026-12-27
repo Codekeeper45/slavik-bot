@@ -483,16 +483,21 @@ async def handle_memory_tool(
                             break
             except Exception:
                 pass
+        _shared_groups = list(getattr(c, "shared_groups", None) or ()) if getattr(c, "is_dm", False) else []
         s1 = await c.memory_engine.recall_system1(
             chat_id=c.chat_id, query=q_m, sender_id=c.sender_id, thread_id=c.thread_id,
             mode_override=mode_ov, focused_user_ids=focused_rec, owner_id=int(c.settings.owner_id or 0),
+            extra_peer_chats=_shared_groups,
         )
         d_s1 = s1.to_dict()
         try:
             from ..memory_engine.visual_memory import get_media_links_for_items
             fs_ids = [int(x.get("id") or 0) for x in (d_s1.get("facts_situations") or []) if int(x.get("id") or 0) > 0]
             if fs_ids:
-                ml_s1 = await get_media_links_for_items(c.memory_engine, fs_ids, allowed_chat_ids=[0, int(c.chat_id)])
+                _allowed_ml_cids = [0, int(c.chat_id)] + [
+                    int(g["chat_id"]) for g in _shared_groups if int(g.get("chat_id") or 0) < 0
+                ]
+                ml_s1 = await get_media_links_for_items(c.memory_engine, fs_ids, allowed_chat_ids=_allowed_ml_cids)
                 for x in (d_s1.get("facts_situations") or []):
                     m_ls = ml_s1.get(int(x.get("id") or 0))
                     if m_ls:
@@ -541,6 +546,12 @@ async def handle_memory_tool(
             refs_in.insert(0, ref_single)
         view_s = str(args.get("view") or "summary").strip().lower()
 
+        _open_peer_ids = (
+            [int(g["chat_id"]) for g in (getattr(c, "shared_groups", None) or ()) if int(g.get("chat_id") or 0) < 0]
+            if getattr(c, "is_dm", False)
+            else []
+        )
+
         async def _open_one(rf_one: str) -> dict[str, Any]:
             r_clean = str(rf_one or "").strip()
             if re.fullmatch(r"(?:F-|find[_-]?|#?F)\d+", r_clean, flags=re.I):
@@ -552,12 +563,16 @@ async def handle_memory_tool(
                 if res_e.get("ok"):
                     return res_e
                 # 11.12: remember gave id 12434, Slavik opened «E-12434»: the record lives under #12434
-                res_m = await c.memory_engine.memory_open(chat_id=c.chat_id, ref=r_clean, view=view_s)
+                res_m = await c.memory_engine.memory_open(
+                    chat_id=c.chat_id, ref=r_clean, view=view_s, extra_peer_chat_ids=_open_peer_ids
+                )
                 if res_m.get("ok"):
                     res_m["note"] = f"{r_clean} нет среди записей опыта; открыта запись памяти #{res_m.get('id')}"
                     return res_m
                 return res_e
-            return await c.memory_engine.memory_open(chat_id=c.chat_id, ref=r_clean, view=view_s)
+            return await c.memory_engine.memory_open(
+                chat_id=c.chat_id, ref=r_clean, view=view_s, extra_peer_chat_ids=_open_peer_ids
+            )
 
         if len(refs_in) >= 2:
             import asyncio as _asyncio

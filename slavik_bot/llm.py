@@ -2589,9 +2589,21 @@ class LLMClient:
                         r = await chat_post(self._provider_post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
-                if r.status_code == 400 and _has_inline_images(payload.get("messages") or []):
-                    # Fail-open downgrade: if upstream rejects inline image_url (format/size/safety), retry seamlessly with text context only.
-                    log.debug("Inline image_url rejected (400) by %s; retrying text-only.", mdl_spec)
+                if _has_inline_images(payload.get("messages") or []) and (
+                    r.status_code == 400
+                    or (
+                        r.status_code == 403
+                        and (
+                            is_policy_refusal(r.text, is_error=True)
+                            or any(
+                                tok in (r.text or "").lower()
+                                for tok in ("content_policy", "moderation", "model_access_frozen", "safety", "prohibited")
+                            )
+                        )
+                    )
+                ):
+                    # Fail-open downgrade: if upstream rejects inline image_url (format/size/safety/moderation), retry seamlessly with text context only.
+                    log.warning("Inline image_url rejected (%s) by %s; retrying text-only.", r.status_code, mdl_spec)
                     payload["messages"] = strip_inline_images(payload["messages"])
                     r = await chat_post(self._provider_post,
                         f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
@@ -2723,6 +2735,45 @@ class LLMClient:
                                         str(p.get("text") or "") for p in c2 if isinstance(p, dict) and p.get("type") in ("text", "output_text")
                                     )
                                 content = c2 if isinstance(c2, str) else ""
+                                tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                                finish_reason = str(choice.get("finish_reason") or "")
+                                latency_ms = int((time.monotonic() - t0) * 1000)
+                        except Exception:
+                            pass
+                if (
+                    not tool_calls
+                    and _has_inline_images(payload.get("messages") or [])
+                    and is_policy_refusal(content, is_error=False)
+                ):
+                    # Soft HTTP 200 policy refusal triggered by an inline image -> retry transparently text-only (media_desc) on the same model!
+                    log.warning("Inline image_url soft-refused (200) by %s (%r); retrying text-only.", mdl_spec, content[:80])
+                    retry_vis_payload = dict(payload)
+                    retry_vis_payload["messages"] = strip_inline_images(payload["messages"])
+                    r_vis = await chat_post(
+                        self._provider_post,
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=retry_vis_payload,
+                        timeout=rem_budget,
+                    )
+                    if r_vis.status_code < 400:
+                        try:
+                            data_v = r_vis.json()
+                            if isinstance(data_v, dict) and not data_v.get("error"):
+                                data = data_v
+                                choice = (data.get("choices") or [{}])[0] or {}
+                                msg = choice.get("message") or {}
+                                rv_txt = _extract_reasoning_text(msg)
+                                if rv_txt:
+                                    reasoning_text = rv_txt
+                                cv = msg.get("content")
+                                if isinstance(cv, list):
+                                    cv = "".join(
+                                        str(p.get("text") or "")
+                                        for p in cv
+                                        if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                                    )
+                                content = cv if isinstance(cv, str) else ""
                                 tool_calls = normalize_tool_calls(msg.get("tool_calls"))
                                 finish_reason = str(choice.get("finish_reason") or "")
                                 latency_ms = int((time.monotonic() - t0) * 1000)

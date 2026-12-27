@@ -121,6 +121,8 @@ class ToolContext:
     bg_recent_snapshot: str = ""
     bg_turn_findings: list[dict[str, Any]] = field(default_factory=list)
     affect_card: str = ""
+    shared_groups: list[dict[str, Any]] = field(default_factory=list)
+    dm_sent_targets_in_turn: set[int] = field(default_factory=set)
 
     @property
     def delivery_topic(self):
@@ -1815,7 +1817,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             "web_inspect_image", "web_digest_link", "fetch_url", "web_extract", "web_crawl", "web_map", "web_research",
             "list_saved_media", "list_reminders", "game_status", "game_leaderboard", "get_sticker_pack",
             "search_lore", "fish_voice_search",
-            "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult", "toster_archive",
+            "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult", "toster_archive", "shared_group_messages",
         ):
             return True
         if name == "telegram_poll":

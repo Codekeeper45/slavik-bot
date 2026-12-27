@@ -175,20 +175,62 @@ class QuotaManager:
         TIER_SPECS.update(norm)
         return copy.deepcopy(TIER_SPECS)
 
+    async def get_effective_tier_with_source(
+        self, chat_id: int, user_id: int, *, ignore_owner: bool = False
+    ) -> tuple[str, int, int, Optional[float], str]:
+        """Resolve `(tier, bonus_msg, bonus_art, expires_at, source)` where `source` is
+        `'owner' | 'dm' | 'group' | 'default'`.
+        In DMs (`chat_id > 0`), bonuses come strictly from the DM subscription row while tier
+        inherits the user's highest active group tier unless an explicit non-free DM tier is set."""
+        if user_id == self.owner_id and not ignore_owner:
+            return "owner", 9999, 9999, None, "owner"
+        now = time.time()
+        sub = await self.db.get_subscription(chat_id, user_id)
+        bm = int(sub["bonus_msg"] or 0) if sub else 0
+        ba = int(sub["bonus_art"] or 0) if sub else 0
+        tier = "free"
+        exp: Optional[float] = None
+        source = "default"
+        if sub:
+            t_cand = sub["tier"] if sub["tier"] in TIER_SPECS else "free"
+            e_cand = sub["expires_at"]
+            if e_cand and e_cand < now:
+                t_cand = "free"
+                e_cand = None
+            tier, exp = t_cand, e_cand
+            if tier != "free":
+                source = "dm" if int(chat_id) > 0 else "group"
+        # In DMs (`chat_id > 0`), inherit the user's highest active group tier when no explicit DM tier is higher
+        if int(chat_id) > 0 and hasattr(self.db, "get_user_subscriptions_all"):
+            try:
+                all_subs = await self.db.get_user_subscriptions_all(int(user_id))
+                best_rank = TIER_ORDER.index(tier) if tier in TIER_ORDER else 0
+                for gs in all_subs:
+                    if int(gs.get("chat_id") or 0) >= 0:
+                        continue
+                    gt = str(gs.get("tier") or "free")
+                    if gt not in TIER_SPECS:
+                        continue
+                    ge = gs.get("expires_at")
+                    if ge and float(ge) < now:
+                        continue
+                    rank = TIER_ORDER.index(gt) if gt in TIER_ORDER else 0
+                    if rank > best_rank:
+                        best_rank = rank
+                        tier = gt
+                        exp = float(ge) if ge else None
+                        source = "group"
+            except Exception:
+                pass
+        return tier, bm, ba, exp, source
+
     async def get_effective_tier(
         self, chat_id: int, user_id: int, *, ignore_owner: bool = False
     ) -> tuple[str, int, int, Optional[float]]:
-        if user_id == self.owner_id and not ignore_owner:
-            return "owner", 9999, 9999, None
-        sub = await self.db.get_subscription(chat_id, user_id)
-        if not sub:
-            return "free", 0, 0, None
-        tier = sub["tier"] if sub["tier"] in TIER_SPECS else "free"
-        exp = sub["expires_at"]
-        if exp and exp < time.time():
-            tier = "free"
-            exp = None
-        return tier, int(sub["bonus_msg"] or 0), int(sub["bonus_art"] or 0), exp
+        tier, bm, ba, exp, _ = await self.get_effective_tier_with_source(
+            chat_id, user_id, ignore_owner=ignore_owner
+        )
+        return tier, bm, ba, exp
 
     async def get_user_bonus_music(
         self, chat_id: int, user_id: int, *, ignore_owner: bool = False
@@ -202,10 +244,13 @@ class QuotaManager:
         return int(sub.get("bonus_music") or 0)
 
     async def is_dynamic_throttle_active(self, chat: Optional[dict[str, Any]], day: str, now: float) -> tuple[bool, int, int]:
-        """Dynamic limits (Psikom-style): under peak chat activity, VIP tiers compress toward FREE."""
+        """Dynamic limits (Psikom-style): under peak chat activity, VIP tiers compress toward FREE.
+        Never applies in private DMs (1-on-1 chats have separate quotas without group crowd pressure)."""
         if not chat or not chat.get("dynamic_limits_enabled", 1):
             return False, 0, 0
         chat_id = int(chat["chat_id"])
+        if chat_id > 0 or str(chat.get("chat_type") or "") == "dm":
+            return False, 0, 0
         active_users = await self.db.count_active_users_in_window(chat_id, now - 5 * 3600)
         threshold = int(chat.get("dynamic_active_users_threshold") or 4)
         cb = await self.db.get_chat_budget_daily(day, chat_id)
@@ -223,15 +268,23 @@ class QuotaManager:
         bonus_msg: int,
         bonus_art: int,
         dynamic_active: bool,
+        *,
+        is_dm: bool = False,
     ) -> tuple[int, int, int]:
+        dm_mode = bool(
+            is_dm
+            or (chat and (int(chat.get("chat_id") or 0) > 0 or str(chat.get("chat_type") or "") == "dm"))
+        )
         raw_m = (chat or {}).get("user_daily_msg_limit")
         raw_a = (chat or {}).get("user_daily_art_limit")
-        base_msg = 10 if raw_m is None else max(0, int(raw_m))
-        base_art = 2 if raw_a is None else max(0, int(raw_a))
-        # Strict hard-limit chat mode (e.g. admin-enforced 3/user & 50/chat): no VIP multipliers or bonus bypass!
-        if bool((chat or {}).get("strict_hard_limits")):
+        default_m = 24 if dm_mode else 10
+        default_a = 6 if dm_mode else 2
+        base_msg = default_m if raw_m is None else max(0, int(raw_m))
+        base_art = default_a if raw_a is None else max(0, int(raw_a))
+        # Strict hard-limit chat mode (e.g. admin-enforced 3/user & 50/chat): groups only, never strips DM tier!
+        if not dm_mode and bool((chat or {}).get("strict_hard_limits")):
             return base_msg, base_msg, base_art
-        eff_tier = "free" if (dynamic_active and tier != "free") else tier
+        eff_tier = "free" if ((not dm_mode) and dynamic_active and tier != "free") else tier
         spec = TIER_SPECS.get(eff_tier, TIER_SPECS["free"])
 
         daily_msg_cap = max(0, base_msg * int(spec["msg_mult"]) + bonus_msg)
@@ -286,7 +339,9 @@ class QuotaManager:
             chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
         )
         dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-        user_daily_cap, user_5h_cap, _ = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+        user_daily_cap, user_5h_cap, _ = self.compute_user_caps(
+            chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=(is_dm or int(chat_id) > 0)
+        )
         usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
         w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
         cb = await self.db.get_chat_budget_daily(day, chat_id)
@@ -438,7 +493,9 @@ class QuotaManager:
             chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
         )
         dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-        user_daily_cap, user_5h_cap, user_art_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+        user_daily_cap, user_5h_cap, user_art_cap = self.compute_user_caps(
+            chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm
+        )
         user_music_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
 
         usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
@@ -472,7 +529,10 @@ class QuotaManager:
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
                 who_pref = f"{display_name.strip()[:32]}, у тебя " if display_name and display_name.strip() else "У тебя "
-                default_daily = f"{who_pref}кончился личный дневной лимит запросов ({usage['msg_used']}/{user_daily_cap}) до 00:00 UTC+5. Остальных в чате это не касается"
+                if is_dm:
+                    default_daily = f"{who_pref}кончился дневной лимит запросов в ЛС ({usage['msg_used']}/{user_daily_cap}) до 00:00 UTC+5. Лимит в ЛС отдельный — в группах твои лимиты не затронуты"
+                else:
+                    default_daily = f"{who_pref}кончился личный дневной лимит запросов ({usage['msg_used']}/{user_daily_cap}) до 00:00 UTC+5. Остальных в чате это не касается"
                 stub = "" if silent else (custom_stub or default_daily)
                 if stub and dyn_active and tier != "free" and not strict_hard:
                     stub += " (сейчас в чате пик активности, включён динамический лимит)"
@@ -505,7 +565,10 @@ class QuotaManager:
                     except Exception:
                         pass
                 who_pref = f"{display_name.strip()[:32]}, притормози немного: у тебя " if display_name and display_name.strip() else "Притормози немного: у тебя "
-                default_5h = f"{who_pref}выбит личный 5-часовой лимит запросов ({w5h_msg}/{user_5h_cap}){eta_part}"
+                if is_dm:
+                    default_5h = f"{who_pref}выбит 5-часовой лимит запросов в ЛС ({w5h_msg}/{user_5h_cap}){eta_part}"
+                else:
+                    default_5h = f"{who_pref}выбит личный 5-часовой лимит запросов ({w5h_msg}/{user_5h_cap}){eta_part}"
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
@@ -629,13 +692,18 @@ class QuotaManager:
         day = today_str()
         now = time.time()
         chat = await self.db.get_chat(chat_id)
+        is_dm_chat = int(chat_id) > 0 or str((chat or {}).get("chat_type") or "") == "dm"
         limit_owner = bool((chat or {}).get("limit_owner"))
         if user_id == self.owner_id and not limit_owner:
             return "Тариф: <b>OWNER</b> (безлимит по сообщениям, картинкам и песням)"
-        tier, bonus_msg, bonus_art, exp = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
+        tier, bonus_msg, bonus_art, exp, tier_src = await self.get_effective_tier_with_source(
+            chat_id, user_id, ignore_owner=limit_owner
+        )
         bonus_music = await self.get_user_bonus_music(chat_id, user_id, ignore_owner=limit_owner)
         dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
-        d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+        d_cap, w_cap, a_cap = self.compute_user_caps(
+            chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm_chat
+        )
         mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
         usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
         mu_used = int(usage.get("music_used") or 0)
@@ -644,8 +712,12 @@ class QuotaManager:
         exp_txt = ""
         if exp:
             exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})"
+        src_txt = ""
+        if is_dm_chat and tier != "free":
+            src_txt = " <i>(из группы)</i>" if tier_src == "group" else " <i>(личный в ЛС)</i>"
         # Output is sent with parse_mode=html: user-controlled names must be escaped
         who = f" ({html.escape(display_name)})" if display_name else ""
+        head = "<b>Лимиты в ЛС (отдельно от групп)</b>\n" if is_dm_chat else ""
         music_line = ""
         if int((chat or {}).get("allow_music", 1)):
             music_line = f"\n• Песни Lyria (день): <b>{mu_used}/{mu_cap}</b> (осталось {max(0, mu_cap - mu_used)})"
@@ -653,7 +725,8 @@ class QuotaManager:
         if dyn_active and tier != "free":
             dyn_line = f"\n⚠️ <i>Динамический лимит активен ({act_users} чел. за 5ч, бюджет {pct}%) — тариф временно сжат до FREE</i>"
         return (
-            f"Тариф{who}: <b>{tier.upper()}</b>{exp_txt}\n"
+            f"{head}"
+            f"Тариф{who}: <b>{tier.upper()}</b>{src_txt}{exp_txt}\n"
             f"• Сообщения (день): <b>{usage['msg_used']}/{d_cap}</b> (осталось {max(0, d_cap - usage['msg_used'])})\n"
             f"• Сообщения (5ч окно): <b>{w5h_msg}/{w_cap}</b>\n"
             f"• Картинки (день): <b>{usage['art_used']}/{a_cap}</b> (осталось {max(0, a_cap - usage['art_used'])})"
@@ -668,8 +741,9 @@ class QuotaManager:
         day = today_str()
         now = time.time()
         chat = await self.db.get_chat(chat_id) or {}
+        is_dm_chat = int(chat_id) > 0 or str(chat.get("chat_type") or "") == "dm"
         limit_owner = bool(chat.get("limit_owner"))
-        strict_hard = bool(chat.get("strict_hard_limits"))
+        strict_hard = (not is_dm_chat) and bool(chat.get("strict_hard_limits"))
         allow_music = bool(int(chat.get("allow_music", 1)))
         cb = await self.db.get_chat_budget_daily(day, chat_id)
         raw_cm = int(chat.get("daily_msg_limit") or 0)
@@ -684,17 +758,22 @@ class QuotaManager:
         if user_id == self.owner_id and not limit_owner:
             lines.append(f"Тариф{who}: OWNER (безлимит по сообщениям, картинкам и песням в этом чате)")
         else:
-            tier, bonus_msg, bonus_art, exp = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
+            tier, bonus_msg, bonus_art, exp, tier_src = await self.get_effective_tier_with_source(
+                chat_id, user_id, ignore_owner=limit_owner
+            )
             bonus_music = await self.get_user_bonus_music(chat_id, user_id, ignore_owner=limit_owner)
             dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
-            d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+            d_cap, w_cap, a_cap = self.compute_user_caps(
+                chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm_chat
+            )
             mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
             usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
             mu_used = int(usage.get("music_used") or 0)
             w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
             exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})" if exp else ""
-            mode_txt = " [строгий лимит чата]" if strict_hard else ""
-            lines.append(f"Тариф{who}: {tier.upper()}{exp_txt}{mode_txt}")
+            src_txt = (" [из группы]" if tier_src == "group" else " [личный в ЛС]") if (is_dm_chat and tier != "free") else ""
+            mode_txt = " [отдельный лимит ЛС]" if is_dm_chat else (" [строгий лимит чата]" if strict_hard else "")
+            lines.append(f"Тариф{who}: {tier.upper()}{src_txt}{exp_txt}{mode_txt}")
             lines.append(f"• Сообщения (сутки): {usage['msg_used']}/{d_cap} (осталось {max(0, d_cap - usage['msg_used'])})")
             if not strict_hard or w_cap != d_cap:
                 lines.append(f"• Сообщения (5ч окно): {w5h_msg}/{w_cap} (осталось {max(0, w_cap - w5h_msg)})")
@@ -706,7 +785,7 @@ class QuotaManager:
             if dyn_active and tier != "free" and not strict_hard:
                 lines.append(f"• Динамическое сжатие активно ({act_users} чел./5ч, бюджет {pct}%)")
 
-        if include_chat_budget:
+        if include_chat_budget and not is_dm_chat:
             m_chat_s = f"{cb['msg_used']}/{cm_cap} (осталось {max(0, cm_cap - cb['msg_used'])})" if cm_cap > 0 else f"{cb['msg_used']} (без общего потолка)"
             a_chat_s = f"{cb['art_used']}/{ca_cap} (осталось {max(0, ca_cap - cb['art_used'])})" if ca_cap > 0 else f"{cb['art_used']} (без общего потолка)"
             mu_cb_used = int(cb.get("music_used") or 0)
@@ -777,7 +856,9 @@ class QuotaManager:
                 chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
             )
             dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-            _, _, user_art_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+            _, _, user_art_cap = self.compute_user_caps(
+                chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=(int(chat_id) > 0)
+            )
             usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
             user_rem = max(0, user_art_cap - int(usage.get("art_used") or 0))
             if chat_art_cap > 0 and chat_rem <= 0:
@@ -795,10 +876,11 @@ class QuotaManager:
             day = today_str()
             now = time.time()
             chat = await self.db.get_chat(chat_id) or {}
+            is_dm_chat = int(chat_id) > 0 or str(chat.get("chat_type") or "") == "dm"
             limit_owner = bool(chat.get("limit_owner"))
-            strict_hard = bool(chat.get("strict_hard_limits"))
+            strict_hard = (not is_dm_chat) and bool(chat.get("strict_hard_limits"))
             cb = await self.db.get_chat_budget_daily(day, chat_id)
-            raw_cm = int(chat.get("daily_msg_limit") or 0)
+            raw_cm = 0 if is_dm_chat else int(chat.get("daily_msg_limit") or 0)
             cm_cap = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
             if cm_cap > 0:
                 cm_rem = max(0, cm_cap - int(cb.get("msg_used") or 0))
@@ -809,7 +891,7 @@ class QuotaManager:
                 )
             else:
                 chat_part = ""
-            ca = int(chat.get("daily_art_limit") or 0)
+            ca = 0 if is_dm_chat else int(chat.get("daily_art_limit") or 0)
             if ca > 0:
                 ca += int(cb.get("extra_art") or 0)
                 ca_rem = max(0, ca - int(cb.get("art_used") or 0))
@@ -822,7 +904,9 @@ class QuotaManager:
             tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
             bonus_music = await self.get_user_bonus_music(chat_id, user_id, ignore_owner=limit_owner)
             dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-            d_cap, w_cap, a_cap = self.compute_user_caps(chat, tier, bonus_msg, bonus_art, dyn_active)
+            d_cap, w_cap, a_cap = self.compute_user_caps(
+                chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm_chat
+            )
             mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
             usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
             w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
@@ -834,8 +918,9 @@ class QuotaManager:
                 if u_art_rem == 0
                 else f"личный остаток GPT Image {u_art_rem}"
             )
+            dm_lbl = " [ЛС, отдельный лимит от групп]" if is_dm_chat else ""
             return (
-                f"тариф {tier.upper()}, запросов {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
+                f"тариф {tier.upper()}{dm_lbl}, запросов {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
                 f"{w_part}. Отдельно арты {usage['art_used']}/{a_cap}"
                 f" ({u_art_note}){mu_part}{chat_part}"
             )

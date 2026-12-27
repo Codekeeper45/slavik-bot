@@ -1202,6 +1202,14 @@ class ToolDispatchMixin:
                     col=int(args.get("col") if args.get("col") is not None else -1),
                 )
 
+            if name == "shared_group_messages":
+                from ..dm_bridge import execute_shared_group_messages
+                return await execute_shared_group_messages(c, args)
+
+            if name == "send_dm":
+                from ..dm_bridge import execute_send_dm
+                return await execute_send_dm(self, args)
+
             if name == "send_sticker":
                 if args.get("preview") is True:
                     if args.get("kind") != "gif" or not c.chat.get("allow_stickers", 1):

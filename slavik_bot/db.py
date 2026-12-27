@@ -880,6 +880,11 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("usage_daily", "warned_music", "INTEGER NOT NULL DEFAULT 0"),
     ("chat_budget_daily", "music_used", "INTEGER NOT NULL DEFAULT 0"),
     ("chat_budget_daily", "extra_music", "INTEGER NOT NULL DEFAULT 0"),
+    # v37.15: per-chat native vision override (-1=auto !allow_nsfw, 0=off, 1=on) + DM lifecycle controls
+    ("chats", "native_vision", "INTEGER NOT NULL DEFAULT -1"),
+    ("chats", "dm_initiated_by_bot", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "dm_opt_out", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "dm_source_chat_id", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -1236,6 +1241,8 @@ class Database:
             "reply_mode", "allow_mentions", "allow_context_ai",
             "context_reply_threshold", "context_reply_cooldown_sec",
             "context_ai_condition",
+            # v37.15: native vision override (-1=auto, 0=off, 1=on) & DM controls
+            "native_vision", "dm_initiated_by_bot", "dm_opt_out", "dm_source_chat_id",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if "persona_facets" in clean:
@@ -1905,6 +1912,48 @@ class Database:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+
+    async def get_user_subscriptions_all(self, user_id: int) -> list[dict[str, Any]]:
+        """Return all subscription rows for `user_id` across groups and DMs."""
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM subscriptions WHERE user_id = ?", (int(user_id),)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_user_group_chat_ids(self, user_id: int) -> set[int]:
+        """Return group `chat_id`s (< 0) where `user_id` has actually sent at least one stored message."""
+        cur = await self.ro_conn.execute(
+            "SELECT DISTINCT chat_id FROM messages WHERE chat_id < 0 AND sender_id = ? AND is_bot = 0",
+            (int(user_id),),
+        )
+        return {int(r["chat_id"]) for r in await cur.fetchall() if int(r["chat_id"] or 0) < 0}
+
+    async def has_bot_message_in_chat(self, chat_id: int) -> bool:
+        """Return True if Slavik has ever sent/stored a bot message in `chat_id`."""
+        cur = await self.ro_conn.execute(
+            "SELECT 1 FROM messages WHERE chat_id = ? AND is_bot = 1 LIMIT 1",
+            (int(chat_id),),
+        )
+        return bool(await cur.fetchone())
+
+    async def count_unanswered_bot_dm_streak(self, dm_chat_id: int, since_ts: float) -> int:
+        """Count how many consecutive newest messages in a DM since `since_ts` were sent by Slavik without a user reply."""
+        cur = await self.ro_conn.execute(
+            """
+            SELECT is_bot FROM messages
+            WHERE chat_id = ? AND ts >= ?
+            ORDER BY ts DESC, msg_id DESC
+            LIMIT 10
+            """,
+            (int(dm_chat_id), float(since_ts)),
+        )
+        streak = 0
+        for r in await cur.fetchall():
+            if int(r["is_bot"] or 0) == 1:
+                streak += 1
+            else:
+                break
+        return streak
 
     async def set_subscription(
         self,

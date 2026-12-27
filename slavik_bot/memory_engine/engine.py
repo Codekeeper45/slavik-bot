@@ -2835,6 +2835,7 @@ class MemoryEngine:
         dry_run: bool = False,
         focused_user_ids: Sequence[int] = (),
         owner_id: int = 0,
+        extra_peer_chats: Sequence[dict[str, Any]] = (),
     ) -> System1Result:
         """Fast local-only System 1 recall (0 network RTT, target p95 <= 50ms).
 
@@ -2857,6 +2858,15 @@ class MemoryEngine:
         fed_peers = await self.get_federated_peers(cid, pol_self=pol)
         peer_ids = [int(p["chat_id"]) for p in fed_peers]
         peer_titles = {int(p["chat_id"]): str(p["title"]) for p in fed_peers}
+        # In private DMs (cid > 0), merge caller-verified shared active group chats (< 0 only; NEVER other DMs!).
+        if cid > 0 and extra_peer_chats:
+            for ep in extra_peer_chats:
+                if not isinstance(ep, dict):
+                    continue
+                ep_id = int(ep.get("chat_id") or 0)
+                if ep_id < 0 and ep_id not in peer_ids:
+                    peer_ids.append(ep_id)
+                    peer_titles[ep_id] = str(ep.get("title") or ep_id)[:64]
         allowed_scopes = [cid, *peer_ids]
 
         eligible_map, by_subject_idx, local_open_loop_ids = await self._load_eligible_bundle(cid, peer_chat_ids=peer_ids)
@@ -3665,7 +3675,14 @@ class MemoryEngine:
     # Progressive Drill-Down (memory_open) & Verified-Use Feedback
     # ==========================================================================
 
-    async def memory_open(self, *, chat_id: int, ref: str, view: str = "summary") -> dict[str, Any]:
+    async def memory_open(
+        self,
+        *,
+        chat_id: int,
+        ref: str,
+        view: str = "summary",
+        extra_peer_chat_ids: Sequence[int] = (),
+    ) -> dict[str, Any]:
         """Lossless progressive drill-down: summary | sources | versions | related.
         Always re-checks bilateral federation & erasure fences + reports honest source_expired / edited / erased!
         """
@@ -3676,6 +3693,11 @@ class MemoryEngine:
             return {"ok": False, "error": f"Некорректный ref: {ref}"}
         fed_peers = await self.get_federated_peers(cid)
         peer_ids = {int(p["chat_id"]) for p in fed_peers}
+        if cid > 0 and extra_peer_chat_ids:
+            for ep_id in extra_peer_chat_ids:
+                epi = int(ep_id or 0)
+                if epi < 0:
+                    peer_ids.add(epi)
         allowed_scopes = [0, cid, *sorted(peer_ids)]
         ph_sc = ",".join("?" for _ in allowed_scopes)
         cur = await self.conn.execute(f"SELECT * FROM memory_items WHERE id = ? AND scope_chat_id IN ({ph_sc})", (m_id, *allowed_scopes))

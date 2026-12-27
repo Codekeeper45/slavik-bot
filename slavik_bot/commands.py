@@ -2513,7 +2513,10 @@ class CommandHandler:
             if not is_owner:
                 await reply_html("Настройки Славика доступны только Embro")
                 return True
-            await self.db.update_chat(chat_id, enabled=0)
+            if is_dm:
+                await self.db.update_chat(chat_id, enabled=0, dm_opt_out=1)
+            else:
+                await self.db.update_chat(chat_id, enabled=0)
             emit_event("state_change", chat_id=chat_id, user_id=sender_id, state={"enabled": False, "cmd": cmd})
             log.info("Owner disabled chat=%s via /%s", chat_id, cmd)
             await reply_html("Выключил себя в этом чате")
@@ -2523,7 +2526,10 @@ class CommandHandler:
             if not is_owner:
                 await reply_html("Настройки Славика доступны только Embro")
                 return True
-            await self.db.update_chat(chat_id, enabled=1)
+            if is_dm:
+                await self.db.update_chat(chat_id, enabled=1, dm_opt_out=0)
+            else:
+                await self.db.update_chat(chat_id, enabled=1)
             if callable(self.on_chat_enabled):
                 self.on_chat_enabled(chat_id)
             log.info("Owner enabled chat=%s via /%s", chat_id, cmd)

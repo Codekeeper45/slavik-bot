@@ -81,6 +81,8 @@ class ChatUpdateReq(BaseModel):
     allow_reactions: Optional[int] = None
     allow_spontaneous: Optional[int] = None
     allow_nsfw: Optional[int] = None
+    native_vision: Optional[int] = None
+    dm_opt_out: Optional[int] = None
     allow_tg_links: Optional[int] = None
     allow_sandbox: Optional[int] = None
     sandbox_owner_only: Optional[int] = None
