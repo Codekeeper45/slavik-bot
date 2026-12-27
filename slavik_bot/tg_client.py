@@ -4029,6 +4029,7 @@ class SlavikUserbot:
             and not is_owner
             and await self.db.is_user_ignored(sender_id, sender_username)
         )
+        is_scoped_game_dm = False
         if is_dm and not is_owner:
             if is_ignored_sender:
                 return
@@ -4044,6 +4045,7 @@ class SlavikUserbot:
             )
             if not dm_ok:
                 return
+            is_scoped_game_dm = (dm_reason == "game_dm")
             if dm_reason in ("dm_shared_group", "dm_bot_initiated") and not chat.get("enabled"):
                 chat = await ensure_dm_chat_provisioned(
                     self.db, chat_id, title=sender_name, username=sender_username
