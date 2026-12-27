@@ -14,7 +14,8 @@ def test_slavik_raw_persona_inherits_core_without_changing_canon():
     assert "Ты — Славик (иногда тебя называют Слава" in sys_p
     assert "ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ В ЭТОМ ЧАТЕ" in sys_p
     assert "Дерзкий 8 декабря" in sys_p
-    assert "Ноль терпильства" in sys_p
+    assert "ноль терпильства" in sys_p.lower()
+    assert "обесценивай наезд" in sys_p.lower()
 
 
 def test_raw_edge_facet_aliases_pairs_and_validation():
@@ -57,3 +58,13 @@ def test_pissed_parity_threshold_and_spine_survival():
 def test_style_coach_sharp_cards_include_raw_edge():
     assert "raw_edge" in style_coach._HELIUM_SHARP_CARDS
     assert "мат" in style_coach.INTENSITY_DESCRIPTIONS["spicy"].lower()
+
+
+def test_glued_bpe_cjk_armenian_tail_stripped_while_legit_languages_kept():
+    from slavik_bot.tg_client import SlavikUserbot
+
+    assert SlavikUserbot._clean_final_text("Начало многообещающее, генерал彩票大发快三") == "Начало многообещающее, генерал"
+    assert SlavikUserbot._clean_final_text("Нет, но интерес исследовательскийուգ") == "Нет, но интерес исследовательский"
+    # Legitimate foreign translations (separated by space/punctuation) stay 100% intact!
+    assert SlavikUserbot._clean_final_text("Спасибо по-японски будет ありがとう", trigger_text="как спасибо по-японски") == "Спасибо по-японски будет ありがとう"
+    assert SlavikUserbot._clean_final_text("По-армянски привет — բարև", trigger_text="как привет по-армянски") == "По-армянски привет — բարև"

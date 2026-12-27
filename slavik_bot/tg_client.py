@@ -7757,6 +7757,8 @@ class SlavikUserbot:
                     "",
                     t,
                 ).strip()
+                # Also strip BPE CJK/Hangul/Armenian spam tokens glued with ZERO whitespace directly onto a Russian word (e.g. 'генерал彩票大发快三', 'исследовательскийուգ')
+                t = re.sub(r"(?<=[А-Яа-яЁё]{3})[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\u0530-\u058f]{2,}$", "", t).strip()
             # Unmistakable EOS BPE garbage tails ONLY (NEVER chop real Kazakh/Tatar/Arabic/Thai words like 'сәлем'/'Айгүл'!):
             # (a) Glued non-Russian Cyrillic 1-3 char glitch directly after 3+ Russian letters (e.g. 'комплиментықә' -> 'комплименты')
             # (b) Spaced 1-3 char orphan containing exotic non-Kazakh/non-Tatar Cyrillic (excluding әғқңөұүһ, e.g. Abkhaz 'рҭ')
