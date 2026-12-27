@@ -395,16 +395,35 @@ def is_policy_refusal(err_or_text: Any, *, is_error: bool = True) -> bool:
     return False
 
 
-def _has_media_observation(text: str) -> bool:
-    """Handle missing-input responses from legacy providers without refusal metadata."""
+_VISION_NO_MEDIA_RE = re.compile(
+    r"(?:(?:гифк\w*|изображени\w*|картинк\w*|фото\w*|видео|файл\w*|стикер\w*|медиа)\s+(?:в\s+сообщении\s+)?(?:отсутству\w*|не\s+(?:было?\s+)?приложен\w*|не\s+передан\w*|не\s+прикрепл\w*|не\s+загруж\w*|не\s+читает\w*)"
+    r"|прикрепите\s+(?:файл|изображение|картинку|гифку|видео)\s+(?:ещ[её]\s+раз|повторно|заново)"
+    r"|(?:увидеть|просмотреть|описать)\s+(?:его|её|ее|изображение|гифку|видео|картинку)\s+(?:я\s+)?не\s+могу"
+    r"|я\s+не\s+(?:вижу|могу\s+(?:увидеть|посмотреть|рассмотреть))\s+(?:изображени\w*|картинк\w*|гифк\w*|фото|видео|файл)"
+    r"|(?:no|missing)\s+(?:image|photo|gif|video|media|file)\s+(?:was\s+)?(?:provided|attached|found))",
+    re.I,
+)
+
+
+def is_usable_vision_desc(text: str) -> bool:
+    """Return True only when `text` is a real visual description (not empty, policy refusal, or missing-media boilerplate)."""
     body = " ".join((text or "").casefold().split())
     if not body or is_policy_refusal(body, is_error=False):
         return False
-    return not body.startswith((
+    if body.startswith((
         "не могу выполнить этот запрос: изображение/видео не было приложено",
         "изображение/видео не приложено", "изображение/видео не было приложено",
         "видео не приложено", "файл не читается", "no video was provided",
-    ))
+    )):
+        return False
+    if len(body) <= 360 and _VISION_NO_MEDIA_RE.search(body):
+        return False
+    return True
+
+
+def _has_media_observation(text: str) -> bool:
+    """Handle missing-input responses from legacy providers without refusal metadata."""
+    return is_usable_vision_desc(text)
 
 
 HARD_BANNED_DOMAINS = (
@@ -2818,9 +2837,9 @@ class LLMClient:
                 if observation is not None:
                     observation["model"] = res.get("model") or cand
                 txt = (res.get("content") or "").strip()
-                if txt and not is_policy_refusal(txt, is_error=False):
+                if is_usable_vision_desc(txt):
                     return txt
-                last_txt = txt
+                last_txt = txt if is_usable_vision_desc(txt) else ""
                 if idx_c < len(cands) - 1:
                     log.warning("Vision model %s refused/empty (%r), trying fallback %s", cand, txt[:80], cands[idx_c + 1])
                     continue

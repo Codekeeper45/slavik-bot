@@ -147,27 +147,52 @@ def _compact_recent_dialogue(
     max_items: int = 28,
     *,
     owner_id: int = 0,
+    extra_reply_targets: Optional[dict[int, dict[str, Any]]] = None,
 ) -> str:
     from .prompt_assembler import _safe_display_name
     from .tool_domains.batch_helpers import format_reactions_inline
 
+    all_msgs = list(recent_msgs or [])
+    window_msgs = all_msgs[-max_items:]
+    by_id: dict[int, dict[str, Any]] = {int(m["msg_id"]): m for m in all_msgs if m.get("msg_id")}
+    idx_by_id: dict[int, int] = {int(m["msg_id"]): i for i, m in enumerate(window_msgs) if m.get("msg_id")}
+
+    def _sender_lbl(row: dict[str, Any]) -> str:
+        if row.get("is_bot"):
+            return "Славик (я)"
+        sid_x = int(row.get("sender_id") or 0)
+        raw_x = str(row.get("sender_name") or "").strip()
+        if owner_id and sid_x == int(owner_id):
+            return (
+                "Embro (с аккаунта Славика) [в чате видно от имени Славика]"
+                if raw_x == "Embro (с аккаунта Славика)"
+                else "Embro"
+            )
+        return _safe_display_name(raw_x or "Участник")[:36]
+
     lines: list[str] = []
-    for r in list(recent_msgs or [])[-max_items:]:
+    for cur_idx, r in enumerate(window_msgs):
         if r.get("media_type") == "system_quota_notice":
             continue
-        if r.get("is_bot"):
-            who = "Славик (я)"
-        else:
-            sid_r = int(r.get("sender_id") or 0)
-            raw_sn_r = str(r.get("sender_name") or "").strip()
-            if owner_id and sid_r == int(owner_id):
-                who = raw_sn_r if raw_sn_r == "Embro (с аккаунта Славика)" else "Embro"
-            else:
-                who = _safe_display_name(raw_sn_r or "Участник")[:36]
+        who = _sender_lbl(r)
         ts_v = float(r.get("ts") or 0.0)
         tm_s = datetime.fromtimestamp(ts_v, TZ_LOCAL).strftime("%H:%M") if ts_v > 0 else ""
         mid_s = f"#{r['msg_id']}" if r.get("msg_id") else ""
-        rep_s = f" ->#{r['reply_to_msg_id']}" if r.get("reply_to_msg_id") else ""
+        rid_i = int(r.get("reply_to_msg_id") or 0)
+        rep_s = ""
+        if rid_i > 0:
+            tgt = by_id.get(rid_i) or ((extra_reply_targets or {}).get(rid_i))
+            if tgt is not None:
+                tgt_who = "тебя" if tgt.get("is_bot") else _safe_display_name(str(tgt.get("sender_name") or ""))[:28]
+                tgt_idx = idx_by_id.get(rid_i, -1)
+                # Include target snippet when replying across intervening messages (gap >= 2) or outside window!
+                if tgt_idx < 0 or (cur_idx - tgt_idx) >= 2:
+                    tgt_snip = re.sub(r"\s+", " ", str(tgt.get("text") or tgt.get("media_desc") or "")).strip()[:95]
+                    rep_s = f" ->#{rid_i} от {tgt_who}: «{tgt_snip}»" if tgt_snip else f" ->#{rid_i} от {tgt_who}"
+                else:
+                    rep_s = f" ->#{rid_i} от {tgt_who}"
+            else:
+                rep_s = f" ->#{rid_i}"
         tag_bits = " ".join(x for x in (tm_s, f"{mid_s}{rep_s}".strip()) if x)
         tag = f"[{tag_bits}] " if tag_bits else ""
         if r.get("_other_topic"):
@@ -175,7 +200,7 @@ def _compact_recent_dialogue(
         txt = str(r.get("text") or "").replace("\n", " ").strip()
         media_part = ""
         if r.get("media_desc"):
-            media_part = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc')).replace(chr(10), ' ').strip()[:140]}]"
+            media_part = f"[{r.get('media_type') or 'медиа'}: {str(r.get('media_desc')).replace(chr(10), ' ').strip()[:260]}]"
         elif r.get("media_type"):
             media_part = f"[{r.get('media_type')}]"
         body = f"{txt[:260]} {media_part}".strip() if (txt and media_part) else (txt[:260] or media_part)
@@ -867,6 +892,7 @@ async def generate_style_coach_hint(
     owner_id: int = 0,
     reply_to_msg_id: int = 0,
     reply_preview: str = "",
+    extra_reply_targets: Optional[dict[int, dict[str, Any]]] = None,
     extra_context: str = "",
     affect_card: str = "",
     timeout: float = 12.0,
@@ -909,7 +935,12 @@ async def generate_style_coach_hint(
     from .prompt_assembler import _safe_display_name
 
     focused_recent = _select_focused_recent(recent_msgs, reply_to_msg_id=reply_to_msg_id, max_items=16)
-    ctx_lines = _compact_recent_dialogue(focused_recent, max_items=max(16, len(focused_recent)), owner_id=owner_id)
+    ctx_lines = _compact_recent_dialogue(
+        focused_recent,
+        max_items=max(16, len(focused_recent)),
+        owner_id=owner_id,
+        extra_reply_targets=extra_reply_targets,
+    )
     nsfw_tag = (
         "18+ / свободный чат (допустим жёстче юмор/мат по делу; в артах допустима игривая взрослая комедия и флирт в одежде через адаптацию промпта — НЕ пиши, что генератор строго SFW)"
         if allow_nsfw

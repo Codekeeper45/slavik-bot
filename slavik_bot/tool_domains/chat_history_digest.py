@@ -78,15 +78,23 @@ async def run_chat_digest(
         tm = r.get("date_local") or datetime.fromtimestamp(float(r.get("ts") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M")
         who = "Славик (ты)" if r.get("is_bot") else (r.get("sender_name") or str(r.get("sender_id") or "?"))
         tt = f" [Раздел: {r['topic_title']}]" if r.get("topic_title") else ""
+        rid_d = int(r.get("reply_to_msg_id") or 0)
+        rep_tag = f" ->#{rid_d}" if rid_d > 0 else ""
         txt = (r.get("text") or "").replace("\n", " ").strip()
         mk = r.get("media_kind") or r.get("media_type") or ""
         md = (r.get("media_desc") or "").replace("\n", " ").strip()[:220]
+        fn = (r.get("file_name") or "").replace("\n", " ").strip()[:120]
         if md:
-            m_tag = f" [{mk or 'медиа'}: {md}]"
+            if fn and fn.lower() not in md.lower():
+                m_tag = f" [{mk or 'медиа'}: {md} | файл: {fn}]"
+            else:
+                m_tag = f" [{mk or 'медиа'}: {md}]"
+        elif fn:
+            m_tag = f" [{mk or 'файл'}: {fn}]"
         else:
             m_tag = f" [{mk}]" if mk and not txt else (f" [+{mk}]" if mk else "")
         if txt or m_tag:
-            formatted_items.append((r, f"[#{r['msg_id']} {tm}]{tt} {who}:{m_tag} {txt[:260]}".strip()))
+            formatted_items.append((r, f"[#{r['msg_id']}{rep_tag} {tm}]{tt} {who}:{m_tag} {txt[:260]}".strip()))
 
     if not formatted_items:
         return f"За период «{label}» нет текстовых сообщений."

@@ -1821,7 +1821,10 @@ class SlavikUserbot:
                     )
                     if not verdict_g.get("safe"):
                         return
+                from .llm import is_usable_vision_desc
                 gdesc = (existing_desc or "").strip()
+                if gdesc and not is_usable_vision_desc(gdesc):
+                    gdesc = ""
                 allow_nsfw_g = bool(chat.get("allow_nsfw", 0))
                 if not gdesc or len(gdesc) < 12:
                     from .llm import preferred_muse_vision_fallbacks, preferred_muse_vision_model, resolve_vision_model
@@ -1841,6 +1844,9 @@ class SlavikUserbot:
                         ).strip()
                     except Exception:
                         gdesc = ""
+                if gdesc and not is_usable_vision_desc(gdesc):
+                    log.debug("Rejected unusable GIF vision description on chat=%s msg=%s: %s", chat_id, msg.id, gdesc[:100])
+                    gdesc = ""
                 if gdesc and hasattr(self.db, "upsert_saved_gif"):
                     gdid = int(msg_doc.id)
                     await self.db.upsert_saved_gif(
@@ -1879,8 +1885,9 @@ class SlavikUserbot:
                 return
             dup_item = await self.db.find_media_by_dhash(chat_id, dh)
             if dup_item:
+                from .llm import is_usable_vision_desc
                 dup_desc = str(dup_item.get("vision_desc") or "").strip()
-                if dup_desc:
+                if dup_desc and is_usable_vision_desc(dup_desc):
                     try:
                         await self.db.update_message_media_desc(chat_id, int(msg.id), dup_desc[:500])
                     except Exception:
@@ -1973,6 +1980,10 @@ class SlavikUserbot:
                 if is_sticker else
                 auto_photo_title_from_desc(desc, sender_name, limit=80)
             )
+            from .llm import is_usable_vision_desc
+            if desc and not is_usable_vision_desc(desc):
+                log.debug("Rejected unusable image vision description on chat=%s msg=%s: %s", chat_id, msg.id, desc[:100])
+                desc = ""
             vid = await self.db.save_media_item(
                 chat_id=chat_id,
                 source_msg_id=int(msg.id),
@@ -5499,6 +5510,7 @@ class SlavikUserbot:
                             owner_id=int(self.settings.owner_id or 0),
                             reply_to_msg_id=int(reply_to_id or 0),
                             reply_preview=reply_block or "",
+                            extra_reply_targets=extra_reply_targets,
                             extra_context=_sc_extra_ctx,
                             affect_card=affect.coach,
                             timeout=15.0,

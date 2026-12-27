@@ -1986,18 +1986,44 @@ class ChatHistoryMixin:
                 m_dt = m_dt.replace(tzinfo=timezone.utc)
             dt_loc = m_dt.astimezone(TZ_LOCAL) if m_dt else datetime.now(TZ_LOCAL)
             mk = ""
+            fallback_mdesc = ""
+            file_name_m = ""
             if m.media:
-                mk = (
-                    "photo" if m.photo else (
-                        "voice" if m.voice else (
-                            "sticker" if m.sticker else (
-                                "gif" if m.gif else (
-                                    "video" if m.video else type(m.media).__name__
-                                )
-                            )
-                        )
-                    )
-                )
+                doc_m = getattr(m.media, "document", None)
+                attrs_m = (getattr(doc_m, "attributes", None) or []) if doc_m else []
+                fname_attr = next((a for a in attrs_m if isinstance(a, DocumentAttributeFilename)), None)
+                file_name_m = str(getattr(fname_attr, "file_name", "") or "").strip()[:120]
+                aud_attr = next((a for a in attrs_m if isinstance(a, DocumentAttributeAudio)), None)
+                if m.photo:
+                    mk = "photo"
+                elif m.voice or (aud_attr is not None and bool(getattr(aud_attr, "voice", False))):
+                    mk = "voice"
+                elif m.sticker:
+                    mk = "sticker"
+                elif m.gif:
+                    mk = "gif"
+                elif m.video:
+                    mk = "video"
+                elif aud_attr is not None or getattr(m, "audio", None):
+                    mk = "audio"
+                    perf = str(getattr(aud_attr, "performer", "") or "").strip()[:100] if aud_attr else ""
+                    title_a = str(getattr(aud_attr, "title", "") or "").strip()[:120] if aud_attr else ""
+                    mparts: list[str] = []
+                    if perf and title_a:
+                        mparts.append(f"Трек: {perf} — {title_a}")
+                    elif title_a:
+                        mparts.append(f"Трек: {title_a}")
+                    elif perf:
+                        mparts.append(f"Исполнитель: {perf}")
+                    if file_name_m and file_name_m.lower() not in (f"{perf} - {title_a}".lower(), title_a.lower()):
+                        mparts.append(f"[файл: {file_name_m}]")
+                    fallback_mdesc = " ".join(mparts).strip()
+                elif doc_m is not None:
+                    mk = "document"
+                    if file_name_m:
+                        fallback_mdesc = f"файл: {file_name_m}"
+                else:
+                    mk = type(m.media).__name__
             elif getattr(m, "action", None) is not None:
                 mk = f"service:{type(m.action).__name__}"
             reacts: Any = []
@@ -2049,7 +2075,8 @@ class ChatHistoryMixin:
                 "reply_to_msg_id": real_reply_to_msg_id(m),
                 "media_type": mk,
                 "media_kind": mk,
-                "media_desc": media_descs.get(int(m.id), ""),
+                "media_desc": media_descs.get(int(m.id), "") or fallback_mdesc,
+                "file_name": file_name_m,
                 "buttons_json": serialize_buttons_json(extract_buttons_from_message(m)),
                 "is_bot": is_own,
                 "is_self": is_own,
