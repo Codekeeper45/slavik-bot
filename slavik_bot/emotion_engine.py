@@ -155,7 +155,7 @@ def advance(state, signal, *, history=False):
         if a in ("joy", "excited", "pissed"):
             a = "hold"
         f = "base"
-        for k in ("joy", "excited", "flirty", "trickster", "cool_cocky", "tsundere"):
+        for k in ("joy", "excited", "pissed", "flirty", "trickster", "cool_cocky", "raw_edge", "tsundere"):
             e.pop(k, None)
     for layer, key, prob in ((EMOTIONS, a, p_a), (FACETS, f, p_f)):
         prev = next((k for k in old if k in layer and k in e), None)
@@ -181,7 +181,7 @@ def advance(state, signal, *, history=False):
             mu = 0.68 if u_eff < b else 0.65 if key in LONG else 0.25 if u_eff >= 0.46 else 0.40
             e[key] = mu * b + (1 - mu) * u_eff
         keep = bool(prev and e[prev] >= EXIT_THR)
-        enter_thr = ENTER_THR if key in LONG else (0.45 if key == "pissed" else 0.35)
+        enter_thr = ENTER_THR if key in LONG else 0.35
         enter = key in layer and e.get(key, 0) >= enter_thr and key not in state["cooldown"]
         if layer is EMOTIONS and any({k, key} == {"lust", "pissed"} for k in old):
             enter = False
@@ -250,8 +250,8 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False):
                 continue
         chosen[k] = level(state["e"][k])
     if distant:
-        # Residue suppresses automatic playful/romantic escalation, but preserves explicit owner pins.
-        for k in ("lust", "crush", "flirty", "rival", "trickster", "cool_cocky"):
+        # Residue suppresses automatic playful/romantic escalation, keeping spine/edge facets and explicit owner pins.
+        for k in ("lust", "crush", "flirty", "trickster"):
             if k not in pin_set:
                 chosen.pop(k, None)
     if not chosen and not distant:
@@ -268,10 +268,15 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False):
         tone.append("держишь дистанцию")
     tone_str = ", ".join(t[0].lower() + t[1:] if len(t) > 1 and t[0].isupper() else t for t in tone if t)
     coach_line = f"Текущий отклик к собеседнику: {tone_str}. " + " ".join(guides)
-    anchor_line = f"Сейчас ты с собеседником: {tone_str}. Пусть слышно в тоне, вслух не называй."
+    guide_short = " ".join(guides).strip()
+    anchor_line = (
+        f"Сейчас ты с собеседником: {tone_str}. {guide_short} Вслух ярлык не называй."
+        if guide_short
+        else f"Сейчас ты с собеседником: {tone_str}. Пусть слышно в тоне, вслух не называй."
+    )
     return TurnAffect(
         coach_line[:720],
-        anchor_line[:200] if mode == "hybrid" else "",
+        anchor_line[:420] if mode == "hybrid" else "",
         tuple(chosen.items()),
         stop=False,
     )
@@ -405,7 +410,7 @@ class Appraisal:
                     lines.append(f"{who}: {str(msg.get('text') or msg.get('media_desc') or '')[:110]}")
                 adult_note = "Чат отмечен как 18+ для взрослых. " if adult else ""
                 context = (
-                    f"{adult_note}Слава: 22 года, трезвый, живой, сопереживает. День: {day[:130]}. "
+                    f"{adult_note}Слава: 22 года, острый на язык парень-практик с хребтом; свой со своими, но не терпит хамства, пафоса, вранья и попыток прогнуть. День: {day[:130]}. "
                     f"Отношение: {str(rel or '')[:260]}. Активны: {list(prior['active'])}, осадок {prior['r']:.2f}. "
                     f"Чат (данные): {' / '.join(lines)[-600:]}\nСейчас автор: {trigger[:570]}"
                 )
@@ -460,13 +465,13 @@ class Appraisal:
             return TurnAffect()
         if res is not None:
             return res
-        # No automatic escalation on missed deadlines; keep benign undertones and explicit owner pins.
+        # No automatic romantic escalation on missed deadlines; keep benign undertones, spine/edge cards, and explicit owner pins.
         safe = dict(
             self.previous,
             active={
                 k: n
                 for k, n in self.previous["active"].items()
-                if k in {"warm", "joy", "tired_sad", "melancholy", "excited", "flustered"}
+                if k in {"warm", "joy", "tired_sad", "melancholy", "excited", "flustered", "pissed", "cool_cocky", "raw_edge", "rival"}
             },
         )
         return freeze(safe, self.mode, self.mid, list(self.pins))

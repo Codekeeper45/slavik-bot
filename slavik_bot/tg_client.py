@@ -5255,8 +5255,14 @@ class SlavikUserbot:
             )
             _sc_h_ratio_s = str(await self.db.get_setting("style_coach_helium_ratio", "0") or "0").strip()
             _sc_h_mdl = str(await self.db.get_setting("style_coach_helium_model", "") or "").strip()
+            _chat_int_ov = str(chat.get("style_coach_intensity_override") or "").strip()
+            _is_raw_mode = (
+                str(chat.get("persona_id") or "").strip() == "slavik_raw"
+                or "raw_edge" in str(chat.get("persona_facets") or "")
+            )
             _sc_int = (
-                str(chat.get("style_coach_intensity_override") or "").strip()
+                _chat_int_ov
+                or ("spicy" if _is_raw_mode else "")
                 or str(await self.db.get_setting("style_coach_intensity", DEFAULT_STYLE_COACH_INTENSITY) or "").strip()
                 or DEFAULT_STYLE_COACH_INTENSITY
             )

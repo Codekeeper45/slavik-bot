@@ -1931,6 +1931,8 @@ class CommandHandler:
                 "гик": "slavik_geek", "эксперт": "slavik_geek",
                 "крутой": "slavik_cocky", "трикстер": "slavik_trickster",
                 "параноик": "slavik_paranoid", "настороженный": "slavik_paranoid",
+                "борзый": "slavik_raw", "грубый": "slavik_raw", "дерзкий8": "slavik_raw",
+                "жёсткий": "slavik_raw", "жесткий": "slavik_raw", "матерный": "slavik_raw", "raw": "slavik_raw",
             }
             req_id = alias_map.get(low_first, args[0].strip())
             p = await self.db.get_persona(req_id)

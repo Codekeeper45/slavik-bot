@@ -56,8 +56,9 @@ INTENSITY_DESCRIPTIONS: dict[str, str] = {
         "логике, иронизирует, может колко и слегка токсично уколоть в рамках живого дружеского спора."
     ),
     "spicy": (
-        "Максимальная дерзость и острая токсичность (в рамках правил чата и без реальной травли): "
-        "наглая харизма, жёсткий сарказм, провокационные контраргументы, ноль извинений и ноль подхалимажа."
+        "Максимальная дерзость и острая резкость в духе 8 декабря (без терпильства и без реальной травли): "
+        "наглая харизма, короткий рубленый ритм, жёсткий сарказм, уверенная ответка на хамство/наезд с живым русским матом к месту, "
+        "ноль извинений, ноль «ладно, удачи» и ноль подхалимажа."
     ),
 }
 
@@ -523,7 +524,7 @@ def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
 
 
 _HELIUM_WARM_CARDS = frozenset({"warm", "flustered", "joy", "excited", "trickster", "tsundere", "crush", "philosophical", "melancholy"})
-_HELIUM_SHARP_CARDS = frozenset({"pissed", "rival", "cool_cocky"})
+_HELIUM_SHARP_CARDS = frozenset({"pissed", "rival", "cool_cocky", "raw_edge"})
 
 
 def _style_coach_streaks(llm: Any) -> dict[int, tuple[str, int]]:
@@ -859,7 +860,7 @@ async def generate_style_coach_hint(
     lvl_desc = INTENSITY_DESCRIPTIONS[lvl]
     now_str = (datetime.now(TZ_LOCAL) if at is None else datetime.fromtimestamp(at, TZ_LOCAL)).strftime("%Y-%m-%d %H:%M UTC+5")
     affect_prio = (
-        "\nЕсли в контексте задано текущее состояние Славы — оно главнее общей дерзости градуса."
+        "\nУчитывай текущее состояние Славы из контекста (в кризисе/беде — бережно), но при явном наезде, хамстве или жёстком споре не сглаживай ответку в вежливый саппорт."
         if (affect_card or "").strip()
         else ""
     )
