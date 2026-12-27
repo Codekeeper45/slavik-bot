@@ -216,7 +216,7 @@ async def test_multimodal_advisor_routing_media_vs_text_and_tool_dispatch(tmp_pa
         llm = SimpleNamespace(
             custom_base_url="https://api.ikhdev.net/v1",
             custom_api_key="ck",
-            custom_models=["gemini-4-helium", "qwen4-max", "kimi-k3.1-pro", "glm-5.3-flash", "muse-ember-1.1"],
+            custom_models=["gemini-4-helium", "deepseek-v4.1-flash-1017", "qwen4-max", "kimi-k3.1-pro", "glm-5.3-flash", "muse-ember-1.1"],
             settings=SimpleNamespace(
                 google_genai_api_keys=("AIzaFake1",),
                 opencode_go_api_key="",
@@ -262,13 +262,13 @@ async def test_multimodal_advisor_routing_media_vs_text_and_tool_dispatch(tmp_pa
         assert google_calls[0]["kinds"] == ["audio"]
         assert google_calls[0]["mimes"] == ["audio/wav"]
 
-        # 3) mode='intent' (text-only!) -> skips cooled custom/gemini-4-helium in 0ms, hits custom/qwen4-max, ZERO Google key calls!
+        # 3) mode='intent' (text-only!) -> skips cooled custom/gemini-4-helium in 0ms, hits blind-proven custom/deepseek-v4.1-flash-1017, ZERO Google key calls!
         chat_calls.clear()
         google_calls.clear()
         out_intent = await ex.execute("style_consult", {"mode": "intent", "goal": "что он реально имеет в виду?"})
-        assert "Разбор намерения и подтекста (custom/qwen4-max)" in out_intent
+        assert "Разбор намерения и подтекста (custom/deepseek-v4.1-flash-1017)" in out_intent
         assert "иронизирует" in out_intent
-        assert chat_calls == [{"model": "custom/qwen4-max", "session_key": f"advisor_intent_{cid}"}]
+        assert chat_calls == [{"model": "custom/deepseek-v4.1-flash-1017", "session_key": f"advisor_intent_{cid}"}]
         assert google_calls == []
 
         # 4) mode='world' with real JPEG image -> skips cooled helium in 0ms, sends real image bytes to gemini-3.5-flash-lite!

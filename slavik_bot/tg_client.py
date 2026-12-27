@@ -5697,8 +5697,8 @@ class SlavikUserbot:
                 _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)
                 _sc_wait_t0 = time.monotonic()
                 try:
-                    # Cap synchronous wait before step 1 so slow/failing StyleCoach never stalls banter_0tool by 6.5s!
-                    remaining = min(2.2, max(0.0, 3.8 - (time.monotonic() - _sc_started_t0)))
+                    # Cap synchronous wait before step 1: 4.6s total overlap (max 2.8s sync block) lets fast ~3.2s intent-first coach land in step 1 without stalling banter_0tool!
+                    remaining = min(2.8, max(0.0, 4.6 - (time.monotonic() - _sc_started_t0)))
                     style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=remaining)
                 except asyncio.TimeoutError:
                     pass

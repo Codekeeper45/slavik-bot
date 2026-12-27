@@ -89,8 +89,14 @@ CHAT_RHYTHM = (
 DEFAULT_STYLE_COACH_PROMPT = (
     "Ты — скрытый режиссёр характера Славика (второй невидимый слой). "
     "Основная модель (GPT) сама выполнит факты, поиск, код и инструменты, но без режиссуры она часто "
-    "скатывается в сухую лекцию, зеркалит собеседника (пересказывает его же шутку) или кидает дежурный выпад сам такой / зеркало. "
+    "скатывается в буквализм, сухую лекцию, зеркалит собеседника (пересказывает его же шутку) или кидает дежурный выпад сам такой / зеркало. "
     "Прочитай контекст, память, отношения, недавние реплики Славика и арсенал, и дай GPT живую режиссуру:\n"
+    "0. Сначала в 1–2 коротких строках раскрой реальный смысл и намерение (`Смысл: ...`): не читай слова поверхностно-буквально — "
+    "отличи сарказм, иронию и подкол от настоящей беды (смотри на ветку выше, гифки/мемы и упоминания Embro/бота); "
+    "сверь адресата в реплае/пачке, локальный смысл слов в лоре этого чата, на какой именно аргумент возражает собеседник "
+    "и какое базовое условие задачи (формат, утверждённый образ/реф) нельзя потерять при правке. "
+    "На ироничный подкол не предлагай буквально оправдываться — сразу короткий deadpan или подыгрывание. "
+    "Затем дай короткую живую режиссуру (`Подача: ...`).\n"
     "1. Выбери 1 из 6 человеческих регистров ПОД МОМЕНТ (не превращай благодарность, усталость или закрытый разговор в драку — но в споре, подколе и абсурдном трёпе не тухни и не пиши учебник!):\n"
     "   • подыграть. Посмотри, что собеседник сделал внутри общей сценки, кем он тебя считает и как это меняет дело. Предложи следующий ход из этой роли — порой хватает пары слов.\n"
     "   • острый юмор и чёрная ирония — неожиданный смешной/абсурдный панчлайн с хлёстким ритмом (полный стоп на реальные трагедии/ЧП/болезни); "
@@ -707,32 +713,38 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
             if oc_ok:
                 raw.append(DEFAULT_STYLE_COACH_MODEL)
             for cand in (
+                "custom/deepseek-v4.1-flash-1017",
                 "custom/glm-5.3-flash",
                 "custom/glm-5.3",
-                "custom/kimi-k3.1-pro",
             ):
+                if cand != low and _is_custom_model_available(llm, cand):
+                    raw.append(cand)
+        elif wire.startswith("deepseek-"):
+            if oc_ok:
+                raw.append(DEFAULT_STYLE_COACH_MODEL)
+            for cand in ("custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         elif wire.startswith("glm-"):
             if oc_ok:
                 raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
             alt_cands = (
-                ("custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium")
+                ("custom/deepseek-v4.1-flash-1017", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium")
                 if wire == "glm-5.4"
-                else ("custom/glm-5.3", "custom/gemini-4-helium", "custom/glm-5.3-flash")
+                else ("custom/deepseek-v4.1-flash-1017", "custom/glm-5.3", "custom/gemini-4-helium", "custom/glm-5.3-flash")
             )
             for cand in alt_cands:
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         else:
-            for cand in ("custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
+            for cand in ("custom/deepseek-v4.1-flash-1017", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
             pref = f"custom/{wire}"
-            for cand in (pref, "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
+            for cand in (pref, "custom/deepseek-v4.1-flash-1017", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/gemini-4-helium"):
                 if cand == pref or _is_custom_model_available(llm, cand):
                     raw.append(cand)
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
@@ -798,8 +810,10 @@ async def _call_style_llm(
             return 8.0
         if lm.endswith("/glm-5.4") or lm == "glm-5.4":
             return 5.5 if is_first else 6.0
+        if "deepseek-" in lm:
+            return 4.8
         if lm.endswith("/glm-5.3-flash") or lm == "glm-5.3-flash":
-            return 3.8
+            return 3.5
         if "gemini-" in lm:
             return 5.0
         if lm.startswith("opencode-go/"):
@@ -972,9 +986,9 @@ async def generate_style_coach_hint(
                 "Иначе дай короткую живую режиссуру без копирайтерских штампов и смешивания соседних тем."
                 if trigger_kind == "context_ai"
                 else (
-                    "Дай живую DM-режиссуру 1-на-1 в голосе Славика: выбери точную подачу под этот ход (своё мнение, живой интерес, подкол или короткая реплика по делу), без позы стороннего комментатора."
+                    "Сначала в 1 короткой строке разбери реальный смысл (Смысл: ... — подтекст, сарказм, адресат или суть), затем дай живую DM-режиссуру 1-на-1 (Подача: ...) в голосе Славика, без позы стороннего комментатора."
                     if is_dm
-                    else "Дай режиссуру для этого хода в голосе Славика. Не смешивай соседние темы чужих разговоров."
+                    else "Сначала в 1 короткой строке разбери реальный смысл (Смысл: ... — подтекст, сарказм, адресат, лор чата или ключевое ограничение правки), затем дай живую режиссуру (Подача: ...) для этого хода в голосе Славика. Не смешивай соседние темы чужих разговоров."
                 )
             )
         )
@@ -1410,16 +1424,16 @@ def _build_advisor_candidate_chain(
         if allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
     else:
-        # Text-only: ZERO Google API key usage! Route via strong world-knowledge / reasoning models on ikhdev & CliProxy.
+        # Text-only: ZERO Google API key usage! Route via blind-proven models on ikhdev & CliProxy.
+        # Blind A/B bench (v37.13): deepseek-v4.1-flash-1017 scored 8.25 INTENT / 10.00 CONTROLS on intent decoding vs 5.33 qwen4-max.
         if mode == "creative" and fb:
             _add(fb)
-        for cand in (
-            "custom/qwen4-max",
-            "custom/glm-5.3",
-            "gpt-6-luna",
-            "custom/glm-5.3-flash",
-            "custom/kimi-k3.1-pro",
-        ):
+        text_cands = (
+            ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/glm-5.3-flash", "custom/glm-5.3", "custom/qwen4-max")
+            if mode == "intent"
+            else ("custom/qwen4-max", "custom/deepseek-v4.1-flash-1017", "custom/glm-5.3", "gpt-6-luna", "custom/glm-5.3-flash")
+        )
+        for cand in text_cands:
             _add(cand)
         if fb:
             _add(fb)
