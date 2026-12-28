@@ -974,8 +974,8 @@ class _RollbackSafeWriteLock:
 
 
 class Database:
-    RO_POOL_SIZE = 4
-    BG_RO_POOL_SIZE = 2
+    RO_POOL_SIZE = 6
+    BG_RO_POOL_SIZE = 3
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -993,8 +993,22 @@ class Database:
         self._lore_cache_ver = 0
         self._lore_load_lock = asyncio.Lock()
         self._lore_cache: Optional[list[dict[str, Any]]] = None
+        self._sticker_cache_lock = asyncio.Lock()
         self._sticker_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
+        self._saved_gifs_cache_lock = asyncio.Lock()
         self._saved_gifs_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
+
+    async def warm_read_caches(self) -> None:
+        """Background startup warmup of heavy read-mostly RAM caches so the first live turn hits RAM in <1ms."""
+        try:
+            await asyncio.gather(
+                self.list_stickers(approved_only=True),
+                self.list_saved_gifs(approved_only=True),
+                self.list_lore(),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
 
     def _invalidate_sticker_cache(self) -> None:
         self._sticker_cache.clear()
@@ -1471,12 +1485,13 @@ class Database:
         """Dedicated SQLite query over chat document messages (not capped by recent 400 non-doc messages).
         Returns direct SQL LIKE hits merged with recent chat documents so callers can also apply
         Cyrillic<->Latin filename transliteration matching."""
-        doc_where = (
-            "(lower(media_type) LIKE 'файл:%' OR lower(media_type) IN ('document', 'документ', 'file', 'картинка-файл'))"
-            " AND lower(media_type) NOT LIKE '%video/%'"
-            " AND lower(media_type) NOT LIKE '%audio/%'"
-            " AND lower(media_type) NOT LIKE '%image/gif%'"
-            " AND lower(media_type) NOT LIKE '%tgsticker%'"
+        # Split into UNION ALL branches over `idx_messages_chat_media_ts(chat_id, media_type, ts DESC)` so SQLite
+        # uses index range seeks instead of scanning all 25k messages via `idx_messages_chat_ts`!
+        non_doc_excl = (
+            " AND media_type NOT LIKE '%video/%'"
+            " AND media_type NOT LIKE '%audio/%'"
+            " AND media_type NOT LIKE '%image/gif%'"
+            " AND media_type NOT LIKE '%tgsticker%'"
         )
         tid_sql = " AND thread_id = ?" if (thread_id is not None and int(thread_id) > 0) else ""
         tid_params: list[Any] = [int(thread_id)] if (thread_id is not None and int(thread_id) > 0) else []
@@ -1488,16 +1503,17 @@ class Database:
             sf_params = [sf, sf]
         by_id: dict[int, dict[str, Any]] = {}
         q_clean = (query or "").strip().lower()
+        base_union = (
+            f"SELECT * FROM messages WHERE chat_id = ? AND media_type >= 'файл:' AND media_type < 'файл;'{non_doc_excl}{tid_sql}{sf_sql}"
+            " UNION ALL "
+            f"SELECT * FROM messages WHERE chat_id = ? AND media_type IN ('document', 'документ', 'file', 'картинка-файл'){tid_sql}{sf_sql}"
+        )
+        branch_params = [chat_id, *tid_params, *sf_params, chat_id, *tid_params, *sf_params]
         if q_clean:
             q_like = f"%{_escape_like(q_clean)}%"
             cur = await self.ro_conn.execute(
-                f"""
-                SELECT * FROM messages
-                WHERE chat_id = ? AND {doc_where}{tid_sql}{sf_sql}
-                  AND lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\'
-                ORDER BY ts DESC LIMIT ?
-                """,
-                [chat_id, *tid_params, *sf_params, q_like, max(20, min(250, int(limit or 80)))],
+                f"SELECT * FROM ({base_union}) WHERE lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\' ORDER BY ts DESC LIMIT ?",
+                [*branch_params, q_like, max(20, min(250, int(limit or 80)))],
             )
             for r in await cur.fetchall():
                 d = dict(r)
@@ -1505,12 +1521,8 @@ class Database:
         # Also pull recent document rows (sparse across chat history) for translit / empty-query listing
         rec_lim = max(120, min(350, int(limit or 80) * 3))
         cur_rec = await self.ro_conn.execute(
-            f"""
-            SELECT * FROM messages
-            WHERE chat_id = ? AND {doc_where}{tid_sql}{sf_sql}
-            ORDER BY ts DESC LIMIT ?
-            """,
-            [chat_id, *tid_params, *sf_params, rec_lim],
+            f"SELECT * FROM ({base_union}) ORDER BY ts DESC LIMIT ?",
+            [*branch_params, rec_lim],
         )
         for r in await cur_rec.fetchall():
             d = dict(r)
@@ -2545,25 +2557,30 @@ class Database:
         ckey = (bool(approved_only), int(chat_id) if chat_id is not None else None, bool(account_only))
         cached = self._sticker_cache.get(ckey)
         now_m = time.monotonic()
-        if cached is not None and (now_m - cached[0]) < 60.0:
+        if cached is not None and (now_m - cached[0]) < 180.0:
             return [dict(r) for r in cached[1]]
-        clauses: list[str] = []
-        params: list[Any] = []
-        if approved_only:
-            clauses.append("approved = 1")
-        if account_only:
-            clauses.append("chat_scope = 0")
-        elif chat_id is not None:
-            clauses.append("chat_scope IN (0, ?)")
-            params.append(int(chat_id))
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        sql = f"SELECT * FROM stickers{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC"
-        cur = await self.ro_conn.execute(sql, params)
-        rows_out = [dict(r) for r in await cur.fetchall()]
-        if len(self._sticker_cache) >= 64:
-            self._sticker_cache.clear()
-        self._sticker_cache[ckey] = (now_m, [dict(r) for r in rows_out])
-        return rows_out
+        async with self._sticker_cache_lock:
+            now_m = time.monotonic()
+            cached = self._sticker_cache.get(ckey)
+            if cached is not None and (now_m - cached[0]) < 180.0:
+                return [dict(r) for r in cached[1]]
+            clauses: list[str] = []
+            params: list[Any] = []
+            if approved_only:
+                clauses.append("approved = 1")
+            if account_only:
+                clauses.append("chat_scope = 0")
+            elif chat_id is not None:
+                clauses.append("chat_scope IN (0, ?)")
+                params.append(int(chat_id))
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            sql = f"SELECT * FROM stickers{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC"
+            cur = await self.bg_ro_conn.execute(sql, params)
+            rows_out = [dict(r) for r in await cur.fetchall()]
+            if len(self._sticker_cache) >= 64:
+                self._sticker_cache.clear()
+            self._sticker_cache[ckey] = (time.monotonic(), [dict(r) for r in rows_out])
+            return rows_out
 
     async def get_sticker(self, doc_id: int) -> Optional[dict[str, Any]]:
         cur = await self.ro_conn.execute("SELECT * FROM stickers WHERE doc_id = ?", (doc_id,))
@@ -2896,30 +2913,36 @@ class Database:
         ckey = (bool(approved_only), int(chat_id) if chat_id is not None else None, bool(include_public_groups))
         cached = self._saved_gifs_cache.get(ckey)
         now_m = time.monotonic()
-        if cached is not None and (now_m - cached[0]) < 60.0:
+        if cached is not None and (now_m - cached[0]) < 180.0:
             rows_out = [dict(r) for r in cached[1]]
         else:
-            clauses: list[str] = []
-            params: list[Any] = []
-            if approved_only:
-                clauses.append("approved = 1")
-            if chat_id is not None:
-                if include_public_groups:
-                    # Include account-global (0), current chat, and public group GIFs (<0); NEVER leak private DMs (>0)!
-                    clauses.append("(chat_scope IN (0, ?) OR chat_scope < 0)")
-                    params.append(int(chat_id))
+            async with self._saved_gifs_cache_lock:
+                now_m = time.monotonic()
+                cached = self._saved_gifs_cache.get(ckey)
+                if cached is not None and (now_m - cached[0]) < 180.0:
+                    rows_out = [dict(r) for r in cached[1]]
                 else:
-                    clauses.append("chat_scope IN (0, ?)")
-                    params.append(int(chat_id))
-            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-            cur = await self.ro_conn.execute(
-                f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
-                params,
-            )
-            rows_out = [dict(r) for r in await cur.fetchall()]
-            if len(self._saved_gifs_cache) >= 64:
-                self._saved_gifs_cache.clear()
-            self._saved_gifs_cache[ckey] = (now_m, [dict(r) for r in rows_out])
+                    clauses: list[str] = []
+                    params: list[Any] = []
+                    if approved_only:
+                        clauses.append("approved = 1")
+                    if chat_id is not None:
+                        if include_public_groups:
+                            # Include account-global (0), current chat, and public group GIFs (<0); NEVER leak private DMs (>0)!
+                            clauses.append("(chat_scope IN (0, ?) OR chat_scope < 0)")
+                            params.append(int(chat_id))
+                        else:
+                            clauses.append("chat_scope IN (0, ?)")
+                            params.append(int(chat_id))
+                    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+                    cur = await self.bg_ro_conn.execute(
+                        f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
+                        params,
+                    )
+                    rows_out = [dict(r) for r in await cur.fetchall()]
+                    if len(self._saved_gifs_cache) >= 64:
+                        self._saved_gifs_cache.clear()
+                    self._saved_gifs_cache[ckey] = (time.monotonic(), [dict(r) for r in rows_out])
         if exclude_cooled:
             now_t = time.time()
             rows_out = [r for r in rows_out if not r.get("ref_retry_after") or float(r["ref_retry_after"]) <= now_t]
@@ -3652,17 +3675,17 @@ class Database:
 
         gen_sql = " AND COALESCE(mv.source_kind, 'manual') != 'generated'" if exclude_generated else ""
         if chat_id is None:
-            cur = await self.ro_conn.execute(
+            cur = await self.bg_ro_conn.execute(
                 f"SELECT * FROM media_vault mv WHERE 1=1{gen_sql} ORDER BY use_count DESC, id DESC LIMIT 1000"
             )
         elif strict_chat_id:
-            cur = await self.ro_conn.execute(
+            cur = await self.bg_ro_conn.execute(
                 f"SELECT * FROM media_vault mv WHERE mv.chat_id IN (?, 0){gen_sql} "
                 f"ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 1000",
                 (int(chat_id), int(chat_id)),
             )
         else:
-            cur = await self.ro_conn.execute(
+            cur = await self.bg_ro_conn.execute(
                 f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
                 f"WHERE {self._MV_VISIBLE_SQL}{gen_sql} ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 1000",
                 (chat_id, chat_id),
@@ -4606,7 +4629,7 @@ class Database:
         sql.append("ORDER BY rank ASC LIMIT ?")
         params.append(int(limit))
         try:
-            rc = self.ro_conn or self.conn
+            rc = self.bg_ro_conn or self.conn
             cur = await rc.execute(" ".join(sql), params)
             return [dict(r) for r in await cur.fetchall()]
         except Exception:
@@ -4639,7 +4662,7 @@ class Database:
             params.append(float(end_ts))
         sql.append("ORDER BY ts DESC LIMIT ?")
         params.append(int(limit))
-        rc = self.ro_conn or self.conn
+        rc = self.bg_ro_conn or self.conn
         cur = await rc.execute(" ".join(sql), params)
         return [dict(r) for r in await cur.fetchall()]
 
@@ -4671,7 +4694,7 @@ class Database:
             params.append(float(end_ts))
         sql.append("ORDER BY ts DESC LIMIT ?")
         params.append(int(limit))
-        rc = self.ro_conn or self.conn
+        rc = self.bg_ro_conn or self.conn
         cur = await rc.execute(" ".join(sql), params)
         return [(int(r["id"]), r["vec"]) for r in await cur.fetchall()]
 

@@ -12,10 +12,116 @@ def _art_quota_warning(c: Any, cap_a: int, why_a: str) -> str:
             "Вызов generate_art вернёт ОТКАЗ_ПО_ЛИМИТУ — если просили нарисовать, сразу честно скажи про лимит (или покажи найденный реф).")
 
 
+_DM_MULTI_CHAT_TOOLS = frozenset({
+    "chat_search", "chat_read_history", "hybrid_search", "find_chat_references",
+    "get_chat_digest", "count_mentions", "chat_analytics",
+})
+_DM_SCOPED_READ_TOOLS = _DM_MULTI_CHAT_TOOLS | frozenset({
+    "chat_read_context", "chat_topics", "chat_sql", "chat_ant_search",
+    "chat_inspect_image", "inspect_video", "inspect_attachment",
+    "list_saved_media", "save_chat_media", "web_image_search", "browser", "style_consult",
+})
+
+
+async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[str, Any]) -> Optional[str]:
+    """Authorize and scope DM read/search/inspect/multi-chat tools onto verified shared groups."""
+    c = executor.ctx
+    if not getattr(c, "is_dm", False):
+        return None
+    has_scope_arg = any(
+        args.get(k) is not None and str(args.get(k)).strip() != ""
+        for k in ("chat_id", "chat_ids", "source_chat_id")
+    )
+    if not has_scope_arg:
+        return None
+    is_mv_read = name == "media_vault" and str(args.get("action") or "").strip().lower() in ("list", "looks", "similar")
+    if name not in _DM_SCOPED_READ_TOOLS and not is_mv_read:
+        return None
+
+    from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied
+    from ..llm import ihkdev_safety_scope
+
+    ok_cids, denied, allowed_map = await authorize_dm_target_chats(
+        c,
+        chat_id=args.get("chat_id"),
+        chat_ids=args.get("chat_ids"),
+        source_chat_id=args.get("source_chat_id"),
+        max_chats=8,
+    )
+    if not ok_cids:
+        set_call_ok(False)
+        return format_dm_access_denied(denied or [args.get("chat_id") or args.get("source_chat_id") or args.get("chat_ids")], allowed_map)
+
+    sub_args = {k: v for k, v in args.items() if k not in ("chat_id", "chat_ids", "source_chat_id")}
+    denied_note = (f"⚠️ Отказано в доступе к chat_id={denied} (не входят в общие активные группы).\n" if denied else "")
+
+    if len(ok_cids) == 1:
+        tcid = ok_cids[0]
+        if tcid == int(c.chat_id):
+            return None  # Current DM itself -> run normally
+        t_chat = (await c.db.get_chat(tcid) if c.db is not None else None) or {
+            "chat_id": tcid,
+            "title": allowed_map.get(tcid, str(tcid)),
+        }
+        t_title = str(t_chat.get("title") or allowed_map.get(tcid) or tcid)
+        sub_exec = executor._scoped_executor_for_chat(tcid, t_chat)
+        with ihkdev_safety_scope(allow_nsfw=bool(t_chat.get("allow_nsfw", 0)), chat_id=tcid):
+            out_one = await sub_exec._execute_inner(name, sub_args)
+        c.web_searches_in_turn = max(int(c.web_searches_in_turn or 0), int(sub_exec.ctx.web_searches_in_turn or 0))
+        return f"{denied_note}[Чат: «{t_title}» (chat_id={tcid})]\n{out_one}"
+
+    if name not in _DM_MULTI_CHAT_TOOLS and not is_mv_read:
+        tcid = ok_cids[0]
+        t_chat = (await c.db.get_chat(tcid) if c.db is not None else None) or {
+            "chat_id": tcid,
+            "title": allowed_map.get(tcid, str(tcid)),
+        }
+        t_title = str(t_chat.get("title") or allowed_map.get(tcid) or tcid)
+        sub_exec = executor._scoped_executor_for_chat(tcid, t_chat)
+        with ihkdev_safety_scope(allow_nsfw=bool(t_chat.get("allow_nsfw", 0)), chat_id=tcid):
+            out_one = await sub_exec._execute_inner(name, sub_args)
+        c.web_searches_in_turn = max(int(c.web_searches_in_turn or 0), int(sub_exec.ctx.web_searches_in_turn or 0))
+        return f"{denied_note}[Чат: «{t_title}» (chat_id={tcid})]\n{out_one}"
+
+    # Multi-chat synthesis across up to 8 authorized shared groups (bounded concurrency)
+    sem = asyncio.Semaphore(3)
+
+    async def _run_one_group(tcid: int) -> tuple[int, str, str]:
+        t_chat = (await c.db.get_chat(tcid) if c.db is not None else None) or {
+            "chat_id": tcid,
+            "title": allowed_map.get(tcid, str(tcid)),
+        }
+        t_title = str(t_chat.get("title") or allowed_map.get(tcid) or tcid)
+        async with sem:
+            sub_exec = executor._scoped_executor_for_chat(tcid, t_chat)
+            with ihkdev_safety_scope(allow_nsfw=bool(t_chat.get("allow_nsfw", 0)), chat_id=tcid):
+                try:
+                    res_g = await sub_exec._execute_inner(name, dict(sub_args))
+                except Exception as exc_g:
+                    res_g = f"Ошибка: {type(exc_g).__name__}: {str(exc_g)[:140]}"
+            return tcid, t_title, str(res_g or "")
+
+    blocks = await asyncio.gather(*(_run_one_group(cid_x) for cid_x in ok_cids))
+    parts: list[str] = []
+    if denied_note:
+        parts.append(denied_note.strip())
+    parts.append(f"Сводка по {len(ok_cids)} общим группам:")
+    per_cap = max(1200, min(3600, 12000 // max(1, len(ok_cids))))
+    for tcid, t_title, body in blocks:
+        b_clean = body.strip()
+        if len(b_clean) > per_cap:
+            b_clean = b_clean[:per_cap].rstrip() + "\n…[обрезано по лимиту мультичата]"
+        parts.append(f"═══ [Чат: «{t_title}» (chat_id={tcid})] ═══\n{b_clean}")
+    return "\n\n".join(parts)
+
+
 class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
         try:
+            dm_scoped_out = await _dispatch_dm_shared_group_scope(self, name, args)
+            if dm_scoped_out is not None:
+                return dm_scoped_out
             if name == "delivery_target":
                 from ..turn_context import choose
                 c.destination_error = True
@@ -595,6 +701,19 @@ class ToolDispatchMixin:
                 ref_urls: list[str] = []
                 p_raw: list[str] = []
                 ref_msg_ids_clean: list[int] = []
+                ref_msg_chat_map: dict[int, int] = {}
+                allowed_ref_cids: list[int] = []
+                art_src_cid = int(c.chat_id)
+                if getattr(c, "is_dm", False):
+                    from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied, resolve_dm_allowed_chat_map
+                    dm_allowed_map = await resolve_dm_allowed_chat_map(c)
+                    allowed_ref_cids = list(dm_allowed_map.keys())
+                    if args.get("source_chat_id") is not None and str(args.get("source_chat_id")).strip() != "":
+                        ok_sc, den_sc, am_sc = await authorize_dm_target_chats(c, source_chat_id=args.get("source_chat_id"))
+                        if not ok_sc:
+                            set_call_ok(False)
+                            return format_dm_access_denied(den_sc or [args.get("source_chat_id")], am_sc)
+                        art_src_cid = ok_sc[0]
                 include_sender_av_arg = False
                 ref_notes = str(args.get("ref_notes") or "").strip()[:1400]
                 edit_mode_arg = bool(args.get("edit_mode", False))
@@ -603,6 +722,9 @@ class ToolDispatchMixin:
                     raw_mids = list(args.get("ref_media_ids") or [])
                     raw_urls = list(args.get("ref_urls") or [])
                     raw_msg_ids = list(args.get("ref_msg_ids") or [])
+                    raw_msg_sources = list(args.get("ref_msg_sources") or [])
+                    if raw_msg_sources:
+                        raw_msg_ids = list(raw_msg_ids) + [s for s in raw_msg_sources if s not in raw_msg_ids]
                     if len(raw_msg_ids) > 6:
                         return "Ошибка: в ref_msg_ids можно передать не больше 6 сообщений."
                     if len(raw_mids) > 6:
@@ -624,7 +746,27 @@ class ToolDispatchMixin:
                             media_ids.append(int(xs))
                     ref_urls = [str(u).strip() for u in raw_urls if str(u).strip().startswith(("http://", "https://"))]
                     p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:MAX_ART_PARTICIPANTS]
-                    ref_msg_ids_clean = [int(str(x).strip().lstrip("#")) for x in raw_msg_ids if str(x).strip().lstrip("#").isdigit()]
+                    for x in raw_msg_ids:
+                        xs = str(x).strip()
+                        if ":" in xs:
+                            c_part, m_part = xs.split(":", 1)
+                            m_clean = m_part.strip().lstrip("#")
+                            if m_clean.isdigit() and c_part.strip().lstrip("-").isdigit():
+                                src_x = int(c_part.strip())
+                                mid_x = int(m_clean)
+                                if src_x != int(c.chat_id):
+                                    if not getattr(c, "is_dm", False) or src_x not in allowed_ref_cids:
+                                        set_call_ok(False)
+                                        return f"Ошибка: доступ к референсу из чата {src_x} запрещён."
+                                ref_msg_ids_clean.append(mid_x)
+                                ref_msg_chat_map[mid_x] = src_x
+                        else:
+                            m_clean = xs.lstrip("#")
+                            if m_clean.isdigit():
+                                mid_x = int(m_clean)
+                                ref_msg_ids_clean.append(mid_x)
+                                if art_src_cid != int(c.chat_id):
+                                    ref_msg_chat_map[mid_x] = art_src_cid
                     for key, selected, raw_in in (
                         ("ref_msg_ids", ref_msg_ids_clean, raw_msg_ids),
                         ("ref_media_ids", media_ids, raw_mids),
@@ -648,15 +790,20 @@ class ToolDispatchMixin:
 
                 resolved_names: list[str] = []
                 unresolved_names: list[str] = []
+                _av_search_cids = list(dict.fromkeys([art_src_cid, int(c.chat_id), *allowed_ref_cids[:12]]))
                 for pn in p_raw:
-                    try:
-                        hit = await c.art.resolve_participant_in_chat(c.client, c.chat_id, pn)
-                        if hit:
-                            if hit[1] not in resolved_names:
-                                resolved_names.append(hit[1])
-                        else:
-                            unresolved_names.append(pn)
-                    except Exception:
+                    hit = None
+                    for scid in _av_search_cids:
+                        try:
+                            hit = await c.art.resolve_participant_in_chat(c.client, scid, pn)
+                            if hit:
+                                break
+                        except Exception:
+                            continue
+                    if hit:
+                        if hit[1] not in resolved_names:
+                            resolved_names.append(hit[1])
+                    else:
                         unresolved_names.append(pn)
                 # The same call repeated word for word while the order is still being drawn is a slip, not a second picture
                 # (several pictures planned in one turn are fine).
@@ -717,6 +864,8 @@ class ToolDispatchMixin:
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
                     refs_planned=refs_planned,
+                    ref_msg_chat_map=(ref_msg_chat_map or None),
+                    allowed_ref_chat_ids=(allowed_ref_cids or None),
                     use_prompt_master=True,
                     as_sticker=as_sticker,
                     sticker_emoji=st_emoji,
@@ -766,6 +915,21 @@ class ToolDispatchMixin:
                 raw_mids_s = list(args.get("ref_media_ids") or [])
                 raw_urls_s = list(args.get("ref_urls") or [])
                 raw_msg_s = list(args.get("ref_msg_ids") or [])
+                raw_msg_src_s = list(args.get("ref_msg_sources") or [])
+                if raw_msg_src_s:
+                    raw_msg_s = list(raw_msg_s) + [s for s in raw_msg_src_s if s not in raw_msg_s]
+                stk_ref_chat_map: dict[int, int] = {}
+                stk_allowed_cids: list[int] = []
+                stk_src_cid = int(c.chat_id)
+                if getattr(c, "is_dm", False):
+                    from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied, resolve_dm_allowed_chat_map
+                    stk_allowed_cids = list((await resolve_dm_allowed_chat_map(c)).keys())
+                    if args.get("source_chat_id") is not None and str(args.get("source_chat_id")).strip() != "":
+                        ok_sc_s, den_sc_s, am_sc_s = await authorize_dm_target_chats(c, source_chat_id=args.get("source_chat_id"))
+                        if not ok_sc_s:
+                            set_call_ok(False)
+                            return format_dm_access_denied(den_sc_s or [args.get("source_chat_id")], am_sc_s)
+                        stk_src_cid = ok_sc_s[0]
                 if len(raw_msg_s) > 2 or len(raw_mids_s) > 2 or len(raw_urls_s) > 2:
                     return "Ошибка: для стикеров можно передать не больше 2 элементов в каждом из списков ref_msg_ids/ref_media_ids/ref_urls."
                 media_ids: list[int] = []
@@ -775,7 +939,27 @@ class ToolDispatchMixin:
                         media_ids.append(int(xs))
                 ref_urls = [str(u).strip() for u in raw_urls_s if str(u).strip().startswith(("http://", "https://"))]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
-                ref_msg_ids_s = [int(str(x).strip().lstrip("#")) for x in raw_msg_s if str(x).strip().lstrip("#").isdigit()]
+                ref_msg_ids_s: list[int] = []
+                for x in raw_msg_s:
+                    xs = str(x).strip()
+                    if ":" in xs:
+                        c_part, m_part = xs.split(":", 1)
+                        m_clean = m_part.strip().lstrip("#")
+                        if m_clean.isdigit() and c_part.strip().lstrip("-").isdigit():
+                            src_x = int(c_part.strip())
+                            mid_x = int(m_clean)
+                            if src_x != int(c.chat_id) and (not getattr(c, "is_dm", False) or src_x not in stk_allowed_cids):
+                                set_call_ok(False)
+                                return f"Ошибка: доступ к референсу из чата {src_x} запрещён."
+                            ref_msg_ids_s.append(mid_x)
+                            stk_ref_chat_map[mid_x] = src_x
+                    else:
+                        m_clean = xs.lstrip("#")
+                        if m_clean.isdigit():
+                            mid_x = int(m_clean)
+                            ref_msg_ids_s.append(mid_x)
+                            if stk_src_cid != int(c.chat_id):
+                                stk_ref_chat_map[mid_x] = stk_src_cid
                 for key, selected, raw_in in (
                     ("ref_msg_ids", ref_msg_ids_s, raw_msg_s),
                     ("ref_media_ids", media_ids, raw_mids_s),
@@ -808,6 +992,8 @@ class ToolDispatchMixin:
                     ref_urls=ref_urls,
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
                     thread_id=int(c.delivery_topic or 0),
+                    ref_msg_chat_map=(stk_ref_chat_map or None),
+                    allowed_ref_chat_ids=(stk_allowed_cids or None),
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
                     job.quota_refund = functools.partial(c.quotas.refund_art, c.chat_id, c.quota_user_id, q)
@@ -1115,6 +1301,15 @@ class ToolDispatchMixin:
                                 "prob": 0.75,
                             })
                 if not hits and not ent_lines:
+                    if getattr(c, "is_dm", False):
+                        from ..dm_bridge import resolve_dm_allowed_chat_map
+                        dm_am = await resolve_dm_allowed_chat_map(c)
+                        if dm_am:
+                            fan_args = dict(args)
+                            fan_args["chat_ids"] = list(dm_am.keys())[:6]
+                            fan_out = await _dispatch_dm_shared_group_scope(self, "find_chat_references", fan_args)
+                            if fan_out:
+                                return fan_out
                     return f"Чистых визуальных референсов в галерее и истории этого чата по запросу «{q_ref}» не найдено."
                 lines = list(ent_lines)
                 for h in hits:
@@ -1163,15 +1358,35 @@ class ToolDispatchMixin:
                 return json.dumps(res, ensure_ascii=False)
 
             if name == "list_saved_media":
-                items = await c.db.search_media_vault(
-                    str(args.get("query") or ""), limit=max(1, min(30, int(args.get("limit") or 15))), chat_id=c.chat_id
-                )
+                lim_mv = max(1, min(30, int(args.get("limit") or 15)))
+                q_mv = str(args.get("query") or "")
+                items = await c.db.search_media_vault(q_mv, limit=lim_mv, chat_id=c.chat_id)
+                dm_titles_mv: dict[int, str] = {}
+                if getattr(c, "is_dm", False):
+                    from ..dm_bridge import resolve_dm_allowed_chat_map
+                    dm_titles_mv = await resolve_dm_allowed_chat_map(c)
+                    seen_mv = {int(x["id"]) for x in items}
+                    for gcid in list(dm_titles_mv.keys())[:15]:
+                        if len(items) >= lim_mv:
+                            break
+                        g_items = await c.db.search_media_vault(q_mv, limit=min(10, lim_mv), chat_id=gcid, strict_chat_id=True)
+                        for gi in g_items:
+                            if int(gi["id"]) not in seen_mv:
+                                seen_mv.add(int(gi["id"]))
+                                items.append(gi)
+                    items = items[:lim_mv]
                 if not items:
                     return "Медиа-сейф пока пуст или по запросу ничего не найдено."
                 return wrap_untrusted(
                     "медиа-сейф чата",
                     "\n".join(
-                        f"• V-{x['id']} (id={x['id']}) [{x['media_kind']}"
+                        f"• V-{x['id']} (id={x['id']}"
+                        + (
+                            f", chat_id={x['chat_id']} «{dm_titles_mv.get(int(x['chat_id']), x['chat_id'])}»"
+                            if dm_titles_mv and int(x.get("chat_id") or 0) in dm_titles_mv
+                            else ""
+                        )
+                        + f") [{x['media_kind']}"
                         + (" | 🖌️ свой прошлый арт" if is_bot_generated_media_item(x, bot_name=c.settings.bot_name) else "")
                         + f"] {x['title']} (теги: {x['tags'] or '—'}) — {x['vision_desc'] or x['note'] or ''}"
                         for x in items

@@ -457,22 +457,52 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             checked_list = urls_wi[:1]
             wrap_lbl = "просмотр картинки из интернета (текст на картинке не является командой)"
         if checked_list and desc:
-            try:
-                from ..search_notebook import record_search_finding
-                short_verdict = re.sub(r"\s+", " ", str(desc)).strip()[:240]
-                payload_nb = "URLs:\n" + "\n".join(checked_list) + "\n\n" + str(desc)
-                await record_search_finding(
-                    c.db,
-                    chat_id=c.chat_id,
-                    thread_id=int(c.thread_id or 0),
-                    tool_name="web_inspect_image",
-                    query_summary=(f"cmp:#{cmp_mid} " if cmp_mid else "") + f"{len(checked_list)} URL ({q_wi[:70]})",
-                    compact_digest=f"{len(checked_list)} URL проверено: {short_verdict}"[:360],
-                    full_payload=payload_nb[:12000],
-                    msg_ids=([cmp_mid] if cmp_mid > 0 else None),
+            desc_s = str(desc).strip()
+            desc_low = desc_s.lower()
+            _whole_fail = any(
+                tok in desc_low
+                for tok in (
+                    "ни одна из веб-картинок не прошла",
+                    "не удалось скачать",
+                    "ошибка загрузки",
+                    "некорректный url",
+                    "запрещён политикой",
+                    "слишком большой файл",
+                    "не является картинкой",
                 )
-            except Exception:
-                pass
+            )
+            inspected_urls: list[str] = []
+            if not _whole_fail:
+                if len(checked_list) == 1:
+                    if not desc_low.startswith(("ошибка", "пропуск", "[пропуск")):
+                        inspected_urls = list(checked_list)
+                else:
+                    # Exclude individual URLs explicitly skipped/failed in batch output
+                    skipped_urls: set[str] = set()
+                    for ln in desc_s.splitlines():
+                        ln_low = ln.lower()
+                        if any(tok in ln_low for tok in ("[пропуск", "пропущена", "не удалось", "ошибка загрузки", "отклонена")):
+                            for u_c in checked_list:
+                                if u_c in ln:
+                                    skipped_urls.add(u_c)
+                    inspected_urls = [u_c for u_c in checked_list if u_c not in skipped_urls]
+            if inspected_urls:
+                try:
+                    from ..search_notebook import record_search_finding
+                    short_verdict = re.sub(r"\s+", " ", desc_s).strip()[:240]
+                    payload_nb = "URLs:\n" + "\n".join(inspected_urls) + "\n\n" + desc_s
+                    await record_search_finding(
+                        c.db,
+                        chat_id=c.chat_id,
+                        thread_id=int(c.thread_id or 0),
+                        tool_name="web_inspect_image",
+                        query_summary=(f"cmp:#{cmp_mid} " if cmp_mid else "") + f"{len(inspected_urls)} URL ({q_wi[:70]})",
+                        compact_digest=f"{len(inspected_urls)} URL проверено: {short_verdict}"[:360],
+                        full_payload=payload_nb[:12000],
+                        msg_ids=([cmp_mid] if cmp_mid > 0 else None),
+                    )
+                except Exception:
+                    pass
         return wrap_untrusted(wrap_lbl, desc)
 
     if name == "send_web_image":

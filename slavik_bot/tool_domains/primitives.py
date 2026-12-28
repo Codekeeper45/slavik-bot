@@ -557,11 +557,17 @@ async def exec_inspect_attachment(
         # Auto-pick reply_to_id if caller omitted message_id
         mid = int(getattr(ctx, "reply_to_id", 0) or 0)
     if mid <= 0:
+        from ..harness import set_call_ok
+        set_call_ok(False)
         return "Укажи message_id сообщения с прикреплённым файлом."
     if ctx.client is None:
+        from ..harness import set_call_ok
+        set_call_ok(False)
         return "Telegram-клиент недоступен."
     m = await ctx.client.get_messages(ctx.chat_id, ids=mid)
     if not m or not getattr(m, "media", None):
+        from ..harness import set_call_ok
+        set_call_ok(False)
         return f"В сообщении #{mid} нет прикреплённого файла/медиа."
     doc = getattr(m.media, "document", None)
     fname = ""
@@ -658,8 +664,9 @@ async def exec_inspect_attachment(
     ):
         try:
             existing_row = await ctx.db.get_message_by_id(ctx.chat_id, mid)
-            cur_md = str((existing_row or {}).get("media_desc") or "")
-            if existing_row and " | " not in cur_md:
+            cur_md = str((existing_row or {}).get("media_desc") or "").strip()
+            _is_bare_file_stub = (not cur_md) or (cur_md.lower().startswith("файл:") and " | " not in cur_md)
+            if existing_row and _is_bare_file_stub:
                 dec_prev, _ = _decode_text_bytes(raw[:4096], prefer_oem=(Path(fname).suffix.lower() in (".bat", ".cmd")))
                 first_ln = next((ln.strip() for ln in dec_prev.splitlines() if ln.strip()), "")
                 if first_ln:

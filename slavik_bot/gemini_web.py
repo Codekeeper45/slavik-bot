@@ -25,9 +25,9 @@ import httpx
 
 log = logging.getLogger("slavik.gemini_web")
 
-# Free keys give Google Search only on the 2.5 family (3.x answers 429), YouTube works on both. Checked 22.12.2026.
-SEARCH_MODELS: tuple[str, ...] = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
-VIDEO_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
+# Strict <= flash-lite ceiling on free GOOGLE_GENAI_API_KEYS (v37.20): preserve free quota for core lite/decision/embedding paths.
+SEARCH_MODELS: tuple[str, ...] = ("gemini-2.5-flash-lite",)
+VIDEO_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _MD_LINK_RE = re.compile(r"\[([^\[\]\n]{1,120})\]\((https?://[^\s\)\"<>]+)\)")

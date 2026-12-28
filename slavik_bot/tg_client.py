@@ -897,6 +897,8 @@ class SlavikUserbot:
             self._spawn_bg(warmup_lore_cache(self.db))
         except Exception as e:
             log.debug("Lore warmup skipped: %s", e)
+        if hasattr(self.db, "warm_read_caches"):
+            self._spawn_bg(self.db.warm_read_caches())
         try:
             pruned = await self.db.prune_old_records()
             if any(pruned.values()):
@@ -2302,10 +2304,19 @@ class SlavikUserbot:
             msg = await unwrap_story_media(self.client, msg)
         label, cheap_desc = self._media_label(msg)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
-        from .llm import resolve_vision_model
+        from .llm import ihkdev_safety_scope, resolve_vision_model
         vis_mdl = await resolve_vision_model(self.db, chat, self.settings)
         aud_mdl = chat.get("audio_model_override") or self.settings.default_audio_model
         size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+        with ihkdev_safety_scope(allow_nsfw=allow_nsfw, chat_id=int(chat.get("chat_id") or 0)):
+            return await self._describe_incoming_media_scoped(
+                msg, chat, label=label, cheap_desc=cheap_desc, allow_nsfw=allow_nsfw,
+                vis_mdl=vis_mdl, aud_mdl=aud_mdl, size=size,
+            )
+
+    async def _describe_incoming_media_scoped(
+        self, msg, chat: dict[str, Any], *, label: str, cheap_desc: str, allow_nsfw: bool, vis_mdl: str, aud_mdl: str, size: int,
+    ) -> tuple[str, str]:
         try:
             if isinstance(msg.media, MessageMediaPhoto):
                 raw = await self.client.download_media(msg, file=bytes)
@@ -4720,10 +4731,14 @@ class SlavikUserbot:
             if shared_groups:
                 g_items = ", ".join(
                     f"«{str(g.get('title') or g.get('chat_id'))[:40]}» (chat_id={int(g['chat_id'])})"
-                    for g in list(shared_groups)[:10]
+                    for g in list(shared_groups)[:30]
                 )
                 bits.append(
-                    f"общие активные группы с этим собеседником (оба сейчас в них; читать/искать сообщения можно через shared_group_messages): {g_items}"
+                    f"общие активные группы с этим собеседником ({len(shared_groups)} шт.; полный доступ в ЛС через "
+                    "chat_id / chat_ids / source_chat_id в chat_search, chat_read_history, chat_read_context, chat_sql, "
+                    "chat_analytics, chat_topics, hybrid_search, chat_inspect_image, inspect_video, inspect_attachment, "
+                    "find_chat_references, media_vault, generate_art, forward_messages и shared_group_messages): "
+                    f"{g_items}"
                 )
             elif not is_owner:
                 bits.append("общих активных групп с этим собеседником нет (чужие группы недоступны)")
@@ -4800,6 +4815,9 @@ class SlavikUserbot:
             msg_id=int(msg_id or 0),
         )
         _scope_cm.__enter__()
+        from .llm import ihkdev_safety_scope as _ihkdev_safety_scope
+        _ihkdev_cm = _ihkdev_safety_scope(allow_nsfw=bool(chat.get("allow_nsfw", 0)), chat_id=int(chat_id))
+        _ihkdev_cm.__enter__()
         _flight_cm = flight.bind(self.db, thread_id)
         _flight_cm.__enter__()
         flight.record("started", dict(trigger=trigger_text, kind=trigger_kind))
@@ -6438,10 +6456,10 @@ class SlavikUserbot:
         from . import bot_buttons as _bb
         if (not is_dm) or _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
-        # v37.15: Stable per-mode DM/group dynamic tools (0 bytes added to static TOOL_SCHEMAS, KV-cache safe!)
-        from .dm_bridge import SEND_DM_SCHEMA, SHARED_GROUP_MESSAGES_SCHEMA
-        if is_dm and shared_groups:
-            turn_tools = list(turn_tools) + [SHARED_GROUP_MESSAGES_SCHEMA]
+        # v37.15 / v37.20: Stable per-mode DM/group dynamic tools (0 bytes added to static TOOL_SCHEMAS, KV-cache safe!)
+        from .dm_bridge import SEND_DM_SCHEMA, SHARED_GROUP_MESSAGES_SCHEMA, augment_tools_for_dm
+        if is_dm and (shared_groups or eff_is_owner):
+            turn_tools = augment_tools_for_dm(turn_tools) + [SHARED_GROUP_MESSAGES_SCHEMA]
         elif (
             not is_dm
             and not str(trigger_reason or "").startswith("shadow_bench:")
@@ -8120,6 +8138,7 @@ class SlavikUserbot:
                 )
             )
         _flight_cm.__exit__(None, None, None)
+        _ihkdev_cm.__exit__(None, None, None)
         _scope_cm.__exit__(None, None, None)
 
     # Used ONLY for the lightweight non-blocking [turn_meta] hint to Slavik himself (Slavik decides whether to call chat_update!).

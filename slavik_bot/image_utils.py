@@ -80,18 +80,33 @@ async def resolve_art_director_model(
     Keeps fast/cheap incoming media & video parsing (`vision_model`, e.g. `custom/muse-ember-1.1`) decoupled from
     high-precision art staging, reference mapping, spatial logic, and visual QA (e.g. `gpt-6.1-terra`)."""
     ch = chat if isinstance(chat, dict) else {}
+    allow_nsfw_ch = bool(ch.get("allow_nsfw", 0))
+    from .llm import ihkdev_permissive_substitute, is_ihkdev_strict_model
+
+    def _safe_ad(cand: str) -> str:
+        if allow_nsfw_ch and is_ihkdev_strict_model(cand):
+            return ihkdev_permissive_substitute(
+                cand,
+                allow_nsfw=True,
+                needs_vision=True,
+                has_cliproxy=bool(getattr(settings, "cliproxy_api_key", "") or getattr(settings, "cliproxy_base_url", "")),
+                has_google=bool(getattr(settings, "google_genai_api_keys", ())),
+                custom_models=str(getattr(settings, "custom_llm_models", "") or ""),
+            )
+        return cand
+
     if include_chat_override:
         s_ovr = str(ch.get("supervisor_model_override") or "").strip()
         if s_ovr:
-            return s_ovr
+            return _safe_ad(s_ovr)
     if db is not None:
         try:
             g_art = str(await db.get_setting("art_director_model", "") or "").strip()
             if g_art:
-                return g_art
+                return _safe_ad(g_art)
         except Exception:
             pass
-    return await resolve_vision_model(db, ch, settings, fallback=fallback)
+    return _safe_ad(await resolve_vision_model(db, ch, settings, fallback=fallback))
 
 
 def _provider_bucket(model_spec: str) -> str:
@@ -160,12 +175,15 @@ def build_vision_fallback_chain(
     if has_google and allow_nsfw:
         _add("gemini-3.5-flash-lite")
 
-    if has_custom:
-        for cand in ("custom/gpt-6.1-terra", "custom/muse-ember-1.1"):
-            _add(cand)
+    if has_custom and not allow_nsfw:
+        _add("custom/gpt-6.1-terra")
 
     if a_clean and a_same_provider:
         _add(a_clean)
+
+    if allow_nsfw:
+        from .llm import is_ihkdev_strict_model
+        raw = [m for m in raw if not is_ihkdev_strict_model(m)]
 
     if llm is not None and hasattr(llm, "_order_candidates_by_cooldown") and len(raw) > 1:
         try:

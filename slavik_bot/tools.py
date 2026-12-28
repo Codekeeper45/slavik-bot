@@ -428,8 +428,31 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         cls._docs_forbidden_chats[int(chat_id)] = time.time()
 
     async def _get_visible_media(self, media_id: int) -> Optional[dict[str, Any]]:
-        """Media vault item visible from the current chat (no DM -> public group leaks)."""
-        return await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
+        """Media vault item visible from the current chat (in DM, also allows verified shared groups; never leaks other DMs)."""
+        item = await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
+        if item is not None:
+            return item
+        if getattr(self.ctx, "is_dm", False) and hasattr(self.ctx.db, "get_media_item"):
+            cand = await self.ctx.db.get_media_item(int(media_id))
+            if cand is not None:
+                item_cid = int(cand.get("chat_id") or 0)
+                if item_cid < 0:
+                    from .dm_bridge import resolve_dm_allowed_chat_map
+                    allowed_map = await resolve_dm_allowed_chat_map(self.ctx)
+                    if item_cid in allowed_map:
+                        return cand
+        return None
+
+    def _scoped_executor_for_chat(self, target_cid: int, target_chat: dict[str, Any]) -> "ToolExecutor":
+        """Create a lightweight read-scoped ToolExecutor targeting an authorized shared group from a DM turn."""
+        import copy as _copy
+        sub_ctx = _copy.copy(self.ctx)
+        sub_ctx.chat_id = int(target_cid)
+        sub_ctx.chat = dict(target_chat or {"chat_id": int(target_cid)})
+        sub_ctx.thread_id = 0
+        sub_ctx.is_dm = False
+        sub_ctx.verified_msg_ids = self.ctx.verified_msg_ids
+        return ToolExecutor(sub_ctx)
 
     def _ws_root(self) -> Path:
         return self.ctx.sandbox.workspace_for(self.ctx.chat_id, is_owner=self.ctx.is_owner)

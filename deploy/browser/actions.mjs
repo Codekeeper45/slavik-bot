@@ -405,6 +405,23 @@ async function readRawBody(req, limitBytes) {
   });
 }
 
+async function safePageTitle(page) {
+  try {
+    return String((await page.title()) || '').slice(0, 200);
+  } catch {
+    return '';
+  }
+}
+
+function urlOriginPath(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(rawUrl || '');
+  }
+}
+
 async function uploadBufferToPage(page, buffer, { fileName = 'upload.png', mimeType = 'image/png', selector = '', query = '', x, y } = {}) {
   const safeName = String(fileName || 'upload.png').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.png';
   const safeMime = String(mimeType || 'application/octet-stream').slice(0, 80);
@@ -415,31 +432,46 @@ async function uploadBufferToPage(page, buffer, { fileName = 'upload.png', mimeT
     const loc = page.locator(selector).first();
     await loc.setInputFiles(payload, { timeout: 6000 });
     await new Promise(r => setTimeout(r, 450));
-    return { ok: true, method: 'selector', fileName: safeName, bytes: buffer.length, url: page.url(), title: (await page.title()).slice(0, 200) };
+    return { ok: true, method: 'selector', fileName: safeName, bytes: buffer.length, url: page.url(), title: await safePageTitle(page) };
   }
 
   // 2. If query or x,y was given, try clicking to trigger a native filechooser (or reveal a hidden input)
+  const beforeUrl = page.url();
+  let clicked = false;
   if ((query && String(query).trim()) || (Number.isFinite(x) && Number.isFinite(y))) {
+    clicked = true;
+    let attached = false;
     try {
       const [chooser] = await Promise.all([
         page.waitForEvent('filechooser', { timeout: 4500 }),
         clickMatch(page, { query, x, y }),
       ]);
       await chooser.setFiles(payload);
-      await new Promise(r => setTimeout(r, 500));
-      return { ok: true, method: 'filechooser', fileName: safeName, bytes: buffer.length, url: page.url(), title: (await page.title()).slice(0, 200) };
+      attached = true;
     } catch {
-      // Fall through: the click may have dynamically mounted <input type="file"> without opening a chooser
+      if (attached) {
+        await new Promise(r => setTimeout(r, 500));
+        return { ok: true, method: 'filechooser', fileName: safeName, bytes: buffer.length, url: page.url(), title: await safePageTitle(page) };
+      }
+      // Fall through ONLY if chooser was not attached: click may have mounted <input type="file"> on same page
+    }
+    if (attached) {
+      await new Promise(r => setTimeout(r, 500));
+      return { ok: true, method: 'filechooser', fileName: safeName, bytes: buffer.length, url: page.url(), title: await safePageTitle(page) };
+    }
+    // Never attach a file to an unrelated <input type="file"> if the click navigated to a different page!
+    if (urlOriginPath(page.url()) !== urlOriginPath(beforeUrl)) {
+      throw Error(`click navigated to ${page.url()} without opening filechooser`);
     }
   }
 
   // 3. Direct <input type="file"> attachment (works on hidden file inputs too)
   const inputLoc = page.locator('input[type="file"]').first();
   const cnt = await inputLoc.count();
-  if (!cnt) throw Error('no file input found on page');
+  if (!cnt) throw Error(clicked ? 'no file input found after click' : 'no file input found on page');
   await inputLoc.setInputFiles(payload, { timeout: 6000 });
   await new Promise(r => setTimeout(r, 500));
-  return { ok: true, method: 'input_file', fileName: safeName, bytes: buffer.length, url: page.url(), title: (await page.title()).slice(0, 200) };
+  return { ok: true, method: 'input_file', fileName: safeName, bytes: buffer.length, url: page.url(), title: await safePageTitle(page) };
 }
 
 export function install(app, { sessions, normalizeUserId, findTab, withTabLock, withUserLimit }) {

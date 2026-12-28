@@ -252,6 +252,186 @@ async def check_dm_incoming_access(
     return False, "dm_no_shared_group"
 
 
+async def resolve_dm_allowed_chat_map(ctx: Any) -> dict[int, str]:
+    """Return `{chat_id: title}` of active groups (`chat_id < 0`) authorized for the current DM context.
+
+    - Non-DM (group chat): `{ctx.chat_id: title}`.
+    - DM with verified owner (`is_owner` / `is_owner_verified`): ALL active enabled groups (`chat_id < 0, enabled=1`).
+    - DM with non-owner: STRICTLY verified live shared groups (`ctx.shared_groups` or live `GetCommonChatsRequest`), fail-closed.
+    - NEVER includes foreign DMs (`chat_id > 0`).
+    """
+    if not getattr(ctx, "is_dm", False):
+        cid_cur = int(getattr(ctx, "chat_id", 0) or 0)
+        return {cid_cur: str((getattr(ctx, "chat", None) or {}).get("title") or cid_cur)} if cid_cur else {}
+    allowed: dict[int, str] = {}
+    for g in (getattr(ctx, "shared_groups", None) or ()):
+        try:
+            gcid = int(g.get("chat_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if gcid < 0:
+            allowed[gcid] = str(g.get("title") or gcid).strip()[:64]
+    db = getattr(ctx, "db", None)
+    is_owner = bool(getattr(ctx, "is_owner_verified", False) or getattr(ctx, "is_owner", False))
+    if is_owner and db is not None and hasattr(db, "list_chats"):
+        try:
+            for ch in await db.list_chats():
+                cid_c = int(ch.get("chat_id") or 0)
+                if cid_c < 0 and int(ch.get("enabled") or 0) == 1 and str(ch.get("chat_type") or "group") != "dm":
+                    allowed.setdefault(cid_c, str(ch.get("title") or cid_c).strip()[:64])
+        except Exception:
+            pass
+    elif not is_owner and not allowed and db is not None:
+        uid = int(getattr(ctx, "sender_id", 0) or getattr(ctx, "chat_id", 0) or 0)
+        if uid > 0:
+            try:
+                pre = await resolve_verified_shared_groups(
+                    getattr(ctx, "client", None),
+                    db,
+                    uid,
+                    require_user_messages=True,
+                    include_source_chat_id=int((getattr(ctx, "chat", None) or {}).get("dm_source_chat_id") or 0),
+                )
+                for g in pre:
+                    gcid = int(g.get("chat_id") or 0)
+                    if gcid < 0:
+                        allowed[gcid] = str(g.get("title") or gcid).strip()[:64]
+            except Exception:
+                pass
+    return allowed
+
+
+def _match_allowed_chat_token(raw_val: Any, allowed_map: dict[int, str], dm_chat_id: int) -> Optional[int]:
+    """Resolve an int chat_id, numeric string, or unambiguous group title against `allowed_map`."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        if raw_val == dm_chat_id or raw_val in allowed_map:
+            return raw_val
+        return None
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    try:
+        iv = int(s)
+        if iv == dm_chat_id or iv in allowed_map:
+            return iv
+        return None
+    except ValueError:
+        pass
+    s_low = s.lower()
+    exact = [cid for cid, title in allowed_map.items() if title.lower() == s_low]
+    if len(exact) == 1:
+        return exact[0]
+    subs = [cid for cid, title in allowed_map.items() if s_low in title.lower()]
+    if len(subs) == 1:
+        return subs[0]
+    return None
+
+
+async def authorize_dm_target_chats(
+    ctx: Any,
+    *,
+    chat_id: Any = None,
+    chat_ids: Any = None,
+    source_chat_id: Any = None,
+    max_chats: int = 8,
+) -> tuple[list[int], list[Any], dict[int, str]]:
+    """Strictly authorize target group chat_id(s) requested inside a DM tool call.
+
+    Returns `(allowed_targets, denied_raws, allowed_map)`.
+    - Never allows foreign DMs (`cid > 0` where `cid != ctx.chat_id`).
+    - Supports `chat_ids="all"` or `["all"]` to expand up to `max_chats` authorized groups.
+    """
+    dm_cid = int(getattr(ctx, "chat_id", 0) or 0)
+    allowed_map = await resolve_dm_allowed_chat_map(ctx)
+    raw_items: list[Any] = []
+    if source_chat_id is not None and str(source_chat_id).strip() != "":
+        raw_items.append(source_chat_id)
+    if chat_id is not None and str(chat_id).strip() != "":
+        raw_items.append(chat_id)
+    if isinstance(chat_ids, str) and chat_ids.strip().lower() == "all":
+        return list(allowed_map.keys())[:max_chats], [], allowed_map
+    if isinstance(chat_ids, (list, tuple)):
+        if any(str(x or "").strip().lower() == "all" for x in chat_ids):
+            return list(allowed_map.keys())[:max_chats], [], allowed_map
+        raw_items.extend(chat_ids[:max_chats])
+
+    ok_cids: list[int] = []
+    denied: list[Any] = []
+    for item in raw_items:
+        if item is None or str(item).strip() == "":
+            continue
+        matched = _match_allowed_chat_token(item, allowed_map, dm_cid)
+        if matched is not None:
+            if matched not in ok_cids:
+                ok_cids.append(matched)
+        else:
+            if item not in denied:
+                denied.append(item)
+    return ok_cids[:max_chats], denied, allowed_map
+
+
+def format_dm_access_denied(denied: Sequence[Any], allowed_map: dict[int, str]) -> str:
+    avail = ", ".join(f"«{title}» ({cid})" for cid, title in list(allowed_map.items())[:25]) or "нет общих активных групп"
+    return (
+        f"Доступ запрещён для chat_id={list(denied)}: в ЛС доступны только подтверждённые общие активные группы "
+        f"с этим собеседником (чужие группы и чужие ЛС закрыты). Доступные группы: {avail}."
+    )
+
+
+_DM_MULTI_CHAT_SCHEMA_TOOLS = frozenset({
+    "chat_search", "chat_read_history", "hybrid_search", "find_chat_references",
+    "get_chat_digest", "count_mentions", "chat_analytics",
+})
+_DM_SINGLE_CHAT_SCHEMA_TOOLS = frozenset({
+    "chat_read_context", "chat_topics", "chat_sql", "chat_ant_search",
+    "chat_inspect_image", "inspect_video", "inspect_attachment", "media_vault",
+})
+_DM_SOURCE_CHAT_SCHEMA_TOOLS = frozenset({
+    "web_image_search", "browser", "style_consult",
+})
+_DM_ART_SCHEMA_TOOLS = frozenset({
+    "generate_art", "generate_sticker_set",
+})
+
+
+def augment_tools_for_dm(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a DM-augmented copy of `tools` adding `chat_id` / `chat_ids` / `source_chat_id`
+    to chat/media/ref/art tools WITHOUT mutating global `TOOL_SCHEMAS` (0 bytes in group chats, KV-cache stable in DM)."""
+    import copy
+
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        fn = (t or {}).get("function") if isinstance(t, dict) else None
+        tname = str((fn or {}).get("name") or "")
+        if tname not in (
+            _DM_MULTI_CHAT_SCHEMA_TOOLS
+            | _DM_SINGLE_CHAT_SCHEMA_TOOLS
+            | _DM_SOURCE_CHAT_SCHEMA_TOOLS
+            | _DM_ART_SCHEMA_TOOLS
+        ):
+            out.append(t)
+            continue
+        tc = copy.deepcopy(t)
+        props = tc.setdefault("function", {}).setdefault("parameters", {}).setdefault("properties", {})
+        if tname in _DM_MULTI_CHAT_SCHEMA_TOOLS:
+            props.setdefault("chat_id", {"type": "integer", "description": "ID общей группы (<0) в ЛС"})
+            props.setdefault("chat_ids", {"type": "array", "items": {"type": "integer"}, "description": "До 8 ID общих групп для сводки/поиска за 1 вызов"})
+        elif tname in _DM_SINGLE_CHAT_SCHEMA_TOOLS:
+            props.setdefault("chat_id", {"type": "integer", "description": "ID общей группы (<0) в ЛС"})
+        elif tname in _DM_SOURCE_CHAT_SCHEMA_TOOLS:
+            props.setdefault("source_chat_id", {"type": "integer", "description": "ID общей группы (<0) для чтения вложения/сообщения в ЛС"})
+        elif tname in _DM_ART_SCHEMA_TOOLS:
+            props.setdefault("source_chat_id", {"type": "integer", "description": "ID общей группы (<0) для ref_msg_ids и аватаров участников"})
+            props.setdefault(
+                "ref_msg_sources",
+                {"type": "array", "items": {"type": "string"}, "description": "Рефы из разных общих групп в формате 'chat_id:msg_id'"},
+            )
+        out.append(tc)
+    return out
+
+
 async def ensure_dm_chat_provisioned(
     db: Any,
     user_id: int,

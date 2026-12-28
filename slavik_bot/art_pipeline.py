@@ -2438,9 +2438,12 @@ class ArtPipeline:
         def _models() -> list[str]:
             if not ref_images:
                 c_no_ref = [pm_vision_model]
-                if getattr(self.llm, "custom_base_url", "") and getattr(self.llm, "custom_api_key", ""):
+                if not allow_nsfw and getattr(self.llm, "custom_base_url", "") and getattr(self.llm, "custom_api_key", ""):
                     c_no_ref.append("custom/gpt-6.1-terra")
                 c_no_ref.extend([aux_model, "gpt-6.1-terra"])
+                if allow_nsfw:
+                    from .llm import is_ihkdev_strict_model
+                    c_no_ref = [m for m in c_no_ref if not is_ihkdev_strict_model(m)]
                 return list(dict.fromkeys(c_no_ref))
             return build_vision_fallback_chain(
                 pm_vision_model, aux_model=aux_model, allow_nsfw=allow_nsfw, settings=self.settings, llm=self.llm,
@@ -3012,7 +3015,17 @@ class ArtPipeline:
 
     async def _image_model_for(self, job: Any, chat: dict[str, Any]) -> str:
         """The chat's own image model, otherwise the global one. A spent limit is a refusal, never another model."""
-        return chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+        mdl = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
+        if bool(chat.get("allow_nsfw", 0)):
+            from .llm import ihkdev_permissive_substitute, is_ihkdev_strict_model
+            if is_ihkdev_strict_model(mdl):
+                return ihkdev_permissive_substitute(
+                    mdl,
+                    allow_nsfw=True,
+                    is_image_gen=True,
+                    has_cliproxy=bool(self.settings.cliproxy_api_key or self.settings.cliproxy_base_url),
+                )
+        return mdl
 
     async def _repair_model_for(self, *, use_in_place: bool, as_sticker: bool, fallback_model: str) -> str:
         """Resolve which image model performs post-QA surgical in-place repair.
@@ -3072,6 +3085,33 @@ class ArtPipeline:
             return list(ref_entries)
         return [e for e in ref_entries if int(e.get("slot") or 0) not in ignored_slots]
 
+    async def _get_visible_media_for_job(
+        self, media_id: int, chat_id: int, allowed_chat_ids: Sequence[int] = ()
+    ) -> Optional[dict[str, Any]]:
+        item = await self.db.get_media_item_for_chat(int(media_id), int(chat_id))
+        if item is not None:
+            return item
+        if allowed_chat_ids and hasattr(self.db, "get_media_item"):
+            cand = await self.db.get_media_item(int(media_id))
+            if cand is not None:
+                ic = int(cand.get("chat_id") or 0)
+                if ic < 0 and ic in {int(x) for x in allowed_chat_ids}:
+                    return cand
+        return None
+
+    async def _resolve_participant_across_chats(
+        self, client: Any, primary_chat_id: int, pname: str, allowed_chat_ids: Sequence[int] = ()
+    ) -> Optional[tuple[int, str, str]]:
+        search_cids = list(dict.fromkeys([int(primary_chat_id), *(int(x) for x in (allowed_chat_ids or ()) if int(x) < 0)]))
+        for scid in search_cids[:12]:
+            try:
+                hit = await self.resolve_participant_in_chat(client, scid, str(pname))
+                if hit:
+                    return hit
+            except Exception:
+                continue
+        return None
+
     def spawn_background_art(
         self,
         *,
@@ -3101,6 +3141,8 @@ class ArtPipeline:
         album: Any = None,
         album_slot: int = -1,
         ask: Optional[dict[str, Any]] = None,
+        ref_msg_chat_map: Optional[dict[int, int]] = None,
+        allowed_ref_chat_ids: Optional[list[int]] = None,
     ) -> ArtJob:
         job = ArtJob(
             job_id=uuid.uuid4().hex[:8],
@@ -3139,6 +3181,8 @@ class ArtPipeline:
                 aspect_ratio=str(aspect_ratio or "").strip(),
                 album=album if not as_sticker else None,
                 album_slot=int(album_slot),
+                ref_msg_chat_map=dict(ref_msg_chat_map or {}),
+                allowed_ref_chat_ids=list(allowed_ref_chat_ids or []),
             )
         )
         self._tasks.add(task)
@@ -3184,11 +3228,37 @@ class ArtPipeline:
 
     async def _observed_job(self, run, **params):
         from .flight import bind, record
+        from .llm import ihkdev_safety_scope
         from .telemetry import current_turn_id, telemetry_scope, emit_event
         job=params["job"]
+        chat_p = params.get("chat") if isinstance(params.get("chat"), dict) else {}
+        eff_nsfw = bool(chat_p.get("allow_nsfw", 0))
+        # Escalate IHKDEV AUP safety scope if any cross-group ref in a DM art job originates from an allow_nsfw=1 group!
+        if not eff_nsfw and self.db is not None:
+            ref_cids_chk: set[int] = set()
+            for _src_c in (params.get("ref_msg_chat_map") or {}).values():
+                if int(_src_c or 0) < 0:
+                    ref_cids_chk.add(int(_src_c))
+            for _mv_id in (params.get("ref_media_ids") or ())[:6]:
+                try:
+                    _mv_r = await self.db.get_media_item(int(_mv_id)) if hasattr(self.db, "get_media_item") else None
+                    if _mv_r and int(_mv_r.get("chat_id") or 0) < 0:
+                        ref_cids_chk.add(int(_mv_r["chat_id"]))
+                except Exception:
+                    pass
+            for _rc in ref_cids_chk:
+                try:
+                    _rchat = await self.db.get_chat(_rc)
+                    if _rchat and bool(_rchat.get("allow_nsfw", 0)):
+                        eff_nsfw = True
+                        break
+                except Exception:
+                    pass
         task=current_turn_id()
         with telemetry_scope(turn_id="art-"+job.job_id,chat_id=job.chat_id,user_id=job.user_id,
-                             msg_id=job.reply_to_msg_id),bind(self.db,params.get("thread_id",0),task):
+                             msg_id=job.reply_to_msg_id),ihkdev_safety_scope(
+                             allow_nsfw=eff_nsfw, chat_id=int(job.chat_id or 0)
+                             ),bind(self.db,params.get("thread_id",0),task):
             emit_event("art_job_started",data=dict(job_id=job.job_id))
             record("art.queued",job=job.job_id)
             try:
@@ -3229,6 +3299,8 @@ class ArtPipeline:
         aspect_ratio: str = "",
         album: Any = None,
         album_slot: int = -1,
+        ref_msg_chat_map: Optional[dict[int, int]] = None,
+        allowed_ref_chat_ids: Optional[list[int]] = None,
     ) -> None:
         from . import art_evidence, flight
         flight.record("art.started",dict(request=job.raw_request,ask=job.ask,refs=ref_msg_ids),
@@ -3240,6 +3312,19 @@ class ArtPipeline:
             participant_names, include_sender_avatar = [], False
         t0 = time.monotonic()
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
+        _ref_cmap = {int(k): int(v) for k, v in (ref_msg_chat_map or {}).items()}
+        _allowed_rcids = [int(x) for x in (allowed_ref_chat_ids or ()) if int(x) < 0]
+        # If any cross-group ref in a DM art job originates from an allow_nsfw=1 group, escalate AUP protection for IHKDEV!
+        if not allow_nsfw and _ref_cmap and self.db is not None:
+            for _src_c in set(_ref_cmap.values()):
+                if _src_c != int(job.chat_id):
+                    try:
+                        _sc_row = await self.db.get_chat(_src_c)
+                        if _sc_row and bool(_sc_row.get("allow_nsfw", 0)):
+                            allow_nsfw = True
+                            break
+                    except Exception:
+                        pass
         me_uid = 0
         concepts_task: Optional[asyncio.Task] = None
         creative_meta: dict[str, Any] = {}
@@ -3275,16 +3360,17 @@ class ArtPipeline:
             for pn in (participant_names or [])[:MAX_ART_PARTICIPANTS]:
                 pre_ref_context.append(f"Аватар участника чата «{re.sub(r'\\s+', ' ', str(pn)).strip()}»")
             for mid in (ref_msg_ids or [])[:6]:
+                _src_cid_m = int(_ref_cmap.get(int(mid), job.chat_id))
                 try:
-                    mr = await self.db.get_message_by_id(job.chat_id, int(mid))
+                    mr = await self.db.get_message_by_id(_src_cid_m, int(mid))
                     cached_msg_rows[int(mid)] = mr
                     if getattr(self.db,"conn",None):
                         from .visual_identity import brief
                         from .analysis_jobs import rows
-                        identities=await rows(self.db,"SELECT * FROM visual_sightings WHERE chat_id=? AND msg_id=?",job.chat_id,mid)
+                        identities=await rows(self.db,"SELECT * FROM visual_sightings WHERE chat_id=? AND msg_id=?",_src_cid_m,mid)
                         if identities:
                             pre_ref_context.append(brief(identities))
-                    art_gen_meta = await self.db.get_art_generation(job.chat_id, int(mid))
+                    art_gen_meta = await self.db.get_art_generation(_src_cid_m, int(mid))
                     if art_gen_meta:
                         from .tool_domains.batch_helpers import format_art_generation_meta
                         pre_ref_context.append(
@@ -3304,7 +3390,7 @@ class ArtPipeline:
                     pass
             for mv_id in (ref_media_ids or [])[:6]:
                 try:
-                    it = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
+                    it = await self._get_visible_media_for_job(int(mv_id), job.chat_id, _allowed_rcids)
                     cached_vault_rows[int(mv_id)] = it
                     if it:
                         vd_c = _clean_ref_desc(it.get("vision_desc") or "", max_len=260)
@@ -3346,25 +3432,26 @@ class ArtPipeline:
                 if len(ref_images) >= 6:
                     break
                 slot_n += 1
+                _src_cid_m = int(_ref_cmap.get(int(mid), job.chat_id))
                 try:
                     raw_m: Optional[bytes] = None
                     sniffed: Optional[str] = None
                     m: Any = None
                     # v32.0 / v37.4: Prefer native-format cached original OR warm ref bundle from find_chat_references!
-                    cached_orig = await asyncio.to_thread(self.load_art_original_sync, job.chat_id, int(mid))
-                    cached_bundle = None if cached_orig else self._get_cached_ref_bytes(job.chat_id, int(mid))
+                    cached_orig = await asyncio.to_thread(self.load_art_original_sync, _src_cid_m, int(mid))
+                    cached_bundle = None if cached_orig else self._get_cached_ref_bytes(_src_cid_m, int(mid))
                     if cached_orig:
                         raw_m, sniffed = cached_orig
                         try:
-                            m = await client.get_messages(job.chat_id, ids=int(mid))
+                            m = await client.get_messages(_src_cid_m, ids=int(mid))
                         except Exception:
                             m = None
                     elif cached_bundle:
                         raw_m, sniffed = cached_bundle
                     else:
-                        raw_m, sniffed = await self._fetch_ref_bytes_dedup(client, job.chat_id, int(mid))
+                        raw_m, sniffed = await self._fetch_ref_bytes_dedup(client, _src_cid_m, int(mid))
                         if not raw_m:
-                            m = await client.get_messages(job.chat_id, ids=int(mid))
+                            m = await client.get_messages(_src_cid_m, ids=int(mid))
                             if m and m.media:
                                 raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
                                 sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
@@ -3372,8 +3459,8 @@ class ArtPipeline:
                         mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
                         mr_db = cached_msg_rows.get(int(mid))
                         if mr_db is None and int(mid) not in cached_msg_rows:
-                            mr_db = await self.db.get_message_by_id(job.chat_id, int(mid))
-                        art_gen_m = await self.db.get_art_generation(job.chat_id, int(mid))
+                            mr_db = await self.db.get_message_by_id(_src_cid_m, int(mid))
+                        art_gen_m = await self.db.get_art_generation(_src_cid_m, int(mid))
                         if edit_mode and slot_n == 1:
                             if art_gen_m:
                                 orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
@@ -3411,7 +3498,7 @@ class ArtPipeline:
                 slot_n += 1
                 item = cached_vault_rows.get(int(mv_id))
                 if item is None and int(mv_id) not in cached_vault_rows:
-                    item = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
+                    item = await self._get_visible_media_for_job(int(mv_id), job.chat_id, _allowed_rcids)
                 if item and item.get("file_path") and Path(item["file_path"]).is_file():
                     p = Path(item["file_path"])
                     raw_v = await asyncio.to_thread(p.read_bytes)
@@ -3503,7 +3590,7 @@ class ArtPipeline:
             if _want_sender_av and job.user_id not in seen_uids:
                 unresolved_people.append(job.user_name or str(job.user_id))
             for pname in all_pnames[:MAX_ART_PARTICIPANTS]:
-                resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
+                resolved = await self._resolve_participant_across_chats(client, job.chat_id, str(pname), _allowed_rcids)
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
@@ -4355,6 +4442,8 @@ class ArtPipeline:
         ref_urls: Optional[list[str]] = None,
         custom_pack_title: str = "",
         thread_id: int = 0,
+        ref_msg_chat_map: Optional[dict[int, int]] = None,
+        allowed_ref_chat_ids: Optional[list[int]] = None,
     ) -> ArtJob:
         """Generate a consistent 2x2 (4) or 3x2 (6) sticker sheet in 1 single generation, slice into individual
         512x512 die-cut RGBA WebP stickers, upload ALL to Slavik's pack (or a brand-new themed pack), and post preview + link."""
@@ -4385,6 +4474,8 @@ class ArtPipeline:
                 ref_urls=list(ref_urls or []),
                 custom_pack_title=(custom_pack_title or "").strip()[:60],
                 thread_id=int(thread_id or 0),
+                ref_msg_chat_map=dict(ref_msg_chat_map or {}),
+                allowed_ref_chat_ids=list(allowed_ref_chat_ids or []),
             )
         )
         self._tasks.add(task)
@@ -4583,10 +4674,14 @@ class ArtPipeline:
         ref_urls: Optional[list[str]] = None,
         custom_pack_title: str,
         thread_id: int = 0,
+        ref_msg_chat_map: Optional[dict[int, int]] = None,
+        allowed_ref_chat_ids: Optional[list[int]] = None,
     ) -> None:
         job.status = "running"
         t0 = time.monotonic()
         allow_nsfw = bool(chat.get("allow_nsfw", 0))
+        _ref_cmap_s = {int(k): int(v) for k, v in (ref_msg_chat_map or {}).items()}
+        _allowed_rcids_s = [int(x) for x in (allowed_ref_chat_ids or ()) if int(x) < 0]
         cols, rows = (3, 2) if count >= 6 else (2, 2)
         total = cols * rows
         default_emos = [
@@ -4626,7 +4721,7 @@ class ArtPipeline:
                     seen_uids.add(job.user_id)
 
             for pname in participant_names[:3]:
-                resolved = await self.resolve_participant_in_chat(client, job.chat_id, str(pname))
+                resolved = await self._resolve_participant_across_chats(client, job.chat_id, str(pname), _allowed_rcids_s)
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, uname_r = resolved
                     av = await self._fetch_avatar(client, uid_r)
@@ -4643,14 +4738,15 @@ class ArtPipeline:
                 if len(ref_images) >= 5:
                     break
                 number += 1
+                _src_cid_s = int(_ref_cmap_s.get(int(mid), job.chat_id))
                 try:
                     raw_m = None
                     sn = None
-                    cached_orig = await asyncio.to_thread(self.load_art_original_sync, job.chat_id, int(mid))
+                    cached_orig = await asyncio.to_thread(self.load_art_original_sync, _src_cid_s, int(mid))
                     if cached_orig:
                         raw_m, sn = cached_orig
                     else:
-                        m = await client.get_messages(job.chat_id, ids=int(mid))
+                        m = await client.get_messages(_src_cid_s, ids=int(mid))
                         if m and m.media:
                             raw_m, _m_mime = await download_best_visual(client, m, max_bytes=16_000_000)
                             sn = _sniff_image_mime(raw_m or b"") or _m_mime
@@ -4666,7 +4762,7 @@ class ArtPipeline:
                 if len(ref_images) >= 5:
                     break
                 number += 1
-                it = await self.db.get_media_item_for_chat(int(mv_id), job.chat_id)
+                it = await self._get_visible_media_for_job(int(mv_id), job.chat_id, _allowed_rcids_s)
                 if it and it.get("file_path") and Path(it["file_path"]).is_file():
                     rb = await asyncio.to_thread(Path(it["file_path"]).read_bytes)
                     sn = _sniff_image_mime(rb)
@@ -5030,6 +5126,46 @@ class ArtPipeline:
         """Synchronous art pipeline for Python Sandbox generate_image() / generate_art_to_file() RPC.
 
         A remark of the visual self-check goes into `report["self_check"]`: redrawing is the caller's decision."""
+        from . import art_evidence
+        from .llm import ihkdev_safety_scope
+        chat_id = int(chat.get("chat_id") or 0)
+        allow_nsfw = bool(chat.get("allow_nsfw", 0))
+        with ihkdev_safety_scope(allow_nsfw=allow_nsfw, chat_id=chat_id):
+            return await self._generate_sync_scoped(
+                client=client,
+                chat=chat,
+                user_id=user_id,
+                user_name=user_name,
+                raw_request=raw_request,
+                extra_ref_paths=extra_ref_paths,
+                ref_msg_ids=ref_msg_ids,
+                ref_media_ids=ref_media_ids,
+                ref_urls=ref_urls,
+                ref_notes=ref_notes,
+                edit_mode=edit_mode,
+                use_prompt_master=use_prompt_master,
+                aspect_ratio=aspect_ratio,
+                report=report,
+            )
+
+    async def _generate_sync_scoped(
+        self,
+        *,
+        client: TelegramClient,
+        chat: dict[str, Any],
+        user_id: int,
+        user_name: str,
+        raw_request: str,
+        extra_ref_paths: Optional[list[Path]] = None,
+        ref_msg_ids: Optional[list[int]] = None,
+        ref_media_ids: Optional[list[int]] = None,
+        ref_urls: Optional[list[str]] = None,
+        ref_notes: str = "",
+        edit_mode: bool = False,
+        use_prompt_master: bool = True,
+        aspect_ratio: str = "",
+        report: Optional[dict[str, Any]] = None,
+    ) -> tuple[bytes, str]:
         from . import art_evidence
         chat_id = int(chat.get("chat_id") or 0)
         allow_nsfw = bool(chat.get("allow_nsfw", 0))

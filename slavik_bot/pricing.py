@@ -225,7 +225,7 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "vision"
     if "audio" in sk or "stt" in sk:
         return "audio"
-    if "image_safety" in sk or "safety" in sk:
+    if "image_safety" in sk or "safety" in sk or "ihkdev_aup" in sk:
         return "image_safety"
     if "scout" in sk or "search_fallback" in sk:
         return "chunk_scout"
@@ -235,7 +235,13 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "decision_1"
     if "embed" in sk:
         return "embeddings"
-    if any(k in sk for k in ("mem", "reflect", "compress", "portrait", "s2", "consolidat", "summary", "profile")):
+    if any(
+        k in sk
+        for k in (
+            "mem", "reflect", "compress", "portrait", "s2", "consolidat",
+            "summary", "profile", "user_facts", "pulse_", "bg_observer", "afterthought", "dream_",
+        )
+    ):
         return "memory_s2"
     if "art" in sk or "image" in sk or "sticker" in sk:
         return "art"

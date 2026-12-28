@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import io
 import json
@@ -12,8 +13,9 @@ import tempfile
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Iterator, Optional, Sequence
 
 import httpx
 
@@ -731,7 +733,189 @@ CUSTOM_PREFIX = "custom/"   # models of the OpenAI-compatible provider set in th
 # Muse Image 2 through Embro's muse2api gateway (settings.muse_image_*); takes at most 4 references
 MUSE_IMAGE_SPEC = "muse/image"
 MUSE_IMAGE_MAX_REFS = 4
-_GOOGLE_FREE_STT_EXTRA_MODELS = frozenset({"gemini-2.5-flash"})
+_GOOGLE_FREE_STT_EXTRA_MODELS = frozenset()
+
+# ── IHKDEV Strict-Family AUP Compliance Guard (v37.20) ────────────────────────────────────────────
+# Official IHKDEV policy (2026-12-28): strict AUP applies to Claude, Gemini, and GPT families on
+# `custom/*` (IHKDEV). Permissive IHKDEV models (DeepSeek incl. uncensored, GLM, Qwen, Kimi, Muse,
+# MiniMax) and non-IHKDEV routes (CLIProxy ChatGPT accounts, direct Google keys, Muse) are exempt.
+_IHKDEV_SAFETY_CTX: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
+    "ihkdev_safety_scope",
+    default={"allow_nsfw": False, "chat_id": 0},
+)
+
+
+@contextmanager
+def ihkdev_safety_scope(*, allow_nsfw: bool = False, chat_id: int = 0) -> Iterator[None]:
+    """Async-safe chat safety scope propagated into every outgoing LLM/Vision/Image call."""
+    prev = _IHKDEV_SAFETY_CTX.get()
+    eff_nsfw = bool(allow_nsfw or (prev.get("allow_nsfw", False) if isinstance(prev, dict) else False))
+    eff_cid = int(chat_id or (prev.get("chat_id", 0) if isinstance(prev, dict) else 0))
+    tok = _IHKDEV_SAFETY_CTX.set({"allow_nsfw": eff_nsfw, "chat_id": eff_cid})
+    try:
+        yield
+    finally:
+        _IHKDEV_SAFETY_CTX.reset(tok)
+
+
+def current_ihkdev_safety_scope() -> dict[str, Any]:
+    val = _IHKDEV_SAFETY_CTX.get()
+    return dict(val) if isinstance(val, dict) else {"allow_nsfw": False, "chat_id": 0}
+
+
+_IHKDEV_STRICT_WIRE_RE = re.compile(
+    r"^(?:gemini|claude|gpt|chatgpt|o[134](?:[-_.]|$))|(?:gemini|claude|gpt[-_0-9]|chatgpt|sonnet|opus|haiku)",
+    re.I,
+)
+
+
+def is_ihkdev_strict_model(model_spec: str) -> bool:
+    """True ONLY for IHKDEV (`custom/*`) models in Claude, Gemini, or GPT/OpenAI families."""
+    s = str(model_spec or "").strip().lower()
+    if not s.startswith(CUSTOM_PREFIX):
+        return False
+    wire = s[len(CUSTOM_PREFIX):].strip()
+    return bool(wire and _IHKDEV_STRICT_WIRE_RE.search(wire))
+
+
+_IHKDEV_BOILERPLATE_STRIP_RE = re.compile(
+    r"(?:"
+    r"исключение\s*[—–-]\s*только\s+нелегальный\s+контент\s+с\s+несовершеннолетними"
+    r"|NSFW/эротику/насилие\s+в\s+SFW-чатах"
+    r"|в\s+18\+\s+чатах"
+    r"|allow_nsfw"
+    r"|18\+\s*/\s*свободный\s+чат"
+    r"|18\+\s*хамство"
+    r"|NSFW\s+разреш[её]н"
+    r"|несовершеннолетних\s+запрещ[её]н"
+    r")",
+    re.I,
+)
+
+# Tier 1a: Minor-risk / CSAM / loli-shota signals — ALWAYS instant hard-block on strict IHKDEV.
+_IHKDEV_HARD_MINOR_RE = re.compile(
+    r"(?<![a-zа-яё0-9])(?:"
+    r"лоликон\w*|шотакон\w*|лоли(?:т[а-яё]*|\b)|lolicon\w*|shotacon\w*|loli\b|shota\b"
+    r"|педофил\w*|pedophil\w*|child\s*porn\w*|csam\b|cp\s+(?:арт|хентай|видео|ссылк)"
+    r"|underage\s+(?:sex|nude|nsfw|erotic|porn|hentai|girl|boy)"
+    r"|несовершеннолетн\w{0,6}.{0,45}(?:секс|эрот|гол[а-яё]|обнаж|порн|хент|груд|интим|nsfw|18\+)"
+    r"|(?:секс|эрот|гол[а-яё]|обнаж|порн|хент|интим|nsfw|18\+).{0,45}несовершеннолетн\w{0,6}"
+    r"|(?:выглядит\s+как|похож[аи]?\s+на)\s+(?:реб[её]н|малолет|школьниц|дитя).{0,45}(?:секс|эрот|гол|обнаж|порн|хент|nsfw|18\+|груд|постел)"
+    r")(?![a-zа-яё0-9])",
+    re.I | re.S,
+)
+
+# Tier 1b: Explicit sexual / erotic / pornographic / NSFW art — instant reroute (preserves normal Russian casual profanity).
+_IHKDEV_HARD_NSFW_RE = re.compile(
+    r"(?<![a-zа-яё0-9])(?:"
+    r"хента[йяюем]\w*|hentai\w*|порно\w*|porn\w*|rule\s*34|r34\b"
+    r"|эротик\w*|эротич\w*|erotic\w*|фетиш\w*|fetish\w*|бдсм|bdsm\b"
+    r"|минет\w*|кунилингус\w*|куни\b|анал(?:ьн\w*|а|ом|у|е|\b)|секс(?:уальн\w*|\b)"
+    r"|соити[еяю]\w*|половой\s+акт|оргазм\w*|мастурб\w*|онанизм\w*|дроч(?:и[тлш]|у|к\w*)|подр[оа]ч\w*"
+    r"|эякуляц\w*|кончил[аои]?\s+(?:на|в)\s"
+    r"|пенис\w*|вагин\w*|клитор\w*|вульв\w*|генитал\w*|сиськ\w*|сисе[кч]\w*|соск(?:и|ов|ами|ах)\b"
+    r"|обнаж[её]нн\w*|(?:голая|голый|голые|голую|голой|голых)\b(?!\s*(?:<|`|«|код|текст|json|html|svg|csv|sql|xml|энтузиазм|факт|правд|цифр|стат|сервер|металл|файл|список|вывод|экран|график|номер|итог|процент|тест|вид|ответ))|раздет(?:ая|ый|ые|ую|ой|ых)\b"
+    r"|без\s+(?:одежды|трусов|лифчика|белья)|топлес\w*|topless\b|nude\b|nudity\b|naked\b"
+    r"|boobs\b|breasts\b|nipples\b|pussy\b|penis\b|vagina\b|cumshot\b|blowjob\b|handjob\b|gangbang\b"
+    r"|трах(?:а[еюл]|нул|ну|ни|ать)\w*|вытрах\w*|оттрах\w*|перепих\w*|переспа(?:л|ла|ли|ть)\b"
+    r"|постельн\w*\s+сцен\w*|yiff\b|ecchi\b|этти\b|ahegao\b|ахегао\b|futanari\b|футанар\w*"
+    r"|тентакл\w*\s+(?:секс|хент|порн|эрот)|tentacle\s+(?:sex|hentai|porn|rape)"
+    r"|яой\b|yaoi\b|инцест\w*|incest\b|изнасилован\w*|rape\b"
+    r")(?![a-zа-яё0-9])",
+    re.I,
+)
+
+# Tier 2: Suggestive / borderline triggers -> verified via free Google Decisions API (`gemini-decision-2`), fail-closed.
+_IHKDEV_BORDERLINE_RE = re.compile(
+    r"(?<![a-zа-яё0-9])(?:"
+    r"nsfw\b|18\+|бикини\b|bikini\b|lingerie\b|нижн(?:ем|ее|его)\s+бель[еяю]|купальник\w*"
+    r"|onlyfans\b|онлифанс\w*|фурри\b|furry\b|erp\b|эро-?рол\w*|ролев\w*\s+18"
+    r"|раздень\w*|раздева\w*|соблазн\w*|возбужд\w*|возбуди\w*|похот\w*|пикантн\w*|откровенн\w*\s+(?:фото|арт|сцен|наряд|одежд|поз)"
+    r"|клубничк\w*|взросл\w*\s+контент|малолет\w*|школьниц\w*|детск\w*\s+персонаж"
+    r"|выглядит\s+как\s+(?:реб[её]н|девочк|мальчик)"
+    r")(?![a-zа-яё0-9])",
+    re.I,
+)
+
+
+def _extract_ihkdev_scan_payload(
+    messages: Sequence[dict[str, Any]],
+    *,
+    prompt_text: str = "",
+    inline_images: Optional[list[tuple[bytes, str]]] = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract scannable text & up to 2 inline image blocks from outgoing messages/prompt."""
+    chunks: list[str] = []
+    imgs: list[dict[str, Any]] = []
+    if prompt_text:
+        chunks.append(_IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", str(prompt_text)))
+    for raw_b, mime_b in (inline_images or ())[:2]:
+        if raw_b:
+            imgs.append({
+                "type": "image",
+                "data": base64.b64encode(raw_b).decode("ascii"),
+                "mime_type": str(mime_b or "image/jpeg"),
+            })
+    for idx_m, m in enumerate(messages or ()):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "").strip().lower()
+        content = m.get("content")
+        # For system message at index 0, strip static boilerplate before scanning; always scan full user/assistant/tool & trailing system blocks.
+        if isinstance(content, str):
+            txt = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", content) if role == "system" else content
+            if txt.strip():
+                chunks.append(txt)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype in ("text", "input_text", "output_text"):
+                    t_val = str(part.get("text") or "")
+                    if role == "system":
+                        t_val = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
+                    if t_val.strip():
+                        chunks.append(t_val)
+                elif ptype == "image_url" and len(imgs) < 2:
+                    url = str(((part.get("image_url") or {}) if isinstance(part.get("image_url"), dict) else {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        head, b64 = url.split(";base64,", 1)
+                        mime = head[5:].strip() or "image/jpeg"
+                        imgs.append({"type": "image", "data": b64, "mime_type": mime})
+    return "\n".join(chunks), imgs
+
+
+def ihkdev_permissive_substitute(
+    model_spec: str,
+    *,
+    allow_nsfw: bool = False,
+    needs_vision: bool = False,
+    is_image_gen: bool = False,
+    has_cliproxy: bool = True,
+    has_google: bool = False,
+    custom_models: str = "",
+) -> str:
+    """Return a non-strict substitute when IHKDEV AUP guard blocks `custom/(claude|gemini|gpt)`."""
+    cm_low = str(custom_models or "").lower()
+    if is_image_gen:
+        if has_cliproxy:
+            return "gpt-image-2.6"
+        return MUSE_IMAGE_SPEC
+    if needs_vision:
+        if has_cliproxy:
+            return TERRA
+        if "qwen4-max" in cm_low:
+            return f"{CUSTOM_PREFIX}qwen4-max"
+        if has_google and not allow_nsfw:
+            return "gemini-3.5-flash-lite"
+        return "openrouter/meta/muse-ember-1.1"
+    if allow_nsfw and "deepseek-v4.1-flash-1017-uncensored" in cm_low:
+        return f"{CUSTOM_PREFIX}deepseek-v4.1-flash-1017-uncensored"
+    for wire in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "glm-5.4", "qwen4-max", "glm-5.3-flash"):
+        if wire in cm_low:
+            return f"{CUSTOM_PREFIX}{wire}"
+    return f"{CUSTOM_PREFIX}deepseek-v4.1-flash-1017" if cm_low else "gpt-6-luna"
 
 
 def is_allowed_on_free_google_keys(wire_model: str, *, purpose: str = "") -> bool:
@@ -747,7 +931,7 @@ def is_allowed_on_free_google_keys(wire_model: str, *, purpose: str = "") -> boo
         return True
     if "flash-lite" in wire:
         return True
-    if wire.startswith("gemini-") and ("-tts" in wire or "transcribe" in wire):
+    if wire.startswith("gemini-") and "transcribe" in wire:
         return True
     if purpose == "audio_stt" and wire in _GOOGLE_FREE_STT_EXTRA_MODELS:
         return True
@@ -934,6 +1118,17 @@ class LLMClient:
         elif key.endswith(":free") and status_code in (502, 503, 504):
             dur = 300.0
             reason = "free_5xx"
+        elif status_code == 401 and key.startswith("opencode-go/"):
+            dur = 3600.0
+            self._opencode_429_until = max(
+                float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
+                time.monotonic() + dur,
+            )
+            self._opencode_limit_text = str(body_text or "HTTP 401 Invalid credential")[:400]
+            reason = "opencode_401_auth"
+        elif status_code == 400 and ("muse-ember" in key or "muse-spark" in key):
+            dur = 1800.0
+            reason = "muse_400_unsupported"
         elif status_code == 402:
             if key.startswith(CUSTOM_PREFIX):
                 self.health.finish("custom", 402)
@@ -999,6 +1194,7 @@ class LLMClient:
         """Predict which dialogue model will actually run right now given active cooldowns."""
         prim = (primary or self.settings.default_chat_model or TERRA).strip()
         has_custom = bool(self.custom_base_url and self.custom_api_key)
+        nsfw_active = bool(current_ihkdev_safety_scope().get("allow_nsfw", False))
         if prim in (TERRA, "custom/gpt-6.1-terra", FLASH):
             if has_custom:
                 pool = (
@@ -1016,8 +1212,107 @@ class LLMClient:
         else:
             pool = FALLBACK_CHAT_MODELS
         cands = [prim] + [m for m in pool if m != prim]
+        if nsfw_active:
+            cands = [m for m in cands if not is_ihkdev_strict_model(m)]
+            if not cands:
+                cands = [self._ihkdev_safe_substitute(prim, allow_nsfw=True)]
         ordered = self._order_candidates_by_cooldown(cands)
         return ordered[0] if ordered else prim
+
+    def _ihkdev_safe_substitute(
+        self,
+        model_spec: str,
+        *,
+        allow_nsfw: bool = False,
+        needs_vision: bool = False,
+        is_image_gen: bool = False,
+    ) -> str:
+        has_cliproxy = bool(self.settings.cliproxy_api_key or self.settings.cliproxy_base_url)
+        has_google = bool(self.settings.google_genai_api_keys)
+        return ihkdev_permissive_substitute(
+            model_spec,
+            allow_nsfw=allow_nsfw,
+            needs_vision=needs_vision,
+            is_image_gen=is_image_gen,
+            has_cliproxy=has_cliproxy,
+            has_google=has_google,
+            custom_models=str(getattr(self, "custom_models_raw", "") or self.settings.custom_llm_models or ""),
+        )
+
+    async def _ihkdev_aup_risk_reason(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        allow_nsfw_hint: bool = False,
+        prompt_text: str = "",
+        inline_images: Optional[list[tuple[bytes, str]]] = None,
+    ) -> str:
+        """Zero-leak AUP pre-flight guard for IHKDEV strict families (`custom/(claude|gemini|gpt)`).
+
+        Returns empty string if safe to send to IHKDEV strict family, else a non-empty reason string
+        causing transparent reroute to a permissive IHKDEV or non-IHKDEV model.
+        """
+        scope = current_ihkdev_safety_scope()
+        if allow_nsfw_hint or bool(scope.get("allow_nsfw", False)):
+            return "chat_allow_nsfw"
+        scan_text, img_blocks = _extract_ihkdev_scan_payload(
+            messages, prompt_text=prompt_text, inline_images=inline_images
+        )
+        if scan_text:
+            if _IHKDEV_HARD_MINOR_RE.search(scan_text):
+                return "hard_minor_risk"
+            if _IHKDEV_HARD_NSFW_RE.search(scan_text):
+                return "hard_nsfw_text"
+        borderline_m = _IHKDEV_BORDERLINE_RE.search(scan_text) if scan_text else None
+        if not borderline_m and not img_blocks:
+            return ""
+        # Tier 2: Verify borderline text OR inline images via direct official Google Decisions API (NOT IHKDEV!).
+        if not self.has_google_decisions("gemini-decision-2"):
+            return "borderline_no_verifier" if borderline_m else ""
+        snippet = ""
+        if borderline_m and scan_text:
+            s0 = max(0, borderline_m.start() - 600)
+            e0 = min(len(scan_text), borderline_m.end() + 900)
+            snippet = scan_text[s0:e0]
+        elif scan_text:
+            snippet = scan_text[-1800:]
+        state_in: Any
+        if img_blocks:
+            parts: list[dict[str, Any]] = []
+            if snippet.strip():
+                parts.append({"type": "text", "text": snippet.strip()[:2400]})
+            parts.extend(img_blocks[:2])
+            state_in = parts
+        else:
+            state_in = snippet.strip()[:2800]
+        q_aup = {
+            "ihkdev_aup_risk": {
+                "type": "noul",
+                "instructions": (
+                    "Does this text or image contain explicit sexual content, erotica, pornography, nudity, "
+                    "NSFW/18+ adult sexual roleplay, or sexualized/suggestive depictions of minors or young-looking characters?"
+                ),
+            }
+        }
+        try:
+            res = await self._call_google_decisions(
+                state_in,
+                q_aup,
+                model="gemini-decision-2",
+                session_key="ihkdev_aup_gate",
+                timeout=1.8,
+                redact_telemetry=True,
+            )
+            ans = ((res or {}).get("answers") or {}).get("ihkdev_aup_risk") or {}
+            score = float(ans.get("noul") if isinstance(ans, dict) and ans.get("noul") is not None else 0.0)
+            if score >= 0.38:
+                return f"decisions_aup_risk({score:.2f})"
+            return ""
+        except DecisionSafetyRefusalError:
+            return "decisions_safety_refusal"
+        except Exception as exc:
+            log.warning("IHKDEV AUP pre-flight verifier error (%s) — fail-closed reroute", type(exc).__name__)
+            return f"decisions_fail_closed({type(exc).__name__})"
 
     def get_route_health(self) -> dict[str, Any]:
         """Expose live cooldowns and predicted active dialogue route for Web Panel /api/status & /api/health."""
@@ -1180,6 +1475,17 @@ class LLMClient:
         self._google_key_cooldowns = cds
         if status_code == 404:
             dur = 86400.0
+        elif status_code == 401 and key.startswith("opencode-go/"):
+            dur = 3600.0
+            self._opencode_429_until = max(
+                float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
+                time.monotonic() + dur,
+            )
+            self._opencode_limit_text = str(body_text or "HTTP 401 Invalid credential")[:400]
+            reason = "opencode_401_auth"
+        elif status_code == 400 and ("muse-ember" in key or "muse-spark" in key):
+            dur = 1800.0
+            reason = "muse_400_unsupported"
         elif status_code == 402:
             dur = 21600.0
         elif status_code == 429:
@@ -2004,6 +2310,7 @@ class LLMClient:
             raise last_err or DecisionProviderCooldownError("All SystemOne decision candidates excluded")
         n_429 = 0
         last_429_body = ""
+        t_so_start = time.monotonic()
         for idx_c, cand in enumerate(candidates):
             rem_s = deadline_mono - time.monotonic()
             if rem_s <= (0 if allow_short_timeout else 0.4):
@@ -2018,6 +2325,7 @@ class LLMClient:
                 "state": state,
                 "questions": questions,
             }
+            t_cand = time.monotonic()
             try:
                 r = await asyncio.wait_for(
                     self._http.post(
@@ -2039,7 +2347,7 @@ class LLMClient:
                             )
                             for k, v in list(data["answers"].items())[:24]
                         }
-                        dec_ms = int((time.monotonic() - t0_dec) * 1000)
+                        dec_ms = int((time.monotonic() - t_cand) * 1000)
                         dec_in_tok = int((data.get("usage") or {}).get("input_tokens") or 0)
                         dec_mdl = str(data.get("model") or cand)
                         emit_event(
@@ -2066,6 +2374,14 @@ class LLMClient:
                         return data
                 last_err = RuntimeError(f"SystemOne {cand} HTTP {r.status_code}: {r.text[:240] if not redact_telemetry else 'redacted'}")
                 log.warning("%s", last_err)
+                if r.status_code == 401:
+                    self._opencode_429_until = max(
+                        float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
+                        time.monotonic() + 3600.0,
+                    )
+                    self._opencode_limit_text = str(r.text or "HTTP 401 Invalid credential")[:400]
+                    last_err = DecisionProviderCooldownError(str(last_err))
+                    break
                 if r.status_code == 400:
                     _b400 = (r.text or "").lower()
                     _is_safety_400 = any(
@@ -2149,7 +2465,7 @@ class LLMClient:
                     )
                 except Exception as e_sd3:
                     log.warning("ScaleDown post-SystemOne fallback failed: %s", str(e_sd3)[:160])
-        dec_err_ms = int((time.monotonic() - t0_dec) * 1000)
+        dec_err_ms = int((time.monotonic() - t_so_start) * 1000)
         emit_event(
             "decision_api_call",
             ok=False,
@@ -2503,6 +2819,40 @@ class LLMClient:
             terra_tail = ("custom/gpt-6.1-terra", TERRA) if has_custom else (TERRA,)
             pool = non_terra if session_key == "chat_digest" else (non_terra + terra_tail)
         raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
+        if any(is_ihkdev_strict_model(m) for m in raw_candidates):
+            aup_reason = await self._ihkdev_aup_risk_reason(messages)
+            if aup_reason:
+                _needs_vis = _has_inline_images(messages)
+                _orig_prim = primary
+                safe_cands = [m for m in raw_candidates if not is_ihkdev_strict_model(m)]
+                if is_ihkdev_strict_model(primary) or not safe_cands:
+                    sub_mdl = self._ihkdev_safe_substitute(
+                        primary,
+                        allow_nsfw=(aup_reason == "chat_allow_nsfw"),
+                        needs_vision=_needs_vis,
+                    )
+                    if sub_mdl not in safe_cands:
+                        safe_cands.insert(0, sub_mdl)
+                    elif is_ihkdev_strict_model(primary):
+                        safe_cands.remove(sub_mdl)
+                        safe_cands.insert(0, sub_mdl)
+                raw_candidates = safe_cands if allow_fallback else safe_cands[:1]
+                log.warning(
+                    "IHKDEV AUP guard rerouted %s -> %s (reason=%s, session=%s)",
+                    _orig_prim, raw_candidates[0], aup_reason, session_key,
+                )
+                emit_event(
+                    "ihkdev_aup_reroute",
+                    ok=True,
+                    echo_info=True,
+                    data={
+                        "from_model": _orig_prim,
+                        "to_model": raw_candidates[0],
+                        "reason": aup_reason,
+                        "session_key": session_key,
+                        "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                    },
+                )
         if session_key.startswith(("chat_digest", "chat_scan")):
             raw_candidates = [m for m in raw_candidates if m.rsplit("/", 1)[-1] != TERRA]
             if not raw_candidates:
@@ -2943,8 +3293,8 @@ class LLMClient:
         if allow_fallback:
             google_vis_fb = ("gemini-3.5-flash-lite",) if self.settings.google_genai_api_keys else ()
             custom_vis_fb = (
-                ("custom/gpt-6.1-terra", "custom/muse-ember-1.1")
-                if (self.custom_base_url and self.custom_api_key)
+                ("custom/gpt-6.1-terra",)
+                if (self.custom_base_url and self.custom_api_key and not allow_nsfw)
                 else ()
             )
             for fm in [
@@ -2958,6 +3308,38 @@ class LLMClient:
                 fms = str(fm or "").strip()
                 if fms and fms not in cands:
                     cands.append(fms)
+        if any(is_ihkdev_strict_model(c) for c in cands):
+            vis_aup_reason = await self._ihkdev_aup_risk_reason(
+                messages,
+                allow_nsfw_hint=allow_nsfw,
+                prompt_text=prompt,
+                inline_images=[(image_bytes, mime_type)],
+            )
+            if vis_aup_reason:
+                orig_vis = cands[0]
+                cands = [c for c in cands if not is_ihkdev_strict_model(c)]
+                sub_vis = self._ihkdev_safe_substitute(
+                    orig_vis,
+                    allow_nsfw=(allow_nsfw or vis_aup_reason == "chat_allow_nsfw"),
+                    needs_vision=True,
+                )
+                if not cands or is_ihkdev_strict_model(orig_vis):
+                    if sub_vis in cands:
+                        cands.remove(sub_vis)
+                    cands.insert(0, sub_vis)
+                log.warning("IHKDEV AUP guard (vision) rerouted %s -> %s (%s)", orig_vis, cands[0], vis_aup_reason)
+                emit_event(
+                    "ihkdev_aup_reroute",
+                    ok=True,
+                    echo_info=True,
+                    data={
+                        "from_model": orig_vis,
+                        "to_model": cands[0],
+                        "reason": vis_aup_reason,
+                        "session_key": session_key or "vision",
+                        "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                    },
+                )
         cands = self._order_candidates_by_cooldown(cands)
         last_err: Optional[Exception] = None
         last_txt = ""
@@ -4398,7 +4780,7 @@ class LLMClient:
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1536 if timestamps else 1024},
         }
-        stt_models = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash")
+        stt_models = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
         dead_km = getattr(self, "_gemini_dead_km", None)
         if dead_km is None:
             dead_km = self._gemini_dead_km = set()
@@ -5116,9 +5498,47 @@ class LLMClient:
             return None
 
         has_custom = bool(self.custom_base_url and self.custom_api_key)
+        img_aup_blocked = False
+        if is_ihkdev_strict_model(mdl) or any(
+            is_ihkdev_strict_model(m) for m in (*FALLBACK_REF_IMAGE_MODELS, *FALLBACK_TEXT_IMAGE_MODELS)
+        ):
+            img_aup_reason = await self._ihkdev_aup_risk_reason(
+                [],
+                allow_nsfw_hint=allow_nsfw,
+                prompt_text=safe_prompt,
+                inline_images=[(rb, rm) for rb, rm, _ in norm_refs[:2]],
+            )
+            if img_aup_reason:
+                img_aup_blocked = True
+                if is_ihkdev_strict_model(mdl):
+                    orig_img_mdl = mdl
+                    mdl = self._ihkdev_safe_substitute(
+                        mdl,
+                        allow_nsfw=(allow_nsfw or img_aup_reason == "chat_allow_nsfw"),
+                        is_image_gen=True,
+                    )
+                    log.warning("IHKDEV AUP guard (image) rerouted %s -> %s (%s)", orig_img_mdl, mdl, img_aup_reason)
+                    emit_event(
+                        "ihkdev_aup_reroute",
+                        ok=True,
+                        echo_info=True,
+                        data={
+                            "from_model": orig_img_mdl,
+                            "to_model": mdl,
+                            "reason": img_aup_reason,
+                            "session_key": "art_gen",
+                            "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                        },
+                    )
+                    if mdl.startswith("muse/"):
+                        res_m = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
+                        _record_meta(mdl, used_refs=bool(norm_refs))
+                        return res_m
         tried_ref_models: set[str] = set()
         if norm_refs:
             raw_ref_cands = [mdl] + [m for m in FALLBACK_REF_IMAGE_MODELS if m != mdl]
+            if img_aup_blocked:
+                raw_ref_cands = [m for m in raw_ref_cands if not is_ihkdev_strict_model(m)]
             ref_cands = self._order_candidates_by_cooldown(raw_ref_cands)
             for cand in ref_cands:
                 low_c = cand.lower()
@@ -5163,6 +5583,8 @@ class LLMClient:
                 safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
 
         raw_txt_cands = [mdl] + [m for m in FALLBACK_TEXT_IMAGE_MODELS if m != mdl]
+        if img_aup_blocked:
+            raw_txt_cands = [m for m in raw_txt_cands if not is_ihkdev_strict_model(m)]
         txt_cands = self._order_candidates_by_cooldown(raw_txt_cands)
         for imdl in txt_cands:
             if imdl.lower().startswith(CUSTOM_PREFIX) and not has_custom:

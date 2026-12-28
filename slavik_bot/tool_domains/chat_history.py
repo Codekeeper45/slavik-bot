@@ -192,6 +192,14 @@ class ChatHistoryMixin:
     def _is_real_document_msg(m_obj: Any) -> bool:
         """True only for actual file attachments (excludes GIFs, videos, stickers, voices, video notes)."""
         media = getattr(m_obj, "media", None)
+        from telethon.tl.types import MessageMediaDocument as _MMD
+
+        if media is not None and not isinstance(media, _MMD):
+            # Reject MessageMediaWebPage / MessageMediaPhoto etc. even if webpage embeds a preview document
+            if type(media).__name__ != "MessageMediaDocument" and not (
+                getattr(media, "document", None) is not None and type(media).__name__ == "SimpleNamespace"
+            ):
+                return False
         doc = getattr(media, "document", None) or getattr(m_obj, "document", None)
         if doc is None:
             return False
@@ -204,12 +212,23 @@ class ChatHistoryMixin:
         ):
             return False
         attrs = getattr(doc, "attributes", None) or ()
+        doc_fname = ""
         for a in attrs:
             if isinstance(a, (DocumentAttributeAnimated, DocumentAttributeSticker, DocumentAttributeVideo, DocumentAttributeAudio)):
                 return False
+            fn_a = getattr(a, "file_name", None)
+            if fn_a and not doc_fname:
+                doc_fname = str(fn_a)
         mime = str(getattr(doc, "mime_type", "") or "").lower()
         if mime in ("image/gif", "application/x-tgsticker") or mime.startswith(("video/", "audio/")):
             return False
+        if doc_fname:
+            ext_low = Path(doc_fname).suffix.lower()
+            if ext_low in (
+                ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp",
+                ".mp3", ".ogg", ".oga", ".wav", ".flac", ".m4a", ".aac", ".opus", ".tgs",
+            ):
+                return False
         return True
 
     @staticmethod
@@ -245,15 +264,22 @@ class ChatHistoryMixin:
         from ..search_notebook import phonetic_lat
 
         fn_stem = Path(fname).stem or fname
+        fn_low = fn_stem.lower()
         fn_ph = phonetic_lat(fn_stem)
         if len(fn_ph) < 3:
             return False
-        fn_toks = [phonetic_lat(t) for t in re.split(r"[^A-Za-zА-Яа-яЁё0-9]+", fn_stem) if len(t) >= 2]
-        fn_toks = [t for t in fn_toks if len(t) >= 3]
-        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", query.lower()) if len(t) >= 3]
+        fn_raw_toks = [t for t in re.split(r"[^A-Za-zА-Яа-яЁё0-9]+", fn_low) if t]
+        fn_toks = [phonetic_lat(t) for t in fn_raw_toks if len(t) >= 2]
+        fn_toks = [t for t in fn_toks if len(t) >= 2]
+        raw_q_toks = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", query.lower())
+        q_toks = [t for t in raw_q_toks if len(t) >= 3 or any(ch.isdigit() for ch in t)]
         if not q_toks:
             return False
         for qt in q_toks:
+            if any(ch.isdigit() for ch in qt):
+                if qt not in fn_low and qt not in fn_raw_toks:
+                    return False
+                continue
             pq = phonetic_lat(qt)
             if len(pq) < 3:
                 return False
@@ -507,22 +533,27 @@ class ChatHistoryMixin:
                 "pinned": InputMessagesFilterPinned(),
             }.get(mf)
             search_terms = list(q_list) if q_list else [""]
-            # For document search with Cyrillic terms, also query Latin translit stem on Telegram server
-            # so Telegram's server-side filename index hits Latin filenames like `propoved.txt`!
+            # For document search with Cyrillic terms, also query Latin translit phrase on Telegram server
+            # so Telegram's server-side filename index hits Latin filenames like `propoved.txt` WITHOUT dropping extra words!
+            synthetic_lat_map: dict[str, str] = {}
             if mf == "document" and q_list and not exact and not regex:
                 from ..search_notebook import phonetic_lat
+
+                def _stem_lat_tok(m_cyr: re.Match[str]) -> str:
+                    stem = phonetic_lat(m_cyr.group(0))
+                    for suf in ("om", "em", "ov", "ev", "a", "u", "e", "i", "y"):
+                        if stem.endswith(suf) and len(stem) - len(suf) >= 4:
+                            return stem[: -len(suf)]
+                    return stem
+
                 extra_lat: list[str] = []
                 for qt in q_list:
-                    if re.search(r"[а-яё]", qt.lower()):
-                        toks_c = [t for t in re.findall(r"[а-яё]{4,}", qt.lower())]
-                        if toks_c:
-                            stem = phonetic_lat(toks_c[0])
-                            for suf in ("om", "em", "ov", "ev", "a", "u", "e", "i", "y"):
-                                if stem.endswith(suf) and len(stem) - len(suf) >= 4:
-                                    stem = stem[: -len(suf)]
-                                    break
-                            if len(stem) >= 4 and stem not in search_terms and stem not in extra_lat:
-                                extra_lat.append(stem)
+                    qt_low = qt.lower()
+                    if re.search(r"[а-яё]", qt_low):
+                        trans_phrase = re.sub(r"[а-яё]{4,}", _stem_lat_tok, qt_low).strip()
+                        if len(trans_phrase) >= 4 and trans_phrase not in search_terms and trans_phrase not in extra_lat:
+                            extra_lat.append(trans_phrase)
+                            synthetic_lat_map[trans_phrase] = qt
                 for st_lat in extra_lat[:3]:
                     search_terms.append(st_lat)
             if deep or reverse or timeline:
@@ -605,8 +636,9 @@ class ChatHistoryMixin:
                             from ..burst_sender import extract_text_with_entity_urls
                             raw_t = extract_text_with_entity_urls(m)
                             doc_fname, doc_mime, doc_size = self._extract_doc_meta(m)
-                            if q_term and not self._filename_or_text_matches(
-                                raw_t, doc_fname, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive
+                            orig_q_check = synthetic_lat_map.get(q_term, q_term)
+                            if orig_q_check and not self._filename_or_text_matches(
+                                raw_t, doc_fname, orig_q_check, exact=exact, regex=regex, case_sensitive=case_sensitive
                             ):
                                 continue
                             seen_ids.add(m.id)

@@ -17,10 +17,7 @@ log = logging.getLogger("slavik.gemini_tts")
 
 GEMINI_TTS_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_TTS_MODELS: tuple[str, ...] = (
-    "gemini-3.8-flash-tts",
     "gemini-3.8-flash-lite-tts",
-    "gemini-3.1-flash-tts-preview",
-    "gemini-2.5-flash-preview-tts",
 )
 TTS_PCM_RATE = 24000
 TTS_CHAR_CAP = 1400

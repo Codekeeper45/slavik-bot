@@ -53,14 +53,15 @@ def test_google_free_key_ceiling_enforces_flash_lite_cap():
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite",
         "gemini-3.1-flash-lite-preview",
-        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts",
         "gemini-3.5-transcribe",
     ):
         assert is_allowed_on_free_google_keys(allowed) is True, allowed
 
-    # Dedicated STT model allowed ONLY for audio_stt purpose
-    assert is_allowed_on_free_google_keys("gemini-2.5-flash", purpose="audio_stt") is True
+    # v37.20: Strict <= flash-lite ceiling — gemini-2.5-flash and non-lite TTS are blocked even for audio_stt
+    assert is_allowed_on_free_google_keys("gemini-2.5-flash", purpose="audio_stt") is False
     assert is_allowed_on_free_google_keys("gemini-2.5-flash") is False
+    assert is_allowed_on_free_google_keys("gemini-3.8-flash-tts") is False
 
     # Heavy Gemini models MUST be blocked on free Google keys
     for blocked in (

@@ -1183,6 +1183,7 @@ class BackgroundTaskManager:
             bg_tasks=None,
             turn_t0=time.monotonic(),
             max_turn_wall_sec=MAX_BG_WALL_SEC,
+            shared_groups=list(getattr(src, "shared_groups", None) or ()),
         )
         cloned.verified_msg_ids.update(getattr(src, "verified_msg_ids", set()) or set())
         if int(src.msg_id or 0) > 0:
@@ -1204,6 +1205,11 @@ class BackgroundTaskManager:
         if not src_tools:
             from .tool_domains.schemas import TOOL_SCHEMAS
             src_tools = list(TOOL_SCHEMAS)
+            if bool(getattr(src_ctx, "is_dm", False)) and (
+                getattr(src_ctx, "shared_groups", None) or getattr(src_ctx, "is_owner_verified", False)
+            ):
+                from .dm_bridge import SHARED_GROUP_MESSAGES_SCHEMA, augment_tools_for_dm
+                src_tools = augment_tools_for_dm(src_tools) + [SHARED_GROUP_MESSAGES_SCHEMA]
         return [
             t
             for t in src_tools
@@ -1407,6 +1413,7 @@ class BackgroundTaskManager:
         *,
         turn_findings: Optional[list[dict[str, Any]]] = None,
     ) -> None:
+        from .llm import ihkdev_safety_scope
         from .tools import ToolExecutor
 
         chat = await self._check_chat_allowed(src_ctx, job)
@@ -1414,6 +1421,21 @@ class BackgroundTaskManager:
             job.status = "cancelled"
             job.finished_at = time.time()
             return
+
+        with ihkdev_safety_scope(allow_nsfw=bool(chat.get("allow_nsfw", 0)), chat_id=int(src_ctx.chat_id)):
+            await self._run_worker_scoped(src_ctx, job, chat, worker_tools, recent_snap, turn_findings=turn_findings)
+
+    async def _run_worker_scoped(
+        self,
+        src_ctx: Any,
+        job: BackgroundTaskJob,
+        chat: dict[str, Any],
+        worker_tools: list[dict[str, Any]],
+        recent_snap: str,
+        *,
+        turn_findings: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        from .tools import ToolExecutor
 
         bg_ctx = self._clone_context(src_ctx, job, chat)
         executor = ToolExecutor(bg_ctx)

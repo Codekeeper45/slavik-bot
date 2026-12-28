@@ -58,7 +58,7 @@ class Settings:
     toster_archive_chats: str = os.getenv("TOSTER_ARCHIVE_CHATS", "-1002567687026,-1001953788663,-1003931608844")
     fish_audio_model: str = os.getenv("FISH_AUDIO_MODEL", "s3-pro-free")
     google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
-    gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+    gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
 
     web_host: str = os.getenv("WEB_HOST", "100.85.202.124")

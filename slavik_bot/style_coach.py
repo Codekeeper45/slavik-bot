@@ -1412,10 +1412,15 @@ def _build_advisor_candidate_chain(
     prim = str(primary_model or "").strip() or DEFAULT_CREATIVE_ADVISOR_MODEL
     fb = str(fallback_model or "").strip()
     raw: list[str] = []
+    from .llm import is_ihkdev_strict_model
 
     def _add(m: str) -> None:
         ms = str(m or "").strip()
-        if ms and ms not in raw and _is_advisor_candidate_usable(llm, ms):
+        if not ms or ms in raw:
+            return
+        if allow_nsfw and is_ihkdev_strict_model(ms):
+            return
+        if _is_advisor_candidate_usable(llm, ms):
             raw.append(ms)
 
     _add(prim)
@@ -1426,18 +1431,22 @@ def _build_advisor_candidate_chain(
         _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
         if has_image:
             _add("custom/qwen4-max")
-            _add("custom/muse-ember-1.1")
+            _add("gpt-6.1-terra")
     elif has_image:
         # Visual recognition (games/anime/characters/memes/screenshots):
-        # custom/gemini-4-helium -> gemini-3.5-flash-lite (when not NSFW) -> custom/qwen4-max -> custom/muse-ember-1.1
+        # SFW: custom/gemini-4-helium -> gemini-3.5-flash-lite -> custom/qwen4-max -> gpt-6.1-terra
+        # NSFW: never strict IHKDEV; use gpt-6.1-terra -> custom/qwen4-max -> gemini-3.5-flash-lite
         if not allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
+        else:
+            _add("gpt-6.1-terra")
         _add("custom/qwen4-max")
-        _add("custom/muse-ember-1.1")
         if allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
     else:
-        # Text-only: ZERO Google API key usage! Helium primary -> DeepSeek (intent) / Qwen4-Max (world) -> Luna (no 503-prone custom/glm-5.3!).
+        # Text-only: ZERO Google API key usage! Helium primary (SFW) -> DeepSeek (intent/NSFW) / Qwen4-Max (world) -> Luna.
+        if allow_nsfw:
+            _add("custom/deepseek-v4.1-flash-1017-uncensored")
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (

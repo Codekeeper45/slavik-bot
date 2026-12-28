@@ -219,7 +219,8 @@ class MediaSocialMixin:
 
         target_id = 0
         raw_mid = str(message_id or "").strip().lstrip("#").lower()
-        if raw_mid.isdigit() and int(raw_mid) > 0:
+        explicit_mid = bool(raw_mid.isdigit() and int(raw_mid) > 0)
+        if explicit_mid:
             target_id = int(raw_mid)
         elif raw_mid in ("replied", "reply", "parent", "реплай", "") and not (target_user or "").strip():
             # Check what the requester replied to!
@@ -443,6 +444,22 @@ class MediaSocialMixin:
                 pass
         from ..turn_context import resolve
         destination = await resolve(c.client, c.chat_id, reply=int(target_id))
+        if not explicit_mid and (target_user or "").strip():
+            def _nt_post(v: Any) -> int:
+                iv = int(v or 0)
+                return 0 if iv == 1 else iv
+
+            cur_topic_n = _nt_post(c.delivery_topic)
+            dest_topic_n = _nt_post(destination.topic)
+            if cur_topic_n != dest_topic_n:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Сообщение #{target_id} (от «{target_user.strip()}») на сервере Telegram находится в другой теме "
+                        f"(#{dest_topic_n or 1}), а текущий запрос в теме #{cur_topic_n or 1}. "
+                        f"Отправка отменена для изоляции тем; если нужно ответить туда намеренно — передай явный message_id={target_id}."
+                    ),
+                }
         ql = {target_id: tgt_txt} if tgt_txt else {}
         chat_bcap = int(c.chat.get("max_burst_override") or 0)
         rep_max_burst = 1 if chat_bcap == 1 else (min(2, chat_bcap) if chat_bcap > 0 else 2)
@@ -542,13 +559,10 @@ class MediaSocialMixin:
         if src_cid != int(c.chat_id):
             if not getattr(c, "is_dm", False):
                 return {"ok": False, "error": "В групповом чате пересылка разрешена только для сообщений из этого же чата."}
-            allowed_shared = {
-                int(g["chat_id"])
-                for g in (getattr(c, "shared_groups", None) or ())
-                if int(g.get("chat_id") or 0) != 0
-            }
-            if src_cid not in allowed_shared and not c.is_owner:
-                return {"ok": False, "error": f"Чат {src_cid} не входит в подтверждённые общие группы с собеседником."}
+            from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied
+            ok_cids, denied_cids, allowed_map = await authorize_dm_target_chats(c, source_chat_id=src_cid)
+            if src_cid not in ok_cids:
+                return {"ok": False, "error": format_dm_access_denied(denied_cids or [src_cid], allowed_map)}
 
         eff_topic = int(c.delivery_topic or 0) if target_topic_id is None else max(0, int(target_topic_id or 0))
         if eff_topic == 1:
@@ -576,7 +590,7 @@ class MediaSocialMixin:
         from telethon.tl.functions.messages import ForwardMessagesRequest
         import random
 
-        sent_msgs: list[Any] = []
+        sent_pairs: list[tuple[int, Any]] = []
         if eff_topic > 0:
             from_peer = await c.client.get_input_entity(src_cid)
             to_peer = await c.client.get_input_entity(c.chat_id)
@@ -591,13 +605,36 @@ class MediaSocialMixin:
                     top_msg_id=eff_topic,
                 )
             )
-            # Extract resulting message IDs from Telegram Updates object
+            # Extract & deduplicate resulting message IDs (Telegram emits BOTH UpdateMessageID and UpdateNewChannelMessage!)
+            rnd_to_src = {rid: vm for rid, vm in zip(rnd_ids, valid_msgs)}
+            id_by_rnd: dict[int, int] = {}
+            msg_ids_seen: list[int] = []
             for u in getattr(upd, "updates", None) or ():
-                m_u = getattr(u, "message", None)
-                if m_u is not None and getattr(m_u, "id", None):
-                    sent_msgs.append(m_u)
-                elif getattr(u, "id", None) and type(u).__name__ == "UpdateMessageID":
-                    sent_msgs.append(u)
+                if type(u).__name__ == "UpdateMessageID":
+                    uid_m = int(getattr(u, "id", 0) or 0)
+                    urnd = int(getattr(u, "random_id", 0) or 0)
+                    if uid_m > 0:
+                        if urnd in rnd_to_src:
+                            id_by_rnd[urnd] = uid_m
+                        if uid_m not in msg_ids_seen:
+                            msg_ids_seen.append(uid_m)
+                else:
+                    m_u = getattr(u, "message", None)
+                    mid_u = int(getattr(m_u, "id", 0) or 0) if m_u is not None else 0
+                    if mid_u > 0 and mid_u not in msg_ids_seen:
+                        msg_ids_seen.append(mid_u)
+            used_sids: set[int] = set()
+            for rid, vm in zip(rnd_ids, valid_msgs):
+                sid_r = id_by_rnd.get(rid, 0)
+                if sid_r > 0 and sid_r not in used_sids:
+                    used_sids.add(sid_r)
+                    sent_pairs.append((sid_r, vm))
+            # Fallback if Telegram omitted UpdateMessageID (e.g. unit mocks returning only UpdateNewChannelMessage)
+            rem_sids = [sid for sid in msg_ids_seen if sid not in used_sids]
+            rem_srcs = [vm for rid, vm in zip(rnd_ids, valid_msgs) if id_by_rnd.get(rid, 0) not in used_sids]
+            for idx_r, sid_r in enumerate(rem_sids):
+                src_fallback = rem_srcs[idx_r] if idx_r < len(rem_srcs) else valid_msgs[-1]
+                sent_pairs.append((sid_r, src_fallback))
         else:
             fw = await c.client.forward_messages(
                 entity=c.chat_id,
@@ -605,19 +642,20 @@ class MediaSocialMixin:
                 from_peer=src_cid,
                 drop_author=bool(drop_author),
             )
-            if isinstance(fw, list):
-                sent_msgs = [x for x in fw if x is not None]
-            elif fw is not None:
-                sent_msgs = [fw]
+            raw_sent = [x for x in fw if x is not None] if isinstance(fw, list) else ([fw] if fw is not None else [])
+            seen_fw: set[int] = set()
+            for idx_f, sm in enumerate(raw_sent):
+                sid_f = int(getattr(sm, "id", 0) or 0)
+                if sid_f <= 0 or sid_f in seen_fw:
+                    continue
+                seen_fw.add(sid_f)
+                src_m = valid_msgs[idx_f] if idx_f < len(valid_msgs) else valid_msgs[-1]
+                sent_pairs.append((sid_f, src_m))
 
         sent_ids: list[int] = []
         files_meta: list[dict[str, Any]] = []
-        for idx_f, sm in enumerate(sent_msgs):
-            sid = int(getattr(sm, "id", 0) or 0)
-            if sid <= 0:
-                continue
+        for sid, src_m in sent_pairs:
             sent_ids.append(sid)
-            src_m = valid_msgs[idx_f] if idx_f < len(valid_msgs) else valid_msgs[-1]
             doc_fn, doc_mime, doc_sz = self._extract_doc_meta(src_m)
             cap_src = str(getattr(src_m, "raw_text", "") or "")
             if doc_fn:

@@ -346,6 +346,20 @@ async def run_proactive_agenda_turn(
     is_explicit: bool,
 ) -> tuple[str, bool]:
     """Run a full Slavik-voiced, memory-aware, tool-capable turn for reminders & proactive initiatives."""
+    from .llm import ihkdev_safety_scope
+
+    cid = int(chat["chat_id"])
+    with ihkdev_safety_scope(allow_nsfw=bool(chat.get("allow_nsfw", 0)), chat_id=cid):
+        return await _run_proactive_agenda_turn_scoped(bot, chat, item, is_explicit=is_explicit)
+
+
+async def _run_proactive_agenda_turn_scoped(
+    bot: Any,
+    chat: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    is_explicit: bool,
+) -> tuple[str, bool]:
     cid = int(chat["chat_id"])
     tid = int(item.get("thread_id") or 0)
     about = str(item.get("about") or "").strip()
