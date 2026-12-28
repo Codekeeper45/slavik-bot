@@ -434,7 +434,7 @@ FACETS = {
 NSFW_ONLY_CARDS: frozenset[str] = frozenset(k for k, c in (EMOTIONS | FACETS).items() if c.nsfw_only)
 PAIRS = {
     "flustered": {"crush", "flirty", "horny_spark", "tsundere", "philosophical"},
-    "pissed": {"rival", "cool_cocky", "raw_edge"},
+    "pissed": {"rival", "cool_cocky", "raw_edge", "horny_spark"},
     "joy": {"flirty", "horny_spark", "crush", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
     "excited": {"horny_spark", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
     "warm": {"crush", "flirty", "horny_spark", "tsundere", "philosophical"},

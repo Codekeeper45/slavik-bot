@@ -25,20 +25,22 @@ def test_horny_spark_catalog_aliases_pairs_and_nsfw_gate():
         assert pf.normalize_facet_list(alias, allow_nsfw=True) == ["horny_spark"]
         assert pf.normalize_facet_list(alias, allow_nsfw=False) == []
 
-    # Allowed pairs in 18+ chats
-    for emo in ("lust", "joy", "excited", "flustered", "warm"):
+    # Allowed pairs in 18+ chats (including mild pissed+horny_spark for dominant playful provocations;
+    # real angry residue r>=0.35 still suppresses automatic horny_spark in freeze())
+    for emo in ("lust", "joy", "excited", "flustered", "warm", "pissed"):
         assert "horny_spark" in pf.PAIRS[emo]
-    # Never pairs with real anger or sadness
-    for emo in ("pissed", "tired_sad", "melancholy"):
+    # Never pairs with sadness/fatigue
+    for emo in ("tired_sad", "melancholy"):
         assert "horny_spark" not in pf.PAIRS[emo]
 
     assert pf.validate_v35_pins("horny_spark", -100, allow_nsfw=True) == ["horny_spark"]
     assert pf.validate_v35_pins("flustered+horny_spark", -100, allow_nsfw=True) == ["flustered", "horny_spark"]
+    assert pf.validate_v35_pins("pissed+horny_spark", -100, allow_nsfw=True) == ["pissed", "horny_spark"]
 
     with pytest.raises(ValueError, match="18\\+"):
         pf.validate_v35_pins("horny_spark", -100, allow_nsfw=False)
     with pytest.raises(ValueError):
-        pf.validate_v35_pins("pissed+horny_spark", -100, allow_nsfw=True)
+        pf.validate_v35_pins("melancholy+horny_spark", -100, allow_nsfw=True)
 
     # Pinned prompt block only renders horny_spark when allow_nsfw=True
     assert "С огоньком (18+)" in pf.format_pinned_facets_block(["horny_spark"], allow_nsfw=True)
