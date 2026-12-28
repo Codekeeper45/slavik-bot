@@ -1604,9 +1604,11 @@ class SlavikUserbot:
                 if fname and fname.lower() not in (f"{perf} - {title}".lower(), title.lower()):
                     meta_parts.append(f"[файл: {fname}]")
                 return "аудио", " ".join(meta_parts).strip()
+            doc_sz = int(getattr(doc, "size", 0) or 0)
+            sz_bit = (f" ({doc_sz / 1024.0:.1f} КБ)" if doc_sz >= 1024 else f" ({doc_sz} Б)") if doc_sz > 0 else ""
             if mime.startswith("image/"):
-                return "картинка-файл", (f"файл: {fname}" if fname else "")
-            return f"файл:{mime or 'unknown'}", (f"файл: {fname}" if fname else "")
+                return "картинка-файл", (f"файл: {fname}{sz_bit}" if fname else "")
+            return f"файл:{mime or 'unknown'}", (f"файл: {fname}{sz_bit}" if fname else "")
         wp_lbl, wp_desc = extract_webpage_preview(msg)
         if wp_lbl:
             return wp_lbl, wp_desc
@@ -6763,6 +6765,8 @@ class SlavikUserbot:
                             if _fn_dst == "reply_to_message":
                                 _exp_rep = outcome.side_effects.get("reply_parent") or _pa_dst.get("message_id")
                                 _exp_rep = int(_exp_rep) if str(_exp_rep).isdigit() else None
+                            elif _fn_dst == "forward_messages":
+                                _exp_rep = None
                             elif _fn_dst in ("click_bot_button", "chat_update", "telegram_poll", "send_dice"):
                                 # These tools intentionally do not pin to trigger_msg_id (still audit topic & chat!)
                                 _exp_rep = None
@@ -6771,7 +6775,8 @@ class SlavikUserbot:
                                 _exp_rep = int(_raw_rt) if str(_raw_rt or "").isdigit() and int(_raw_rt) > 0 else None
                             else:
                                 _exp_rep = tctx.delivery_reply
-                            item["destination"] = {"topic": tctx.delivery_topic, "reply": _exp_rep}
+                            _exp_top = outcome.side_effects.get("target_topic_id") if _fn_dst == "forward_messages" else tctx.delivery_topic
+                            item["destination"] = {"topic": int(_exp_top or 0) if _exp_top is not None else tctx.delivery_topic, "reply": _exp_rep}
                         out_val = str(out_val)
                         raw_val = str(raw_val or out_val)
                         if tc_ok and hasattr(self, "meme_tracker"):
@@ -8064,7 +8069,7 @@ class SlavikUserbot:
                 "send_voice", "send_photo", "send_album", "send_file", "send_video",
                 "send_sticker", "send_sticker_file", "send_web_image", "generate_art",
                 "generate_music", "generate_sticker_set", "react_to_message",
-                "reply_to_message", "media_vault", "send_message", "python_repl",
+                "reply_to_message", "forward_messages", "media_vault", "send_message", "python_repl",
                 "video_director",
             })
             for _st in trace_steps:

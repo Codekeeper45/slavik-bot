@@ -295,9 +295,10 @@ class MediaSocialMixin:
                             topic_ids=([eff_topic] if eff_topic > 0 else None),
                         )
                         for lr in reversed(live_rows):
-                            if _norm_topic(lr.get("thread_id")) != eff_topic:
+                            lr_tid = _norm_topic(lr.get("topic_id") if "topic_id" in lr else lr.get("thread_id"))
+                            if lr_tid != eff_topic:
                                 if other_topic_hit is None and _matches_admin_row(lr, exclude_requester=True):
-                                    other_topic_hit = (int(lr["msg_id"]), _norm_topic(lr.get("thread_id")))
+                                    other_topic_hit = (int(lr["msg_id"]), lr_tid)
                                 continue
                             if _matches_admin_row(lr, exclude_requester=True):
                                 target_id = int(lr["msg_id"])
@@ -319,15 +320,16 @@ class MediaSocialMixin:
                 if not target_id:
                     hits = await self._do_chat_search(
                         sender=tu,
-                        limit=8,
+                        limit=12,
                         topic_ids=([eff_topic] if eff_topic > 0 else None),
                     )
                     for h_r in reversed(hits or []):
-                        if _norm_topic(h_r.get("thread_id")) == eff_topic:
+                        h_tid = _norm_topic(h_r.get("topic_id") if "topic_id" in h_r else h_r.get("thread_id"))
+                        if h_tid == eff_topic:
                             target_id = int(h_r["msg_id"])
                             break
                         if other_topic_hit is None:
-                            other_topic_hit = (int(h_r["msg_id"]), _norm_topic(h_r.get("thread_id")))
+                            other_topic_hit = (int(h_r["msg_id"]), h_tid)
                 if not target_id and other_topic_hit is None:
                     for m_o in reversed(other_recent):
                         if not m_o.get("is_bot") and name_match_score(
@@ -507,11 +509,145 @@ class MediaSocialMixin:
             "ok": bool(sent_ids),
             "replied_to_msg_id": target_id,
             "sent_msg_ids": sent_ids,
-            "note": (
-                f"Ответ УЖЕ отправлен ПРЯМЫМ реплаем на сообщение #{target_id}! "
-                "НЕ дублируй текст и НЕ пиши роботский отчёт вроде «Ответ отправлен реплаем» — "
-                "верни пустой ответ (или, если просил другой человек, можешь коротко черкнуть ему живое «(готово)»)."
-            ),
+            "topic_id": int(destination.topic or 0),
+            "delivered": bool(sent_ids),
+        }
+
+    async def _do_forward_messages(
+        self,
+        message_ids: list[int],
+        *,
+        source_chat_id: int = 0,
+        target_topic_id: Optional[int] = None,
+        drop_author: bool = False,
+    ) -> dict[str, Any]:
+        """Host-level native Telegram forward of 1..10 existing messages/files (zero Docker boot, preserves filenames)."""
+        c = self.ctx
+        if c.client is None:
+            return {"ok": False, "error": "Telegram-клиент недоступен."}
+        mids: list[int] = []
+        for raw_id in (message_ids or []):
+            try:
+                mi = int(str(raw_id).strip().lstrip("#"))
+            except (TypeError, ValueError):
+                continue
+            if mi > 0 and mi not in mids:
+                mids.append(mi)
+            if len(mids) >= 10:
+                break
+        if not mids:
+            return {"ok": False, "error": "Укажи 1–10 корректных ID сообщений в message_ids."}
+
+        src_cid = int(source_chat_id or 0) or int(c.chat_id)
+        if src_cid != int(c.chat_id):
+            if not getattr(c, "is_dm", False):
+                return {"ok": False, "error": "В групповом чате пересылка разрешена только для сообщений из этого же чата."}
+            allowed_shared = {
+                int(g["chat_id"])
+                for g in (getattr(c, "shared_groups", None) or ())
+                if int(g.get("chat_id") or 0) != 0
+            }
+            if src_cid not in allowed_shared and not c.is_owner:
+                return {"ok": False, "error": f"Чат {src_cid} не входит в подтверждённые общие группы с собеседником."}
+
+        eff_topic = int(c.delivery_topic or 0) if target_topic_id is None else max(0, int(target_topic_id or 0))
+        if eff_topic == 1:
+            eff_topic = 0
+
+        # Verify source messages exist and collect metadata before forwarding
+        fetched = await c.client.get_messages(src_cid, ids=mids)
+        if not isinstance(fetched, list):
+            fetched = [fetched] if fetched is not None else []
+        valid_msgs = [m for m in fetched if m is not None and getattr(m, "id", None)]
+        if not valid_msgs:
+            return {"ok": False, "error": f"Сообщения {mids} не найдены в чате {src_cid}."}
+        valid_ids = [int(m.id) for m in valid_msgs]
+        missing_ids = [mi for mi in mids if mi not in valid_ids]
+
+        # Enforce ignore-list guard for non-owners when forwarding messages authored by ignored users
+        if not c.is_owner and c.db is not None and hasattr(c.db, "is_user_ignored"):
+            for vm in valid_msgs:
+                v_uid = int(getattr(vm, "sender_id", 0) or 0)
+                v_un = str(getattr(getattr(vm, "sender", None), "username", "") or "")
+                if (v_uid or v_un) and await c.db.is_user_ignored(v_uid, v_un):
+                    return {"ok": False, "error": f"Сообщение #{vm.id} принадлежит участнику из игнор-списка — пересылка запрещена."}
+
+        self._consume_media_send()
+        from telethon.tl.functions.messages import ForwardMessagesRequest
+        import random
+
+        sent_msgs: list[Any] = []
+        if eff_topic > 0:
+            from_peer = await c.client.get_input_entity(src_cid)
+            to_peer = await c.client.get_input_entity(c.chat_id)
+            rnd_ids = [random.randint(1, (1 << 62) - 1) for _ in valid_ids]
+            upd = await c.client(
+                ForwardMessagesRequest(
+                    from_peer=from_peer,
+                    id=valid_ids,
+                    to_peer=to_peer,
+                    drop_author=bool(drop_author),
+                    random_id=rnd_ids,
+                    top_msg_id=eff_topic,
+                )
+            )
+            # Extract resulting message IDs from Telegram Updates object
+            for u in getattr(upd, "updates", None) or ():
+                m_u = getattr(u, "message", None)
+                if m_u is not None and getattr(m_u, "id", None):
+                    sent_msgs.append(m_u)
+                elif getattr(u, "id", None) and type(u).__name__ == "UpdateMessageID":
+                    sent_msgs.append(u)
+        else:
+            fw = await c.client.forward_messages(
+                entity=c.chat_id,
+                messages=valid_ids,
+                from_peer=src_cid,
+                drop_author=bool(drop_author),
+            )
+            if isinstance(fw, list):
+                sent_msgs = [x for x in fw if x is not None]
+            elif fw is not None:
+                sent_msgs = [fw]
+
+        sent_ids: list[int] = []
+        files_meta: list[dict[str, Any]] = []
+        for idx_f, sm in enumerate(sent_msgs):
+            sid = int(getattr(sm, "id", 0) or 0)
+            if sid <= 0:
+                continue
+            sent_ids.append(sid)
+            src_m = valid_msgs[idx_f] if idx_f < len(valid_msgs) else valid_msgs[-1]
+            doc_fn, doc_mime, doc_sz = self._extract_doc_meta(src_m)
+            cap_src = str(getattr(src_m, "raw_text", "") or "")
+            if doc_fn:
+                sz_s = self._fmt_doc_size(doc_sz)
+                mdesc = f"файл: {doc_fn}" + (f" ({sz_s})" if sz_s else "")
+                mtype = f"файл:{doc_mime or 'unknown'}"
+                files_meta.append({"source_msg_id": int(src_m.id), "sent_msg_id": sid, "filename": doc_fn, "size": doc_sz})
+            else:
+                mtype = type(src_m.media).__name__ if getattr(src_m, "media", None) else ""
+                mdesc = f"переслано #{src_m.id}"
+            await self._record_bot_media(sid, mtype, mdesc, caption=cap_src[:500], reply_to=None, topic=eff_topic)
+
+        if sent_ids:
+            c.sent_media_in_turn = True
+            c.replied_in_turn = True
+            c.replied_to_trigger_in_turn = True
+            if c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing") and len(sent_ids) > 1:
+                try:
+                    await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=len(sent_ids) - 1)
+                except Exception:
+                    pass
+        return {
+            "ok": bool(sent_ids),
+            "forwarded_source_ids": valid_ids,
+            "missing_source_ids": missing_ids,
+            "sent_msg_ids": sent_ids,
+            "source_chat_id": src_cid,
+            "target_topic_id": eff_topic,
+            "drop_author": bool(drop_author),
+            "files": files_meta,
         }
 
     async def _do_send_saved_media(self, media_id: int, caption: str = "") -> dict[str, Any]:

@@ -38,7 +38,7 @@ MAX_BG_JOBS_PER_CHAT = 2
 _SUB_ACTIONS = (
     "open", "navigate", "read", "find", "links", "snapshot",
     "click", "type", "press", "hover", "select", "scroll", "scroll_to",
-    "wait", "wait_text", "batch", "vision", "screenshot", "media", "download", "tabs", "close",
+    "wait", "wait_text", "batch", "vision", "screenshot", "media", "download", "upload_file", "tabs", "close",
 )
 
 TOOL_SCHEMA = schema(
@@ -71,7 +71,8 @@ _SUB_TOOL_SCHEMA = [
                 "open(url), read(tab, offset, limit), find(tab, query), links(tab, query, limit), "
                 "click(tab, ref|query|x,y), type(tab, ref, text, clear=true, submit=true), "
                 "batch(tab, steps=[...]), scroll_to(tab, position), wait_text(tab, text), "
-                "vision(tab, question), screenshot(tab, full_page), media(tab), download(tab, index|url)."
+                "vision(tab, question), screenshot(tab, full_page), media(tab), download(tab, index|url), "
+                "upload_file(tab, message_id|file_path|media_id, crop, query|selector|x,y)."
             ),
             "parameters": {
                 "type": "object",
@@ -93,6 +94,11 @@ _SUB_TOOL_SCHEMA = [
                     "x": {"type": "number"},
                     "y": {"type": "number"},
                     "question": {"type": "string"},
+                    "message_id": {"type": "integer"},
+                    "media_id": {"type": "integer"},
+                    "file_path": {"type": "string"},
+                    "selector": {"type": "string"},
+                    "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
                     "index": {"type": "integer", "minimum": 0},
                     "full_page": {"type": "boolean"},
                     "clear": {"type": "boolean"},
@@ -833,13 +839,16 @@ async def execute(ctx: Any, args: dict[str, Any], *, executor: Any = None) -> st
             ensure_ascii=False,
         )
 
+    in_bg_worker = str(getattr(ctx, "turn_id", "") or "").startswith("bg-")
+    eff_wall = 140.0 if in_bg_worker else SYNC_WALL_SEC
+    eff_steps = min(MAX_BG_STEPS, max_steps) if in_bg_worker else min(MAX_SYNC_STEPS, max_steps)
     res = await run_browser_subagent(
         ctx,
         executor,
         task=task,
         url=url,
-        max_steps=min(MAX_SYNC_STEPS, max_steps),
-        wall_sec=SYNC_WALL_SEC,
+        max_steps=eff_steps,
+        wall_sec=eff_wall,
         want_screenshot=want_sc,
     )
     return json.dumps(res, ensure_ascii=False)

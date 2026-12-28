@@ -374,7 +374,104 @@ async function elementBytes(page, index) {
   return Buffer.from(item, 'base64');
 }
 
+async function readRawBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    req.on('data', chunk => {
+      if (done) return;
+      total += chunk.length;
+      if (total > limitBytes) {
+        done = true;
+        reject(Object.assign(Error('upload exceeds size limit'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!done) {
+        done = true;
+        resolve(Buffer.concat(chunks, total));
+      }
+    });
+    req.on('error', err => {
+      if (!done) {
+        done = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+async function uploadBufferToPage(page, buffer, { fileName = 'upload.png', mimeType = 'image/png', selector = '', query = '', x, y } = {}) {
+  const safeName = String(fileName || 'upload.png').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.png';
+  const safeMime = String(mimeType || 'application/octet-stream').slice(0, 80);
+  const payload = { name: safeName, mimeType: safeMime, buffer };
+
+  // 1. If explicit selector was passed, set files directly on that input
+  if (selector && typeof selector === 'string' && selector.length <= 200) {
+    const loc = page.locator(selector).first();
+    await loc.setInputFiles(payload, { timeout: 6000 });
+    await new Promise(r => setTimeout(r, 450));
+    return { ok: true, method: 'selector', fileName: safeName, bytes: buffer.length, url: page.url(), title: (await page.title()).slice(0, 200) };
+  }
+
+  // 2. If query or x,y was given, try clicking to trigger a native filechooser (or reveal a hidden input)
+  if ((query && String(query).trim()) || (Number.isFinite(x) && Number.isFinite(y))) {
+    try {
+      const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser', { timeout: 4500 }),
+        clickMatch(page, { query, x, y }),
+      ]);
+      await chooser.setFiles(payload);
+      await new Promise(r => setTimeout(r, 500));
+      return { ok: true, method: 'filechooser', fileName: safeName, bytes: buffer.length, url: page.url(), title: (await page.title()).slice(0, 200) };
+    } catch {
+      // Fall through: the click may have dynamically mounted <input type="file"> without opening a chooser
+    }
+  }
+
+  // 3. Direct <input type="file"> attachment (works on hidden file inputs too)
+  const inputLoc = page.locator('input[type="file"]').first();
+  const cnt = await inputLoc.count();
+  if (!cnt) throw Error('no file input found on page');
+  await inputLoc.setInputFiles(payload, { timeout: 6000 });
+  await new Promise(r => setTimeout(r, 500));
+  return { ok: true, method: 'input_file', fileName: safeName, bytes: buffer.length, url: page.url(), title: (await page.title()).slice(0, 200) };
+}
+
 export function install(app, { sessions, normalizeUserId, findTab, withTabLock, withUserLimit }) {
+  app.post('/tabs/:tabId/slavik-upload', async (req, res) => {
+    const userId = String(req.query.userId || '').trim();
+    const { tabId } = req.params;
+    if (!userId) return res.sendStatus(400);
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, tabId);
+    if (!found) return res.sendStatus(404);
+    session.lastAccess = Date.now();
+    const { page } = found.tabState;
+    try {
+      const buf = await readRawBody(req, 15_000_000);
+      if (!buf.length) return res.status(400).json({ error: 'empty upload body' });
+      const fileName = String(req.query.fileName || 'upload.png');
+      const mimeType = String(req.query.mimeType || 'image/png');
+      const selector = String(req.query.selector || '');
+      const query = String(req.query.query || '');
+      const xRaw = req.query.x !== undefined ? Number(req.query.x) : NaN;
+      const yRaw = req.query.y !== undefined ? Number(req.query.y) : NaN;
+      const data = await withUserLimit(userId, () => withTabLock(tabId, () =>
+        uploadBufferToPage(page, buf, { fileName, mimeType, selector, query, x: xRaw, y: yRaw })
+      ));
+      return res.json(data);
+    } catch (err) {
+      if (err?.statusCode === 413) return res.sendStatus(413);
+      const reason = String(err?.message || 'upload failed').replace(/[\r\n]+/g, ' ').slice(0, 180);
+      return res.status(422).json({ error: reason || 'upload failed' });
+    }
+  });
+
   app.post('/tabs/:tabId/slavik', async (req, res) => {
     const {
       userId, op, events, index, offset, limit, downloadId, fullPage,

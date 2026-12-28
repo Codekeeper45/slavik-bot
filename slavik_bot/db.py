@@ -1459,6 +1459,61 @@ class Database:
         rows.reverse()
         return rows
 
+    async def search_chat_documents(
+        self,
+        chat_id: int,
+        query: str = "",
+        *,
+        sender_filter: str = "",
+        thread_id: Optional[int] = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        """Dedicated SQLite query over chat document messages (not capped by recent 400 non-doc messages).
+        Returns direct SQL LIKE hits merged with recent chat documents so callers can also apply
+        Cyrillic<->Latin filename transliteration matching."""
+        doc_where = (
+            "(lower(media_type) LIKE 'файл:%' OR lower(media_type) IN ('document', 'документ', 'file', 'картинка-файл'))"
+        )
+        tid_sql = " AND thread_id = ?" if (thread_id is not None and int(thread_id) > 0) else ""
+        tid_params: list[Any] = [int(thread_id)] if (thread_id is not None and int(thread_id) > 0) else []
+        sf_sql = ""
+        sf_params: list[Any] = []
+        if sender_filter.strip():
+            sf = f"%{_escape_like(sender_filter.strip().lstrip('@').lower())}%"
+            sf_sql = " AND (lower(sender_name) LIKE ? ESCAPE '\\' OR lower(sender_username) LIKE ? ESCAPE '\\')"
+            sf_params = [sf, sf]
+        by_id: dict[int, dict[str, Any]] = {}
+        q_clean = (query or "").strip().lower()
+        if q_clean:
+            q_like = f"%{_escape_like(q_clean)}%"
+            cur = await self.ro_conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE chat_id = ? AND {doc_where}{tid_sql}{sf_sql}
+                  AND lower(text || ' ' || media_desc) LIKE ? ESCAPE '\\'
+                ORDER BY ts DESC LIMIT ?
+                """,
+                [chat_id, *tid_params, *sf_params, q_like, max(20, min(250, int(limit or 80)))],
+            )
+            for r in await cur.fetchall():
+                d = dict(r)
+                by_id[int(d["msg_id"])] = d
+        # Also pull recent document rows (sparse across chat history) for translit / empty-query listing
+        rec_lim = max(120, min(350, int(limit or 80) * 3))
+        cur_rec = await self.ro_conn.execute(
+            f"""
+            SELECT * FROM messages
+            WHERE chat_id = ? AND {doc_where}{tid_sql}{sf_sql}
+            ORDER BY ts DESC LIMIT ?
+            """,
+            [chat_id, *tid_params, *sf_params, rec_lim],
+        )
+        for r in await cur_rec.fetchall():
+            d = dict(r)
+            by_id.setdefault(int(d["msg_id"]), d)
+        rows = sorted(by_id.values(), key=lambda x: float(x.get("ts") or 0.0))
+        return rows
+
     async def get_messages_since(self, chat_id: int, after_msg_id: int, limit: int = 500) -> list[dict[str, Any]]:
         cur = await self.ro_conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?",

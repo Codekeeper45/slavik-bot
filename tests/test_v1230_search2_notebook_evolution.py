@@ -385,7 +385,7 @@ def test_style_coach_has_no_regex_judges_of_speech() -> None:
 
 def test_v1230_hard_budgets_and_kv_cache_invariance() -> None:
     # 1. TOOL_SCHEMAS exact count & byte ceiling
-    assert len(TOOL_SCHEMAS) == 54
+    assert len(TOOL_SCHEMAS) == 55
     raw_tools = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
     assert len(raw_tools) < 31100, f"TOOL_SCHEMAS grew too big: {len(raw_tools)}"
 

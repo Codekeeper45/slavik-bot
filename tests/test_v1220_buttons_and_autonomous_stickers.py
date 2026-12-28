@@ -338,7 +338,7 @@ def test_persona_budgets_tool_count_54_and_sandbox_exports():
     from slavik_bot.tools import TOOL_SCHEMAS
 
     # Global TOOL_SCHEMAS contract strictly preserved (click_bot_button is dynamically offered per turn!)
-    assert len(TOOL_SCHEMAS) == 54
+    assert len(TOOL_SCHEMAS) == 55
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
 
     static_sys = build_static_system_prompt(DEFAULT_PERSONAS[0], {}, [])

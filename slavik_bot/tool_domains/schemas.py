@@ -52,7 +52,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "generate_art",
             "description": (
                 "КОГДА: арт/мем/стикер (as_sticker→WebP), ≤6/ход. "
-                "Рефы: фандомы/звёзды→web_image_search+find_chat_references; правка: edit_mode."
+                "Рефы: фандомы/звёзды→web_image_search+find_chat_references; edit_mode=диффузия (мелкий текст→python_repl)."
             ),
             "parameters": {
                 "type": "object",
@@ -248,7 +248,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "video_to_meme",
-            "description": "КОГДА: кружок/видео/GIF → мем-гифка или видео-стикер (.webm VP9 ≤3с) с сабами (subtitle_text='auto' расшифрует речь). Не лезь за этим в python_repl.",
+            "description": "КОГДА: кружок/видео/GIF → мем-гифка или видео-стикер (.webm ≤3с) с сабами (subtitle_text='auto').",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -270,7 +270,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "react_to_message",
-            "description": "КОГДА: поставить (emoji) или снять (remove=true) свою эмодзи-реакцию на #message_id. Быстрый тег в ответе: [react: 🔥] / [react #id: 🤡] / [react #id: remove].",
+            "description": "КОГДА: эмодзи-реакция (emoji / remove=true) на #message_id. Тег: [react: 🔥] / [react #id: remove].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -286,7 +286,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reply_to_message",
-            "description": "КОГДА: ТОЛЬКО ответить ДРУГОМУ участнику, админу (target_user='админ') или на старое #msg_id. НЕ зови для текущего собеседника и не реплай себе.",
+            "description": "КОГДА: ответить ДРУГОМУ участнику, админу (target_user='админ') или на старое #msg_id (не текущему автору и не себе).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -302,11 +302,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "forward_messages",
+            "description": "КОГДА: переслать 1–10 сообщений/файлов (#msg_id) с исходным именем файла (в ЛС можно source_chat_id общей группы).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_ids": {"type": "array", "items": {"type": "integer"}},
+                    "source_chat_id": {"type": "integer"},
+                    "target_topic_id": {"type": "integer"},
+                    "drop_author": {"type": "boolean"},
+                },
+                "required": ["message_ids"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "chat_update",
-            "description": (
-                "КОГДА: в начале/середине долгой задачи (≤160 симв., макс 1/3). "
-                "НИКОГДА не вызывай перед финальным ответом."
-            ),
+            "description": "КОГДА: краткий статус долгой задачи (≤160 симв., макс 1/3); не перед финальным ответом.",
             "parameters": {
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -318,7 +332,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "КОГДА: удалить СВОИ сообщения (last_n/msg_ids), заменить текст (msg_ids+new_text), перенести арты/альбомы в другой раздел (move_to_topic).",
+            "description": "КОГДА: удалить СВОИ сообщения (last_n/msg_ids), править текст (new_text) или перенести в топик (move_to_topic).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -367,7 +381,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_topics",
-            "description": "КОГДА: узнать список разделов (topic_id + названия) в супергруппе-форуме.",
+            "description": "КОГДА: список разделов форума (topic_id + названия).",
             "parameters": {
                 "type": "object",
                 "properties": {"limit": {"type": "integer", "default": 40}},
@@ -378,10 +392,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_info",
-            "description": (
-                "КОГДА: участники/админы чата (user_id, @nick, [Имя](tg://user?id=ID)), "
-                "инфо о текущей/другой группе (описание, закреп), профиль или список чатов Славика."
-            ),
+            "description": "КОГДА: участники/админы (user_id, @nick), инфо группы, профиль или список чатов Славика.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -451,7 +462,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "count_mentions",
-            "description": "КОГДА: «сколько раз / кто чаще упоминал X» по всей истории чата/форума — точное число + топ авторов и топиков.",
+            "description": "КОГДА: точный подсчёт упоминаний по истории + топ авторов и топиков.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -468,12 +479,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "КОГДА: переписка вокруг 1–6 #msg_id (window), ветка реплаев (thread) или полный текст без обрезки 420 симв. (full).",
+            "description": "КОГДА: контекст 1–6 #msg_id: window, ветка thread или полный текст full.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
-                    "message_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 6 #msg_id батчем."},
+                    "message_ids": {"type": "array", "items": {"type": "integer"}},
                     "mode": {"type": "string", "enum": ["window", "thread", "full"]},
                     "before": {"type": "integer", "default": 8},
                     "after": {"type": "integer", "default": 8},
@@ -485,7 +496,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: рассмотреть/сравнить 1–6 фото, стикеров, графиков или видео/GIF (3 кадра) из чата, сейфа или /workspace. message_ids/media_ids → контакт-лист VLM.",
+            "description": "КОГДА: осмотреть/сравнить 1–6 фото/стикеров/GIF/видео; crop=[x,y,w,h] (0..1|px) — зум.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -494,6 +505,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "media_id": {"type": "integer"},
                     "media_ids": {"type": "array", "items": {"type": "integer"}},
                     "file_path": {"type": "string"},
+                    "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
                     "question": {"type": "string"},
                 },
             },
@@ -541,12 +553,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "Батчевый скан истории (до 6000). Несколько тем — передавай массивом criteria (до 8). Глубже — before_id.",
+            "description": "Батч-скан истории (≤6000); несколько тем — criteria (≤8); глубже — before_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "criteria": {"type": "array", "items": {"type": "string"}, "description": "Отдельные пункты/категории (до 8) — каждый ищется независимо."},
+                    "criteria": {"type": "array", "items": {"type": "string"}, "description": "До 8 тем."},
                     "period": {"type": "string", "default": "recent"},
                     "date_from": {"type": "string"},
                     "date_to": {"type": "string"},
@@ -563,7 +575,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": "КОГДА: «что было за вчера/неделю / дайджест» — сжимает реальную историю (до 6000 сообщ., focus, topic_ids).",
+            "description": "КОГДА: дайджест периода (≤6000 сообщ., focus, topic_ids).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -581,7 +593,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "КОГДА: локальный FTS5 + векторный поиск по чату, памяти и сейфу. Пусто ≠ не было: дальше chat_ant_search.",
+            "description": "КОГДА: FTS5 + вектор по чату/памяти/сейфу (пусто → chat_ant_search).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -676,7 +688,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminders",
-            "description": "КОГДА: напоминания UTC+5 и подписки на события чата (вход новичка): schedule, list, cancel, subscribe_event, list_events, cancel_event.",
+            "description": "КОГДА: напоминания UTC+5 и события (member_join/rejoin/leave).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -719,7 +731,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "forget_me",
-            "description": "КОГДА: участник просит «забудь меня / удали всё обо мне» — немедленно стирает факты о нём (scope='chat' или 'all' в ЛС).",
+            "description": "КОГДА: «забудь меня» — стирает факты об авторе (scope='chat'|'all').",
             "parameters": {
                 "type": "object",
                 "properties": {"scope": {"type": "string", "enum": ["chat", "all"]}},
@@ -749,7 +761,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: проверь факты через Google (Gemini Search). До 6 queries, соцсети по platform. Если нет ссылки — проверь прямой URL через fetch_url/browser. Курсы → live_quote.",
+            "description": "КОГДА: факты из Google (≤6 queries, platform); прямые URL→fetch_url/browser; курсы→live_quote.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -787,7 +799,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_crawl",
-            "description": "КОГДА: обойти раздел сайта по ссылкам (до 8 стр.: доки/блог). Для 1–5 страниц лучше web_extract.",
+            "description": "КОГДА: обойти раздел сайта (≤8 стр.); для 1–5 стр. — web_extract.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -804,7 +816,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_map",
-            "description": "КОГДА: быстро получить карту до 40 URL сайта, чтобы выбрать нужные для web_extract.",
+            "description": "КОГДА: карта ≤40 URL сайта перед web_extract.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -820,15 +832,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: канон и Wiki (prefer_canon=true), веб-картинки и фото соцсетей по source.",
+            "description": "КОГДА: фото/канон по тексту (query/prefer_canon) или обратный поиск (source_msg_id/file_path/image_url, crop).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 запросов."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "≤5."},
                     "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok"]},
                     "prefer_canon": {"type": "boolean"},
                     "max_results": {"type": "integer"},
+                    "source_msg_id": {"type": "integer"},
+                    "media_id": {"type": "integer"},
+                    "file_path": {"type": "string"},
+                    "image_url": {"type": "string"},
+                    "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
                 },
             },
         },
@@ -837,7 +854,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pinterest",
-            "description": "КОГДА: искать эстетику/арты/рефы (action='search') или читать доску/пин (action='board'). Отдаёт прямые i.pinimg.com URL.",
+            "description": "КОГДА: пины/рефы (search) или доска/пин (board) → прямые i.pinimg.com URL.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -854,12 +871,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "Vision для 1–6 URL (вкл. страницы Tenor/Giphy → вернёт direct_url для send_web_image). compare_msg_id сравнит до 5 с фото из чата.",
+            "description": "Vision 1–6 URL (Tenor/Giphy→direct_url); compare_msg_id сравнит ≤5 с фото чата.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "До 6 URL контакт-листом."},
+                    "urls": {"type": "array", "items": {"type": "string"}},
                     "compare_msg_id": {"type": "integer"},
                     "question": {"type": "string"},
                 },
@@ -870,12 +887,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "КОГДА: отправить проверенную веб-картинку (url) или альбом 2–10 (urls=[...]); save_to_vault=true — в сейф.",
+            "description": "КОГДА: отправить веб-фото (url) или альбом 2–10 (urls); save_to_vault=true.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "2..10 URL альбомом."},
+                    "urls": {"type": "array", "items": {"type": "string"}},
                     "caption": {"type": "string"},
                     "save_to_vault": {"type": "boolean"},
                     "title": {"type": "string"},
@@ -888,7 +905,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_digest_link",
-            "description": "КОГДА: разобрать ссылку YouTube/GitHub/PDF/X/Instagram/TikTok/статью («кратко о чём») → тезисы + вердикт.",
+            "description": "КОГДА: разбор ссылки YouTube/GitHub/PDF/соцсети/статьи → тезисы.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -903,12 +920,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "КОГДА: прочитать 1–5 (urls=[...]) постов X/Instagram/TikTok (текст+прямые фото), вики-страниц или прямых URL.",
+            "description": "КОГДА: прочитать 1–5 URL/постов X/IG/TikTok/вики.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "До 5 URL параллельно."},
+                    "urls": {"type": "array", "items": {"type": "string"}},
                 },
             },
         },

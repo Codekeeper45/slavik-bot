@@ -171,6 +171,105 @@ class ChatHistoryMixin:
             raise ValueError("Слишком много неограниченных квантификаторов (+, *, {n,}) в регулярном выражении (макс. 3)")
         return pat
 
+    @staticmethod
+    def _extract_doc_meta(m_obj: Any) -> tuple[str, str, int]:
+        """Extract (filename, mime_type, size_bytes) from a Telethon document message."""
+        media = getattr(m_obj, "media", None)
+        doc = getattr(media, "document", None) or getattr(m_obj, "document", None)
+        if doc is None:
+            return "", "", 0
+        mime = str(getattr(doc, "mime_type", "") or "").strip()
+        size = int(getattr(doc, "size", 0) or 0)
+        fname = ""
+        for a in getattr(doc, "attributes", None) or ():
+            fn = getattr(a, "file_name", None)
+            if fn:
+                fname = str(fn).strip()[:160]
+                break
+        return fname, mime, size
+
+    @staticmethod
+    def _is_real_document_msg(m_obj: Any) -> bool:
+        """True only for actual file attachments (excludes GIFs, videos, stickers, voices, video notes)."""
+        media = getattr(m_obj, "media", None)
+        doc = getattr(media, "document", None) or getattr(m_obj, "document", None)
+        if doc is None:
+            return False
+        if (
+            getattr(m_obj, "gif", None)
+            or getattr(m_obj, "video", None)
+            or getattr(m_obj, "sticker", None)
+            or getattr(m_obj, "voice", None)
+            or getattr(m_obj, "video_note", None)
+        ):
+            return False
+        attrs = getattr(doc, "attributes", None) or ()
+        for a in attrs:
+            if isinstance(a, (DocumentAttributeAnimated, DocumentAttributeSticker, DocumentAttributeVideo, DocumentAttributeAudio)):
+                return False
+        mime = str(getattr(doc, "mime_type", "") or "").lower()
+        if mime in ("image/gif", "application/x-tgsticker") or mime.startswith(("video/", "audio/")):
+            return False
+        return True
+
+    @staticmethod
+    def _fmt_doc_size(size: int) -> str:
+        sz = int(size or 0)
+        if sz <= 0:
+            return ""
+        if sz < 1024:
+            return f"{sz} Б"
+        if sz < 1024 * 1024:
+            return f"{sz / 1024.0:.1f} КБ"
+        return f"{sz / (1024.0 * 1024.0):.1f} МБ"
+
+    @classmethod
+    def _filename_or_text_matches(
+        cls,
+        text: str,
+        fname: str,
+        query: str,
+        *,
+        exact: bool = False,
+        regex: bool = False,
+        case_sensitive: bool = False,
+    ) -> bool:
+        """Match message text or attachment filename, including Cyrillic<->Latin phonetic translit for filenames."""
+        if not query:
+            return True
+        combined = f"{text or ''} {fname or ''}".strip()
+        if cls._text_matches(combined, query, exact=exact, regex=regex, case_sensitive=case_sensitive):
+            return True
+        if exact or regex or case_sensitive or not fname:
+            return False
+        from ..search_notebook import phonetic_lat
+
+        fn_stem = Path(fname).stem or fname
+        fn_ph = phonetic_lat(fn_stem)
+        if len(fn_ph) < 3:
+            return False
+        fn_toks = [phonetic_lat(t) for t in re.split(r"[^A-Za-zА-Яа-яЁё0-9]+", fn_stem) if len(t) >= 2]
+        fn_toks = [t for t in fn_toks if len(t) >= 3]
+        q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", query.lower()) if len(t) >= 3]
+        if not q_toks:
+            return False
+        for qt in q_toks:
+            pq = phonetic_lat(qt)
+            if len(pq) < 3:
+                return False
+            cands = [pq]
+            if re.search(r"[а-яё]", qt) and len(pq) >= 5:
+                for suf in ("om", "em", "ov", "ev", "am", "ah", "oi", "ei", "yi", "ii", "a", "u", "e", "i", "y", "o"):
+                    if pq.endswith(suf) and len(pq) - len(suf) >= 4:
+                        cands.append(pq[: -len(suf)])
+            matched_tok = any(
+                (len(c) >= 4 and c in fn_ph) or any(ft.startswith(c) or (len(ft) >= 4 and c.startswith(ft)) for ft in fn_toks)
+                for c in cands
+            )
+            if not matched_tok:
+                return False
+        return True
+
     @classmethod
     def _text_matches(cls, text: str, query: str, *, exact: bool = False, regex: bool = False, case_sensitive: bool = False) -> bool:
         if not query:
@@ -322,7 +421,7 @@ class ChatHistoryMixin:
                 if mf == "video":
                     return bool(getattr(m_obj, "video", None))
                 if mf == "document":
-                    return bool(getattr(m_obj, "document", None))
+                    return self._is_real_document_msg(m_obj)
                 if mf == "url":
                     return bool(re.search(r"https?://|t\.me/", str(getattr(m_obj, "raw_text", "") or ""), flags=re.I))
                 if mf == "pinned":
@@ -332,13 +431,26 @@ class ChatHistoryMixin:
         async def _get_sender_fast(m_obj: Any) -> tuple[int, str, str]:
             return await self._extract_tg_sender(m_obj, sender_cache)
 
-        # 1. Local SQLite search (fast supplement for cached vision/voice media_desc & offline media_filter fallback!)
+        # 1. Local SQLite search (fast supplement for cached vision/voice/doc media_desc & offline media_filter fallback!)
         if (q_list or mf != "all" or from_user_id) and not regex and not exact and not reverse:
             from ..search_notebook import local_media_filter_ok
             local_terms = q_list if q_list else [""]
+            has_doc_search = hasattr(self.ctx.db, "search_chat_documents")
             for q_sub in local_terms:
-                if q_sub:
+                if mf == "document" and has_doc_search:
+                    db_hits = await self.ctx.db.search_chat_documents(
+                        self.ctx.chat_id,
+                        q_sub,
+                        limit=max(lim, 80),
+                    )
+                elif q_sub:
                     db_hits = await self.ctx.db.search_messages(self.ctx.chat_id, q_sub, sender_filter="", limit=min(lim, 80))
+                    if mf == "all" and has_doc_search:
+                        doc_extra = await self.ctx.db.search_chat_documents(self.ctx.chat_id, q_sub, limit=40)
+                        seen_loc = {int(x["msg_id"]) for x in db_hits}
+                        for dh in doc_extra:
+                            if int(dh["msg_id"]) not in seen_loc:
+                                db_hits.append(dh)
                 else:
                     db_hits = await self.ctx.db.get_recent_messages(self.ctx.chat_id, limit=min(max(lim * 3, 180), 400))
                 for h in db_hits:
@@ -360,15 +472,21 @@ class ChatHistoryMixin:
                     raw_h = h.get("text") or ""
                     if mf != "all" and not local_media_filter_ok(mf, h.get("media_type") or "", raw_h):
                         continue
-                    hay = f"{raw_h} {h.get('media_desc') or ''}"
-                    if q_sub and not self._text_matches(hay, q_sub, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                    mdesc_h = str(h.get("media_desc") or "")
+                    fn_m = re.search(r"(?:файл:\s*|python_repl\s*\(|браузера\s*\()([^\s()|]{2,120}\.[a-z0-9]{1,8})", mdesc_h, re.I)
+                    fname_h = fn_m.group(1) if fn_m else ""
+                    hay = f"{raw_h} {mdesc_h}"
+                    if q_sub and not self._filename_or_text_matches(
+                        hay, fname_h, q_sub, exact=exact, regex=regex, case_sensitive=case_sensitive
+                    ):
                         continue
                     seen_ids.add(mid)
                     dt_str = datetime.fromtimestamp(ts_val, TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ts_val else ""
                     results.append({
                         "msg_id": mid, "sender_id": sid_h, "sender": sn_h, "username": h.get("sender_username") or "",
                         "text": raw_h[:320], "text_len": len(raw_h), "reply_to_id": int(h.get("reply_to_msg_id") or 0),
-                        "media_type": h.get("media_type") or "", "media_desc": (h.get("media_desc") or "")[:160],
+                        "media_type": h.get("media_type") or "", "media_desc": mdesc_h[:200],
+                        **({"filename": fname_h} if fname_h else {}),
                         "ts": int(ts_val), "date_local": dt_str, "topic_id": h_tid, "topic_title": topic_title_map.get(h_tid, ""),
                         "matched_query": q_sub,
                     })
@@ -388,7 +506,25 @@ class ChatHistoryMixin:
                 "url": InputMessagesFilterUrl(),
                 "pinned": InputMessagesFilterPinned(),
             }.get(mf)
-            search_terms = q_list if q_list else [""]
+            search_terms = list(q_list) if q_list else [""]
+            # For document search with Cyrillic terms, also query Latin translit stem on Telegram server
+            # so Telegram's server-side filename index hits Latin filenames like `propoved.txt`!
+            if mf == "document" and q_list and not exact and not regex:
+                from ..search_notebook import phonetic_lat
+                extra_lat: list[str] = []
+                for qt in q_list:
+                    if re.search(r"[а-яё]", qt.lower()):
+                        toks_c = [t for t in re.findall(r"[а-яё]{4,}", qt.lower())]
+                        if toks_c:
+                            stem = phonetic_lat(toks_c[0])
+                            for suf in ("om", "em", "ov", "ev", "a", "u", "e", "i", "y"):
+                                if stem.endswith(suf) and len(stem) - len(suf) >= 4:
+                                    stem = stem[: -len(suf)]
+                                    break
+                            if len(stem) >= 4 and stem not in search_terms and stem not in extra_lat:
+                                extra_lat.append(stem)
+                for st_lat in extra_lat[:3]:
+                    search_terms.append(st_lat)
             if deep or reverse or timeline:
                 per_term_lim = max(scan_cap, 1500) if len(search_terms) == 1 else max(350, 1600 // len(search_terms))
             elif min_ch > 0:
@@ -468,7 +604,10 @@ class ChatHistoryMixin:
                                 continue
                             from ..burst_sender import extract_text_with_entity_urls
                             raw_t = extract_text_with_entity_urls(m)
-                            if q_term and not self._text_matches(raw_t, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive):
+                            doc_fname, doc_mime, doc_size = self._extract_doc_meta(m)
+                            if q_term and not self._filename_or_text_matches(
+                                raw_t, doc_fname, q_term, exact=exact, regex=regex, case_sensitive=case_sensitive
+                            ):
                                 continue
                             seen_ids.add(m.id)
                             self.ctx.verified_msg_ids.add(int(m.id))
@@ -476,10 +615,16 @@ class ChatHistoryMixin:
                             mtid = _tid_hint or self._msg_topic_id(m)
                             from ..context_enrichment import real_reply_to_msg_id
                             rto_m = int(real_reply_to_msg_id(m) or 0)
+                            live_mdesc = ""
+                            if doc_fname:
+                                sz_s = self._fmt_doc_size(doc_size)
+                                meta_b = ", ".join(x for x in (sz_s, doc_mime) if x)
+                                live_mdesc = f"файл: {doc_fname}" + (f" ({meta_b})" if meta_b else "")
                             results.append({
                                 "msg_id": m.id, "sender_id": sid, "sender": sname, "username": suname,
                                 "text": raw_t[:320], "text_len": len(raw_t), "reply_to_id": rto_m,
-                                "media_type": type(m.media).__name__ if m.media else "", "media_desc": "",
+                                "media_type": type(m.media).__name__ if m.media else "", "media_desc": live_mdesc,
+                                **({"filename": doc_fname} if doc_fname else {}),
                                 "ts": int(ts_val), "date_local": dt_loc.strftime("%Y-%m-%d %H:%M") if dt_loc else "",
                                 "topic_id": mtid, "topic_title": topic_title_map.get(mtid, ""),
                                 "matched_query": q_term,
@@ -1246,7 +1391,14 @@ class ChatHistoryMixin:
         desc = await self.ctx.llm.vision_describe(sheet_bytes, **vis_b_kw)
         return "Статус загрузки:\n" + "\n".join(notes) + "\n\nРезультат Vision (1 батч-вызов):\n" + (desc or "Не удалось описать.")
 
-    async def _do_inspect_image(self, target: int | str, question: str = "", *, media_id: int = 0) -> str:
+    async def _do_inspect_image(
+        self,
+        target: int | str,
+        question: str = "",
+        *,
+        media_id: int = 0,
+        crop: Any = None,
+    ) -> str:
         raw: Optional[bytes] = None
         mime = "image/jpeg"
         mid_inspected = 0
@@ -1366,6 +1518,22 @@ class ChatHistoryMixin:
 
         if not raw:
             return "Не удалось скачать изображение."
+        from ..reverse_image_search import apply_image_crop, probe_image_size
+
+        size_hdr = ""
+        if crop is not None:
+            try:
+                raw, mime, crop_meta = await asyncio.to_thread(apply_image_crop, raw, crop, upscale_small=True)
+                ow, oh = crop_meta["orig_size"]
+                rw, rh = crop_meta["out_size"]
+                cpx = crop_meta["crop_px"]
+                size_hdr = f"[Кроп {cpx} из {ow}×{oh} px → {rw}×{rh} px]"
+            except Exception as ce:
+                return f"Ошибка crop: {ce}"
+        else:
+            sz_p = probe_image_size(raw)
+            if sz_p:
+                size_hdr = f"[Изображение: {sz_p[0]}×{sz_p[1]} px]"
         vis_mdl = (
             self.ctx.chat.get("vision_model_override")
             or await self.ctx.db.get_setting("vision_model", "")
@@ -1436,9 +1604,9 @@ class ChatHistoryMixin:
                     art_gen_hdr = "\n".join(filter(None, (art_gen_hdr, format_art_originals([ag]))))
             except Exception:
                 pass
-        hdr_combined = "\n".join(x for x in (art_gen_hdr, meta_hdr) if x)
+        hdr_combined = "\n".join(x for x in (size_hdr, art_gen_hdr, meta_hdr) if x)
         full_desc = f"{hdr_combined}\n\n{desc}".strip() if (hdr_combined and desc) else (desc or hdr_combined)
-        if full_desc and mid_inspected > 0 and self.ctx.db is not None:
+        if full_desc and mid_inspected > 0 and crop is None and self.ctx.db is not None:
             try:
                 old_row = await self.ctx.db.get_message_by_id(self.ctx.chat_id, mid_inspected)
                 old_md = str((old_row or {}).get("media_desc") or "").strip()

@@ -685,7 +685,7 @@ async def test_v13_flooded_theater_vertical_slice_end_to_end(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_v13_hard_budgets_and_style_coach_editor_contract() -> None:
-    assert len(TOOL_SCHEMAS) == 54
+    assert len(TOOL_SCHEMAS) == 55
     raw_s = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
     assert len(raw_s) < 31100, f"TOOL_SCHEMAS={len(raw_s)} >= 31100"
 

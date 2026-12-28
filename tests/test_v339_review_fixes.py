@@ -303,6 +303,6 @@ async def test_art_director_no_duplicate_cast_no_nested_fallback_and_real_error_
 
 def test_schemas_headroom_and_style_coach_joke_guidance():
     raw_len = len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
-    assert len(TOOL_SCHEMAS) == 54
+    assert len(TOOL_SCHEMAS) == 55
     assert raw_len <= 30850, f"Expected healthy schema headroom under 31100, got {raw_len}"
     assert "НЕ пересказывай чужой спор" in DEFAULT_STYLE_COACH_PROMPT

@@ -544,7 +544,7 @@ def test_art_tool_explains_names_and_amending():
     f = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"] == "generate_art")
     props = f["parameters"]["properties"]
     assert "КАЖДОГО" in props["participant_names"]["description"] and "amend_job_id" in props
-    assert len(TOOL_SCHEMAS) == 54 and len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
+    assert len(TOOL_SCHEMAS) == 55 and len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
 
 
 # ---------------------------------------------------------------- a series of messages gets one answer

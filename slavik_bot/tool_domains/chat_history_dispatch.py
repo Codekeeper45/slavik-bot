@@ -435,12 +435,14 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             if h.get("reply_to_id") and h.get("reply_to_snippet"):
                 rp_un = f" (@{h['reply_to_username']})" if h.get("reply_to_username") else ""
                 rep_bit = f" [↳ #{h['reply_to_id']} {h.get('reply_to_sender','')}{rp_un}: «{str(h['reply_to_snippet'])[:95]}»]"
+            md_raw = str(h.get("media_desc") or "")
+            md_cap = 160 if md_raw.lower().startswith("файл:") else 80
             body_lines.append(
                 f"[#{h['msg_id']}{(' '+h['date_local']) if h.get('date_local') else ''}]"
                 f"{(' [Раздел: '+h['topic_title']+']') if h.get('topic_title') else ''} "
                 f"{h['sender']}{(' @'+h['username']) if h['username'] else ''}"
                 f"{(' ['+h['media_type']+']') if h['media_type'] else ''}: "
-                f"{(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {(h['media_desc'] or '')[:80]}{rep_bit}"
+                f"{(h['text'] or '').replace(chr(10), ' ')[:snip_len]} {md_raw[:md_cap]}{rep_bit}"
             )
         min_id_all = stats.get("oldest_id") or hits[0]["msg_id"]
         min_dt_all = stats.get("oldest_date") or hits[0].get("date_local", "?")

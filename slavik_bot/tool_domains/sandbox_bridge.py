@@ -1253,7 +1253,19 @@ class SandboxBridgeMixin:
                 mtype = "photo"
             from ..flight import record
             record("file.delivery",dict(sent_id=sent_id,format=mtype,name=bio.name,size=len(data)),artifact=f_sha,ok=bool(sent_id))
-            saved_desc = f"Из браузера ({bio.name})" if browser_file else f"Создано в python_repl ({bio.name})"
+            if mtype == "document":
+                sz_lbl = f"{len(data) / 1024.0:.1f} КБ" if len(data) >= 1024 else f"{len(data)} Б"
+                preview_ln = ""
+                ext_d = Path(bio.name or "").suffix.lower()
+                if len(data) <= 262_144 and ext_d in (".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".js", ".ts", ".html", ".css", ".log", ".ini", ".cfg", ".toml", ".sql"):
+                    try:
+                        txt_p = data[:4096].decode("utf-8", errors="ignore")
+                        preview_ln = next((ln.strip() for ln in txt_p.splitlines() if ln.strip()), "")[:140]
+                    except Exception:
+                        preview_ln = ""
+                saved_desc = f"файл: {bio.name} ({sz_lbl})" + (f" | {preview_ln}" if preview_ln else "")
+            else:
+                saved_desc = f"Из браузера ({bio.name})" if browser_file else f"Создано в python_repl ({bio.name})"
             await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
             if not browser_file and img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:

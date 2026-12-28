@@ -2612,7 +2612,8 @@ class LLMClient:
                         r = await chat_post(self._provider_post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
-                if _has_inline_images(payload.get("messages") or []) and (
+                _is_vision_only_session = str(session_key or "").startswith(("vision", "browser:"))
+                if (not _is_vision_only_session) and _has_inline_images(payload.get("messages") or []) and (
                     r.status_code == 400
                     or (
                         r.status_code == 403
@@ -2764,7 +2765,8 @@ class LLMClient:
                         except Exception:
                             pass
                 if (
-                    not tool_calls
+                    not _is_vision_only_session
+                    and not tool_calls
                     and _has_inline_images(payload.get("messages") or [])
                     and is_policy_refusal(content, is_error=False)
                 ):

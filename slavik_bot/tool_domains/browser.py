@@ -21,7 +21,7 @@ ACTIONS = (
     "open", "tabs", "navigate", "snapshot", "read", "find",
     "click", "type", "press", "hover", "select", "scroll", "scroll_to", "wait", "wait_text", "batch",
     "back", "forward", "refresh", "links", "images", "vision", "close",
-    "screenshot", "media", "downloads", "download", "send", "play", "viewport",
+    "screenshot", "media", "downloads", "download", "upload_file", "send", "play", "viewport",
 )
 _BATCH_ALLOWED_ACTIONS = frozenset({
     "click", "type", "press", "hover", "select", "scroll", "scroll_to", "wait", "wait_text", "play",
@@ -39,17 +39,11 @@ _REF_CACHE: OrderedDict[tuple[str, str], dict[str, dict[str, str]]] = OrderedDic
 
 TOOL_SCHEMA = schema(
     "browser",
-    "Живой браузер (Browser-Use v2) для JS-сайтов, форм, кнопок, чтения, скачивания и проверки глазами. "
-    "Для обычного поиска в сети сначала используй web_search (быстрее в 10 раз); browser бери для уже найденных URL, JS-сайтов, форм, кнопок и скриншотов. "
-    "open(url) открывает вкладку. Дальше передавай tab и ref [e12] из snapshot или query/x,y. "
-    "Быстрый DOM без таймаутов: read(offset) читает текст (~30мс); find(query) ищет видимые кнопки/ссылки/поля с center=[x,y]; links(query,limit) отдаёт чистые ссылки страницы (без редиректов Google). "
-    "click принимает ref, query (текст кнопки/ссылки) или x,y. type(ref,text,clear=true,submit=true) очищает поле, вводит текст и жмёт Enter за 1 шаг. "
-    "batch(steps=[...]) выполняет до 8 шагов подряд за 1 вызов (click, type, press, scroll_to, wait_text, hover, select, play). "
-    "wait_text(text) ждёт текст на SPA; scroll_to(position='top'|'middle'|'bottom' или y) скроллит; hover(x,y) наводит курсор; select(value/label) выбирает <select>. "
-    "vision(question,crop=[x,y,w,h]) смотрит экран (или зум crop). screenshot(tab|url,send=true,full_page=true,crop=[x,y,w,h]) делает снимок. "
-    "media показывает крупные картинки/видео/холсты (без иконок) с index; downloads — скачанные файлы; download(url|index|download_id,send=true,as_file,workspace) качает до 25 МБ; send(artifact) шлёт позже. "
-    "play(events) — мышь/клавиатура/колесо/рисование. tabs показывает вкладки (до 8). Только публичные сайты, без паролей. "
-    "Для сложных многошаговых задач по сайтам (переходы, формы, долгое копание или фоновая проверка) удобнее делегировать автономному субагенту browser_agent.",
+    "Живой браузер (Camofox) для JS-сайтов, форм, кнопок, загрузки файлов и скриншотов. Для простого поиска быстрее web_search; для многошаговых задач — browser_agent. "
+    "open(url)→tab; read(offset) читает текст; find(query) даёт center=[x,y]; links(query,limit) чистые ссылки; snapshot даёт ref [e12]. "
+    "click(ref|query|x,y); type(ref,text,clear,submit); batch(steps≤8); wait_text; scroll_to(position|y); hover(x,y); select(value|label); play(events). "
+    "vision(question,crop=[x,y,w,h]) смотрит экран/зум; screenshot(full_page,crop,send); media/downloads/download(url|index|download_id,send,as_file,workspace); "
+    "upload_file(message_id|file_path|media_id,crop,query|selector|x,y) грузит файл в форму; send(artifact); tabs/close. Только публичные сайты, без паролей.",
     {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "tab": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"},
@@ -61,6 +55,8 @@ TOOL_SCHEMA = schema(
         "timeout": {"type": "integer", "minimum": 500, "maximum": 8000},
         "x": {"type": "number"}, "y": {"type": "number"},
         "question": {"type": "string"}, "artifact": {"type": "string"}, "download_id": {"type": "string"},
+        "message_id": {"type": "integer"}, "media_id": {"type": "integer"},
+        "file_path": {"type": "string"}, "selector": {"type": "string"},
         "index": {"type": "integer", "minimum": 0}, "caption": {"type": "string"},
         "width": {"type": "integer"}, "height": {"type": "integer"},
         "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
@@ -461,6 +457,90 @@ async def _run(api, user, ctx, args, executor=None):
 
     if action == "downloads":
         return {"tab": tab, "downloads": await _downloads(api, user, path)}
+    if action == "upload_file":
+        if executor is None:
+            raise ValueError("Контекст исполнителя недоступен для upload_file")
+        up_mid = int(args.get("message_id") or 0)
+        up_vid = int(args.get("media_id") or 0)
+        up_fp = str(args.get("file_path") or "").strip()
+        if not (up_mid > 0 or up_vid > 0 or up_fp):
+            raise ValueError("Для upload_file укажи message_id, media_id или file_path")
+        raw_up: bytes = b""
+        up_name = "upload.png"
+        up_mime = "application/octet-stream"
+        if up_vid > 0 and getattr(ctx, "db", None) is not None:
+            it_v = await ctx.db.get_media_item_for_chat(up_vid, ctx.chat_id)
+            if not it_v or not Path(str(it_v.get("file_path") or "")).is_file():
+                raise ValueError(f"В сейфе чата не найден media_id={up_vid}")
+            fp_v = Path(str(it_v["file_path"]))
+            raw_up = fp_v.read_bytes()
+            up_name = fp_v.name
+            up_mime = str(it_v.get("mime_type") or "application/octet-stream")
+        elif up_mid > 0:
+            if getattr(ctx, "client", None) is None:
+                raise ValueError("Telegram-клиент недоступен")
+            msg_u = await ctx.client.get_messages(ctx.chat_id, ids=up_mid)
+            if not msg_u or not getattr(msg_u, "media", None):
+                raise ValueError(f"В сообщении #{up_mid} нет медиа/файла")
+            from ..media_cache import download_media_cached
+            from ..media_utils import download_best_visual, sniff_image_mime
+            if getattr(msg_u, "photo", None):
+                raw_up, up_mime = await download_best_visual(ctx.client, msg_u, max_bytes=15_000_000)
+                up_name = f"msg_{up_mid}.jpg"
+                up_mime = up_mime or sniff_image_mime(raw_up) or "image/jpeg"
+            else:
+                doc_u = getattr(msg_u.media, "document", None)
+                if doc_u is not None:
+                    up_mime = str(getattr(doc_u, "mime_type", "") or "application/octet-stream")
+                    for a in getattr(doc_u, "attributes", None) or ():
+                        fn_a = getattr(a, "file_name", None)
+                        if fn_a:
+                            up_name = str(fn_a)
+                            break
+                raw_up = await download_media_cached(ctx.client, msg_u, chat_id=int(ctx.chat_id), msg_id=up_mid, timeout=25.0) or b""
+                if not up_name or up_name == "upload.png":
+                    up_name = f"msg_{up_mid}.bin"
+        else:
+            fp_w, raw_up = executor._read_ws_file(up_fp)
+            up_name = fp_w.name
+            ext_w = fp_w.suffix.lower()
+            up_mime = {
+                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif", ".pdf": "application/pdf",
+                ".txt": "text/plain",
+            }.get(ext_w, "application/octet-stream")
+        if not raw_up or len(raw_up) > 15_000_000:
+            raise ValueError("Пустой файл или размер превышает 15 МБ")
+        if args.get("crop") is not None:
+            from ..reverse_image_search import apply_image_crop
+            raw_up, up_mime, _cm = await asyncio.to_thread(apply_image_crop, raw_up, args.get("crop"), upscale_small=False)
+            up_name = Path(up_name).stem + "_crop.png"
+        params_up: dict[str, Any] = {"userId": user, "fileName": up_name[:120], "mimeType": up_mime[:80]}
+        if args.get("selector"):
+            params_up["selector"] = str(args["selector"])[:200]
+        if args.get("query"):
+            params_up["query"] = str(args["query"])[:200]
+        if isinstance(args.get("x"), (int, float)) and isinstance(args.get("y"), (int, float)):
+            params_up["x"] = float(args["x"])
+            params_up["y"] = float(args["y"])
+        resp_u = await api.post(
+            path + "/slavik-upload",
+            params=params_up,
+            content=raw_up,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        if resp_u.status_code == 404:
+            raise ValueError("Вкладка закрыта или устарела. Проверь tabs.")
+        if resp_u.status_code == 422:
+            det_u = ""
+            try:
+                det_u = str((resp_u.json() or {}).get("error") or "")[:140]
+            except Exception:
+                det_u = ""
+            raise ValueError(f"Загрузка файла отклонена ({det_u or 'no file input'}).")
+        resp_u.raise_for_status()
+        res_u = resp_u.json()
+        return {"tab": tab, **res_u}
     if action == "download":
         if args.get("download_id"):
             files = await _downloads(api, user, path)

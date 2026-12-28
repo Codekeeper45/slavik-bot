@@ -1011,6 +1011,42 @@ async def list_recent_findings(
         return []
 
 
+async def list_recent_inspected_urls(
+    db: Any,
+    chat_id: int,
+    *,
+    max_age_sec: float = 3600.0,
+    limit: int = 16,
+) -> dict[str, str]:
+    """Return `{url: compact_verdict}` for recently inspected web image URLs in this chat (lock-free `ro_conn`)."""
+    if db is None or _ro_conn(db) is None:
+        return {}
+    await ensure_search_tables(db)
+    cutoff = time.time() - max(60.0, float(max_age_sec))
+    out: dict[str, str] = {}
+    try:
+        cur = await _ro_conn(db).execute(
+            """SELECT compact_digest, full_payload
+               FROM search_findings
+               WHERE chat_id = ? AND tool_name = 'web_inspect_image' AND created_at >= ?
+               ORDER BY id DESC LIMIT ?""",
+            (int(chat_id), cutoff, max(1, min(30, int(limit)))),
+        )
+        rows = await cur.fetchall()
+        for r in rows:
+            dig = str(r["compact_digest"] or "").strip()[:140]
+            body = str(r["full_payload"] or "")
+            for u in re.findall(r"https?://[^\s<>\"'\]\)]+", body):
+                uc = u.rstrip(".,;:")
+                if uc and uc not in out:
+                    out[uc] = dig
+                if len(out) >= 60:
+                    return out
+    except Exception as e:
+        log.debug("list_recent_inspected_urls skipped chat=%s: %s", chat_id, e)
+    return out
+
+
 def format_search_notebook_block(findings: Sequence[dict[str, Any]], *, max_chars: int = 1350) -> str:
     """Format compact cross-turn Search Working Memory block for `dyn_ctx` (0% KV-cache hit!)."""
     if not findings:

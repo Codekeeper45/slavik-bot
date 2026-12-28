@@ -1456,6 +1456,19 @@ class BackgroundTaskManager:
                     "### УЖЕ СОБРАНО В ОСНОВНОМ ХОДЕ (используй напрямую, НЕ дублируй эти вызовы без реальной причины!)\n"
                     + "\n\n".join(tf_blocks)
                 )
+        # Inject recent chat Search Working Memory (last 60 min, incl. previously inspected web URLs)
+        if bg_ctx.db is not None:
+            try:
+                from .search_notebook import format_search_notebook_block, list_recent_findings
+                rec_finds = await list_recent_findings(bg_ctx.db, bg_ctx.chat_id, max_age_sec=3600.0, limit=8)
+                nb_blk = format_search_notebook_block(rec_finds, max_chars=1200)
+                if nb_blk:
+                    user_parts.append(
+                        "### РАБОЧАЯ ТЕТРАДЬ ПОИСКОВ ЧАТА (последние 60 мин; полные детали — memory_open(ref='F-...'))\n"
+                        + nb_blk
+                    )
+            except Exception:
+                pass
         if recent_snap:
             user_parts.append(f"Контекст последних сообщений чата (для понимания ссылок и #msg_id):\n{recent_snap[:6000]}")
         messages: list[dict[str, Any]] = [

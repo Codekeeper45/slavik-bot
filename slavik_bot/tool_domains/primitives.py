@@ -568,17 +568,47 @@ async def exec_inspect_attachment(
     mime = ""
     fsize = 0
     if doc is not None:
+        from telethon.tl.types import (
+            DocumentAttributeAnimated,
+            DocumentAttributeAudio,
+            DocumentAttributeSticker,
+            DocumentAttributeVideo,
+        )
         mime = str(getattr(doc, "mime_type", "") or "")
+        mime_low = mime.lower()
         fsize = int(getattr(doc, "size", 0) or 0)
-        for a in getattr(doc, "attributes", None) or ():
+        attrs = getattr(doc, "attributes", None) or ()
+        for a in attrs:
             fn = getattr(a, "file_name", None)
             if fn:
                 fname = str(fn)
                 break
+        # Pre-download guard: avoid hanging 30s downloading videos, GIFs, stickers, voices, or raster images
+        non_doc_kind = ""
+        if getattr(m, "sticker", None) or any(isinstance(a, DocumentAttributeSticker) for a in attrs) or mime_low == "application/x-tgsticker":
+            non_doc_kind = "стикер"
+        elif getattr(m, "gif", None) or any(isinstance(a, DocumentAttributeAnimated) for a in attrs) or mime_low == "image/gif":
+            non_doc_kind = "GIF-анимация"
+        elif getattr(m, "video_note", None):
+            non_doc_kind = "кружок (video_note)"
+        elif getattr(m, "video", None) or any(isinstance(a, DocumentAttributeVideo) for a in attrs) or mime_low.startswith("video/"):
+            non_doc_kind = "видео"
+        elif getattr(m, "voice", None) or any(isinstance(a, DocumentAttributeAudio) for a in attrs) or mime_low.startswith("audio/"):
+            non_doc_kind = "аудио/голосовое"
+        elif mime_low in ("image/jpeg", "image/png", "image/webp"):
+            non_doc_kind = "изображение"
+        if non_doc_kind:
+            ctx.verified_msg_ids.add(mid)
+            return (
+                f"Сообщение #{mid} содержит {non_doc_kind} "
+                f"(файл: `{fname or 'media'}`, mime={mime or 'unknown'}, размер={fsize:,} Б), "
+                f"а не текстовый/офисный/архивный документ. Скачивание не выполнялось."
+            )
     elif getattr(m, "photo", None):
+        ctx.verified_msg_ids.add(mid)
         return (
             f"Сообщение #{mid} содержит фотографию (не документ). "
-            "Для осмотра картинок используй chat_inspect_image(message_id=...)."
+            "Для осмотра картинок доступен chat_inspect_image(message_id=...)."
         )
     if 4096 < fsize <= 4 * 1024**3 and (fname.lower().endswith(".7z") or
             (fsize > _MAX_ATTACHMENT_BYTES and fname.lower().endswith(".zip"))):
@@ -601,6 +631,9 @@ async def exec_inspect_attachment(
     from ..media_cache import download_media_cached
     raw = await download_media_cached(ctx.client, m, chat_id=int(ctx.chat_id), msg_id=mid, timeout=30.0)
     if not raw:
+        from ..harness import record_call_effect, set_call_ok
+        set_call_ok(False)
+        record_call_effect("status", "failed")
         return f"Не удалось скачать вложение из сообщения #{mid} (таймаут или обрыв загрузки)."
     if isinstance(raw, (bytearray, memoryview)):
         raw = bytes(raw)
@@ -616,6 +649,39 @@ async def exec_inspect_attachment(
         offset_line=int(offset_line or 0),
         grep=str(grep or ""),
     )
+    # Opportunistically index compact 1-line preview of small text files into messages.media_desc for future chat_search
+    if (
+        getattr(ctx, "db", None) is not None
+        and fname
+        and len(raw) <= 262_144
+        and (Path(fname).suffix.lower() in _TEXT_EXTS or (mime or "").startswith("text/"))
+    ):
+        try:
+            existing_row = await ctx.db.get_message_by_id(ctx.chat_id, mid)
+            cur_md = str((existing_row or {}).get("media_desc") or "")
+            if existing_row and " | " not in cur_md:
+                dec_prev, _ = _decode_text_bytes(raw[:4096], prefer_oem=(Path(fname).suffix.lower() in (".bat", ".cmd")))
+                first_ln = next((ln.strip() for ln in dec_prev.splitlines() if ln.strip()), "")
+                if first_ln:
+                    sz_kb = f"{len(raw) / 1024.0:.1f} КБ" if len(raw) >= 1024 else f"{len(raw)} Б"
+                    enriched_md = f"файл: {fname} ({sz_kb}) | {first_ln[:140]}"[:300]
+                    await ctx.db.save_message(
+                        chat_id=ctx.chat_id,
+                        msg_id=mid,
+                        sender_id=int(existing_row.get("sender_id") or 0),
+                        sender_name=str(existing_row.get("sender_name") or ""),
+                        sender_username=str(existing_row.get("sender_username") or ""),
+                        reply_to_msg_id=existing_row.get("reply_to_msg_id"),
+                        text=str(existing_row.get("text") or ""),
+                        media_type=str(existing_row.get("media_type") or f"файл:{mime or 'text/plain'}"),
+                        media_desc=enriched_md,
+                        is_bot=bool(existing_row.get("is_bot")),
+                        ts=float(existing_row.get("ts") or 0.0) or None,
+                        thread_id=int(existing_row.get("thread_id") or 0),
+                        prune=False,
+                    )
+        except Exception:
+            pass
     is_pdf = Path(fname or "").suffix.lower() == ".pdf" or "pdf" in (mime or "").lower() or raw[:4] == b"%PDF"
     if is_pdf and ctx.llm is not None and hasattr(ctx.llm, "describe_file"):
         # Check if local PDF text extraction yielded little/no text (scanned PDF, slide/chart deck, or missing fitz/pypdf)

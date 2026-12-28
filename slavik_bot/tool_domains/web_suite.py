@@ -1003,6 +1003,82 @@ class WebSuiteMixin:
             pass
         return None
 
+    async def _load_source_image_bytes(
+        self,
+        *,
+        source_msg_id: int = 0,
+        media_id: int = 0,
+        file_path: str = "",
+        image_url: str = "",
+    ) -> tuple[Optional[bytes], str, str]:
+        """Load raw image bytes from a chat message, media vault, /workspace file, or public URL.
+        Returns `(raw_bytes, source_label, error_or_empty)`."""
+        if int(media_id or 0) > 0 and self.ctx.db is not None:
+            it = await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
+            if not it or not Path(str(it.get("file_path") or "")).is_file():
+                return None, "", f"В медиа-сейфе чата не найден файл media_id={int(media_id)}."
+            return Path(str(it["file_path"])).read_bytes(), f"vault:{int(media_id)}", ""
+        if int(source_msg_id or 0) > 0:
+            mid = int(source_msg_id)
+            if self.ctx.client is None:
+                return None, "", "Telegram-клиент недоступен."
+            msg = await self.ctx.client.get_messages(self.ctx.chat_id, ids=mid)
+            if not msg or not getattr(msg, "media", None):
+                return None, "", f"В сообщении #{mid} нет медиа."
+            self.ctx.verified_msg_ids.add(mid)
+            raw_b, _bm = await download_best_visual(self.ctx.client, msg, max_bytes=16_000_000)
+            if not raw_b:
+                return None, "", f"Не удалось извлечь изображение из сообщения #{mid}."
+            return raw_b, f"msg:#{mid}", ""
+        if str(file_path or "").strip():
+            fp, raw_ws = self._read_ws_file(str(file_path).strip())
+            return raw_ws, f"ws:{fp.name}", ""
+        if str(image_url or "").strip():
+            raw_u, _mime, _ext, _v = await self._fetch_and_verify_web_image(str(image_url).strip())
+            return raw_u, str(image_url).strip()[:120], ""
+        return None, "", "Укажи source_msg_id, media_id, file_path или image_url для обратного поиска по картинке."
+
+    async def _do_reverse_image_search(
+        self,
+        *,
+        source_msg_id: int = 0,
+        media_id: int = 0,
+        file_path: str = "",
+        image_url: str = "",
+        crop: Any = None,
+        max_results: int = 8,
+    ) -> dict[str, Any]:
+        """Run host-level reverse visual search (Yandex CBIR + Trace.moe + optional SauceNAO) with optional crop."""
+        from ..reverse_image_search import apply_image_crop, reverse_search_image
+
+        raw, src_label, err = await self._load_source_image_bytes(
+            source_msg_id=source_msg_id,
+            media_id=media_id,
+            file_path=file_path,
+            image_url=image_url,
+        )
+        if err or not raw:
+            return {"error": err or "Не удалось загрузить исходное изображение."}
+        crop_meta: dict[str, Any] = {}
+        try:
+            search_bytes, _cmime, crop_meta = await asyncio.to_thread(
+                apply_image_crop, raw, crop, upscale_small=False
+            )
+        except Exception as ce:
+            return {"error": f"Ошибка crop: {ce}"}
+
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        sn_key = str(getattr(self.ctx.settings, "saucenao_api_key", "") or "").strip()
+        res = await reverse_search_image(
+            search_bytes,
+            allow_nsfw=allow_nsfw,
+            max_results=max(1, min(12, int(max_results or 8))),
+            saucenao_api_key=sn_key,
+        )
+        res["source_label"] = src_label
+        res["image_meta"] = crop_meta
+        return res
+
     async def _do_web_inspect_image(self, url: str, question: str = "", *, compare_msg_id: int = 0) -> str:
         if int(compare_msg_id or 0) > 0:
             return await self._do_batch_web_inspect_images([url], question=question, compare_msg_id=int(compare_msg_id))
