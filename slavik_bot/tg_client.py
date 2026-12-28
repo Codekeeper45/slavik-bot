@@ -585,10 +585,13 @@ class SlavikUserbot:
             if elapsed >= soft_cap and not cur_typing:
                 break
             await asyncio.sleep(0.25)
-            # Check if a follow-up from the same sender already landed in DB
+            # Check if a follow-up from the same sender already landed in DB (bounded so SQLite never breaches hard_cap)
             if self.db is not None and hasattr(self.db, "get_messages_since"):
                 try:
-                    newer = await self.db.get_messages_since(chat_id, last_seen_id, limit=8)
+                    newer = await asyncio.wait_for(
+                        self.db.get_messages_since(chat_id, last_seen_id, limit=8),
+                        timeout=0.35,
+                    )
                     same = [
                         r for r in newer
                         if not r.get("is_bot")
@@ -4822,6 +4825,24 @@ class SlavikUserbot:
         # A quiet forum topic borrows the whole chat as context: mark what was said in OTHER topics, so Slavik never
         # takes art he sent to another topic for something «выше» in this one (06.12, #26842).
         recent = mark_other_topic_rows(recent, thread_id, general=not thread_id)
+        # v37.18 (#8668/#8669): If the same sender posted a follow-up media message AFTER msg_id whose vision
+        # description is still pending, _series_followups intentionally leaves it for its own turn — hide it from
+        # `recent` here so the current turn doesn't prematurely answer it and cause a double reply.
+        if msg_id and sender_id:
+            _trig_mid_i = int(msg_id)
+            _trig_uid_i = int(sender_id)
+            _trig_thr_i = int(thread_id or 0)
+            recent = [
+                r for r in recent
+                if not (
+                    not r.get("is_bot")
+                    and int(r.get("msg_id") or 0) > _trig_mid_i
+                    and int(r.get("sender_id") or 0) == _trig_uid_i
+                    and int(r.get("thread_id") or 0) == _trig_thr_i
+                    and str(r.get("media_type") or "").strip()
+                    and not str(r.get("media_desc") or "").strip()
+                )
+            ]
         summary_row = await self.db.get_summary(chat_id)
         tgt_for_recall = await self.db.get_message_by_id(chat_id, int(reply_to_id)) if reply_to_id else None
         _pre_marks.append(("history", time.monotonic()))
@@ -4938,7 +4959,7 @@ class SlavikUserbot:
             ])).strip()[:240] or recall_query[:220]
 
             async def _match_media() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-                _m_deadline = time.monotonic() + 1.0
+                _m_deadline = time.monotonic() + 2.0
                 best: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = [([], [])]
 
                 async def _run_match() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -4948,7 +4969,7 @@ class SlavikUserbot:
                         if self.memory_engine is not None:
                             fav_st_ids = await asyncio.wait_for(
                                 list_favorite_sticker_doc_ids(self.memory_engine, chat_id),
-                                timeout=max(0.15, min(0.30, _m_deadline - time.monotonic() - 0.15)),
+                                timeout=max(0.15, min(0.35, _m_deadline - time.monotonic() - 0.15)),
                             )
                     except Exception:
                         fav_st_ids = set()
@@ -4970,9 +4991,9 @@ class SlavikUserbot:
 
                     found = await _find_media(False)
                     best[0] = found
-                    # Leave a 0.12s margin inside the outer 1.0s cap so lexical hits are NEVER discarded on vector timeout!
-                    _rem_v = _m_deadline - time.monotonic() - 0.12
-                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 8 and _rem_v > 0.10:
+                    # Leave a 0.15s margin inside the outer 2.0s cap so lexical hits are NEVER discarded on vector timeout!
+                    _rem_v = _m_deadline - time.monotonic() - 0.15
+                    if trigger_kind == "direct" and (len(found[0]) < 3 or len(found[1]) < 2) and len(st_q) >= 4 and _rem_v > 0.15:
                         try:
                             found = await asyncio.wait_for(_find_media(True), timeout=_rem_v)
                             best[0] = found
@@ -4981,11 +5002,28 @@ class SlavikUserbot:
                     return best[0]
 
                 try:
-                    return await asyncio.wait_for(_run_match(), timeout=1.0)
+                    return await asyncio.wait_for(_run_match(), timeout=2.0)
                 except Exception:
                     return best[0]
 
             _media_task = asyncio.create_task(_match_media())
+        # v37.18 (r27_5): Warm the semantic query embedding in parallel with gather (0ms added to recall_system1 SLA!)
+        _sem_focus_q_pre = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip()]))[:200]
+        _vec_warm_task: Optional[asyncio.Task] = None
+        if (
+            self.vec_mem is not None
+            and hasattr(self.vec_mem, "_get_query_vector")
+            and len(_sem_focus_q_pre) >= 8
+            and not str(trigger_reason or "").startswith("shadow_bench:")
+            and not getattr(self, "_historical_shadow", False)
+            and not getattr(self.memory_engine, "_disable_vec_semantic", False)
+        ):
+            async def _warm_sem_q() -> Any:
+                try:
+                    return await asyncio.wait_for(self.vec_mem._get_query_vector(_sem_focus_q_pre), timeout=0.65)
+                except Exception:
+                    return None
+            _vec_warm_task = asyncio.create_task(_warm_sem_q())
         gather_branch_ms: dict[str, int] = {}
         gather_branch_status: dict[str, str] = {}
 
@@ -5034,7 +5072,7 @@ class SlavikUserbot:
                 if _use_native_vis
                 else _empty_list(),
                 default=list,
-                timeout_sec=3.0,
+                timeout_sec=3.5,
             )
         )
         shared_groups: list[dict[str, Any]] = []
@@ -5171,20 +5209,20 @@ class SlavikUserbot:
             _domain_brief,
         ) = await asyncio.gather(
             _timed_gather_branch("lore_community", _search_community_lore(), default=list, timeout_sec=4.5),
-            _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list),
-            _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list),
-            _timed_gather_branch("meme_hits", self.db.search_media_vault(meme_q[:260], limit=8, chat_id=chat_id, exclude_generated=False) if meme_q else _empty_list(), default=list),
-            _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list),
-            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=20) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list),
-            _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list),
-            _timed_gather_branch("golden_replies", self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(), default=list),
+            _timed_gather_branch("lore_self", self.db.search_lore(lore_q, limit=2, chat_id=chat_id, kind="self", focus_text=trigger_text, cooldown_slugs=_cd_self_slugs), default=list, timeout_sec=1.8),
+            _timed_gather_branch("stickers", self.db.list_stickers(approved_only=True, chat_id=chat_id) if chat.get("allow_stickers", 1) else _empty_list(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("meme_hits", self.db.search_media_vault(meme_q[:260], limit=8, chat_id=chat_id, exclude_generated=False) if meme_q else _empty_list(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("v_recent", self.db.list_chat_media_only(chat_id, limit=18, exclude_generated=False), default=list, timeout_sec=1.8),
+            _timed_gather_branch("recent_art_gens", self.db.list_recent_art_generations(chat_id, limit=20) if hasattr(self.db, "list_recent_art_generations") else _empty_list(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("recent_reactions", self.db.list_recent_chat_reactions(chat_id, limit=12) if hasattr(self.db, "list_recent_chat_reactions") else _empty_list(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("golden_replies", self.db.get_top_liked_bot_replies(chat_id, limit=3) if hasattr(self.db, "get_top_liked_bot_replies") else _empty_list(), default=list, timeout_sec=1.8),
             relation,
-            _timed_gather_branch("self_entries", _load_self_entries(), default=list),
-            _timed_gather_branch("visual_focus", _load_visual_focus(), default=""),
-            _timed_gather_branch("pending_brief", _load_pending_brief(), default=""),
-            _timed_gather_branch("series_followups", _load_series_followups(), default=list),
-            _timed_gather_branch("recent_bot_turns", _load_recent_bot_turns(), default=list),
-            _timed_gather_branch("domain_brief", _load_domain_brief(), default=""),
+            _timed_gather_branch("self_entries", _load_self_entries(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("visual_focus", _load_visual_focus(), default="", timeout_sec=1.8),
+            _timed_gather_branch("pending_brief", _load_pending_brief(), default="", timeout_sec=1.8),
+            _timed_gather_branch("series_followups", _load_series_followups(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("recent_bot_turns", _load_recent_bot_turns(), default=list, timeout_sec=1.8),
+            _timed_gather_branch("domain_brief", _load_domain_brief(), default="", timeout_sec=1.8),
         )
         if lore_source != "ok" and gather_branch_status.get("lore_community") == "ok":
             gather_branch_status["lore_community"] = lore_source
@@ -5344,11 +5382,16 @@ class SlavikUserbot:
                 matched_stickers = []
             matched_stickers, matched_gifs = list(matched_stickers), list(matched_gifs)
             _pre_marks.append(("media_match", time.monotonic()))
-            from .sticker_gif_engine import get_recent_sent_docs, is_blind_sticker_desc, is_junk_sticker, is_nsfw_media_row
+            from .sticker_gif_engine import (
+                get_recent_sent_docs,
+                is_blind_sticker_desc,
+                is_junk_sticker,
+                is_nsfw_media_row,
+                pick_expressive_reaction_pool,
+            )
 
             _recent_sent_m = get_recent_sent_docs(chat_id)
             _allow_nsfw_m = bool(chat.get("allow_nsfw", 0))
-            # v37.5 (r25_8): Strictly preserve semantic matches only — NO random.shuffle/random.choice filler noise!
             matched_stickers = [
                 s for s in matched_stickers
                 if not is_junk_sticker(s)
@@ -5363,6 +5406,31 @@ class SlavikUserbot:
                 and len(str(g.get("description") or "").strip()) >= 12
                 and (_allow_nsfw_m or not is_nsfw_media_row(g))
             ][:3]
+            # v37.18 (S1): If short/vague replies ('Красава', 'Балдёж', user GIF) yield sparse semantic hits,
+            # supplement from RAM-cached vetted reaction stickers & GIFs so Terra always sees live IDs.
+            if (len(matched_stickers) < 3 and stickers) or (len(matched_gifs) < 2 and hasattr(self.db, "list_saved_gifs")):
+                _all_gifs_pool: list[dict[str, Any]] = []
+                if len(matched_gifs) < 2 and hasattr(self.db, "list_saved_gifs"):
+                    try:
+                        _all_gifs_pool = await self.db.list_saved_gifs(
+                            approved_only=True,
+                            chat_id=chat_id,
+                            include_public_groups=True,
+                            exclude_cooled=True,
+                        )
+                    except Exception:
+                        _all_gifs_pool = []
+                matched_stickers, matched_gifs = pick_expressive_reaction_pool(
+                    stickers,
+                    _all_gifs_pool,
+                    existing_stickers=matched_stickers,
+                    existing_gifs=matched_gifs,
+                    exclude_doc_ids=_recent_sent_m,
+                    allow_nsfw=_allow_nsfw_m,
+                    target_stickers=4,
+                    target_gifs=2,
+                    seed_key=f"{chat_id}:{msg_id}:{(trigger_text or '')[:40]}",
+                )
             # A fact, not a rule: which stickers/GIFs he has already sent here lately.
             _sent_media_facts: list[str] = []
             _bot_steps = 0
@@ -5402,6 +5470,7 @@ class SlavikUserbot:
                 focused_user_ids=focused_uids,
                 owner_id=int(self.settings.owner_id or 0),
                 extra_peer_chats=(shared_groups if is_dm else ()),
+                include_remote_vec=False,
             )
 
         _s1_bg_task = asyncio.create_task(_run_s1_recall())
@@ -5586,7 +5655,7 @@ class SlavikUserbot:
             _sc_extra_ctx = ""
             _skip_sc = False
         except BaseException:
-            for _t in (_s1_bg_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
+            for _t in (_s1_bg_task, _vec_warm_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
                 if _t is not None and not _t.done():
                     _t.cancel()
             raise
@@ -5975,6 +6044,26 @@ class SlavikUserbot:
                     _dedup_s1 = dedup_dynamic_blocks(dyn_ctx, s1_res.rendered_dynamic_block)
                     if _dedup_s1:
                         dyn_ctx = dyn_ctx + "\n\n" + _dedup_s1
+                # v37.18 (r27_5): Merge parallel-warmed remote semantic recall outside recall_system1 SLA
+                if _vec_warm_task is not None and hasattr(self.memory_engine, "supplement_vec_semantic_for_s1"):
+                    _s1_tr_w = s1_res.trace if isinstance(s1_res.trace, dict) else {}
+                    _vec_st_w = _s1_tr_w.get("vec_sem_stats") if isinstance(_s1_tr_w.get("vec_sem_stats"), dict) else {}
+                    if _vec_st_w.get("skipped_reason") == "deferred_async" and int(_s1_tr_w.get("strong_s1_hits") or 0) < 2:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(_vec_warm_task), timeout=0.35)
+                            _sem_blk, _sem_ids = await self.memory_engine.supplement_vec_semantic_for_s1(
+                                s1_res, semantic_query=_sem_focus_q, timeout_sec=0.25
+                            )
+                            if _sem_blk:
+                                dyn_ctx = dyn_ctx + "\n\n" + _sem_blk
+                                for _sid_m in _sem_ids:
+                                    _ref_m = f"M-{_sid_m}"
+                                    if _ref_m not in s1_res.shown_refs:
+                                        s1_res.shown_refs.append(_ref_m)
+                        except Exception:
+                            pass
+            if _vec_warm_task is not None and not _vec_warm_task.done():
+                _vec_warm_task.cancel()
             # v31: Practical Solution Cards (verified non-obvious workarounds + outdated warnings)
             _sol_block = ""
             try:
@@ -6041,10 +6130,22 @@ class SlavikUserbot:
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
         except BaseException:
-            for _t in (_sc_bg_task, _s1_bg_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
+            for _t in (_sc_bg_task, _s1_bg_task, _vec_warm_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
                 if _t is not None and not _t.done():
                     _t.cancel()
             raise
+
+        # Decision 2A (v37.18): Compact 3-line voice rhythm anchor in volatile_tail when consult_only is active (0 LLM calls, 100% KV-cache safe).
+        if (
+            _is_slavik_persona
+            and _sc_enabled
+            and _sc_mode == "consult_only"
+            and not _sc_generated
+            and not affect.stop
+            and not getattr(self, "_historical_shadow", False)
+        ):
+            from .style_coach import CONSULT_ONLY_VOICE_ANCHOR
+            style_coach_block = "\n\n".join(filter(None, (CONSULT_ONLY_VOICE_ANCHOR, style_coach_block)))
 
         # Manual pins remain effective even in coach-only mode with SKIP_COACH (never re-inject on stop/crisis).
         if _is_slavik_persona and chat.get("persona_facets") and not affect.stop:
@@ -7602,6 +7703,24 @@ class SlavikUserbot:
                 await self.db.refund_control_message(message_charge.charged_day, chat_id, sender_id, message_charge.msg_window_id)
             except Exception:
                 log.exception("Control message refund failed")
+        elif (
+            getattr(message_charge, "msg_window_id", 0)
+            and hasattr(self.db, "refund_silent_turn_message")
+            and not sent_receipts
+            and not tctx.sent_media_in_turn
+            and not tctx.sent_voice_in_turn
+            and not tctx.clicked_bot_button_in_turn
+            and not tctx.art_jobs_spawned_in_turn
+            and not getattr(tctx, "non_control_work_in_turn", False)
+            and (sent_inline_reaction or suppressed_reason == "silent_opt_out")
+            and (not tool_names or set(tool_names) <= {"react_to_message"})
+        ):
+            try:
+                await self.db.refund_silent_turn_message(
+                    message_charge.charged_day, chat_id, sender_id, message_charge.msg_window_id
+                )
+            except Exception:
+                log.exception("Silent/reaction-only message refund failed")
         flight.record("ledger",dict(read=tctx.ledger.read_refs,shown=tctx.ledger.prompt_shown_refs,
                written=tctx.ledger.written_refs,reactions=tctx.ledger.reactions_sent,
                effects=[dict(tool=o.tool,call_id=o.call_id,ok=o.ok,status=o.status,effects=o.side_effects) for o in tctx.ledger.outcomes]))
@@ -7726,6 +7845,7 @@ class SlavikUserbot:
             "media_funnel": {
                 "stickers_shown": len(matched_stickers),
                 "gifs_shown": len(matched_gifs),
+                "inline_images_count": len(inline_images),
                 "inline_media_parsed": len(inline_media_tags),
                 "inline_media_sent": sum(
                     1 for st_m in trace_steps
@@ -7893,6 +8013,40 @@ class SlavikUserbot:
         finally:
             self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
             self._last_turn_activity_ts = time.monotonic()
+
+        # v37.18 (#8668/#8669): If Terra explicitly inspected a follow-up media message from the same sender
+        # during this turn, mark it covered in _series_map so its queued follow-up turn does not double-reply.
+        if msg_id and sender_id and trace_steps:
+            _insp_follow_mids: list[int] = []
+            for _st_s in trace_steps:
+                if not isinstance(_st_s, dict) or _st_s.get("ok") is False:
+                    continue
+                if str(_st_s.get("tool") or "") not in ("chat_inspect_image", "inspect_video"):
+                    continue
+                _ao = _st_s.get("args_obj") or {}
+                _cands_m: list[int] = []
+                if isinstance(_ao, dict):
+                    if _ao.get("message_id"):
+                        _cands_m.append(int(_ao["message_id"]))
+                    for _xid in (_ao.get("message_ids") or ()):
+                        if int(_xid or 0) > 0:
+                            _cands_m.append(int(_xid))
+                for _cm in _cands_m:
+                    if _cm > int(msg_id) and _cm not in series_ids and _cm not in _insp_follow_mids:
+                        try:
+                            _frow = await self.db.get_message_by_id(chat_id, _cm)
+                            if (
+                                _frow
+                                and not _frow.get("is_bot")
+                                and int(_frow.get("sender_id") or 0) == int(sender_id)
+                                and int(_frow.get("thread_id") or 0) == int(thread_id or 0)
+                            ):
+                                _insp_follow_mids.append(_cm)
+                        except Exception:
+                            pass
+            if _insp_follow_mids:
+                series_ids.extend(_insp_follow_mids)
+                self._cover_series(chat_id, _insp_follow_mids, turn_id)
 
         if series_ids:
             _series_done = bool(

@@ -305,7 +305,89 @@ def _extract_pdf_preview(raw: bytes, max_chars: int = 6000) -> str:
         )
 
 
-def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", max_chars: int = 6000) -> str:
+def _slice_text_lines(
+    decoded: str,
+    *,
+    max_chars: int = 6000,
+    tail_lines: int = 0,
+    offset_line: int = 0,
+    grep: str = "",
+) -> tuple[str, str]:
+    """Pure factual line-slicing / grep over decoded text (1-indexed line numbers `L<n>:`)."""
+    lines = decoded.splitlines()
+    total_lines = len(lines)
+    grep_s = str(grep or "").strip()
+    t_lines = max(0, int(tail_lines or 0))
+    off_line = max(0, int(offset_line or 0))
+
+    if grep_s:
+        try:
+            rx = re.compile(grep_s, re.I)
+            matched = [(i + 1, ln) for i, ln in enumerate(lines) if rx.search(ln)]
+        except re.error:
+            low_g = grep_s.lower()
+            matched = [(i + 1, ln) for i, ln in enumerate(lines) if low_g in ln.lower()]
+        total_matched = len(matched)
+        if t_lines > 0:
+            matched = matched[-t_lines:]
+        elif off_line > 1:
+            matched = [(ln_no, ln) for ln_no, ln in matched if ln_no >= off_line]
+        out_parts: list[str] = []
+        used = 0
+        for ln_no, ln in matched:
+            entry = f"L{ln_no}: {ln}"
+            if used and used + len(entry) + 1 > max_chars:
+                break
+            out_parts.append(entry[: max(120, max_chars - used)])
+            used += len(out_parts[-1]) + 1
+        meta = f"grep={grep_s!r}, matched_lines={total_matched}, shown_lines={len(out_parts)}, total_lines={total_lines}"
+        return ("\n".join(out_parts) if out_parts else "[совпадений нет]"), meta
+
+    if t_lines > 0:
+        start_idx = max(0, total_lines - t_lines)
+        selected = [(start_idx + i + 1, lines[start_idx + i]) for i in range(total_lines - start_idx)]
+        out_rev: list[str] = []
+        used = 0
+        for ln_no, ln in reversed(selected):
+            entry = f"L{ln_no}: {ln}"
+            if used and used + len(entry) + 1 > max_chars:
+                break
+            out_rev.append(entry[: max(120, max_chars - used)])
+            used += len(out_rev[-1]) + 1
+        out_parts = list(reversed(out_rev))
+        first_ln = int(out_parts[0].split(":", 1)[0][1:]) if out_parts else 0
+        last_ln = int(out_parts[-1].split(":", 1)[0][1:]) if out_parts else 0
+        meta = f"tail_lines={t_lines}, shown_lines={len(out_parts)} (L{first_ln}..L{last_ln}), total_lines={total_lines}"
+        return "\n".join(out_parts), meta
+
+    if off_line > 0:
+        start_idx = max(0, min(total_lines, off_line - 1))
+        out_parts = []
+        used = 0
+        for idx in range(start_idx, total_lines):
+            entry = f"L{idx + 1}: {lines[idx]}"
+            if used and used + len(entry) + 1 > max_chars:
+                break
+            out_parts.append(entry[: max(120, max_chars - used)])
+            used += len(out_parts[-1]) + 1
+        first_ln = start_idx + 1 if out_parts else off_line
+        last_ln = first_ln + len(out_parts) - 1 if out_parts else first_ln
+        meta = f"offset_line={off_line}, shown_lines={len(out_parts)} (L{first_ln}..L{last_ln}), total_lines={total_lines}"
+        return "\n".join(out_parts), meta
+
+    return "", ""
+
+
+def parse_attachment_bytes(
+    raw: bytes,
+    filename: str = "",
+    mime_type: str = "",
+    max_chars: int = 6000,
+    *,
+    tail_lines: int = 0,
+    offset_line: int = 0,
+    grep: str = "",
+) -> str:
     """Pure synchronous parser for attachment bytes (run inside asyncio.to_thread)."""
     fn = (filename or "attachment").strip()
     ext = Path(fn).suffix.lower()
@@ -387,9 +469,14 @@ def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", 
     if ext in _TEXT_EXTS or (mime_type or "").startswith("text/") or "json" in (mime_type or "").lower():
         decoded, used_enc = _decode_text_bytes(raw, prefer_oem=(ext in (".bat", ".cmd")))
         total_lines = decoded.count("\n") + 1
+        script_note = " | script_type=windows_batch, executed=false" if ext in (".bat", ".cmd") else ""
+        if int(tail_lines or 0) > 0 or int(offset_line or 0) > 0 or str(grep or "").strip():
+            sliced_body, slice_meta = _slice_text_lines(
+                decoded, max_chars=max_chars, tail_lines=tail_lines, offset_line=offset_line, grep=grep
+            )
+            return f"{header} | текст ({used_enc}, {slice_meta}){script_note}\n{sliced_body}"
         body = decoded[:max_chars]
         trunc = f"\n...[обрезано, всего {len(decoded):,} симв. / {total_lines} строк]" if len(decoded) > max_chars else ""
-        script_note = " | script_type=windows_batch, executed=false" if ext in (".bat", ".cmd") else ""
         return f"{header} | текст ({used_enc}, {total_lines} строк){script_note}\n{body}{trunc}"
 
     # Fallback: check if mostly printable UTF-8 text
@@ -397,6 +484,11 @@ def parse_attachment_bytes(raw: bytes, filename: str = "", mime_type: str = "", 
     if b"\x00" not in sample:
         try:
             txt = raw.decode("utf-8")
+            if int(tail_lines or 0) > 0 or int(offset_line or 0) > 0 or str(grep or "").strip():
+                sliced_body, slice_meta = _slice_text_lines(
+                    txt, max_chars=max_chars, tail_lines=tail_lines, offset_line=offset_line, grep=grep
+                )
+                return f"{header} | UTF-8 текст ({slice_meta})\n{sliced_body}"
             return f"{header} | UTF-8 текст ({len(txt)} симв.)\n{txt[:max_chars]}"
         except Exception:
             pass
@@ -455,6 +547,9 @@ async def exec_inspect_attachment(
     *,
     message_id: int = 0,
     max_chars: int = 6000,
+    tail_lines: int = 0,
+    offset_line: int = 0,
+    grep: str = "",
 ) -> str:
     """Host-level safe attachment inspector for a chat message (zero Docker boot!)."""
     mid = int(message_id or 0)
@@ -511,7 +606,16 @@ async def exec_inspect_attachment(
         raw = bytes(raw)
     ctx.verified_msg_ids.add(mid)
     lim = max(500, min(14000, int(max_chars or 6000)))
-    parsed = await asyncio.to_thread(parse_attachment_bytes, raw, fname, mime, lim)
+    parsed = await asyncio.to_thread(
+        parse_attachment_bytes,
+        raw,
+        fname,
+        mime,
+        lim,
+        tail_lines=int(tail_lines or 0),
+        offset_line=int(offset_line or 0),
+        grep=str(grep or ""),
+    )
     is_pdf = Path(fname or "").suffix.lower() == ".pdf" or "pdf" in (mime or "").lower() or raw[:4] == b"%PDF"
     if is_pdf and ctx.llm is not None and hasattr(ctx.llm, "describe_file"):
         # Check if local PDF text extraction yielded little/no text (scanned PDF, slide/chart deck, or missing fitz/pypdf)

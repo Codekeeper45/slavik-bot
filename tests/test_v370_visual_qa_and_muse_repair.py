@@ -283,28 +283,30 @@ async def test_run_job_routes_qa_repair_to_muse_with_automatic_fallback(tmp_path
         finally:
             await db.close()
 
-    # 1) Happy path: Muse Image 2 handles in-place repair on inferred 3:2 AR
-    job_ok, calls_ok = await _run_case("muse_ok")
+    # 1) Happy path: explicit art_repair_model=muse/image handles in-place repair on inferred 3:2 AR
+    job_ok, calls_ok = await _run_case("muse_ok", repair_setting=MUSE_IMAGE_SPEC)
     assert [c["model"] for c in calls_ok] == ["custom/gpt-image-2", MUSE_IMAGE_SPEC]
     assert calls_ok[1]["edit_mode"] is True and calls_ok[1]["aspect_ratio"] == "3:2"
     assert "[muse/image]" in job_ok.qa_verdict
 
     # 2) Muse error -> automatic fallback to custom/gpt-image-2
-    job_err, calls_err = await _run_case("muse_err")
+    job_err, calls_err = await _run_case("muse_err", repair_setting=MUSE_IMAGE_SPEC)
     assert [c["model"] for c in calls_err] == ["custom/gpt-image-2", MUSE_IMAGE_SPEC, "custom/gpt-image-2"]
     assert "[muse/image]" not in job_err.qa_verdict
 
     # 3) Muse NOOP_EDIT -> programmatic detector triggers automatic fallback to custom/gpt-image-2
-    job_noop, calls_noop = await _run_case("muse_noop")
+    job_noop, calls_noop = await _run_case("muse_noop", repair_setting=MUSE_IMAGE_SPEC)
     assert [c["model"] for c in calls_noop] == ["custom/gpt-image-2", MUSE_IMAGE_SPEC, "custom/gpt-image-2"]
     assert "[muse/image]" not in job_noop.qa_verdict
 
     # 4) Muse edited image still fails QA #2 -> escalates once to custom/gpt-image-2 against clean original!
-    job_esc, calls_esc = await _run_case("muse_qa2_fail")
+    job_esc, calls_esc = await _run_case("muse_qa2_fail", repair_setting=MUSE_IMAGE_SPEC)
     assert [c["model"] for c in calls_esc] == ["custom/gpt-image-2", MUSE_IMAGE_SPEC, "custom/gpt-image-2"]
     assert job_esc.qa_status == "passed"
     assert "[muse/image]" not in job_esc.qa_verdict
 
-    # 5) Explicit setting art_repair_model="same" skips Muse completely
+    # 5) Default (empty art_repair_model) and explicit "same" both use main image model (v37.18 art_1)
+    _, calls_def = await _run_case("default_same", repair_setting="")
+    assert [c["model"] for c in calls_def] == ["custom/gpt-image-2", "custom/gpt-image-2"]
     _, calls_same = await _run_case("same", repair_setting="same")
     assert [c["model"] for c in calls_same] == ["custom/gpt-image-2", "custom/gpt-image-2"]

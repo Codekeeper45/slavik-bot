@@ -1159,20 +1159,55 @@ class ArtPipeline:
                 continue
         return None
 
+    def _art_deleted_archive_dir(self) -> Path:
+        return self.vault_dir.parent / "art_originals_deleted"
+
+    def _trim_deleted_originals_archive(self, ddir: Path, *, max_files: int = 25, max_bytes: int = 50 * 1024 * 1024) -> None:
+        if not ddir.is_dir():
+            return
+        files: list[tuple[float, int, Path]] = []
+        total = 0
+        for p in ddir.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+                files.append((st.st_mtime, st.st_size, p))
+                total += st.st_size
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0])
+        while files and (len(files) > max_files or total > max_bytes):
+            _, sz, oldest = files.pop(0)
+            try:
+                oldest.unlink(missing_ok=True)
+                total -= sz
+            except OSError:
+                pass
+
     def purge_art_originals(self, chat_id: int, msg_ids: list[int]) -> int:
         cdir = self._art_orig_cache_dir()
         if not cdir.is_dir():
             return 0
+        ddir = self._art_deleted_archive_dir()
         removed = 0
         for mid in msg_ids or ():
             if int(mid or 0) <= 0:
                 continue
             for p in cdir.glob(f"{int(chat_id)}_{int(mid)}.*"):
                 try:
-                    p.unlink(missing_ok=True)
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    dst = ddir / f"{int(time.time())}_{p.name}"
+                    p.replace(dst)
                     removed += 1
                 except OSError:
-                    pass
+                    try:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+        if removed:
+            self._trim_deleted_originals_archive(ddir)
         return removed
 
     async def _archive_generated_to_chat_gallery(
@@ -2237,6 +2272,7 @@ class ArtPipeline:
             "При переносе или покое руки выбирай простейшую естественную позу (расслабленные мягко согнутые пальцы у края стола, рукава, на коленях или естественно убранную кисть) и НЕ вставляй `all 5 individual fingers` в `Change:`/`checklist:`, если заказ прямо не просит открытую растопыренную ладонь. "
             "При замене персонажа или цвета глаз в мелком кадре комикса явно задай насыщенный высококонтрастный цвет (напр. `vivid bright crimson-red irises clearly visible at small panel scale`) и прямо перекрась/убери лишние метки лица старого героя (напр. полоски-усики на щеках), не принадлежащие новому рефу. "
             "Объект правки называй по его собственным приметам и месту, а приметы соседей перечисли в `Preserve`, чтобы правка не ушла на них. "
+            "Если правка просит дорисовать обрезанную в крупном плане нижнюю часть тела/ноги/обувь или расширить сцену — явно задай `zoom out / wider framing` (pull camera back to show full natural adult/teen body proportions) и НЕ пиши `keep exact tight framing` (иначе герой сожмётся в чиби-карлика!). "
             "НИКОГДА не пиши слабые оговорки вроде 'if present' / 'if any' и парализующее 'Change nothing else' — они заставляют генератор "
             "вернуть исходник без изменений.\n"
             if edit_mode
@@ -2312,7 +2348,8 @@ class ArtPipeline:
             "Ярлыки без фактуры ('clean cartoon forms', 'expressive modern anime') запрещены, если стиль не задан рефом; нейрослоп ('masterpiece, 8k, vibrant') и API-параметры текстом — всегда. "
             "Физика материалов: броня жёсткая, ткань со складками на сгибе, волосы/плащ поверх или за плечом.\n"
             "- ТЕЛО, РУКИ И ОККЛЮЗИИ:\n"
-            "  1) Коротко для всех: опора и разворот плеч, по нему проверь 3D-ориентацию ближней/дальней руки. Расписаны ОБЕ руки каждого героя (простое дело или чем скрыта), у видимой названа форма кисти (кулак, держит, упёрлась, расслаблена); мультяшкам и второму плану хватит одной фразы. "
+            "  1) Коротко для всех: опора и разворот плеч, по нему проверь 3D-ориентацию ближней/дальней руки (при развороте в профиль/3/4 явно связывай `near arm / far arm in frame` с анатомической левой/правой рукой, чтобы не перепутать стороны). Расписаны ОБЕ руки каждого героя (простое дело или чем скрыта), у видимой названа форма кисти (кулак, держит, упёрлась, расслаблена); мультяшкам и второму плану хватит одной фразы. "
+            "Если в сцене парные/связанные предметы (напр. трубочка — строго внутри стакана с напитком, не в тарелке с едой; луч проектора идёт прямо в работающий экран), опиши их физическую связь явно. Локальные термины чата (напр. «колобки» и др.) раскрывай строго по переданному лору чата, не подменяя бытовым смыслом. "
             "Если на рефе/по канону нет рук и ног (колобки, шары) — НЕ дорисовывай конечности (предметы рядом, как на рефе), КРОМЕ случая, когда заказ прямо просит превратить их в людей/аниме-героев в стойках и костюмах. Необычное число пальцев/конечностей из заказа соблюдай. "
             "Герой никого не касается: двигай смело, под характер и шутку: размах, бег, прыжок. У частично видного конечности входят с той же стороны, где его тело. Зеркало за героем кажет спину, если он лицом к камере.\n"
             "  2) Подробно ТОЛЬКО для рук, которые держат предмет, обнимают или касаются, перекрыты или видны крупно: сторона и место в кадре ('her far left hand'), ладонь или тыльная сторона, положение большого пальца, контактная тень. "
@@ -2593,9 +2630,9 @@ class ArtPipeline:
             "может ли реальная кость дойти туда под этим углом и длиной БЕЗ прохода сквозь чужой торс, выворота сустава и «резинового» растяжения? "
             "Стопа/голень/бедро/рука, вынырнувшая с противоположной стороны чужого тела/плеча или из-под чужого плаща, пустая видимая штанина без стопы/обуви там где она открыто висит в воздухе, а также «резиновая» нога/рука, явно растянутая ~1.5× длиннее парной конечности/торса = СТРОГО defect + severity=\"critical\"! "
             "ЕСТЕСТВЕННАЯ ОККЛЮЗИЯ — НОРМА (НИКОГДА не дефект!): кисти, руки, ступни или ноги, естественно скрытые за мебелью, ступенями, штаниной/одеждой, предметами переднего плана, другими персонажами или краем кадра, считаются `consistent` — НЕ требуй рисовать скрытые ступни! Также НЕ бракуй естественно подвёрнутый большой палец или частично скрытые пальцы при боковом хвате края/предмета, если силуэт кисти естественный); "
-            "(в) точку выхода, соответствие экипировке и хиральность (каждая рука выходит из СВОЕГО плеча, а не из-за спины/противоположной лопатки; большой палец видимой кисти соответствует левой/правой руке и стороне ладони — нет двух правых/левых рук; фантомная голая кисть вместо перчатки = СТРОГО defect + severity=\"critical\"); "
+            "(в) точку выхода, кинематику 4 рук в парных объятиях и хиральность (проследи КАЖДУЮ руку по цепочке своё плечо -> локоть -> запястье -> кисть: две руки одного героя на одном плече партнёра или рука, выныривающая из-за дальнего края чужой спины без пути от своего плеча = `critical`; большой палец видимой кисти соответствует левой/правой руке и стороне ладони/тыла — правая ладонь на левой руке или две одинаковые кисти = СТРОГО defect + severity=\"critical\"; фантомная голая кисть вместо перчатки = СТРОГО `critical`); "
             "(г) лица и глаза (пустые/выбеленные глаза без зрачков там где стиль предполагает зрачки, сильное непроизвольное косоглазие, «поплывшее» лицо, двойной рот, лишние зубы, очки/брови висящие мимо лица, сломанные уши/рога = СТРОГО defect + severity=\"critical\"); "
-            "(д) физика предметов и мусор рендера (предметы или оружие, проходящие сквозь пальцы/ладонь или висящие в воздухе рядом с рукой; парящие герои без опоры; случайные артефактные пятна, обрывки линий, чужие логотипы/водяные знаки или фантомные лишние детали = СТРОГО defect + severity=\"critical\"). "
+            "(д) масштаб, физическую посадку, регулярные сетки и логику в фокусе (1 — масштаб голова:торс:ноги соответствует возрасту и рефу: сжатие подростка/взрослого в чиби-карлика ~2.5–3 головы, персонаж переднего плана на ≥30% меньше заднего или два одинаковых предмета рядом вроде геймпадов с разницей масштаба ~2× = `critical`; 2 — посадка на мебель: таз и бёдра сидящего лежат НА плоскости сиденья, а не «растут по грудь» из плоской подушки дивана = `critical`; 3 — регулярные сетки: на шахматной доске буквально сосчитай ряды × столбцы и проверь разный цвет крайних углов одной стороны — `!= 8×8` = `critical`; 4 — физический/оптический абсурд в центре действия: трубочка для питья в тарелке с едой, луч проектора мимо работающего экрана, предметы сквозь пальцы, парящие герои, артефактные пятна/логотипы = СТРОГО ok=false, severity=\"critical\", а не мелкое замечание!). "
             "Пометку `uncertain` в `anatomy_observations` используй ТОЛЬКО для реально мелких/скрытых пальцев — любая телепортация/разрыв ноги или руки, «резиновая» вытянутая конечность, 6+ или недосчёт 2–4 пальцев на видной кисти человека, фантомная голая кисть вместо перчатки, 3-лапый кот/зверь, зеркальная кисть, третья рука, "
             "лишнее колено-петля, рука из спины, поломанное лицо/глаза, пустая штанина без ноги, прохождение предмета сквозь кисть, слипшиеся персонажи, битый текст = СТРОГО `defect` и `severity=\"critical\"`!\n"
             "2) полнота: если в запросе перечислены эпизоды, кадры, герои или реплики, пройди по КАЖДОМУ и найди его на картинке; "
@@ -2979,22 +3016,61 @@ class ArtPipeline:
 
     async def _repair_model_for(self, *, use_in_place: bool, as_sticker: bool, fallback_model: str) -> str:
         """Resolve which image model performs post-QA surgical in-place repair.
-        Defaults to Muse Image 2 (`muse/image`) via muse2api when configured (cheap + fast surgical edits),
-        with automatic fallback to `fallback_model` (main image generator) on stickers, full redraws, or errors."""
+        v37.18 (art_1): Defaults to `fallback_model` (e.g. gpt-image-2.6, proven surgical 9.45% pixel edit)
+        instead of fragile muse/image; uses an explicit `art_repair_model` override only when configured & healthy."""
         if as_sticker or not use_in_place:
             return fallback_model
         cfg = str(await self.db.get_setting("art_repair_model", "") or "").strip()
         low = cfg.lower()
-        if low in ("same", "default", "off", "none", "auto_same"):
+        if not cfg or low in ("same", "default", "off", "none", "auto_same"):
             return fallback_model
-        has_muse_key = bool(str(getattr(self.settings, "muse_image_api_key", "") or "").strip())
-        if cfg:
-            if low.startswith("muse/") and not has_muse_key:
+        if low.startswith("muse/"):
+            has_muse_key = bool(str(getattr(self.settings, "muse_image_api_key", "") or "").strip())
+            if not has_muse_key:
                 return fallback_model
-            return cfg
-        if has_muse_key:
-            return MUSE_IMAGE_SPEC
-        return fallback_model
+            if self.llm is not None:
+                h = getattr(self.llm, "health", None)
+                if h is not None and h.remaining(cfg) > 0:
+                    return fallback_model
+        if self.llm is not None and hasattr(self.llm, "_cooldown_remaining") and self.llm._cooldown_remaining(cfg) > 0:
+            return fallback_model
+        return cfg
+
+    @staticmethod
+    def _filter_used_ref_entries(
+        ref_entries: list[dict[str, Any]],
+        *,
+        scene_prompt: str = "",
+        ref_notes: str = "",
+    ) -> list[dict[str, Any]]:
+        """Drop ref slots explicitly marked unused/ignored by the Art Director or ref_notes from public `📎 Референсы:`."""
+        if not ref_entries:
+            return []
+        ignored_slots: set[int] = set()
+        for src_text in (scene_prompt or "", ref_notes or ""):
+            for line in src_text.splitlines():
+                ln = line.strip()
+                if not ln:
+                    continue
+                low = ln.lower()
+                # Match "Image 3: IGNORE all / not used / unused / do not use" when there is NO "TAKE:" on that line
+                m_slot = re.search(r"(?:image|реф(?:еренс)?)\s*#?(\d+)", low)
+                if not m_slot:
+                    continue
+                slot_num = int(m_slot.group(1))
+                has_take = bool(re.search(r"\btake\s*:", low))
+                explicit_unused = bool(
+                    re.search(
+                        r"\b(?:unused|not\s+used|do\s+not\s+use|ignore\s+(?:completely|all|entirely|this\s+ref)|skip\s+this\s+ref)\b"
+                        r"|не\s+использовать|игнорировать\s+полностью|не\s+брать|лишний\s+реф",
+                        low,
+                    )
+                )
+                if explicit_unused and not has_take:
+                    ignored_slots.add(slot_num)
+        if not ignored_slots:
+            return list(ref_entries)
+        return [e for e in ref_entries if int(e.get("slot") or 0) not in ignored_slots]
 
     def spawn_background_art(
         self,
@@ -3450,7 +3526,7 @@ class ArtPipeline:
                 ref_labels.append(f"Reference image #{slot_n} is the Telegram avatar/character of {nm} — preserve their recognizable appearance/face/character style from this avatar!")
                 gen_ref_labels.append(f"Image #{slot_n}: character appearance reference for {nm}")
                 ref_sources.append(f"аватар {nm}")
-                ref_entries.append({"kind": "avatar", "name": nm, "username": un_s})
+                ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "slot": slot_n})
             if av_sheet_k:
                 sheet_items = [pending_avs[int(sk)] for sk in av_sheet_k]
                 sheet_img = await asyncio.to_thread(
@@ -3468,7 +3544,7 @@ class ArtPipeline:
                 gen_ref_labels.append(f"Image #{slot_n}: captioned avatar cast sheet ({cast_list_s}); draw each character separately without grid/captions")
                 ref_sources.append(f"аватары одной сеткой: {', '.join(nm for nm, _, _, _ in sheet_items)}")
                 for nm, un_s, _lbl, _av in sheet_items:
-                    ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "cast_sheet": True})
+                    ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "cast_sheet": True, "slot": slot_n})
             for sk in av_dropped_k:
                 nm = pending_avs[int(sk)][0]
                 ref_sources.append(f"НЕ влез: аватар {nm}")
@@ -3983,8 +4059,11 @@ class ArtPipeline:
                 bio.name = f"slavik_art_{job.job_id}.{ext}"
                 from .tool_domains.batch_helpers import format_art_refs_caption
                 art_allow_links = bool(chat.get("allow_tg_links", 1))
+                caption_ref_entries = self._filter_used_ref_entries(
+                    ref_entries, scene_prompt=scene_prompt, ref_notes=ref_notes_clean
+                )
                 art_caption = format_art_refs_caption(
-                    ref_entries,
+                    caption_ref_entries,
                     chat_id=job.chat_id,
                     chat_username=str(chat.get("username") or ""),
                     allow_tg_links=art_allow_links,
@@ -4017,7 +4096,7 @@ class ArtPipeline:
                 _qa_part = f" [самопроверка: {job.qa_verdict[:180]}]" if job.qa_verdict else ""
                 mdesc_saved = (
                     f"Сгенерированный арт{_album_part} [рефы: {refs_str}]{_qa_part}{_notes_part}: "
-                    f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:750]}»"
+                    f"запрос=«{job.raw_request[:650]}» | итоговый промпт=«{scene_prompt[:1200]}»"
                 )
             if not sent_id:
                 raise RuntimeError("Telegram не вернул ID отправленного арта")
@@ -4106,7 +4185,7 @@ class ArtPipeline:
                             "step": 1,
                             "tool": "art_delivered",
                             "args": f"msg=#{sent_id} refs=[{refs_str[:220]}]",
-                            "out": f"самопроверка: {job.qa_verdict or 'off'} | запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:550]}",
+                            "out": f"самопроверка: {job.qa_verdict or 'off'} | запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:1600]}",
                             "ms": int((time.monotonic() - t0) * 1000),
                             "ok": True,
                             "out_len": len(scene_prompt),

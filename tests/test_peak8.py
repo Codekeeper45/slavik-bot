@@ -21,10 +21,10 @@ def digest(text):
 
 
 def test_peak8_archive_and_persona_scope():
-    # Built-in strings from 18b6b0c, byte-for-byte pinned to Dec 8 peak voice.
+    # Built-in strings pinned to Dec 8 peak voice + v37.18 dialogue upgrades (Decision 1A).
     assert (
         digest(p.SLAVIK_DEEP_PROMPT)
-        == "22397f0d4ab793a92e6a9431294215027a3dbe1fca73f558ecd23e54274dcb4f"
+        == "a8c3b0042c062a950927942effe1d383047c17a384e0500048e8be9b4f359198"
     )
     assert (
         digest(p.SLAVIK_SELF_CORE)

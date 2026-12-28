@@ -110,7 +110,11 @@ async def compute_benchmark_payload(
         turns = [
             t for t in all_traces
             if str(t.get("trigger_kind") or "") != "art_bg"
-            and not (str(t.get("model") or "").startswith("gpt-image") and int(t.get("prompt_tokens") or 0) == 0)
+            and not str(t.get("turn_id") or "").startswith("art-")
+            and not (
+                str(t.get("model") or "").startswith(("gpt-image", "custom/gpt-image", "art_", "muse/"))
+                and int(t.get("prompt_tokens") or 0) == 0
+            )
         ]
 
         cur_d = await db.conn.execute(

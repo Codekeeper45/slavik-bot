@@ -286,13 +286,16 @@ async def ensure_dm_chat_provisioned(
         fields["allow_spontaneous"] = 0
         fields["allow_proactive"] = 0
         fields["allow_nsfw"] = 0
-        # Upgrade legacy SQLite schema default (10/2) on newly provisioned DMs to DM base (24/6/1)
-        if was_new or (
-            int((existing or {}).get("user_daily_msg_limit") or 10) == 10
-            and int((existing or {}).get("user_daily_art_limit") or 2) == 2
-        ):
+    # Upgrade legacy/stale DM rows (< current base DM limits) unless manually opted out
+    if not int((existing or {}).get("dm_opt_out") or 0):
+        cur_msg = int((existing or {}).get("user_daily_msg_limit") or 0)
+        cur_art = int((existing or {}).get("user_daily_art_limit") or 0)
+        cur_mus = int((existing or {}).get("user_daily_music_limit") or 0)
+        if was_new or cur_msg < base_msg:
             fields["user_daily_msg_limit"] = base_msg
+        if was_new or cur_art < base_art:
             fields["user_daily_art_limit"] = base_art
+        if was_new or cur_mus < base_music:
             fields["user_daily_music_limit"] = base_music
     if initiated_by_bot:
         fields["dm_initiated_by_bot"] = 1
@@ -307,18 +310,20 @@ async def ensure_dm_chat_provisioned(
 
 SHARED_GROUP_MESSAGES_SCHEMA = schema(
     "shared_group_messages",
-    "Читать или искать сообщения в ОБЩЕЙ активной группе с этим собеседником (только из списка его общих групп в контексте; "
-    "доступ проверяется по текущему членству обоих). action='recent' — последние сообщения, 'search' — поиск по тексту/автору, "
-    "'context' — сообщения вокруг around_msg_id.",
+    "Читать или искать сообщения в ОБЩИХ активных группах с этим собеседником (только из списка его общих групп в контексте; "
+    "доступ проверяется по текущему членству обоих). Можно передать один chat_id или батч chat_ids (до 8 групп) и queries (до 5 фраз) за 1 вызов. "
+    "action='recent' — последние, 'search' — поиск по тексту/автору, 'context' — вокруг around_msg_id.",
     {
-        "chat_id": {"type": "integer", "description": "ID общей группы (отрицательное число из списка общих групп)"},
+        "chat_id": {"type": "integer", "description": "ID общей группы (< 0)"},
+        "chat_ids": {"type": "array", "items": {"type": "integer"}, "description": "До 8 ID общих групп за 1 вызов"},
         "action": {"type": "string", "enum": ["recent", "search", "context"], "description": "Режим чтения"},
         "query": {"type": "string", "description": "Поисковая фраза (для action='search')"},
+        "queries": {"type": "array", "items": {"type": "string"}, "description": "До 5 поисковых фраз за 1 вызов (для action='search')"},
         "sender": {"type": "string", "description": "Фильтр имени/@username автора (опционально для action='search')"},
         "around_msg_id": {"type": "integer", "minimum": 1, "description": "ID сообщения в группе (для action='context')"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 40, "description": "Сколько сообщений вернуть (до 40)"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 40, "description": "Сколько сообщений вернуть на группу (до 40)"},
     },
-    required=("chat_id",),
+    required=(),
 )
 
 SEND_DM_SCHEMA = schema(
@@ -366,22 +371,39 @@ def _format_group_msg_lines(rows: Sequence[dict[str, Any]]) -> str:
 
 
 async def execute_shared_group_messages(c: Any, args: dict[str, Any]) -> str:
-    """Privacy-hardened reader for verified shared group messages inside a DM turn."""
+    """Privacy-hardened reader (single or batched up to 8 groups × 5 queries) for verified shared groups inside a DM turn."""
     if not getattr(c, "is_dm", False):
         set_call_ok(False)
         return json.dumps({"ok": False, "error": "dm_only", "detail": "Инструмент доступен только в личных сообщениях."}, ensure_ascii=False)
-    try:
-        target_cid = int(args.get("chat_id") or 0)
-    except (TypeError, ValueError):
-        target_cid = 0
-    if target_cid >= 0:
+
+    raw_cids: list[int] = []
+    if isinstance(args.get("chat_ids"), list):
+        for x in args["chat_ids"][:8]:
+            try:
+                v = int(x)
+                if v not in raw_cids:
+                    raw_cids.append(v)
+            except (TypeError, ValueError):
+                continue
+    if args.get("chat_id") is not None:
+        try:
+            v = int(args["chat_id"])
+            if v not in raw_cids:
+                raw_cids.insert(0, v)
+        except (TypeError, ValueError):
+            pass
+    is_batch_cids = isinstance(args.get("chat_ids"), list) and len(raw_cids) > 0 and args.get("chat_id") is None
+    if not raw_cids:
+        set_call_ok(False)
+        return json.dumps({"ok": False, "error": "missing_chat_id", "detail": "Укажи chat_id или chat_ids общей группы."}, ensure_ascii=False)
+    if any(cid >= 0 for cid in raw_cids):
         set_call_ok(False)
         return json.dumps(
             {"ok": False, "error": "access_denied", "detail": "Доступ к личным сообщениям других людей запрещён."},
             ensure_ascii=False,
         )
 
-    # Code-level permission gate: NEVER trust model-supplied chat_id without checking verified membership!
+    # Code-level permission gate: NEVER trust model-supplied chat_id(s) without checking verified membership!
     if bool(getattr(c, "is_owner", False)):
         all_chats = await c.db.list_chats()
         allowed_map = {
@@ -401,87 +423,141 @@ async def execute_shared_group_messages(c: Any, args: dict[str, Any]) -> str:
             )
         allowed_map = {int(g["chat_id"]): str(g.get("title") or g["chat_id"]) for g in pre if int(g.get("chat_id") or 0) < 0}
 
-    if target_cid not in allowed_map:
+    denied_cids = [cid for cid in raw_cids if cid not in allowed_map]
+    valid_cids = [cid for cid in raw_cids if cid in allowed_map][:8]
+    if not valid_cids:
         set_call_ok(False)
         return json.dumps(
             {
                 "ok": False,
                 "error": "access_denied",
                 "detail": "Нет доступа к этому чату: разрешены только общие активные группы, где вы оба сейчас состоите и общались.",
+                "denied_chat_ids": denied_cids,
                 "allowed_groups": [{"chat_id": k, "title": v} for k, v in allowed_map.items()],
             },
             ensure_ascii=False,
         )
 
-    group_title = allowed_map[target_cid]
     action = str(args.get("action") or "recent").strip().lower()
     limit = max(1, min(40, int(args.get("limit") or 20)))
-    rows: list[dict[str, Any]] = []
+    sender_f = str(args.get("sender") or "").strip()
+    queries_list: list[str] = []
+    if isinstance(args.get("queries"), list):
+        for qx in args["queries"][:5]:
+            qs = str(qx or "").strip()
+            if qs and qs not in queries_list:
+                queries_list.append(qs)
+    q_single = str(args.get("query") or "").strip()
+    if q_single and q_single not in queries_list:
+        queries_list.insert(0, q_single)
+    queries_list = queries_list[:5]
 
-    if action == "search":
-        q = str(args.get("query") or "").strip()
-        sender_f = str(args.get("sender") or "").strip()
-        if not q and not sender_f:
-            rows = await c.db.get_recent_messages(target_cid, limit=limit)
+    async def _fetch_one_group(target_cid: int) -> tuple[int, str, list[dict[str, Any]], Optional[str]]:
+        group_title = allowed_map[target_cid]
+        rows: list[dict[str, Any]] = []
+        if action == "search":
+            if not queries_list and not sender_f:
+                rows = await c.db.get_recent_messages(target_cid, limit=limit)
+            elif len(queries_list) <= 1:
+                q0 = queries_list[0] if queries_list else ""
+                rows = await c.db.search_messages(target_cid, q0, sender_filter=sender_f, limit=limit)
+                rows.reverse()
+            else:
+                per_q = max(5, min(limit, (limit + len(queries_list) - 1) // len(queries_list) + 4))
+                parts = await asyncio.gather(
+                    *(c.db.search_messages(target_cid, qx, sender_filter=sender_f, limit=per_q) for qx in queries_list),
+                    return_exceptions=True,
+                )
+                by_mid: dict[int, dict[str, Any]] = {}
+                for part in parts:
+                    if isinstance(part, list):
+                        for r in part:
+                            mid = int(r.get("msg_id") or 0)
+                            if mid > 0 and mid not in by_mid:
+                                by_mid[mid] = r
+                rows = sorted(by_mid.values(), key=lambda x: int(x.get("msg_id") or 0))[-limit:]
+        elif action == "context":
+            around = int(args.get("around_msg_id") or 0)
+            if around <= 0:
+                return target_cid, group_title, [], "missing_around_msg_id"
+            half = max(3, min(20, limit // 2))
+            cur = await c.db.ro_conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE chat_id = ? AND msg_id BETWEEN ? AND ?
+                ORDER BY msg_id ASC LIMIT ?
+                """,
+                (target_cid, max(1, around - half), around + half, limit),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
         else:
-            rows = await c.db.search_messages(target_cid, q, sender_filter=sender_f, limit=limit)
-            rows.reverse()
-    elif action == "context":
-        around = int(args.get("around_msg_id") or 0)
-        if around <= 0:
+            rows = await c.db.get_recent_messages(target_cid, limit=limit)
+
+        # Respect erasure fences for messages in that group if present
+        try:
+            cur_t = await c.db.ro_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_erasure_fences'"
+            )
+            if await cur_t.fetchone():
+                cur_f = await c.db.ro_conn.execute(
+                    "SELECT user_id, MAX(cutoff_ts) AS c FROM memory_erasure_fences WHERE chat_id IN (0, ?) GROUP BY user_id",
+                    (target_cid,),
+                )
+                fences = {int(r["user_id"]): float(r["c"] or 0.0) for r in await cur_f.fetchall()}
+                if fences:
+                    rows = [
+                        r for r in rows
+                        if not (
+                            int(r.get("sender_id") or 0) in fences
+                            and float(r.get("ts") or 0.0) <= fences[int(r.get("sender_id") or 0)]
+                        )
+                    ]
+        except Exception:
+            pass
+        return target_cid, group_title, rows, None
+
+    # Single-group fast path (preserves exact legacy response format for single chat_id calls)
+    if len(valid_cids) == 1 and not denied_cids and not is_batch_cids:
+        target_cid, group_title, rows, err_code = await _fetch_one_group(valid_cids[0])
+        if err_code == "missing_around_msg_id":
             set_call_ok(False)
             return json.dumps({"ok": False, "error": "missing_around_msg_id", "detail": "Для action='context' нужен around_msg_id."}, ensure_ascii=False)
-        half = max(3, min(20, limit // 2))
-        cur = await c.db.ro_conn.execute(
-            """
-            SELECT * FROM messages
-            WHERE chat_id = ? AND msg_id BETWEEN ? AND ?
-            ORDER BY msg_id ASC LIMIT ?
-            """,
-            (target_cid, max(1, around - half), around + half, limit),
-        )
-        rows = [dict(r) for r in await cur.fetchall()]
-    else:
-        rows = await c.db.get_recent_messages(target_cid, limit=limit)
-
-    # Respect erasure fences for messages in that group if present
-    try:
-        cur_t = await c.db.ro_conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_erasure_fences'"
-        )
-        if await cur_t.fetchone():
-            cur_f = await c.db.ro_conn.execute(
-                "SELECT user_id, MAX(cutoff_ts) AS c FROM memory_erasure_fences WHERE chat_id IN (0, ?) GROUP BY user_id",
-                (target_cid,),
+        if not rows:
+            return json.dumps(
+                {
+                    "ok": True,
+                    "chat_id": target_cid,
+                    "group_title": group_title,
+                    "action": action,
+                    "count": 0,
+                    "messages": "",
+                },
+                ensure_ascii=False,
             )
-            fences = {int(r["user_id"]): float(r["c"] or 0.0) for r in await cur_f.fetchall()}
-            if fences:
-                rows = [
-                    r for r in rows
-                    if not (
-                        int(r.get("sender_id") or 0) in fences
-                        and float(r.get("ts") or 0.0) <= fences[int(r.get("sender_id") or 0)]
-                    )
-                ]
-    except Exception:
-        pass
-
-    if not rows:
-        return json.dumps(
-            {
-                "ok": True,
-                "chat_id": target_cid,
-                "group_title": group_title,
-                "action": action,
-                "count": 0,
-                "messages": "",
-            },
-            ensure_ascii=False,
+        formatted = _format_group_msg_lines(rows)
+        return wrap_untrusted(
+            f"сообщения общей группы «{group_title}» (chat_id={target_cid}, {len(rows)} шт.)",
+            formatted,
         )
-    formatted = _format_group_msg_lines(rows)
+
+    # Batched multi-group path (parallel across up to 8 verified shared groups)
+    fetched = await asyncio.gather(*(_fetch_one_group(cid) for cid in valid_cids))
+    sections: list[str] = []
+    total_rows = 0
+    for target_cid, group_title, rows, err_code in fetched:
+        if err_code:
+            sections.append(f"=== {group_title} (chat_id={target_cid}) — ошибка: {err_code} ===")
+            continue
+        total_rows += len(rows)
+        if not rows:
+            sections.append(f"=== {group_title} (chat_id={target_cid}) — 0 совпадений ===")
+        else:
+            sections.append(f"=== {group_title} (chat_id={target_cid}, {len(rows)} шт.) ===\n{_format_group_msg_lines(rows)}")
+    if denied_cids:
+        sections.append(f"[Отказано в доступе к chat_ids={denied_cids}: не входят в общие активные группы]")
     return wrap_untrusted(
-        f"сообщения общей группы «{group_title}» (chat_id={target_cid}, {len(rows)} шт.)",
-        formatted,
+        f"батч-чтение общих групп ({len(valid_cids)} групп, всего {total_rows} сообщений)",
+        "\n\n".join(sections),
     )
 
 

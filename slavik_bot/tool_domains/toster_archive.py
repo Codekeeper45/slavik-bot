@@ -1520,7 +1520,13 @@ async def _judge(llm: Any, task: str, items: list[dict[str, Any]], video_games: 
                 out[x["id"]] = (pd, max(pd, pp))
         return out
 
-    got = await asyncio.gather(*(one(items[i:i + 10]) for i in range(0, len(items), 10)), return_exceptions=True)
+    sem = asyncio.Semaphore(2)
+
+    async def one_lim(b: list[dict[str, Any]]) -> dict[int, tuple[float, float]]:
+        async with sem:
+            return await one(b)
+
+    got = await asyncio.gather(*(one_lim(items[i:i + 10]) for i in range(0, len(items), 10)), return_exceptions=True)
     return {k: v for d in got if isinstance(d, dict) for k, v in d.items()}
 
 

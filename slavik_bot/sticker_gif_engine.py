@@ -1092,6 +1092,106 @@ async def search_gifs_hybrid(
     return [r for _, r in final_list[: max(1, int(limit))]], round(top_sc, 3)
 
 
+def pick_expressive_reaction_pool(
+    all_stickers: Sequence[dict[str, Any]],
+    all_gifs: Sequence[dict[str, Any]],
+    *,
+    existing_stickers: Sequence[dict[str, Any]] = (),
+    existing_gifs: Sequence[dict[str, Any]] = (),
+    exclude_doc_ids: Optional[set[int]] = None,
+    allow_nsfw: bool = False,
+    target_stickers: int = 4,
+    target_gifs: int = 2,
+    seed_key: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Supplement sparse semantic matches with a diverse, high-signal reaction pool of vetted stickers & GIFs
+    so short/ambiguous replies ('Красава', 'Ну типа', user GIFs) always give Terra live sticker/GIF IDs."""
+    excl = set(exclude_doc_ids or ())
+    st_out = list(existing_stickers or ())
+    gf_out = list(existing_gifs or ())
+    seen_st = {int(s.get("doc_id") or 0) for s in st_out} | excl
+    seen_packs = {str(s.get("pack_short") or "").strip().lower() for s in st_out if s.get("pack_short")}
+    seen_gf = {int(g.get("doc_id") or 0) for g in gf_out} | excl
+
+    if len(st_out) < target_stickers and all_stickers:
+        now_ts = time.time()
+        cands: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+        seed_num = sum(ord(ch) for ch in (seed_key or ""))
+        for s in all_stickers:
+            did = int(s.get("doc_id") or 0)
+            if not did or did in seen_st:
+                continue
+            if int(s.get("approved") or 1) != 1 or int(s.get("vision_done") or 0) != 1:
+                continue
+            if is_junk_sticker(s) or is_blind_sticker_desc(s):
+                continue
+            if not allow_nsfw and is_nsfw_media_row(s):
+                continue
+            r_scope = int(s.get("chat_scope") or 0)
+            r_ps = str(s.get("pack_short") or "").strip()
+            if (
+                r_scope != 0
+                and not (int(s.get("set_id") or 0) != 0 and int(s.get("set_access_hash") or 0) != 0)
+                and (not r_ps or r_ps.isdigit() or r_ps.startswith("chat_"))
+                and (now_ts - float(s.get("created_at") or 0.0)) > 3600.0
+            ):
+                continue
+            likes = int(s.get("likes_count") or 0)
+            uses = int(s.get("use_count") or 0)
+            has_desc = 1 if len(str(s.get("description") or "").strip()) >= 16 else 0
+            # Stable deterministic spread across the pool so Terra does not see the same 4 stickers every turn
+            jitter = ((did * 2654435761 + seed_num * 97) & 0xFFFF) % 251
+            cands.append(((-has_desc, -min(likes, 10), min(uses, 8), jitter), s))
+        cands.sort(key=lambda x: x[0])
+        for _, s in cands:
+            if len(st_out) >= target_stickers:
+                break
+            pk = str(s.get("pack_short") or "").strip().lower()
+            if pk and pk in seen_packs and len(cands) > target_stickers * 2:
+                continue
+            st_out.append(s)
+            seen_st.add(int(s["doc_id"]))
+            if pk:
+                seen_packs.add(pk)
+        if len(st_out) < target_stickers:
+            for _, s in cands:
+                if len(st_out) >= target_stickers:
+                    break
+                did = int(s["doc_id"])
+                if did not in seen_st:
+                    st_out.append(s)
+                    seen_st.add(did)
+
+    if len(gf_out) < target_gifs and all_gifs:
+        now_ts = time.time()
+        gf_cands: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+        seed_num = sum(ord(ch) for ch in (seed_key or ""))
+        for g in all_gifs:
+            did = int(g.get("doc_id") or 0)
+            if not did or did in seen_gf:
+                continue
+            if int(g.get("approved") or 1) != 1 or int(g.get("vision_done") or 0) != 1:
+                continue
+            if g.get("ref_retry_after") and float(g["ref_retry_after"]) > now_ts:
+                continue
+            if len(str(g.get("description") or "").strip()) < 12 or is_blind_gif_desc(g):
+                continue
+            if not allow_nsfw and is_nsfw_media_row(g):
+                continue
+            likes = int(g.get("likes_count") or 0)
+            uses = int(g.get("use_count") or 0)
+            jitter = ((did * 2654435761 + seed_num * 131) & 0xFFFF) % 251
+            gf_cands.append(((-min(likes, 10), min(uses, 8), jitter), g))
+        gf_cands.sort(key=lambda x: x[0])
+        for _, g in gf_cands:
+            if len(gf_out) >= target_gifs:
+                break
+            gf_out.append(g)
+            seen_gf.add(int(g["doc_id"]))
+
+    return st_out[:6], gf_out[:3]
+
+
 def to_gif_search_query(query: str) -> str:
     """Convert short Russian reaction query into crisp English Tenor keywords for Telegram's `@gif` bot."""
     q = re.sub(r"\s+", " ", (query or "").strip())

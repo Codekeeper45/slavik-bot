@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import random
 import re
 import tempfile
 import time
@@ -467,13 +468,18 @@ def is_usable_vision_desc(text: str) -> bool:
     body = " ".join((text or "").casefold().split())
     if not body or is_policy_refusal(body, is_error=False):
         return False
+    norm_body = " ".join(re.sub(r"[*_`~>#:\-—]+", " ", body).split())
     if body.startswith((
         "не могу выполнить этот запрос: изображение/видео не было приложено",
         "изображение/видео не приложено", "изображение/видео не было приложено",
         "видео не приложено", "файл не читается", "no video was provided",
+    )) or norm_body.startswith((
+        "не могу выполнить этот запрос изображение/видео не было приложено",
+        "изображение/видео не приложено", "изображение/видео не было приложено",
+        "видео не приложено", "видео не прикреплено", "файл не читается", "no video was provided",
     )):
         return False
-    if len(body) <= 360 and _VISION_NO_MEDIA_RE.search(body):
+    if len(norm_body) <= 480 and (_VISION_NO_MEDIA_RE.search(body) or _VISION_NO_MEDIA_RE.search(norm_body)):
         return False
     return True
 
@@ -964,6 +970,11 @@ class LLMClient:
                 waits = [int(x)-time.time() for x in resets] + [int(x) for x in delays]
                 if positive := [x for x in waits if x > 0]:
                     dur = min(positive)
+        elif status_code == 403 and dur > 0.0:
+            reason = "http_403_denied"
+        elif status_code in (502, 503) and (key.startswith("muse/") or key == "muse-chat" or "no usable account in pool" in low):
+            dur = 1800.0
+            reason = "muse_unavailable"
         elif status_code in (502, 503, 504):
             dur = 120.0
             reason = "upstream_5xx"
@@ -1162,7 +1173,7 @@ class LLMClient:
         self._google_key_turn = chosen
         return chosen, {"Content-Type": "application/json", "Authorization": f"Bearer {keys[chosen]}"}
 
-    def _cool_google_key(self, key_idx: int, wire_model: str, status_code: int) -> None:
+    def _cool_google_key(self, key_idx: int, wire_model: str, status_code: int, body_text: str = "") -> None:
         if key_idx < 0:
             return
         cds: dict[tuple[int, str], float] = self.health.google_keys
@@ -1172,7 +1183,12 @@ class LLMClient:
         elif status_code == 402:
             dur = 21600.0
         elif status_code == 429:
-            dur = 90.0
+            low = str(body_text or "").lower()
+            is_daily = any(tok in low for tok in ("perday", "per_day", "daily", "requests_per_day", "quota exceeded for metric"))
+            is_qps_burst = bool(low) and not is_daily and any(
+                tok in low for tok in ("resource_exhausted", "rate", "per minute", "per_minute", "too many requests", "qps", "burst")
+            )
+            dur = 8.0 if is_qps_burst else 90.0
         else:
             dur = 300.0
         cds[(key_idx, wire_model)] = time.monotonic() + dur
@@ -1686,11 +1702,18 @@ class LLMClient:
                 last_err = RuntimeError(f"Google Decisions {wire_model} empty answers")
                 continue
             if r.status_code in (401, 402, 403, 404, 429):
-                self._cool_google_key(g_idx, wire_model, r.status_code)
+                err_txt = r.text[:300]
+                self._cool_google_key(g_idx, wire_model, r.status_code, body_text=err_txt)
                 saw_cooldown = True
                 last_err = DecisionProviderCooldownError(
-                    f"Google Decisions {wire_model} HTTP {r.status_code}: {r.text[:180] if not redact_telemetry else 'redacted'}"
+                    f"Google Decisions {wire_model} HTTP {r.status_code}: {err_txt[:180] if not redact_telemetry else 'redacted'}"
                 )
+                if r.status_code == 429 and err_txt:
+                    low_429 = err_txt.lower()
+                    if not any(tok in low_429 for tok in ("perday", "per_day", "daily")):
+                        rem_sleep = deadline - time.monotonic() - 1.2
+                        if rem_sleep > 0.4:
+                            await asyncio.sleep(min(rem_sleep, 0.65 + random.uniform(0.0, 0.45)))
                 continue
             if r.status_code >= 500:
                 if r.status_code == 503:

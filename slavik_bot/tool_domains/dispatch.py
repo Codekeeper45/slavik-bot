@@ -64,6 +64,9 @@ class ToolDispatchMixin:
                     c,
                     message_id=int(args.get("message_id") or 0),
                     max_chars=int(args.get("max_chars") or 6000),
+                    tail_lines=int(args.get("tail_lines") or 0),
+                    offset_line=int(args.get("offset_line") or 0),
+                    grep=str(args.get("grep") or ""),
                 )
                 return wrap_untrusted("содержимое прикреплённого файла", out_att)
 

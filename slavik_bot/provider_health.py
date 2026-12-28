@@ -66,8 +66,11 @@ class ProviderHealth:
 
     @staticmethod
     def model_pause(status: int, body: str) -> int:
-        if status == 403 and any(code in body.lower() for code in ("group_denied", "model_access_frozen")):
-            return 21600
+        if status == 403:
+            low = (body or "").lower()
+            if any(code in low for code in ("group_denied", "model_access_frozen", "permission_denied", "frozen", "disabled")):
+                return 21600
+            return 3600
         return 0
 
     def google_map_capacity(self, model: str, count: int) -> tuple[int, float]:

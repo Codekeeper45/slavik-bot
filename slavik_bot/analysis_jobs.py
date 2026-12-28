@@ -17,8 +17,9 @@ from .turn_context import resolve, schema, topic_of
 
 log = logging.getLogger(__name__)
 MODEL = "gpt-6.1-terra"
-MAP_MODEL = MODEL
+MAP_MODEL = "custom/deepseek-v4.1-flash-1017"
 FINAL_MODEL = MODEL
+MAX_PUBLIC_ANALYSIS_LIMIT = 30_000
 MAP_PAGE_SIZE = 80
 MAP_BATCH_CHARS = 48_000
 MAP_WIDTH = 2
@@ -61,7 +62,8 @@ CREATE TABLE IF NOT EXISTS analysis_jobs(
  actor INTEGER NOT NULL, trigger INTEGER NOT NULL, spec TEXT NOT NULL, cursor INTEGER NOT NULL,
  stage TEXT NOT NULL DEFAULT 'collect', wake REAL NOT NULL DEFAULT 0, updated REAL NOT NULL,
  error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '',
- receipts TEXT NOT NULL DEFAULT '[]', charged INTEGER NOT NULL DEFAULT 0);
+ receipts TEXT NOT NULL DEFAULT '[]', charged INTEGER NOT NULL DEFAULT 0,
+ collected_count INTEGER NOT NULL DEFAULT 0, processed_count INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS analysis_ready ON analysis_jobs(stage,wake,updated);
 CREATE TABLE IF NOT EXISTS analysis_rows(
  job_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, ts REAL NOT NULL, sender_id INTEGER NOT NULL,
@@ -75,7 +77,8 @@ CREATE TABLE IF NOT EXISTS analysis_notes(
 
 
 async def rows(db, sql, *params):
-    async with db.ro_conn.execute(sql, params) as cur:
+    reader = getattr(db, "bg_ro_conn", None) or db.ro_conn
+    async with reader.execute(sql, params) as cur:
         return [dict(r) for r in await cur.fetchall()]
 
 
@@ -153,10 +156,9 @@ async def pending_brief(db, cid, actor):
         return ""
     jobs = await rows(
         db,
-        """SELECT j.id,j.stage,j.spec,j.wake,j.error,
-        (SELECT count(label) FROM analysis_rows WHERE job_id=j.id) AS processed,
-        (SELECT count(*) FROM analysis_rows WHERE job_id=j.id) AS collected
-        FROM analysis_jobs j WHERE chat_id=? AND actor=? AND stage NOT IN ('done','cancelled')
+        """SELECT id, stage, spec, wake, error,
+        collected_count AS collected, processed_count AS processed
+        FROM analysis_jobs WHERE chat_id=? AND actor=? AND stage NOT IN ('done','cancelled')
         ORDER BY updated DESC LIMIT 5""",
         cid,
         actor,
@@ -181,7 +183,11 @@ def google_count(llm):
 
 async def map_model(db, llm):
     override = (await db.get_setting("analysis_map_model", "") or "").strip()
-    return override or MAP_MODEL
+    if override:
+        return override
+    if llm is not None and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
+        return MAP_MODEL
+    return MODEL
 
 
 def map_width(bot, model):
@@ -240,6 +246,15 @@ async def command(c, args):
         topic = args.get("topic_id")
         if n < 0 or (not n and lo is None) or (lo is not None and hi is not None and lo >= hi):
             raise ValueError("start: нужен limit > 0 или since, интервал since < until")
+        if not c.is_owner and n > MAX_PUBLIC_ANALYSIS_LIMIT:
+            return dump(
+                {
+                    "ok": False,
+                    "error": "limit_exceeded",
+                    "requested_limit": n,
+                    "max_limit": MAX_PUBLIC_ANALYSIS_LIMIT,
+                }
+            )
         if topic is not None and (type(topic) is not int or topic < 1):
             raise ValueError("Неверная тема")
         sender_raw = str(args.get("sender") or "").strip()
@@ -389,6 +404,7 @@ async def command(c, args):
             if cur.rowcount and remap:
                 await db.conn.execute("UPDATE analysis_rows SET label=NULL,score=NULL WHERE job_id=?", (jid,))
                 await db.conn.execute("DELETE FROM analysis_notes WHERE job_id=?", (jid,))
+                await db.conn.execute("UPDATE analysis_jobs SET processed_count=0 WHERE id=?", (jid,))
             await db.conn.commit()
             if not cur.rowcount:
                 raise ValueError("Состояние изменилось, проверь status")
@@ -397,12 +413,17 @@ async def command(c, args):
         if not args.get("job_id"):
             raise ValueError("Укажи job_id")
         if action == "cancel":
-            ok = await write(
-                db,
-                """UPDATE analysis_jobs SET stage='cancelled' WHERE id=?
-                AND stage IN ('collect','map','reduce','deliver','blocked')""",
-                jid,
-            )
+            async with db._write_lock:
+                cur = await db.conn.execute(
+                    """UPDATE analysis_jobs SET stage='cancelled', updated=? WHERE id=?
+                    AND stage IN ('collect','map','reduce','deliver','blocked')""",
+                    (time.time(), jid),
+                )
+                ok = cur.rowcount
+                if ok:
+                    await db.conn.execute("DELETE FROM analysis_rows WHERE job_id=?", (jid,))
+                    await db.conn.execute("DELETE FROM analysis_notes WHERE job_id=?", (jid,))
+                await db.conn.commit()
         else:
             ok = await write(
                 db,
@@ -436,14 +457,26 @@ async def command(c, args):
     return dump(out)
 
 
-async def checkpoint(db, job, stage, *, inserts=(), result=None):
+async def checkpoint(db, job, stage, *, inserts=(), result=None, collected_delta=0, processed_delta=0):
     updated = time.time()
     # Commit the cursor and its rows together. A concurrent cancellation wins.
     async with db._write_lock:
         cur = await db.conn.execute(
             """UPDATE analysis_jobs SET stage=?,updated=?,cursor=?,error='',
-            wake=0,attempts=0,result=coalesce(?,result) WHERE id=? AND stage=? AND updated=?""",
-            (stage, updated, job["cursor"], result, job["id"], job["stage"], job["updated"]),
+            wake=0,attempts=0,result=coalesce(?,result),
+            collected_count=collected_count+?,processed_count=processed_count+?
+            WHERE id=? AND stage=? AND updated=?""",
+            (
+                stage,
+                updated,
+                job["cursor"],
+                result,
+                int(collected_delta or 0),
+                int(processed_delta or 0),
+                job["id"],
+                job["stage"],
+                job["updated"],
+            ),
         )
         if cur.rowcount:
             for sql, data in inserts:
@@ -556,6 +589,7 @@ async def collect(bot, job, spec):
                 job,
                 "map" if done else "collect",
                 inserts=[("INSERT OR IGNORE INTO analysis_rows VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", batch)] if batch else (),
+                collected_delta=len(batch),
             )
             return
 
@@ -611,6 +645,7 @@ async def collect(bot, job, spec):
         job,
         "map" if done or seen < 100 else "collect",
         inserts=[("INSERT OR IGNORE INTO analysis_rows VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", batch)],
+        collected_delta=len(batch),
     )
 
 
@@ -722,7 +757,12 @@ async def classify(bot, job, spec):
         ]
         failure = None
     if inserts:
-        await checkpoint(bot.db, job, "map", inserts=inserts)
+        proc_delta = sum(
+            len(data)
+            for sql, data in inserts
+            if sql.lstrip().upper().startswith("UPDATE ANALYSIS_ROWS")
+        )
+        await checkpoint(bot.db, job, "map", inserts=inserts, processed_delta=proc_delta)
     if failure:
         raise failure
 
@@ -1058,11 +1098,36 @@ async def recover(db):
     await write(db, "UPDATE analysis_jobs SET stage='uncertain' WHERE stage='sending'")
 
 
+async def purge_stale_completed_rows(db, max_age_sec: float = 86400.0) -> int:
+    """Reclaim analysis_rows & analysis_notes from cancelled jobs and done jobs older than max_age_sec."""
+    cutoff = time.time() - max(0.0, float(max_age_sec))
+    stale = await rows(
+        db,
+        """SELECT id FROM analysis_jobs
+        WHERE (stage='cancelled' OR (stage='done' AND updated<=?))
+          AND EXISTS (SELECT 1 FROM analysis_rows WHERE job_id=analysis_jobs.id LIMIT 1)""",
+        cutoff,
+    )
+    if not stale:
+        return 0
+    ids = [(int(r["id"]),) for r in stale]
+    async with db._write_lock:
+        await db.conn.executemany("DELETE FROM analysis_rows WHERE job_id=?", ids)
+        await db.conn.executemany("DELETE FROM analysis_notes WHERE job_id=?", ids)
+        await db.conn.commit()
+    return len(ids)
+
+
 async def worker(bot):
     await recover(bot.db)
+    last_purge = 0.0
     while True:
         try:
             active = bot.authorized and await tick(bot)
+            now_m = time.monotonic()
+            if not active and (now_m - last_purge) >= 1800.0:
+                last_purge = now_m
+                await purge_stale_completed_rows(bot.db)
         except Exception:
             log.exception("analysis worker")
             active = False

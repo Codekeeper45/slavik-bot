@@ -69,7 +69,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "sticker_emoji": {"type": "string"},
                     "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},
                     "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Авы участников («Славик»=себя)."},
-                    "include_sender_avatar": {"type": "boolean", "description": "Ава автора."},
+                    "include_sender_avatar": {"type": "boolean", "description": "Ава автора (не твой!), если сам в кадре."},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
@@ -933,12 +933,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_attachment",
-            "description": "КОГДА: без Docker (~30мс) прочитать файл чата: PDF, DOCX, XLSX, CSV, JSON/код/логи, ZIP/TAR, заголовки APK/EXE.",
+            "description": "КОГДА: файл чата без Docker (PDF/DOCX/XLSX/код/логи/ZIP/APK).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message_id": {"type": "integer"},
-                    "max_chars": {"type": "integer", "default": 6000},
+                    "max_chars": {"type": "integer"},
+                    "tail_lines": {"type": "integer"},
+                    "offset_line": {"type": "integer"},
+                    "grep": {"type": "string"},
                 },
             },
         },

@@ -498,7 +498,8 @@ async def slavik_finalize_work_reply(
     if db is not None and hasattr(db, "get_setting"):
         try:
             sc_on = str(await db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
-            if sc_on:
+            sc_mode = str(await db.get_setting("style_coach_mode", "full") or "full").strip().lower()
+            if sc_on and sc_mode != "consult_only":
                 sc_mdl = (
                     str(eff_chat.get("style_coach_model_override") or "").strip()
                     or str(await db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()

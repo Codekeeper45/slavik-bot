@@ -327,8 +327,14 @@ async def rerank(llm: Any, task: str, items: list[dict[str, Any]], games: dict[s
         return {x["id"]: float(a["noul"]) for i, x in enumerate(b)
                 if isinstance(a := (got.get("answers") or {}).get(f"p{i}"), dict) and a.get("noul") is not None}
 
+    sem = asyncio.Semaphore(2)
+
+    async def one_lim(b: list[dict[str, Any]]) -> dict[int, float]:
+        async with sem:
+            return await one(b)
+
     try:
-        got = await asyncio.gather(*(one(items[i:i + 10]) for i in range(0, len(items), 10)))
+        got = await asyncio.gather(*(one_lim(items[i:i + 10]) for i in range(0, len(items), 10)))
     except Exception as e:  # noqa: BLE001 - half of a ranking is worse than the plain one
         log.info("archive rerank skipped: %s", str(e)[:160])
         return {}

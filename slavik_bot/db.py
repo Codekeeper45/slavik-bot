@@ -885,6 +885,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("chats", "dm_initiated_by_bot", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "dm_opt_out", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "dm_source_chat_id", "INTEGER NOT NULL DEFAULT 0"),
+    # v37.18: O(1) progress counters on analysis_jobs (zero analysis_rows scans in pending_brief)
+    ("analysis_jobs", "collected_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("analysis_jobs", "processed_count", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -972,6 +975,7 @@ class _RollbackSafeWriteLock:
 
 class Database:
     RO_POOL_SIZE = 4
+    BG_RO_POOL_SIZE = 2
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -979,6 +983,8 @@ class Database:
         self._ro_conn: Optional[aiosqlite.Connection] = None
         self._ro_pool: list[aiosqlite.Connection] = []
         self._ro_rr: int = 0
+        self._bg_ro_pool: list[aiosqlite.Connection] = []
+        self._bg_ro_rr: int = 0
         self._extra_conns: list[aiosqlite.Connection] = []
         self._vec_lock = asyncio.Lock()
         self._write_lock = _RollbackSafeWriteLock(self)
@@ -988,9 +994,13 @@ class Database:
         self._lore_load_lock = asyncio.Lock()
         self._lore_cache: Optional[list[dict[str, Any]]] = None
         self._sticker_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
+        self._saved_gifs_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
 
     def _invalidate_sticker_cache(self) -> None:
         self._sticker_cache.clear()
+
+    def _invalidate_saved_gifs_cache(self) -> None:
+        self._saved_gifs_cache.clear()
 
     @property
     def ro_conn(self) -> aiosqlite.Connection:
@@ -1000,6 +1010,15 @@ class Database:
             self._ro_rr = (idx + 1) % len(self._ro_pool)
             return self._ro_pool[idx]
         return self._ro_conn if self._ro_conn is not None else self.conn  # type: ignore[return-value]
+
+    @property
+    def bg_ro_conn(self) -> aiosqlite.Connection:
+        """Isolated read-only WAL pool for heavy background readers (analysis_jobs, S2, dreams) so live chat turns never queue behind them."""
+        if self._bg_ro_pool:
+            idx = self._bg_ro_rr
+            self._bg_ro_rr = (idx + 1) % len(self._bg_ro_pool)
+            return self._bg_ro_pool[idx]
+        return self.ro_conn
 
     def register_extra_conn(self, conn: aiosqlite.Connection) -> None:
         if conn is not None and conn not in self._extra_conns:
@@ -1048,6 +1067,29 @@ class Database:
             self._ro_pool = pool
             self._ro_rr = 0
             self._ro_conn = pool[0] if pool else None
+            bg_pool: list[aiosqlite.Connection] = []
+            for _ in range(self.BG_RO_POOL_SIZE):
+                bro = None
+                try:
+                    bro = await aiosqlite.connect(uri, uri=True, timeout=15.0)
+                    bro.row_factory = aiosqlite.Row
+                    await bro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+                    await bro.execute("PRAGMA query_only = ON")
+                    await bro.execute("PRAGMA busy_timeout = 15000")
+                    await bro.execute("PRAGMA temp_store = MEMORY")
+                    await bro.execute("PRAGMA cache_size = -2000")
+                    bg_pool.append(bro)
+                except (Exception, asyncio.CancelledError) as exc:
+                    if bro is not None:
+                        await bro.close()
+                    if isinstance(exc, asyncio.CancelledError):
+                        for reader in bg_pool:
+                            await reader.close()
+                        raise
+                    logging.getLogger(__name__).warning("BG RO pool reduced to %d readers: %s", len(bg_pool), exc)
+                    break
+            self._bg_ro_pool = bg_pool
+            self._bg_ro_rr = 0
 
     async def _sync_vec_fts_rowids(self) -> None:
         """One-time migration ensuring vec_fts.rowid == vec_index.id (O(log N) updates, zero duplicates)."""
@@ -1125,13 +1167,14 @@ class Database:
                 pass
         self._extra_conns.clear()
         closed_ids: set[int] = set()
-        for ro in list(self._ro_pool):
+        for ro in list(self._ro_pool) + list(self._bg_ro_pool):
             closed_ids.add(id(ro))
             try:
                 await ro.close()
             except Exception:
                 pass
         self._ro_pool.clear()
+        self._bg_ro_pool.clear()
         if self._ro_conn is not None and id(self._ro_conn) not in closed_ids:
             try:
                 await self._ro_conn.close()
@@ -2281,6 +2324,29 @@ class Database:
                 await self.conn.rollback()
                 raise
 
+    async def refund_silent_turn_message(self, day, cid, uid, window_id):
+        """Reverse a single message charge when Slavik chose ONLY a silent emoji reaction or [SILENT] (no text/media/art)."""
+        async with self._write_lock:
+            try:
+                cur = await self.conn.execute(
+                    "DELETE FROM usage_window WHERE id=? AND chat_id=? AND user_id=? AND kind='msg'",
+                    (window_id, cid, uid),
+                )
+                if cur.rowcount:
+                    await self.conn.execute(
+                        "UPDATE usage_daily SET msg_used=max(0,msg_used-1) WHERE day=? AND chat_id=? AND user_id=?",
+                        (day, cid, uid),
+                    )
+                    await self.conn.execute(
+                        "UPDATE chat_budget_daily SET msg_used=max(0,msg_used-1) WHERE day=? AND chat_id=?",
+                        (day, cid),
+                    )
+                await self.conn.commit()
+                return bool(cur.rowcount)
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
 
     async def clear_user_warned(self, day: str, chat_id: int, user_id: int, kind: str) -> None:
         col = "warned_msg" if kind == "msg" else ("warned_music" if kind == "music" else "warned_art")
@@ -2758,6 +2824,7 @@ class Database:
                 ),
             )
             await self.conn.commit()
+        self._invalidate_saved_gifs_cache()
 
     async def list_saved_gifs(
         self,
@@ -2767,27 +2834,37 @@ class Database:
         include_public_groups: bool = False,
         exclude_cooled: bool = False,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if approved_only:
-            clauses.append("approved = 1")
+        ckey = (bool(approved_only), int(chat_id) if chat_id is not None else None, bool(include_public_groups))
+        cached = self._saved_gifs_cache.get(ckey)
+        now_m = time.monotonic()
+        if cached is not None and (now_m - cached[0]) < 60.0:
+            rows_out = [dict(r) for r in cached[1]]
+        else:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if approved_only:
+                clauses.append("approved = 1")
+            if chat_id is not None:
+                if include_public_groups:
+                    # Include account-global (0), current chat, and public group GIFs (<0); NEVER leak private DMs (>0)!
+                    clauses.append("(chat_scope IN (0, ?) OR chat_scope < 0)")
+                    params.append(int(chat_id))
+                else:
+                    clauses.append("chat_scope IN (0, ?)")
+                    params.append(int(chat_id))
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            cur = await self.ro_conn.execute(
+                f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
+                params,
+            )
+            rows_out = [dict(r) for r in await cur.fetchall()]
+            if len(self._saved_gifs_cache) >= 64:
+                self._saved_gifs_cache.clear()
+            self._saved_gifs_cache[ckey] = (now_m, [dict(r) for r in rows_out])
         if exclude_cooled:
-            clauses.append("(ref_retry_after IS NULL OR ref_retry_after <= ?)")
-            params.append(time.time())
-        if chat_id is not None:
-            if include_public_groups:
-                # Include account-global (0), current chat, and public group GIFs (<0); NEVER leak private DMs (>0)!
-                clauses.append("(chat_scope IN (0, ?) OR chat_scope < 0)")
-                params.append(int(chat_id))
-            else:
-                clauses.append("chat_scope IN (0, ?)")
-                params.append(int(chat_id))
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        cur = await self.ro_conn.execute(
-            f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
-            params,
-        )
-        return [dict(r) for r in await cur.fetchall()]
+            now_t = time.time()
+            rows_out = [r for r in rows_out if not r.get("ref_retry_after") or float(r["ref_retry_after"]) <= now_t]
+        return rows_out
 
     async def get_saved_gif(self, doc_id: int) -> Optional[dict[str, Any]]:
         cur = await self.ro_conn.execute("SELECT * FROM saved_gifs WHERE doc_id = ?", (int(doc_id),))
@@ -2805,6 +2882,7 @@ class Database:
                 (int(access_hash), str(file_reference_b64 or ""), now, int(doc_id)),
             )
             await self.conn.commit()
+        self._invalidate_saved_gifs_cache()
 
     async def mark_saved_gif_ref_failure(self, doc_id: int, error_kind: str = "file_reference_expired") -> dict[str, Any]:
         """Cool down a saved GIF whose Telegram file_reference could not be refreshed (30m -> 2h -> 6h).
@@ -2825,6 +2903,7 @@ class Database:
                 (now, retry_after, fails, str(error_kind or "file_reference_expired")[:64], int(doc_id)),
             )
             await self.conn.commit()
+        self._invalidate_saved_gifs_cache()
         return {"doc_id": int(doc_id), "ref_fail_count": fails, "ref_retry_after": retry_after, "cooldown_sec": int(delay)}
 
     async def update_saved_gif_meta(
@@ -2848,11 +2927,13 @@ class Database:
                     (description, mood_tags, approved, int(doc_id)),
                 )
             await self.conn.commit()
+        self._invalidate_saved_gifs_cache()
 
     async def bump_saved_gif_use(self, doc_id: int) -> None:
         async with self._write_lock:
             await self.conn.execute("UPDATE saved_gifs SET use_count = use_count + 1 WHERE doc_id = ?", (int(doc_id),))
             await self.conn.commit()
+        self._invalidate_saved_gifs_cache()
 
     async def bump_saved_gif_like(self, doc_id: int, delta: int = 1) -> None:
         async with self._write_lock:
@@ -2861,6 +2942,7 @@ class Database:
                 (int(delta), int(doc_id)),
             )
             await self.conn.commit()
+        self._invalidate_saved_gifs_cache()
 
     async def search_saved_gifs(
         self,
@@ -6519,17 +6601,8 @@ class Database:
         limit: int = 16,
         recent_doc_ids: Optional[set[int]] = None,
     ) -> list[dict[str, Any]]:
-        """Fast ranked search across ALL approved account stickers (+ chat-learned stickers for chat_id)."""
-        if chat_id is not None:
-            cur = await self.ro_conn.execute(
-                "SELECT * FROM stickers WHERE approved = 1 AND chat_scope IN (0, ?) ORDER BY vision_done DESC, use_count ASC, created_at DESC",
-                (int(chat_id),),
-            )
-        else:
-            cur = await self.ro_conn.execute(
-                "SELECT * FROM stickers WHERE approved = 1 ORDER BY vision_done DESC, use_count ASC, created_at DESC"
-            )
-        all_rows = [dict(r) for r in await cur.fetchall()]
+        """Fast RAM-cached ranked search across ALL approved account stickers (+ chat-learned stickers for chat_id)."""
+        all_rows = await self.list_stickers(approved_only=True, chat_id=chat_id)
         if not all_rows:
             return []
         q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower().replace("ё", "е")) if len(t) >= 2]

@@ -2856,6 +2856,7 @@ class MemoryEngine:
         focused_user_ids: Sequence[int] = (),
         owner_id: int = 0,
         extra_peer_chats: Sequence[dict[str, Any]] = (),
+        include_remote_vec: bool = False,
     ) -> System1Result:
         """Fast local-only System 1 recall (0 network RTT, target p95 <= 50ms).
 
@@ -3574,27 +3575,39 @@ class MemoryEngine:
         strong_s1_hits = sum(1 for x in admitted_facts if x.get("is_strong_hit"))
         if mode != "lite" and not timed_out and not getattr(self, "_disable_vec_semantic", False):
             _force_sem = bool(getattr(self, "_force_vec_semantic", False))
-            sem_hits, vec_sem_stats = await self._supplement_vec_semantic(
-                cid,
-                (semantic_query or query),
-                eligible_map,
-                already_rendered_ids,
-                limit=4,
-                min_sim=0.38,
-                timeout_sec=(1.2 if _force_sem else 0.45),
-                admitted_count=len(admitted_facts),
-                strong_s1_hits=strong_s1_hits,
-                force=_force_sem,
-            )
-            if sem_hits:
-                s_lines = []
-                for sid_m, sim_v, item_m in sem_hits:
-                    s_lines.append(f"• [M-{sid_m}] {str(item_m.get('statement') or '')[:180]}")
-                    shown_refs.append(f"M-{sid_m}")
-                    already_rendered_ids.add(sid_m)
-                    vec_semantic_ids.append(sid_m)
-                if s_lines:
-                    dyn_sections.append("### СЕМАНТИЧЕСКАЯ ПАМЯТЬ (по смыслу)\n" + "\n".join(s_lines))
+            _vec_mem_ref = getattr(self, "vec_mem", None)
+            _q_for_sem = (semantic_query or query).strip()
+            _q_focus = re.split(r"\s+\[#\d+|\s+\[msg\s+#\d+|\n", _q_for_sem, maxsplit=1)[0].strip()
+            if len(_q_focus) < 8:
+                _q_focus = _q_for_sem
+            _norm_q = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", _q_focus[:200].lower().replace("ё", "е"))).strip()[:240]
+            _qc = getattr(_vec_mem_ref, "_query_embed_cache", None) if _vec_mem_ref is not None else None
+            _qc_entry = _qc.get(_norm_q) if isinstance(_qc, dict) else None
+            _is_hot_ram_vec = bool(_qc_entry is not None and (time.monotonic() - float(_qc_entry[0] or 0.0)) < 3600.0)
+            if include_remote_vec or _force_sem or _is_hot_ram_vec:
+                sem_hits, vec_sem_stats = await self._supplement_vec_semantic(
+                    cid,
+                    _q_for_sem,
+                    eligible_map,
+                    already_rendered_ids,
+                    limit=4,
+                    min_sim=0.38,
+                    timeout_sec=(1.2 if _force_sem else 0.45),
+                    admitted_count=len(admitted_facts),
+                    strong_s1_hits=strong_s1_hits,
+                    force=_force_sem,
+                )
+                if sem_hits:
+                    s_lines = []
+                    for sid_m, sim_v, item_m in sem_hits:
+                        s_lines.append(f"• [M-{sid_m}] {str(item_m.get('statement') or '')[:180]}")
+                        shown_refs.append(f"M-{sid_m}")
+                        already_rendered_ids.add(sid_m)
+                        vec_semantic_ids.append(sid_m)
+                    if s_lines:
+                        dyn_sections.append("### СЕМАНТИЧЕСКАЯ ПАМЯТЬ (по смыслу)\n" + "\n".join(s_lines))
+            else:
+                vec_sem_stats = {"skipped_reason": "deferred_async"}
 
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         rendered_dyn = "\n\n".join(dyn_sections)
@@ -3690,6 +3703,53 @@ class MemoryEngine:
                 "federated_peers": fed_peers,
             },
         )
+
+    async def supplement_vec_semantic_for_s1(
+        self,
+        s1_res: System1Result,
+        *,
+        semantic_query: str = "",
+        timeout_sec: float = 0.65,
+    ) -> tuple[str, list[int]]:
+        """Post-S1 async semantic memory supplement (runs outside S1 deadline so recall_ms stays <=35ms)."""
+        if s1_res is None or s1_res.mode == "lite" or s1_res.timed_out or getattr(self, "_disable_vec_semantic", False):
+            return "", []
+        tr = s1_res.trace if isinstance(s1_res.trace, dict) else {}
+        if tr.get("vec_semantic_ids"):
+            return "", []
+        strong_s1 = int(tr.get("strong_s1_hits") or 0)
+        admitted_n = int(tr.get("admitted_count") or len(s1_res.facts_situations or ()))
+        if strong_s1 >= 2 or (admitted_n >= 5 and strong_s1 >= 1):
+            return "", []
+        cid = int(s1_res.chat_id)
+        fed_peers = tr.get("federated_peers") or ()
+        peer_ids = [int(p["chat_id"]) for p in fed_peers if isinstance(p, dict) and p.get("chat_id")]
+        eligible_map, _, _ = await self._load_eligible_bundle(cid, peer_chat_ids=peer_ids)
+        already_ids: set[int] = set()
+        for ref in (s1_res.shown_refs or ()):
+            digits = re.sub(r"[^0-9]", "", str(ref or ""))
+            if digits.isdigit():
+                already_ids.add(int(digits))
+        sem_hits, _ = await self._supplement_vec_semantic(
+            cid,
+            (semantic_query or s1_res.query),
+            eligible_map,
+            already_ids,
+            limit=4,
+            min_sim=0.38,
+            timeout_sec=timeout_sec,
+            admitted_count=admitted_n,
+            strong_s1_hits=strong_s1,
+            force=False,
+        )
+        if not sem_hits:
+            return "", []
+        lines: list[str] = []
+        ids_out: list[int] = []
+        for sid_m, _, item_m in sem_hits:
+            lines.append(f"• [M-{sid_m}] {str(item_m.get('statement') or '')[:180]}")
+            ids_out.append(int(sid_m))
+        return ("### СЕМАНТИЧЕСКАЯ ПАМЯТЬ (по смыслу)\n" + "\n".join(lines)), ids_out
 
     # ==========================================================================
     # Progressive Drill-Down (memory_open) & Verified-Use Feedback
