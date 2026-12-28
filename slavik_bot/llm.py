@@ -2819,63 +2819,75 @@ class LLMClient:
             terra_tail = ("custom/gpt-6.1-terra", TERRA) if has_custom else (TERRA,)
             pool = non_terra if session_key == "chat_digest" else (non_terra + terra_tail)
         raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
-        if any(is_ihkdev_strict_model(m) for m in raw_candidates):
-            aup_reason = await self._ihkdev_aup_risk_reason(messages)
-            if aup_reason:
-                _needs_vis = _has_inline_images(messages)
-                _orig_prim = primary
-                safe_cands = [m for m in raw_candidates if not is_ihkdev_strict_model(m)]
-                if is_ihkdev_strict_model(primary) or not safe_cands:
-                    sub_mdl = self._ihkdev_safe_substitute(
-                        primary,
-                        allow_nsfw=(aup_reason == "chat_allow_nsfw"),
-                        needs_vision=_needs_vis,
-                    )
-                    if sub_mdl not in safe_cands:
-                        safe_cands.insert(0, sub_mdl)
-                    elif is_ihkdev_strict_model(primary):
-                        safe_cands.remove(sub_mdl)
-                        safe_cands.insert(0, sub_mdl)
-                raw_candidates = safe_cands if allow_fallback else safe_cands[:1]
-                log.warning(
-                    "IHKDEV AUP guard rerouted %s -> %s (reason=%s, session=%s)",
-                    _orig_prim, raw_candidates[0], aup_reason, session_key,
-                )
-                emit_event(
-                    "ihkdev_aup_reroute",
-                    ok=True,
-                    echo_info=True,
-                    data={
-                        "from_model": _orig_prim,
-                        "to_model": raw_candidates[0],
-                        "reason": aup_reason,
-                        "session_key": session_key,
-                        "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
-                    },
-                )
         if session_key.startswith(("chat_digest", "chat_scan")):
             raw_candidates = [m for m in raw_candidates if m.rsplit("/", 1)[-1] != TERRA]
             if not raw_candidates:
                 raise RuntimeError("Terra недоступна для массового чтения без резервной модели")
-        candidates = self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates
+        candidates = list(self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates)
         last_err: Optional[Exception] = None
         started = time.monotonic()
+        aup_checked = False
+        aup_reason = ""
+        aup_logged = False
 
         from .flight import record
-        for idx, mdl_spec in enumerate(candidates):
+        idx = 0
+        while idx < len(candidates):
+            mdl_spec = candidates[idx]
+            cur_idx = idx
+            idx += 1
             # A sibling candidate may have exhausted the shared account since planning.
             if self._cooldown_remaining(mdl_spec) > 0:
                 if last_err is None:
                     kind = "provider_402" if mdl_spec.startswith(CUSTOM_PREFIX) and self.health.remaining("custom") else "all_providers_cooled"
                     last_err = DecisionProviderCooldownError(kind, retry_after_s=self._cooldown_remaining(mdl_spec))
                 continue
+            # Lazy per-candidate IHKDEV AUP check: 0ms / 0 API calls when non-strict routes (e.g. CLIProxy Terra) answer!
+            if is_ihkdev_strict_model(mdl_spec):
+                if not aup_checked:
+                    aup_reason = await self._ihkdev_aup_risk_reason(messages)
+                    aup_checked = True
+                if aup_reason:
+                    if not aup_logged:
+                        aup_logged = True
+                        _needs_vis = _has_inline_images(messages)
+                        rem_safe = [m for m in candidates[idx:] if not is_ihkdev_strict_model(m)]
+                        if mdl_spec == primary or not rem_safe:
+                            sub_mdl = self._ihkdev_safe_substitute(
+                                mdl_spec,
+                                allow_nsfw=(aup_reason == "chat_allow_nsfw"),
+                                needs_vision=_needs_vis,
+                            )
+                            if sub_mdl in candidates[idx:]:
+                                candidates.remove(sub_mdl)
+                            candidates.insert(idx, sub_mdl)
+                            next_target = sub_mdl
+                        else:
+                            next_target = rem_safe[0]
+                        log.warning(
+                            "IHKDEV AUP guard rerouted %s -> %s (reason=%s, session=%s)",
+                            mdl_spec, next_target, aup_reason, session_key,
+                        )
+                        emit_event(
+                            "ihkdev_aup_reroute",
+                            ok=True,
+                            echo_info=True,
+                            data={
+                                "from_model": mdl_spec,
+                                "to_model": next_target,
+                                "reason": aup_reason,
+                                "session_key": session_key,
+                                "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                            },
+                        )
+                    continue
             if dialogue:
                 record("route.attempt", {"requested": primary, "selected": mdl_spec,
                        "retry_after_s": round(self._cooldown_remaining(TERRA)),
                        "previous_failure": type(last_err).__name__ if last_err else None})
             # Never let a fallback cascade hold a chat lock for many minutes
-            if idx > 0 and time.monotonic() - started > CHAT_FALLBACK_BUDGET_SEC:
-                log.warning("LLM fallback budget exhausted after %d candidates", idx)
+            if cur_idx > 0 and time.monotonic() - started > CHAT_FALLBACK_BUDGET_SEC:
+                log.warning("LLM fallback budget exhausted after %d candidates", cur_idx)
                 break
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
             if base_url == self.settings.openrouter_base_url:
@@ -2923,7 +2935,7 @@ class LLMClient:
 
             previous_error = last_err
             t0 = time.monotonic()
-            rem_budget = max(10.0, CHAT_FALLBACK_BUDGET_SEC - (t0 - started)) if idx > 0 else 120.0
+            rem_budget = max(10.0, CHAT_FALLBACK_BUDGET_SEC - (t0 - started)) if cur_idx > 0 else 120.0
             if timeout is not None and float(timeout) > 0:
                 rem_budget = min(rem_budget, max(1.5, float(timeout)))
             try:
@@ -2992,16 +3004,16 @@ class LLMClient:
                         )
                     self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:3000])
                     log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
-                    if idx + 1 < len(candidates):
+                    if idx < len(candidates):
                         emit_event(
                             "llm_fallback",
                             ok=False,
                             echo_info=True,
                             data={
                                 "from_model": mdl_spec,
-                                "to_model": candidates[idx + 1],
+                                "to_model": candidates[idx],
                                 "reason": f"HTTP {r.status_code}: {r.text[:120]}",
-                                "attempt": idx + 1,
+                                "attempt": cur_idx + 1,
                             },
                         )
                     last_err = httpx.HTTPStatusError(f"{r.status_code} on {mdl_spec}", request=r.request, response=r)
@@ -3010,16 +3022,16 @@ class LLMClient:
                     data = r.json()
                 except ValueError as e:
                     log.warning("Model %s returned non-JSON body (%s), trying fallback...", mdl_spec, r.text[:120])
-                    if idx + 1 < len(candidates):
+                    if idx < len(candidates):
                         emit_event(
                             "llm_fallback",
                             ok=False,
                             echo_info=True,
                             data={
                                 "from_model": mdl_spec,
-                                "to_model": candidates[idx + 1],
+                                "to_model": candidates[idx],
                                 "reason": "non_json_body",
-                                "attempt": idx + 1,
+                                "attempt": cur_idx + 1,
                             },
                         )
                     last_err = e
@@ -3049,16 +3061,16 @@ class LLMClient:
                             )
                         self._mark_model_cooldown(mdl_spec, err_code, str(err_obj)[:400])
                     log.warning("Model %s returned error payload: %s", mdl_spec, str(data)[:160])
-                    if idx + 1 < len(candidates):
+                    if idx < len(candidates):
                         emit_event(
                             "llm_fallback",
                             ok=False,
                             echo_info=True,
                             data={
                                 "from_model": mdl_spec,
-                                "to_model": candidates[idx + 1],
+                                "to_model": candidates[idx],
                                 "reason": f"error_payload: {str(data.get('error') if isinstance(data, dict) else data)[:120]}",
-                                "attempt": idx + 1,
+                                "attempt": cur_idx + 1,
                             },
                         )
                     last_err = RuntimeError(f"error payload from {mdl_spec}")
@@ -3157,16 +3169,16 @@ class LLMClient:
                 if not content.strip() and not tool_calls:
                     if not (allow_empty and finish_reason in ("stop", "end_turn", "")):
                         log.warning("Model %s returned an empty answer (finish=%s), trying fallback...", mdl_spec, finish_reason)
-                        if idx + 1 < len(candidates):
+                        if idx < len(candidates):
                             emit_event(
                                 "llm_fallback",
                                 ok=False,
                                 echo_info=True,
                                 data={
                                     "from_model": mdl_spec,
-                                    "to_model": candidates[idx + 1],
+                                    "to_model": candidates[idx],
                                     "reason": f"empty_answer(finish={finish_reason})",
-                                    "attempt": idx + 1,
+                                    "attempt": cur_idx + 1,
                                 },
                             )
                         last_err = RuntimeError(f"empty answer from {mdl_spec}")
@@ -3210,16 +3222,16 @@ class LLMClient:
                 }
             except (httpx.TimeoutException, httpx.TransportError, DecisionProviderCooldownError) as e:
                 log.warning("Model %s route error (%s), trying fallback...", mdl_spec, type(e).__name__)
-                if idx + 1 < len(candidates):
+                if idx < len(candidates):
                     emit_event(
                         "llm_fallback",
                         ok=False,
                         echo_info=True,
                         data={
                             "from_model": mdl_spec,
-                            "to_model": candidates[idx + 1],
+                            "to_model": candidates[idx],
                             "reason": f"{type(e).__name__}: {str(e)[:120]}",
-                            "attempt": idx + 1,
+                            "attempt": cur_idx + 1,
                         },
                     )
                 last_err = e
@@ -3308,44 +3320,58 @@ class LLMClient:
                 fms = str(fm or "").strip()
                 if fms and fms not in cands:
                     cands.append(fms)
-        if any(is_ihkdev_strict_model(c) for c in cands):
-            vis_aup_reason = await self._ihkdev_aup_risk_reason(
-                messages,
-                allow_nsfw_hint=allow_nsfw,
-                prompt_text=prompt,
-                inline_images=[(image_bytes, mime_type)],
-            )
-            if vis_aup_reason:
-                orig_vis = cands[0]
-                cands = [c for c in cands if not is_ihkdev_strict_model(c)]
-                sub_vis = self._ihkdev_safe_substitute(
-                    orig_vis,
-                    allow_nsfw=(allow_nsfw or vis_aup_reason == "chat_allow_nsfw"),
-                    needs_vision=True,
-                )
-                if not cands or is_ihkdev_strict_model(orig_vis):
-                    if sub_vis in cands:
-                        cands.remove(sub_vis)
-                    cands.insert(0, sub_vis)
-                log.warning("IHKDEV AUP guard (vision) rerouted %s -> %s (%s)", orig_vis, cands[0], vis_aup_reason)
-                emit_event(
-                    "ihkdev_aup_reroute",
-                    ok=True,
-                    echo_info=True,
-                    data={
-                        "from_model": orig_vis,
-                        "to_model": cands[0],
-                        "reason": vis_aup_reason,
-                        "session_key": session_key or "vision",
-                        "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
-                    },
-                )
-        cands = self._order_candidates_by_cooldown(cands)
+        cands = list(self._order_candidates_by_cooldown(cands))
         last_err: Optional[Exception] = None
         last_txt = ""
-        for idx_c, cand in enumerate(cands):
+        vis_aup_checked = False
+        vis_aup_reason = ""
+        vis_aup_logged = False
+        idx_c = 0
+        while idx_c < len(cands):
+            cand = cands[idx_c]
+            idx_c += 1
             if self._cooldown_remaining(cand) > 0:
                 continue
+            # Lazy per-candidate IHKDEV AUP check: 0ms when primary is direct Google `gemini-3.5-flash-lite` or CLIProxy!
+            if is_ihkdev_strict_model(cand):
+                if not vis_aup_checked:
+                    vis_aup_reason = await self._ihkdev_aup_risk_reason(
+                        messages,
+                        allow_nsfw_hint=allow_nsfw,
+                        prompt_text=prompt,
+                        inline_images=[(image_bytes, mime_type)],
+                    )
+                    vis_aup_checked = True
+                if vis_aup_reason:
+                    if not vis_aup_logged:
+                        vis_aup_logged = True
+                        rem_safe_v = [c for c in cands[idx_c:] if not is_ihkdev_strict_model(c)]
+                        if not rem_safe_v or idx_c == 1:
+                            sub_vis = self._ihkdev_safe_substitute(
+                                cand,
+                                allow_nsfw=(allow_nsfw or vis_aup_reason == "chat_allow_nsfw"),
+                                needs_vision=True,
+                            )
+                            if sub_vis in cands[idx_c:]:
+                                cands.remove(sub_vis)
+                            cands.insert(idx_c, sub_vis)
+                            next_v = sub_vis
+                        else:
+                            next_v = rem_safe_v[0]
+                        log.warning("IHKDEV AUP guard (vision) rerouted %s -> %s (%s)", cand, next_v, vis_aup_reason)
+                        emit_event(
+                            "ihkdev_aup_reroute",
+                            ok=True,
+                            echo_info=True,
+                            data={
+                                "from_model": cand,
+                                "to_model": next_v,
+                                "reason": vis_aup_reason,
+                                "session_key": session_key or "vision",
+                                "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                            },
+                        )
+                    continue
             try:
                 _eff_c = reasoning_effort or "none"
                 if _eff_c.strip().lower() == "minimal" and "muse-ember" not in cand.lower() and "muse-spark" not in cand.lower():
@@ -3357,7 +3383,7 @@ class LLMClient:
                     reasoning_effort=_eff_c,
                     max_tokens=2048,
                     session_key=session_key or "vision",
-                    allow_fallback=(allow_fallback and idx_c == len(cands) - 1),
+                    allow_fallback=(allow_fallback and idx_c == len(cands)),
                 )
                 if observation is not None:
                     observation["model"] = res.get("model") or cand
@@ -3365,14 +3391,14 @@ class LLMClient:
                 if is_usable_vision_desc(txt):
                     return txt
                 last_txt = txt if is_usable_vision_desc(txt) else ""
-                if idx_c < len(cands) - 1:
-                    log.warning("Vision model %s refused/empty (%r), trying fallback %s", cand, txt[:80], cands[idx_c + 1])
+                if idx_c < len(cands):
+                    log.warning("Vision model %s refused/empty (%r), trying fallback %s", cand, txt[:80], cands[idx_c])
                     continue
                 return txt
             except Exception as e:
                 last_err = e
-                if idx_c < len(cands) - 1:
-                    log.warning("Vision model %s failed (%s), trying fallback %s", cand, str(e)[:140], cands[idx_c + 1])
+                if idx_c < len(cands):
+                    log.warning("Vision model %s failed (%s), trying fallback %s", cand, str(e)[:140], cands[idx_c])
                     continue
         if last_txt:
             return last_txt
@@ -5498,52 +5524,67 @@ class LLMClient:
             return None
 
         has_custom = bool(self.custom_base_url and self.custom_api_key)
-        img_aup_blocked = False
-        if is_ihkdev_strict_model(mdl) or any(
-            is_ihkdev_strict_model(m) for m in (*FALLBACK_REF_IMAGE_MODELS, *FALLBACK_TEXT_IMAGE_MODELS)
-        ):
-            img_aup_reason = await self._ihkdev_aup_risk_reason(
-                [],
-                allow_nsfw_hint=allow_nsfw,
-                prompt_text=safe_prompt,
-                inline_images=[(rb, rm) for rb, rm, _ in norm_refs[:2]],
+        img_aup_checked = False
+        img_aup_reason = ""
+        img_aup_logged = False
+
+        async def _img_strict_allowed(cand_m: str) -> tuple[bool, Optional[str]]:
+            """Lazy per-candidate IHKDEV AUP gate for image generation (0ms when CLIProxy gpt-image-2.6 answers!)."""
+            nonlocal img_aup_checked, img_aup_reason, img_aup_logged
+            if not is_ihkdev_strict_model(cand_m):
+                return True, None
+            if not img_aup_checked:
+                img_aup_reason = await self._ihkdev_aup_risk_reason(
+                    [],
+                    allow_nsfw_hint=allow_nsfw,
+                    prompt_text=safe_prompt,
+                    inline_images=[(rb, rm) for rb, rm, _ in norm_refs[:2]],
+                )
+                img_aup_checked = True
+            if not img_aup_reason:
+                return True, None
+            sub_im = self._ihkdev_safe_substitute(
+                cand_m,
+                allow_nsfw=(allow_nsfw or img_aup_reason == "chat_allow_nsfw"),
+                is_image_gen=True,
             )
-            if img_aup_reason:
-                img_aup_blocked = True
-                if is_ihkdev_strict_model(mdl):
-                    orig_img_mdl = mdl
-                    mdl = self._ihkdev_safe_substitute(
-                        mdl,
-                        allow_nsfw=(allow_nsfw or img_aup_reason == "chat_allow_nsfw"),
-                        is_image_gen=True,
-                    )
-                    log.warning("IHKDEV AUP guard (image) rerouted %s -> %s (%s)", orig_img_mdl, mdl, img_aup_reason)
-                    emit_event(
-                        "ihkdev_aup_reroute",
-                        ok=True,
-                        echo_info=True,
-                        data={
-                            "from_model": orig_img_mdl,
-                            "to_model": mdl,
-                            "reason": img_aup_reason,
-                            "session_key": "art_gen",
-                            "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
-                        },
-                    )
-                    if mdl.startswith("muse/"):
-                        res_m = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
-                        _record_meta(mdl, used_refs=bool(norm_refs))
-                        return res_m
+            if not img_aup_logged:
+                img_aup_logged = True
+                log.warning("IHKDEV AUP guard (image) rerouted %s -> %s (%s)", cand_m, sub_im, img_aup_reason)
+                emit_event(
+                    "ihkdev_aup_reroute",
+                    ok=True,
+                    echo_info=True,
+                    data={
+                        "from_model": cand_m,
+                        "to_model": sub_im,
+                        "reason": img_aup_reason,
+                        "session_key": "art_gen",
+                        "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                    },
+                )
+            return False, sub_im
+
         tried_ref_models: set[str] = set()
         if norm_refs:
             raw_ref_cands = [mdl] + [m for m in FALLBACK_REF_IMAGE_MODELS if m != mdl]
-            if img_aup_blocked:
-                raw_ref_cands = [m for m in raw_ref_cands if not is_ihkdev_strict_model(m)]
-            ref_cands = self._order_candidates_by_cooldown(raw_ref_cands)
-            for cand in ref_cands:
+            ref_cands = list(self._order_candidates_by_cooldown(raw_ref_cands))
+            idx_rc = 0
+            while idx_rc < len(ref_cands):
+                cand = ref_cands[idx_rc]
+                idx_rc += 1
                 low_c = cand.lower()
                 if low_c.startswith(CUSTOM_PREFIX) and not has_custom:
                     continue
+                ok_im, sub_im = await _img_strict_allowed(cand)
+                if not ok_im:
+                    if sub_im and sub_im not in ref_cands[:idx_rc] and sub_im not in ref_cands[idx_rc:]:
+                        ref_cands.insert(idx_rc, sub_im)
+                    continue
+                if cand.startswith("muse/"):
+                    res = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
+                    _record_meta(cand, used_refs=True)
+                    return res
                 if "gemini" in low_c:
                     tried_ref_models.add(cand)
                     res = await _call_gemini_image(cand, safe_prompt, norm_refs)
@@ -5583,12 +5624,22 @@ class LLMClient:
                 safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
 
         raw_txt_cands = [mdl] + [m for m in FALLBACK_TEXT_IMAGE_MODELS if m != mdl]
-        if img_aup_blocked:
-            raw_txt_cands = [m for m in raw_txt_cands if not is_ihkdev_strict_model(m)]
-        txt_cands = self._order_candidates_by_cooldown(raw_txt_cands)
-        for imdl in txt_cands:
+        txt_cands = list(self._order_candidates_by_cooldown(raw_txt_cands))
+        idx_tc = 0
+        while idx_tc < len(txt_cands):
+            imdl = txt_cands[idx_tc]
+            idx_tc += 1
             if imdl.lower().startswith(CUSTOM_PREFIX) and not has_custom:
                 continue
+            ok_im, sub_im = await _img_strict_allowed(imdl)
+            if not ok_im:
+                if sub_im and sub_im not in txt_cands[:idx_tc] and sub_im not in txt_cands[idx_tc:]:
+                    txt_cands.insert(idx_tc, sub_im)
+                continue
+            if imdl.startswith("muse/"):
+                res = await self._generate_image_muse(safe_prompt, [], norm_ar, t0_img, edit_mode=edit_mode)
+                _record_meta(imdl, used_refs=False, degraded_no_refs=bool(norm_refs))
+                return res
             if norm_refs and imdl in tried_ref_models and "gemini" in imdl.lower():
                 continue  # Gemini already tried & failed above
             if "gemini" in imdl.lower():

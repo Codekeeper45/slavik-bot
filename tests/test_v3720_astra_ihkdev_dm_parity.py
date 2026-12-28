@@ -253,6 +253,65 @@ async def test_ihkdev_generate_image_reroutes_custom_gpt_image_on_nsfw():
     await llm.close()
 
 
+@pytest.mark.asyncio
+async def test_ihkdev_lazy_aup_zero_calls_on_healthy_cliproxy_terra_with_image_but_fires_on_fallback():
+    s = Settings(
+        custom_llm_base_url="https://api.ikhdev.net/v1",
+        custom_llm_api_key="k-ikh",
+        custom_llm_models="gpt-6.1-terra,deepseek-v4.1-flash-1017,glm-5.3-flash",
+        cliproxy_base_url="http://127.0.0.1:8317/v1",
+        cliproxy_api_key="k-cp",
+        google_genai_api_keys=("gkey-1",),
+    )
+    llm = LLMClient(s)
+    aup_spy = AsyncMock(wraps=llm._ihkdev_aup_risk_reason)
+    llm._ihkdev_aup_risk_reason = aup_spy  # type: ignore[method-assign]
+    llm._call_google_decisions = AsyncMock(return_value={"answers": {"ihkdev_aup_risk": {"noul": 0.90}}})  # type: ignore[method-assign]
+    called: list[tuple[str, str]] = []
+    fail_cliproxy = False
+
+    async def fake_post(url, headers=None, json=None, **kw):
+        m = str((json or {}).get("model") or "")
+        called.append((url, m))
+        resp = MagicMock()
+        if fail_cliproxy and "127.0.0.1:8317" in url:
+            resp.status_code = 429
+            resp.text = "rate_limit"
+            return resp
+        resp.status_code = 200
+        resp.text = "{}"
+        resp.json.return_value = {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        }
+        return resp
+
+    llm._provider_post = fake_post  # type: ignore[method-assign]
+    img_msgs = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "глянь фотку"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}},
+            ],
+        }
+    ]
+    # 1. Healthy CLIProxy Terra with inline image -> ZERO AUP calls, ZERO Google Decisions calls!
+    res1 = await llm.chat_complete(img_msgs, model="gpt-6.1-terra", session_key="chat_-1001", allow_fallback=True)
+    assert res1["model"] == "gpt-6.1-terra"
+    assert aup_spy.await_count == 0
+    assert llm._call_google_decisions.await_count == 0
+
+    # 2. When CLIProxy Terra fails (429) and fallback reaches custom/gpt-6.1-terra -> lazy AUP fires and skips IHKDEV GPT!
+    fail_cliproxy = True
+    called.clear()
+    res2 = await llm.chat_complete(img_msgs, model="gpt-6.1-terra", session_key="chat_-1001", allow_fallback=True)
+    assert aup_spy.await_count == 1
+    assert not any("api.ikhdev.net" in u and "gpt-" in m for u, m in called), called
+    assert not is_ihkdev_strict_model(res2["model"])
+    await llm.close()
+
+
 # ==============================================================================
 # BLOCK 1: Astra's 6 Reproduced v37.19 Bugs (A-1..A-6)
 # ==============================================================================
