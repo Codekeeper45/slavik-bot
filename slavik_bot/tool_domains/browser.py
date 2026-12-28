@@ -553,8 +553,8 @@ async def _run(api, user, ctx, args, executor=None):
             i = args.get("index")
             if type(i) is not int or i < 0:
                 raise ValueError("Нужен index из media")
-            # Query raw DOM order at offset=i so index matches the exact DOM element
-            item = next((m for m in (await command("media", offset=i, includeTiny=True)).get("media", []) if m.get("index") == i), None)
+            # DOM index is independent of area-sorted pagination.
+            item = next((m for m in (await command("media", index=i, includeTiny=True)).get("media", []) if m.get("index") == i), None)
             if not item:
                 raise ValueError("Элемент исчез. Проверь media.")
             name = item["kind"] + ".bin"

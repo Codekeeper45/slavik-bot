@@ -270,6 +270,31 @@ async def run_browser_subagent(
 
     eff_executor = executor if executor is not None else SimpleNamespace(ctx=ctx)
 
+    partial_candidates: list[dict[str, str]] = []
+    seen_cand_urls: set[str] = set()
+
+    def _capture_partial(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        for cand_u in (obj.get("url"),):
+            u_s = str(cand_u or "").strip()
+            if u_s.startswith(("http://", "https://")) and u_s not in seen_cand_urls and len(partial_candidates) < 20:
+                seen_cand_urls.add(u_s)
+                partial_candidates.append({
+                    "url": u_s[:300],
+                    "title": str(obj.get("title") or "")[:140],
+                    "snippet": str(obj.get("text") or obj.get("snippet") or "")[:180],
+                })
+        for lnk in (obj.get("links") or obj.get("results") or [])[:12]:
+            if isinstance(lnk, dict):
+                lu = str(lnk.get("url") or lnk.get("href") or "").strip()
+                if lu.startswith(("http://", "https://")) and lu not in seen_cand_urls and len(partial_candidates) < 20:
+                    seen_cand_urls.add(lu)
+                    partial_candidates.append({
+                        "url": lu[:300],
+                        "title": str(lnk.get("text") or lnk.get("title") or "")[:140],
+                    })
+
     async def _call_browse(raw_args: dict[str, Any]) -> str:
         nonlocal active_tab
         b_args = dict(raw_args or {})
@@ -303,6 +328,7 @@ async def run_browser_subagent(
                     _extract_artifacts_from_obj(res_obj, screenshots)
                 flight.record("browser.step", dict(action=act, status=res_obj.get("status"),
                               tab=tid, artifact=res_obj.get("artifact")), ok=res_obj.get("ok", True))
+            _capture_partial(res_obj)
             out_txt = json.dumps(res_obj, ensure_ascii=False)
             if len(out_txt) > 7000:
                 out_txt = out_txt[:6950] + "...[обрезано]"
@@ -322,6 +348,8 @@ async def run_browser_subagent(
                     read_res = await browser._run(
                         api, user_scope, ctx, {"action": "read", "tab": active_tab, "offset": 0, "limit": 4500}, executor=eff_executor
                     )
+                    _capture_partial(read_res)
+                    _capture_partial(open_res)
                     init_payload = json.dumps(read_res, ensure_ascii=False)[:4800]
                     init_note = (
                         f"\nСтартовая страница уже открыта во вкладке tab={active_tab} ({clean_url}):\n"
@@ -341,35 +369,6 @@ async def run_browser_subagent(
                 + init_note,
             },
         ]
-
-        partial_candidates: list[dict[str, str]] = []
-        seen_cand_urls: set[str] = set()
-
-        def _capture_partial(raw_json_str: str) -> None:
-            try:
-                obj = json.loads(raw_json_str)
-            except Exception:
-                return
-            if not isinstance(obj, dict):
-                return
-            for cand_u in (obj.get("url"),):
-                u_s = str(cand_u or "").strip()
-                if u_s.startswith(("http://", "https://")) and u_s not in seen_cand_urls and len(partial_candidates) < 20:
-                    seen_cand_urls.add(u_s)
-                    partial_candidates.append({
-                        "url": u_s[:300],
-                        "title": str(obj.get("title") or "")[:140],
-                        "snippet": str(obj.get("text") or obj.get("snippet") or "")[:180],
-                    })
-            for lnk in (obj.get("links") or obj.get("results") or [])[:12]:
-                if isinstance(lnk, dict):
-                    lu = str(lnk.get("url") or lnk.get("href") or "").strip()
-                    if lu.startswith(("http://", "https://")) and lu not in seen_cand_urls and len(partial_candidates) < 20:
-                        seen_cand_urls.add(lu)
-                        partial_candidates.append({
-                            "url": lu[:300],
-                            "title": str(lnk.get("text") or lnk.get("title") or "")[:140],
-                        })
 
         for step in range(cap_steps):
             rem = deadline - time.monotonic()
@@ -425,7 +424,6 @@ async def run_browser_subagent(
                     out_s = json.dumps({"error": f"Доступен только инструмент browse (передан {fn})"}, ensure_ascii=False)
                 else:
                     out_s = await _call_browse(parsed)
-                    _capture_partial(out_s)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
 
         if want_screenshot and not screenshots and active_tab and (deadline - time.monotonic()) > 2.0:

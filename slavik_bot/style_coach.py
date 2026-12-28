@@ -574,7 +574,7 @@ def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
     if not (getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", "")):
         return False
     wire = s.split("/", 1)[1].strip().lower()
-    listed = {str(m or "").strip().lower() for m in (getattr(llm, "custom_models", None) or ())}
+    listed = {str(m or "").strip().lower().removeprefix("custom/") for m in (getattr(llm, "custom_models", None) or ())}
     return bool(wire and (not listed or wire in listed))
 
 
@@ -588,6 +588,7 @@ def resolve_turn_style_intensity(
     chat_override: str = "",
     persona_id: str = "",
     pinned_facets: str = "",
+    allow_nsfw: bool = False,
     affect_levels: Sequence[tuple[str, int]] = (),
     affect_stop: bool = False,
 ) -> str:
@@ -602,11 +603,10 @@ def resolve_turn_style_intensity(
     pid_s = str(persona_id or "").strip()
     pins_s = str(pinned_facets or "")
     if (
-        pid_s in ("slavik_raw", "slavik_horny")
-        or "raw_edge" in pins_s
-        or "horny_spark" in pins_s
-        or "raw_edge" in active_ids
-        or "horny_spark" in active_ids
+        pid_s == "slavik_raw" or "raw_edge" in pins_s or "raw_edge" in active_ids
+        or (allow_nsfw and (
+            pid_s == "slavik_horny" or "horny_spark" in pins_s or "horny_spark" in active_ids
+        ))
     ):
         return "spicy"
     return base
@@ -647,7 +647,11 @@ def pick_style_coach_model(
     """
     prim = str(primary_model or "").strip() or DEFAULT_STYLE_COACH_MODEL
     h_mdl = str(helium_model or "").strip()
-    if has_chat_override or allow_nsfw or affect_stop or is_shadow or not h_mdl or h_mdl.lower() == prim.lower():
+    if allow_nsfw:
+        from .llm import IHKDEV_TEXT_CHAIN
+        return next((m for m in IHKDEV_TEXT_CHAIN if _is_custom_model_available(llm, m)
+                     and not _is_style_model_cooled(llm, m)), prim)
+    if has_chat_override or affect_stop or is_shadow or not h_mdl or h_mdl.lower() == prim.lower():
         return prim
     try:
         base_ratio = max(0.0, min(1.0, float(helium_ratio or 0.0)))
@@ -732,41 +736,20 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
         and not (hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled())
     )
     raw: list[str] = []
+    from .llm import IHKDEV_TEXT_CHAIN
     if low.startswith("custom/"):
         wire = low.split("/", 1)[1]
-        if wire.startswith("gemini-"):
-            for cand in ("custom/kimi-k3.1-pro", "custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017"):
-                if cand != low and _is_custom_model_available(llm, cand):
-                    raw.append(cand)
-        elif wire.startswith("qwen3.8-max"):
-            for cand in ("custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017"):
-                if cand != low and _is_custom_model_available(llm, cand):
-                    raw.append(cand)
-        elif wire.startswith("kimi-"):
-            for cand in ("custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017"):
-                if cand != low and _is_custom_model_available(llm, cand):
-                    raw.append(cand)
-        elif wire.startswith("deepseek-"):
-            for cand in ("custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/gemini-4-helium"):
-                if cand != low and _is_custom_model_available(llm, cand):
-                    raw.append(cand)
-        elif wire.startswith("glm-"):
-            if oc_ok:
-                raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
-            for cand in ("custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
-                if cand != low and _is_custom_model_available(llm, cand):
-                    raw.append(cand)
-        else:
-            for cand in ("custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
-                if cand != low and _is_custom_model_available(llm, cand):
-                    raw.append(cand)
+        if wire.startswith("glm-") and oc_ok:
+            raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
+        pool = (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017")
+        if not wire.startswith(("gemini-", "qwen3.8-max", "kimi-")):
+            pool = (*pool, "custom/gemini-4-helium")
+        raw.extend(c for c in pool if _is_custom_model_available(llm, c))
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
-            pref = f"custom/{wire}"
-            for cand in (pref, "custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
-                if cand == pref or _is_custom_model_available(llm, cand):
-                    raw.append(cand)
+            raw.append(f"custom/{wire}")
+            raw.extend(c for c in (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium") if _is_custom_model_available(llm, c))
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
     uncooled = [c for c in dedup if not _is_style_model_cooled(llm, c)]
     cooled = [c for c in dedup if _is_style_model_cooled(llm, c)]
@@ -802,21 +785,29 @@ async def _call_style_llm(
     reasoning_effort: str,
     session_key: str,
     timeout: float,
+    allow_nsfw: bool = False,
 ) -> dict[str, Any]:
     """Call primary StyleCoach model with cooldown-aware multi-step fail-over (up to 3 models).
 
     - Cooldown-skips models that recently returned 404/403/402 (30 min) or timeout/429/5xx (5 min) in 0ms.
     - Walks up to 3 candidates within `timeout` budget so a single dead/slow model never leaves Slavik uncoached.
     """
-    chain = _style_coach_fallback_chain(mdl, llm)
+    from .llm import IHKDEV_TEXT_CHAIN, current_ihkdev_safety_scope, is_ihkdev_strict_model
+    allow_nsfw = allow_nsfw or current_ihkdev_safety_scope()["allow_nsfw"]
     eff_total = max(2.0, float(timeout))
-    all_cands = [mdl, *[c for c in chain if c.lower() != mdl.lower()]]
+    if allow_nsfw:
+        all_cands = [m for m in IHKDEV_TEXT_CHAIN if _is_custom_model_available(llm, m)]
+        if not all_cands and not is_ihkdev_strict_model(mdl):
+            all_cands.append(mdl)
+    else:
+        all_cands = [mdl, *_style_coach_fallback_chain(mdl, llm)]
+    all_cands = [m for m in all_cands if not m.lower().endswith(("-uncensored", "-abliterated"))]
     uncooled = [c for c in all_cands if not _is_style_model_cooled(llm, c)]
     reserve = "gpt-6-luna"
     if (getattr(getattr(llm, "settings", None), "cliproxy_api_key", "")
             and mdl != reserve and not _is_style_model_cooled(llm, reserve)):
         uncooled = [c for c in uncooled if c != reserve]
-        uncooled.insert(int(mdl in uncooled), reserve)
+        uncooled.insert(len(uncooled) if allow_nsfw else int(mdl in uncooled), reserve)
     if not uncooled:
         raise RuntimeError("all_providers_cooled")
     plan = uncooled
@@ -857,6 +848,8 @@ async def _call_style_llm(
         has_next = idx < len(plan) - 1
         cap = _cap_for(cand, is_first=(idx == 0), has_next=has_next)
         cand_to = min(max(1.8, rem), cap) if (has_next and rem > 4.5) else max(1.8, rem)
+        if "kimi-" in cand.lower():
+            cand_to = min(8.0, rem)
         if cand == reserve:
             cand_to = min(4.0, rem)
         eff_reas = reasoning_effort if cand.lower() == mdl.lower() else _style_effort_for_model(cand)
@@ -1032,6 +1025,7 @@ async def generate_style_coach_hint(
         res = await _call_style_llm(
             llm,
             mdl=mdl,
+            allow_nsfw=allow_nsfw,
             sys_msg=sys_msg,
             user_msg=user_msg,
             temperature=0.95,
@@ -1295,6 +1289,7 @@ async def generate_post_tool_style_pass(
         res = await _call_style_llm(
             llm,
             mdl=mdl,
+            allow_nsfw=allow_nsfw,
             sys_msg=sys_msg,
             user_msg=user_msg,
             temperature=0.82,
@@ -1424,18 +1419,26 @@ def _build_advisor_candidate_chain(
     prim = str(primary_model or "").strip() or DEFAULT_CREATIVE_ADVISOR_MODEL
     fb = str(fallback_model or "").strip()
     raw: list[str] = []
-    from .llm import is_ihkdev_strict_model
+    from .llm import IHKDEV_TEXT_CHAIN, current_ihkdev_safety_scope, is_ihkdev_strict_model
+    allow_nsfw = allow_nsfw or current_ihkdev_safety_scope()["allow_nsfw"]
 
     def _add(m: str) -> None:
         ms = str(m or "").strip()
-        if not ms or ms in raw:
+        if not ms or ms in raw or ms.lower().endswith(("-uncensored", "-abliterated")):
             return
         if allow_nsfw and is_ihkdev_strict_model(ms):
             return
         if _is_advisor_candidate_usable(llm, ms):
             raw.append(ms)
 
-    _add(prim)
+    if allow_nsfw and not (has_audio or has_image):
+        pool = IHKDEV_TEXT_CHAIN
+        if mode == "creative":
+            pool = (pool[-1], *pool[:-1])
+        for cand in pool:
+            _add(cand)
+    if not raw:
+        _add(prim)
 
     if has_audio:
         # Native audio understanding: primary custom/gemini-4-helium -> free-tier <=flash-lite Google GenAI.
@@ -1455,17 +1458,11 @@ def _build_advisor_candidate_chain(
         _add("custom/qwen4-max")
         if allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
+    elif allow_nsfw:
+        _add("gpt-6-luna")
     else:
         # Text-only: ZERO Google API key usage!
         # SFW: Helium primary -> Kimi K3.1 Pro / Qwen4-Max / DeepSeek -> Luna.
-        # NSFW (18+): blind-benchmark winners Qwen 3.8 Max (3.2s) -> Kimi K3.1 Pro (9.31/10) -> DeepSeek 1214 Uncensored (2.7s)!
-        if allow_nsfw:
-            for nsfw_c in (
-                ("custom/kimi-k3.1-pro", "custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017-uncensored")
-                if mode == "creative"
-                else ("custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1017-uncensored")
-            ):
-                _add(nsfw_c)
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (

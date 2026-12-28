@@ -632,6 +632,12 @@ async def execute_shared_group_messages(c: Any, args: dict[str, Any]) -> str:
         queries_list.insert(0, q_single)
     queries_list = queries_list[:5]
 
+    from .llm import escalate_ihkdev_nsfw
+    for cid in valid_cids:
+        if (await c.db.get_chat(cid) or {}).get("allow_nsfw"):
+            escalate_ihkdev_nsfw()
+            break
+
     async def _fetch_one_group(target_cid: int) -> tuple[int, str, list[dict[str, Any]], Optional[str]]:
         group_title = allowed_map[target_cid]
         rows: list[dict[str, Any]] = []

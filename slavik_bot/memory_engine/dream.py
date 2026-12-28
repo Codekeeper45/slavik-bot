@@ -589,21 +589,23 @@ async def run_chat_dream(
         or str(await db.get_setting("aux_model", "opencode-go/kimi-k2.5") or "").strip()
     )
     t0 = time.monotonic()
-    res = await llm.chat_complete(
-        [
-            {"role": "system", "content": _DREAM_SYS + (
-                "\nБыт Славы и его личные арки художественные. Не переноси их в факты, портреты и отношения. "
-                "Реакция Славы не доказывает взаимности. Нужны слова и действия самого участника."
-                if getattr(db, "v35_mode", "off") != "off" else "")},
-            {"role": "user", "content": user_payload},
-        ],
-        model=model,
-        temperature=0.25,
-        reasoning_effort="none",
-        max_tokens=2600,
-        session_key=f"dream_{cid}",
-        timeout=75.0,
-    )
+    from ..llm import ihkdev_safety_scope
+    with ihkdev_safety_scope(allow_nsfw=bool((chat or {}).get("allow_nsfw")), chat_id=cid):
+        res = await llm.chat_complete(
+            [
+                {"role": "system", "content": _DREAM_SYS + (
+                    "\nБыт Славы и его личные арки художественные. Не переноси их в факты, портреты и отношения. "
+                    "Реакция Славы не доказывает взаимности. Нужны слова и действия самого участника."
+                    if getattr(db, "v35_mode", "off") != "off" else "")},
+                {"role": "user", "content": user_payload},
+            ],
+            model=model,
+            temperature=0.25,
+            reasoning_effort="none",
+            max_tokens=2600,
+            session_key=f"dream_{cid}",
+            timeout=75.0,
+        )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     raw = str((res or {}).get("content") or "")
     parsed = _parse_dream_json(raw)

@@ -101,7 +101,9 @@ async def test_post_tool_style_pass_skip_and_execution():
         recent_msgs=[], gpt_draft="Хочу проверить, что исходный текст сохранится", tool_evidence=[])
     assert suggestion["decision"] == "rewrite" and suggestion["draft"].startswith("Хочу")
     tail = sc.format_style_coach_tail_block("Оба говно, но чернослив хотя бы честно высох")
-    assert "формулируй САМ" in tail and "спокойно отбрось" in tail and "Если всё понятно с пары слов" in tail
+    assert "решение, факты и инструменты твои" in tail and "Скажи по-своему" in tail
+    assert tail.count("Оба говно, но чернослив хотя бы честно высох") == 1
+    assert "Двойной ход" in tail and "Поручение доведи до результата" in tail
 
 
 @pytest.mark.asyncio
@@ -187,7 +189,7 @@ async def test_art_prompt_master_and_qa_include_style_lock_and_hand_chirality(tm
 
         async def _cc(messages, **kw):
             captured.append(str(messages[0]["content"]) if messages else "")
-            if "strict" in str(messages[0].get("content", "")).lower() or "проверщик" in str(messages[0].get("content", "")).lower():
+            if "Visual QA" in str(messages[0].get("content", "")):
                 return {"content": json.dumps({"ok": True, "severity": "none", "problems": [], "repair_hint": ""})}
             return {"content": json.dumps({"intent": "ok", "idea": "ok", "style": "anime", "aspect_ratio": "3:2", "prompt": "scene", "checklist": []})}
 
@@ -196,7 +198,8 @@ async def test_art_prompt_master_and_qa_include_style_lock_and_hand_chirality(tm
         await ap.visual_qa_check(b"img", "image/jpeg", "scene", "gpt-6.1-terra", False)
         assert "крупность плана референса" in captured[0]
         assert "левой кисти на правой руке" in captured[0]
-        assert "хиральность кисти" in captured[1]
+        assert "хиральность" in captured[1]
+        assert "большой палец видимой кисти соответствует левой/правой руке" in captured[1]
     finally:
         await db.close()
 

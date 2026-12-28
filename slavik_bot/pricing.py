@@ -14,6 +14,11 @@ DEFAULT_USD_TO_RUB = 95.0
 # Prices in USD per 1,000,000 tokens (in / cached_in / out) and per_image for art models.
 # Editable at runtime via DB setting `pricing_config_json` in the Admin Panel.
 DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
+    # IHKDEV (USD per million tokens)
+    "custom/qwen3.8-max-0902": {"in": 0.015, "out": 0.06},
+    "custom/deepseek-v4.1-flash-1214": {"in": 0.05, "out": 0.20},
+    "custom/kimi-k3.1-pro": {"in": 0.3125, "out": 3.125},
+    "custom/deepseek-v4.1-flash-1214-uncensored": {"in": 0.10, "out": 0.36},
     # OpenCode Go primary chat & aux models
     "opencode-go/deepseek-v4.1-flash": {"in": 0.27, "cached_in": 0.07, "out": 1.10},
     "opencode-go/glm-5.3-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},

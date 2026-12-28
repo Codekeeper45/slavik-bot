@@ -503,6 +503,9 @@
             <div class="ax-field"><label class="ax-label" for="setDreamModel">Ночной сон</label><select id="setDreamModel" class="ax-select" data-key="dream_model" data-kind="chat" data-empty="Как служебная"></select></div>
             <div class="ax-field"><label class="ax-label" for="setAfterthoughtModel">Послемыслие</label><select id="setAfterthoughtModel" class="ax-select" data-key="afterthought_model" data-kind="chat" data-empty="Как служебная"></select></div>
             <div class="ax-field"><label class="ax-label" for="setDomainStudyModel">Изучение чатов</label><select id="setDomainStudyModel" class="ax-select" data-key="domain_study_model" data-kind="chat" data-empty="Как служебная"></select></div>
+            <label class="sw-row"><span>Учиться на переписке в фоне</span><input type="checkbox" role="switch" class="ax-switch" id="setBgLearning" data-key="bg_learning_enabled" data-fallback="1"></label>
+            <div class="ax-field"><label class="ax-label" for="setObserverModel">Фоновый наблюдатель</label><select id="setObserverModel" class="ax-select" data-key="bg_observer_model" data-kind="chat" data-empty="По умолчанию"></select></div>
+            <div data-num='{"id":"setObserverCap","label":"Наблюдений в сутки","value":24,"min":0,"key":"bg_observer_daily_cap","hint":"0 — без лимита"}'></div>
             <label class="sw-row"><span>Пополнять память о себе во сне</span><input type="checkbox" role="switch" class="ax-switch" id="setSelfGrowthEnabled" data-key="self_growth_enabled" data-fallback="1"></label>
           </section>
 
@@ -1813,9 +1816,19 @@ function refreshFacetChips(cid) {
   if (!isNsfw && hiddenInp) {
     const filtered = pins.filter(id => !facetMeta(id)?.nsfw_only);
     if (filtered.length !== pins.length) {
+      hiddenInp.dataset.adultDraft = pins.join(',');
+      hiddenInp.dataset.safeDraft = filtered.join(',');
       pins = filtered;
       hiddenInp.value = pins.join(',');
     }
+  }
+  if (isNsfw && hiddenInp?.dataset.adultDraft) {
+    if (hiddenInp.value === hiddenInp.dataset.safeDraft) {
+      hiddenInp.value = hiddenInp.dataset.adultDraft;
+      pins = chatFacets(cid);
+    }
+    delete hiddenInp.dataset.adultDraft;
+    delete hiddenInp.dataset.safeDraft;
   }
   const pSel = byId('cp_' + cid);
   if (pSel) {
@@ -1826,7 +1839,13 @@ function refreshFacetChips(cid) {
       opt.hidden = locked;
     });
     const curP = PERSONAS.find(x => x.id === pSel.value);
-    if (curP?.nsfw_only && !isNsfw) pSel.value = 'slavik';
+    if (curP?.nsfw_only && !isNsfw) {
+      pSel.dataset.adultDraft = pSel.value;
+      pSel.value = 'slavik';
+    } else if (isNsfw && pSel.dataset.adultDraft) {
+      if (pSel.value === 'slavik') pSel.value = pSel.dataset.adultDraft;
+      delete pSel.dataset.adultDraft;
+    }
   }
   if (!wrap) return;
   wrap.querySelectorAll('[data-fid]').forEach(b => {

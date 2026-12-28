@@ -710,6 +710,15 @@ class MemoryManager:
                 continue
         return out
 
+    async def _history_scope(self, chat_id: int):
+        from .llm import ihkdev_safety_scope
+        if chat_id:
+            chat = await self.db.get_chat(chat_id) or {}
+            adult = bool(chat.get("allow_nsfw"))
+        else:
+            adult = any(ch.get("allow_nsfw") for ch in await self.db.list_chats())
+        return ihkdev_safety_scope(allow_nsfw=adult, chat_id=chat_id)
+
     async def get_aux_model(self, chat_id: Optional[int] = None) -> str:
         default_aux = getattr(getattr(self.llm, "settings", None), "default_aux_model", "") or "opencode-go/deepseek-v4.1-flash"
         if chat_id is not None and int(chat_id) != 0:
@@ -890,7 +899,7 @@ class MemoryManager:
         )
         try:
             mdl = await self.get_aux_model(chat_id)
-            with telemetry_scope(chat_id=int(chat_id)):
+            with await self._history_scope(chat_id), telemetry_scope(chat_id=int(chat_id)):
                 res = await self.llm.chat_complete(
                     [
                         {"role": "system", "content": _SYS_COMPRESS_HISTORY},
@@ -1127,7 +1136,7 @@ class MemoryManager:
             return "За сегодня в этом чате сообщений пока нет."
         chunk_text = "\n".join(format_history_lines(msgs, char_budget=22000))
         mdl = await self.get_aux_model(chat_id)
-        with telemetry_scope(chat_id=int(chat_id)):
+        with await self._history_scope(chat_id), telemetry_scope(chat_id=int(chat_id)):
             res = await self.llm.chat_complete(
                 [
                     {"role": "system", "content": _SYS_DAILY_PULSE},
@@ -1213,7 +1222,7 @@ class MemoryManager:
             f"Последние реплики участника:\n{samples}"
         )
         mdl = await self.get_aux_model(cid)
-        with telemetry_scope(chat_id=cid, user_id=uid):
+        with await self._history_scope(chat_id), telemetry_scope(chat_id=cid, user_id=uid):
             res = await self.llm.chat_complete(
                 [
                     {"role": "system", "content": _SYS_USER_FACTS},
@@ -1509,7 +1518,7 @@ class MemoryManager:
         )
 
         mdl = await self.get_aux_model(chat_id)
-        with telemetry_scope(chat_id=int(chat_id), user_id=int(user_id)):
+        with await self._history_scope(chat_id), telemetry_scope(chat_id=int(chat_id), user_id=int(user_id)):
             res = await self.llm.chat_complete(
                 [
                     {"role": "system", "content": _SYS_PORTRAIT_UPDATE},
@@ -1825,7 +1834,7 @@ class MemoryManager:
             + ("ПРИМЕЧАНИЕ: в этом ходе была техническая ошибка/сбой.\n" if had_error else "")
         )
         mdl = aux_model or await self.get_aux_model(chat_id)
-        with telemetry_scope(chat_id=int(chat_id), user_id=int(sender_id or 0), msg_id=int(msg_id or 0), turn_id=(source_turn_id or None)):
+        with await self._history_scope(chat_id), telemetry_scope(chat_id=int(chat_id), user_id=int(sender_id or 0), msg_id=int(msg_id or 0), turn_id=(source_turn_id or None)):
             res = await asyncio.wait_for(
                 self.llm.chat_complete(
                     [
@@ -2040,7 +2049,7 @@ class MemoryManager:
             "АКТИВНЫЕ ЗАПИСИ:\n" + "\n".join(lines[:45])
         )
         mdl = await self.get_aux_model(chat_id)
-        with telemetry_scope(chat_id=int(chat_id)):
+        with await self._history_scope(chat_id), telemetry_scope(chat_id=int(chat_id)):
             res = await self.llm.chat_complete(
                 [
                     {"role": "system", "content": _SYS_SLEEP_CONSOLIDATE},

@@ -273,6 +273,36 @@ def _track_turn(fn):
     return tracked
 
 
+def _scope_turn(fn):
+    from functools import wraps
+    from inspect import signature
+
+    params = signature(fn)
+
+    @wraps(fn)
+    async def tracked(self, *args, **kwargs):
+        from . import flight
+        from .llm import ihkdev_safety_scope
+        from .telemetry import current_scope
+        bound = params.bind(self, *args, **kwargs).arguments
+        cid, mid = bound["chat_id"], bound["msg_id"]
+        incoming = current_scope()
+        tid = incoming["turn_id"] if incoming["chat_id"] == cid and incoming["msg_id"] == mid else ""
+        self._active_turns_count = getattr(self, "_active_turns_count", 0) + 1
+        try:
+            with (
+                telemetry_scope(turn_id=tid or uuid.uuid4().hex[:16], chat_id=cid,
+                                user_id=int(bound["sender_id"] or 0), msg_id=mid),
+                ihkdev_safety_scope(allow_nsfw=bool(bound["chat"].get("allow_nsfw")), chat_id=cid),
+                flight.bind(self.db, bound.get("thread_id", 0)),
+            ):
+                return await fn(self, *args, **kwargs)
+        finally:
+            self._active_turns_count -= 1
+            self._last_turn_activity_ts = time.monotonic()
+    return tracked
+
+
 class SlavikUserbot:
     def __init__(self, settings: Settings, db: Database, llm: LLMClient):
         self.settings = settings
@@ -781,12 +811,12 @@ class SlavikUserbot:
                     tts_provider=str(p.get("tts_provider") or ""),
                 )
                 await self.db.set_setting(hash_key, code_hash)
-            elif p["id"] == "slavik" and existing_p.get("system_prompt") != p["system_prompt"]:
+            elif p["id"] == "slavik" or p["id"].startswith("slavik_"):
                 cur_db_hash = hashlib.sha256(str(existing_p.get("system_prompt") or "").encode("utf-8")).hexdigest()[:16]
-                is_stock = (prev_hash and cur_db_hash == prev_hash) or (
-                    not prev_hash and str(existing_p.get("system_prompt") or "").startswith("Ты — Славик (иногда тебя называют Слава")
-                )
-                if is_stock:
+                if cur_db_hash == code_hash:
+                    if prev_hash != code_hash:
+                        await self.db.set_setting(hash_key, code_hash)
+                elif prev_hash and cur_db_hash == prev_hash:
                     await self.db.upsert_persona(
                         p["id"], p["name"], p["description"], p["system_prompt"],
                         p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
@@ -794,7 +824,7 @@ class SlavikUserbot:
                         tts_provider=str(existing_p.get("tts_provider") or p.get("tts_provider") or ""),
                     )
                     await self.db.set_setting(hash_key, code_hash)
-                    log.info("Auto-synced stock persona 'slavik' to latest HuntYourMind prompt (%s)", code_hash)
+                    log.info("Auto-synced stock persona %s (%s)", p["id"], code_hash)
         existing_lore_rows = await self.db.list_lore(raw=True)
         existing_lore_by_slug = {str(r["slug"]): r for r in existing_lore_rows}
         for item in DEFAULT_LORE:
@@ -1983,7 +2013,12 @@ class SlavikUserbot:
         except Exception as e:
             log.debug("Auto-STT skipped chat=%s msg=%s: %s", chat_id, getattr(msg, "id", 0), e)
 
-    async def _auto_archive_chat_media(
+    async def _auto_archive_chat_media(self, msg, *, chat_id: int, chat: dict[str, Any], **kwargs) -> None:
+        from .llm import ihkdev_safety_scope
+        with ihkdev_safety_scope(allow_nsfw=bool(chat.get("allow_nsfw")), chat_id=chat_id):
+            await self._archive_media_scoped(msg, chat_id=chat_id, chat=chat, **kwargs)
+
+    async def _archive_media_scoped(
         self,
         msg,
         *,
@@ -4788,6 +4823,7 @@ class SlavikUserbot:
         return "; ".join(bits)
 
     @_track_turn
+    @_scope_turn
     async def _generate_and_send_reply(
         self,
         chat: dict[str, Any],
@@ -4815,25 +4851,11 @@ class SlavikUserbot:
     ) -> None:
         from . import flight
         from .telemetry import current_scope
-        incoming = current_scope()
-        turn_id = (incoming["turn_id"] if incoming["chat_id"] == chat_id and incoming["msg_id"] == msg_id else "") or uuid.uuid4().hex[:16]
+        turn_id = current_scope()["turn_id"]
         _pre_t0 = time.monotonic()
         # Where the time before the coach goes, step by step (20.12: 2.4 s median, not yet broken down)
         _pre_marks: list[tuple[str, float]] = [("start", _pre_t0)]
-        self._active_turns_count = int(getattr(self, "_active_turns_count", 0) or 0) + 1
         self._last_turn_activity_ts = _pre_t0
-        _scope_cm = telemetry_scope(
-            turn_id=turn_id,
-            chat_id=int(chat_id),
-            user_id=int(sender_id or 0),
-            msg_id=int(msg_id or 0),
-        )
-        _scope_cm.__enter__()
-        from .llm import ihkdev_safety_scope as _ihkdev_safety_scope
-        _ihkdev_cm = _ihkdev_safety_scope(allow_nsfw=bool(chat.get("allow_nsfw", 0)), chat_id=int(chat_id))
-        _ihkdev_cm.__enter__()
-        _flight_cm = flight.bind(self.db, thread_id)
-        _flight_cm.__enter__()
         flight.record("started", dict(trigger=trigger_text, kind=trigger_kind))
         try:
             if decision_log_id and hasattr(self.db, "link_decision_turn"):
@@ -4844,6 +4866,9 @@ class SlavikUserbot:
         except Exception:
             pass
         eff_is_owner = (int(sender_id) == int(self.settings.owner_id)) if is_owner is None else bool(is_owner)
+        from .persona import NSFW_ONLY_PERSONA_IDS
+        if not chat.get("allow_nsfw") and chat.get("persona_id") in NSFW_ONLY_PERSONA_IDS:
+            chat = {**chat, "persona_id": "slavik"}
         persona = await self.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
         win_meta: Optional[dict[str, Any]] = None
         try:
@@ -5682,6 +5707,7 @@ class SlavikUserbot:
             _sc_int = resolve_turn_style_intensity(
                 _base_sc_int,
                 chat_override=_chat_int_ov,
+                allow_nsfw=bool(chat.get("allow_nsfw")),
                 persona_id=str(chat.get("persona_id") or ""),
                 pinned_facets=str(chat.get("persona_facets") or ""),
             )
@@ -5771,6 +5797,7 @@ class SlavikUserbot:
             _sc_int = resolve_turn_style_intensity(
                 _base_sc_int,
                 chat_override=_chat_int_ov,
+                allow_nsfw=bool(chat.get("allow_nsfw")),
                 persona_id=str(chat.get("persona_id") or ""),
                 pinned_facets=str(chat.get("persona_facets") or ""),
                 affect_levels=affect.levels,
@@ -8051,9 +8078,6 @@ class SlavikUserbot:
             self._spawn_bg(self._maybe_notify_ai_reviewer())
         except Exception as e:
             log.debug("record_turn_trace skipped: %s", e)
-        finally:
-            self._active_turns_count = max(0, int(getattr(self, "_active_turns_count", 1) or 1) - 1)
-            self._last_turn_activity_ts = time.monotonic()
 
         # v37.18 (#8668/#8669): If Terra explicitly inspected a follow-up media message from the same sender
         # during this turn, mark it covered in _series_map so its queued follow-up turn does not double-reply.
@@ -8155,9 +8179,6 @@ class SlavikUserbot:
                     final_answer=final_text,
                 )
             )
-        _flight_cm.__exit__(None, None, None)
-        _ihkdev_cm.__exit__(None, None, None)
-        _scope_cm.__exit__(None, None, None)
 
     # Used ONLY for the lightweight non-blocking [turn_meta] hint to Slavik himself (Slavik decides whether to call chat_update!).
     _HEAVY_PROGRESS_TOOLS = frozenset({

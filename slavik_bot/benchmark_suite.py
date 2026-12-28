@@ -521,21 +521,22 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
     except Exception as e:
         cases.append(_case_result("telemetry_steps_json_and_delivery_hygiene", "tools_efficiency", "Наблюдаемость и доставка", passed=False, score=0.0, t0=t0, error=str(e)))
 
-    # 17. v9.6 50-Tool Schema <-> Read-Only Registry & Host read_skill Fast-Path
+    # 17. Tool Schema <-> Read-Only Registry & Host read_skill Fast-Path
     t0 = time.monotonic()
     try:
         from .tool_domains.schemas import TOOL_SCHEMAS
         from .tool_domains.primitives import exec_read_skill
 
-        names50 = [t["function"]["name"] for t in TOOL_SCHEMAS]
+        tool_names = [t["function"]["name"] for t in TOOL_SCHEMAS]
         t_sk = time.monotonic()
         sk_out = exec_read_skill(name="chat_leader_race_gif", include_api_help=["chat_sql"])
         sk_ms = (time.monotonic() - t_sk) * 1000.0
         ok17 = (
-            len(names50) == 54
-            and len(set(names50)) == 54
-            and "style_consult" in names50
-            and "chat_info" in names50
+            len(tool_names) == 55
+            and len(set(tool_names)) == 55
+            and {"video_director", "chat_ant_search", "web_search"} <= set(tool_names)
+            and "style_consult" in tool_names
+            and "chat_info" in tool_names
             and all(ToolExecutor.is_read_only_call(n) for n in ("read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult", "chat_info"))
             and not ToolExecutor.is_read_only_call("telegram_poll")
             and "chat_leader_race_gif" in sk_out
@@ -544,12 +545,12 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         )
         cases.append(_case_result(
             "v96_50_tools_and_host_read_skill", "tools_efficiency",
-            "Арсенал 52/52 тулов и мгновенный хостовый read_skill (<250мс без Docker)",
+            "Арсенал 55/55 инструментов и мгновенный хостовый read_skill (<250мс без Docker)",
             passed=ok17, score=100.0 if ok17 else 0.0, t0=t0,
-            detail=f"tools={len(names50)}, read_skill={sk_ms:.1f}ms",
+            detail=f"tools={len(tool_names)}, read_skill={sk_ms:.1f}ms",
         ))
     except Exception as e:
-        cases.append(_case_result("v96_50_tools_and_host_read_skill", "tools_efficiency", "Арсенал 52 тулов", passed=False, score=0.0, t0=t0, error=str(e)))
+        cases.append(_case_result("v96_50_tools_and_host_read_skill", "tools_efficiency", "Арсенал 55 инструментов", passed=False, score=0.0, t0=t0, error=str(e)))
 
     # 18. v9.6 chat_sql Red-Team Isolation & Read-Only Authorizer
     t0 = time.monotonic()

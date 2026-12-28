@@ -89,7 +89,8 @@ async def resolve_art_director_model(
                 cand,
                 allow_nsfw=True,
                 needs_vision=True,
-                has_cliproxy=bool(getattr(settings, "cliproxy_api_key", "") or getattr(settings, "cliproxy_base_url", "")),
+                has_cliproxy=bool(getattr(settings, "cliproxy_api_key", "")),
+                has_openrouter=bool(getattr(settings, "openrouter_api_key", "")),
                 has_google=bool(getattr(settings, "google_genai_api_keys", ())),
                 custom_models=str(getattr(settings, "custom_llm_models", "") or ""),
             )

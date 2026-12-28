@@ -83,6 +83,12 @@ def _sanitize_emoji(raw: str) -> str:
     return "😎"
 
 
+def _check_public_pack_scope() -> None:
+    from .llm import current_ihkdev_safety_scope
+    if current_ihkdev_safety_scope()["allow_nsfw"]:
+        raise PermissionError("Материалы 18+ не публикуются в открытом стикерпаке")
+
+
 class SlavikStickerPackManager:
     """Manages Slavik's official Telegram sticker pack via @Stickers + local DB sync."""
 
@@ -226,6 +232,7 @@ class SlavikStickerPackManager:
         convert_die_cut: bool = False,
     ) -> dict[str, Any]:
         """Add a sticker to Slavik's official Telegram sticker pack, sync to local DB, and return InputDocument."""
+        _check_public_pack_scope()
         em = _sanitize_emoji(emoji)
         fbytes, fname = await asyncio.to_thread(prepare_sticker_png_for_bot, raw_image_bytes, convert_die_cut=convert_die_cut)
 
@@ -346,6 +353,7 @@ class SlavikStickerPackManager:
         - If custom_pack_title is provided, creates a brand-new standalone public Telegram sticker pack.
         - Otherwise appends all stickers to Slavik's main official sticker pack (rolling over if near 120 cap).
         NEVER claims success or returns a dead t.me/addstickers URL if @Stickers rejected or GetStickerSet sees 0 new stickers."""
+        _check_public_pack_scope()
         if not items:
             raise ValueError("Пустой список стикеров")
         prepared: list[tuple[bytes, str, str, str]] = []
@@ -575,6 +583,7 @@ class SlavikStickerPackManager:
     ) -> dict[str, Any]:
         """Add a Telegram-compliant WEBM VP9 video sticker (<=512px, <=3s, <=256KB) to Slavik's official
         video sticker pack via @Stickers with strict GetStickerSet verification."""
+        _check_public_pack_scope()
         if not webm_bytes or len(webm_bytes) > 256 * 1024:
             raise ValueError(f"Видео-стикер должен быть непустым и <= 256 КБ (сейчас {len(webm_bytes or b'')} Б).")
         em = _sanitize_emoji(emoji)

@@ -79,7 +79,7 @@ async def test_ihkdev_aup_hard_blocks_nsfw_chat_even_without_fallback():
     s = Settings(
         custom_llm_base_url="https://api.ikhdev.net/v1",
         custom_llm_api_key="k-ikh",
-        custom_llm_models="gemini-4-helium,deepseek-v4.1-flash-1017,deepseek-v4.1-flash-1017-uncensored,glm-5.4",
+        custom_llm_models="gemini-4-helium,deepseek-v4.1-flash-1017,deepseek-v4.1-flash-1214,glm-5.4",
         cliproxy_api_key="k-cp",
         google_genai_api_keys=(),
     )
@@ -105,8 +105,8 @@ async def test_ihkdev_aup_hard_blocks_nsfw_chat_even_without_fallback():
             allow_fallback=False,
             session_key="advisor_world_-1002882360485",
         )
-    assert called_models == ["deepseek-v4.1-flash-1017-uncensored"]
-    assert res["model"] == "custom/deepseek-v4.1-flash-1017-uncensored"
+    assert called_models == ["deepseek-v4.1-flash-1214"]
+    assert res["model"] == "custom/deepseek-v4.1-flash-1214"
     await llm.close()
 
 
@@ -719,7 +719,7 @@ async def test_v3721_ikhdev_status_poller_skips_down_and_auto_recovers():
     s = Settings(
         custom_llm_base_url="https://api.ikhdev.net/v1",
         custom_llm_api_key="k-ikh",
-        custom_llm_models="glm-5.3-flash,glm-5.4,qwen3.8-max-0902,kimi-k3.1-pro,deepseek-v4.1-flash-1214-uncensored",
+        custom_llm_models="glm-5.3-flash,glm-5.4,qwen3.8-max-0902,kimi-k3.1-pro,deepseek-v4.1-flash-1214",
     )
     llm = LLMClient(s)
     assert llm._ikhdev_status_origin() == "https://ikhdev.net"
@@ -733,9 +733,9 @@ async def test_v3721_ikhdev_status_poller_skips_down_and_auto_recovers():
         resp.status_code = 200
         if url.endswith("/models"):
             ids = (
-                ["qwen3.8-max-0902", "kimi-k3.1-pro", "deepseek-v4.1-flash-1214-uncensored"]
+                ["qwen3.8-max-0902", "kimi-k3.1-pro", "deepseek-v4.1-flash-1214"]
                 if phase == 1
-                else ["qwen3.8-max-0902", "kimi-k3.1-pro", "deepseek-v4.1-flash-1214-uncensored", "glm-5.3-flash"]
+                else ["qwen3.8-max-0902", "kimi-k3.1-pro", "deepseek-v4.1-flash-1214", "glm-5.3-flash"]
             )
             resp.json.return_value = {"data": [{"id": x} for x in ids]}
         elif "/api/model-down.json" in url:
@@ -762,7 +762,8 @@ async def test_v3721_ikhdev_status_poller_skips_down_and_auto_recovers():
 
     # Stale status (>300s) fails open (never permanently blocks)
     llm._custom_down_models.add("qwen3.8-max-0902")
-    llm._custom_status_updated_mono -= 400.0
+    llm._custom_down_updated_mono -= 400.0
+    llm._custom_live_updated_mono -= 400.0
     assert llm._cooldown_remaining("custom/qwen3.8-max-0902") == 0.0
 
     # Non-IHKDEV provider never calls ikhdev.net
@@ -779,7 +780,7 @@ async def test_v3721_kimi_k3_omits_temperature_and_wins_18plus_routing():
     s = Settings(
         custom_llm_base_url="https://api.ikhdev.net/v1",
         custom_llm_api_key="k-ikh",
-        custom_llm_models="gemini-4-helium,qwen3.8-max-0902,kimi-k3.1-pro,deepseek-v4.1-flash-1214-uncensored,deepseek-v4.1-flash-1017",
+        custom_llm_models="gemini-4-helium,qwen3.8-max-0902,kimi-k3.1-pro,deepseek-v4.1-flash-1214,deepseek-v4.1-flash-1017",
         google_genai_api_keys=(),
     )
     llm = LLMClient(s)
@@ -817,14 +818,14 @@ async def test_v3721_kimi_k3_omits_temperature_and_wins_18plus_routing():
         )
     assert r_nsfw["model"] == "custom/qwen3.8-max-0902"
 
-    # NSFW creative advisor prioritizes Kimi K3.1 Pro -> Qwen 3.8 Max -> DeepSeek 1214 Uncensored
+    # NSFW creative advisor prioritizes Kimi K3.1 Pro -> Qwen 3.8 Max -> DeepSeek 1214
     cands_creative = _build_advisor_candidate_chain(
         llm, mode="creative", primary_model="custom/gemini-4-helium", allow_nsfw=True
     )
     assert cands_creative[:3] == [
         "custom/kimi-k3.1-pro",
         "custom/qwen3.8-max-0902",
-        "custom/deepseek-v4.1-flash-1214-uncensored",
+        "custom/deepseek-v4.1-flash-1214",
     ]
     await llm.close()
 

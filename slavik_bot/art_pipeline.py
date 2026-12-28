@@ -3017,23 +3017,26 @@ class ArtPipeline:
         """The chat's own image model, otherwise the global one. A spent limit is a refusal, never another model."""
         mdl = chat.get("image_model_override") or await self.db.get_setting("image_model", self.settings.default_image_model)
         if bool(chat.get("allow_nsfw", 0)):
-            from .llm import ihkdev_permissive_substitute, is_ihkdev_strict_model
+            from .llm import is_ihkdev_strict_model
             if is_ihkdev_strict_model(mdl):
-                return ihkdev_permissive_substitute(
-                    mdl,
-                    allow_nsfw=True,
-                    is_image_gen=True,
-                    has_cliproxy=bool(self.settings.cliproxy_api_key or self.settings.cliproxy_base_url),
-                )
+                return next(iter(self.llm._ihkdev_safe_substitutes(mdl, allow_nsfw=True, is_image_gen=True)), "")
         return mdl
 
-    async def _repair_model_for(self, *, use_in_place: bool, as_sticker: bool, fallback_model: str) -> str:
+    async def _repair_model_for(self, *, use_in_place: bool, as_sticker: bool, fallback_model: str, allow_nsfw: bool = False) -> str:
         """Resolve which image model performs post-QA surgical in-place repair.
         v37.18 (art_1): Defaults to `fallback_model` (e.g. gpt-image-2.6, proven surgical 9.45% pixel edit)
         instead of fragile muse/image; uses an explicit `art_repair_model` override only when configured & healthy."""
+        from .llm import current_ihkdev_safety_scope, is_ihkdev_strict_model
+        adult = allow_nsfw or current_ihkdev_safety_scope()["allow_nsfw"]
+        if adult and is_ihkdev_strict_model(fallback_model):
+            fallback_model = next(iter(self.llm._ihkdev_safe_substitutes(
+                fallback_model, allow_nsfw=True, is_image_gen=True,
+            )), "")
         if as_sticker or not use_in_place:
             return fallback_model
         cfg = str(await self.db.get_setting("art_repair_model", "") or "").strip()
+        if adult and is_ihkdev_strict_model(cfg):
+            return fallback_model
         low = cfg.lower()
         if not cfg or low in ("same", "default", "off", "none", "auto_same"):
             return fallback_model
@@ -3226,34 +3229,34 @@ class ArtPipeline:
         task.add_done_callback(_cleanup_art_task)
         return job
 
+    async def _effective_allow_nsfw(self, chat, ref_msg_chat_map, ref_media_ids):
+        from .llm import current_ihkdev_safety_scope
+        if chat.get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"]:
+            return True
+        cids = {int(c) for c in (ref_msg_chat_map or {}).values() if int(c or 0) < 0}
+        try:
+            for media_id in ref_media_ids or ():
+                item = await self.db.get_media_item(int(media_id))
+                if item and int(item.get("chat_id") or 0) < 0:
+                    cids.add(int(item["chat_id"]))
+            for cid in cids:
+                source = await self.db.get_chat(cid)
+                if not source or source.get("allow_nsfw"):
+                    return True
+        except Exception:
+            log.warning("Cannot verify art reference provenance", exc_info=True)
+            return True
+        return False
+
     async def _observed_job(self, run, **params):
         from .flight import bind, record
         from .llm import ihkdev_safety_scope
         from .telemetry import current_turn_id, telemetry_scope, emit_event
-        job=params["job"]
-        chat_p = params.get("chat") if isinstance(params.get("chat"), dict) else {}
-        eff_nsfw = bool(chat_p.get("allow_nsfw", 0))
-        # Escalate IHKDEV AUP safety scope if any cross-group ref in a DM art job originates from an allow_nsfw=1 group!
-        if not eff_nsfw and self.db is not None:
-            ref_cids_chk: set[int] = set()
-            for _src_c in (params.get("ref_msg_chat_map") or {}).values():
-                if int(_src_c or 0) < 0:
-                    ref_cids_chk.add(int(_src_c))
-            for _mv_id in (params.get("ref_media_ids") or ())[:6]:
-                try:
-                    _mv_r = await self.db.get_media_item(int(_mv_id)) if hasattr(self.db, "get_media_item") else None
-                    if _mv_r and int(_mv_r.get("chat_id") or 0) < 0:
-                        ref_cids_chk.add(int(_mv_r["chat_id"]))
-                except Exception:
-                    pass
-            for _rc in ref_cids_chk:
-                try:
-                    _rchat = await self.db.get_chat(_rc)
-                    if _rchat and bool(_rchat.get("allow_nsfw", 0)):
-                        eff_nsfw = True
-                        break
-                except Exception:
-                    pass
+        job = params["job"]
+        eff_nsfw = await self._effective_allow_nsfw(
+            params.get("chat") or {}, params.get("ref_msg_chat_map"), params.get("ref_media_ids")
+        )
+        params["effective_allow_nsfw"] = eff_nsfw
         task=current_turn_id()
         with telemetry_scope(turn_id="art-"+job.job_id,chat_id=job.chat_id,user_id=job.user_id,
                              msg_id=job.reply_to_msg_id),ihkdev_safety_scope(
@@ -3301,6 +3304,7 @@ class ArtPipeline:
         album_slot: int = -1,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         allowed_ref_chat_ids: Optional[list[int]] = None,
+        effective_allow_nsfw: Optional[bool] = None,
     ) -> None:
         from . import art_evidence, flight
         flight.record("art.started",dict(request=job.raw_request,ask=job.ask,refs=ref_msg_ids),
@@ -3311,20 +3315,13 @@ class ArtPipeline:
             ref_msg_ids, ref_media_ids, ref_urls, extra_ref_paths = [], [], [], []
             participant_names, include_sender_avatar = [], False
         t0 = time.monotonic()
-        allow_nsfw = bool(chat.get("allow_nsfw", 0))
+        from .llm import current_ihkdev_safety_scope
+        if effective_allow_nsfw is None:
+            effective_allow_nsfw = await self._effective_allow_nsfw(chat, ref_msg_chat_map, ref_media_ids)
+        allow_nsfw = bool(effective_allow_nsfw or chat.get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"])
+        chat = {**chat, "allow_nsfw": int(allow_nsfw)}
         _ref_cmap = {int(k): int(v) for k, v in (ref_msg_chat_map or {}).items()}
         _allowed_rcids = [int(x) for x in (allowed_ref_chat_ids or ()) if int(x) < 0]
-        # If any cross-group ref in a DM art job originates from an allow_nsfw=1 group, escalate AUP protection for IHKDEV!
-        if not allow_nsfw and _ref_cmap and self.db is not None:
-            for _src_c in set(_ref_cmap.values()):
-                if _src_c != int(job.chat_id):
-                    try:
-                        _sc_row = await self.db.get_chat(_src_c)
-                        if _sc_row and bool(_sc_row.get("allow_nsfw", 0)):
-                            allow_nsfw = True
-                            break
-                    except Exception:
-                        pass
         me_uid = 0
         concepts_task: Optional[asyncio.Task] = None
         creative_meta: dict[str, Any] = {}
@@ -3909,7 +3906,7 @@ class ArtPipeline:
                         try:
                             if use_in_place:
                                 repair_model = await self._repair_model_for(
-                                    use_in_place=True, as_sticker=bool(as_sticker), fallback_model=img_model
+                                    use_in_place=True, as_sticker=bool(as_sticker), fallback_model=img_model, allow_nsfw=allow_nsfw
                                 )
                                 used_repair_model = repair_model
                                 if repair_model.startswith("muse/"):
@@ -4676,10 +4673,15 @@ class ArtPipeline:
         thread_id: int = 0,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         allowed_ref_chat_ids: Optional[list[int]] = None,
+        effective_allow_nsfw: Optional[bool] = None,
     ) -> None:
         job.status = "running"
         t0 = time.monotonic()
-        allow_nsfw = bool(chat.get("allow_nsfw", 0))
+        from .llm import current_ihkdev_safety_scope
+        if effective_allow_nsfw is None:
+            effective_allow_nsfw = await self._effective_allow_nsfw(chat, ref_msg_chat_map, ref_media_ids)
+        allow_nsfw = bool(effective_allow_nsfw or chat.get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"])
+        chat = {**chat, "allow_nsfw": int(allow_nsfw)}
         _ref_cmap_s = {int(k): int(v) for k, v in (ref_msg_chat_map or {}).items()}
         _allowed_rcids_s = [int(x) for x in (allowed_ref_chat_ids or ()) if int(x) < 0]
         cols, rows = (3, 2) if count >= 6 else (2, 2)

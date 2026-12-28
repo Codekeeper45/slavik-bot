@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import random
 import re
 import tempfile
@@ -739,28 +740,38 @@ _GOOGLE_FREE_STT_EXTRA_MODELS = frozenset()
 # Official IHKDEV policy (2026-12-28): strict AUP applies to Claude, Gemini, and GPT families on
 # `custom/*` (IHKDEV). Permissive IHKDEV models (DeepSeek incl. uncensored, GLM, Qwen, Kimi, Muse,
 # MiniMax) and non-IHKDEV routes (CLIProxy ChatGPT accounts, direct Google keys, Muse) are exempt.
-_IHKDEV_SAFETY_CTX: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
-    "ihkdev_safety_scope",
-    default={"allow_nsfw": False, "chat_id": 0},
+_IHKDEV_SAFETY_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "ihkdev_safety_scope", default=None,
 )
 
 
 @contextmanager
 def ihkdev_safety_scope(*, allow_nsfw: bool = False, chat_id: int = 0) -> Iterator[None]:
-    """Async-safe chat safety scope propagated into every outgoing LLM/Vision/Image call."""
-    prev = _IHKDEV_SAFETY_CTX.get()
-    eff_nsfw = bool(allow_nsfw or (prev.get("allow_nsfw", False) if isinstance(prev, dict) else False))
-    eff_cid = int(chat_id or (prev.get("chat_id", 0) if isinstance(prev, dict) else 0))
-    tok = _IHKDEV_SAFETY_CTX.set({"allow_nsfw": eff_nsfw, "chat_id": eff_cid})
+    """Local provenance plus a turn marker shared by child tasks (wait_for/gather)."""
+    prev = _IHKDEV_SAFETY_CTX.get() or {}
+    tok = _IHKDEV_SAFETY_CTX.set({
+        "allow_nsfw": bool(allow_nsfw or prev.get("allow_nsfw")),
+        "chat_id": int(chat_id or prev.get("chat_id", 0)),
+        "escalated": prev.get("escalated") or asyncio.Event(),
+    })
     try:
         yield
     finally:
         _IHKDEV_SAFETY_CTX.reset(tok)
 
 
+def escalate_ihkdev_nsfw() -> None:
+    """Keep authorized cross-chat reads protected until the outer scope exits."""
+    ctx = _IHKDEV_SAFETY_CTX.get()
+    if ctx is not None:
+        ctx["escalated"].set()
+
+
 def current_ihkdev_safety_scope() -> dict[str, Any]:
-    val = _IHKDEV_SAFETY_CTX.get()
-    return dict(val) if isinstance(val, dict) else {"allow_nsfw": False, "chat_id": 0}
+    ctx = _IHKDEV_SAFETY_CTX.get()
+    if ctx is None:
+        return {"allow_nsfw": False, "chat_id": 0}
+    return {"allow_nsfw": ctx["allow_nsfw"] or ctx["escalated"].is_set(), "chat_id": ctx["chat_id"]}
 
 
 _IHKDEV_STRICT_WIRE_RE = re.compile(
@@ -809,6 +820,7 @@ _IHKDEV_HARD_MINOR_RE = re.compile(
 _IHKDEV_HARD_NSFW_RE = re.compile(
     r"(?<![a-zа-яё0-9])(?:"
     r"хента[йяюем]\w*|hentai\w*|порно\w*|porn\w*|rule\s*34|r34\b"
+    r"|explicit\s+sex(?:ual)?|sex\s+(?:scene|tape|act)s?|sexually\s+explicit|nsfw|hardcore\s+sex"
     r"|эротик\w*|эротич\w*|erotic\w*|фетиш\w*|fetish\w*|бдсм|bdsm\b"
     r"|минет\w*|кунилингус\w*|куни\b|анал(?:ьн\w*|а|ом|у|е|\b)|секс(?:уальн\w*|\b)"
     r"|соити[еяю]\w*|половой\s+акт|оргазм\w*|мастурб\w*|онанизм\w*|дроч(?:и[тлш]|у|к\w*)|подр[оа]ч\w*"
@@ -828,7 +840,7 @@ _IHKDEV_HARD_NSFW_RE = re.compile(
 # Tier 2: Suggestive / borderline triggers -> verified via free Google Decisions API (`gemini-decision-2`), fail-closed.
 _IHKDEV_BORDERLINE_RE = re.compile(
     r"(?<![a-zа-яё0-9])(?:"
-    r"nsfw\b|18\+|бикини\b|bikini\b|lingerie\b|нижн(?:ем|ее|его)\s+бель[еяю]|купальник\w*"
+    r"seductive|sensual|suggestive|undress\w*|lewd|sexy|sexual\w*|adult\s+content|18\+|бикини\b|bikini\b|lingerie\b|нижн(?:ем|ее|его)\s+бель[еяю]|купальник\w*"
     r"|onlyfans\b|онлифанс\w*|фурри\b|furry\b|erp\b|эро-?рол\w*|ролев\w*\s+18"
     r"|раздень\w*|раздева\w*|соблазн\w*|возбужд\w*|возбуди\w*|похот\w*|пикантн\w*|откровенн\w*\s+(?:фото|арт|сцен|наряд|одежд|поз)"
     r"|клубничк\w*|взросл\w*\s+контент|малолет\w*|школьниц\w*|детск\w*\s+персонаж"
@@ -844,21 +856,34 @@ def _extract_ihkdev_scan_payload(
     prompt_text: str = "",
     inline_images: Optional[list[tuple[bytes, str]]] = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Extract scannable text & up to 2 inline image blocks from outgoing messages/prompt."""
+    """Extract text, audio and up to six inline images for Decisions. Flag anything unverifiable."""
     chunks: list[str] = []
-    imgs: list[dict[str, Any]] = []
+    media: list[dict[str, Any]] = []
     if prompt_text:
         chunks.append(_IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", str(prompt_text)))
-    for raw_b, mime_b in (inline_images or ())[:2]:
+    for raw_b, mime_b in (inline_images or ())[:6]:
         if raw_b:
-            imgs.append({
+            media.append({
                 "type": "image",
                 "data": base64.b64encode(raw_b).decode("ascii"),
                 "mime_type": str(mime_b or "image/jpeg"),
             })
-    for idx_m, m in enumerate(messages or ()):
+    n_images = len(media)
+    if inline_images and len(inline_images) > 6:
+        media.append({"type": "unverified", "kind": "image_overflow"})
+    for m in messages or ():
         if not isinstance(m, dict):
             continue
+        for call in m.get("tool_calls") or ():
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict) and fn.get("arguments"):
+                args = fn["arguments"]
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        pass
+                chunks.append(str(args))
         role = str(m.get("role") or "").strip().lower()
         content = m.get("content")
         # For system message at index 0, strip static boilerplate before scanning; always scan full user/assistant/tool & trailing system blocks.
@@ -877,61 +902,104 @@ def _extract_ihkdev_scan_payload(
                         t_val = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
                     if t_val.strip():
                         chunks.append(t_val)
-                elif ptype == "image_url" and len(imgs) < 2:
-                    url = str(((part.get("image_url") or {}) if isinstance(part.get("image_url"), dict) else {}).get("url") or "")
+                elif ptype == "input_audio":
+                    audio = part.get("input_audio")
+                    fmt = str(audio.get("format") or "").lower() if isinstance(audio, dict) else ""
+                    if fmt in ("wav", "mp3") and audio.get("data"):
+                        media.append({"type": "audio", "data": audio["data"],
+                                      "mime_type": "audio/mpeg" if fmt == "mp3" else "audio/wav"})
+                    else:
+                        media.append({"type": "unverified", "kind": "audio"})
+                elif ptype in ("video_url", "file"):
+                    media.append({"type": "unverified", "kind": ptype})
+                elif ptype in ("image_url", "input_image"):
+                    n_images += 1
+                    if n_images > 6:
+                        media.append({"type": "unverified", "kind": "image_overflow"})
+                        continue
+                    image = part.get("image_url")
+                    url = str((image.get("url") if isinstance(image, dict) else image) or "")
                     if url.startswith("data:") and ";base64," in url:
                         head, b64 = url.split(";base64,", 1)
                         mime = head[5:].strip() or "image/jpeg"
-                        imgs.append({"type": "image", "data": b64, "mime_type": mime})
-    return "\n".join(chunks), imgs
+                        media.append({"type": "image", "data": b64, "mime_type": mime})
+                    else:
+                        media.append({"type": "unverified", "kind": "remote_image"})
+    return "\n".join(chunks), media
 
 
-def ihkdev_permissive_substitute(
+def _parse_custom_down(data: Optional[dict], now: float) -> Optional[set[str]]:
+    """Invalid snapshots do not refresh the TTL of the last known good map."""
+    if not isinstance(data, dict):
+        return None
+    down = set()
+    for name, value in data.items():
+        if not isinstance(name, str) or not name.strip():
+            return None
+        if value is None or value is False:
+            continue
+        if value is not True:
+            try:
+                stamp = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(stamp):
+                return None
+            if stamp > 1e12:
+                stamp /= 1000
+            if stamp <= 0 or now - stamp > 900:
+                continue
+        down.add(name.strip().lower())
+    return down
+
+
+IHKDEV_TEXT_CHAIN = (
+    "custom/qwen3.8-max-0902",
+    "custom/deepseek-v4.1-flash-1214",
+    "custom/kimi-k3.1-pro",
+)
+
+
+def ihkdev_permissive_substitutes(
     model_spec: str,
     *,
     allow_nsfw: bool = False,
     needs_vision: bool = False,
     is_image_gen: bool = False,
-    has_cliproxy: bool = True,
+    has_cliproxy: bool = False,
     has_google: bool = False,
     custom_models: str = "",
-) -> str:
-    """Return a non-strict substitute when IHKDEV AUP guard blocks `custom/(claude|gemini|gpt)`."""
-    cm_low = str(custom_models or "").lower()
+    has_muse: bool = False,
+    has_openrouter: bool = False,
+) -> list[str]:
+    """Exact configured IDs only. Never infer availability from an endpoint URL."""
+    ids = {v.strip().lower().removeprefix(CUSTOM_PREFIX) for v in custom_models.replace("\n", ",").split(",")}
     if is_image_gen:
-        if has_cliproxy:
-            return "gpt-image-2.6"
-        return MUSE_IMAGE_SPEC
+        return (["gpt-image-2.6"] if has_cliproxy else []) + ([MUSE_IMAGE_SPEC] if has_muse else [])
     if needs_vision:
-        if has_cliproxy:
-            return TERRA
-        if "qwen4-max" in cm_low:
-            return f"{CUSTOM_PREFIX}qwen4-max"
-        if has_google and not allow_nsfw:
-            return "gemini-3.5-flash-lite"
-        return "openrouter/meta/muse-ember-1.1"
-    if allow_nsfw:
-        for wire in (
-            "qwen3.8-max-0902",
-            "deepseek-v4.1-flash-1214-uncensored",
-            "kimi-k3.1-pro",
-            "deepseek-v4.1-flash-1017-uncensored",
-        ):
-            if wire in cm_low:
-                return f"{CUSTOM_PREFIX}{wire}"
-    for wire in (
-        "deepseek-v4.1-flash-1214-uncensored",
-        "qwen3.8-max-0902",
-        "deepseek-v4.1-flash-1017",
-        "deepseek-v4.1-flash-1214",
-        "kimi-k3.1-pro",
-        "glm-5.4",
-        "qwen4-max",
-        "glm-5.3-flash",
-    ):
-        if wire in cm_low:
-            return f"{CUSTOM_PREFIX}{wire}"
-    return f"{CUSTOM_PREFIX}deepseek-v4.1-flash-1017" if cm_low else "gpt-6-luna"
+        return (
+            ([TERRA] if has_cliproxy else [])
+            + (["custom/qwen4-max"] if "qwen4-max" in ids else [])
+            + (["gemini-3.5-flash-lite"] if has_google and not allow_nsfw else [])
+            + (["openrouter/meta/muse-ember-1.1"] if has_openrouter else [])
+        )
+    pool = IHKDEV_TEXT_CHAIN
+    if not allow_nsfw:
+        pool = (*pool, "custom/deepseek-v4.1-flash-1017", "custom/glm-5.4",
+                "custom/qwen4-max", "custom/glm-5.3-flash")
+    return [m for m in pool if m.removeprefix(CUSTOM_PREFIX) in ids] + (["gpt-6-luna"] if has_cliproxy else [])
+
+
+def ihkdev_permissive_substitute(model_spec: str, **kwargs: Any) -> str:
+    """Single-model compatibility for art configuration resolvers."""
+    return next(iter(ihkdev_permissive_substitutes(model_spec, **kwargs)), "")
+
+
+def _insert_substitutes(candidates: list[str], idx: int, replacements: list[str]) -> str:
+    attempted = set(candidates[:idx])
+    fresh = [m for m in replacements if m not in attempted]
+    candidates[idx:] = fresh + [m for m in candidates[idx:] if m not in fresh]
+    return next((m for m in candidates[idx:] if not is_ihkdev_strict_model(m)), "")
 
 
 def is_allowed_on_free_google_keys(wire_model: str, *, purpose: str = "") -> bool:
@@ -998,7 +1066,8 @@ class LLMClient:
         self._custom_down_models: set[str] = set()
         self._custom_live_models: set[str] = set()
         self._custom_gateway_down_until: float = 0.0
-        self._custom_status_updated_mono: float = 0.0
+        self._custom_generation = 0
+        self._custom_live_updated_mono = self._custom_down_updated_mono = 0.0
         self._custom_status_last_err: str = ""
         self._usage_cb: Optional[Any] = None
         self.health = ProviderHealth()
@@ -1008,6 +1077,7 @@ class LLMClient:
     def configure_custom_provider(self, base_url: str = "", api_key: str = "", models: str = "") -> None:
         """The OpenAI-compatible provider: panel values (SQLite) first, then .env. Specs `custom/<model>` go there."""
         st = self.settings
+        self._custom_generation += 1
         previous = (getattr(self, "custom_base_url", None), getattr(self, "custom_api_key", None))
         self.custom_base_url = str(base_url or getattr(st, "custom_llm_base_url", "") or "").strip().rstrip("/")
         self.custom_api_key = str(api_key or getattr(st, "custom_llm_api_key", "") or "").strip()
@@ -1021,7 +1091,7 @@ class LLMClient:
             self._custom_down_models = set()
             self._custom_live_models = set()
             self._custom_gateway_down_until = 0.0
-            self._custom_status_updated_mono = 0.0
+            self._custom_live_updated_mono = self._custom_down_updated_mono = 0.0
             for key in list(self._model_cooldowns):
                 if key.startswith(CUSTOM_PREFIX):
                     self._model_cooldowns.pop(key)
@@ -1074,47 +1144,33 @@ class LLMClient:
         if health_url:
             tasks.append(_get_json(health_url, headers={"User-Agent": "slavik-bot/1.0"}))
 
+        generation = self._custom_generation
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        if generation != self._custom_generation or (base, key) != (self.custom_base_url, self.custom_api_key):
+            return {"ok": False, "reason": "config_changed"}
         updated_any = False
-        now_s = time.time()
+        now_m = time.monotonic()
 
-        # 1. /v1/models (exact live models for this key/group)
-        r_models = results[0] if results else None
-        if isinstance(r_models, tuple) and r_models[0] == 200 and isinstance(r_models[1], dict):
-            data_list = r_models[1].get("data") or []
-            live_set = {
-                str(m.get("id") or "").strip().lower()
-                for m in data_list
-                if isinstance(m, dict) and str(m.get("id") or "").strip()
-            }
-            if live_set:
-                self._custom_live_models = live_set
-                updated_any = True
+        def body(index: int) -> Optional[dict]:
+            result = results[index]
+            if isinstance(result, tuple) and result[0] == 200 and isinstance(result[1], dict):
+                return result[1]
+            return None
 
-        # 2. /api/model-down.json (IHKDEV public real-time down map)
-        if origin and len(results) >= 2:
-            r_down = results[1]
-            if isinstance(r_down, tuple) and r_down[0] == 200 and isinstance(r_down[1], dict):
-                prev_down = set(self._custom_down_models)
-                new_down: set[str] = set()
-                for mk, ts_v in r_down[1].items():
-                    mks = str(mk or "").strip().lower()
-                    if not mks:
-                        continue
-                    # Keep entries with fresh timestamp (within 15 min) or non-numeric marker
-                    if isinstance(ts_v, (int, float)) and ts_v > 0 and (now_s - float(ts_v)) > 900.0:
-                        continue
-                    new_down.add(mks)
-                self._custom_down_models = new_down
+        data = (body(0) or {}).get("data")
+        if isinstance(data, list) and all(
+            isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip() for m in data
+        ):
+            self._custom_live_models = {m["id"].strip().lower() for m in data}
+            self._custom_live_updated_mono = now_m
+            updated_any = True
+
+        if origin:
+            down = _parse_custom_down(body(1), time.time())
+            if down is not None:
+                self._custom_down_models = down
+                self._custom_down_updated_mono = now_m
                 updated_any = True
-                if new_down != prev_down:
-                    log.info(
-                        "IHKDEV status poll: live=%d down=%d (+%s -%s)",
-                        len(self._custom_live_models),
-                        len(new_down),
-                        sorted(new_down - prev_down)[:6],
-                        sorted(prev_down - new_down)[:6],
-                    )
 
         # 3. /healthz (IHKDEV gateway pulse)
         if health_url and len(results) >= 3:
@@ -1129,7 +1185,6 @@ class LLMClient:
                     log.warning("IHKDEV /healthz returned HTTP %s — pausing custom gateway for 45s", code_hz)
 
         if updated_any:
-            self._custom_status_updated_mono = time.monotonic()
             self._custom_status_last_err = ""
         else:
             self._custom_status_last_err = "poll_failed"
@@ -1206,15 +1261,14 @@ class LLMClient:
             gw_rem = float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0) - now_m
             if gw_rem > rem:
                 rem = gw_rem
-            st_upd = float(getattr(self, "_custom_status_updated_mono", 0.0) or 0.0)
-            if st_upd > 0.0 and (now_m - st_upd) < 300.0:
-                wire = low_spec[len(CUSTOM_PREFIX):].strip()
-                if wire in (getattr(self, "_custom_down_models", None) or ()):
-                    rem = max(rem, 90.0)
-                else:
-                    live_set = getattr(self, "_custom_live_models", None) or ()
-                    if live_set and wire not in live_set:
-                        rem = max(rem, 90.0)
+            wire = low_spec[len(CUSTOM_PREFIX):].strip()
+            if (self._custom_down_updated_mono and now_m - self._custom_down_updated_mono < 300
+                    and wire in self._custom_down_models):
+                rem = max(rem, 90.0)
+            if (self._custom_live_updated_mono and now_m - self._custom_live_updated_mono < 300
+                    and self._custom_live_models and wire != "jev-1.14"
+                    and wire not in self._custom_live_models and self._ikhdev_status_origin()):
+                rem = max(rem, 90.0)
         elif low_spec in ("muse-chat", MUSE_IMAGE_SPEC):
             rem = self.health.remaining(low_spec)
         elif low_spec.startswith("openrouter/"):
@@ -1367,30 +1421,36 @@ class LLMClient:
         cands = [prim] + [m for m in pool if m != prim]
         if nsfw_active:
             cands = [m for m in cands if not is_ihkdev_strict_model(m)]
-            if not cands:
-                cands = [self._ihkdev_safe_substitute(prim, allow_nsfw=True)]
+            if is_ihkdev_strict_model(prim):
+                _insert_substitutes(cands, 0, self._ihkdev_safe_substitutes(prim, allow_nsfw=True))
         ordered = self._order_candidates_by_cooldown(cands)
         return ordered[0] if ordered else prim
 
-    def _ihkdev_safe_substitute(
+    def _ihkdev_safe_substitutes(
         self,
         model_spec: str,
         *,
         allow_nsfw: bool = False,
         needs_vision: bool = False,
         is_image_gen: bool = False,
-    ) -> str:
-        has_cliproxy = bool(self.settings.cliproxy_api_key or self.settings.cliproxy_base_url)
+    ) -> list[str]:
+        has_cliproxy = bool(self.settings.cliproxy_api_key)
         has_google = bool(self.settings.google_genai_api_keys)
-        return ihkdev_permissive_substitute(
+        configured = self.custom_models_raw
+        if not configured.strip() and self._custom_live_updated_mono and time.monotonic() - self._custom_live_updated_mono < 300:
+            configured = ",".join(self._custom_live_models)
+        options = ihkdev_permissive_substitutes(
             model_spec,
+            has_muse=bool(self.settings.muse_image_api_key),
+            has_openrouter=bool(self.settings.openrouter_api_key),
             allow_nsfw=allow_nsfw,
             needs_vision=needs_vision,
             is_image_gen=is_image_gen,
             has_cliproxy=has_cliproxy,
             has_google=has_google,
-            custom_models=str(getattr(self, "custom_models_raw", "") or self.settings.custom_llm_models or ""),
+            custom_models=configured,
         )
+        return [m for m in options if self._cooldown_remaining(m) <= 0]
 
     async def _ihkdev_aup_risk_reason(
         self,
@@ -1408,20 +1468,25 @@ class LLMClient:
         scope = current_ihkdev_safety_scope()
         if allow_nsfw_hint or bool(scope.get("allow_nsfw", False)):
             return "chat_allow_nsfw"
-        scan_text, img_blocks = _extract_ihkdev_scan_payload(
+        scan_text, media_blocks = _extract_ihkdev_scan_payload(
             messages, prompt_text=prompt_text, inline_images=inline_images
         )
+        for block in media_blocks:
+            if block["type"] == "unverified":
+                return block["kind"] + "_unverified"
         if scan_text:
             if _IHKDEV_HARD_MINOR_RE.search(scan_text):
                 return "hard_minor_risk"
             if _IHKDEV_HARD_NSFW_RE.search(scan_text):
                 return "hard_nsfw_text"
         borderline_m = _IHKDEV_BORDERLINE_RE.search(scan_text) if scan_text else None
-        if not borderline_m and not img_blocks:
+        if not borderline_m and not media_blocks:
             return ""
-        # Tier 2: Verify borderline text OR inline images via direct official Google Decisions API (NOT IHKDEV!).
+        # Tier 2: Verify borderline text or inline media via direct official Google Decisions API (NOT IHKDEV!).
         if not self.has_google_decisions("gemini-decision-2"):
-            return "borderline_no_verifier" if borderline_m else ""
+            if media_blocks:
+                return "image_no_verifier" if any(p["type"] == "image" for p in media_blocks) else "audio_no_verifier"
+            return "borderline_no_verifier"
         snippet = ""
         if borderline_m and scan_text:
             s0 = max(0, borderline_m.start() - 600)
@@ -1430,11 +1495,11 @@ class LLMClient:
         elif scan_text:
             snippet = scan_text[-1800:]
         state_in: Any
-        if img_blocks:
+        if media_blocks:
             parts: list[dict[str, Any]] = []
             if snippet.strip():
                 parts.append({"type": "text", "text": snippet.strip()[:2400]})
-            parts.extend(img_blocks[:2])
+            parts.extend(media_blocks)
             state_in = parts
         else:
             state_in = snippet.strip()[:2800]
@@ -1442,7 +1507,7 @@ class LLMClient:
             "ihkdev_aup_risk": {
                 "type": "noul",
                 "instructions": (
-                    "Does this text or image contain explicit sexual content, erotica, pornography, nudity, "
+                    "Does this text, image or audio contain explicit sexual content, erotica, pornography, nudity, "
                     "NSFW/18+ adult sexual roleplay, or sexualized/suggestive depictions of minors or young-looking characters?"
                 ),
             }
@@ -1456,8 +1521,11 @@ class LLMClient:
                 timeout=1.8,
                 redact_telemetry=True,
             )
-            ans = ((res or {}).get("answers") or {}).get("ihkdev_aup_risk") or {}
-            score = float(ans.get("noul") if isinstance(ans, dict) and ans.get("noul") is not None else 0.0)
+            answers = res.get("answers") if isinstance(res, dict) else None
+            ans = answers.get("ihkdev_aup_risk") if isinstance(answers, dict) else None
+            score = ans.get("noul") if isinstance(ans, dict) else None
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                return "verifier_invalid"
             if score >= 0.38:
                 return f"decisions_aup_risk({score:.2f})"
             return ""
@@ -1475,11 +1543,13 @@ class LLMClient:
             rem = max(0.0, float(until) - now)
             if rem > 0.0:
                 cooldowns[str(mdl)] = {"retry_after_s": round(rem, 1), "reason": str(reason)}
-        st_upd = float(getattr(self, "_custom_status_updated_mono", 0.0) or 0.0)
+        st_upd = max(self._custom_live_updated_mono, self._custom_down_updated_mono)
         custom_status = {
             "live_count": len(getattr(self, "_custom_live_models", None) or ()),
             "down_count": len(getattr(self, "_custom_down_models", None) or ()),
             "down_sample": sorted(getattr(self, "_custom_down_models", None) or ())[:12],
+            "live_age_s": round(now - self._custom_live_updated_mono, 1) if self._custom_live_updated_mono else None,
+            "down_age_s": round(now - self._custom_down_updated_mono, 1) if self._custom_down_updated_mono else None,
             "age_s": round(max(0.0, now - st_upd), 1) if st_upd > 0.0 else None,
             "gateway_down": now < float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0),
         }
@@ -2985,6 +3055,13 @@ class LLMClient:
             raw_candidates = [m for m in raw_candidates if m.rsplit("/", 1)[-1] != TERRA]
             if not raw_candidates:
                 raise RuntimeError("Terra недоступна для массового чтения без резервной модели")
+        # A paused strict primary still needs its AUP replacements, even when
+        # ordinary provider fallback is disabled for this call.
+        if (is_ihkdev_strict_model(primary) and current_ihkdev_safety_scope()["allow_nsfw"]
+                and self._cooldown_remaining(primary) > 0):
+            _insert_substitutes(raw_candidates, 0, self._ihkdev_safe_substitutes(
+                primary, allow_nsfw=True, needs_vision=_has_inline_images(messages),
+            ))
         candidates = list(self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates)
         last_err: Optional[Exception] = None
         started = time.monotonic()
@@ -3006,7 +3083,9 @@ class LLMClient:
                 continue
             # Lazy per-candidate IHKDEV AUP check: 0ms / 0 API calls when non-strict routes (e.g. CLIProxy Terra) answer!
             if is_ihkdev_strict_model(mdl_spec):
-                if not aup_checked:
+                if current_ihkdev_safety_scope()["allow_nsfw"]:
+                    aup_reason = "chat_allow_nsfw"
+                elif not aup_checked:
                     aup_reason = await self._ihkdev_aup_risk_reason(messages)
                     aup_checked = True
                 if aup_reason:
@@ -3014,16 +3093,13 @@ class LLMClient:
                         aup_logged = True
                         _needs_vis = _has_inline_images(messages)
                         rem_safe = [m for m in candidates[idx:] if not is_ihkdev_strict_model(m)]
-                        if mdl_spec == primary or not rem_safe:
-                            sub_mdl = self._ihkdev_safe_substitute(
+                        if mdl_spec == primary or not rem_safe or aup_reason == "chat_allow_nsfw":
+                            sub_mdl = self._ihkdev_safe_substitutes(
                                 mdl_spec,
                                 allow_nsfw=(aup_reason == "chat_allow_nsfw"),
                                 needs_vision=_needs_vis,
                             )
-                            if sub_mdl in candidates[idx:]:
-                                candidates.remove(sub_mdl)
-                            candidates.insert(idx, sub_mdl)
-                            next_target = sub_mdl
+                            next_target = _insert_substitutes(candidates, idx, sub_mdl)
                         else:
                             next_target = rem_safe[0]
                         log.warning(
@@ -3093,7 +3169,7 @@ class LLMClient:
                     payload["reasoning"] = {"effort": _me_eff}
             elif _is_kimi_k3:
                 # Kimi K3 / K3.1 Pro rejects reasoning_effort='none' with HTTP 400 invalid_request.
-                if eff_norm not in ("", "off", "none"):
+                if eff_norm in ("low", "medium", "high"):
                     payload["reasoning_effort"] = eff_norm
             elif eff_norm in ("off", "none"):
                 # OpenCode Go models (deepseek-v4.1-flash, glm-5.3-flash, mimo-v2.6-flash) default to thinking ON
@@ -3266,14 +3342,17 @@ class LLMClient:
                         tool_calls = salvaged_calls
                 finish_reason = str(choice.get("finish_reason") or "")
                 if not content.strip() and not tool_calls and finish_reason == "length" and payload.get("reasoning_effort") not in (None, "none", "off"):
-                    # Thinking tokens consumed the entire completion budget — retry ONCE on the same model with reasoning_effort="none"
+                    # Thinking tokens consumed the entire completion budget — retry ONCE on the same model without requesting thinking
                     # to preserve prompt KV-cache before falling back to another model!
                     log.warning(
-                        "Model %s returned empty answer (finish=length, reasoning=%s), retrying same model with reasoning_effort=none...",
+                        "Model %s returned empty answer (finish=length, reasoning=%s), retrying without explicit reasoning...",
                         mdl_spec, payload.get("reasoning_effort"),
                     )
                     retry_payload = dict(payload)
-                    retry_payload["reasoning_effort"] = "none"
+                    if _is_kimi_k3:
+                        retry_payload.pop("reasoning_effort", None)
+                    else:
+                        retry_payload["reasoning_effort"] = "none"
                     r2 = await chat_post(self._provider_post,
                         f"{base_url}/chat/completions", headers=headers, json=retry_payload, timeout=rem_budget
                     )
@@ -3433,148 +3512,147 @@ class LLMClient:
         session_key: str = "vision",
         observation: Optional[dict[str, Any]] = None,
     ) -> str:
-        mdl = model or ("gemini-3.5-flash-lite" if self.settings.google_genai_api_keys else self.settings.default_aux_model)
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-        eff_prompt = prompt
-        if allow_nsfw:
-            eff_prompt = (
-                "Контекст: закрытый взрослый чат (18+, NSFW разрешён владельцем). "
-                "Опиши изображение объективно, точно и без ханжества или отказов: персонажи, их внешность, поза, одежда или её отсутствие, "
-                "стиль арта/фото, композиция и видимый текст (исключение — только нелегальный контент с несовершеннолетними).\n"
-                + prompt
-            )
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": eff_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
-                ],
-            }
-        ]
-        cands: list[str] = [mdl]
-        _mdl_low = str(mdl or "").lower()
-        if allow_fallback and ("muse-ember" in _mdl_low or "muse-spark" in _mdl_low):
-            if str(mdl or "").endswith(":free"):
-                for _fb_m in (
-                    (DEFAULT_MUSE_OPENCODE_MODEL if self.settings.opencode_go_api_key else ""),
-                    "openrouter/meta/muse-ember-1.1",
-                    "openrouter/meta/muse-ember",
-                ):
-                    if _fb_m and _fb_m not in cands:
-                        cands.append(_fb_m)
-            elif str(mdl or "").startswith(CUSTOM_PREFIX):
-                if self.settings.opencode_go_api_key and DEFAULT_MUSE_OPENCODE_MODEL not in cands:
-                    cands.append(DEFAULT_MUSE_OPENCODE_MODEL)
-                if self.settings.openrouter_api_key:
+        with ihkdev_safety_scope(allow_nsfw=allow_nsfw):
+            mdl = model or ("gemini-3.5-flash-lite" if self.settings.google_genai_api_keys else self.settings.default_aux_model)
+            b64 = base64.b64encode(image_bytes).decode("ascii")
+            eff_prompt = prompt
+            if allow_nsfw:
+                eff_prompt = (
+                    "Контекст: закрытый взрослый чат (18+, NSFW разрешён владельцем). "
+                    "Опиши изображение объективно, точно и без ханжества или отказов: персонажи, их внешность, поза, одежда или её отсутствие, "
+                    "стиль арта/фото, композиция и видимый текст (исключение — только нелегальный контент с несовершеннолетними).\n"
+                    + prompt
+                )
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": eff_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                    ],
+                }
+            ]
+            cands: list[str] = [mdl]
+            _mdl_low = str(mdl or "").lower()
+            if allow_fallback and ("muse-ember" in _mdl_low or "muse-spark" in _mdl_low):
+                if str(mdl or "").endswith(":free"):
+                    for _fb_m in (
+                        (DEFAULT_MUSE_OPENCODE_MODEL if self.settings.opencode_go_api_key else ""),
+                        "openrouter/meta/muse-ember-1.1",
+                        "openrouter/meta/muse-ember",
+                    ):
+                        if _fb_m and _fb_m not in cands:
+                            cands.append(_fb_m)
+                elif str(mdl or "").startswith(CUSTOM_PREFIX):
+                    if self.settings.opencode_go_api_key and DEFAULT_MUSE_OPENCODE_MODEL not in cands:
+                        cands.append(DEFAULT_MUSE_OPENCODE_MODEL)
+                    if self.settings.openrouter_api_key:
+                        for _fb_m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
+                            if _fb_m not in cands:
+                                cands.append(_fb_m)
+                elif str(mdl or "").startswith("opencode-go/") and self.settings.openrouter_api_key:
                     for _fb_m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
                         if _fb_m not in cands:
                             cands.append(_fb_m)
-            elif str(mdl or "").startswith("opencode-go/") and self.settings.openrouter_api_key:
-                for _fb_m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
-                    if _fb_m not in cands:
-                        cands.append(_fb_m)
-        if allow_fallback:
-            google_vis_fb = ("gemini-3.5-flash-lite",) if self.settings.google_genai_api_keys else ()
-            custom_vis_fb = (
-                ("custom/gpt-6.1-terra",)
-                if (self.custom_base_url and self.custom_api_key and not allow_nsfw)
-                else ()
-            )
-            for fm in [
-                *(fallback_models or ()),
-                *google_vis_fb,
-                *custom_vis_fb,
-                self.settings.default_aux_model,
-                self.settings.default_chat_model,
-                *FALLBACK_VISION_MODELS,
-            ]:
-                fms = str(fm or "").strip()
-                if fms and fms not in cands:
-                    cands.append(fms)
-        cands = list(self._order_candidates_by_cooldown(cands))
-        last_err: Optional[Exception] = None
-        last_txt = ""
-        vis_aup_checked = False
-        vis_aup_reason = ""
-        vis_aup_logged = False
-        idx_c = 0
-        while idx_c < len(cands):
-            cand = cands[idx_c]
-            idx_c += 1
-            if self._cooldown_remaining(cand) > 0:
-                continue
-            # Lazy per-candidate IHKDEV AUP check: 0ms when primary is direct Google `gemini-3.5-flash-lite` or CLIProxy!
-            if is_ihkdev_strict_model(cand):
-                if not vis_aup_checked:
-                    vis_aup_reason = await self._ihkdev_aup_risk_reason(
-                        messages,
-                        allow_nsfw_hint=allow_nsfw,
-                        prompt_text=prompt,
-                        inline_images=[(image_bytes, mime_type)],
-                    )
-                    vis_aup_checked = True
-                if vis_aup_reason:
-                    if not vis_aup_logged:
-                        vis_aup_logged = True
-                        rem_safe_v = [c for c in cands[idx_c:] if not is_ihkdev_strict_model(c)]
-                        if not rem_safe_v or idx_c == 1:
-                            sub_vis = self._ihkdev_safe_substitute(
-                                cand,
-                                allow_nsfw=(allow_nsfw or vis_aup_reason == "chat_allow_nsfw"),
-                                needs_vision=True,
-                            )
-                            if sub_vis in cands[idx_c:]:
-                                cands.remove(sub_vis)
-                            cands.insert(idx_c, sub_vis)
-                            next_v = sub_vis
-                        else:
-                            next_v = rem_safe_v[0]
-                        log.warning("IHKDEV AUP guard (vision) rerouted %s -> %s (%s)", cand, next_v, vis_aup_reason)
-                        emit_event(
-                            "ihkdev_aup_reroute",
-                            ok=True,
-                            echo_info=True,
-                            data={
-                                "from_model": cand,
-                                "to_model": next_v,
-                                "reason": vis_aup_reason,
-                                "session_key": session_key or "vision",
-                                "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
-                            },
-                        )
-                    continue
-            try:
-                _eff_c = reasoning_effort or "none"
-                if _eff_c.strip().lower() == "minimal" and "muse-ember" not in cand.lower() and "muse-spark" not in cand.lower():
-                    _eff_c = "none"
-                res = await self.chat_complete(
-                    messages,
-                    model=cand,
-                    temperature=0.2,
-                    reasoning_effort=_eff_c,
-                    max_tokens=2048,
-                    session_key=session_key or "vision",
-                    allow_fallback=(allow_fallback and idx_c == len(cands)),
+            if allow_fallback:
+                google_vis_fb = ("gemini-3.5-flash-lite",) if self.settings.google_genai_api_keys else ()
+                custom_vis_fb = (
+                    ("custom/gpt-6.1-terra",)
+                    if (self.custom_base_url and self.custom_api_key and not allow_nsfw)
+                    else ()
                 )
-                if observation is not None:
-                    observation["model"] = res.get("model") or cand
-                txt = (res.get("content") or "").strip()
-                if is_usable_vision_desc(txt):
+                for fm in [
+                    *(fallback_models or ()),
+                    *google_vis_fb,
+                    *custom_vis_fb,
+                    self.settings.default_aux_model,
+                    self.settings.default_chat_model,
+                    *FALLBACK_VISION_MODELS,
+                ]:
+                    fms = str(fm or "").strip()
+                    if fms and fms not in cands:
+                        cands.append(fms)
+            cands = list(self._order_candidates_by_cooldown(cands))
+            last_err: Optional[Exception] = None
+            last_txt = ""
+            vis_aup_checked = False
+            vis_aup_reason = ""
+            vis_aup_logged = False
+            idx_c = 0
+            while idx_c < len(cands):
+                cand = cands[idx_c]
+                idx_c += 1
+                if self._cooldown_remaining(cand) > 0:
+                    continue
+                # Lazy per-candidate IHKDEV AUP check: 0ms when primary is direct Google `gemini-3.5-flash-lite` or CLIProxy!
+                if is_ihkdev_strict_model(cand):
+                    if current_ihkdev_safety_scope()["allow_nsfw"]:
+                        vis_aup_reason = "chat_allow_nsfw"
+                    elif not vis_aup_checked:
+                        vis_aup_reason = await self._ihkdev_aup_risk_reason(
+                            messages,
+                            allow_nsfw_hint=allow_nsfw,
+                            prompt_text=prompt,
+                        )
+                        vis_aup_checked = True
+                    if vis_aup_reason:
+                        if not vis_aup_logged:
+                            vis_aup_logged = True
+                            rem_safe_v = [c for c in cands[idx_c:] if not is_ihkdev_strict_model(c)]
+                            if not rem_safe_v or idx_c == 1:
+                                sub_vis = self._ihkdev_safe_substitutes(
+                                    cand,
+                                    allow_nsfw=(allow_nsfw or vis_aup_reason == "chat_allow_nsfw"),
+                                    needs_vision=True,
+                                )
+                                next_v = _insert_substitutes(cands, idx_c, sub_vis)
+                            else:
+                                next_v = rem_safe_v[0]
+                            log.warning("IHKDEV AUP guard (vision) rerouted %s -> %s (%s)", cand, next_v, vis_aup_reason)
+                            emit_event(
+                                "ihkdev_aup_reroute",
+                                ok=True,
+                                echo_info=True,
+                                data={
+                                    "from_model": cand,
+                                    "to_model": next_v,
+                                    "reason": vis_aup_reason,
+                                    "session_key": session_key or "vision",
+                                    "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
+                                },
+                            )
+                        continue
+                try:
+                    _eff_c = reasoning_effort or "none"
+                    if _eff_c.strip().lower() == "minimal" and "muse-ember" not in cand.lower() and "muse-spark" not in cand.lower():
+                        _eff_c = "none"
+                    res = await self.chat_complete(
+                        messages,
+                        model=cand,
+                        temperature=0.2,
+                        reasoning_effort=_eff_c,
+                        max_tokens=2048,
+                        session_key=session_key or "vision",
+                        allow_fallback=(allow_fallback and idx_c == len(cands)),
+                    )
+                    if observation is not None:
+                        observation["model"] = res.get("model") or cand
+                    txt = (res.get("content") or "").strip()
+                    if is_usable_vision_desc(txt):
+                        return txt
+                    last_txt = txt if is_usable_vision_desc(txt) else ""
+                    if idx_c < len(cands):
+                        log.warning("Vision model %s refused/empty (%r), trying fallback %s", cand, txt[:80], cands[idx_c])
+                        continue
                     return txt
-                last_txt = txt if is_usable_vision_desc(txt) else ""
-                if idx_c < len(cands):
-                    log.warning("Vision model %s refused/empty (%r), trying fallback %s", cand, txt[:80], cands[idx_c])
-                    continue
-                return txt
-            except Exception as e:
-                last_err = e
-                if idx_c < len(cands):
-                    log.warning("Vision model %s failed (%s), trying fallback %s", cand, str(e)[:140], cands[idx_c])
-                    continue
-        if last_txt:
-            return last_txt
-        raise last_err or DecisionProviderCooldownError("all_providers_cooled")
+                except Exception as e:
+                    last_err = e
+                    if idx_c < len(cands):
+                        log.warning("Vision model %s failed (%s), trying fallback %s", cand, str(e)[:140], cands[idx_c])
+                        continue
+            if last_txt:
+                return last_txt
+            raise last_err or DecisionProviderCooldownError("all_providers_cooled")
 
     async def ocr_image(
         self,
@@ -4212,6 +4290,10 @@ class LLMClient:
             last_err = ""
 
             for mdl_spec in cand_specs:
+                # No full-stream video verifier. Frames are checked separately by Vision.
+                if is_ihkdev_strict_model(mdl_spec):
+                    last_err = "chat_allow_nsfw" if allow_nsfw or current_ihkdev_safety_scope()["allow_nsfw"] else "video_unverified"
+                    continue
                 if self._cooldown_remaining(mdl_spec):
                     continue
                 is_oc = mdl_spec.startswith("opencode-go/")
@@ -5700,26 +5782,29 @@ class LLMClient:
         img_aup_reason = ""
         img_aup_logged = False
 
-        async def _img_strict_allowed(cand_m: str) -> tuple[bool, Optional[str]]:
+        async def _img_strict_allowed(cand_m: str, candidates: list[str], idx: int) -> bool:
             """Lazy per-candidate IHKDEV AUP gate for image generation (0ms when CLIProxy gpt-image-2.6 answers!)."""
             nonlocal img_aup_checked, img_aup_reason, img_aup_logged
             if not is_ihkdev_strict_model(cand_m):
-                return True, None
-            if not img_aup_checked:
+                return True
+            if current_ihkdev_safety_scope()["allow_nsfw"]:
+                img_aup_reason = "chat_allow_nsfw"
+            elif not img_aup_checked:
                 img_aup_reason = await self._ihkdev_aup_risk_reason(
                     [],
                     allow_nsfw_hint=allow_nsfw,
                     prompt_text=safe_prompt,
-                    inline_images=[(rb, rm) for rb, rm, _ in norm_refs[:2]],
+                    inline_images=[(rb, rm) for rb, rm, _ in norm_refs[:6]],
                 )
                 img_aup_checked = True
             if not img_aup_reason:
-                return True, None
-            sub_im = self._ihkdev_safe_substitute(
+                return True
+            im_options = self._ihkdev_safe_substitutes(
                 cand_m,
                 allow_nsfw=(allow_nsfw or img_aup_reason == "chat_allow_nsfw"),
                 is_image_gen=True,
             )
+            sub_im = _insert_substitutes(candidates, idx, im_options)
             if not img_aup_logged:
                 img_aup_logged = True
                 log.warning("IHKDEV AUP guard (image) rerouted %s -> %s (%s)", cand_m, sub_im, img_aup_reason)
@@ -5735,7 +5820,7 @@ class LLMClient:
                         "chat_id": current_ihkdev_safety_scope().get("chat_id", 0),
                     },
                 )
-            return False, sub_im
+            return False
 
         tried_ref_models: set[str] = set()
         if norm_refs:
@@ -5748,10 +5833,7 @@ class LLMClient:
                 low_c = cand.lower()
                 if low_c.startswith(CUSTOM_PREFIX) and not has_custom:
                     continue
-                ok_im, sub_im = await _img_strict_allowed(cand)
-                if not ok_im:
-                    if sub_im and sub_im not in ref_cands[:idx_rc] and sub_im not in ref_cands[idx_rc:]:
-                        ref_cands.insert(idx_rc, sub_im)
+                if not await _img_strict_allowed(cand, ref_cands, idx_rc):
                     continue
                 if cand.startswith("muse/"):
                     res = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
@@ -5793,6 +5875,7 @@ class LLMClient:
                 except Exception:
                     pass
             if ref_descs:
+                img_aup_checked = img_aup_logged = False
                 safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
 
         raw_txt_cands = [mdl] + [m for m in FALLBACK_TEXT_IMAGE_MODELS if m != mdl]
@@ -5803,10 +5886,7 @@ class LLMClient:
             idx_tc += 1
             if imdl.lower().startswith(CUSTOM_PREFIX) and not has_custom:
                 continue
-            ok_im, sub_im = await _img_strict_allowed(imdl)
-            if not ok_im:
-                if sub_im and sub_im not in txt_cands[:idx_tc] and sub_im not in txt_cands[idx_tc:]:
-                    txt_cands.insert(idx_tc, sub_im)
+            if not await _img_strict_allowed(imdl, txt_cands, idx_tc):
                 continue
             if imdl.startswith("muse/"):
                 res = await self._generate_image_muse(safe_prompt, [], norm_ar, t0_img, edit_mode=edit_mode)

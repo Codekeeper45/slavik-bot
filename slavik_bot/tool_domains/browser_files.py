@@ -17,7 +17,8 @@ from ._shared import MAX_FILE_BYTES, _safe_fname, safe_read_workspace, safe_writ
 TTL = 1800
 POOL_BYTES = 250_000_000
 _FILE = re.compile(r"([a-f0-9]{32})_([a-f0-9]{24})_([\w.\-]{1,80})")
-_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "video/mp4": ".mp4", "video/webm": ".webm"}
+_EXT = {"image/heic": ".heic", "image/avif": ".avif", "image/bmp": ".bmp",
+        "image/png": ".png", "image/jpeg": ".jpg", "video/mp4": ".mp4", "video/webm": ".webm"}
 
 
 def _store(root, scope, name, raw):
@@ -97,13 +98,23 @@ async def deliver(executor, user, args, name=None, raw=None):
     if args.get("action") == "send" or args.get("send") is True:
         as_file = args.get("as_file") is True
         send_name, send_raw, send_mime = name, raw, mime
-        if not as_file and send_mime == "image/webp":
-            # Telegram turns raw .webp into a sticker instead of a photo — transcode cleanly to PNG/JPEG!
+        if not as_file and send_mime in ("image/webp", "image/avif", "image/heic", "image/bmp"):
+            # Convert only the Telegram photo copy. The artifact retains the original bytes.
             try:
                 import io as _io
                 from PIL import Image as _PilImg, ImageOps as _PilOps
 
-                def _webp_to_photo(raw_w: bytes) -> tuple[bytes, str, str]:
+                def _to_photo(raw_w: bytes) -> tuple[bytes, str, str]:
+                    if send_mime == "image/heic":
+                        # Pillow has native AVIF support but needs a decoder for HEVC.
+                        import subprocess
+                        raw_w = subprocess.run(
+                            ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+                             "-f", "mov", "-i", "pipe:0", "-frames:v", "1", "-vf",
+                             "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease:flags=lanczos",
+                             "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
+                            input=raw_w, capture_output=True, timeout=15, check=True,
+                        ).stdout
                     with _PilImg.open(_io.BytesIO(raw_w)) as im_w:
                         im_w.seek(0)
                         im_c = _PilOps.exif_transpose(im_w)
@@ -124,11 +135,12 @@ async def deliver(executor, user, args, name=None, raw=None):
                         rgb_w.save(buf_j, format="JPEG", quality=92, optimize=True)
                         return buf_j.getvalue(), "image/jpeg", ".jpg"
 
-                conv_raw, conv_mime, conv_ext = await asyncio.to_thread(_webp_to_photo, raw)
+                conv_raw, conv_mime, conv_ext = await asyncio.to_thread(_to_photo, raw)
                 send_raw, send_mime = conv_raw, conv_mime
                 send_name = f"{Path(name).stem[:60]}{conv_ext}"
-            except Exception:
-                pass
+            except Exception as exc:
+                if send_mime in ("image/heic", "image/avif"):
+                    raise ValueError(f"Не удалось преобразовать {mime} для фото, оригинал сохранён: {artifact}") from exc
         if send_mime == "image/png" and len(send_raw) >= 24:
             w, h = unpack(">II", send_raw[16:24])
             as_file = as_file or w+h > 10000 or max(w, h) > 20*min(w, h)

@@ -566,7 +566,7 @@ async def free_web_search(
                 served_by = prov
                 break
             # If site:/include_domains was set and returned 0 strict matches, keep trying next provider
-            if raw_rows and not eff_include and not site_prefixes:
+            if raw_rows and not eff_include and not site_prefixes and not exclude_domains:
                 results = raw_rows[:n_res]
                 served_by = prov
                 break

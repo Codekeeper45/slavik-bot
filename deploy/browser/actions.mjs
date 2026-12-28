@@ -60,8 +60,8 @@ export async function play(page, events) {
   return done;
 }
 
-async function scene(page, offset, includeTiny = false) {
-  return page.evaluate(({ start, tiny }) => {
+async function scene(page, offset, includeTiny = false, index = null) {
+  return page.evaluate(({ start, tiny, target }) => {
     const rect = el => {
       const r = el.getBoundingClientRect();
       return [r.x, r.y, r.width, r.height].map(Math.round);
@@ -89,11 +89,12 @@ async function scene(page, offset, includeTiny = false) {
       const maxDim = Math.max(m.rect[2], m.rect[3], m.natural[0], m.natural[1]);
       return maxDim >= 48;
     });
-    // Keep exact DOM index for download(index=...) while surfacing the largest real images/videos first when offset=0
-    const ordered = start === 0
-      ? [...filtered].sort((a, b) => (b.area - a.area) || (a.index - b.index))
-      : mapped;
-    const slice = ordered.slice(start, start + 24).map(({ area, ...rest }) => rest);
+    // Sort every page identically. The public index remains the original DOM index.
+    const ordered = Number.isInteger(target)
+      ? (target >= 0 && target < mapped.length ? [mapped[target]] : [])
+      : filtered.sort((a, b) => (b.area - a.area) || (a.index - b.index));
+    const from = Number.isInteger(target) ? 0 : Math.max(0, start);
+    const slice = ordered.slice(from, from + 24).map(({ area, ...rest }) => rest);
     return {
       screen: [innerWidth, innerHeight],
       canvases: Array.from(document.querySelectorAll('canvas')).slice(0, 12).map(rect),
@@ -101,7 +102,7 @@ async function scene(page, offset, includeTiny = false) {
       total: ordered.length,
       totalRaw: all.length,
     };
-  }, { start: offset, tiny: !!includeTiny });
+  }, { start: offset, tiny: !!includeTiny, target: index });
 }
 
 async function readPage(page, offset = 0, limit = 7500) {
@@ -520,7 +521,7 @@ export function install(app, { sessions, normalizeUserId, findTab, withTabLock, 
     try {
       const data = await withUserLimit(userId, () => withTabLock(tabId, async () => {
         if (op === 'play') return { performed: await play(page, events), ...await scene(page, 0) };
-        if (op === 'media') return scene(page, Number.isInteger(offset) ? offset : 0, !!includeTiny);
+        if (op === 'media') return scene(page, Number.isInteger(offset) ? offset : 0, !!includeTiny, index);
         if (op === 'read') return readPage(page, offset, limit);
         if (op === 'find') return findElements(page, query, limit);
         if (op === 'links') return extractLinks(page, { query, offset, limit });

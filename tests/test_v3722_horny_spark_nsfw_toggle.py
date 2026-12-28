@@ -97,9 +97,9 @@ def test_emotion_engine_gates_horny_spark_and_lust_strictly_by_adult():
     assert em.freeze(st_stop, "hybrid", 11, stop=True, adult=True).stop is True
 
     # StyleCoach intensity dynamically elevates to spicy for horny_spark / slavik_horny
-    assert style_coach.resolve_turn_style_intensity("sharp", affect_levels=(("horny_spark", 2),)) == "spicy"
-    assert style_coach.resolve_turn_style_intensity("sharp", persona_id="slavik_horny") == "spicy"
-    assert style_coach.resolve_turn_style_intensity("sharp", affect_levels=(("horny_spark", 2),), affect_stop=True) == "sharp"
+    assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, affect_levels=(("horny_spark", 2),)) == "spicy"
+    assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, persona_id="slavik_horny") == "spicy"
+    assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, affect_levels=(("horny_spark", 2),), affect_stop=True) == "sharp"
 
 
 @pytest.mark.asyncio

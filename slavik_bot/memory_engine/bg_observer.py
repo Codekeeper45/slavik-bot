@@ -420,14 +420,16 @@ async def run_passive_chat_observer(
     )
     t0 = time.monotonic()
     try:
-        res = await llm.chat_complete(
-            [{"role": "user", "content": prompt}],
-            model=model,
-            temperature=0.15,
-            max_tokens=700,
-            reasoning_effort="none",
-            session_key=f"bg_observer_{cid}",
-        )
+        from ..llm import ihkdev_safety_scope
+        with ihkdev_safety_scope(allow_nsfw=bool((chat or {}).get("allow_nsfw")), chat_id=cid):
+            res = await llm.chat_complete(
+                [{"role": "user", "content": prompt}],
+                model=model,
+                temperature=0.15,
+                max_tokens=700,
+                reasoning_effort="none",
+                session_key=f"bg_observer_{cid}",
+            )
         raw_out = str((res or {}).get("content") or "")
     except Exception as e:
         log.debug("PassiveChatObserver LLM failed chat=%s: %s", cid, e)

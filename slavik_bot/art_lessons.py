@@ -183,10 +183,14 @@ async def review_arts(llm: Any, batch: Sequence[dict[str, Any]], *, model: str) 
         part = list(batch[i:i + BATCH])
         body = "\n\n".join(_case_text(n + 1, c) for n, c in enumerate(part))
         try:
-            res = await llm.chat_complete(
-                [{"role": "system", "content": REVIEW_PROMPT}, {"role": "user", "content": body}],
-                model=model, temperature=0.2, reasoning_effort="low", max_tokens=2600, session_key="art_lessons",
-            )
+            from .llm import ihkdev_safety_scope
+            ids = {int(item.get("chat_id") or 0) for item in part}
+            adult = any(item.get("nsfw") or item.get("allow_nsfw") for item in part)
+            with ihkdev_safety_scope(allow_nsfw=adult, chat_id=next(iter(ids)) if len(ids) == 1 else 0):
+                res = await llm.chat_complete(
+                    [{"role": "system", "content": REVIEW_PROMPT}, {"role": "user", "content": body}],
+                    model=model, temperature=0.2, reasoning_effort="low", max_tokens=2600, session_key="art_lessons",
+                )
             m = re.search(r"\[.*\]", str((res or {}).get("content") or ""), re.S)
             verdicts = json.loads(m.group(0)) if m else []
         except Exception as e:

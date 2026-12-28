@@ -80,7 +80,7 @@ class ChatUpdateReq(BaseModel):
     allow_user_save_stickers: Optional[int] = None
     allow_reactions: Optional[int] = None
     allow_spontaneous: Optional[int] = None
-    allow_nsfw: Optional[int] = None
+    allow_nsfw: Optional[Literal[0, 1]] = None
     native_vision: Optional[int] = None
     dm_opt_out: Optional[int] = None
     allow_tg_links: Optional[int] = None
@@ -708,6 +708,13 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 v = "" if sv == "-" else sv[:1024]
             if k == "custom_llm_models":
                 v = ", ".join(dict.fromkeys(m.strip() for m in sv.replace("\n", ",").split(",") if m.strip()))[:2000]
+            if k == "bg_observer_daily_cap":
+                try:
+                    if not sv.isascii() or not sv.isdecimal():
+                        raise ValueError
+                    v = str(int(sv))
+                except ValueError:
+                    raise HTTPException(400, "Лимит наблюдений должен быть целым неотрицательным числом")
             if k == "history_keep_days":
                 try:
                     v = str(max(1, min(60, int(float(sv or "7")))))
@@ -732,6 +739,8 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
                 await db.get_setting("custom_llm_api_key", ""),
                 await db.get_setting("custom_llm_models", ""),
             )
+            if bot is not None and hasattr(bot, "_spawn_bg"):
+                bot._spawn_bg(llm.refresh_custom_model_status())
         return {"ok": True, "settings": await public_settings()}
 
     # ---- Chats & Today Activity Table ----

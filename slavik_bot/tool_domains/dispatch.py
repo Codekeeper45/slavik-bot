@@ -39,7 +39,7 @@ async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[s
         return None
 
     from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied
-    from ..llm import ihkdev_safety_scope
+    from ..llm import escalate_ihkdev_nsfw, ihkdev_safety_scope
 
     ok_cids, denied, allowed_map = await authorize_dm_target_chats(
         c,
@@ -63,6 +63,8 @@ async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[s
             "chat_id": tcid,
             "title": allowed_map.get(tcid, str(tcid)),
         }
+        if t_chat.get("allow_nsfw"):
+            escalate_ihkdev_nsfw()
         t_title = str(t_chat.get("title") or allowed_map.get(tcid) or tcid)
         sub_exec = executor._scoped_executor_for_chat(tcid, t_chat)
         with ihkdev_safety_scope(allow_nsfw=bool(t_chat.get("allow_nsfw", 0)), chat_id=tcid):
@@ -76,6 +78,8 @@ async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[s
             "chat_id": tcid,
             "title": allowed_map.get(tcid, str(tcid)),
         }
+        if t_chat.get("allow_nsfw"):
+            escalate_ihkdev_nsfw()
         t_title = str(t_chat.get("title") or allowed_map.get(tcid) or tcid)
         sub_exec = executor._scoped_executor_for_chat(tcid, t_chat)
         with ihkdev_safety_scope(allow_nsfw=bool(t_chat.get("allow_nsfw", 0)), chat_id=tcid):
@@ -91,6 +95,8 @@ async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[s
             "chat_id": tcid,
             "title": allowed_map.get(tcid, str(tcid)),
         }
+        if t_chat.get("allow_nsfw"):
+            escalate_ihkdev_nsfw()
         t_title = str(t_chat.get("title") or allowed_map.get(tcid) or tcid)
         async with sem:
             sub_exec = executor._scoped_executor_for_chat(tcid, t_chat)

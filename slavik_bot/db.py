@@ -1213,9 +1213,9 @@ class Database:
                 if value not in ("off", "coach", "hybrid"):
                     raise ValueError("Неизвестный профиль Славика")
                 if value != "off":
-                    async with self.conn.execute("SELECT chat_id,persona_facets FROM chats WHERE persona_facets != ''") as cur:
-                        for cid, pins in await cur.fetchall():
-                            validate_v35_pins(pins, cid)
+                    async with self.conn.execute("SELECT chat_id,persona_facets,allow_nsfw FROM chats WHERE persona_facets != ''") as cur:
+                        for cid, pins, adult in await cur.fetchall():
+                            validate_v35_pins(pins, cid, allow_nsfw=bool(adult))
                 await self.conn.execute("UPDATE emotion_state SET revision=revision+1,state_json='{}'")
             await self.conn.execute(
                 "INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?) "
@@ -1302,10 +1302,19 @@ class Database:
             "native_vision", "dm_initiated_by_bot", "dm_opt_out", "dm_source_chat_id",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
+        async with self._write_lock:
+            if "allow_nsfw" in clean and (type(clean["allow_nsfw"]) not in (int, bool) or clean["allow_nsfw"] not in (0, 1)):
+                raise ValueError("allow_nsfw должен быть 0 или 1")
+            return await self._update_chat_locked(chat_id, clean)
+
+    async def _update_chat_locked(self, chat_id: int, clean: dict[str, Any]) -> dict[str, Any]:
         existing_chat = await self.get_chat(chat_id)
         if not existing_chat:
-            await self.upsert_chat(chat_id)
-            existing_chat = await self.get_chat(chat_id) or {}
+            await self.conn.execute(
+                "INSERT INTO chats(chat_id, title, username, chat_type, updated_at) VALUES(?, '', '', 'group', ?)",
+                (chat_id, time.time()),
+            )
+            existing_chat = {}
         prev_nsfw = bool(existing_chat.get("allow_nsfw", 0))
         turning_nsfw_off = prev_nsfw and ("allow_nsfw" in clean) and (not int(clean["allow_nsfw"]))
         eff_nsfw = bool(int(clean["allow_nsfw"])) if "allow_nsfw" in clean else prev_nsfw
@@ -1344,13 +1353,12 @@ class Database:
             clean["updated_at"] = time.time()
             sets = ", ".join(f"{k} = ?" for k in clean)
             vals = list(clean.values()) + [chat_id]
-            async with self._write_lock:
-                if turning_nsfw_off:
-                    for pair in list(self.scene_heat):
-                        if pair[0] == chat_id:
-                            del self.scene_heat[pair]
-                await self.conn.execute(f"UPDATE chats SET {sets} WHERE chat_id = ?", vals)
-                await self.conn.commit()
+            await self.conn.execute(f"UPDATE chats SET {sets} WHERE chat_id = ?", vals)
+        await self.conn.commit()
+        if turning_nsfw_off:
+            for pair in list(self.scene_heat):
+                if pair[0] == chat_id:
+                    del self.scene_heat[pair]
         return await self.get_chat(chat_id)
 
     # ---- Messages ----

@@ -211,6 +211,10 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
         if glm_fallback not in cands:
             cands.append(glm_fallback)
 
+    from .llm import current_ihkdev_safety_scope, is_ihkdev_strict_model
+    if (chat or {}).get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"]:
+        cands = [m for m in cands if not is_ihkdev_strict_model(m)]
+
     sys_prompt = (
         "Ты — креативный режиссёр визуальных сцен (в паре с арт-директором: он выверит рефы и анатомию, а градус и вкус кадра задаёшь ты). "
         "Дай пару идей кадра под заказ: ровно 2, РАЗНЫЕ и законченные, по 3–4 фразы, вместе 900–1200 знаков. "

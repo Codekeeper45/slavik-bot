@@ -574,16 +574,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
     @staticmethod
     def _sniff_img_bytes(raw: bytes) -> tuple[str, str]:
         """Return (mime, ext) from real magic bytes, or ('', '') if not a supported image."""
-        if not raw or len(raw) < 12:
-            return "", ""
-        if raw[:3] == b"\xff\xd8\xff":
-            return "image/jpeg", "jpg"
-        if raw[:8] == b"\x89PNG\r\n\x1a\n":
-            return "image/png", "png"
-        if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-            return "image/webp", "webp"
-        if raw[:6] in (b"GIF87a", b"GIF89a"):
-            return "image/gif", "gif"
+        from .media_gate import sniff_media_kind
+        kind, mime = sniff_media_kind(raw)
+        if kind == "image" and mime in {
+            "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "image/heic", "image/bmp"
+        }:
+            return mime, "jpg" if mime == "image/jpeg" else mime.split("/", 1)[1]
         return "", ""
 
     async def _is_user_in_current_chat(self, uid: int) -> bool:

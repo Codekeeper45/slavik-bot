@@ -1910,6 +1910,25 @@ class CommandHandler:
                 await self.db.update_chat(chat_id, persona_facets="")
                 await reply_html("Грани чата сброшены в <b>Авто</b>, Славик сам выбирает тон.", auto_delete_sec=0.0)
                 return True
+            alias_map = {
+                "нуар": "noir_detective", "детектив": "noir_detective", "noir": "noir_detective",
+                "тимлид": "tech_lead", "техлид": "tech_lead", "lead": "tech_lead",
+                "радио": "radio_host", "ведущий": "radio_host", "radio": "radio_host",
+                "база": "slavik", "обычный": "slavik", "славик": "slavik",
+                "критик": "slavik_critic", "чилл": "slavik_chill",
+                "цундере": "slavik_tsundere", "флирт": "slavik_flirty",
+                "гик": "slavik_geek", "эксперт": "slavik_geek",
+                "крутой": "slavik_cocky", "трикстер": "slavik_trickster",
+                "параноик": "slavik_paranoid", "настороженный": "slavik_paranoid",
+                "борзый": "slavik_raw", "грубый": "slavik_raw", "дерзкий8": "slavik_raw",
+                "жёсткий": "slavik_raw", "жесткий": "slavik_raw", "матерный": "slavik_raw", "raw": "slavik_raw",
+                "хорни": "slavik_horny", "огонёк": "slavik_horny", "огонек": "slavik_horny",
+                "с_огоньком": "slavik_horny", "horny": "slavik_horny", "доминант": "slavik_horny",
+            }
+            req_id = alias_map.get(low_first, args[0].strip())
+            if not is_facets_cmd and len(args) == 1 and not chat_nsfw and req_id in NSFW_ONLY_PERSONA_IDS:
+                await reply_html("Персона <b>Славик (Хорни с огоньком · 18+)</b> доступна только в чатах с включённым тумблером 18+.")
+                return True
             # Detect multi-facet combo (`+`, `,`, multiple args, or explicit `/слграни`)
             parsed_facets = normalize_facet_list(raw_joined, allow_nsfw=True)
             if not chat_nsfw and any(f in NSFW_ONLY_FACETS for f in parsed_facets):
@@ -1929,25 +1948,6 @@ class CommandHandler:
                 await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets, allow_nsfw=chat_nsfw))
                 lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b> (<code>{f}</code>)" for f in parsed_facets)
                 await reply_html(f"Закрепил комбинацию граней ({len(parsed_facets)}/{cap}): {lbls}", auto_delete_sec=0.0)
-                return True
-            alias_map = {
-                "нуар": "noir_detective", "детектив": "noir_detective", "noir": "noir_detective",
-                "тимлид": "tech_lead", "техлид": "tech_lead", "lead": "tech_lead",
-                "радио": "radio_host", "ведущий": "radio_host", "radio": "radio_host",
-                "база": "slavik", "обычный": "slavik", "славик": "slavik",
-                "критик": "slavik_critic", "чилл": "slavik_chill",
-                "цундере": "slavik_tsundere", "флирт": "slavik_flirty",
-                "гик": "slavik_geek", "эксперт": "slavik_geek",
-                "крутой": "slavik_cocky", "трикстер": "slavik_trickster",
-                "параноик": "slavik_paranoid", "настороженный": "slavik_paranoid",
-                "борзый": "slavik_raw", "грубый": "slavik_raw", "дерзкий8": "slavik_raw",
-                "жёсткий": "slavik_raw", "жесткий": "slavik_raw", "матерный": "slavik_raw", "raw": "slavik_raw",
-                "хорни": "slavik_horny", "огонёк": "slavik_horny", "огонек": "slavik_horny",
-                "с_огоньком": "slavik_horny", "horny": "slavik_horny", "доминант": "slavik_horny",
-            }
-            req_id = alias_map.get(low_first, args[0].strip())
-            if not chat_nsfw and req_id in NSFW_ONLY_PERSONA_IDS:
-                await reply_html("Персона <b>Славик (Хорни с огоньком · 18+)</b> доступна только в чатах с включённым тумблером 18+.")
                 return True
             p = await self.db.get_persona(req_id)
             if not p:

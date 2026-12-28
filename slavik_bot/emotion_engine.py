@@ -459,10 +459,11 @@ class Appraisal:
                     assessed=True,
                     decision_ms=round(1000 * (time.monotonic() - self.started)),
                     provider=result.get("model", ""),
-                    affect=signal[0],
-                    facet=signal[1],
                     strength=round(signal[2], 3),
                 )
+                for field, card in zip(("affect", "facet"), signal[:2]):
+                    if card not in NSFW_ONLY_CARDS:
+                        self.metrics[field] = card
                 state = advance(prior, signal, history=history)
             if await save_state(self.db, self.pair, revision, self.mid, now, self.thread, self.mode, state):
                 snap = freeze(
@@ -475,7 +476,7 @@ class Appraisal:
                     mutual=signal[4],
                     adult=adult,
                 )
-                self.metrics["cards"] = [k for k, _ in snap.levels]
+                self.metrics["cards"] = [k for k, _ in snap.levels if k not in NSFW_ONLY_CARDS]
                 return snap
         except Exception as exc:
             log.warning("emotion_v35 unavailable: %s", type(exc).__name__)

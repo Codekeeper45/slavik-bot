@@ -363,7 +363,20 @@ def _tool_timeout_sec(fn: str, args: dict[str, Any]) -> float:
     return 150.0
 
 
-async def slavik_finalize_work_reply(
+async def slavik_finalize_work_reply(bot: Any, *, chat_id: int, chat=None, **kwargs: Any) -> str:
+    """Keep the finalizer, coach and all continuations in the source chat scope."""
+    from .llm import ihkdev_safety_scope
+    db = getattr(bot, "db", None)
+    if not chat and hasattr(db, "get_chat"):
+        try:
+            chat = await db.get_chat(int(chat_id))
+        except Exception:
+            return str(kwargs.get("work_result") or "").strip()
+    with ihkdev_safety_scope(allow_nsfw=bool((chat or {}).get("allow_nsfw")), chat_id=chat_id):
+        return await _finalize_scoped(bot, chat_id=chat_id, chat=chat, **kwargs)
+
+
+async def _finalize_scoped(
     bot: Any,
     *,
     chat_id: int,
@@ -433,12 +446,6 @@ async def slavik_finalize_work_reply(
     db = getattr(bot, "db", None)
     settings = getattr(bot, "settings", None)
     eff_chat = dict(chat or {})
-    if not eff_chat and db is not None and hasattr(db, "get_chat"):
-        try:
-            eff_chat = dict(await db.get_chat(int(chat_id)) or {})
-        except Exception:
-            eff_chat = {}
-
     persona = DEFAULT_PERSONAS[0]
     if db is not None and hasattr(db, "get_persona"):
         try:

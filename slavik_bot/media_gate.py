@@ -78,7 +78,23 @@ def sniff_media_kind(raw: bytes, mime_hint: str = "") -> tuple[str, str]:
         return "image", "image/tiff"
     # MP4 / MOV (ftyp box), WebM / Matroska (EBML header), AVI, FLV
     if len(raw) >= 12 and raw[4:8] == b"ftyp":
-        brand = raw[8:12].lower()
+        size = int.from_bytes(raw[:4], "big")
+        start = 8
+        if size == 1 and len(raw) >= 20:
+            size = int.from_bytes(raw[8:16], "big")
+            start = 16
+        end = min(size or len(raw), len(raw))
+        brand = raw[start:start + 4].lower()
+        # Skip minor_version. Generic HEIF brands often accompany a more specific codec.
+        brands = {brand}
+        for i in range(start + 8, end - 3, 4):
+            compatible = raw[i:i + 4].lower()
+            if compatible in (b"heic", b"heix", b"hevc", b"hevx", b"avif", b"avis", b"mif1", b"msf1"):
+                brands.add(compatible)
+        if brands.intersection((b"heic", b"heix", b"hevc", b"hevx")):
+            return "image", "image/heic"
+        if brands.intersection((b"avif", b"avis", b"mif1", b"msf1")):
+            return "image", "image/avif"
         return "video", ("video/quicktime" if brand.startswith(b"qt") else "video/mp4")
     if raw[:4] == b"\x1a\x45\xdf\xa3":
         head_l = raw[:64].lower()
