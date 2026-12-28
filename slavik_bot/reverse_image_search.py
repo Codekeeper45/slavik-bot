@@ -195,9 +195,16 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
     if not isinstance(st, dict):
         return {"images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
 
+    def _as_items(val: Any) -> list[Any]:
+        if isinstance(val, list):
+            return val
+        if isinstance(val, dict):
+            return list(val.values())
+        return []
+
     # 1. Visual tags (best guess labels)
-    for t in ((st.get("cbirTags") or {}).get("tags") or [])[:10]:
-        txt = str((t or {}).get("text") or "").strip()
+    for t in _as_items((st.get("cbirTags") or {}).get("tags"))[:10]:
+        txt = str((t or {}).get("text") or "").strip() if isinstance(t, dict) else str(t or "").strip()
         if txt and txt not in tags:
             tags.append(txt[:80])
 
@@ -207,7 +214,8 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
         ocr_text = re.sub(r"\s+", " ", ocr_raw).strip()[:600]
 
     # 3. Other sizes / higher-res exact copies
-    other_sizes = (st.get("cbirOtherSizes") or {}).get("sites") or (st.get("cbirOtherSizes") or {}).get("items") or []
+    os_blk = st.get("cbirOtherSizes") or {}
+    other_sizes = _as_items(os_blk.get("sites") or os_blk.get("items"))
     for item in other_sizes[:max_results]:
         if not isinstance(item, dict):
             continue
@@ -231,13 +239,13 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
             if pg_u and pg_u != orig_u:
                 row["source_url"] = pg_u
             oi = item.get("originalImage") or {}
-            if oi.get("width") and oi.get("height"):
+            if isinstance(oi, dict) and oi.get("width") and oi.get("height"):
                 row["width"] = int(oi["width"])
                 row["height"] = int(oi["height"])
             out_images.append(row)
 
     # 4. Exact pages containing this image (`cbirSites`)
-    sites = (st.get("cbirSites") or {}).get("sites") or []
+    sites = _as_items((st.get("cbirSites") or {}).get("sites"))
     for site in sites[: max(max_results, 8)]:
         if not isinstance(site, dict):
             continue
@@ -253,7 +261,7 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
                 "backend": "yandex_cbir",
             }
             orig_i = site.get("originalImage") or {}
-            orig_img_u = _abs_url(orig_i.get("url") or "")
+            orig_img_u = _abs_url(orig_i.get("url") or "") if isinstance(orig_i, dict) else ""
             if orig_img_u and orig_img_u not in seen_img and _safe_url_ok(orig_img_u, title, allow_nsfw):
                 seen_img.add(orig_img_u)
                 img_row: dict[str, Any] = {
@@ -272,7 +280,7 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
             out_pages.append(pg_row)
 
     # 5. Visually similar images (`cbirSimilar.thumbs` — unwrap direct `img_url` from `linkUrl`!)
-    thumbs = (st.get("cbirSimilar") or {}).get("thumbs") or []
+    thumbs = _as_items((st.get("cbirSimilar") or {}).get("thumbs"))
     for th in thumbs[: max(max_results * 2, 16)]:
         if not isinstance(th, dict):
             continue

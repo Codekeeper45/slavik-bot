@@ -327,6 +327,7 @@ def test_parse_yandex_cbir_html_extracts_sites_similar_tags_and_ocr():
         "initialState": {
             "cbirTags": {"tags": [{"text": "job application meme"}, {"text": "blank form"}]},
             "cbirOcr": {"plainText": "JOB APPLICATION FORM"},
+            "cbirOtherSizes": {"items": {"0": {"url": "https://example.org/hd.png", "title": "HD"}}},
             "cbirSites": {
                 "sites": [
                     {
