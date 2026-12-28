@@ -910,9 +910,25 @@ def ihkdev_permissive_substitute(
         if has_google and not allow_nsfw:
             return "gemini-3.5-flash-lite"
         return "openrouter/meta/muse-ember-1.1"
-    if allow_nsfw and "deepseek-v4.1-flash-1017-uncensored" in cm_low:
-        return f"{CUSTOM_PREFIX}deepseek-v4.1-flash-1017-uncensored"
-    for wire in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "glm-5.4", "qwen4-max", "glm-5.3-flash"):
+    if allow_nsfw:
+        for wire in (
+            "qwen3.8-max-0902",
+            "deepseek-v4.1-flash-1214-uncensored",
+            "kimi-k3.1-pro",
+            "deepseek-v4.1-flash-1017-uncensored",
+        ):
+            if wire in cm_low:
+                return f"{CUSTOM_PREFIX}{wire}"
+    for wire in (
+        "deepseek-v4.1-flash-1214-uncensored",
+        "qwen3.8-max-0902",
+        "deepseek-v4.1-flash-1017",
+        "deepseek-v4.1-flash-1214",
+        "kimi-k3.1-pro",
+        "glm-5.4",
+        "qwen4-max",
+        "glm-5.3-flash",
+    ):
         if wire in cm_low:
             return f"{CUSTOM_PREFIX}{wire}"
     return f"{CUSTOM_PREFIX}deepseek-v4.1-flash-1017" if cm_low else "gpt-6-luna"
@@ -979,6 +995,11 @@ class LLMClient:
         self._decision_settings = None
         self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
+        self._custom_down_models: set[str] = set()
+        self._custom_live_models: set[str] = set()
+        self._custom_gateway_down_until: float = 0.0
+        self._custom_status_updated_mono: float = 0.0
+        self._custom_status_last_err: str = ""
         self._usage_cb: Optional[Any] = None
         self.health = ProviderHealth()
         self._google_key_cooldowns = self.health.google_keys
@@ -991,14 +1012,133 @@ class LLMClient:
         self.custom_base_url = str(base_url or getattr(st, "custom_llm_base_url", "") or "").strip().rstrip("/")
         self.custom_api_key = str(api_key or getattr(st, "custom_llm_api_key", "") or "").strip()
         raw = str(models or getattr(st, "custom_llm_models", "") or "")
+        self.custom_models_raw = raw
         self.custom_models = list(dict.fromkeys(m.strip() for m in raw.replace("\n", ",").split(",") if m.strip()))
 
         if previous != (self.custom_base_url, self.custom_api_key):
             # The shared LLMClient owns this account. Never leak credit state to another account/test.
             self.health.reset("custom")
+            self._custom_down_models = set()
+            self._custom_live_models = set()
+            self._custom_gateway_down_until = 0.0
+            self._custom_status_updated_mono = 0.0
             for key in list(self._model_cooldowns):
                 if key.startswith(CUSTOM_PREFIX):
                     self._model_cooldowns.pop(key)
+
+    def _ikhdev_status_origin(self) -> str:
+        """Return public IHKDEV status site origin (`https://ikhdev.net`) ONLY when custom_base_url targets IHKDEV."""
+        from urllib.parse import urlparse
+        raw = str(getattr(self, "custom_base_url", "") or "").strip()
+        if not raw:
+            return ""
+        host = (urlparse(raw).hostname or "").strip().lower()
+        for root in ("ikhdev.net", "ikhdev.xyz"):
+            if host == root or host.endswith("." + root):
+                return f"https://{root}"
+        return ""
+
+    async def refresh_custom_model_status(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Lightweight, zero-token, fail-open poller for custom provider model availability.
+
+        For IHKDEV (`api.ikhdev.net`), reads:
+          - `GET /v1/models` (exact live models enabled for this API key/group)
+          - `GET https://ikhdev.net/api/model-down.json` (~1 KB map of currently down models)
+          - `GET https://api.ikhdev.net/healthz` (38 B gateway pulse)
+        Updates `_custom_live_models` & `_custom_down_models` so `_cooldown_remaining` skips down
+        models in 0ms and auto-restores them on the next poll once healthy.
+        """
+        base = str(getattr(self, "custom_base_url", "") or "").strip().rstrip("/")
+        key = str(getattr(self, "custom_api_key", "") or "").strip()
+        if not base or not key:
+            return {"ok": False, "reason": "unconfigured"}
+
+        from urllib.parse import urlparse
+        parsed = urlparse(base)
+        origin = self._ikhdev_status_origin()
+        health_url = f"{parsed.scheme}://{parsed.netloc}/healthz" if (origin and parsed.scheme and parsed.netloc) else ""
+
+        async def _get_json(url: str, headers: Optional[dict[str, str]] = None) -> tuple[int, Any]:
+            try:
+                r = await self._http.get(url, headers=headers or {}, timeout=timeout)
+                try:
+                    return r.status_code, r.json()
+                except Exception:
+                    return r.status_code, None
+            except Exception as exc:
+                return 0, str(exc)[:120]
+
+        tasks: list[Any] = [_get_json(f"{base}/models", headers={"Authorization": f"Bearer {key}"})]
+        if origin:
+            tasks.append(_get_json(f"{origin}/api/model-down.json?t={int(time.time())}", headers={"User-Agent": "slavik-bot/1.0"}))
+        if health_url:
+            tasks.append(_get_json(health_url, headers={"User-Agent": "slavik-bot/1.0"}))
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        updated_any = False
+        now_s = time.time()
+
+        # 1. /v1/models (exact live models for this key/group)
+        r_models = results[0] if results else None
+        if isinstance(r_models, tuple) and r_models[0] == 200 and isinstance(r_models[1], dict):
+            data_list = r_models[1].get("data") or []
+            live_set = {
+                str(m.get("id") or "").strip().lower()
+                for m in data_list
+                if isinstance(m, dict) and str(m.get("id") or "").strip()
+            }
+            if live_set:
+                self._custom_live_models = live_set
+                updated_any = True
+
+        # 2. /api/model-down.json (IHKDEV public real-time down map)
+        if origin and len(results) >= 2:
+            r_down = results[1]
+            if isinstance(r_down, tuple) and r_down[0] == 200 and isinstance(r_down[1], dict):
+                prev_down = set(self._custom_down_models)
+                new_down: set[str] = set()
+                for mk, ts_v in r_down[1].items():
+                    mks = str(mk or "").strip().lower()
+                    if not mks:
+                        continue
+                    # Keep entries with fresh timestamp (within 15 min) or non-numeric marker
+                    if isinstance(ts_v, (int, float)) and ts_v > 0 and (now_s - float(ts_v)) > 900.0:
+                        continue
+                    new_down.add(mks)
+                self._custom_down_models = new_down
+                updated_any = True
+                if new_down != prev_down:
+                    log.info(
+                        "IHKDEV status poll: live=%d down=%d (+%s -%s)",
+                        len(self._custom_live_models),
+                        len(new_down),
+                        sorted(new_down - prev_down)[:6],
+                        sorted(prev_down - new_down)[:6],
+                    )
+
+        # 3. /healthz (IHKDEV gateway pulse)
+        if health_url and len(results) >= 3:
+            r_hz = results[2]
+            if isinstance(r_hz, tuple):
+                code_hz, body_hz = r_hz
+                if code_hz == 200 and isinstance(body_hz, dict) and str(body_hz.get("status") or "").lower() == "ok":
+                    self._custom_gateway_down_until = 0.0
+                    updated_any = True
+                elif code_hz in (502, 503, 504):
+                    self._custom_gateway_down_until = time.monotonic() + 45.0
+                    log.warning("IHKDEV /healthz returned HTTP %s — pausing custom gateway for 45s", code_hz)
+
+        if updated_any:
+            self._custom_status_updated_mono = time.monotonic()
+            self._custom_status_last_err = ""
+        else:
+            self._custom_status_last_err = "poll_failed"
+        return {
+            "ok": updated_any,
+            "live_count": len(self._custom_live_models),
+            "down_count": len(self._custom_down_models),
+            "gateway_down": time.monotonic() < float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0),
+        }
 
     async def _provider_post(self, url: str, **kwargs: Any) -> httpx.Response:
         """One half-open request for the entire custom account, including SystemOne and image APIs."""
@@ -1059,24 +1199,37 @@ class LLMClient:
 
     def _cooldown_remaining(self, mdl_spec: str) -> float:
         rem = 0.0
+        now_m = time.monotonic()
         low_spec = str(mdl_spec or "").strip().lower()
         if low_spec.startswith(CUSTOM_PREFIX):
             rem = self.health.remaining("custom")
+            gw_rem = float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0) - now_m
+            if gw_rem > rem:
+                rem = gw_rem
+            st_upd = float(getattr(self, "_custom_status_updated_mono", 0.0) or 0.0)
+            if st_upd > 0.0 and (now_m - st_upd) < 300.0:
+                wire = low_spec[len(CUSTOM_PREFIX):].strip()
+                if wire in (getattr(self, "_custom_down_models", None) or ()):
+                    rem = max(rem, 90.0)
+                else:
+                    live_set = getattr(self, "_custom_live_models", None) or ()
+                    if live_set and wire not in live_set:
+                        rem = max(rem, 90.0)
         elif low_spec in ("muse-chat", MUSE_IMAGE_SPEC):
             rem = self.health.remaining(low_spec)
         elif low_spec.startswith("openrouter/"):
-            or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - time.monotonic()
+            or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - now_m
             if or_rem > rem:
                 rem = or_rem
         elif low_spec.startswith("opencode-go/"):
-            oc_rem = max(_OPENCODE_429_UNTIL, getattr(self, "_opencode_429_until", 0.0)) - time.monotonic()
+            oc_rem = max(_OPENCODE_429_UNTIL, getattr(self, "_opencode_429_until", 0.0)) - now_m
             if oc_rem > rem:
                 rem = oc_rem
         key = self._cooldown_key(mdl_spec)
         entry = getattr(self, "_model_cooldowns", {}).get(key)
         if not entry:
             return rem
-        m_rem = float(entry[0]) - time.monotonic()
+        m_rem = float(entry[0]) - now_m
         if m_rem <= 0.0:
             self._model_cooldowns.pop(key, None)
             return rem
@@ -1322,11 +1475,20 @@ class LLMClient:
             rem = max(0.0, float(until) - now)
             if rem > 0.0:
                 cooldowns[str(mdl)] = {"retry_after_s": round(rem, 1), "reason": str(reason)}
+        st_upd = float(getattr(self, "_custom_status_updated_mono", 0.0) or 0.0)
+        custom_status = {
+            "live_count": len(getattr(self, "_custom_live_models", None) or ()),
+            "down_count": len(getattr(self, "_custom_down_models", None) or ()),
+            "down_sample": sorted(getattr(self, "_custom_down_models", None) or ())[:12],
+            "age_s": round(max(0.0, now - st_upd), 1) if st_upd > 0.0 else None,
+            "gateway_down": now < float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0),
+        }
         return {
             "default_chat_model": self.settings.default_chat_model,
             "effective_dialogue_route": self.effective_dialogue_route(self.settings.default_chat_model),
             "terra_quota_checks": int(getattr(self, "_quota_checks", 0) or 0),
             "cooldowns": cooldowns,
+            "custom_status": custom_status,
         }
 
     def set_helper_callback(self, cb: Optional[Any]) -> None:
@@ -2904,12 +3066,15 @@ class LLMClient:
             eff_msgs = dialogue_messages(messages, mdl_spec) if dialogue else messages
             if _has_inline_images(eff_msgs) and not _model_supports_inline_images(mdl_spec):
                 eff_msgs = strip_inline_images(eff_msgs)
+            _is_kimi_k3 = "kimi-k3" in wire_model.lower()
             payload: dict[str, Any] = {
                 "model": wire_model,
                 "messages": eff_msgs,
-                "temperature": temperature,
                 "max_tokens": max_tokens,
             }
+            # Kimi K3 / K3.1 Pro rejects custom temperature (!=1.0) with HTTP 400 unsupported_temperature.
+            if not _is_kimi_k3:
+                payload["temperature"] = temperature
             if session_key and base_url != GOOGLE_OPENAI_URL and not mdl_spec.startswith(("opencode-go/", "openrouter/", CUSTOM_PREFIX)):
                 # v9.6 KV-Cache affinity for OpenAI-compatible CliProxy pools (safe 400-retry strips if unsupported)
                 _sk_id = _cliproxy_session_id(session_key)
@@ -2926,6 +3091,10 @@ class LLMClient:
                     payload["reasoning_effort"] = _me_eff
                 else:
                     payload["reasoning"] = {"effort": _me_eff}
+            elif _is_kimi_k3:
+                # Kimi K3 / K3.1 Pro rejects reasoning_effort='none' with HTTP 400 invalid_request.
+                if eff_norm not in ("", "off", "none"):
+                    payload["reasoning_effort"] = eff_norm
             elif eff_norm in ("off", "none"):
                 # OpenCode Go models (deepseek-v4.1-flash, glm-5.3-flash, mimo-v2.6-flash) default to thinking ON
                 # unless "reasoning_effort": "none" is explicitly passed; 400 retry below strips it if unsupported.
@@ -2961,7 +3130,7 @@ class LLMClient:
                         )
                     if r.status_code in (401, 403, 404, 429):
                         self._cool_google_key(g_key_idx, wire_model, r.status_code)
-                if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key")):
+                if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key", "temperature")):
                     body_low = (r.text or "").lower()
                     stripped_any = False
                     if "prompt_cache_key" in payload and any(w in body_low for w in ("prompt_cache_key", "unknown", "unsupported", "unrecognized", "extra_forbidden", "additional properties")):
@@ -2969,6 +3138,9 @@ class LLMClient:
                         stripped_any = True
                     if "reasoning_effort" in payload and any(w in body_low for w in ("reasoning", "effort", "unknown", "unsupported", "unrecognized", "invalid")):
                         payload.pop("reasoning_effort", None)
+                        stripped_any = True
+                    if "temperature" in payload and any(w in body_low for w in ("unsupported_temperature", "temperature")):
+                        payload.pop("temperature", None)
                         stripped_any = True
                     if stripped_any:
                         r = await chat_post(self._provider_post,

@@ -731,28 +731,36 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
     if low.startswith("custom/"):
         wire = low.split("/", 1)[1]
         if wire.startswith("gemini-"):
-            for cand in ("custom/deepseek-v4.1-flash-1017",):
+            for cand in ("custom/kimi-k3.1-pro", "custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017"):
+                if cand != low and _is_custom_model_available(llm, cand):
+                    raw.append(cand)
+        elif wire.startswith("qwen3.8-max"):
+            for cand in ("custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017"):
+                if cand != low and _is_custom_model_available(llm, cand):
+                    raw.append(cand)
+        elif wire.startswith("kimi-"):
+            for cand in ("custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         elif wire.startswith("deepseek-"):
-            for cand in ("custom/gemini-4-helium", "custom/glm-5.3-flash"):
+            for cand in ("custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         elif wire.startswith("glm-"):
             if oc_ok:
                 raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
-            for cand in ("custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
+            for cand in ("custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
         else:
-            for cand in ("custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
+            for cand in ("custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
                 if cand != low and _is_custom_model_available(llm, cand):
                     raw.append(cand)
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
             pref = f"custom/{wire}"
-            for cand in (pref, "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
+            for cand in (pref, "custom/qwen3.8-max-0902", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium"):
                 if cand == pref or _is_custom_model_available(llm, cand):
                     raw.append(cand)
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
@@ -1444,15 +1452,22 @@ def _build_advisor_candidate_chain(
         if allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
     else:
-        # Text-only: ZERO Google API key usage! Helium primary (SFW) -> DeepSeek (intent/NSFW) / Qwen4-Max (world) -> Luna.
+        # Text-only: ZERO Google API key usage!
+        # SFW: Helium primary -> Kimi K3.1 Pro / Qwen4-Max / DeepSeek -> Luna.
+        # NSFW (18+): blind-benchmark winners Qwen 3.8 Max (3.2s) -> Kimi K3.1 Pro (9.31/10) -> DeepSeek 1214 Uncensored (2.7s)!
         if allow_nsfw:
-            _add("custom/deepseek-v4.1-flash-1017-uncensored")
+            for nsfw_c in (
+                ("custom/kimi-k3.1-pro", "custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/deepseek-v4.1-flash-1017-uncensored")
+                if mode == "creative"
+                else ("custom/qwen3.8-max-0902", "custom/deepseek-v4.1-flash-1214-uncensored", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1017-uncensored")
+            ):
+                _add(nsfw_c)
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (
-            ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/qwen4-max")
+            ("custom/deepseek-v4.1-flash-1017", "custom/kimi-k3.1-pro", "gpt-6-luna", "custom/qwen4-max")
             if mode == "intent"
-            else ("custom/qwen4-max", "custom/deepseek-v4.1-flash-1017", "gpt-6-luna")
+            else ("custom/qwen4-max", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1017", "gpt-6-luna")
         )
         for cand in text_cands:
             _add(cand)

@@ -899,6 +899,20 @@ class SlavikUserbot:
             log.debug("Lore warmup skipped: %s", e)
         if hasattr(self.db, "warm_read_caches"):
             self._spawn_bg(self.db.warm_read_caches())
+        if hasattr(self.llm, "refresh_custom_model_status"):
+            async def _custom_status_poller() -> None:
+                while not getattr(self, "_draining", False):
+                    try:
+                        await self.llm.refresh_custom_model_status(timeout=5.0)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as _st_e:
+                        log.debug("Custom provider status poll skipped: %s", _st_e)
+                    try:
+                        await asyncio.sleep(90.0)
+                    except asyncio.CancelledError:
+                        raise
+            self._spawn_bg(_custom_status_poller())
         try:
             pruned = await self.db.prune_old_records()
             if any(pruned.values()):

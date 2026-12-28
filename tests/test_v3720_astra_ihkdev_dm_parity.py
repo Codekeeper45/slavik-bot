@@ -705,3 +705,126 @@ def test_background_task_clone_context_preserves_shared_groups():
     job = SimpleNamespace(job_id="j1")
     cloned = mgr._clone_context(src, job, {"chat_id": 1529155574, "chat_type": "dm"})
     assert cloned.shared_groups == [{"chat_id": -1002882360485, "title": "Sharys Team"}]
+
+
+# ==============================================================================
+# v37.21: IHKDEV Live Status Poller + Kimi K3.1 Pro Temp Fix + Winning 18+ Models
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v3721_ikhdev_status_poller_skips_down_and_auto_recovers():
+    import time as _t
+
+    s = Settings(
+        custom_llm_base_url="https://api.ikhdev.net/v1",
+        custom_llm_api_key="k-ikh",
+        custom_llm_models="glm-5.3-flash,glm-5.4,qwen3.8-max-0902,kimi-k3.1-pro,deepseek-v4.1-flash-1214-uncensored",
+    )
+    llm = LLMClient(s)
+    assert llm._ikhdev_status_origin() == "https://ikhdev.net"
+
+    phase = 1
+    seen_urls: list[str] = []
+
+    async def fake_get(url, headers=None, timeout=5.0):
+        seen_urls.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/models"):
+            ids = (
+                ["qwen3.8-max-0902", "kimi-k3.1-pro", "deepseek-v4.1-flash-1214-uncensored"]
+                if phase == 1
+                else ["qwen3.8-max-0902", "kimi-k3.1-pro", "deepseek-v4.1-flash-1214-uncensored", "glm-5.3-flash"]
+            )
+            resp.json.return_value = {"data": [{"id": x} for x in ids]}
+        elif "/api/model-down.json" in url:
+            resp.json.return_value = ({"glm-5.3-flash": _t.time()} if phase == 1 else {})
+        elif url.endswith("/healthz"):
+            resp.json.return_value = {"status": "ok"}
+        return resp
+
+    llm._http.get = fake_get  # type: ignore[method-assign]
+    r1 = await llm.refresh_custom_model_status()
+    assert r1["ok"] is True and r1["live_count"] == 3 and r1["down_count"] == 1
+    # Down model & group-denied model skipped in 0ms; healthy models ready!
+    assert llm._cooldown_remaining("custom/glm-5.3-flash") > 0.0
+    assert llm._cooldown_remaining("custom/glm-5.4") > 0.0
+    assert llm._cooldown_remaining("custom/qwen3.8-max-0902") == 0.0
+    assert llm._cooldown_remaining("custom/kimi-k3.1-pro") == 0.0
+    assert llm.get_route_health()["custom_status"]["down_count"] == 1
+
+    # Phase 2: glm-5.3-flash recovers on IHKDEV -> auto-restored on next poll!
+    phase = 2
+    r2 = await llm.refresh_custom_model_status()
+    assert r2["down_count"] == 0 and r2["live_count"] == 4
+    assert llm._cooldown_remaining("custom/glm-5.3-flash") == 0.0
+
+    # Stale status (>300s) fails open (never permanently blocks)
+    llm._custom_down_models.add("qwen3.8-max-0902")
+    llm._custom_status_updated_mono -= 400.0
+    assert llm._cooldown_remaining("custom/qwen3.8-max-0902") == 0.0
+
+    # Non-IHKDEV provider never calls ikhdev.net
+    llm2 = LLMClient(Settings(custom_llm_base_url="https://other.example/v1", custom_llm_api_key="k2"))
+    assert llm2._ikhdev_status_origin() == ""
+    await llm.close()
+    await llm2.close()
+
+
+@pytest.mark.asyncio
+async def test_v3721_kimi_k3_omits_temperature_and_wins_18plus_routing():
+    from slavik_bot.style_coach import _build_advisor_candidate_chain
+
+    s = Settings(
+        custom_llm_base_url="https://api.ikhdev.net/v1",
+        custom_llm_api_key="k-ikh",
+        custom_llm_models="gemini-4-helium,qwen3.8-max-0902,kimi-k3.1-pro,deepseek-v4.1-flash-1214-uncensored,deepseek-v4.1-flash-1017",
+        google_genai_api_keys=(),
+    )
+    llm = LLMClient(s)
+    sent_payloads: list[dict] = []
+
+    async def fake_post(url, headers=None, json=None, **kw):
+        sent_payloads.append(dict(json or {}))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "{}"
+        resp.json.return_value = {
+            "choices": [{"message": {"content": "чёткий ответ"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+        return resp
+
+    llm._provider_post = fake_post  # type: ignore[method-assign]
+    res = await llm.chat_complete(
+        [{"role": "user", "content": "привет"}],
+        model="custom/kimi-k3.1-pro",
+        temperature=0.85,
+        reasoning_effort="none",
+        allow_fallback=False,
+    )
+    assert res["content"] == "чёткий ответ"
+    assert "temperature" not in sent_payloads[0]
+    assert "reasoning_effort" not in sent_payloads[0]
+
+    # NSFW substitute picks Qwen 3.8 Max first when configured
+    with ihkdev_safety_scope(allow_nsfw=True, chat_id=-1002882360485):
+        r_nsfw = await llm.chat_complete(
+            [{"role": "user", "content": "привет"}],
+            model="custom/gemini-4-helium",
+            allow_fallback=False,
+        )
+    assert r_nsfw["model"] == "custom/qwen3.8-max-0902"
+
+    # NSFW creative advisor prioritizes Kimi K3.1 Pro -> Qwen 3.8 Max -> DeepSeek 1214 Uncensored
+    cands_creative = _build_advisor_candidate_chain(
+        llm, mode="creative", primary_model="custom/gemini-4-helium", allow_nsfw=True
+    )
+    assert cands_creative[:3] == [
+        "custom/kimi-k3.1-pro",
+        "custom/qwen3.8-max-0902",
+        "custom/deepseek-v4.1-flash-1214-uncensored",
+    ]
+    await llm.close()
+
