@@ -104,6 +104,8 @@ def local_media_filter_ok(media_filter: str, media_type: str = "", text: str = "
     if mf == "photo":
         return any(k in mt for k in ("photo", "фото", "картинк"))
     if mf == "document":
+        if any(bad in mt for bad in ("video/", "audio/", "image/gif", "tgsticker", "стикер", "гифк", "кружок")):
+            return False
         return any(k in mt for k in ("document", "файл", "pdf", "doc", "zip"))
     if mf == "voice":
         return any(k in mt for k in ("voice", "голосо"))

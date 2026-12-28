@@ -126,6 +126,11 @@ async def test_chat_search_finds_old_documents_with_translit_and_excludes_gifs_v
             media_type="файл:text/plain", media_desc="файл: propoved_potat_s_imenami.txt (4.3 КБ)", is_bot=False,
             ts=now - 90000, prune=False,
         )
+        await db.save_message(
+            cid, 46900, 2, "ST", "strelok", None, "",
+            media_type="файл:video/mp4", media_desc="файл: clip.mp4", is_bot=False,
+            ts=now - 50000, prune=False,
+        )
         # Insert 420 newer chatter messages (pushing documents well past limit=400 recent window)
         rows = [
             (cid, 47000 + i, 3, "User", "u", None, f"обычное сообщение {i}", "", "", 0, now - 420 + i, 0)
@@ -168,7 +173,7 @@ async def test_chat_search_finds_old_documents_with_translit_and_excludes_gifs_v
         hits_all = await ex._do_chat_search(query="", media_filter="document", limit=20)
         ids_all = {h["msg_id"] for h in hits_all}
         assert {46843, 45999, 46844}.issubset(ids_all)
-        assert 47123 not in ids_all and 46597 not in ids_all
+        assert 47123 not in ids_all and 46597 not in ids_all and 46900 not in ids_all
     finally:
         await db.close()
 

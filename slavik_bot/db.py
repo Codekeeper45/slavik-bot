@@ -1473,6 +1473,10 @@ class Database:
         Cyrillic<->Latin filename transliteration matching."""
         doc_where = (
             "(lower(media_type) LIKE 'файл:%' OR lower(media_type) IN ('document', 'документ', 'file', 'картинка-файл'))"
+            " AND lower(media_type) NOT LIKE '%video/%'"
+            " AND lower(media_type) NOT LIKE '%audio/%'"
+            " AND lower(media_type) NOT LIKE '%image/gif%'"
+            " AND lower(media_type) NOT LIKE '%tgsticker%'"
         )
         tid_sql = " AND thread_id = ?" if (thread_id is not None and int(thread_id) > 0) else ""
         tid_params: list[Any] = [int(thread_id)] if (thread_id is not None and int(thread_id) > 0) else []
