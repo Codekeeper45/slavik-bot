@@ -877,8 +877,10 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
     # ---- Personas ----
     @app.get("/api/personas", dependencies=[Depends(require_auth)])
     async def list_personas():
+        from .persona import NSFW_ONLY_PERSONA_IDS
         from .personality_facets import list_facets_meta
-        return {"personas": await db.list_personas(), "facets": list_facets_meta()}
+        personas = [{**p, "nsfw_only": p["id"] in NSFW_ONLY_PERSONA_IDS} for p in await db.list_personas()]
+        return {"personas": personas, "facets": list_facets_meta()}
 
     @app.post("/api/personas", dependencies=[Depends(require_auth)])
     async def save_persona(req: PersonaUpsertReq):

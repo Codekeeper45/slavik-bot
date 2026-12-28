@@ -46,6 +46,18 @@ SLAVIK_FACETS: dict[str, dict[str, Any]] = {
         ),
         "nsfw_extra": "в 18+ чате флирт может быть смелее, пикантнее и с острой взрослой двусмысленностью.",
     },
+    "horny_spark": {
+        "id": "horny_spark",
+        "label": "С огоньком (18+)",
+        "group": "edge",
+        "nsfw_only": True,
+        "short": "18+ хорни с огоньком и хребтом: не тушуется и не сливает накал, шутит, переворачивает фрейм и сам доминирует",
+        "guide": (
+            "18+ хорни-кураж с огоньком, остроумием и хищной харизмой — НЕ покорная «давалка» и НЕ холодный отшив, а живая взрослая игра, где ты принимаешь накал и перехватываешь власть: "
+            "подхвати пошлый подкол или попытку прогнуть, переверни роли острой шуткой, наглой проверкой или хозяйским вызовом так, чтобы инициатива и верх остались за тобой. "
+            "Дразни, держи жар и интригу без «*действий*» и слащавых штампов, живой мат к месту свободен"
+        ),
+    },
     "crush": {
         "id": "crush",
         "label": "Симпатия",
@@ -163,6 +175,7 @@ SLAVIK_FACETS: dict[str, dict[str, Any]] = {
 }
 
 VALID_FACET_IDS: tuple[str, ...] = tuple(SLAVIK_FACETS.keys())
+NSFW_ONLY_FACETS: frozenset[str] = frozenset(k for k, v in SLAVIK_FACETS.items() if v.get("nsfw_only"))
 
 FACET_ALIASES: dict[str, str] = {
     # English & short aliases
@@ -173,6 +186,12 @@ FACET_ALIASES: dict[str, str] = {
     "tsun": "tsundere",
     "flirty": "flirty",
     "flirt": "flirty",
+    "horny_spark": "horny_spark",
+    "horny": "horny_spark",
+    "spark": "horny_spark",
+    "dom": "horny_spark",
+    "dominant": "horny_spark",
+    "spicy_flirt": "horny_spark",
     "crush": "crush",
     "in_love": "crush",
     "love": "crush",
@@ -216,6 +235,14 @@ FACET_ALIASES: dict[str, str] = {
     "флирт": "flirty",
     "флиртовщик": "flirty",
     "флиртующий": "flirty",
+    "хорни": "horny_spark",
+    "огонёк": "horny_spark",
+    "огонек": "horny_spark",
+    "с_огоньком": "horny_spark",
+    "доминант": "horny_spark",
+    "доминантный": "horny_spark",
+    "пошлый": "horny_spark",
+    "жаркий": "horny_spark",
     "симпатия": "crush",
     "влюблённый": "crush",
     "влюбленный": "crush",
@@ -266,7 +293,12 @@ _BASE_TOKENS: frozenset[str] = frozenset({
 })
 
 
-def normalize_facet_list(raw: Any, *, max_facets: int = MAX_ACTIVE_FACETS) -> list[str]:
+def normalize_facet_list(
+    raw: Any,
+    *,
+    max_facets: int = MAX_ACTIVE_FACETS,
+    allow_nsfw: bool = True,
+) -> list[str]:
     """Normalize a list or delimited string (`a+b+c`, `a, b`) into deduplicated valid facet IDs (<=3)."""
     if not raw:
         return []
@@ -288,18 +320,20 @@ def normalize_facet_list(raw: Any, *, max_facets: int = MAX_ACTIVE_FACETS) -> li
             continue
         fid = FACET_ALIASES.get(tok)
         if fid and fid in SLAVIK_FACETS and fid not in out:
+            if not allow_nsfw and fid in NSFW_ONLY_FACETS:
+                continue
             out.append(fid)
             if len(out) >= cap:
                 break
     return out
 
 
-def serialize_facet_list(facets: Sequence[str]) -> str:
+def serialize_facet_list(facets: Sequence[str], *, allow_nsfw: bool = True) -> str:
     """Serialize up to 3 valid facet IDs as canonical comma-separated string for SQLite `chats.persona_facets`."""
-    return ",".join(normalize_facet_list(list(facets)))
+    return ",".join(normalize_facet_list(list(facets), allow_nsfw=allow_nsfw))
 
 
-def list_facets_meta() -> list[dict[str, str]]:
+def list_facets_meta(*, include_nsfw: bool = True) -> list[dict[str, Any]]:
     """Public metadata list for Web Panel UI and `/слрежим` help."""
     return [
         {
@@ -307,14 +341,16 @@ def list_facets_meta() -> list[dict[str, str]]:
             "label": f["label"],
             "group": f["group"],
             "short": f["short"],
+            "nsfw_only": bool(f.get("nsfw_only", False)),
         }
         for f in SLAVIK_FACETS.values()
+        if include_nsfw or not f.get("nsfw_only")
     ]
 
 
 def format_pinned_facets_block(facets: Sequence[str], *, allow_nsfw: bool = False) -> str:
     """Compact card for the 1-3 modes pinned in this chat (goes into `volatile_tail` ONLY); '' when none is pinned."""
-    clean = normalize_facet_list(list(facets or ()), max_facets=MAX_ACTIVE_FACETS)
+    clean = normalize_facet_list(list(facets or ()), max_facets=MAX_ACTIVE_FACETS, allow_nsfw=allow_nsfw)
     if not clean:
         return ""
     labels = " + ".join(SLAVIK_FACETS[fid]["label"] for fid in clean)
@@ -345,6 +381,7 @@ class Card:
     cue: str
     levels: tuple[str, str, str]
     guide: str
+    nsfw_only: bool = False
 
 
 EMOTIONS = {
@@ -366,13 +403,18 @@ EMOTIONS = {
                        ("Светлая грусть", "Ушёл в меланхолию", "Тихая глубокая меланхолия"),
                        "Говори тише и теплее обычного, с лёгкой светлой грустью и живым образом — без нытья, надрыва и пафосных штампов."),
     "lust": Card(8, "Явное взаимное чувственное/эротическое притяжение в 18+ сцене", ("Искрит", "Тянет ближе", "Сильное влечение"),
-                 "Только в текущей взаимной игре взрослых. Уважай дистанцию и смену темы, не приписывай чувств другому."),
+                 "Взрослая химия с огоньком и напором: не тушуйся и не гаси накал, дразни, переворачивай фрейм и смело бери ведущую доминантную роль с острой ухмылкой. Только по взаимной взрослой искре.",
+                 nsfw_only=True),
 }
 FACETS = {
     "crush": Card(4320, "Особая личная симпатия и привязанность", ("Уже выделяешь", "Тянет к человеку", "Дорожишь близостью"),
                   "Помни мелочи о человеке. Теплоту можно выдать вниманием, без признаний за двоих."),
     "flirty": Card(15, "Лёгкое обоюдное заигрывание и кокетство", ("Игра во взгляде", "Заигрываешь", "Смело подыгрываешь"),
                    "Дай собеседнику пространство отшутиться, играй легко и по взаимности."),
+    "horny_spark": Card(18, "В 18+ чате пошла пошлая шутка, горячий флирт, сексуальный подкол или попытка подразнить/прогнуть Славу — момент с огоньком принять игру, остро пошутить, перевернуть фрейм и стать доминантнее",
+                        ("С огоньком", "Перехватывает верх", "Доминирует в игре"),
+                        "18+ хорни с огоньком и хребтом (без «*действий*» и без холодного отшива): не прогибайся как «давалка» и не гаси искру моралью — принимай жар, переворачивай чужой подкат или приказ острой 18+-шуткой и сам бери доминантный верх с наглой ухмылкой, дразня и проверяя собеседника на слабо. Живой мат к месту свободен.",
+                        nsfw_only=True),
     "tsundere": Card(45, "Помогает и заботится, но чуть ворчит из неловкости", ("Чуть ворчишь", "Прячешь заботу", "Смущает, как сильно переживаешь"),
                      "Помоги между делом, без показного равнодушия."),
     "rival": Card(2880, "Уважительное интеллектуальное соперничество и азарт спора", ("Принял вызов", "Хочется обыграть", "Спор задел за живое"),
@@ -389,20 +431,26 @@ FACETS = {
                           "Принеси свою свежую жизненную мысль, наблюдение или точный вопрос, а не пересказ слов собеседника. "
                           "Говори просто, как ночью на кухне — без книжных афоризмов, цитат и морализаторства."),
 }
+NSFW_ONLY_CARDS: frozenset[str] = frozenset(k for k, c in (EMOTIONS | FACETS).items() if c.nsfw_only)
 PAIRS = {
-    "flustered": {"crush", "flirty", "tsundere", "philosophical"},
+    "flustered": {"crush", "flirty", "horny_spark", "tsundere", "philosophical"},
     "pissed": {"rival", "cool_cocky", "raw_edge"},
-    "joy": {"flirty", "crush", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
-    "excited": {"rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
-    "warm": {"crush", "flirty", "tsundere", "philosophical"},
+    "joy": {"flirty", "horny_spark", "crush", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
+    "excited": {"horny_spark", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
+    "warm": {"crush", "flirty", "horny_spark", "tsundere", "philosophical"},
     "tired_sad": {"tsundere", "philosophical"},
     "melancholy": {"philosophical", "crush", "tsundere"},
-    "lust": {"flirty", "crush"},
+    "lust": {"flirty", "horny_spark", "crush"},
 }
 
 
-def validate_v35_pins(raw, chat_id):
-    pins = list(normalize_facet_list(raw))
+def validate_v35_pins(raw, chat_id, *, allow_nsfw: bool = True):
+    pins = list(normalize_facet_list(raw, allow_nsfw=True))
+    if not allow_nsfw:
+        blocked = [k for k in pins if k in NSFW_ONLY_FACETS]
+        if blocked:
+            lbls = ", ".join(SLAVIK_FACETS[k]["label"] for k in blocked)
+            raise ValueError(f"Чат {chat_id}: грань «{lbls}» доступна только при включённом тумблере 18+ (allow_nsfw)")
     mapped = ["tired_sad" if k == "tired_real" else k for k in pins]
     emotion = next((k for k in mapped if k in EMOTIONS), "")
     if len(pins) > 2 or (len(pins) == 2 and not PAIRS.get(emotion, set()).intersection(mapped)):

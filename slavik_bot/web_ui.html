@@ -1574,6 +1574,7 @@ function markChatDirty(cid, dirty = true) {
   card.classList.toggle('is-dirty', dirty);
   byId('cfoot_' + cid).hidden = !dirty;
   refreshReplyModeSummary(cid);
+  refreshFacetChips(cid);
 }
 
 function formatReplyComboLabel(mentions, ctx, pct) {
@@ -1677,7 +1678,7 @@ function chatBodyHtml(c, name, ctxOn, ctxThrPct) {
       <label class="sw-row"><span>Реакции на сообщения</span><input type="checkbox" role="switch" class="ax-switch" id="creact_${cid}" ${c.allow_reactions !== 0 ? 'checked' : ''}></label>
       ${switchHtml(`csav_${cid}`, 'Участники сохраняют стикеры', c.allow_user_save_stickers)}
       ${switchHtml(`ctgl_${cid}`, 'Ссылки на Telegram', c.allow_tg_links !== 0)}
-      ${switchHtml(`cnsfw_${cid}`, 'Темы 18+', c.allow_nsfw)}
+      ${switchHtml(`cnsfw_${cid}`, 'Темы 18+', c.allow_nsfw, { hint: 'Включает 18+ модели IHKDEV (Qwen 3.8 Max / Kimi K3.1 Pro / DeepSeek 1214), авто-грань «С огоньком (18+)» и персону Хорни' })}
     </div>
     <div class="field-stack">${numRowHtml(`cacd_${cid}`, 'Пауза между артами', c.art_cooldown_sec ?? 30, { max: 3600, step: 5, unit: 'с' })}</div>`;
 
@@ -1791,9 +1792,13 @@ function chatBodyHtml(c, name, ctxOn, ctxThrPct) {
 
 // ---- Грани: доступность пары приходит с сервера, где её проверяет сохранение ----
 const facetName = id => FACET_META.facets.find(f => f.id === id)?.label || id;
+const facetMeta = id => FACET_META.facets.find(f => f.id === id);
 const chatFacets = cid => String(byId('cfacets_' + cid)?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+const chatAllowsNsfw = cid => Boolean(byId('cnsfw_' + cid)?.checked);
 
-function facetConflict(pins, id) {
+function facetConflict(pins, id, isNsfw = true) {
+  const meta = facetMeta(id);
+  if (meta?.nsfw_only && !isNsfw) return 'Доступно только при включённом тумблере «Темы 18+»';
   if (pins.includes(id)) return '';
   const foe = pins.find(p => !(FACET_META.pairs[p] || []).includes(id));
   if (foe) return `«${facetName(id)}» не сочетается с «${facetName(foe)}»`;
@@ -1801,14 +1806,37 @@ function facetConflict(pins, id) {
 }
 
 function refreshFacetChips(cid) {
+  const isNsfw = chatAllowsNsfw(cid);
   const wrap = byId('cfacets_wrap_' + cid);
+  const hiddenInp = byId('cfacets_' + cid);
+  let pins = chatFacets(cid);
+  if (!isNsfw && hiddenInp) {
+    const filtered = pins.filter(id => !facetMeta(id)?.nsfw_only);
+    if (filtered.length !== pins.length) {
+      pins = filtered;
+      hiddenInp.value = pins.join(',');
+    }
+  }
+  const pSel = byId('cp_' + cid);
+  if (pSel) {
+    Array.from(pSel.options).forEach(opt => {
+      const p = PERSONAS.find(x => x.id === opt.value);
+      const locked = Boolean(p?.nsfw_only) && !isNsfw;
+      opt.disabled = locked;
+      opt.hidden = locked;
+    });
+    const curP = PERSONAS.find(x => x.id === pSel.value);
+    if (curP?.nsfw_only && !isNsfw) pSel.value = 'slavik';
+  }
   if (!wrap) return;
-  const pins = chatFacets(cid);
   wrap.querySelectorAll('[data-fid]').forEach(b => {
-    const why = facetConflict(pins, b.dataset.fid);
+    const meta = facetMeta(b.dataset.fid);
+    const locked = Boolean(meta?.nsfw_only) && !isNsfw;
+    b.hidden = locked;
+    const why = facetConflict(pins, b.dataset.fid, isNsfw);
     b.setAttribute('aria-pressed', String(pins.includes(b.dataset.fid)));
     b.setAttribute('aria-disabled', String(Boolean(why)));
-    b.title = why || FACET_META.facets.find(f => f.id === b.dataset.fid)?.short || '';
+    b.title = why || meta?.short || '';
   });
   byId('cfacets_sum_' + cid).textContent = pins.length
     ? `${pins.map(facetName).join(' и ')}. Закреплено ${pins.length} из ${FACET_META.limit}`
@@ -1824,7 +1852,7 @@ function setChatFacets(cid, pins) {
 function toggleChatFacet(cid, id) {
   const pins = chatFacets(cid);
   if (pins.includes(id)) return setChatFacets(cid, pins.filter(p => p !== id));
-  const why = facetConflict(pins, id);
+  const why = facetConflict(pins, id, chatAllowsNsfw(cid));
   if (why) return toast(why, 'warning');
   setChatFacets(cid, [...pins, id]);
 }

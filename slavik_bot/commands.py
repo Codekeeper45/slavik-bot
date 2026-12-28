@@ -1864,12 +1864,14 @@ class CommandHandler:
 
         # ---- v3/v13.2: Role modes & composable 1-3 personality facets (/слрежим, /слграни) ----
         if cmd in ("слрежим", "slmode", "слперсона", "слграни", "slfacets"):
-            from .personality_facets import SLAVIK_FACETS, normalize_facet_list, serialize_facet_list
+            from .persona import NSFW_ONLY_PERSONA_IDS
+            from .personality_facets import NSFW_ONLY_FACETS, SLAVIK_FACETS, normalize_facet_list, serialize_facet_list
             ps = await self.db.list_personas()
             cur_chat = await self.db.get_chat(chat_id) or {}
+            chat_nsfw = bool(cur_chat.get("allow_nsfw", 0))
             cur_pid = cur_chat.get("persona_id") or "slavik"
             cap = 3 if getattr(self.db, "v35_mode", "off") == "off" else 2
-            cur_facets = normalize_facet_list(cur_chat.get("persona_facets") or "")
+            cur_facets = normalize_facet_list(cur_chat.get("persona_facets") or "", allow_nsfw=chat_nsfw)
             is_facets_cmd = cmd in ("слграни", "slfacets")
             if not args or args[0].lower() in ("list", "список"):
                 f_cur_lbl = (
@@ -1882,10 +1884,14 @@ class CommandHandler:
                 ]
                 if not is_facets_cmd:
                     for p in ps:
+                        if not chat_nsfw and p["id"] in NSFW_ONLY_PERSONA_IDS:
+                            continue
                         mark = " ✅" if p["id"] == cur_pid else ""
                         lines.append(f"• <code>{esc_html(p['id'])}</code>{mark} — <b>{esc_html(p['name'])}</b>\n  {esc_html(p['description'])}")
                 lines.append(f"\n<b>Комбинируемые грани (можно сочетать до {cap} штук через <code>+</code>):</b>")
                 for fid, fspec in SLAVIK_FACETS.items():
+                    if not chat_nsfw and fid in NSFW_ONLY_FACETS:
+                        continue
                     fmark = " ✅" if fid in cur_facets else ""
                     lines.append(f"• <code>{fid}</code>{fmark} — <b>{esc_html(fspec['label'])}</b>: {esc_html(fspec['short'])}")
                 lines.append(
@@ -1905,11 +1911,14 @@ class CommandHandler:
                 await reply_html("Грани чата сброшены в <b>Авто</b>, Славик сам выбирает тон.", auto_delete_sec=0.0)
                 return True
             # Detect multi-facet combo (`+`, `,`, multiple args, or explicit `/слграни`)
-            parsed_facets = normalize_facet_list(raw_joined)
+            parsed_facets = normalize_facet_list(raw_joined, allow_nsfw=True)
+            if not chat_nsfw and any(f in NSFW_ONLY_FACETS for f in parsed_facets):
+                await reply_html("Грань <b>С огоньком (18+)</b> доступна только в чатах с включённым тумблером 18+.")
+                return True
             if cap == 2:
                 from .personality_facets import validate_v35_pins
                 try:
-                    validate_v35_pins(parsed_facets, chat_id)
+                    validate_v35_pins(parsed_facets, chat_id, allow_nsfw=chat_nsfw)
                 except ValueError as exc:
                     await reply_html(str(exc))
                     return True
@@ -1917,7 +1926,7 @@ class CommandHandler:
                 if not parsed_facets:
                     await reply_html("Не распознал ни одной грани. Глянь список: <code>/слграни список</code>")
                     return True
-                await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets))
+                await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets, allow_nsfw=chat_nsfw))
                 lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b> (<code>{f}</code>)" for f in parsed_facets)
                 await reply_html(f"Закрепил комбинацию граней ({len(parsed_facets)}/{cap}): {lbls}", auto_delete_sec=0.0)
                 return True
@@ -1933,12 +1942,17 @@ class CommandHandler:
                 "параноик": "slavik_paranoid", "настороженный": "slavik_paranoid",
                 "борзый": "slavik_raw", "грубый": "slavik_raw", "дерзкий8": "slavik_raw",
                 "жёсткий": "slavik_raw", "жесткий": "slavik_raw", "матерный": "slavik_raw", "raw": "slavik_raw",
+                "хорни": "slavik_horny", "огонёк": "slavik_horny", "огонек": "slavik_horny",
+                "с_огоньком": "slavik_horny", "horny": "slavik_horny", "доминант": "slavik_horny",
             }
             req_id = alias_map.get(low_first, args[0].strip())
+            if not chat_nsfw and req_id in NSFW_ONLY_PERSONA_IDS:
+                await reply_html("Персона <b>Славик (Хорни с огоньком · 18+)</b> доступна только в чатах с включённым тумблером 18+.")
+                return True
             p = await self.db.get_persona(req_id)
             if not p:
                 if parsed_facets:
-                    await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets))
+                    await self.db.update_chat(chat_id, persona_facets=serialize_facet_list(parsed_facets, allow_nsfw=chat_nsfw))
                     lbls = " + ".join(f"<b>{esc_html(SLAVIK_FACETS[f]['label'])}</b>" for f in parsed_facets)
                     await reply_html(f"Закрепил грань: {lbls} (для комбинации до {cap} пиши через <code>+</code>, сброс: <code>/слграни авто</code>)", auto_delete_sec=0.0)
                     return True

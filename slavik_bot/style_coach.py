@@ -579,7 +579,7 @@ def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
 
 
 _HELIUM_WARM_CARDS = frozenset({"warm", "flustered", "joy", "excited", "trickster", "tsundere", "crush", "philosophical", "melancholy"})
-_HELIUM_SHARP_CARDS = frozenset({"pissed", "rival", "cool_cocky", "raw_edge"})
+_HELIUM_SHARP_CARDS = frozenset({"pissed", "rival", "cool_cocky", "raw_edge", "horny_spark"})
 
 
 def resolve_turn_style_intensity(
@@ -591,7 +591,7 @@ def resolve_turn_style_intensity(
     affect_levels: Sequence[tuple[str, int]] = (),
     affect_stop: bool = False,
 ) -> str:
-    """Resolve effective StyleCoach intensity for this turn (elevates to `spicy` dynamically while `raw_edge` is active)."""
+    """Resolve effective StyleCoach intensity for this turn (elevates to `spicy` dynamically while `raw_edge` or `horny_spark` is active)."""
     ov = str(chat_override or "").strip().lower()
     if ov:
         return ov
@@ -599,10 +599,14 @@ def resolve_turn_style_intensity(
     if affect_stop:
         return base
     active_ids = {str(k) for k, _ in (affect_levels or ())}
+    pid_s = str(persona_id or "").strip()
+    pins_s = str(pinned_facets or "")
     if (
-        str(persona_id or "").strip() == "slavik_raw"
-        or "raw_edge" in str(pinned_facets or "")
+        pid_s in ("slavik_raw", "slavik_horny")
+        or "raw_edge" in pins_s
+        or "horny_spark" in pins_s
         or "raw_edge" in active_ids
+        or "horny_spark" in active_ids
     ):
         return "spicy"
     return base

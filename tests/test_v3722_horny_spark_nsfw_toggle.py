@@ -1,0 +1,201 @@
+"""Tests for v37.22: NSFW-toggle-gated modular `horny_spark` facet + `slavik_horny` persona."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from slavik_bot import emotion_engine as em, persona, personality_facets as pf, style_coach
+from slavik_bot.config import Settings
+from slavik_bot.db import Database
+from slavik_bot.llm import LLMClient
+from slavik_bot.web_panel import create_app
+
+
+def test_horny_spark_catalog_aliases_pairs_and_nsfw_gate():
+    assert "horny_spark" in pf.SLAVIK_FACETS
+    assert "horny_spark" in pf.FACETS
+    assert "horny_spark" in pf.NSFW_ONLY_FACETS
+    assert {"lust", "horny_spark"} <= pf.NSFW_ONLY_CARDS
+
+    for alias in ("horny", "horny_spark", "хорни", "огонёк", "огонек", "с_огоньком", "доминант", "пошлый"):
+        assert pf.normalize_facet_list(alias, allow_nsfw=True) == ["horny_spark"]
+        assert pf.normalize_facet_list(alias, allow_nsfw=False) == []
+
+    # Allowed pairs in 18+ chats
+    for emo in ("lust", "joy", "excited", "flustered", "warm"):
+        assert "horny_spark" in pf.PAIRS[emo]
+    # Never pairs with real anger or sadness
+    for emo in ("pissed", "tired_sad", "melancholy"):
+        assert "horny_spark" not in pf.PAIRS[emo]
+
+    assert pf.validate_v35_pins("horny_spark", -100, allow_nsfw=True) == ["horny_spark"]
+    assert pf.validate_v35_pins("flustered+horny_spark", -100, allow_nsfw=True) == ["flustered", "horny_spark"]
+
+    with pytest.raises(ValueError, match="18\\+"):
+        pf.validate_v35_pins("horny_spark", -100, allow_nsfw=False)
+    with pytest.raises(ValueError):
+        pf.validate_v35_pins("pissed+horny_spark", -100, allow_nsfw=True)
+
+    # Pinned prompt block only renders horny_spark when allow_nsfw=True
+    assert "С огоньком (18+)" in pf.format_pinned_facets_block(["horny_spark"], allow_nsfw=True)
+    assert pf.format_pinned_facets_block(["horny_spark"], allow_nsfw=False) == ""
+
+
+def test_slavik_horny_persona_inherits_core_and_falls_back_in_sfw():
+    by_id = {p["id"]: p for p in persona.DEFAULT_PERSONAS}
+    assert "slavik_horny" in by_id
+    horny_p = by_id["slavik_horny"]
+
+    # In NSFW chat: full core + horny spark side
+    sys_nsfw = persona.build_static_system_prompt(horny_p, {"allow_stickers": 1, "allow_nsfw": 1}, [])
+    assert "Ты — Славик (иногда тебя называют Слава" in sys_nsfw
+    assert "ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ В ЭТОМ ЧАТЕ" in sys_nsfw
+    assert "Хорни с огоньком (18+)" in sys_nsfw
+    assert "Переворот фрейма" in sys_nsfw
+
+    # In SFW chat: strictly falls back to base SLAVIK_DEEP_PROMPT (zero NSFW leak!)
+    sys_sfw = persona.build_static_system_prompt(horny_p, {"allow_stickers": 1, "allow_nsfw": 0}, [])
+    assert "Ты — Славик (иногда тебя называют Слава" in sys_sfw
+    assert "Хорни с огоньком" not in sys_sfw
+    assert "ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ" not in sys_sfw
+
+    # Base slavik SFW prompt stays cleanly below AUP static-prefix triggers
+    base_sfw = persona.build_static_system_prompt(by_id["slavik"], {"allow_stickers": 1, "allow_nsfw": 0}, [])
+    assert "С огоньком" not in base_sfw
+
+
+def test_emotion_engine_gates_horny_spark_and_lust_strictly_by_adult():
+    q_sfw = em.questions(adult=False)
+    assert "lust" not in q_sfw["affect"]["criteria"]
+    assert "horny_spark" not in q_sfw["facet"]["criteria"]
+
+    q_nsfw = em.questions(adult=True)
+    assert "lust" in q_nsfw["affect"]["criteria"]
+    assert "horny_spark" in q_nsfw["facet"]["criteria"]
+
+    # Active spicy banter in 18+ chat activates horny_spark + joy even without full lust_pull
+    st = em.advance(em.decay({}, 0), ("joy", "horny_spark", 0.65, False, False, 0.70, 0.72))
+    assert "horny_spark" in st["active"]
+    snap_nsfw = em.freeze(st, "hybrid", 10, adult=True)
+    assert any(k == "horny_spark" for k, _ in snap_nsfw.levels)
+    assert "доминант" in snap_nsfw.anchor.lower()
+
+    # If adult=False (SFW), freeze strictly hides horny_spark (even if passed in state or pins!)
+    snap_sfw = em.freeze(st, "hybrid", 10, pins=["horny_spark"], adult=False)
+    assert all(k != "horny_spark" for k, _ in snap_sfw.levels)
+
+    # Crisis / boundary stop wipes horny_spark immediately
+    st_stop = em.advance(st, ("hold", "base", 0.75, True, False, 0.2, 0.2))
+    assert "horny_spark" not in st_stop["e"]
+    assert "horny_spark" not in st_stop["active"]
+    assert em.freeze(st_stop, "hybrid", 11, stop=True, adult=True).stop is True
+
+    # StyleCoach intensity dynamically elevates to spicy for horny_spark / slavik_horny
+    assert style_coach.resolve_turn_style_intensity("sharp", affect_levels=(("horny_spark", 2),)) == "spicy"
+    assert style_coach.resolve_turn_style_intensity("sharp", persona_id="slavik_horny") == "spicy"
+    assert style_coach.resolve_turn_style_intensity("sharp", affect_levels=(("horny_spark", 2),), affect_stop=True) == "sharp"
+
+
+@pytest.mark.asyncio
+async def test_db_nsfw_toggle_auto_strips_horny_and_ram_scene_heat(tmp_path: Path):
+    db = Database(tmp_path / "v3722.db")
+    await db.connect()
+    try:
+        await db.set_setting("slavik_v35_mode", "hybrid")
+        cid = -10077718
+        await db.upsert_chat(cid, "NSFW Toggle Test", "", "supergroup")
+
+        # 1. With allow_nsfw=0, setting horny_spark or slavik_horny is rejected
+        with pytest.raises(ValueError, match="18\\+"):
+            await db.update_chat(cid, persona_facets="horny_spark")
+        with pytest.raises(ValueError, match="18\\+"):
+            await db.update_chat(cid, persona_id="slavik_horny")
+
+        # 2. Turning allow_nsfw=1 unlocks both in the same update or subsequent updates
+        ch_on = await db.update_chat(cid, allow_nsfw=1, persona_id="slavik_horny", persona_facets="horny_spark")
+        assert ch_on["allow_nsfw"] == 1
+        assert ch_on["persona_id"] == "slavik_horny"
+        assert ch_on["persona_facets"] == "horny_spark"
+
+        # 3. Saving horny_spark emotion state keeps it in RAM-only scene_heat, NEVER in SQLite emotion_state
+        st = em.advance(em.decay({}, 0), ("joy", "horny_spark", 0.72, False, False, 0.75, 0.78))
+        saved = await em.save_state(db, (cid, 42), 0, 100, time.time(), 1, "hybrid", st)
+        assert saved is True
+        assert (cid, 42) in db.scene_heat
+        assert "horny_spark" in db.scene_heat[(cid, 42)]["e"]
+        row = await (await db.ro_conn.execute("SELECT state_json FROM emotion_state WHERE chat_id=? AND user_id=?", (cid, 42))).fetchone()
+        assert "horny_spark" not in row[0]
+
+        # 4. Turning allow_nsfw OFF automatically resets slavik_horny -> slavik, strips horny_spark, and clears scene_heat!
+        ch_off = await db.update_chat(cid, allow_nsfw=0)
+        assert ch_off["allow_nsfw"] == 0
+        assert ch_off["persona_id"] == "slavik"
+        assert ch_off["persona_facets"] == ""
+        assert (cid, 42) not in db.scene_heat
+
+        # 5. Also works when UI sends stale persona_id="slavik_horny" + allow_nsfw=0 in the same PATCH
+        await db.update_chat(cid, allow_nsfw=1, persona_id="slavik_horny", persona_facets="joy+horny_spark" if False else "flustered+horny_spark")
+        ch_off2 = await db.update_chat(cid, allow_nsfw=0, persona_id="slavik_horny", persona_facets="flustered,horny_spark")
+        assert ch_off2["allow_nsfw"] == 0
+        assert ch_off2["persona_id"] == "slavik"
+        assert ch_off2["persona_facets"] == "flustered"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_web_panel_personas_and_facets_expose_nsfw_only_flag(tmp_path: Path):
+    settings = Settings(db_path=tmp_path / "panel_v3722.db", web_panel_token="local-test")
+    db = Database(settings.db_path)
+    await db.connect()
+    llm = LLMClient(settings)
+    try:
+        for p in persona.DEFAULT_PERSONAS:
+            await db.upsert_persona(
+                p["id"], p["name"], p["description"], p["system_prompt"],
+                p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
+                voice_id=str(p.get("voice_id") or ""), tts_provider=str(p.get("tts_provider") or ""),
+            )
+        await db.set_setting("slavik_v35_mode", "hybrid")
+        await db.upsert_chat(-1008818, "Panel NSFW Test", "", "supergroup")
+        bot = SimpleNamespace(
+            started_at=time.time(),
+            connected=False,
+            authorized=False,
+            me=None,
+            db=db, llm=llm, settings=settings,
+            living=None,
+        )
+        app = create_app(settings, db, llm, bot)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            api.headers["Authorization"] = "Bearer local-test"
+            r = await api.get("/api/personas")
+            assert r.status_code == 200
+            body = r.json()
+            p_by_id = {p["id"]: p for p in body["personas"]}
+            f_by_id = {f["id"]: f for f in body["facets"]}
+            assert p_by_id["slavik_horny"]["nsfw_only"] is True
+            assert p_by_id["slavik"]["nsfw_only"] is False
+            assert f_by_id["horny_spark"]["nsfw_only"] is True
+            assert f_by_id["flirty"]["nsfw_only"] is False
+
+            # Panel PATCH rejects horny_spark on SFW chat
+            r_bad = await api.patch("/api/chats/-1008818", json={"allow_nsfw": 0, "persona_facets": "horny_spark"})
+            assert r_bad.status_code == 400
+            # Panel PATCH allows horny_spark + slavik_horny when flipping allow_nsfw=1
+            r_on = await api.patch("/api/chats/-1008818", json={"allow_nsfw": 1, "persona_id": "slavik_horny", "persona_facets": "horny_spark"})
+            assert r_on.status_code == 200
+            assert r_on.json()["chat"]["persona_id"] == "slavik_horny"
+            assert r_on.json()["chat"]["persona_facets"] == "horny_spark"
+            # Panel PATCH auto-resets both when flipping allow_nsfw=0
+            r_off = await api.patch("/api/chats/-1008818", json={"allow_nsfw": 0, "persona_id": "slavik_horny", "persona_facets": "horny_spark"})
+            assert r_off.status_code == 200
+            assert r_off.json()["chat"]["persona_id"] == "slavik"
+            assert r_off.json()["chat"]["persona_facets"] == ""
+    finally:
+        await llm.close()
+        await db.close()

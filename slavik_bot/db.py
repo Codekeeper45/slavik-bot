@@ -1302,20 +1302,50 @@ class Database:
             "native_vision", "dm_initiated_by_bot", "dm_opt_out", "dm_source_chat_id",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
-        if "persona_facets" in clean:
+        existing_chat = await self.get_chat(chat_id)
+        if not existing_chat:
+            await self.upsert_chat(chat_id)
+            existing_chat = await self.get_chat(chat_id) or {}
+        prev_nsfw = bool(existing_chat.get("allow_nsfw", 0))
+        turning_nsfw_off = prev_nsfw and ("allow_nsfw" in clean) and (not int(clean["allow_nsfw"]))
+        eff_nsfw = bool(int(clean["allow_nsfw"])) if "allow_nsfw" in clean else prev_nsfw
+        if turning_nsfw_off:
+            from .persona import NSFW_ONLY_PERSONA_IDS
             from .personality_facets import normalize_facet_list, serialize_facet_list
+            cur_pid = str(clean.get("persona_id", existing_chat.get("persona_id", "slavik")) or "slavik")
+            if cur_pid in NSFW_ONLY_PERSONA_IDS:
+                clean["persona_id"] = "slavik"
+            cur_raw_facets = clean.get("persona_facets", existing_chat.get("persona_facets", ""))
+            stripped = serialize_facet_list(normalize_facet_list(cur_raw_facets, allow_nsfw=False), allow_nsfw=False)
+            if "persona_facets" in clean or stripped != str(existing_chat.get("persona_facets") or ""):
+                clean["persona_facets"] = stripped
+        if "persona_id" in clean:
+            from .persona import NSFW_ONLY_PERSONA_IDS
+            if str(clean["persona_id"] or "") in NSFW_ONLY_PERSONA_IDS and not eff_nsfw:
+                raise ValueError(
+                    f"Чат {chat_id}: режим «Хорни с огоньком (18+)» доступен только при включённом тумблере 18+ (allow_nsfw)"
+                )
+        if "persona_facets" in clean:
+            from .personality_facets import NSFW_ONLY_FACETS, SLAVIK_FACETS, normalize_facet_list, serialize_facet_list
             if self.v35_mode != "off":
                 from .personality_facets import validate_v35_pins
-                validate_v35_pins(clean["persona_facets"], chat_id)
-            clean["persona_facets"] = serialize_facet_list(normalize_facet_list(clean["persona_facets"]))
-        if not await self.get_chat(chat_id):
-            await self.upsert_chat(chat_id)
+                validate_v35_pins(clean["persona_facets"], chat_id, allow_nsfw=eff_nsfw)
+            elif not eff_nsfw:
+                req_all = normalize_facet_list(clean["persona_facets"], allow_nsfw=True)
+                blocked = [k for k in req_all if k in NSFW_ONLY_FACETS]
+                if blocked:
+                    lbls = ", ".join(SLAVIK_FACETS[k]["label"] for k in blocked)
+                    raise ValueError(f"Чат {chat_id}: грань «{lbls}» доступна только при включённом тумблере 18+ (allow_nsfw)")
+            clean["persona_facets"] = serialize_facet_list(
+                normalize_facet_list(clean["persona_facets"], allow_nsfw=eff_nsfw),
+                allow_nsfw=eff_nsfw,
+            )
         if clean:
             clean["updated_at"] = time.time()
             sets = ", ".join(f"{k} = ?" for k in clean)
             vals = list(clean.values()) + [chat_id]
             async with self._write_lock:
-                if "allow_nsfw" in clean and not int(clean["allow_nsfw"]):
+                if turning_nsfw_off:
                     for pair in list(self.scene_heat):
                         if pair[0] == chat_id:
                             del self.scene_heat[pair]

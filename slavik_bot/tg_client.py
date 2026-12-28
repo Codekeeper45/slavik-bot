@@ -6185,8 +6185,12 @@ class SlavikUserbot:
         if _is_slavik_persona and chat.get("persona_facets") and not affect.stop:
             if not appraisal:
                 from .personality_facets import normalize_facet_list
-                pinned = format_style_coach_tail_block("", pinned_facets=normalize_facet_list(chat["persona_facets"]),
-                                                      allow_nsfw=bool(chat.get("allow_nsfw", 0)))
+                _allow_nsfw_pin = bool(chat.get("allow_nsfw", 0))
+                pinned = format_style_coach_tail_block(
+                    "",
+                    pinned_facets=normalize_facet_list(chat["persona_facets"], allow_nsfw=_allow_nsfw_pin),
+                    allow_nsfw=_allow_nsfw_pin,
+                )
                 if pinned:
                     style_coach_block = "\n\n".join(filter(None, (style_coach_block, pinned)))
             elif mode == "coach" and not _sc_generated and appraisal.pins and affect.coach:

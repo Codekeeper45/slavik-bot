@@ -6,7 +6,14 @@ import logging
 import time
 from dataclasses import dataclass
 
-from .personality_facets import EMOTIONS, FACETS, PAIRS, SLAVIK_FACETS, validate_v35_pins
+from .personality_facets import (
+    EMOTIONS,
+    FACETS,
+    NSFW_ONLY_CARDS,
+    PAIRS,
+    SLAVIK_FACETS,
+    validate_v35_pins,
+)
 
 log = logging.getLogger("slavik.affect")
 CARDS = EMOTIONS | FACETS
@@ -30,7 +37,7 @@ def questions(adult):
             criteria=dict(
                 hold="Нейтральный или рабочий обмен, нет эмоционального повода",
                 settle="Примирение, извинение, напряжение уходит",
-                **{k: c.cue for k, c in EMOTIONS.items() if k != "lust" or adult},
+                **{k: c.cue for k, c in EMOTIONS.items() if adult or not c.nsfw_only},
             ),
         ),
         "facet": dict(
@@ -43,7 +50,7 @@ def questions(adult):
             criteria=dict(
                 hold="Без смены грани (сохранить прежнюю, если была)",
                 base="Явный возврат к обычному спокойному тону или смена темы на деловую",
-                **{k: c.cue for k, c in FACETS.items()},
+                **{k: c.cue for k, c in FACETS.items() if adult or not c.nsfw_only},
             ),
         ),
         "strength": dict(
@@ -90,11 +97,11 @@ def parse_answers(answers, adult):
         p, key = ranked[0]
         if p >= 0.40 and p - ranked[1][0] >= 0.10:
             return key, p
-        # Adult mutual-flirt tie-break: when flirty & lust split probability mass on an 18+ scene,
-        # don't collapse both into `hold` (shadow exam E3 Turn 1).
+        # Adult mutual-flirt/spark tie-break: when flirty, horny_spark & lust split probability mass on an 18+ scene,
+        # don't collapse all of them into `hold` (shadow exam E3 Turn 1).
         if adult and name in ("affect", "facet") and p >= 0.36 and (p + ranked[1][0]) >= 0.72:
             top2 = {key, ranked[1][1]}
-            if top2 <= {"lust", "flirty", "warm", "excited", "crush"} and key in ("lust", "flirty"):
+            if top2 <= {"lust", "flirty", "horny_spark", "warm", "excited", "crush", "cool_cocky", "trickster"} and key in ("lust", "flirty", "horny_spark"):
                 return key, p
         return default, p
 
@@ -103,10 +110,18 @@ def parse_answers(answers, adult):
     mutual = adult and number(answers["lust_pull"]["noul"]) >= 0.72
     a, p_a = choice("affect", "hold")
     f, p_f = choice("facet", "hold")
+    if not adult:
+        if a in NSFW_ONLY_CARDS:
+            a = "hold"
+        if f in NSFW_ONLY_CARDS:
+            f = "hold"
     if adult and not stop and f == "hold" and (mutual or rom >= 0.55):
         f_probs = answers["facet"]["probabilities"]
+        p_hs = number(f_probs.get("horny_spark", 0.0))
         p_fl = number(f_probs.get("flirty", 0.0))
-        if p_fl >= 0.34:
+        if p_hs >= 0.34 and p_hs >= p_fl:
+            f, p_f = "horny_spark", p_hs
+        elif p_fl >= 0.34:
             f, p_f = "flirty", p_fl
     if f == "crush" and rom < 0.55:
         f = "hold"
@@ -155,7 +170,7 @@ def advance(state, signal, *, history=False):
         if a in ("joy", "excited", "pissed"):
             a = "hold"
         f = "base"
-        for k in ("joy", "excited", "pissed", "flirty", "trickster", "cool_cocky", "raw_edge", "tsundere"):
+        for k in ("joy", "excited", "pissed", "flirty", "horny_spark", "trickster", "cool_cocky", "raw_edge", "tsundere"):
             e.pop(k, None)
     for layer, key, prob in ((EMOTIONS, a, p_a), (FACETS, f, p_f)):
         prev = next((k for k in old if k in layer and k in e), None)
@@ -227,9 +242,10 @@ class TurnAffect:
     stop: bool = False
 
 
-def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False):
-    pin_set = set(pins)
-    chosen = {k: 2 for k in pins}
+def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, adult=True):
+    eff_pins = [k for k in pins if adult or k not in NSFW_ONLY_CARDS]
+    pin_set = set(eff_pins)
+    chosen = {k: 2 for k in eff_pins}
     if stop:
         return TurnAffect(
             "У собеседника беда или обозначена граница. Без игры, колкостей и флирта — спокойно и по-человечески.",
@@ -239,7 +255,7 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False):
         )
     distant = state["r"] >= 0.35
     for k in state["active"]:
-        if (k in FACETS and base and k not in LONG) or (k == "lust" and not mutual):
+        if (k in NSFW_ONLY_CARDS and not adult) or (k in FACETS and base and k not in LONG) or (k == "lust" and not mutual):
             continue
         if any((p in EMOTIONS or p == "tired_real") == (k in EMOTIONS) for p in chosen):
             continue
@@ -251,7 +267,7 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False):
         chosen[k] = level(state["e"][k])
     if distant:
         # Residue suppresses automatic playful/romantic escalation, keeping spine/edge facets and explicit owner pins.
-        for k in ("lust", "crush", "flirty", "trickster"):
+        for k in ("lust", "crush", "flirty", "horny_spark", "trickster"):
             if k not in pin_set:
                 chosen.pop(k, None)
     if not chosen and not distant:
@@ -297,7 +313,7 @@ async def active_emotions(db):
                 cards = [
                     dict(id=k, level=level(state["e"][k]), energy=round(state["e"][k], 3))
                     for k in state["active"]
-                    if k != "lust"
+                    if k not in NSFW_ONLY_CARDS
                 ]
                 if cards or state["r"]:
                     rows.append(
@@ -314,13 +330,15 @@ async def active_emotions(db):
 
 
 async def save_state(db, pair, revision, mid, now, thread, mode, state):
-    # The intimate component never leaves process memory, including cooldown metadata.
-    public = {k: {i: v for i, v in state[k].items() if i != "lust"} for k in ("e", "active")}
-    public.update(r=state["r"], cooldown=[k for k in state["cooldown"] if k != "lust"])
+    # Intimate/18+ cards never leave process memory, including cooldown metadata.
+    public = {k: {i: v for i, v in state[k].items() if i not in NSFW_ONLY_CARDS} for k in ("e", "active")}
+    public.update(r=state["r"], cooldown=[k for k in state["cooldown"] if k not in NSFW_ONLY_CARDS])
+    nsfw_e = {k: v for k, v in state["e"].items() if k in NSFW_ONLY_CARDS}
+    nsfw_active = {k: v for k, v in state["active"].items() if k in NSFW_ONLY_CARDS}
     async with db._write_lock:
         if db.v35_mode != mode or mode == "off":
             return False
-        if "lust" in state["e"]:
+        if nsfw_e:
             async with db.conn.execute("SELECT allow_nsfw FROM chats WHERE chat_id=?", (pair[0],)) as check:
                 current = await check.fetchone()
             if not current or current[0] != 1:
@@ -339,8 +357,8 @@ async def save_state(db, pair, revision, mid, now, thread, mode, state):
         if not cur.rowcount:
             return False
         db.scene_heat.pop(pair, None)
-        if "lust" in state["e"]:
-            db.scene_heat[pair] = (thread, state["e"]["lust"], state["active"].get("lust"))
+        if nsfw_e:
+            db.scene_heat[pair] = {"thread": thread, "e": nsfw_e, "active": nsfw_active}
         return True
 
 
@@ -352,8 +370,9 @@ class Appraisal:
         self.mode = db.v35_mode
         self.db, self.pair = db, (int(chat["chat_id"]), int(uid))
         self.mid, self.thread = int(mid), int(thread or 0)
+        self.adult = bool(chat.get("allow_nsfw"))
         try:
-            self.pins = validate_v35_pins(chat.get("persona_facets"), self.pair[0])
+            self.pins = validate_v35_pins(chat.get("persona_facets"), self.pair[0], allow_nsfw=self.adult)
         except ValueError:
             log.warning("emotion_v35: ignoring incompatible legacy pins in chat %s", self.pair[0])
             self.pins = []
@@ -361,7 +380,7 @@ class Appraisal:
         self.metrics = {"ready": False, "assessed": False}
         self.previous = decay({}, 0)
         self.task = asyncio.create_task(
-            self._run(llm, bool(chat.get("allow_nsfw")), recent, trigger, rel_task, day)
+            self._run(llm, self.adult, recent, trigger, rel_task, day)
         )
 
     async def _run(self, llm, adult, recent, trigger, rel_task, day):
@@ -379,10 +398,18 @@ class Appraisal:
                 revision = row["revision"] if row else 0
                 raw = json.loads(row["state_json"]) if row else {}
                 heat = self.db.scene_heat.pop(self.pair, None)
-                if heat and adult and heat[0] == self.thread:
-                    raw.setdefault("e", {})["lust"] = heat[1]
-                    if heat[2]:
-                        raw.setdefault("active", {})["lust"] = heat[2]
+                if heat and adult:
+                    if isinstance(heat, dict):
+                        if heat.get("thread") == self.thread:
+                            for hk, hv in (heat.get("e") or {}).items():
+                                raw.setdefault("e", {})[hk] = hv
+                            for hk, hv in (heat.get("active") or {}).items():
+                                if hv:
+                                    raw.setdefault("active", {})[hk] = hv
+                    elif isinstance(heat, (tuple, list)) and len(heat) >= 3 and heat[0] == self.thread:
+                        raw.setdefault("e", {})["lust"] = heat[1]
+                        if heat[2]:
+                            raw.setdefault("active", {})["lust"] = heat[2]
                 prior = decay(raw, now - row["last_ts"] if row else 0)
                 self.previous = prior
                 rel = await asyncio.shield(rel_task)
@@ -446,6 +473,7 @@ class Appraisal:
                     stop=signal[3],
                     base=signal[1] == "base",
                     mutual=signal[4],
+                    adult=adult,
                 )
                 self.metrics["cards"] = [k for k, _ in snap.levels]
                 return snap
@@ -476,4 +504,4 @@ class Appraisal:
                 if k in {"warm", "joy", "tired_sad", "melancholy", "excited", "flustered", "pissed", "cool_cocky", "raw_edge", "rival"}
             },
         )
-        return freeze(safe, self.mode, self.mid, list(self.pins))
+        return freeze(safe, self.mode, self.mid, list(self.pins), adult=self.adult)

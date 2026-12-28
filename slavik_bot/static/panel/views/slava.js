@@ -316,8 +316,9 @@ export function renderFacetMap(host, { meta }) {
       c.classList.toggle("is-dim", Boolean(picked) && c.dataset.fid !== picked && !ok.includes(c.dataset.fid));
     });
     const f = meta.facets.find((x) => x.id === picked);
+    const nsfwTag = f?.nsfw_only ? " (открывается тумблером «Темы 18+»)" : "";
     info.textContent = !f ? "Нажми на грань, чтобы увидеть, с чем она сочетается."
-      : `${f.short} ${!meta.pairs_enforced ? "В обычном режиме сочетается с любой." : ok.length ? `Сочетается: ${ok.map((id) => meta.facets.find((x) => x.id === id).label).join(", ")}.` : "Работает только одна."}`;
+      : `${f.short}${nsfwTag} ${!meta.pairs_enforced ? "В обычном режиме сочетается с любой." : ok.length ? `Сочетается: ${ok.map((id) => meta.facets.find((x) => x.id === id).label).join(", ")}.` : "Работает только одна."}`;
   };
   chips.forEach((c) => c.addEventListener("click", () => { picked = picked === c.dataset.fid ? "" : c.dataset.fid; paint(); }));
   const group = (title, kind) => el("div", { class: "facet-box" }, el("h3", { class: "grp", text: title }),
