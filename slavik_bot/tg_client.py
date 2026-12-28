@@ -6487,7 +6487,8 @@ class SlavikUserbot:
         if (not str(trigger_reason or "").startswith("shadow_bench:")
                 and not getattr(self, "_historical_shadow", False) and browser.available()):
             tctx.browser_enabled = True
-            turn_tools = list(turn_tools) + [browser.TOOL_SCHEMA, browser_agent.TOOL_SCHEMA]
+            from .tool_domains.schemas import REVERSE_IMAGE_SEARCH
+            turn_tools = list(turn_tools) + [browser.TOOL_SCHEMA, browser_agent.TOOL_SCHEMA, REVERSE_IMAGE_SEARCH]
         # Chat-specific capability: the Toster show archive exists for the TosterScript fandom chats
         from .tool_domains import toster_archive as _ta
         _ta_extra_turn = str(await self.db.get_setting("toster_archive_chats", "") or "")

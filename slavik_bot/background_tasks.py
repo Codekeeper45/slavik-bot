@@ -615,7 +615,7 @@ async def _finalize_scoped(
     if br_arts:
         art_lines = [
             f"- {a}" + (" (скриншот)" if a == browser_screenshot else "")
-            for a in br_arts[:10]
+            for a in br_arts
         ]
         media_inventory.append(
             "АРТЕФАКТЫ БРАУЗЕРА (скачанные файлы/картинки/скриншоты — отправь нужные через `deliver_browser_artifact` "

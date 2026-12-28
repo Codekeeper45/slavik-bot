@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run as the bot service account after building slavik-browser:1.13.0-4.
+# Run as the bot service account after building slavik-browser:1.13.0-5.
 set -eu
 umask 077
 dir="$HOME/.config/slavik-browser"
@@ -15,4 +15,4 @@ docker run -d --name "${NAME:-slavik-browser}" --network slavik-web --restart un
     -e CAMOFOX_BIND_HOST=0.0.0.0 -e CAMOFOX_PORT=9377 -e NODE_ENV=production \
     -e CAMOFOX_DISABLE_DEFAULT_ADDONS=1 -e SESSION_TIMEOUT_MS=600000 -e TAB_INACTIVITY_MS=600000 \
     -e MAX_SESSIONS=12 -e MAX_TABS_PER_SESSION=8 -e MAX_TABS_GLOBAL=32 \
-    -e BROWSER_IDLE_TIMEOUT_MS=600000 -e TZ=Asia/Almaty slavik-browser:1.13.0-4
+    -e BROWSER_IDLE_TIMEOUT_MS=600000 -e TZ=Asia/Almaty slavik-browser:1.13.0-5

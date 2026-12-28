@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import os
@@ -18,6 +19,7 @@ from ..turn_context import schema
 from . import browser_files
 
 ACTIONS = (
+    "resources", "locate", "interact", "scroll_collect", "download_many",
     "open", "tabs", "navigate", "snapshot", "read", "find",
     "click", "type", "press", "hover", "select", "scroll", "scroll_to", "wait", "wait_text", "batch",
     "back", "forward", "refresh", "links", "images", "vision", "close",
@@ -43,6 +45,9 @@ TOOL_SCHEMA = schema(
     "open(url)→tab; read(offset) читает текст; find(query) даёт center=[x,y]; links(query,limit) чистые ссылки; snapshot даёт ref [e12]. "
     "click(ref|query|x,y); type(ref,text,clear,submit); batch(steps≤8); wait_text; scroll_to(position|y); hover(x,y); select(value|label); play(events). "
     "vision(question,crop=[x,y,w,h]) смотрит экран/зум; screenshot(full_page,crop,send); media/downloads/download(url|index|download_id,send,as_file,workspace); "
+    "media(order,include_tiny)→media_ref,variants[].ref; resources→resource_ref; locate→element_ref,overlays; interact(element_ref,operation,text|value); "
+    "scroll_collect(container_ref,scroll_steps=1..12); download(media_ref+variant|resource_ref|element_ref,method); "
+    "download_many(items≤20,workspace)→manifest_id, повторное чтение по manifest_id. "
     "upload_file(message_id|file_path|media_id,crop,query|selector|x,y) грузит файл в форму; send(artifact); tabs/close. Только публичные сайты, без паролей.",
     {
         "action": {"type": "string", "enum": list(ACTIONS)},
@@ -68,6 +73,15 @@ TOOL_SCHEMA = schema(
                 "ms": {"type": "integer", "minimum": 0}, "text": {"type": "string"}, "key": {"type": "string"},
                 "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
             }}},
+        **{k: {"type": "string"} for k in ("media_ref", "resource_ref", "element_ref", "container_ref",
+                                          "frame_ref", "role", "name", "tag", "placeholder", "variant",
+                                          "kind", "since", "manifest_id")},
+        "include_tiny": {"type": "boolean"},
+        "order": {"type": "string", "enum": ["area", "dom"]},
+        "operation": {"type": "string", "enum": ["click", "fill", "select", "hover", "scroll_into_view"]},
+        "method": {"type": "string", "enum": ["auto", "public", "context", "response", "element", "screenshot"]},
+        "collect": {"type": "array", "items": {"type": "string", "enum": ["media", "resources", "links"]}},
+        "scroll_steps": {"type": "integer", "minimum": 1, "maximum": 12},
         "steps": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object"}},
     }, ("action",),
 )
@@ -86,6 +100,10 @@ BATCH_SCHEMA["items"] = {
     },
 }
 
+_ITEM_FIELDS = ("url", "index", "media_ref", "variant", "resource_ref", "element_ref", "method", "download_id")
+_props["items"] = {"type": "array", "minItems": 1, "maxItems": 20, "items": {
+    "type": "object", "properties": {k: _props[k] for k in _ITEM_FIELDS},
+}}
 ACCESS = Path.home() / ".config/slavik-browser/access"
 BASE = os.getenv("SLAVIK_BROWSER_URL", "http://127.0.0.1:9381").rstrip("/")
 PAGE = 8000
@@ -107,7 +125,7 @@ async def _request(client, user, method, path, **fields):
     response = await client.request(method, path, **({"json": data} if method == "POST" else {"params": data}))
     if response.status_code == 404:
         raise ValueError("Вкладка закрыта или устарела. Посмотри tabs.")
-    if response.status_code == 422:
+    if response.status_code in (413, 422):
         detail = ""
         try:
             detail = str((response.json() or {}).get("error") or "").strip()[:140]
@@ -117,11 +135,14 @@ async def _request(client, user, method, path, **fields):
             raise ValueError(f"Браузер отклонил действие ({detail}). Проверь страницу через read/find/snapshot.")
         raise ValueError("Браузер отклонил действие. Проверь страницу через snapshot или read.")
     response.raise_for_status()
-    if fields.get("op") in ("screen", "element", "file"):
+    if fields.get("op") in ("screen", "element", "file", "element_screenshot", "context_fetch", "resource_bytes"):
         if not response.content or len(response.content) > browser_files.MAX_FILE_BYTES:
             raise ValueError("Пустой файл или больше 25 МБ")
         if fields["op"] == "screen" and not response.content.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("Нет доступного снимка экрана")
+        meta = response.headers.get("x-slavik-meta")
+        if meta:
+            return response.content, json.loads(base64.b64decode(meta, validate=True))
         return response.content
     result = response.json()
     if result.get("error") or result.get("ok") is False or result.get("success") is False:
@@ -246,6 +267,135 @@ def _validate_crop(crop):
     return [x, y, w, h]
 
 
+def _download_input(args):
+    sources = [k for k in ("url", "index", "media_ref", "element_ref", "resource_ref", "download_id")
+               if args.get(k) is not None]
+    if len(sources) != 1:
+        raise ValueError("Нужен один источник файла")
+    key = sources[0]
+    method = args.get("method", "auto")
+    if key == "index":
+        if type(args[key]) is not int or args[key] < 0:
+            raise ValueError("Неверный index")
+    elif not isinstance(args[key], str) or not args[key]:
+        raise ValueError(f"Неверный {key}")
+    if args.get("variant") is not None and key not in ("index", "media_ref"):
+        raise ValueError("variant относится к media_ref или index")
+    if method != "auto" and method not in {
+        "download_id": (), "url": ("public", "context"), "resource_ref": ("response", "context", "public"),
+        "element_ref": ("screenshot",), "media_ref": ("public", "element", "screenshot", "context"),
+        "index": ("public", "element", "screenshot", "context"),
+    }[key]:
+        raise ValueError(f"Метод {method} несовместим с {key}")
+    return key, method
+
+
+async def _public_download(executor, user, args, url):
+    name, raw = await browser_files.public_file(url)
+    return {"method": "public", "status": 200, "capture_kind": "resource", "url": url,
+            **await browser_files.deliver(executor, user, args, name, raw)}
+
+
+async def _tab_download(api, user, path, command, executor, args):
+    key, method = _download_input(args)
+    fields = {key: args[key]}
+    url = args.get("url")
+    name = "download.bin"
+    info = {}
+    if key == "download_id":
+        files = await _downloads(api, user, path)
+        item = next((f for f in files if f["download_id"] == args[key]), None)
+        if not item or item["failed"] or not item["bytes"] or item["bytes"] > browser_files.MAX_FILE_BYTES:
+            raise ValueError("Файл недоступен или больше 25 МБ")
+        name = item["filename"]
+        raw = await command("file", downloadId=args[key])
+        method = "download_id"
+    else:
+        if key in ("media_ref", "index"):
+            entries = (await command("media", **fields, includeTiny=True)).get("media", [])
+            item = next((m for m in entries if m.get(key) == args[key]), None)
+            if not item:
+                raise ValueError("Элемент отсутствует в документе")
+            name = item["kind"] + ".bin"
+            if item.get("media_ref"):
+                fields = {"media_ref": item["media_ref"]}
+            url = item.get("url")
+            if args.get("variant") is not None:
+                fields["variant"] = args["variant"]
+                selected = next((v for v in item.get("variants", []) if v["ref"] == args["variant"]), None)
+                if not selected:
+                    raise ValueError("Неизвестный variant")
+                url = selected.get("url")
+            if method == "auto" and args.get("variant") and url and url.startswith(("http:", "https:")):
+                method = "context"
+        elif key == "resource_ref":
+            rows = (await command("resources", **fields)).get("resources", [])
+            if not rows:
+                raise ValueError("Нет записи в журнале вкладки")
+            url = rows[0]["url"]
+        if method == "public":
+            if not url:
+                raise ValueError("Нет публичного URL")
+            return await _public_download(executor, user, args, url)
+
+        if method == "auto":
+            method = {"url": "context", "resource_ref": "response", "element_ref": "screenshot"}.get(key, "element")
+        if method in ("context", "response"):
+            if not url:
+                raise ValueError("Нет HTTP URL")
+            await assert_public_url(url)
+        op = {"context": "context_fetch", "response": "resource_bytes",
+              "screenshot": "element_screenshot", "element": "element"}[method]
+        try:
+            raw = await command(op, **fields, auto=args.get("method", "auto") == "auto")
+        except ValueError:
+            if method != "element" or args.get("method", "auto") != "auto" or not url or not check_url_static(url)[0]:
+                raise
+            await assert_public_url(url)
+            method = "context"
+            try:
+                raw = await command("context_fetch", **fields)
+            except ValueError:
+                return await _public_download(executor, user, args, url)
+        if isinstance(raw, tuple):
+            raw, info = raw
+        if info.get("url") and info["url"] != url:
+            await assert_public_url(info["url"])
+        if method == "screenshot":
+            name = "element.png"
+    kind = info.get("capture_kind", "rendered_screenshot" if method == "screenshot" else "resource")
+    result = await browser_files.deliver(executor, user, args, name, raw)
+    if info.get("mime") and result.get("mime") in (None, "", "application/octet-stream"):
+        result["mime"] = info["mime"]
+    return {**fields, **info, **result, "method": info.get("method", method),
+            "capture_kind": "resource" if kind == "original_resource" else kind}
+
+
+async def _download_many(api, user, ctx, args, executor):
+    items = args.get("items")
+    if args.get("manifest_id") and items is None:
+        return await browser_files.read_manifest(ctx, user, args["manifest_id"])
+    if not isinstance(items, list) or not 1 <= len(items) <= 20:
+        raise ValueError("download_many принимает от 1 до 20 файлов")
+    rows = []
+    for item in items:
+        row = {}
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("Ожидался объект с источником")
+            source = {k: item[k] for k in _ITEM_FIELDS if k in item}
+            row.update(source)
+            result = await _run(api, user, ctx, {**source, "action": "download", "tab": args.get("tab"),
+                                "workspace": args.get("workspace") is True}, executor)
+            row.update({k: v for k, v in result.items() if k not in ("sent", "tab", "filename")})
+        except httpx.HTTPStatusError as exc:
+            row["error"] = f"HTTP {exc.response.status_code}"
+        except Exception as exc:
+            row["error"] = str(exc)[:240] if isinstance(exc, (ValueError, PermissionError)) else type(exc).__name__
+        rows.append(row)
+    return await browser_files.save_manifest(executor, user, rows, args.get("workspace") is True)
+
+
 async def _run(api, user, ctx, args, executor=None):
     action = args.get("action")
     if action not in ACTIONS:
@@ -255,12 +405,19 @@ async def _run(api, user, ctx, args, executor=None):
         raise ValueError("Неверный offset")
     if action == "send":
         return await browser_files.deliver(executor, user, args)
+    if action == "download_many":
+        return await _download_many(api, user, ctx, args, executor)
     if action == "download":
-        if sum(args.get(k) is not None for k in ("url", "index", "download_id")) != 1:
-            raise ValueError("Выбери один источник: url, index или download_id")
-        if args.get("url"):
-            name, raw = await browser_files.public_file(args["url"])
-            return await browser_files.deliver(executor, user, args, name, raw)
+        key, method = _download_input(args)
+        if key == "url" and method != "context":
+            try:
+                return await _public_download(executor, user, args, args["url"])
+            except httpx.HTTPStatusError as exc:
+                if method != "auto" or exc.response.status_code not in (401, 403):
+                    raise
+            except browser_files.HtmlResponse:
+                if method != "auto":
+                    raise
     open_url = action == "open" or (action == "screenshot" and bool(args.get("url")))
     if open_url or action == "navigate":
         url = args.get("url")
@@ -542,32 +699,28 @@ async def _run(api, user, ctx, args, executor=None):
         res_u = resp_u.json()
         return {"tab": tab, **res_u}
     if action == "download":
-        if args.get("download_id"):
-            files = await _downloads(api, user, path)
-            item = next((f for f in files if f["download_id"] == args["download_id"]), None)
-            if not item or item["failed"] or not item["bytes"] or item["bytes"] > browser_files.MAX_FILE_BYTES:
-                raise ValueError("Файл недоступен или больше 25 МБ. Проверь downloads.")
-            name = item["filename"]
-            raw = await command("file", downloadId=args["download_id"])
-        else:
-            i = args.get("index")
-            if type(i) is not int or i < 0:
-                raise ValueError("Нужен index из media")
-            # DOM index is independent of area-sorted pagination.
-            item = next((m for m in (await command("media", index=i, includeTiny=True)).get("media", []) if m.get("index") == i), None)
-            if not item:
-                raise ValueError("Элемент исчез. Проверь media.")
-            name = item["kind"] + ".bin"
-            try:
-                raw = await command("element", index=i)
-            except (httpx.HTTPStatusError, ValueError) as exc:
-                is_422 = (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422) or isinstance(exc, ValueError)
-                if not is_422 or not item.get("url"):
-                    raise ValueError("Элемент не отдаёт файл. Проверь links или downloads после клика.") from None
-                name, raw = await browser_files.public_file(item["url"])
-        return {"tab": tab, **await browser_files.deliver(executor, user, args, name, raw)}
+        return {"tab": tab, **await _tab_download(api, user, path, command, executor, args)}
     if action == "media":
-        return {"tab": tab, **await command("media", offset=offset)}
+        fields = {k: args[k] for k in ("order", "index", "media_ref") if k in args}
+        if args.get("include_tiny") is True:
+            fields["includeTiny"] = True
+        return {"tab": tab, **await command("media", offset=offset, **fields)}
+    extra = {
+        "resources": ("kind", "since", "offset", "limit", "resource_ref"),
+        "locate": ("role", "query", "name", "tag", "placeholder", "frame_ref", "offset", "limit"),
+        "interact": ("element_ref", "operation", "text", "value", "label"),
+        "scroll_collect": ("container_ref", "scroll_steps", "steps", "direction", "collect"),
+    }
+    if action in extra:
+        fields = {k: args[k] for k in extra[action] if k in args}
+        if action == "scroll_collect":
+            count = fields.pop("scroll_steps", fields.get("steps", 1))
+            if type(count) is not int or not 1 <= count <= 12:
+                raise ValueError("scroll_steps от 1 до 12")
+            fields["steps"] = count
+        if action == "interact" and (not fields.get("element_ref") or fields.get("operation") not in _props["operation"]["enum"]):
+            raise ValueError("Нужны element_ref и operation")
+        return {"tab": tab, **await command(action, **fields)}
     if action == "play":
         if not args.get("events"):
             raise ValueError("Укажи события мыши или клавиатуры в events")
@@ -621,7 +774,7 @@ async def _run(api, user, ctx, args, executor=None):
             screen_kw["clip"] = crop_rect
         png = await command("screen", **screen_kw)
         width, height = (int.from_bytes(png[n:n+4], "big") for n in (16, 20))
-        screen = {"tab": tab, "url": source, "size": [width, height],
+        screen = {"tab": tab, "url": source, "capture_kind": "rendered_screenshot", "size": [width, height],
                   **({"crop": crop_rect} if crop_rect else {}),
                   **await browser_files.deliver(executor, user, args, "screenshot.png", png)}
         if action != "vision":

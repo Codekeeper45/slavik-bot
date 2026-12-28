@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import mimetypes
 import re
 import time
@@ -52,13 +53,17 @@ def _read(root, scope, artifact):
     return match[3], data
 
 
+class HtmlResponse(ValueError):
+    pass
+
+
 async def public_file(url):
     response = await safe_get(url, max_bytes=MAX_FILE_BYTES, timeout=40)
     response.raise_for_status()
     if response.truncated or response.status_code != 200:
         raise ValueError("Файл больше 25 МБ или получен частично")
     if response.content_type in ("text/html", "application/xhtml+xml"):
-        raise ValueError("Получена HTML-страница. Открой её и выбери media, links или downloads.")
+        raise HtmlResponse("Получена HTML-страница")
     name = Path(unquote(urlsplit(response.url).path)).name or "download"
     if not Path(name).suffix:
         name += mimetypes.guess_extension(response.content_type) or ".bin"
@@ -67,6 +72,73 @@ async def public_file(url):
 
 # The file pool belongs to the bot process. Never accept paths supplied by a page.
 _lock = asyncio.Lock()
+
+
+async def read_artifact(ctx, artifact):
+    """Resolve the same sender, topic and chat scope used by browser.run."""
+    from . import browser
+    if not getattr(ctx, "browser_enabled", False) or not browser.available():
+        raise ValueError("Браузер недоступен")
+    prefix, _, key = browser.ACCESS.read_text().strip().partition("=")
+    if prefix != "CAMOFOX_ACCESS_KEY" or not key:
+        raise ValueError("Браузер не настроен")
+    scope = browser._scope(ctx, key).removeprefix("sl-")
+    async with _lock:
+        return await asyncio.to_thread(_read, ctx.settings.db_path.parent / "browser_files", scope, artifact)
+
+
+async def read_manifest(ctx, user, manifest_id):
+    if not str(manifest_id).endswith("_manifest.json"):
+        raise ValueError("Неверный manifest_id")
+    async with _lock:
+        _, data = await asyncio.to_thread(_read, ctx.settings.db_path.parent / "browser_files",
+                                         user.removeprefix("sl-"), manifest_id)
+    return {**json.loads(data), "manifest_id": manifest_id}
+
+
+def _export(ws, artifact, data, enforce_quota):
+    path = ws / ("web_" + artifact)
+    safe_write_workspace(path, data, root=ws)
+    enforce_quota(ws)
+    if not path.is_file():
+        raise ValueError("Квота файлов исчерпана")
+    return "/workspace/" + path.name
+
+
+async def save_manifest(executor, user, rows, workspace):
+    """Reconcile evictions before publishing the ordered snapshot."""
+    ctx = executor.ctx
+    root = ctx.settings.db_path.parent / "browser_files"
+    scope = user.removeprefix("sl-")
+    ws = executor._ws_root() if workspace and any(row.get("path") for row in rows) else None
+    async with _lock:
+        def save():
+            # Writing the manifest can itself evict an older file. Recompute on eviction.
+            while True:
+                failed = sum("error" in row for row in rows)
+                payload = {"status": "partial" if failed else "completed", "saved": len(rows) - failed,
+                           "failed": failed, "items": rows}
+                data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+                manifest_id = _store(root, scope, "manifest.json", data)
+                if ws is not None:
+                    try:
+                        payload["manifest_path"] = _export(ws, manifest_id, data, ctx.sandbox._enforce_workspace_quota)
+                    except (OSError, ValueError) as exc:
+                        payload["manifest_error"] = type(exc).__name__
+                changed = False
+                for row in rows:
+                    if row.get("artifact") and not (root / (scope + "_" + row["artifact"])).is_file():
+                        row.pop("artifact")
+                        changed = True
+                        if not row.get("path"):
+                            row["error"] = "Файл вытеснен из пула"
+                    if row.get("path") and not (ws / Path(row["path"]).name).is_file():
+                        row.pop("path")
+                        row["error"] = "Квота /workspace"
+                        changed = True
+                if not changed:
+                    return {**payload, "manifest_id": manifest_id}
+        return await asyncio.to_thread(save)
 
 
 async def deliver(executor, user, args, name=None, raw=None):
@@ -85,16 +157,17 @@ async def deliver(executor, user, args, name=None, raw=None):
     kind, mime = sniff_media_kind(raw)
     result = dict(artifact=artifact, filename=name, bytes=len(raw), mime=mime or mimetypes.guess_type(name)[0],
                   sha256=hashlib.sha256(raw).hexdigest(), sent=False)
+    from ..reverse_image_search import probe_image_size
+    dimensions = await asyncio.to_thread(probe_image_size, raw)
+    if dimensions is None and mime == "image/png" and len(raw) >= 24 and raw[12:16] == b"IHDR":
+        dimensions = unpack(">II", raw[16:24])
+    if dimensions or kind == "image":
+        result["width"], result["height"] = dimensions or (None, None)
     if args.get("workspace") is True:
         if not bool(ctx.chat.get("allow_sandbox", 1)) or (bool(ctx.chat.get("sandbox_owner_only", 0)) and not getattr(ctx, "is_owner", False)):
             raise PermissionError("Экспорт в /workspace (песочница) в этом чате запрещён настройками.")
         ws = executor._ws_root()
-        export = "web_" + artifact
-        await asyncio.to_thread(safe_write_workspace, ws / export, raw, root=ws)
-        await asyncio.to_thread(ctx.sandbox._enforce_workspace_quota, ws)
-        if not (ws / export).exists():
-            raise ValueError("Квота файлов исчерпана")
-        result["path"] = "/workspace/" + export
+        result["path"] = await asyncio.to_thread(_export, ws, artifact, raw, ctx.sandbox._enforce_workspace_quota)
     if args.get("action") == "send" or args.get("send") is True:
         as_file = args.get("as_file") is True
         send_name, send_raw, send_mime = name, raw, mime

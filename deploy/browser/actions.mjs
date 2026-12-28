@@ -1,5 +1,7 @@
 // This module runs in the dedicated Camofox container, behind its access middleware.
+import { lookup } from 'node:dns/promises';
 import { readFile } from 'node:fs/promises';
+import { BlockList, isIP } from 'node:net';
 
 const LIMIT = 25_000_000;
 
@@ -60,49 +62,400 @@ export async function play(page, events) {
   return done;
 }
 
-async function scene(page, offset, includeTiny = false, index = null) {
-  return page.evaluate(({ start, tiny, target }) => {
-    const rect = el => {
-      const r = el.getBoundingClientRect();
-      return [r.x, r.y, r.width, r.height].map(Math.round);
+const pages = new WeakMap();
+let serial = 0;
+const ref = prefix => prefix + (++serial);
+const blocked = new BlockList();
+for (const subnet of [
+  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
+  '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16',
+  '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/3',
+  '2001::/23', '2001:db8::/32', '2002::/16', '3fff::/20',
+]) {
+  const [address, bits] = subnet.split('/');
+  blocked.addSubnet(address, Number(bits), isIP(address) === 6 ? 'ipv6' : 'ipv4');
+}
+
+async function publicUrl(value) {
+  const u = new URL(value);
+  const host = u.hostname.replace(/^\[|\]$|\.$/g, '');
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password || !['', '80', '443'].includes(u.port)
+      || (!isIP(host) && (!host.includes('.') || /\.(?:local|localhost|internal|lan|home|home\.arpa|corp|intranet|ts\.net|tailscale\.net|docker)$/.test(host))))
+    throw Error('non-public URL');
+  const ips = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  if (!ips.length || ips.some(({ address }) => isIP(address) === 4
+    ? blocked.check(address) : !/^[23][\da-f]{3}:/i.test(address) || blocked.check(address, 'ipv6')))
+    throw Error('non-public IP');
+  u.hash = '';
+  return u;
+}
+
+function capture(body, meta) {
+  if (!body.length || body.length > LIMIT) throw Object.assign(Error('invalid file size'), { statusCode: 413 });
+  return { body, meta };
+}
+
+async function contextFetch(page, url, source, policy = '') {
+  let target = await publicUrl(url);
+  const origin = /^https?:/i.test(source) ? await publicUrl(source) : null;
+  // Playwright automatic redirects cannot check the next destination before sending cookies.
+  for (let hop = 0; hop <= 5; hop++) {
+    const cross = origin && target.origin !== origin.origin;
+    const downgrade = origin?.protocol === 'https:' && target.protocol === 'http:';
+    let referer = origin?.href;
+    if (policy === 'no-referrer' || (cross && policy === 'same-origin') ||
+        (downgrade && !['unsafe-url', 'origin', 'origin-when-cross-origin'].includes(policy))) referer = null;
+    else if (origin && (['origin', 'strict-origin'].includes(policy) ||
+        (cross && !['unsafe-url', 'no-referrer-when-downgrade'].includes(policy)))) referer = origin.origin + '/';
+    const response = await page.context().request.get(target.href, {
+      headers: referer ? { Referer: referer } : {}, maxRedirects: 0, timeout: 20000,
+    }).catch(() => { throw Error('context request failed'); });
+    try {
+      const headers = response.headers(), status = response.status();
+      const final = await publicUrl(response.url());
+      if ([301, 302, 303, 307, 308].includes(status) && headers.location) {
+        target = await publicUrl(new URL(headers.location, final));
+        continue;
+      }
+      if (status !== 200) throw Object.assign(Error('HTTP ' + status), { httpStatus: status });
+      const mime = (headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (['text/html', 'application/xhtml+xml'].includes(mime)) throw Error('HTML response');
+      if (+headers['content-length'] > LIMIT) throw Object.assign(Error('file exceeds 25 MB'), { statusCode: 413 });
+      return capture(await response.body(), { method: 'context', capture_kind: 'original_resource',
+        status, mime, url: final.href, source_page: source });
+    } finally { await response.dispose(); }
+  }
+  throw Error('too many redirects');
+}
+
+function discardBody(s, key) {
+  const body = s.bodies.get(key);
+  if (body) {
+    s.bytes -= body.length;
+    s.bodies.delete(key);
+    const row = s.resources.get(key);
+    if (row) row.has_body = false;
+  }
+}
+
+function tapResponse(s, response) {
+  const url = response.url();
+  if (!/^https?:/.test(url)) return;
+  const headers = response.headers(), resource_type = response.request().resourceType();
+  const mime = (headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  let frame_url = '';
+  try { frame_url = response.frame().url(); } catch {} // service workers have no frame
+  const key = ref('r');
+  const row = { resource_ref: key, url, resource_type, status: response.status(), mime,
+    bytes: Number(headers['content-length']) || null, frame_url, has_body: false, ts: Date.now() };
+  s.resources.set(key, row);
+  if (s.resources.size > 120) {
+    const first = s.resources.keys().next().value;
+    discardBody(s, first);
+    s.resources.delete(first);
+  }
+  if (row.status !== 200 || row.bytes > 15_000_000 ||
+      !(mime.startsWith('image/') || (resource_type === 'image' && !mime.startsWith('text/')))) return;
+  const pending = response.body().then(body => {
+    row.bytes = body.length;
+    if (!s.resources.has(key) || !body.length || body.length > 15_000_000) return;
+    while (s.bytes + body.length > 64_000_000) discardBody(s, s.bodies.keys().next().value);
+    s.bodies.set(key, body);
+    s.bytes += body.length;
+    row.has_body = true;
+  }).catch(() => {}).finally(() => s.pending.delete(key));
+  s.pending.set(key, pending);
+}
+
+function attachTap(page) {
+  if (pages.has(page)) return pages.get(page);
+  const s = { frames: new Map(), resources: new Map(), bodies: new Map(), pending: new Map(), bytes: 0 };
+  pages.set(page, s);
+  const receive = response => tapResponse(s, response);
+  const detach = frame => s.frames.delete(frame);
+  s.close = () => {
+    page.off?.('response', receive);
+    page.off?.('framedetached', detach);
+    s.frames.clear();
+    s.resources.clear();
+    s.bodies.clear();
+    s.pending.clear();
+    s.bytes = 0;
+    pages.delete(page);
+  };
+  page.on?.('response', receive);
+  page.on?.('framedetached', detach);
+  page.once?.('close', s.close);
+  return s;
+}
+
+function resources(page, { resource_ref, kind, since, offset = 0, limit = 120 }) {
+  const rows = [...attachTap(page).resources.values()];
+  const cursor = rows.findIndex(r => r.resource_ref === since);
+  const all = rows.slice(cursor + 1).filter(r => (!resource_ref || resource_ref === r.resource_ref) &&
+    (!kind || kind === r.resource_type || r.mime.startsWith(kind + '/')));
+  const part = all.slice(offset, offset + Math.min(limit, 120));
+  return { resources: part, total: all.length, since_expired: !!since && cursor < 0,
+    next_offset: offset + part.length < all.length ? offset + part.length : null };
+}
+
+async function resourceBytes(page, key) {
+  const s = attachTap(page);
+  const row = s.resources.get(key);
+  if (!row) throw Error('resource_ref unavailable');
+  await s.pending.get(key);
+  const body = s.bodies.get(key);
+  if (!body) return contextFetch(page, row.url, row.frame_url || page.url());
+  s.bodies.delete(key);
+  s.bodies.set(key, body);
+  return capture(body, { method: 'response', capture_kind: 'original_resource', status: row.status,
+    mime: row.mime, url: row.url, source_page: row.frame_url });
+}
+
+// Executed inside each frame. Weak element identities survive DOM reordering without
+// inserting attributes into the site. A new Document always gets a new registry.
+function scanDocument({ token, locate, links }) {
+  const key = Symbol.for('slavik.browser.document');
+  const state = document[key] ||= { token, ids: new WeakMap(), nodes: new Map(), seq: 0 };
+  const id = el => {
+    if (!state.ids.has(el)) {
+      state.ids.set(el, ++state.seq);
+      state.nodes.set(state.seq, new WeakRef(el));
+    }
+    return state.ids.get(el);
+  };
+  const elements = [];
+  function walk(root) {
+    for (const el of root.querySelectorAll('*')) {
+      elements.push(el);
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
+  }
+  walk(document);
+  const legacy = new Map(Array.from(document.querySelectorAll('video,audio,img,canvas'), (el, i) => [el, i]));
+  const rows = [], matches = [], overlays = [], anchors = [];
+  const abs = value => {
+    if (!value) return '';
+    try {
+      const u = new URL(value, document.baseURI);
+      return /^(https?|blob|data):$/.test(u.protocol) ? u.href : '';
+    } catch { return ''; }
+  };
+  const lower = s => String(s || '').trim().toLowerCase();
+  const mediaTags = ['img', 'video', 'audio', 'canvas', 'image', 'svg'];
+  for (const el of elements) {
+    const tag = el.localName;
+    const attr = k => el.getAttribute(k);
+    const style = globalThis.getComputedStyle?.(el);
+    const r = el.getBoundingClientRect();
+    const rect = [r.x, r.y, r.width, r.height].map(Math.round);
+    const visible = r.width > 0 && r.height > 0 && style?.visibility !== 'hidden' &&
+      style?.display !== 'none' && style?.opacity !== '0';
+    if (links && tag === 'a' && abs(el.href).startsWith('http'))
+      anchors.push({ url: abs(el.href), text: String(el.innerText || attr('aria-label') || '').trim().slice(0, 160) });
+    if (locate) {
+      const role = attr('role') || ({ button: 'button', a: el.href && 'link', img: 'img',
+        select: el.multiple ? 'listbox' : 'combobox', textarea: 'textbox', dialog: 'dialog',
+        input: ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button',
+          reset: 'button', search: 'searchbox', range: 'slider', number: 'spinbutton' })[el.type] || 'textbox',
+      })[tag] || (el.isContentEditable ? 'textbox' : '');
+      const dialog = ['dialog', 'alertdialog'].includes(role) || attr('aria-modal') === 'true';
+      const overlay = visible && (dialog || ['fixed', 'sticky'].includes(style?.position) ||
+        (style?.position === 'absolute' && Number(style.zIndex) > 0));
+      const scrollable = el.scrollHeight > el.clientHeight && /auto|scroll/.test(style?.overflowY);
+      if (!overlay && !role && !scrollable && !locate.tag && !locate.query && !locate.name &&
+          !locate.placeholder && !el.hasAttribute?.('tabindex')) continue;
+      const labelled = (attr('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+        .map(k => el.getRootNode().getElementById?.(k)?.textContent).join(' ');
+      const labels = Array.from(el.labels || [], l => l.innerText).join(' ');
+      const text = String(el.innerText || '').trim().replace(/\s+/g, ' ');
+      const placeholder = el.placeholder || '';
+      const name = labelled || attr('aria-label') || labels || el.alt ||
+        (tag === 'input' && role === 'button' ? el.value : '') || text || attr('title') || placeholder;
+      const hit = (!locate.role || lower(role) === lower(locate.role)) &&
+        (!locate.tag || tag === lower(locate.tag)) && lower(name).includes(lower(locate.name)) &&
+        lower(placeholder).includes(lower(locate.placeholder)) &&
+        lower([name, text, placeholder, el.href].join(' ')).includes(lower(locate.query));
+      if (!hit && !overlay) continue;
+      const inView = visible && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+      const center = [Math.round(r.x + r.width/2), Math.round(r.y + r.height/2)];
+      let top = inView && document.elementFromPoint(
+        (Math.max(0, r.left) + Math.min(innerWidth, r.right))/2,
+        (Math.max(0, r.top) + Math.min(innerHeight, r.bottom))/2);
+      while (top?.shadowRoot && !el.contains(top)) {
+        const deeper = top.shadowRoot.elementFromPoint?.(...center);
+        if (!deeper || deeper === top) break;
+        top = deeper;
+      }
+      const entry = { node: id(el), tag, role, name: name.slice(0, 180), text: text.slice(0, 180),
+        placeholder, rect, center, visible, inView, occluded: inView && !el.contains(top),
+        enabled: !el.matches?.(':disabled') && !el.closest?.('[aria-disabled="true"],[inert]'),
+        editable: el.isContentEditable, active: el === el.getRootNode().activeElement,
+        selected: el.selected ?? el.checked ?? attr('aria-selected'), scrollable, dialog, position: style?.position };
+      if (hit) matches.push(entry);
+      if (overlay) overlays.push(entry);
+      continue;
+    }
+    const variants = [];
+    function add(via, value, props = {}) {
+      const url = abs(value);
+      if (url) variants.push({ ref: 'v' + (variants.length + 1), via, url, ...props });
+    }
+    function candidates(via, list, props) {
+      // URL tokens may contain commas (notably data: URLs).
+      const pattern = /(?:^|[,\s]+)([^,\s]\S*?)(?:,+\s+|\s+([\d.]+)(w|x)\s*(?:,|$)|\s*(?:$))/g;
+      for (const [, url, n, unit] of (list || '').matchAll(pattern))
+        add(via, url, { ...props, ...(unit === 'w' ? { width: +n, w: +n } : unit ? { x: +n } : {}) });
+    }
+    if (mediaTags.includes(tag)) {
+      add('currentSrc', el.currentSrc);
+      add('src', attr('src') || (typeof el.src === 'string' ? el.src : ''));
+      if (tag === 'image') add('href', el.href?.baseVal);
+      if (tag === 'video') add('poster', el.poster);
+      for (const via of ['data-original', 'data-lazy-src', 'data-src']) add(via, attr(via));
+      for (const via of ['srcset', 'data-srcset']) candidates(via, attr(via));
+      const parent = tag === 'img' ? el.closest?.('picture') : el;
+      for (const src of parent?.querySelectorAll?.('source') || []) {
+        const props = { type: src.type, media: src.media };
+        candidates('source', src.srcset, props);
+        add('source', src.src, props);
+      }
+    }
+    const backgrounds = (css, via) => {
+      if (!css || css === 'none') return;
+      for (const m of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)|(?:image-set\(|,)\s*["']([^"']+)["']/gi)) {
+        const descriptor = css.slice(m.index + m[0].length).match(/^\s*([\d.]+)(?:x|dppx)/);
+        add(via, m[1] || m[2] || m[3] || m[4], descriptor ? { x: +descriptor[1] } : {});
+      }
     };
-    const all = Array.from(document.querySelectorAll('video,audio,img,canvas'));
-    const mapped = all.map((el, domIdx) => {
-      const r = rect(el);
-      const url = el.currentSrc || el.src || '';
-      const nw = Number(el.naturalWidth || el.videoWidth || el.width || 0);
-      const nh = Number(el.naturalHeight || el.videoHeight || el.height || 0);
-      const area = Math.max(r[2] * r[3], nw * nh);
-      return {
-        index: domIdx,
-        kind: el.localName,
-        rect: r,
-        natural: [nw, nh],
-        area,
-        alt: (el.alt || el.getAttribute('aria-label') || '').trim().slice(0, 100) || undefined,
-        url: /^https?:/.test(url) && url.length < 2048 ? url : undefined,
-      };
-    });
-    const filtered = tiny ? mapped : mapped.filter(m => {
-      if (m.kind !== 'img') return true;
-      if (m.url && /(?:fonts\.gstatic\.com|\/favicon\.|1x1|pixel\.gif|spacer\.gif)/i.test(m.url)) return false;
-      const maxDim = Math.max(m.rect[2], m.rect[3], m.natural[0], m.natural[1]);
-      return maxDim >= 48;
-    });
-    // Sort every page identically. The public index remains the original DOM index.
-    const ordered = Number.isInteger(target)
-      ? (target >= 0 && target < mapped.length ? [mapped[target]] : [])
-      : filtered.sort((a, b) => (b.area - a.area) || (a.index - b.index));
-    const from = Number.isInteger(target) ? 0 : Math.max(0, start);
-    const slice = ordered.slice(from, from + 24).map(({ area, ...rest }) => rest);
-    return {
-      screen: [innerWidth, innerHeight],
-      canvases: Array.from(document.querySelectorAll('canvas')).slice(0, 12).map(rect),
-      media: slice,
-      total: ordered.length,
-      totalRaw: all.length,
+    backgrounds(style?.backgroundImage, 'background-image');
+    for (const pseudo of ['::before', '::after']) {
+      const ps = globalThis.getComputedStyle?.(el, pseudo);
+      if (ps?.content && ps.content !== 'none') backgrounds(ps.backgroundImage, pseudo);
+    }
+    let kind = mediaTags.includes(tag) ? tag : 'background';
+    if (tag === 'meta' && /^og:image(?::url|:secure_url)?$/i.test(attr('property') || attr('name'))) {
+      kind = 'og:image';
+      add(kind, el.content);
+    }
+    if (tag === 'script' && el.type === 'application/ld+json') {
+      kind = 'ImageObject';
+      try {
+        const visit = obj => {
+          if (!obj || typeof obj !== 'object') return;
+          if ([obj['@type']].flat().some(t => /(?:^|\/)ImageObject$/.test(t))) {
+            for (const k of ['contentUrl', 'url', 'thumbnailUrl'])
+              for (const v of [obj[k]].flat()) if (typeof v === 'string')
+                add(k, v, { width: obj.width, height: obj.height, caption: String(obj.caption || obj.name || '').slice(0, 160) });
+          }
+          Object.values(obj).forEach(visit);
+        };
+        visit(JSON.parse(el.textContent));
+      } catch {}
+    }
+    if (!variants.length && !mediaTags.includes(tag)) continue;
+    add('parent_href', el.closest?.('a[href]')?.href);
+    const nw = Number(el.naturalWidth ?? el.videoWidth ?? el.width?.baseVal?.value ?? el.width) || 0;
+    const nh = Number(el.naturalHeight ?? el.videoHeight ?? el.height?.baseVal?.value ?? el.height) || 0;
+    rows.push({ node: id(el), legacy: legacy.get(el), kind, variants, rect, rendered: rect.slice(2),
+      natural: [nw, nh], visible, loaded: tag === 'img' ? !!el.complete && nw > 0 :
+        tag === 'canvas' ? nw > 0 && nh > 0 : el.readyState == null ? null : el.readyState >= 2,
+      alt: String(el.alt || attr('aria-label') || '').trim().slice(0, 100) || undefined,
+      policy: el.referrerPolicy || document.referrerPolicy || document.querySelector?.('meta[name="referrer"]')?.content || '' });
+  }
+  return { token: state.token, rows, matches, overlays, anchors, screen: [innerWidth, innerHeight], legacy: legacy.size };
+}
+
+async function scan(page, options = {}) {
+  const s = attachTap(page);
+  const result = { media: [], matches: [], overlays: [], links: [], frames: [], errors: [] };
+  let nextIndex = 0;
+  for (const frame of page.frames?.() || [page]) {
+    let data;
+    try { data = await frame.evaluate(scanDocument, { token: ref('d'), ...options }); }
+    catch (err) {
+      if (frame === page.mainFrame?.() || frame === page) throw err;
+      result.errors.push({ frame_url: frame.url(), error: 'frame unavailable' });
+      continue;
+    }
+    let f = s.frames.get(frame);
+    if (f?.token !== data.token) {
+      f = { token: data.token, frame_ref: ref('f'), elements: new Map(), media: new Map(), identities: new Map() };
+      s.frames.set(frame, f);
+    }
+    const info = { frame_ref: f.frame_ref, frame_url: frame.url?.() || '', revision: data.token };
+    result.frames.push(info);
+    if (!result.screen) {
+      result.screen = data.screen;
+      result.revision = data.token;
+      nextIndex = data.legacy;
+    }
+    if (options.frame_ref && options.frame_ref !== f.frame_ref) continue;
+    const element = node => {
+      if (!f.elements.has(node)) f.elements.set(node, ref('el'));
+      return f.elements.get(node);
     };
-  }, { start: offset, tiny: !!includeTiny, target: index });
+    for (const list of ['matches', 'overlays']) {
+      for (const { node, ...row } of data[list])
+        result[list].push({ ...row, ...info, element_ref: element(node) });
+    }
+    result.links.push(...data.anchors);
+    for (const { node, legacy, policy, variants, ...row } of data.rows) {
+      const index = result.frames.length === 1 && legacy !== undefined ? legacy : nextIndex++;
+      const identity = node + ':' + JSON.stringify(variants);
+      if (!f.identities.has(identity)) f.identities.set(identity, ref('m'));
+      const media_ref = f.identities.get(identity);
+      const exposed = variants.map(({ url, ...v }) => url.startsWith('data:') ? { ...v, scheme: 'data' } : { ...v, url });
+      const item = { ...row, index, ...info, media_ref, element_ref: element(node),
+        variants: exposed, url: exposed[0]?.url };
+      f.media.set(media_ref, { node, item, variants, policy, frame, token: data.token });
+      result.media.push(item);
+    }
+  }
+  if (options.frame_ref && !result.frames.some(x => x.frame_ref === options.frame_ref)) throw Error('stale frame_ref');
+  return result;
+}
+
+async function resolveRef(page, key, media = false) {
+  for (const [frame, f] of attachTap(page).frames) {
+    const found = media ? f.media.get(key) : [...f.elements].find(([, value]) => value === key);
+    if (!found) continue;
+    const token = await frame.evaluate(() => document[Symbol.for('slavik.browser.document')]?.token);
+    if (token !== f.token) break;
+    return media ? found : { frame, token, node: found[0] };
+  }
+  throw Error('stale or unknown reference');
+}
+
+async function withElement(target, action) {
+  const { frame, token, node } = target;
+  const handle = await frame.evaluateHandle(({ token, node }) => {
+    const state = document[Symbol.for('slavik.browser.document')];
+    const el = state?.token === token && state.nodes.get(node)?.deref();
+    return el?.isConnected ? el : null;
+  }, { token, node });
+  try {
+    const el = handle.asElement();
+    if (!el) throw Error('element detached');
+    return await action(el);
+  } finally { await handle.dispose(); }
+}
+
+async function scene(page, { offset = 0, includeTiny, index, order = 'area', media_ref } = {}) {
+  if (!['dom', 'area'].includes(order)) throw Error('invalid order');
+  if (media_ref) {
+    const { item } = await resolveRef(page, media_ref, true);
+    return { media: [item], total: 1, revision: item.revision };
+  }
+  const { media, screen, frames, revision, errors } = await scan(page);
+  const area = m => Math.max(m.rect[2] * m.rect[3], m.natural[0] * m.natural[1]);
+  const ordered = media.filter(m => Number.isInteger(index) ? m.index === index :
+    includeTiny || m.kind !== 'img' || Math.max(...m.rendered, ...m.natural) >= 48 || !Math.max(...m.natural));
+  if (order === 'area') ordered.sort((a, b) => area(b) - area(a) || a.index - b.index);
+  const start = Number.isInteger(index) ? 0 : Math.max(0, offset);
+  return { screen, frames, revision, errors, order, canvases: media.filter(m => m.kind === 'canvas').slice(0, 12).map(m => m.rect),
+    media: ordered.slice(start, start + 24), total: ordered.length, totalRaw: media.length,
+    next_offset: start + 24 < ordered.length ? start + 24 : null };
 }
 
 async function readPage(page, offset = 0, limit = 7500) {
@@ -339,40 +692,161 @@ async function waitForText(page, text, timeoutMs = 6000) {
   return { found: false, url: page.url(), title: (await page.title()).slice(0, 200), snippet: '' };
 }
 
-// Work on rendered elements only. No caller-provided script, file path or headers.
-async function elementBytes(page, index) {
-  const item = await page.evaluate(async ({ index, limit }) => {
-    const el = document.querySelectorAll('video,audio,img,canvas')[index];
-    if (!el) return null;
+async function locateElements(page, opts) {
+  const { matches, overlays, frames, errors, screen } = await scan(page, { locate: opts, frame_ref: opts.frame_ref });
+  const start = opts.offset || 0, end = start + (opts.limit || 20);
+  return { matches: matches.slice(start, end), total: matches.length, next_offset: end < matches.length ? end : null,
+    overlays, dialogs: overlays.filter(o => o.dialog), frames, screen, errors, url: page.url() };
+}
+
+async function interact(page, opts) {
+  const target = await resolveRef(page, opts.element_ref);
+  const observe = async () => ({
+    url: page.url(), title: await safePageTitle(page), frames: page.frames().map(f => f.url()),
+    state: await target.frame.evaluate(node => {
+      const el = document[Symbol.for('slavik.browser.document')]?.nodes.get(node)?.deref();
+      return [document.body?.innerText, document.activeElement?.localName, scrollX, scrollY,
+        el?.value, el?.checked, el?.outerHTML, el?.matches(':hover'), el?.getBoundingClientRect().y];
+    }, target.node).catch(() => null),
+  });
+  const before = await observe();
+  const tabs = new Set(page.context().pages());
+  await withElement(target, async el => {
+    const config = { timeout: 8000 };
+    switch (opts.operation) {
+      case 'click': return el.click(config);
+      case 'fill': return el.fill(opts.text ?? opts.value, config);
+      case 'select': return el.selectOption(opts.label !== undefined ? { label: opts.label } : opts.value, config);
+      case 'hover': return el.hover(config);
+      case 'scroll_into_view': return el.scrollIntoViewIfNeeded(config);
+      default: throw Error('invalid interaction');
+    }
+  });
+  const after = await observe();
+  const new_tabs = page.context().pages().filter(p => !tabs.has(p)).map(p => p.url());
+  const { overlays, dialogs } = await locateElements(page, {});
+  return { operation: opts.operation, element_ref: opts.element_ref, url_before: before.url,
+    url_after: after.url, title_after: after.title, new_tabs, overlays, dialogs,
+    changed: new_tabs.length > 0 || JSON.stringify(before) !== JSON.stringify(after) };
+}
+
+async function scrollCollect(page, { steps = 1, container_ref, direction = 'down', collect = ['media', 'resources', 'links'] }) {
+  if (!Number.isInteger(steps) || steps < 1 || steps > 12 || !['up', 'down', 'left', 'right'].includes(direction))
+    throw Error('invalid steps or direction');
+  const target = container_ref && await resolveRef(page, container_ref);
+  const media = new Map(), network = new Map(), links = new Map(), errors = [];
+  let progress;
+  for (let i = 0; i <= steps; i++) {
+    const advance = async (el, args) => {
+      if (!args) { args = el; el = null; }
+      const { direction, move } = args;
+      const root = el || document.scrollingElement || document.documentElement || document.body;
+      const vertical = ['up', 'down'].includes(direction);
+      const sign = ['up', 'left'].includes(direction) ? -1 : 1;
+      const size = vertical ? root.clientHeight : root.clientWidth;
+      if (move) {
+        await new Promise(resolve => {
+          let timer;
+          const quiet = () => { clearTimeout(timer); timer = setTimeout(done, 150); };
+          const observer = new MutationObserver(quiet);
+          const deadline = setTimeout(done, 1400);
+          function done() {
+            clearTimeout(timer);
+            clearTimeout(deadline);
+            observer.disconnect();
+            document.removeEventListener('load', quiet, true);
+            resolve();
+          }
+          observer.observe(root, { childList: true, attributes: true, subtree: true });
+          document.addEventListener('load', quiet, true);
+          root.scrollBy({ [vertical ? 'top' : 'left']: sign * size * 0.9, behavior: 'instant' });
+          timer = setTimeout(done, 500);
+        });
+      }
+      const position = vertical ? root.scrollTop : root.scrollLeft;
+      const extent = vertical ? root.scrollHeight : root.scrollWidth;
+      return { scroll_position: position, scroll_height: extent, can_scroll: sign > 0 ? position + size < extent : position > 0,
+        pending_images: [...document.images].filter(img => !img.complete).length };
+    };
+    const args = { direction, move: i > 0 };
+    progress = target ? await withElement(target, el => el.evaluate(advance, args)) :
+      await page.evaluate(advance, args);
+    const snap = await scan(page, { links: collect.includes('links') });
+    errors.push(...snap.errors);
+    if (collect.includes('media')) for (const item of snap.media) {
+      const key = item.url || item.media_ref;
+      if (!media.has(key)) media.set(key, item);
+    }
+    for (const link of snap.links) if (!links.has(link.url)) links.set(link.url, link);
+    if (collect.includes('resources')) for (const r of resources(page, {}).resources) network.set(r.resource_ref, r);
+  }
+  return { ...progress, steps_completed: steps, media: [...media.values()], resources: [...network.values()],
+    links: [...links.values()], errors, new_media: media.size, new_resources: network.size };
+}
+
+async function mediaTarget(page, opts) {
+  if (opts.element_ref) return resolveRef(page, opts.element_ref);
+  let key = opts.media_ref;
+  if (!key && Number.isInteger(opts.index)) key = (await scene(page, opts)).media[0]?.media_ref;
+  if (!key) throw Error('media unavailable');
+  const target = await resolveRef(page, key, true);
+  const variant = opts.variant ? target.variants.find(v => v.ref === opts.variant) : target.variants[0];
+  if (!variant && opts.variant) throw Error('unknown variant');
+  return { ...target, url: variant?.url };
+}
+
+async function downloadMedia(page, opts) {
+  if (opts.op === 'context_fetch' && opts.resource_ref) {
+    const row = attachTap(page).resources.get(opts.resource_ref);
+    if (!row) throw Error('resource_ref unavailable');
+    return contextFetch(page, row.url, row.frame_url || page.url());
+  }
+  if (opts.op === 'context_fetch' && opts.url) return contextFetch(page, opts.url, page.url());
+  const target = await mediaTarget(page, opts);
+  const { item, frame, url, policy } = target;
+  const source_page = item?.frame_url || frame.url();
+  if (opts.op === 'context_fetch') return contextFetch(page, url, source_page, policy);
+  const screenshot = async el => capture(await el.screenshot({ type: 'png', timeout: 15000 }),
+    { method: 'screenshot', capture_kind: 'rendered_screenshot', mime: 'image/png', source_page });
+  if (opts.op === 'element_screenshot') return withElement(target, screenshot);
+  const canvas = item?.kind === 'canvas' && !opts.variant;
+  if (!canvas && /^https?:/.test(url)) await publicUrl(url);
+  const read = async (el, args) => {
+    const { canvas, url, limit } = args || el;
     let blob;
-    if (el.localName === 'canvas') {
-      blob = await new Promise(resolve => el.toBlob(resolve, 'image/png'));
+    if (canvas) {
+      try { blob = await new Promise(resolve => el.toBlob(resolve, 'image/png')); }
+      catch (e) { if (e.name === 'SecurityError') return { tainted: true }; throw e; }
     } else {
-      const url = el.currentSrc || el.src;
-      if (!url || !/^(https?:|blob:|data:)/.test(url)) return null;
-      const res = await fetch(url, { signal: AbortSignal.timeout(18000) });
-      if (!res.ok || !res.body || Number(res.headers.get('content-length')) > limit) return null;
+      if (!/^(https?:|blob:|data:)/.test(url)) throw Error('missing resource URL');
+      const res = await fetch(url, { signal: AbortSignal.timeout(18000), redirect: 'error' });
+      if (res.status !== 200 || !res.body || Number(res.headers.get('content-length')) > limit) throw Error('HTTP ' + res.status);
       const reader = res.body.getReader();
       let size = 0;
       const chunks = [];
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if ((size += value.length) > limit) { await reader.cancel(); return null; }
+        if ((size += value.length) > limit) { await reader.cancel(); throw Error('file exceeds 25 MB'); }
         chunks.push(value);
       }
       blob = new Blob(chunks, { type: res.headers.get('content-type') || '' });
     }
-    if (!blob || !blob.size || blob.size > limit) return null;
+    if (!blob?.size || blob.size > limit || /^text\/html/i.test(blob.type)) throw Error('invalid media');
     return new Promise((resolve, reject) => {
       const f = new FileReader();
-      f.onload = () => resolve(f.result.split(',')[1]);
+      f.onload = () => resolve({ data: f.result.split(',')[1], mime: blob.type });
       f.onerror = reject;
       f.readAsDataURL(blob);
     });
-  }, { index, limit: LIMIT });
-  if (typeof item !== 'string' || item.length > LIMIT * 1.35) throw Error('media unavailable');
-  return Buffer.from(item, 'base64');
+  };
+  const args = { canvas, url, limit: LIMIT };
+  const result = canvas ? await withElement(target, el => el.evaluate(read, args)) :
+    await frame.evaluate(read, args);
+  if (result.tainted && opts.auto) return withElement(target, screenshot);
+  if (result.tainted) throw Error('canvas SecurityError');
+  return capture(Buffer.from(result.data, 'base64'), { method: 'element', source_page, mime: result.mime,
+    capture_kind: canvas ? 'canvas_bitmap' : 'original_resource' });
 }
 
 async function readRawBody(req, limitBytes) {
@@ -475,7 +949,18 @@ async function uploadBufferToPage(page, buffer, { fileName = 'upload.png', mimeT
   return { ok: true, method: 'input_file', fileName: safeName, bytes: buffer.length, url: page.url(), title: await safePageTitle(page) };
 }
 
-export function install(app, { sessions, normalizeUserId, findTab, withTabLock, withUserLimit }) {
+export function install(app, { sessions, normalizeUserId, findTab, withTabLock, withUserLimit, pluginEvents }) {
+  const tabs = new Map();
+  pluginEvents?.on('session:created', ({ context }) => context.on('page', attachTap));
+  pluginEvents?.on('tab:created', ({ tabId, page }) => {
+    attachTap(page);
+    tabs.set(tabId, page);
+    page.once('close', () => tabs.delete(tabId));
+  });
+  pluginEvents?.on('tab:destroyed', ({ tabId }) => {
+    pages.get(tabs.get(tabId))?.close();
+    tabs.delete(tabId);
+  });
   app.post('/tabs/:tabId/slavik-upload', async (req, res) => {
     const userId = String(req.query.userId || '').trim();
     const { tabId } = req.params;
@@ -520,8 +1005,13 @@ export function install(app, { sessions, normalizeUserId, findTab, withTabLock, 
     const { page } = tabState;
     try {
       const data = await withUserLimit(userId, () => withTabLock(tabId, async () => {
-        if (op === 'play') return { performed: await play(page, events), ...await scene(page, 0) };
-        if (op === 'media') return scene(page, Number.isInteger(offset) ? offset : 0, !!includeTiny, index);
+        if (op === 'play') return { performed: await play(page, events), ...await scene(page) };
+        if (op === 'media') return scene(page, req.body);
+        if (op === 'resources') return resources(page, req.body);
+        if (op === 'resource_bytes') return resourceBytes(page, req.body.resource_ref);
+        if (op === 'locate') return locateElements(page, req.body);
+        if (op === 'interact') return interact(page, req.body);
+        if (op === 'scroll_collect') return scrollCollect(page, req.body);
         if (op === 'read') return readPage(page, offset, limit);
         if (op === 'find') return findElements(page, query, limit);
         if (op === 'links') return extractLinks(page, { query, offset, limit });
@@ -534,7 +1024,7 @@ export function install(app, { sessions, normalizeUserId, findTab, withTabLock, 
         if (op === 'scroll_to') return scrollToPos(page, { y, position });
         if (op === 'select') return selectOption(page, { x, y, value, label });
         if (op === 'wait_text') return waitForText(page, text, timeout);
-        if (op === 'element' && Number.isInteger(index)) return elementBytes(page, index);
+        if (['element', 'element_screenshot', 'context_fetch'].includes(op)) return downloadMedia(page, req.body);
         if (op === 'file') {
           const entry = tabState.downloads.find(d => d.id === downloadId);
           if (!entry?.filePath || entry.failure || !(entry.bytes > 0 && entry.bytes <= LIMIT)) throw Error('download unavailable');
@@ -553,12 +1043,19 @@ export function install(app, { sessions, normalizeUserId, findTab, withTabLock, 
         }
         throw Error(`unknown op: ${String(op || '').slice(0, 24)}`);
       }));
+      if (Buffer.isBuffer(data?.body)) {
+        const { url, source_page, ...fields } = data.meta;
+        const meta = { ...fields, url: url?.length <= 2048 ? url : undefined,
+          source_page: source_page?.length <= 2048 ? source_page : undefined };
+        res.set('X-Slavik-Meta', Buffer.from(JSON.stringify(meta)).toString('base64'));
+        return res.type('application/octet-stream').send(data.body);
+      }
       if (!Buffer.isBuffer(data)) return res.json(data);
       if (!data.length || data.length > LIMIT) return res.sendStatus(413);
       return res.type('application/octet-stream').send(data);
     } catch (err) {
       const reason = String(err?.message || 'browser action not confirmed').replace(/[\r\n]+/g, ' ').slice(0, 180);
-      return res.status(422).json({ error: reason || 'browser action not confirmed' });
+      return res.status(err.statusCode || 422).json({ error: reason || 'browser action not confirmed', status: err.httpStatus });
     }
   });
 }

@@ -832,10 +832,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: фото/канон по тексту (query/prefer_canon) или обратный поиск (source_msg_id/file_path/image_url, crop).",
+            "description": "КОГДА: фото/канон по тексту (query/prefer_canon) или обратный поиск (artifact/source_msg_id/file_path/image_url, crop).",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "artifact": {"type": "string"},
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}, "description": "≤5."},
                     "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok"]},
@@ -871,10 +872,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "Vision 1–6 URL (Tenor/Giphy→direct_url); compare_msg_id сравнит ≤5 с фото чата.",
+            "description": "Vision браузерного artifact или 1–6 URL (Tenor/Giphy→direct_url); compare_msg_id сравнит ≤5 с фото чата.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "artifact": {"type": "string"},
                     "url": {"type": "string"},
                     "urls": {"type": "array", "items": {"type": "string"}},
                     "compare_msg_id": {"type": "integer"},
@@ -1067,3 +1069,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+# Alongside the browser only. Both reverse entry points use the same quota and dispatch.
+_IMAGE_SEARCH = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"] == "web_image_search")
+REVERSE_IMAGE_SEARCH = {
+    "type": "function", "function": {
+        "name": "reverse_image_search",
+        "description": "Обратный поиск по файлу из браузера с необязательным crop=[x,y,w,h].",
+        "parameters": {"type": "object", "required": ["artifact"], "properties": {
+            k: _IMAGE_SEARCH["parameters"]["properties"][k] for k in ("artifact", "crop", "max_results")
+        }},
+    },
+}

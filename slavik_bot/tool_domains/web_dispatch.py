@@ -12,7 +12,7 @@ from ._shared import WEB_CRAWL_MAX_PAGES, set_call_ok, wrap_untrusted
 WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
     "browser", "browser_agent",
     "web_search",
-    "web_image_search",
+    "web_image_search", "reverse_image_search",
     "pinterest_search",
     "pinterest_board",
     "web_inspect_image",
@@ -204,7 +204,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             else f"Веб-поиск по «{', '.join(q_list)}»: ничего не найдено.{nudge}"
         )
 
-    if name == "web_image_search":
+    if name in ("web_image_search", "reverse_image_search"):
         if c.web_searches_in_turn >= 10:
             return "СТОП — достигнут лимит веб-поисков за один ход (10). Используй уже найденные результаты."
         q_imgs: list[str] = []
@@ -220,10 +220,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         rev_vid = int(args.get("media_id") or 0)
         rev_fp = str(args.get("file_path") or "").strip()
         rev_url = str(args.get("image_url") or "").strip()
+        rev_artifact = str(args.get("artifact") or "").strip()
         rev_crop = args.get("crop")
-        has_reverse = bool(rev_mid > 0 or rev_vid > 0 or rev_fp or rev_url)
+        has_reverse = bool(rev_mid > 0 or rev_vid > 0 or rev_fp or rev_url or rev_artifact)
         if not q_imgs and not has_reverse:
-            return "Укажи query/queries для текстового поиска картинок или source_msg_id/file_path/image_url для обратного поиска по изображению."
+            return "Укажи query/queries для текстового поиска картинок или artifact/source_msg_id/file_path/image_url для обратного поиска по изображению."
         c.web_searches_in_turn += 1
         q_imgs = q_imgs[:5]
         src_arg = str(args.get("source") or "all").strip().lower()
@@ -260,6 +261,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                     media_id=rev_vid,
                     file_path=rev_fp,
                     image_url=rev_url,
+                    artifact=rev_artifact,
                     crop=rev_crop,
                     max_results=max(6, max_res_arg),
                 )
@@ -272,6 +274,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
 
         if isinstance(rev_data, dict):
             if rev_data.get("error"):
+                if not q_imgs:
+                    set_call_ok(False)
                 lines.append(f"### Обратный поиск по картинке\n⚠️ {rev_data['error']}")
             else:
                 im_m = rev_data.get("image_meta") or {}
@@ -444,7 +448,14 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             urls_wi.insert(0, u_one)
         cmp_mid = int(args.get("compare_msg_id") or 0)
         q_wi = str(args.get("question") or "")
-        if len(urls_wi) >= 2 or cmp_mid > 0:
+        artifact = str(args.get("artifact") or "").strip()
+        if artifact:
+            if urls_wi or cmp_mid:
+                raise ValueError("Указано несколько источников для просмотра artifact")
+            desc = await executor._do_web_inspect_image(artifact=artifact, question=q_wi)
+            checked_list = []
+            wrap_lbl = "просмотр файла браузера"
+        elif len(urls_wi) >= 2 or cmp_mid > 0:
             desc = await executor._do_batch_web_inspect_images(
                 urls_wi[: (5 if cmp_mid > 0 else 6)],
                 question=q_wi,

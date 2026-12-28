@@ -928,6 +928,13 @@ class WebSuiteMixin:
             raise ValueError(
                 f"По этому URL не поддерживаемая картинка (content-type={r.content_type or 'unknown'}, ожидается JPG/PNG/WEBP/GIF)."
             )
+        verdict = await self._verify_image_bytes(raw, mime, ext, u, direct_url, context_hint)
+        if len(_img_memo) < 24:
+            _img_memo[_memo_key] = (raw, mime, ext, verdict)
+        return raw, mime, ext, verdict
+
+    async def _verify_image_bytes(self, raw, mime, ext, u, direct_url, context_hint):
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         animated = bool(ext == "gif" or (ext == "webp" and b"ANIM" in raw[:4096]))
 
         # Layer 3: Fail-closed multimodal safety gate (gemini-decision-1 + Vision backup)
@@ -960,9 +967,7 @@ class WebSuiteMixin:
         verdict.setdefault("mime", mime)
         verdict.setdefault("animated", animated)
         verdict.setdefault("bytes", len(raw))
-        if len(_img_memo) < 24:
-            _img_memo[_memo_key] = (raw, mime, ext, verdict)
-        return raw, mime, ext, verdict
+        return verdict
 
     async def _load_chat_compare_image(self, compare_msg_id: int) -> Optional[bytes]:
         """Load image bytes from a chat message in the current chat for side-by-side contact-sheet comparison."""
@@ -1010,9 +1015,17 @@ class WebSuiteMixin:
         media_id: int = 0,
         file_path: str = "",
         image_url: str = "",
+        artifact: str = "",
     ) -> tuple[Optional[bytes], str, str]:
         """Load raw image bytes from a chat message, media vault, /workspace file, or public URL.
         Returns `(raw_bytes, source_label, error_or_empty)`."""
+        if artifact:
+            from . import browser_files
+            try:
+                _, data = await browser_files.read_artifact(self.ctx, artifact)
+            except (ValueError, OSError) as exc:
+                return None, "", str(exc) if isinstance(exc, ValueError) else "Файл недоступен"
+            return data, "artifact:" + artifact, ""
         if int(media_id or 0) > 0 and self.ctx.db is not None:
             it = await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
             if not it or not Path(str(it.get("file_path") or "")).is_file():
@@ -1045,6 +1058,7 @@ class WebSuiteMixin:
         media_id: int = 0,
         file_path: str = "",
         image_url: str = "",
+        artifact: str = "",
         crop: Any = None,
         max_results: int = 8,
     ) -> dict[str, Any]:
@@ -1056,6 +1070,7 @@ class WebSuiteMixin:
             media_id=media_id,
             file_path=file_path,
             image_url=image_url,
+            artifact=artifact,
         )
         if err or not raw:
             return {"error": err or "Не удалось загрузить исходное изображение."}
@@ -1079,10 +1094,19 @@ class WebSuiteMixin:
         res["image_meta"] = crop_meta
         return res
 
-    async def _do_web_inspect_image(self, url: str, question: str = "", *, compare_msg_id: int = 0) -> str:
+    async def _do_web_inspect_image(self, url: str = "", question: str = "", *, compare_msg_id: int = 0, artifact: str = "") -> str:
         if int(compare_msg_id or 0) > 0:
             return await self._do_batch_web_inspect_images([url], question=question, compare_msg_id=int(compare_msg_id))
-        raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
+        if artifact:
+            raw, label, error = await self._load_source_image_bytes(artifact=artifact)
+            if error or not raw:
+                raise ValueError(error or "Файл недоступен")
+            mime, ext = self._sniff_img_bytes(raw)
+            if not mime:
+                raise ValueError("Формат изображения не поддерживается")
+            verdict = await self._verify_image_bytes(raw, mime, ext, label, "", question)
+        else:
+            raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
         from ..harness import record_call_effect
         from ..llm import resolve_vision_model
         vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
@@ -1092,7 +1116,7 @@ class WebSuiteMixin:
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
         media_facts = {
-            "direct_url": str(verdict.get("direct_url") or url),
+            **({"artifact": artifact} if artifact else {"direct_url": str(verdict.get("direct_url") or url)}),
             "mime": str(verdict.get("mime") or mime),
             "animated": bool(verdict.get("animated", ext == "gif")),
             "bytes": int(verdict.get("bytes") or len(raw)),
