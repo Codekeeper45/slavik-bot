@@ -467,10 +467,10 @@ async def test_web_search_platform_enrichment_and_persistent_nudge(tmp_path: Pat
             assert "Full enriched tweet about DeepSeek V4.1 Pro release!" in out_x
             assert "https://pbs.twimg.com/media/v41.jpg" in out_x
 
-            # 2. Sparse/empty search gives encouraging persistent hint, NOT surrender!
+            # 2. v37.25 pure-agency: sparse/empty search reports factual count + backend without imperative coaching nudges
             out_empty = await ex.execute("web_search", {"query": "empty_topic_xyz"})
-            assert "НЕ сдавайся" in out_empty
-            assert "platform='x'" in out_empty
+            assert "0 результатов" in out_empty
+            assert "НЕ сдавайся" not in out_empty
 
             # 3. Search #3 does NOT hit premature anti-loop stop (budget raised to 10!)
             out_3 = await ex.execute("web_search", {"query": "DeepSeek V5 roadmap"})

@@ -85,7 +85,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "generate_sticker_set",
-            "description": "КОГДА: набор 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). Передавай рефы; custom_pack_title='' по умолч.",
+            "description": "Набор 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). Передавай рефы; custom_pack_title='' по умолч.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -167,7 +167,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "voice_settings",
-            "description": "КОГДА: найти голос в каталоге Fish Audio (action='search') или сменить постоянный голос чата (action='select', Embro/ЛС).",
+            "description": "Найти голос в Fish Audio (search) или сменить постоянный голос чата (select, Embro/ЛС).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -187,7 +187,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "КОГДА: сейф. looks: внешность query/автора. learn_look: персонаж query (или без query в ответе автора на своё фото), черты note, message_id. forget_look: message_id. similar: похожие по message_id. box=[x1,y1,x2,y2] 0..1000.",
+            "description": "Сейф. looks: внешность query/автора. learn_look: персонаж query (или без query на своё фото), note, message_id. forget_look/similar: message_id. box=[x1,y1,x2,y2] 0..1000.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -211,7 +211,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "КОГДА: стикер или GIF. kind=gif + preview=true ищет без отправки, doc_id шлёт конкретную. live_search ищет в Telegram.",
+            "description": "Стикер или GIF. kind=gif+preview=true ищет без отправки, doc_id шлёт конкретную. live_search ищет в TG.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -231,7 +231,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sticker_pack",
-            "description": "КОГДА: инфо о паке Славика (info) или добавить #message_id в пак (add). Новые рисуй через generate_art.",
+            "description": "Инфо о паке Славика (info) или добавить #message_id (add). Новые — generate_art.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -248,7 +248,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "video_to_meme",
-            "description": "КОГДА: кружок/видео/GIF → мем-гифка или видео-стикер (.webm ≤3с) с сабами (subtitle_text='auto').",
+            "description": "Кружок/видео/GIF → мем-гифка или видео-стикер (.webm ≤3с) с сабами (subtitle_text='auto').",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -270,7 +270,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "react_to_message",
-            "description": "КОГДА: эмодзи-реакция (emoji / remove=true) на #message_id. Тег: [react: 🔥] / [react #id: remove].",
+            "description": "Эмодзи-реакция (emoji/remove) на #message_id. Тег: [react: 🔥] / [react #id: remove].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -286,7 +286,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reply_to_message",
-            "description": "КОГДА: ответить ДРУГОМУ участнику, админу (target_user='админ') или на старое #msg_id (не текущему автору и не себе).",
+            "description": "Ответить другому участнику, админу (target_user='админ') или на старое #msg_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -303,7 +303,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "forward_messages",
-            "description": "КОГДА: переслать 1–10 сообщений/файлов (#msg_id) с исходным именем файла (в ЛС можно source_chat_id общей группы).",
+            "description": "Переслать 1–10 сообщ./файлов (#msg_id) с именем файла (в ЛС можно source_chat_id).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -320,7 +320,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_update",
-            "description": "КОГДА: краткий статус долгой задачи (≤160 симв., макс 1/3); не перед финальным ответом.",
+            "description": "Краткий статус долгой задачи (≤160 симв., макс 1/3); не перед финальным ответом.",
             "parameters": {
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -332,7 +332,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "КОГДА: удалить СВОИ сообщения (last_n/msg_ids), править текст (new_text) или перенести в топик (move_to_topic).",
+            "description": "Удалить свои сообщения (last_n/msg_ids), править (new_text) или перенести (move_to_topic).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -761,13 +761,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "КОГДА: факты из Google (≤6 queries, platform); прямые URL→fetch_url/browser; курсы→live_quote.",
+            "description": "Веб-поиск (≤6 queries, platform, mode='fast'|'multi'); URL→fetch_url/browser; курсы→live_quote.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
                     "platform": {"type": "string", "enum": ["web", "youtube", "x", "instagram", "tiktok", "reddit", "github"]},
+                    "mode": {"type": "string", "enum": ["fast", "multi"]},
+                    "providers": {"type": "array", "items": {"type": "string"}},
                     "topic": {"type": "string", "enum": ["general", "news", "finance"]},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "max_results": {"type": "integer"},
@@ -832,21 +834,30 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: фото/канон по тексту (query/prefer_canon) или обратный поиск (artifact/source_msg_id/file_path/image_url, crop).",
+            "description": "Поиск фото/вики по тексту или обратный поиск (artifact/source_msg_id/file_path/image_url, crop/regions).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "artifact": {"type": "string"},
                     "query": {"type": "string"},
-                    "queries": {"type": "array", "items": {"type": "string"}, "description": "≤5."},
+                    "queries": {"type": "array", "items": {"type": "string"}},
                     "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok"]},
                     "prefer_canon": {"type": "boolean"},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                    "region": {"type": "string"},
+                    "size": {"type": "string"},
+                    "image_type": {"type": "string"},
+                    "include_domains": {"type": "array", "items": {"type": "string"}},
+                    "exclude_domains": {"type": "array", "items": {"type": "string"}},
+                    "cursor": {"type": "integer"},
+                    "providers": {"type": "array", "items": {"type": "string"}},
                     "max_results": {"type": "integer"},
                     "source_msg_id": {"type": "integer"},
                     "media_id": {"type": "integer"},
                     "file_path": {"type": "string"},
                     "image_url": {"type": "string"},
                     "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+                    "regions": {"type": "array", "items": {"type": "object"}},
                 },
             },
         },
@@ -922,12 +933,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "КОГДА: прочитать 1–5 URL/постов X/IG/TikTok/вики.",
+            "description": "Прочитать 1–5 URL/постов X/IG/TikTok/вики (offset — продолжение).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "urls": {"type": "array", "items": {"type": "string"}},
+                    "offset": {"type": "integer"},
                 },
             },
         },
@@ -969,7 +981,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "Выбираешь сам: intent/world/creative/theory (Helium: смысл, логика, факты по фото/аудио/видео, ход) | style (GLM: дерзость, острый панч, характер) | muse. В тонком/остром моменте лучше спроси подходящего; если всё ясно — не зови.",
+            "description": "intent/world/creative/theory (Helium: смысл, логика, медиа, ход) | style (GLM: дерзость, панч) | muse. Зови сам при нужде.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1075,9 +1087,9 @@ _IMAGE_SEARCH = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"
 REVERSE_IMAGE_SEARCH = {
     "type": "function", "function": {
         "name": "reverse_image_search",
-        "description": "Обратный поиск по файлу из браузера с необязательным crop=[x,y,w,h].",
+        "description": "Обратный поиск по файлу из браузера с crop=[x,y,w,h] или regions=[{id,crop}] и providers.",
         "parameters": {"type": "object", "required": ["artifact"], "properties": {
-            k: _IMAGE_SEARCH["parameters"]["properties"][k] for k in ("artifact", "crop", "max_results")
+            k: _IMAGE_SEARCH["parameters"]["properties"][k] for k in ("artifact", "crop", "regions", "providers", "max_results")
         }},
     },
 }

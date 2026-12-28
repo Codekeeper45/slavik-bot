@@ -344,6 +344,7 @@ async def gemini_web_search(
 
         rows: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
+        provider_id = f"gemini_google_search:{used_mdl}"
         for idx_c, (ch, res_u) in enumerate(zip(raw_chunks[:resolve_cap], resolved_urls)):
             if isinstance(res_u, BaseException) or not res_u:
                 continue
@@ -357,16 +358,24 @@ async def gemini_web_search(
             snips = chunk_snippets.get(idx_c) or []
             raw_snip = " ".join(dict.fromkeys(snips))[:760] if snips else ""
             snippet = f"[сводка Google/Gemini] {raw_snip}" if raw_snip else ""
+            snip_kind = "generative_summary" if raw_snip else "url_only"
             rows.append({
                 "title": title[:160],
                 "url": u_clean,
+                "provider": provider_id,
+                "providers": [provider_id],
+                "provider_rank": len(rows) + 1,
+                "discovery": "grounding_chunk",
                 "published_date": "",
+                "published_at": None,
+                "date_source": None,
                 "score": round(max(0.3, 1.0 - idx_c * 0.05), 4),
                 "content": snippet,
-                "content_kind": "generative_summary" if raw_snip else "url_only",
+                "content_kind": snip_kind,
+                "snippet_kind": snip_kind,
             })
 
-        # Add any verified URLs explicitly cited in the grounded answer that weren't in resolved chunks
+        # Add any URLs cited in the generated answer text, explicitly tagged as generated_text
         for lbl, u_txt in _extract_urls_from_text(answer_txt):
             if u_txt in seen_urls:
                 continue
@@ -374,9 +383,17 @@ async def gemini_web_search(
             rows.append({
                 "title": lbl[:160],
                 "url": u_txt,
+                "provider": provider_id,
+                "providers": [provider_id],
+                "provider_rank": len(rows) + 1,
+                "discovery": "generated_text",
                 "published_date": "",
+                "published_at": None,
+                "date_source": None,
                 "score": 0.72,
                 "content": "",
+                "content_kind": "url_only",
+                "snippet_kind": "url_only",
             })
 
         # Apply strict domain & path-prefix filters
@@ -398,13 +415,16 @@ async def gemini_web_search(
             except Exception:
                 images = []
 
+        req_tr = time_range if time_range in ("day", "week", "month", "year") else ""
         return {
             "query": q_raw,
             "answer": answer_txt[:2200],
             "results": filtered[:n_res],
             "images": images,
-            "backend": f"gemini_google_search:{used_mdl}",
+            "backend": provider_id,
             "search_queries": list(gm.get("webSearchQueries") or [])[:5],
+            "requested_time_range": req_tr,
+            "time_filter": ("prompt_only" if req_tr else "none"),
             "response_time": round(time.monotonic() - t0, 2),
         }
     finally:

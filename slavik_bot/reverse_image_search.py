@@ -38,7 +38,7 @@ _BROWSER_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
 }
 
-_DATA_STATE_RE = re.compile(r'data-state="(\{[^"]{120,})"', re.DOTALL)
+_DATA_STATE_RE = re.compile(r'data-state="(\{[^"]{24,})"', re.DOTALL)
 
 
 def probe_image_size(raw: bytes) -> Optional[tuple[int, int]]:
@@ -193,7 +193,7 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
             st = cand
             break
     if not isinstance(st, dict):
-        return {"images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
+        return {"schema_recognized": False, "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
 
     def _as_items(val: Any) -> list[Any]:
         if isinstance(val, list):
@@ -314,6 +314,7 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
             break
 
     return {
+        "schema_recognized": True,
         "images": out_images[: max(max_results, 10)],
         "pages": out_pages[: max(max_results, 8)],
         "visual_tags": tags[:10],
@@ -359,8 +360,14 @@ async def _search_yandex_cbir(
         if r_pg.status_code != 200:
             return {"status": f"http_{r_pg.status_code}", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         parsed = parse_yandex_cbir_html(r_pg.text, allow_nsfw=allow_nsfw, max_results=max_results)
+        if not parsed.get("schema_recognized"):
+            return {"status": "schema_unrecognized", **parsed}
         hits_n = len(parsed["images"]) + len(parsed["pages"])
-        st_lbl = f"ok ({len(parsed['images'])} imgs, {len(parsed['pages'])} pages)" if hits_n or parsed["ocr_text"] else "no_hits"
+        st_lbl = (
+            f"ok ({len(parsed['images'])} imgs, {len(parsed['pages'])} pages)"
+            if (hits_n or parsed["ocr_text"] or parsed["visual_tags"])
+            else "no_matches"
+        )
         return {"status": st_lbl, **parsed}
     except Exception as exc:
         log.debug("yandex_cbir failed: %s", exc)
@@ -476,17 +483,40 @@ async def _search_saucenao(
         return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
 
 
+_REV_PROVIDER_ALIASES = {
+    "yandex": "yandex_cbir",
+    "yandex_cbir": "yandex_cbir",
+    "cbir": "yandex_cbir",
+    "tracemoe": "tracemoe",
+    "trace.moe": "tracemoe",
+    "saucenao": "saucenao",
+}
+
+
 async def reverse_search_image(
     image_bytes: bytes,
     *,
     allow_nsfw: bool = False,
     max_results: int = 8,
     saucenao_api_key: str = "",
+    providers: Optional[Sequence[str]] = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Run concurrent reverse visual search on image bytes across sanctioned backends."""
     jpg_bytes = await asyncio.to_thread(_prepare_upload_jpeg, image_bytes)
     sn_key = str(saucenao_api_key or os.getenv("SAUCENAO_API_KEY", "") or "").strip()
+
+    wanted: set[str] = set()
+    if providers:
+        for p in providers:
+            norm = _REV_PROVIDER_ALIASES.get(str(p or "").strip().lower())
+            if norm:
+                wanted.add(norm)
+    if not wanted:
+        wanted = {"yandex_cbir", "tracemoe", "saucenao"}
+
+    async def _skip(empty: dict[str, Any]) -> dict[str, Any]:
+        return {"status": "skipped", **empty}
 
     async with httpx.AsyncClient(
         timeout=float(timeout),
@@ -494,28 +524,47 @@ async def reverse_search_image(
         headers=_BROWSER_HEADERS,
     ) as client:
         y_res, t_res, s_res = await asyncio.gather(
-            _search_yandex_cbir(client, jpg_bytes, allow_nsfw=allow_nsfw, max_results=max_results),
-            _search_tracemoe(client, jpg_bytes, allow_nsfw=allow_nsfw),
-            _search_saucenao(client, jpg_bytes, api_key=sn_key, allow_nsfw=allow_nsfw, max_results=max_results),
+            (
+                _search_yandex_cbir(client, jpg_bytes, allow_nsfw=allow_nsfw, max_results=max_results)
+                if "yandex_cbir" in wanted
+                else _skip({"images": [], "pages": [], "visual_tags": [], "ocr_text": ""})
+            ),
+            (
+                _search_tracemoe(client, jpg_bytes, allow_nsfw=allow_nsfw)
+                if "tracemoe" in wanted
+                else _skip({"anime_matches": []})
+            ),
+            (
+                _search_saucenao(client, jpg_bytes, api_key=sn_key, allow_nsfw=allow_nsfw, max_results=max_results)
+                if "saucenao" in wanted
+                else _skip({"images": [], "pages": []})
+            ),
         )
 
+    cap_img = max(max_results, 10)
+    cap_pg = max(max_results, 8)
     images: list[dict[str, Any]] = []
     pages: list[dict[str, Any]] = []
     seen_i: set[str] = set()
     seen_p: set[str] = set()
 
-    # Prioritize SauceNAO exact art sources, then Yandex CBIR exact/similar matches
-    for src in (s_res, y_res):
-        for p in (src.get("pages") or []):
-            u = str(p.get("url") or "")
-            if u and u not in seen_p:
-                seen_p.add(u)
-                pages.append(p)
-        for im in (src.get("images") or []):
-            u = str(im.get("url") or "")
-            if u and u not in seen_i:
-                seen_i.add(u)
-                images.append(im)
+    # Balanced merge: SauceNAO art pages first, but cap SauceNAO thumbnails so Yandex high-res images are never crowded out
+    s_pages = list(s_res.get("pages") or [])
+    y_pages = list(y_res.get("pages") or [])
+    for p in (*s_pages[: max(3, cap_pg // 2)], *y_pages, *s_pages[max(3, cap_pg // 2) :]):
+        u = str(p.get("url") or "")
+        if u and u not in seen_p:
+            seen_p.add(u)
+            pages.append(p)
+
+    s_imgs = list(s_res.get("images") or [])
+    y_imgs = list(y_res.get("images") or [])
+    sn_img_quota = max(2, cap_img // 3)
+    for im in (*y_imgs[: max(4, cap_img - sn_img_quota)], *s_imgs[:sn_img_quota], *y_imgs[max(4, cap_img - sn_img_quota) :], *s_imgs[sn_img_quota:]):
+        u = str(im.get("url") or "")
+        if u and u not in seen_i:
+            seen_i.add(u)
+            images.append(im)
 
     anime_matches = list(t_res.get("anime_matches") or [])
     visual_tags = list(y_res.get("visual_tags") or [])
@@ -526,12 +575,31 @@ async def reverse_search_image(
         "tracemoe": str(t_res.get("status") or "unknown"),
         "saucenao": str(s_res.get("status") or "not_configured"),
     }
+    by_provider = {
+        "yandex_cbir": {
+            "status": backend_status["yandex_cbir"],
+            "images": y_imgs[:cap_img],
+            "pages": y_pages[:cap_pg],
+            "visual_tags": visual_tags[:10],
+            "ocr_text": ocr_text,
+        },
+        "saucenao": {
+            "status": backend_status["saucenao"],
+            "images": s_imgs[:cap_img],
+            "pages": s_pages[:cap_pg],
+        },
+        "tracemoe": {
+            "status": backend_status["tracemoe"],
+            "anime_matches": anime_matches[:4],
+        },
+    }
     return {
         "ok": bool(images or pages or anime_matches or visual_tags or ocr_text),
-        "images": images[: max(max_results, 10)],
-        "pages": pages[: max(max_results, 8)],
+        "images": images[:cap_img],
+        "pages": pages[:cap_pg],
         "anime_matches": anime_matches[:4],
         "visual_tags": visual_tags[:10],
         "ocr_text": ocr_text,
         "backend_status": backend_status,
+        "by_provider": by_provider,
     }

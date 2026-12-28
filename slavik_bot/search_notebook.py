@@ -1038,7 +1038,13 @@ async def list_recent_inspected_urls(
         for r in rows:
             dig = str(r["compact_digest"] or "").strip()[:140]
             body = str(r["full_payload"] or "")
-            for u in re.findall(r"https?://[^\s<>\"'\]\)]+", body):
+            # When structured `URLs:\n...` header is present, read ONLY the verified URL block
+            # so skipped/failed URLs mentioned in the vision body are never falsely tagged as inspected!
+            if body.startswith("URLs:\n"):
+                url_section = body[len("URLs:\n") :].split("\n\n", 1)[0]
+            else:
+                url_section = body
+            for u in re.findall(r"https?://[^\s<>\"'\]\)]+", url_section):
                 uc = u.rstrip(".,;:")
                 if uc and uc not in out:
                     out[uc] = dig

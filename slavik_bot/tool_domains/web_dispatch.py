@@ -94,6 +94,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         c.web_searches_in_turn += 1
         q_list = q_list[:6]
         plat_arg = str(args.get("platform") or "").strip().lower()
+        mode_arg = str(args.get("mode") or "fast").strip().lower()
+        provs_arg = args.get("providers") if isinstance(args.get("providers"), list) else None
         for qs in q_list:
             c.web_search_queries_in_turn.append(qs.lower())
         raw_datas = list(
@@ -109,6 +111,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         include_domains=args.get("include_domains"),
                         exclude_domains=args.get("exclude_domains"),
                         platform=plat_arg,
+                        mode=mode_arg,
+                        providers=provs_arg,
                     )
                     for qs in q_list
                 ),
@@ -127,8 +131,16 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             results = data.get("results") or []
             total_hits_ws += len(results)
             plat_lbl = f" [{str(data.get('platform') or plat_arg).upper()}]" if (plat_arg and plat_arg != "web") else ""
-            if results:
-                lines.append(f"Веб-поиск{plat_lbl} «{qs}»: {len(results)} результатов.")
+            meta_bits: list[str] = []
+            if data.get("backend"):
+                meta_bits.append(f"backend={data['backend']}")
+            if data.get("requested_time_range"):
+                meta_bits.append(f"time_range={data['requested_time_range']} ({data.get('time_filter') or 'unknown'})")
+            if data.get("search_queries"):
+                meta_bits.append("queries=" + ", ".join(str(x) for x in data["search_queries"][:3]))
+            meta_s = f" [{'; '.join(meta_bits)}]" if meta_bits else ""
+            if results or meta_s:
+                lines.append(f"Веб-поиск{plat_lbl} «{qs}»: {len(results)} результатов.{meta_s}")
             if data.get("answer"):
                 has_answer_ws = True
                 lines.append(f"💡 Краткий ответ поисковика: {data['answer']}")
@@ -139,7 +151,16 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 if u_r:
                     seen_urls_ws.add(u_r)
                 dt = f" | 📅 {r['published_date']}" if r.get("published_date") else ""
-                lines.append(f"• {r['title']}{dt}\n  {u_r}\n  {r['snippet']}")
+                tags_r: list[str] = []
+                if r.get("discovery") == "generated_text":
+                    tags_r.append("url_from_generated_text")
+                elif r.get("snippet_kind") == "generative_summary" or r.get("content_kind") == "generative_summary":
+                    tags_r.append("generative_summary")
+                provs_r = r.get("providers") or ([r["provider"]] if r.get("provider") else [])
+                if len(provs_r) > 1:
+                    tags_r.append("sources=" + "+".join(str(p) for p in provs_r))
+                tag_s = f" [{' | '.join(tags_r)}]" if tags_r else ""
+                lines.append(f"• {r['title']}{dt}{tag_s}\n  {u_r}\n  {r['snippet']}")
             soc_posts = data.get("social_posts") or []
             if soc_posts:
                 lines.append("\n=== РАСКРЫТЫЕ ПОСТЫ ИЗ СОЦСЕТЕЙ ===")
@@ -160,19 +181,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 for idx_im, im in enumerate(data["images"], 1):
                     lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
         rem_ws = max(0, 10 - c.web_searches_in_turn)
-        nudge = ""
-        if c.web_searches_in_turn >= 7:
-            nudge = (
-                f" [Выполнено {c.web_searches_in_turn}/10 веб-поисков в этом ходе (осталось {rem_ws}): "
-                "не повторяй те же слова — смени угол/язык (EN/оригинал)/платформу (platform='x'|'instagram'|'reddit'|'github') "
-                "или синтезируй собранное.]"
-            )
-        elif (total_hits_ws <= 2 and not has_answer_ws) and c.web_searches_in_turn <= 5:
-            nudge = (
-                " [Мало/поверхностно — НЕ сдавайся после 1 захода! Попробуй переформулировать запрос на английском/оригинале, "
-                "добавить синонимы (release/leak/rumor/announcement), сменить topic='news' / search_depth='advanced', "
-                "или проверить соцсети через platform='x' / 'instagram' / 'reddit' / 'github'.]"
-            )
+        quota_note = f" [веб-поиски за ход: {c.web_searches_in_turn}/10, осталось: {rem_ws}]" if c.web_searches_in_turn >= 7 else ""
         if lines:
             ws_full = "\n\n".join(lines)
             fid_ws = 0
@@ -196,12 +205,12 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             except Exception:
                 fid_ws = 0
             f_ws_note = f" | тетрадь: F-{fid_ws}" if fid_ws else ""
-            tail_note = f"\n(Ссылки: [Название](URL); полный текст: web_extract/fetch_url; курсы: live_quote{f_ws_note})" + nudge
+            tail_note = f"\n(Ссылки: [Название](URL); полный текст: web_extract/fetch_url; курсы: live_quote{f_ws_note})" + quota_note
             lines.append(tail_note)
         return (
             wrap_untrusted("результаты веб-поиска", "\n\n".join(lines))
             if lines
-            else f"Веб-поиск по «{', '.join(q_list)}»: ничего не найдено.{nudge}"
+            else f"Веб-поиск по «{', '.join(q_list)}»: 0 результатов.{quota_note}"
         )
 
     if name in ("web_image_search", "reverse_image_search"):
@@ -222,6 +231,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         rev_url = str(args.get("image_url") or "").strip()
         rev_artifact = str(args.get("artifact") or "").strip()
         rev_crop = args.get("crop")
+        rev_regions = args.get("regions") if isinstance(args.get("regions"), list) else None
+        rev_providers = args.get("providers") if isinstance(args.get("providers"), list) else None
         has_reverse = bool(rev_mid > 0 or rev_vid > 0 or rev_fp or rev_url or rev_artifact)
         if not q_imgs and not has_reverse:
             return "Укажи query/queries для текстового поиска картинок или artifact/source_msg_id/file_path/image_url для обратного поиска по изображению."
@@ -245,72 +256,124 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
 
         lines: list[str] = []
         rev_data: Optional[dict[str, Any]] = None
+        img_kw: dict[str, Any] = {}
+        if args.get("time_range"):
+            img_kw["time_range"] = str(args.get("time_range") or "")
+        if args.get("region"):
+            img_kw["region"] = str(args.get("region") or "")
+        if args.get("size"):
+            img_kw["size"] = str(args.get("size") or "")
+        if args.get("image_type"):
+            img_kw["image_type"] = str(args.get("image_type") or "")
+        if args.get("include_domains"):
+            img_kw["include_domains"] = args.get("include_domains")
+        if args.get("exclude_domains"):
+            img_kw["exclude_domains"] = args.get("exclude_domains")
+        if args.get("cursor"):
+            img_kw["cursor"] = int(args.get("cursor") or 0)
+
         coros: list[Any] = [
             executor._do_web_image_search(
                 qi,
                 max_results=max_res_arg,
                 prefer_canon=bool(args.get("prefer_canon", False)),
                 source=src_arg,
+                **img_kw,
             )
             for qi in q_imgs
         ]
         if has_reverse:
-            coros.append(
-                executor._do_reverse_image_search(
-                    source_msg_id=rev_mid,
-                    media_id=rev_vid,
-                    file_path=rev_fp,
-                    image_url=rev_url,
-                    artifact=rev_artifact,
-                    crop=rev_crop,
-                    max_results=max(6, max_res_arg),
-                )
-            )
+            rev_call_kw: dict[str, Any] = {
+                "source_msg_id": rev_mid,
+                "media_id": rev_vid,
+                "file_path": rev_fp,
+                "image_url": rev_url,
+                "artifact": rev_artifact,
+                "crop": rev_crop,
+                "max_results": max(6, max_res_arg),
+            }
+            if rev_regions:
+                rev_call_kw["regions"] = rev_regions
+            if rev_providers:
+                rev_call_kw["providers"] = rev_providers
+            coros.append(executor._do_reverse_image_search(**rev_call_kw))
         raw_all = list(await asyncio.gather(*coros, return_exceptions=True))
         raw_img_datas = raw_all[: len(q_imgs)]
         if has_reverse:
             raw_rev = raw_all[-1]
             rev_data = {"error": str(raw_rev)} if isinstance(raw_rev, BaseException) else raw_rev
 
+        def _append_rev_block(blk: dict[str, Any], header_lbl: str) -> None:
+            if blk.get("error"):
+                lines.append(f"### {header_lbl}\n⚠️ {blk['error']}")
+                return
+            im_m = blk.get("image_meta") or {}
+            crop_s = f", crop={im_m['crop_px']} из {im_m.get('orig_size')}" if im_m.get("crop_px") else (
+                f", размер={im_m['orig_size']}" if im_m.get("orig_size") else ""
+            )
+            st_b = ", ".join(f"{k}={v}" for k, v in (blk.get("backend_status") or {}).items())
+            lines.append(f"### {header_lbl} ({blk.get('source_label') or blk.get('id') or 'image'}{crop_s})")
+            lines.append(f"Статус движков: {st_b}")
+            if blk.get("ocr_text"):
+                lines.append(f"OCR-текст на фрагменте: {blk['ocr_text']}")
+            if blk.get("visual_tags"):
+                lines.append("Визуальные теги: " + ", ".join(blk["visual_tags"][:10]))
+            if blk.get("anime_matches"):
+                lines.append("\n=== СОВПАДЕНИЯ КАДРА АНИМЕ (Trace.moe >= 85%) ===")
+                for am in blk["anime_matches"]:
+                    ep_s = f" ep.{am['episode']}" if am.get("episode") is not None else ""
+                    lines.append(f"• {am['title']}{ep_s} @ {am['timestamp']} (sim={am['similarity']}%)")
+            if blk.get("pages"):
+                lines.append("\n=== СТРАНИЦЫ С ЭТИМ ИЗОБРАЖЕНИЕМ ===")
+                for idx_p, pg in enumerate(blk["pages"][:8], 1):
+                    sn_p = f" — {pg['snippet'][:160]}" if pg.get("snippet") else ""
+                    img_b = f"\n   Изображение: {pg['image_url']}" if pg.get("image_url") else ""
+                    lines.append(f"{idx_p}. [{pg.get('backend', 'rev')}] {pg.get('title') or 'Страница'}: {pg['url']}{sn_p}{img_b}")
+            if blk.get("images"):
+                lines.append("\n=== ВИЗУАЛЬНО СОВПАДАЮЩИЕ / ПОХОЖИЕ КАРТИНКИ ===")
+                for idx_i, im in enumerate(blk["images"][:10], 1):
+                    dims = f" ({im['width']}x{im['height']})" if im.get("width") and im.get("height") else ""
+                    src_p = f"\n   Страница: {im['source_url']}" if im.get("source_url") and im.get("source_url") != im.get("url") else ""
+                    lines.append(
+                        f"{idx_i}. {_url_status_tag(im['url'], dims)} URL: {im['url']}{src_p}\n"
+                        f"   Название: {im.get('title') or '—'} | {im.get('description') or '—'}"
+                    )
+            if not blk.get("images") and not blk.get("pages") and not blk.get("anime_matches"):
+                lines.append("Прямых визуальных совпадений не получено (см. статус движков, OCR и теги выше).")
+
         if isinstance(rev_data, dict):
             if rev_data.get("error"):
                 if not q_imgs:
                     set_call_ok(False)
                 lines.append(f"### Обратный поиск по картинке\n⚠️ {rev_data['error']}")
+            elif rev_data.get("multi_region"):
+                lines.append(f"### ОБРАТНЫЙ ВИЗУАЛЬНЫЙ ПОИСК (пакет {len(rev_data.get('regions') or [])} областей: {rev_data.get('source_label', 'image')})")
+                for reg_blk in (rev_data.get("regions") or []):
+                    _append_rev_block(reg_blk, f"Область {reg_blk.get('id', '?')}")
+                try:
+                    from ..search_notebook import record_search_finding
+                    reg_summ = ", ".join(
+                        f"{r.get('id')}:{len(r.get('images') or [])}img/{len(r.get('pages') or [])}pg"
+                        for r in (rev_data.get("regions") or [])
+                    )
+                    await record_search_finding(
+                        c.db,
+                        chat_id=c.chat_id,
+                        thread_id=int(c.thread_id or 0),
+                        tool_name="reverse_image_search",
+                        query_summary=f"{rev_data.get('source_label')} [{reg_summ}]"[:180],
+                        compact_digest=f"rev multi({rev_data.get('source_label')}): {reg_summ}"[:360],
+                        full_payload="\n".join(lines)[:12000],
+                    )
+                except Exception:
+                    pass
             else:
+                _append_rev_block(rev_data, "ОБРАТНЫЙ ВИЗУАЛЬНЫЙ ПОИСК")
                 im_m = rev_data.get("image_meta") or {}
                 crop_s = f", crop={im_m['crop_px']} из {im_m.get('orig_size')}" if im_m.get("crop_px") else (
                     f", размер={im_m['orig_size']}" if im_m.get("orig_size") else ""
                 )
                 st_b = ", ".join(f"{k}={v}" for k, v in (rev_data.get("backend_status") or {}).items())
-                lines.append(f"### ОБРАТНЫЙ ВИЗУАЛЬНЫЙ ПОИСК ({rev_data.get('source_label', 'image')}{crop_s})")
-                lines.append(f"Статус движков: {st_b}")
-                if rev_data.get("ocr_text"):
-                    lines.append(f"OCR-текст на фрагменте: {rev_data['ocr_text']}")
-                if rev_data.get("visual_tags"):
-                    lines.append("Визуальные теги: " + ", ".join(rev_data["visual_tags"][:10]))
-                if rev_data.get("anime_matches"):
-                    lines.append("\n=== СОВПАДЕНИЯ КАДРА АНИМЕ (Trace.moe >= 85%) ===")
-                    for am in rev_data["anime_matches"]:
-                        ep_s = f" ep.{am['episode']}" if am.get("episode") is not None else ""
-                        lines.append(f"• {am['title']}{ep_s} @ {am['timestamp']} (sim={am['similarity']}%)")
-                if rev_data.get("pages"):
-                    lines.append("\n=== СТРАНИЦЫ С ЭТИМ ИЗОБРАЖЕНИЕМ ===")
-                    for idx_p, pg in enumerate(rev_data["pages"][:8], 1):
-                        sn_p = f" — {pg['snippet'][:160]}" if pg.get("snippet") else ""
-                        img_b = f"\n   Изображение: {pg['image_url']}" if pg.get("image_url") else ""
-                        lines.append(f"{idx_p}. [{pg.get('backend', 'rev')}] {pg.get('title') or 'Страница'}: {pg['url']}{sn_p}{img_b}")
-                if rev_data.get("images"):
-                    lines.append("\n=== ВИЗУАЛЬНО СОВПАДАЮЩИЕ / ПОХОЖИЕ КАРТИНКИ ===")
-                    for idx_i, im in enumerate(rev_data["images"][:10], 1):
-                        dims = f" ({im['width']}x{im['height']})" if im.get("width") and im.get("height") else ""
-                        src_p = f"\n   Страница: {im['source_url']}" if im.get("source_url") and im.get("source_url") != im.get("url") else ""
-                        lines.append(
-                            f"{idx_i}. {_url_status_tag(im['url'], dims)} URL: {im['url']}{src_p}\n"
-                            f"   Название: {im.get('title') or '—'} | {im.get('description') or '—'}"
-                        )
-                if not rev_data.get("images") and not rev_data.get("pages") and not rev_data.get("anime_matches"):
-                    lines.append("Прямых визуальных совпадений не получено (см. статус движков, OCR и теги выше).")
                 try:
                     from ..search_notebook import record_search_finding
                     dig_rev = (
@@ -345,9 +408,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             if not wiki_pages and not soc_imgs and not imgs and not pages_hits:
                 post_links = data.get("post_links") or []
                 if post_links:
-                    lines.append("Найдены посты соцсети (можешь открыть через fetch_url): " + ", ".join(post_links[:4]))
+                    lines.append("Найдены посты соцсети: " + ", ".join(post_links[:4]))
                 else:
-                    lines.append("Безопасных картинок не найдено. Попробуй переформулировать (EN/оригинал) или другой source ('web'|'x'|'instagram') / pinterest.")
+                    st_img = data.get("provider_status") or "empty"
+                    err_img = f" ({data['provider_error']})" if data.get("provider_error") else ""
+                    lines.append(f"Картинок по запросу не найдено [status={st_img}{err_img}].")
                 continue
             if soc_imgs:
                 lines.append(f"=== ИЗОБРАЖЕНИЯ ИЗ СОЦСЕТИ ({str(data.get('source') or src_arg).upper()}) ===")
@@ -358,15 +423,15 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         f"   Подпись: {im.get('description') or '—'}"
                     )
             if wiki_pages:
-                lines.append("=== ★ КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI (высший приоритет — оригиналы канона!) ===")
+                lines.append("=== КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI ===")
                 for wp in wiki_pages:
                     lines.append(f"• Страница: {wp.get('title') or 'Wiki'} ({wp.get('page_url') or ''})")
                     if wp.get("appearance_hint"):
-                        lines.append(f"  Контекст/внешность: {wp['appearance_hint']}")
+                        lines.append(f"  Описание со страницы: {wp['appearance_hint']}")
                     mi = wp.get("main_image")
                     if isinstance(mi, dict) and mi.get("url"):
                         dims = f" ({mi['width']}x{mi['height']})" if mi.get("width") else ""
-                        lines.append(f"  ★ КАНОНИЧНЫЙ ПОРТРЕТ{dims}: {mi['url']}")
+                        lines.append(f"  • Инфобокс{dims}: {mi['url']}")
                     for gi in (wp.get("gallery_images") or [])[:5]:
                         dims = f" ({gi['width']}x{gi['height']})" if gi.get("width") else ""
                         lines.append(f"  - {gi['name']}{dims}: {gi['url']}")
@@ -379,9 +444,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                     lines.append(
                         f"{i}. {_url_status_tag(im['url'], dims)} URL: {im['url']}{src_p}\n   Название: {im.get('title') or '—'}\n   Описание: {im.get('description') or '—'}"
                     )
+                if data.get("next_cursor") is not None:
+                    lines.append(f"[cursor={data.get('cursor', 0)}, next_cursor={data['next_cursor']}, total_candidates={data.get('total_candidates', len(imgs))}]")
             if pages_hits:
-                lines.append("\n=== НАЙДЕННЫЕ СТРАНИЦЫ (открой через fetch_url или browser, чтобы забрать оригинал со страницы) ===")
-                for j_pg, pg in enumerate(pages_hits[:5], 1):
+                lines.append("\n=== НАЙДЕННЫЕ СТРАНИЦЫ ===")
+                for j_pg, pg in enumerate(pages_hits[:6], 1):
                     sn_p = f" — {pg['snippet'][:160]}" if pg.get("snippet") else ""
                     lines.append(f"{j_pg}. {pg.get('title') or 'Страница'}: {pg['url']}{sn_p}")
         return wrap_untrusted("найденные картинки из интернета и соцсетей", "\n".join(lines))
@@ -630,10 +697,39 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         u_fu = str(args.get("url") or "").strip()
         if u_fu and u_fu not in urls_fu:
             urls_fu.insert(0, u_fu)
+        off_fu = max(0, int(args.get("offset") or 0))
         if len(urls_fu) >= 2:
-            outs_fu = list(await asyncio.gather(*(executor._do_fetch_url(ux) for ux in urls_fu[:5])))
-            combined_fu = "\n\n".join(f"═══ {ux} ═══\n{ot[:4500]}" for ux, ot in zip(urls_fu[:5], outs_fu))
-            return wrap_untrusted("веб-страницы (batch)", combined_fu)
-        return wrap_untrusted("веб-страница", await executor._do_fetch_url(urls_fu[0] if urls_fu else ""))
+            batch_urls = urls_fu[:5]
+            raw_outs = list(
+                await asyncio.gather(
+                    *(executor._do_fetch_url(ux, offset=off_fu, max_chars=4500) for ux in batch_urls),
+                    return_exceptions=True,
+                )
+            )
+            blocks_fu: list[str] = []
+            ok_count = 0
+            for ux, ot in zip(batch_urls, raw_outs):
+                if isinstance(ot, BaseException):
+                    blocks_fu.append(f"═══ {ux} ═══\n⚠️ Ошибка загрузки: {str(ot)[:260]}")
+                    continue
+                ok_count += 1
+                s_ot = str(ot or "")
+                # Preserve extracted image section separately so long text never clips image URLs
+                split_marker = next(
+                    (m for m in ("\n\n=== ИЗОБРАЖЕНИЯ НА СТРАНИЦЕ", "\n\nКАНОНИЧНЫЕ ИЗОБРАЖЕНИЯ СО СТРАНИЦЫ") if m in s_ot),
+                    "",
+                )
+                if split_marker:
+                    txt_part, img_part = s_ot.split(split_marker, 1)
+                    img_sec = (split_marker + img_part)[:1600]
+                    txt_sec = txt_part[: max(1200, 4500 - len(img_sec))]
+                    blocks_fu.append(f"═══ {ux} ═══\n{txt_sec}{img_sec}")
+                else:
+                    blocks_fu.append(f"═══ {ux} ═══\n{s_ot[:4500]}")
+            if ok_count == 0:
+                set_call_ok(False)
+            return wrap_untrusted("веб-страницы (batch)", "\n\n".join(blocks_fu))
+        single_kw = {"offset": off_fu} if off_fu > 0 else {}
+        return wrap_untrusted("веб-страница", await executor._do_fetch_url(urls_fu[0] if urls_fu else "", **single_kw))
 
     return None
