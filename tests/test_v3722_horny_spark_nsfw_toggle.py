@@ -198,7 +198,7 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
     )
     assert off["ok"] is False and not seen_models
 
-    # Enabled in 18+ chat: ignores strict gemini preference, picks kimi-k3.1-pro first, strips quotes/! and em-dash
+    # Enabled in 18+ chat: ignores strict gemini preference, picks fast qwen3.8-max-0902 first, strips quotes/! and em-dash
     on = await style_coach.deliver_nsfw_spark_voice(
         llm,
         chat_id=-100,
@@ -210,14 +210,16 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
         allow_nsfw=True,
     )
     assert on["ok"] is True
-    assert seen_models == ["custom/kimi-k3.1-pro"]
+    assert seen_models == ["custom/qwen3.8-max-0902"]
     assert on["text"].startswith("Прижать || ")
     assert "!" not in on["text"] and "—" not in on["text"] and not on["text"].startswith("«")
 
-    # Regression guard: Appraisal (`automatic`) must run for ALL `slavik_*` personas (including `slavik_horny`), not only `id == "slavik"`!
+    # Regression guard: Appraisal (`automatic`) must run for ALL `slavik_*` personas (including `slavik_horny`), not only `id == "slavik"`,
+    # and `consult_only` must NOT wake pre-turn StyleCoach on ordinary non-spark turns just because `horny_spark` is pinned!
     tg_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
     assert 'automatic = mode != "off" and _is_slavik_persona' in tg_src
     assert 'automatic = mode != "off" and persona.get("id") == "slavik"' not in tg_src
+    assert "_nsfw_spark_wake" not in tg_src
 
 
 @pytest.mark.asyncio

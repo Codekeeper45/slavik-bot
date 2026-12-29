@@ -1269,9 +1269,9 @@ _SPARK_VOICE_ASTERISK_RE = re.compile(r"\*[^*\n]{2,60}\*")
 
 
 NSFW_SPARK_VOICE_CHAIN: tuple[str, ...] = (
-    "custom/kimi-k3.1-pro",
     "custom/qwen3.8-max-0902",
     "custom/deepseek-v4.1-flash-1214",
+    "custom/kimi-k3.1-pro",
 )
 
 
@@ -1293,14 +1293,14 @@ async def deliver_nsfw_spark_voice(
     owner_id: int = 0,
     reply_to_msg_id: int = 0,
     extra_reply_targets: Optional[dict[int, dict[str, Any]]] = None,
-    timeout: float = 21.0,
+    timeout: float = 11.0,
 ) -> dict[str, Any]:
     """Direct permissive 18+ voice delivery pass over `NSFW_SPARK_VOICE_CHAIN` (strictly allow_nsfw=True).
 
     Used on 0-tool live 18+ flirt/horny_spark turns when the primary agentic model (e.g., `gpt-6.1-terra`)
     tends to sanitize spicy banter and Russian profanity down to PG-13. Preserves Terra's full tool mastery
-    on task turns while letting permissive non-strict IHKDEV models (`kimi-k3.1-pro` -> `qwen3.8-max-0902`
-    -> `deepseek-v4.1-flash-1214`) speak Slavik's bold, sharp, playful 18+ banter directly. Fail-open: returns
+    on task turns while letting permissive non-strict IHKDEV models (`qwen3.8-max-0902` -> `deepseek-v4.1-flash-1214`
+    -> `kimi-k3.1-pro`) speak Slavik's bold, sharp, playful 18+ banter directly. Fail-open: returns
     `ok=False` on any error so Terra's draft sends cleanly.
     """
     t0 = time.monotonic()
@@ -1414,7 +1414,7 @@ async def deliver_nsfw_spark_voice(
         low_c = cand.lower()
         is_kimi = "kimi-" in low_c
         has_next = idx < min(len(plan), 3) - 1
-        cand_cap = 16.0 if is_kimi else (6.5 if "qwen3.8-max" in low_c else 5.5)
+        cand_cap = 9.0 if is_kimi else (6.0 if "qwen3.8-max" in low_c else 5.0)
         cand_to = min(rem, cand_cap) if (has_next and rem > 3.5) else max(1.8, rem)
         try:
             res = await asyncio.wait_for(
@@ -1427,7 +1427,7 @@ async def deliver_nsfw_spark_voice(
                     tools=None,
                     temperature=0.98,
                     reasoning_effort="none",
-                    max_tokens=1100 if is_kimi else 240,
+                    max_tokens=950 if is_kimi else 240,
                     session_key=f"spark_voice_{chat_id}",
                     allow_fallback=False,
                     allow_empty=True,
