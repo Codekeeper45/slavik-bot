@@ -6283,7 +6283,7 @@ class SlavikUserbot:
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
             if _helium_advisor_task is not None:
                 try:
-                    _h_rem = min(4.5, max(0.6, 5.5 - (time.monotonic() - _helium_advisor_started_t0)))
+                    _h_rem = min(6.5, max(1.0, 7.5 - (time.monotonic() - _helium_advisor_started_t0)))
                     _h_res = await asyncio.wait_for(asyncio.shield(_helium_advisor_task), timeout=_h_rem)
                     if isinstance(_h_res, dict) and _h_res.get("ok") and str(_h_res.get("idea") or "").strip():
                         _helium_advisor_joined = True

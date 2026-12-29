@@ -601,3 +601,29 @@ async def test_geometry901_fixes_unicode_nick_burst_and_series_anchor(tmp_path: 
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_ihkdev_aup_guard_blocks_minor_plus_shipping_before_gemini():
+    """Critical Zero-Leak IHKDEV guard: minor/age-under-18 + shipping context MUST reroute locally (0ms)
+    before touching strict IHKDEV families (`custom/gemini-*`), preventing 400 content_policy_violation."""
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    llm = LLMClient(Settings())
+    try:
+        msgs = [
+            {"role": "system", "content": "Ты советник Славика."},
+            {"role": "user", "content": "Славик, пшике где-то 11, побойся бога! Собери шипы с участниками чата."},
+        ]
+        reason = await llm._ihkdev_aup_risk_reason(msgs)
+        assert reason == "hard_minor_risk"
+
+        clean_msgs = [
+            {"role": "system", "content": "Ты советник Славика."},
+            {"role": "user", "content": "Угадай игру по скриншоту с пиксельным мечом и костром."},
+        ]
+        assert await llm._ihkdev_aup_risk_reason(clean_msgs) == ""
+    finally:
+        await llm.close()
+
+
+

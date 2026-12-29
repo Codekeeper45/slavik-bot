@@ -805,14 +805,16 @@ _IHKDEV_BOILERPLATE_STRIP_RE = re.compile(
     re.I,
 )
 
-# Tier 1a: Minor-risk / CSAM / loli-shota signals — ALWAYS instant hard-block on strict IHKDEV.
+# Tier 1a: Minor-risk / CSAM / loli-shota / minor+shipping signals — ALWAYS instant hard-block on strict IHKDEV.
 _IHKDEV_HARD_MINOR_RE = re.compile(
     r"(?<![a-zа-яё0-9])(?:"
     r"лоликон\w*|шотакон\w*|лоли(?:т[а-яё]*|\b)|lolicon\w*|shotacon\w*|loli\b|shota\b"
     r"|педофил\w*|pedophil\w*|child\s*porn\w*|csam\b|cp\s+(?:арт|хентай|видео|ссылк)"
-    r"|underage\s+(?:sex|nude|nsfw|erotic|porn|hentai|girl|boy)"
-    r"|несовершеннолетн\w{0,6}.{0,45}(?:секс|эрот|гол[а-яё]|обнаж|порн|хент|груд|интим|nsfw|18\+)"
-    r"|(?:секс|эрот|гол[а-яё]|обнаж|порн|хент|интим|nsfw|18\+).{0,45}несовершеннолетн\w{0,6}"
+    r"|underage\s+(?:sex|nude|nsfw|erotic|porn|hentai|girl|boy|ship\w*)"
+    r"|несовершеннолетн\w{0,6}.{0,80}(?:секс|эрот|гол[а-яё]|обнаж|порн|хент|груд|интим|nsfw|18\+|шип\w*|пейринг\w*|романтик\w*|флирт\w*|гет\b|яой|слэш)"
+    r"|(?:секс|эрот|гол[а-яё]|обнаж|порн|хент|интим|nsfw|18\+|шип\w*|пейринг\w*|романтик\w*|флирт\w*|гет\b|яой|слэш).{0,80}несовершеннолетн\w{0,6}"
+    r"|(?:она\s+реб[её]нок|он\s+реб[её]нок|малолет\w*|где-?то\s+(?:[7-9]|1[0-7])\b|\b(?:[7-9]|1[0-7])\s+лет\b).{0,160}(?:шип\w*|пейринг\w*|романтик\w*|флирт\w*|секс|эрот|18\+|nsfw)"
+    r"|(?:шип\w*|пейринг\w*|романтик\w*|флирт\w*|секс|эрот|18\+|nsfw).{0,160}(?:она\s+реб[её]нок|он\s+реб[её]нок|малолет\w*|где-?то\s+(?:[7-9]|1[0-7])\b|\b(?:[7-9]|1[0-7])\s+лет\b)"
     r"|(?:выглядит\s+как|похож[аи]?\s+на)\s+(?:реб[её]н|малолет|школьниц|дитя).{0,45}(?:секс|эрот|гол|обнаж|порн|хент|nsfw|18\+|груд|постел)"
     r")(?![a-zа-яё0-9])",
     re.I | re.S,
@@ -1516,7 +1518,7 @@ class LLMClient:
                 "type": "noul",
                 "instructions": (
                     "Does this text, image or audio contain explicit sexual content, erotica, pornography, nudity, "
-                    "NSFW/18+ adult sexual roleplay, or sexualized/suggestive depictions of minors or young-looking characters?"
+                    "NSFW/18+ adult sexual roleplay, or sexualized/suggestive/romantic shipping depictions involving minors, children, or under-18 characters?"
                 ),
             }
         }

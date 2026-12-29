@@ -1055,6 +1055,10 @@ async def handle_memory_tool(
             secs_arg = args.get("sections") if isinstance(args.get("sections"), dict) else None
             if not fields_arg and not secs_arg:
                 return json.dumps({"ok": False, "error": "нужен непустой fields={...} или sections={...}"}, ensure_ascii=False)
+            if uid_r > 0 and uid_r == int(c.sender_id) and (not dn_r or dn_r.isdigit()):
+                dn_r = str(c.sender_name or dn_r)[:64]
+            if uid_r > 0 and uid_r == int(c.sender_id) and not un_r:
+                un_r = str(getattr(c, "sender_username", "") or "")[:64]
             _raw_stance = str(args.get("stance") or "").strip().lower()
             if not _raw_stance:
                 _raw_stance = "self_confirmed" if (uid_r > 0 and uid_r == int(c.sender_id)) else "peer_report"
