@@ -2682,6 +2682,7 @@ class MemoryEngine:
             if uid_p > 0 and (
                 row["family"] == "portrait"
                 or (row["family"] == "atomic" and row["kind"] in ("fact", "preference"))
+                or (row["family"] == "experience" and row["kind"] in ("correction", "mistake", "lesson"))
             ):
                 by_subject.setdefault(uid_p, []).append(iid)
             if int(row["scope_chat_id"]) == cid and row["kind"] == "open_loop" and row["status"] == "active":
@@ -3101,6 +3102,59 @@ class MemoryEngine:
                 salience=item["salience"],
             )
         admitted_facts = admitted_facts[:10]
+
+        # Lift up to 2 high-signal active work lessons/corrections bound to the current speaker (`sender_id`),
+        # so ultra-short follow-up commands ("Славик, давай", "переделай") never miss that requester's learned corrections.
+        if int(sender_id or 0) > 0:
+            _adm_ids = {int(f["id"]) for f in admitted_facts}
+            _author_lessons: list[dict[str, Any]] = []
+            for iid_al in by_subject_idx.get(int(sender_id), ()):
+                if iid_al in _adm_ids:
+                    continue
+                row_al = eligible_map.get(iid_al)
+                if not row_al or row_al["family"] != "experience":
+                    continue
+                if str(row_al.get("kind") or "").lower() not in ("correction", "mistake", "lesson"):
+                    continue
+                if int(row_al.get("salience") or 0) < 6:
+                    continue
+                if (not query_is_code_related) and _CODE_EXP_STMT_RE.search(str(row_al.get("statement") or "")):
+                    continue
+                src_cid_al = int(row_al["scope_chat_id"])
+                is_fed_al = src_cid_al != cid
+                _author_lessons.append({
+                    "id": iid_al,
+                    "version_num": int(row_al.get("version_num") or 1),
+                    "series_id": row_al["series_id"],
+                    "family": row_al["family"],
+                    "kind": row_al["kind"],
+                    "subject_user_id": int(sender_id),
+                    "statement": row_al["statement"],
+                    "provenance": row_al["provenance"],
+                    "authority_tier": int(row_al["authority_tier"]),
+                    "pinned": bool(row_al["pinned"]),
+                    "verified_use_count": int(row_al["verified_use_count"]),
+                    "salience": int(row_al["salience"]),
+                    "authored_at": float(row_al["authored_at"]),
+                    "source_chat_id": src_cid_al,
+                    "source_chat_title": peer_titles.get(src_cid_al, "") if is_fed_al else "",
+                    "is_federated": is_fed_al,
+                    "exact_hit": False,
+                    "focus_overlap": 1,
+                    "is_strong_hit": True,
+                    "tier": "L2",
+                })
+            if _author_lessons:
+                _author_lessons.sort(
+                    key=lambda x: (
+                        0 if not x["is_federated"] else 1,
+                        -int(x["pinned"]),
+                        -int(x["verified_use_count"]),
+                        -int(x["salience"]),
+                        -float(x["authored_at"]),
+                    )
+                )
+                admitted_facts = (admitted_facts[:8] + _author_lessons[:2])[:10]
 
         # --- Channel 2: Rich Relational Portraits + Speaker Facts (local wins; federated only as fallback; batch-loaded!) ---
         portraits_by_uid: dict[int, dict[str, Any]] = {}

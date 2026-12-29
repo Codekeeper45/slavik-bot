@@ -5569,7 +5569,21 @@ class SlavikUserbot:
             coach_trigger += "\n" + before_coach
             recall_query += "\n" + before_coach
 
-        _sem_focus_q = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip()]))[:200]
+        _reply_media_cue = ""
+        if reply_to_id:
+            for _rm_s1 in (recent or ()):
+                if int(_rm_s1.get("msg_id") or 0) == int(reply_to_id):
+                    _rm_mt = str(_rm_s1.get("media_type") or "").strip()
+                    _rm_md = str(_rm_s1.get("media_desc") or "").strip()[:140]
+                    _rm_tx = str(_rm_s1.get("text") or "").strip()[:120]
+                    if _rm_md:
+                        _reply_media_cue = f"[{_rm_mt or 'медиа'}: {_rm_md}]"
+                    elif _rm_tx:
+                        _reply_media_cue = _rm_tx
+                    break
+        if _reply_media_cue and _reply_media_cue not in recall_query:
+            recall_query = (recall_query + "\n" + _reply_media_cue).strip()
+        _sem_focus_q = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip(), _reply_media_cue]))[:280]
 
         async def _run_s1_recall():
             return await self.memory_engine.recall_system1(

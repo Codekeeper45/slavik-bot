@@ -4026,7 +4026,7 @@ class ArtPipeline:
                     job.qa_status = "failed"
                     job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
                 if not ok and hint and hint != "qa_skipped":
-                    from .art_review import ask_slavik_about_art
+                    from .art_review import ArtCall, ask_slavik_about_art
 
                     ref_thumbs: list[tuple[str, dict[str, Any]]] = []
                     for idx_rt, (rb_t, rm_t) in enumerate(ref_images[:6]):
@@ -4044,13 +4044,22 @@ class ArtPipeline:
 
                         if not decision.available:
                             job.qa_verdict += f" Решение недоступно: {decision.error}"
-                            if job.qa_status in ("failed", "skipped"):
-                                clean_prob = str(remark or "").partition("|| FIX:")[0].strip()[:140]
-                                raise RuntimeError(
-                                    f"проверка нашла дефект ({clean_prob}), но принять решение о правке сейчас не удалось"
-                                    if clean_prob
-                                    else "не удалось проверить итоговую картинку"
+                            # Better to deliver an already-generated picture than discard it when the reviewer fails!
+                            if (not redone) and ("NOOP_EDIT" in str(remark or "")):
+                                _noop_fix = str(remark or "").partition("|| FIX:")[2].strip()
+                                return ArtCall(
+                                    available=True,
+                                    redo=True,
+                                    repair_mode="redraw",
+                                    fix=_noop_fix or "Apply the requested visual change clearly and noticeably while keeping the rest intact.",
                                 )
+                            log.warning(
+                                "Art review unavailable (%s) for ready image in job %s — delivering generated image instead of failing.",
+                                decision.error,
+                                job.job_id,
+                            )
+                            job.qa_verdict += " (ревьюер недоступен — отправлен готовый результат)"
+                            return ArtCall(available=True, redo=False, say="")
                         return decision
 
                     call = await _slavik_decides(hint, redone=False)

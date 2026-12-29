@@ -110,7 +110,12 @@ _SYS_REFLECT_EPISODE = (
     "«сначала фиксирую сближение и мягко уточняю», «будь вежливее», «сглаживай углы в споре» — острый, дерзкий и "
     "неудобный стиль Славика это его суть, а не ошибка! Сохраняй только уроки про точность фактов, дословное чтение "
     "сообщений, логику, инструменты, запрет пустого поддакивания или прямые поправки Embro.\n"
-    "- Формулируй lesson от 1-го лица Славика как конкретный рабочий вывод (до 200 симв), без канцелярита и воды.\n\n"
+    "- Формулируй lesson от 1-го лица Славика как конкретный рабочий вывод (до 200 симв), без канцелярита и воды.\n"
+    "- ЛИЧНЫЕ РАБОЧИЕ ПРЕДПОЧТЕНИЯ ЗАКАЗЧИКА (`preference_patch`, опционально): если сам собеседник прямо назвал или "
+    "поправил СВОЙ постоянный формат работы/сдачи (напр. «мне перевод делай прямо на картинке, а не списком в чате», "
+    "«код кидай архивом», «рисуй себя парнем», «проверяй имена и звуки»), заполни короткий словарь "
+    "`preference_patch` (ключи вроде `delivery_format`, `translation_format`, `work_style`, `check_rules`, `art_style`, "
+    "`slavik_look`, `interaction_style`; значения до 140 симв.). НЕ пиши туда разовые просьбы или шутки.\n\n"
     "Верни СТРОГО валидный JSON:\n"
     "{\n"
     '  "worth_saving": true/false,\n'
@@ -119,7 +124,8 @@ _SYS_REFLECT_EPISODE = (
     '  "scope": "global" (универсальный урок поведения) или "chat" (опыт этого чата),\n'
     '  "episode_type": "correction|clash|mistake|win|insight|social|lesson",\n'
     '  "situation": "что конкретно произошло (1 предложение)",\n'
-    '  "lesson": "конкретный вывод Славика от 1-го лица на будущее",\n'
+    '  "lesson": "конкретный вывод Славика от 1-го лица на будущее (можно пустую строку, если сохраняется только preference_patch)",\n'
+    '  "preference_patch": {"delivery_format": "опционально, если участник назвал свой постоянный формат работы"},\n'
     '  "cues": ["ключ1", "ключ2"],\n'
     '  "salience": 5..10,\n'
     '  "portrait_nudge": {"dynamic_note": "опционально короткая заметка о динамике", "respect_delta": -2..2, "trust_delta": -2..2, "friction_delta": -2..2}\n'
@@ -1933,9 +1939,56 @@ class MemoryManager:
 
         lesson = normalize_owner_name(str(obj.get("lesson") or "").strip())[:340]
         situation = normalize_owner_name(str(obj.get("situation") or "").strip())[:300]
-        if not lesson:
+        raw_pref_patch = obj.get("preference_patch")
+        clean_pref_patch: dict[str, str] = {}
+        if isinstance(raw_pref_patch, dict) and int(sender_id or 0) > 0:
+            for pk, pv in list(raw_pref_patch.items())[:4]:
+                k_clean = re.sub(r"[^a-zA-Z0-9_]+", "_", str(pk or "").strip().lower()).strip("_")[:32]
+                v_clean = normalize_owner_name(str(pv or "").strip())[:150]
+                if k_clean and v_clean:
+                    clean_pref_patch[k_clean] = v_clean
+
+        if not lesson and not clean_pref_patch:
             return None
-        if not is_owner and _is_wrong_actor_art_qa_lesson(lesson):
+        if lesson and not is_owner and _is_wrong_actor_art_qa_lesson(lesson):
+            if not clean_pref_patch:
+                emit_event(
+                    "memory_reflect",
+                    chat_id=chat_id,
+                    user_id=sender_id,
+                    msg_id=msg_id,
+                    turn_id=source_turn_id or None,
+                    ok=True,
+                    echo_info=False,
+                    data={"saved": False, "reason": "wrong_actor_lesson", "source_turn_id": source_turn_id},
+                )
+                return None
+            lesson = ""
+
+        # Apply durable personal/work preferences straight to the speaker's dossier (`section='preferences'`)
+        pref_saved_keys: list[str] = []
+        if clean_pref_patch and int(sender_id or 0) > 0:
+            try:
+                from .memory_engine.dossiers import upsert_dossier_fields
+                up_pref = await upsert_dossier_fields(
+                    self.memory_engine,
+                    chat_id=int(chat_id),
+                    entity_kind="person",
+                    user_id=int(sender_id),
+                    display_name=("Embro" if is_owner else sender_name),
+                    sections_patch={"preferences": clean_pref_patch},
+                    stance="self_confirmed",
+                    authority_tier=int(AuthorityTier.ADMIN_POLICY if is_owner else AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
+                    actor_uid=int(sender_id),
+                    is_admin=bool(is_owner),
+                    source_msg_id=int(msg_id or 0),
+                )
+                if up_pref.get("ok"):
+                    pref_saved_keys = list(clean_pref_patch.keys())
+            except Exception as _pe:
+                log.debug("memory_reflect preference_patch skipped: %s", _pe)
+
+        if not lesson:
             emit_event(
                 "memory_reflect",
                 chat_id=chat_id,
@@ -1943,10 +1996,16 @@ class MemoryManager:
                 msg_id=msg_id,
                 turn_id=source_turn_id or None,
                 ok=True,
-                echo_info=False,
-                data={"saved": False, "reason": "wrong_actor_lesson", "source_turn_id": source_turn_id},
+                echo_info=True,
+                data={
+                    "saved": bool(pref_saved_keys),
+                    "preference_patch_keys": pref_saved_keys,
+                    "source_turn_id": source_turn_id,
+                    "model": mdl,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                },
             )
-            return None
+            return {"preference_patch_keys": pref_saved_keys, "chat_id": int(chat_id)} if pref_saved_keys else None
 
         # Strict architectural privilege boundary: ONLY verified owner turns may write global (chat_id=0) / ADMIN_POLICY!
         ai_owner_corr = bool(is_owner and (obj.get("is_owner_correction") or str(obj.get("episode_type") or "").lower() == "correction"))

@@ -174,7 +174,7 @@ async def ask_slavik_about_art(
         got_response = False
         last_exc: Optional[Exception] = None
         from .persona import compose_persona_core
-        _art_sys = compose_persona_core(persona, allow_nsfw=bool(allow_nsfw), worker_mode=True)
+        _art_sys = compose_persona_core(persona, allow_nsfw=bool(chat.get("allow_nsfw", 0)), worker_mode=True)
         for idx, cand_model in enumerate(review_chain):
             try:
                 res = await asyncio.wait_for(

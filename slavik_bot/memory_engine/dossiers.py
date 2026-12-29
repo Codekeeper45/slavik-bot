@@ -1376,6 +1376,10 @@ def _fmt_preferences_brief(prefs: dict[str, Any]) -> str:
     if not isinstance(prefs, dict) or not prefs:
         return ""
     label_map = {
+        "work_style": "работа",
+        "delivery_format": "формат сдачи",
+        "translation_format": "перевод",
+        "check_rules": "проверка",
         "slavik_look": "образ Славика",
         "art_style": "стиль артов",
         "interaction_style": "подача",
@@ -1384,7 +1388,14 @@ def _fmt_preferences_brief(prefs: dict[str, Any]) -> str:
         "address_as": "обращение",
     }
     bits: list[str] = []
-    ordered_keys = [k for k in ("slavik_look", "art_style", "interaction_style", "reply_format", "voice", "address_as") if k in prefs]
+    ordered_keys = [
+        k
+        for k in (
+            "delivery_format", "translation_format", "work_style", "check_rules",
+            "slavik_look", "art_style", "interaction_style", "reply_format", "voice", "address_as",
+        )
+        if k in prefs
+    ]
     for k in prefs:
         if k not in ordered_keys:
             ordered_keys.append(k)
@@ -1394,12 +1405,12 @@ def _fmt_preferences_brief(prefs: dict[str, Any]) -> str:
             continue
         lbl = label_map.get(k, k)
         if isinstance(v, list):
-            vs = ", ".join(str(x)[:50] for x in v[:4] if str(x).strip())
+            vs = ", ".join(str(x)[:60] for x in v[:4] if str(x).strip())
         else:
-            vs = str(v)[:100]
+            vs = str(v)[:150]
         if vs:
             bits.append(f"{lbl}: {vs}")
-    return "; ".join(bits)[:240]
+    return "; ".join(bits)[:340]
 
 
 def format_dossier_compact_segments(
