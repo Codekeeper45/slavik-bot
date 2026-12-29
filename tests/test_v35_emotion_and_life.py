@@ -163,8 +163,11 @@ async def test_projected_lore_aliases_and_rollback(db):
 
 def test_core_style_and_cache():
     core = persona.SLAVIK_SELF_CORE_V35
-    for s in ("22 года", "съёмная комната", "подработки", "скептик", "сюжеты", "никогда не биография целиком"):
+    for s in ("22 года", "съёмная комната", "подработки", "скептик", "сюжеты", "никогда не биография целиком", "сторителлинг", "байки", "анекдоты"):
         assert s.lower() in core.lower()
+    assert "сторителлинг" in persona.SLAVIK_DEEP_PROMPT.lower()
+    assert "байку" in style_coach.CONSULT_ONLY_VOICE_ANCHOR.lower()
+    assert "анекдот" in style_coach.CONSULT_ONLY_VOICE_ANCHOR.lower()
     day = "спокойный ритм · кручу скрипт · Кадр комикса: ищу позу руки · чайник остыл"
     text = style_coach.build_style_coach_context(
         self_core=core, daily_hint_v35=day, affect_card="карточка"
