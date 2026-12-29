@@ -955,9 +955,9 @@ def build_dynamic_context_block(
                 f"({j.get('age_sec', 0)} с{', уходит в чат' if j.get('status') == 'delivering' else ''}{rp_s})"
             )
         parts.append(
-            "\n### СЕЙЧАС РИСУЕТСЯ В ЭТОМ ЧАТЕ (придёт само)\n"
+            "\n### СЕЙЧАС РИСУЕТСЯ В ЭТОМ ЧАТЕ (внутренний статус — не озвучивай служебными словами «заказ/очередь/придёт само»)\n"
             + "\n".join(aj_lines)
-            + "\nДополнить такой заказ: `generate_art(amend_job_id=…, prompt=\"что изменить\")`, лимит не тратится. "
+            + "\nДополнить такой запуск: `generate_art(amend_job_id=…, prompt=\"что изменить\")`, лимит не тратится. "
             "Вызов без amend_job_id рисует отдельную картинку."
         )
     elif recent_actions:
@@ -985,7 +985,7 @@ def build_dynamic_context_block(
         _missing_jids = [j for j in _started_jids if j not in _delivered_jids and j not in _failed_jids][:3]
         if _missing_jids:
             parts.append(
-                "\n### ФАКТ СРЕДЫ: ФОНОВЫЕ АРТ-ЗАДАЧИ В ЭТОМ ЧАТЕ\n"
+                "\n### ФАКТ СРЕДЫ: ФОНОВЫЕ АРТ-ЗАДАЧИ В ЭТОМ ЧАТЕ (внутренний факт — говори своими живыми словами, не цитируя этот текст)\n"
                 f"Активных арт-задач в фоне сейчас нет (0). Недавний запуск ({', '.join('#' + j for j in _missing_jids)}) "
                 "отсутствует среди активных задач и среди доставленных артов."
             )

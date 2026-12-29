@@ -370,8 +370,7 @@ def assemble_chat_messages(
                 _wait_note += f" (Присоединённые реплики от: {_ja}.)"
         volatile_parts.append(
             f"Последнее сообщение #{msg_id} написал {safe_sender}{trig_tail}.{_wait_note}{speaker_sep_note} "
-            "Обращайся естественно тому, кому уместно по ситуации (автору, другому участнику или всему чату). "
-            "На прикладную задачу отвечай чётко без лишних лекций."
+            "Обращайся естественно тому, кому уместно по ситуации (автору, другому участнику или всему чату)."
         )
     # The director's note goes last, right before generation (the 7-8 December order).
     if style_coach_block and style_coach_block.strip():

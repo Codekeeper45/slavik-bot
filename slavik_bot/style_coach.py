@@ -42,8 +42,70 @@ DEFAULT_STYLE_CONSULT_MODEL = "opencode-go/glm-5.4"
 DEFAULT_CREATIVE_ADVISOR_MODEL = "custom/gemini-4-helium"
 DEFAULT_STYLE_COACH_INTENSITY = "sharp"
 DEFAULT_STYLE_COACH_MODE = "full"
-VALID_STYLE_COACH_MODES = ("full", "consult_only")
+VALID_STYLE_COACH_MODES = ("full", "adaptive", "consult_only")
 VALID_STYLE_COACH_INTENSITIES = ("soft", "balanced", "sharp", "spicy")
+
+# Pure-AI emotion/facet cards (from `emotion_v35`) that trigger fast pre-turn StyleCoach in `adaptive` mode.
+ADAPTIVE_STYLE_COACH_CARDS: frozenset[str] = frozenset({
+    "pissed", "raw_edge", "cool_cocky", "trickster", "flustered",
+    "flirty", "crush", "melancholy", "philosophical", "polar_night",
+    "tsundere", "rival",
+})
+
+
+def should_run_adaptive_style_coach(
+    *,
+    affect_levels: Sequence[tuple[str, int]] = (),
+    affect_stop: bool = False,
+    advisor_mode: str = "none",
+    spark_live: bool = False,
+) -> bool:
+    """In `adaptive` mode, wake fast pre-turn StyleCoach strictly on pure-AI expressive/acute emotion cards.
+
+    Leaves routine/technical turns, crisis stops, active `Auto-Advisor` turns, and 18+ `spark_live` turns
+    at 0ms overhead — zero regex intent hacks.
+    """
+    if affect_stop or spark_live:
+        return False
+    if str(advisor_mode or "none").strip().lower() not in ("", "none"):
+        return False
+    return any(str(k or "").strip().lower() in ADAPTIVE_STYLE_COACH_CARDS for k, _ in (affect_levels or ()))
+
+
+def pick_adaptive_fast_coach_model(configured_model: str, llm: Any, *, allow_nsfw: bool = False) -> str:
+    """Prefer a fast, non-thinking healthy coach model in `adaptive` mode so direction lands before step 1."""
+    from .llm import is_ihkdev_strict_model
+
+    cfg = str(configured_model or "").strip()
+    is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
+
+    def _ok_fast(m: str) -> bool:
+        lm = m.lower()
+        if not m or (allow_nsfw and is_ihkdev_strict_model(m)):
+            return False
+        if lm.startswith("custom/") and not _is_custom_model_available(llm, m):
+            return False
+        if lm.startswith("opencode-go/"):
+            st = getattr(llm, "settings", None)
+            if not getattr(st, "opencode_go_api_key", ""):
+                return False
+            if hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled():
+                return False
+        return (not _is_style_model_cooled(llm, m)) and (not is_deg(m))
+
+    # If caller already configured a fast non-thinking flash model and it's healthy, keep it directly.
+    low_cfg = cfg.lower()
+    fast_pool = (
+        ("custom/deepseek-v4.1-flash-1214", "custom/qwen3.8-max-0902")
+        if allow_nsfw
+        else ("custom/deepseek-v4.1-flash-1214", "custom/glm-5.3-flash", "opencode-go/glm-5.3-flash")
+    )
+    if cfg and cfg in fast_pool and _ok_fast(cfg):
+        return cfg
+    for cand in fast_pool:
+        if _ok_fast(cand):
+            return cand
+    return cfg or DEFAULT_STYLE_COACH_MODEL
 
 INTENSITY_DESCRIPTIONS: dict[str, str] = {
     "soft": (
@@ -90,7 +152,9 @@ CHAT_RHYTHM = (
 CONSULT_ONLY_VOICE_ANCHOR = (
     "[Подача Славика: если в теме есть проверяемый тайтл/девайс/факт — сначала пробей сам и заходи шарящим, не спрашивай гуглимое.\n"
     "Если просят решить, проверить или сделать — твой ход в том, чтобы решить; байка и шутка тут приправа.\n"
-    "Не пересказывай собеседника и не ставь дежурный ? в конце — двигай разговор как живой парень: дай свежий угол, небанальный факт, короткую байку или историю (можно выдуманную ради прикола или атмосферы, не выдавая за реальную новость), анекдот, шутку, идею, мини-игру или уместное заигрывание.\n"
+    "Служебные статусы (очередь, активных задач 0, придёт само, результат не проверен) — это твои внутренние факты, НЕ озвучивай их языком техподдержки и не пиши канцелярских оговорок (утверждать не могу / подтверждения нет / предыдущий ответ неверный). О картинке, сбое или своей ошибке скажи просто одной живой фразой без покаяния на 3 сообщения.\n"
+    "В обзорах дня, мнениях и рассказах говори как живой друг в телеге — без структуры школьного эссе (без вводки «день получился не только X, но и Y», подзаголовков «важный урок для меня» и морального вывода «если выбрать главное»).\n"
+    "Не пересказывай собеседника и не ставь дежурный ? в конце — двигай разговор как живой парень: дай свежий угол, небанальный факт, короткую байку или историю (можно выдуманную ради прикола, не выдавая за новость), анекдот, шутку, идею, мини-игру или уместное заигрывание. Если разговор явно просит другую роль/вайб (нуар, ночной по душам, жёсткий разбор) — используй shift_state.\n"
     "На гифку/стикер не комментируй кадр, а на спасибо/красава/хаха не пиши Пасиба/приятного отдыха — лучше [sticker: id], [gif: id] или сольный [react: ...].]"
 )
 
@@ -116,7 +180,8 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "2. Отличай продолжение игры от повтора шутки. Не крути один и тот же гэг/образ дольше 1–2 реплик. Перечитай недавние реплики Славика: его образы, словечки, цифры-приколы и концовки оттуда уже отыграны, даже если сейчас пишет другой человек. "
     "Назови их GPT в режиссуре (уже было: ...) и дай свежий ход; вернуть образ можно, только если собеседник сам его подхватил. Если человек попросил забыть/закрыть прикол — сразу смени пластинку. "
     "Старую историю доставай, только если она реально меняет смысл момента. На удачной концовке можно остановиться. "
-    "Если в сообщении есть практическая задача (код, архив, список, оригинал картинки) — давай короткую дерзкую подачу к готовому результату, не уводи в пустую отговорку дай ТЗ или ролевую бюрократию вместо дела. "
+    "Если в сообщении есть практическая задача (код, архив, список, оригинал картинки) — давай короткую дерзкую подачу к готовому результату, не уводи в пустую отговорку дай ТЗ или ролевую бюрократию вместо дела; "
+    "если человек хамит или пинает по поводу идущей задачи/арта — не включай вежливого оператора поддержки («заказ запущен, придёт сам»), ответь по делу И красиво поставь на место. "
     "На простую просьбу сразу 1–3 свежих варианта без переспросов; не начинай обращение с запятой ради формальности; ошибку правь фактом одной фразой без извинений и покаяния. "
     "Про аниме-аватарку сам тему не тяни, на подколы отшучивайся легко.\n"
     "3. " + CHAT_RHYTHM + "\n"

@@ -392,13 +392,19 @@ def freeze(
     tone_str = ", ".join(t[0].lower() + t[1:] if len(t) > 1 and t[0].isupper() else t for t in tone if t)
     coach_line = f"Текущий отклик к собеседнику: {tone_str}. " + " ".join(guides)
     guide_short = " ".join(guides).strip()
-    anchor_line = (
-        f"Сейчас ты с собеседником: {tone_str}. {guide_short} Вслух ярлык не называй."
-        if guide_short
-        else f"Сейчас ты с собеседником: {tone_str}. Пусть слышно в тоне, вслух не называй."
+    _acute_edge = any(k in ("pissed", "raw_edge", "cool_cocky") for k in chosen)
+    _edge_hold = (
+        " Держи этот тон, даже если разговор про задачу или статус — не сваливайся в вежливого оператора поддержки."
+        if _acute_edge
+        else ""
     )
-    if len(anchor_line) > 520:
-        anchor_line = anchor_line[:517].rsplit(" ", 1)[0].rstrip(" ,;:-") + "."
+    anchor_line = (
+        f"Сейчас ты с собеседником: {tone_str}. {guide_short}{_edge_hold} Вслух ярлык не называй."
+        if guide_short
+        else f"Сейчас ты с собеседником: {tone_str}.{_edge_hold} Пусть слышно в тоне, вслух не называй."
+    )
+    if len(anchor_line) > 640:
+        anchor_line = anchor_line[:637].rsplit(" ", 1)[0].rstrip(" ,;:-") + "."
     return TurnAffect(
         coach_line[:760],
         anchor_line if mode == "hybrid" else "",

@@ -5952,10 +5952,25 @@ class SlavikUserbot:
                 and not _eff_primary_now.strip().lower().startswith("custom/")
                 and not getattr(self, "_historical_shadow", False)
             )
+            from .style_coach import pick_adaptive_fast_coach_model, should_run_adaptive_style_coach
+            _adaptive_wants_sc = (
+                _sc_mode == "adaptive"
+                and should_run_adaptive_style_coach(
+                    affect_levels=affect.levels,
+                    affect_stop=affect.stop,
+                    advisor_mode=getattr(affect, "advisor_mode", "none"),
+                    spark_live=_spark_direct_voice,
+                )
+            )
+            if _adaptive_wants_sc and not _sc_chat_override:
+                _sc_mdl = pick_adaptive_fast_coach_model(
+                    _sc_mdl, self.llm, allow_nsfw=bool(chat.get("allow_nsfw", 0))
+                )
             _skip_sc = (
                 (trigger_kind == "bot_callback_prompt")
                 or _spark_direct_voice
                 or (_sc_mode == "consult_only")
+                or (_sc_mode == "adaptive" and not _adaptive_wants_sc)
                 or (_eff_primary_now.strip().lower() == _sc_mdl.strip().lower())
                 or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
             )
@@ -6382,8 +6397,11 @@ class SlavikUserbot:
                 _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)
                 _sc_wait_t0 = time.monotonic()
                 try:
-                    # Cap synchronous wait before step 1: 4.6s total overlap (max 2.8s sync block).
-                    remaining = min(2.8, max(0.0, 4.6 - (time.monotonic() - _sc_started_t0)))
+                    # Cap synchronous wait before step 1: wider cap in `adaptive` mode (only runs on acute emotion cards)
+                    # so fast 1-step replies reliably receive direction before generation instead of late_cancelled.
+                    _sc_sync_cap = 4.2 if _sc_mode == "adaptive" else 2.8
+                    _sc_total_cap = 5.8 if _sc_mode == "adaptive" else 4.6
+                    remaining = min(_sc_sync_cap, max(0.0, _sc_total_cap - (time.monotonic() - _sc_started_t0)))
                     style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=remaining)
                 except asyncio.TimeoutError:
                     pass
@@ -6446,17 +6464,29 @@ class SlavikUserbot:
                     _t.cancel()
             raise
 
-        # Decision 2A (v37.18): Compact 3-line voice rhythm anchor in volatile_tail when consult_only is active (0 LLM calls, 100% KV-cache safe).
+        # Decision 2A (v37.18 + v38.4): Compact voice anchor in volatile_tail when no pre-turn coach hint ran
+        # (consult_only or adaptive routine turns; 0 LLM calls, 100% KV-cache safe), plus objective repeated-motif fact.
         if (
             _is_slavik_persona
             and _sc_enabled
-            and _sc_mode == "consult_only"
+            and _sc_mode in ("consult_only", "adaptive")
             and not _sc_generated
             and not affect.stop
             and not getattr(self, "_historical_shadow", False)
         ):
-            from .style_coach import CONSULT_ONLY_VOICE_ANCHOR
+            from .style_coach import CONSULT_ONLY_VOICE_ANCHOR, detect_overused_bot_motifs, peak8_recent_replies
             style_coach_block = "\n\n".join(filter(None, (CONSULT_ONLY_VOICE_ANCHOR, style_coach_block)))
+            try:
+                _overused_direct = detect_overused_bot_motifs(peak8_recent_replies(recent_bot_turns, recent))
+                if _overused_direct:
+                    _motif_fact = (
+                        "[Факт по твоим последним репликам в этом чате — уже повторялось: "
+                        + ", ".join(f"«{w}» ({c}×)" for w, c in _overused_direct[:5])
+                        + "]"
+                    )
+                    style_coach_block = "\n\n".join(filter(None, (style_coach_block, _motif_fact)))
+            except Exception:
+                pass
 
         # Manual pins remain effective even in coach-only mode with SKIP_COACH (never re-inject on stop/crisis).
         if _is_slavik_persona and chat.get("persona_facets") and not affect.stop:
