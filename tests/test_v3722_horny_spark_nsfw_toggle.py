@@ -189,7 +189,7 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
     llm = SimpleNamespace(
         custom_base_url="https://ihkdev.test/v1",
         custom_api_key="k",
-        custom_models=["qwen3.8-max-0902", "deepseek-v4.1-flash-1214", "gemini-4-helium"],
+        custom_models=["kimi-k3.1-pro", "qwen3.8-max-0902", "deepseek-v4.1-flash-1214", "gemini-4-helium"],
         chat_complete=_fake_cc,
     )
     # Disabled when allow_nsfw=False
@@ -198,7 +198,7 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
     )
     assert off["ok"] is False and not seen_models
 
-    # Enabled in 18+ chat: ignores strict gemini preference, picks qwen3.8-max-0902, strips quotes/! and em-dash
+    # Enabled in 18+ chat: ignores strict gemini preference, picks kimi-k3.1-pro first, strips quotes/! and em-dash
     on = await style_coach.deliver_nsfw_spark_voice(
         llm,
         chat_id=-100,
@@ -210,7 +210,7 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
         allow_nsfw=True,
     )
     assert on["ok"] is True
-    assert seen_models == ["custom/qwen3.8-max-0902"]
+    assert seen_models == ["custom/kimi-k3.1-pro"]
     assert on["text"].startswith("Прижать || ")
     assert "!" not in on["text"] and "—" not in on["text"] and not on["text"].startswith("«")
 

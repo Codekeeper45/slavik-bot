@@ -6954,7 +6954,7 @@ class SlavikUserbot:
                                 recent_msgs=recent,
                                 terra_draft=draft_text,
                                 affect_anchor=affect.anchor,
-                                preferred_model=_sc_mdl,
+                                preferred_model=_sc_chat_override,
                                 allow_nsfw=True,
                                 allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
                                 is_dm=is_dm,
@@ -6962,7 +6962,7 @@ class SlavikUserbot:
                                 owner_id=int(self.settings.owner_id or 0),
                                 reply_to_msg_id=int(reply_to_id or 0),
                                 extra_reply_targets=extra_reply_targets,
-                                timeout=10.0,
+                                timeout=21.0,
                             )
                             _sv_txt = str(_sv_res.get("text") or "").strip()
                             if _sv_res.get("ok") and _sv_txt and not self._text_integrity_issue(_sv_txt, trigger_text):
