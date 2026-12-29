@@ -78,9 +78,9 @@ async def _make_executor(tmp_path: Path, *, gkeys: tuple[str, ...] = (), allow_n
 
 
 def test_schema_budget_wave3_params_and_no_anyof():
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     serialized = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
-    assert len(serialized) < 31_100
+    assert len(serialized) < 32_500
     assert '"anyOf"' not in serialized
 
     by_name = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOL_SCHEMAS}

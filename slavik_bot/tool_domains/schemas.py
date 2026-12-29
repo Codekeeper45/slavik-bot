@@ -688,7 +688,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "dossier",
-            "description": "КОГДА: анкеты людей/ОСов/персонажей/ботов + границы и шипы. read (public_view=true для показа юзеру), list, update (section+fields/sections), remove_field, link (src, dst, rel_type, status, ship_name, note).",
+            "description": "КОГДА: анкеты людей/ОСов/персонажей/ботов, личные предпочтения заказчика (preferences: slavik_look, art_style, format), границы и шипы. read (public_view=true), list, update, remove_field, link.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -697,7 +697,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "entity_kind": {"type": "string", "enum": ["person", "oc", "canon", "bot"]},
                     "owner_user": {"type": "string"},
                     "visual_entity_slug": {"type": "string"},
-                    "section": {"type": "string", "enum": ["identity", "appearance", "character", "interests", "boundaries", "lore", "custom"]},
+                    "section": {"type": "string", "enum": ["identity", "appearance", "character", "interests", "preferences", "boundaries", "lore", "custom"]},
                     "fields": {"type": "object"},
                     "sections": {"type": "object"},
                     "field_name": {"type": "string"},

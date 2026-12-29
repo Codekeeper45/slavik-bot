@@ -104,7 +104,9 @@ async def choose(c, args):
 
 @dataclass
 class TurnUpdates:
-    """Unlinked context is advisory only. Never consume a different author's request."""
+    """Mid-turn updates strictly scoped to edits of `#msg_id` and direct replies into this turn's thread.
+    Standalone unlinked messages (`reply_to_msg_id` empty) are NOT injected here so separate queued requests
+    from the same author (e.g. Geometry901 #234558 during #234556) are never answered twice."""
 
     cursor: int
     linked: set[int] = field(default_factory=set)
@@ -129,13 +131,10 @@ class TurnUpdates:
                     row.get("sender_id") != c.sender_id
                     or row.get("is_bot")
                     or int(row.get("thread_id") or 0) != c.thread_id
-                    or (row.get("reply_to_msg_id") and row["reply_to_msg_id"] not in self.linked)
+                    or not row.get("reply_to_msg_id")
+                    or row["reply_to_msg_id"] not in self.linked
                     or self.cursor in self.linked
                 ):
-                    continue
-                if not row.get("reply_to_msg_id"):
-                    self.advisory.append(f"Без привязки, связь с задачей неизвестна #{self.cursor} "
-                                        f"{row.get('text') or ''} {row.get('media_desc') or ''}")
                     continue
                 self.linked.add(self.cursor)
                 self.new_ids.append(self.cursor)
@@ -149,7 +148,6 @@ class TurnUpdates:
 
     async def consume(self, c):
         text = await self.poll(c)
-        text = "\n".join(filter(None, [text, *self.advisory]))
         self.advisory.clear()
         self.pending.clear()
         if text:

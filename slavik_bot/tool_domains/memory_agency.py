@@ -1055,6 +1055,9 @@ async def handle_memory_tool(
             secs_arg = args.get("sections") if isinstance(args.get("sections"), dict) else None
             if not fields_arg and not secs_arg:
                 return json.dumps({"ok": False, "error": "нужен непустой fields={...} или sections={...}"}, ensure_ascii=False)
+            _raw_stance = str(args.get("stance") or "").strip().lower()
+            if not _raw_stance:
+                _raw_stance = "self_confirmed" if (uid_r > 0 and uid_r == int(c.sender_id)) else "peer_report"
             res_u = await upsert_dossier_fields(
                 c.memory_engine,
                 chat_id=int(c.chat_id),
@@ -1069,7 +1072,7 @@ async def handle_memory_tool(
                 section=sec_arg,
                 fields=fields_arg,
                 sections_patch=secs_arg,
-                stance=str(args.get("stance") or "peer_report"),
+                stance=_raw_stance,
                 actor_uid=int(c.sender_id),
                 is_admin=bool(c.is_owner),
                 source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),

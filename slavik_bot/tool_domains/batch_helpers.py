@@ -776,15 +776,33 @@ def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str, *, orig_mim
 
 
 REF_IMAGE_SLOTS = 6          # images one generation call takes
-MAX_CAST_AVATARS = 12        # avatars one cast-sheet image holds
-MAX_ART_PARTICIPANTS = 12    # chat members one art can carry (past the image slots they share one cast sheet)
+MAX_CAST_AVATARS = 12        # max avatars one cast-sheet image holds when only 1 slot is free
+AVATARS_PER_SHEET = 6        # preferred max avatars per 416px cast sheet for crisp face fidelity
+MAX_CAST_SHEETS = 3          # up to 3 cast sheets across free slots -> 18 crisp avatars, 0 MB disk
+MAX_ART_PARTICIPANTS = 18    # chat members one art can carry across single slots + cast sheets
 
 
 def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int = REF_IMAGE_SLOTS
                      ) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Split references over the generator's image slots: explicit refs (photos, vault, web) keep theirs first; avatars
-    that do not fit one per slot share ONE labelled cast-sheet image instead of being dropped.
+    """Split references over the generator's image slots (backwards-compatible single-sheet layout).
     Returns (explicit_used, avatars_single, avatars_in_sheet, dropped)."""
+    ex, singles, sheets, dropped = layout_ref_slots_multi(explicit, avatars, cap=cap, max_sheets=1)
+    flat_sheet = [a for sh in sheets for a in sh]
+    return ex, singles, flat_sheet, dropped
+
+
+def layout_ref_slots_multi(
+    explicit: Sequence[str],
+    avatars: Sequence[str],
+    cap: int = REF_IMAGE_SLOTS,
+    *,
+    max_sheets: int = MAX_CAST_SHEETS,
+    per_sheet: int = AVATARS_PER_SHEET,
+) -> tuple[list[str], list[str], list[list[str]], list[str]]:
+    """Split references over the generator's image slots: explicit refs keep theirs first; overflow avatars
+    pack across up to `max_sheets` balanced captioned cast-sheet images (default 6 tiles/sheet @ 416px,
+    scaling up to MAX_CAST_AVATARS/sheet when only 1 slot is free) so large 9-18 person group scenes keep sharp faces.
+    Returns (explicit_used, avatars_single, cast_sheets, dropped)."""
     ex = list(explicit)[:cap]
     dropped = list(explicit)[cap:]
     avs = list(avatars)
@@ -793,9 +811,38 @@ def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int =
         return ex, [], [], dropped + avs
     if len(avs) <= free:
         return ex, avs, [], dropped
-    singles = avs[: free - 1]
-    sheet = avs[free - 1:][:MAX_CAST_AVATARS]
-    return ex, singles, sheet, dropped + avs[free - 1 + MAX_CAST_AVATARS:]
+
+    # Pick minimum sheet count (1..min(free, max_sheets)) so every sheet stays <= per_sheet when possible,
+    # keeping maximum dedicated single-avatar slots for lead characters!
+    max_sh = max(1, min(free, int(max_sheets or 1)))
+    chosen_sheets = 1
+    for n_sh in range(1, max_sh + 1):
+        rem_singles = free - n_sh
+        overflow = len(avs) - rem_singles
+        if overflow <= n_sh * per_sheet:
+            chosen_sheets = n_sh
+            break
+        chosen_sheets = n_sh
+
+    singles = avs[: max(0, free - chosen_sheets)]
+    rest = avs[len(singles):]
+    # Hard per-sheet upper cap: MAX_CAST_AVATARS when 1 sheet is forced, otherwise max(per_sheet, 8)
+    sheet_cap = MAX_CAST_AVATARS if chosen_sheets == 1 else max(per_sheet, 8)
+    usable_rest = rest[: chosen_sheets * sheet_cap]
+    extra_drop = rest[len(usable_rest):]
+
+    # Distribute usable_rest evenly across `chosen_sheets` (e.g. 12 avatars -> 6 + 6 instead of 8 + 4)
+    sheets: list[list[str]] = []
+    if usable_rest:
+        base_sz = len(usable_rest) // chosen_sheets
+        rem_sz = len(usable_rest) % chosen_sheets
+        idx = 0
+        for i in range(chosen_sheets):
+            sz = base_sz + (1 if i < rem_sz else 0)
+            if sz > 0:
+                sheets.append(usable_rest[idx : idx + sz])
+                idx += sz
+    return ex, singles, sheets, dropped + extra_drop
 
 
 def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:

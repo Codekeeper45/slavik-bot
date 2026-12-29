@@ -86,10 +86,10 @@ def _make_test_png(path: Path, color=(40, 120, 220)) -> Path:
 def test_v114_constitution_budgets_and_review9_rules():
     raw_tools = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
     names = [t["function"]["name"] for t in TOOL_SCHEMAS]
-    assert len(names) == 55
-    assert len(set(names)) == 55
+    assert len(names) == 56
+    assert len(set(names)) == 56
     assert "inspect_video" in names
-    assert len(raw_tools) < 31100, f"TOOL_SCHEMAS too large: {len(raw_tools)}"
+    assert len(raw_tools) < 32500, f"TOOL_SCHEMAS too large: {len(raw_tools)}"
 
     ws_schema = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "web_search")
     assert "youtube" in ws_schema["function"]["parameters"]["properties"]["platform"]["enum"]

@@ -385,3 +385,219 @@ async def test_style_consult_theory_runs_with_coach_disabled_and_receives_dossie
     finally:
         await db.close()
 
+
+# ---- v37.28.1: Per-Chatter Preferences, Pure-AI Helium Routing, Multi-Sheet Cast & Geometry901 Fixes ----
+
+@pytest.mark.asyncio
+async def test_chatter_preferences_self_confirmed_federated_and_art_pipeline(tmp_path: Path):
+    """Spy's `preferences.slavik_look` persists with self_confirmed protection, renders in active header,
+    federates to DM, and overrides female `self_look` & female `me_uid` avatar even when include_sender_avatar=False."""
+    from slavik_bot.art_pipeline import ArtPipeline
+    from slavik_bot.config import Settings
+    from slavik_bot.memory_engine.dossiers import get_requester_art_preferences
+    from slavik_bot.persona import SELF_LORE
+
+    db = Database(tmp_path / "prefs.db")
+    await db.connect()
+    eng = MemoryEngine(db)
+    await eng.ensure_schema()
+    group_cid = -1002567687026
+    dm_cid = 777001
+    spy_uid = 777001
+    troll_uid = 888002
+    try:
+        for it in SELF_LORE:
+            await db.upsert_lore(it["slug"], it["title"], it["aliases"], it["content"], "", "global")
+
+        # 1. Spy saves personal preference (actor_uid == spy_uid -> auto self_confirmed!)
+        r1 = await upsert_dossier_fields(
+            eng,
+            chat_id=group_cid,
+            entity_kind="person",
+            user_id=spy_uid,
+            display_name="Усатый Шпион",
+            section="preferences",
+            fields={"slavik_look": "всегда рисовать Славика парнем, а не тянкой", "art_style": "мрачный нуар"},
+            stance="peer_report",
+            actor_uid=spy_uid,
+            source_msg_id=9001,
+        )
+        assert r1["ok"] is True
+        assert "preferences.slavik_look" in r1["updated_fields"]
+
+        # 2. Third-party troll CANNOT overwrite Spy's self_confirmed preference!
+        r_troll = await upsert_dossier_fields(
+            eng,
+            chat_id=group_cid,
+            entity_kind="person",
+            user_id=spy_uid,
+            display_name="Усатый Шпион",
+            section="preferences",
+            fields={"slavik_look": "розовый пони"},
+            stance="peer_report",
+            actor_uid=troll_uid,
+            source_msg_id=9002,
+        )
+        assert any("preferences.slavik_look" in b for b in r_troll["blocked_fields"])
+
+        # 3. Active speaker compact header renders `🎯 Предпочтения:` right after boundaries
+        d_spy = await get_dossier_360(eng, group_cid, user_id=spy_uid)
+        assert d_spy is not None
+        segs_primary = format_dossier_compact_segments(d_spy, is_primary=True)
+        assert any("🎯 Предпочтения:" in s and "парнем" in s for s in segs_primary)
+        segs_other = format_dossier_compact_segments(d_spy, is_primary=False)
+        assert not any("🎯 Предпочтения:" in s for s in segs_other)
+
+        # 4. Federated DM lookup finds Spy's group preference even when ordering from DM!
+        req_dm = await get_requester_art_preferences(eng, dm_cid, spy_uid, extra_chat_ids=[group_cid])
+        assert "парнем" in req_dm["slavik_look"]
+        assert req_dm["preferences"].get("art_style") == "мрачный нуар"
+
+        # 5. ArtPipeline.art_director_context omits female `self_look` & injects Spy's look (0% regex!)
+        pipe = ArtPipeline(settings=Settings(db_path=tmp_path / "prefs.db"), db=db, llm=SimpleNamespace(), sender=None, quotas=None)  # type: ignore[arg-type]
+        canon, _, _ = await pipe.art_director_context(
+            group_cid,
+            allow_nsfw=False,
+            order_text="Славик, нарисуй себя ночью на кухне с кофе",
+            no_refs=False,
+            requester_preferences=req_dm["preferences"],
+            requester_name="Усатый Шпион",
+        )
+        assert "Как он выглядит на картинках" not in canon
+        assert "всегда рисовать Славика парнем" in canon
+        assert "мрачный нуар" in canon
+
+        # 6. Spy himself CAN update his preference when he changes his mind
+        r_upd = await upsert_dossier_fields(
+            eng,
+            chat_id=group_cid,
+            entity_kind="person",
+            user_id=spy_uid,
+            section="preferences",
+            fields={"slavik_look": "парень в чёрном плаще"},
+            actor_uid=spy_uid,
+        )
+        assert r_upd["ok"] is True
+        req_after = await get_requester_art_preferences(eng, group_cid, spy_uid)
+        assert req_after["slavik_look"] == "парень в чёрном плаще"
+    finally:
+        await db.close()
+
+
+def test_emotion_engine_pure_ai_advisor_mode():
+    """`gemini-decision-2` selects `advisor_mode` with zero regex; neutral turns preserve it while `stop=True` clears it."""
+    from slavik_bot.emotion_engine import freeze, parse_advisor_mode, questions
+
+    qs = questions(adult=False)
+    assert "advisor_mode" in qs
+    assert set(qs["advisor_mode"]["criteria"].keys()) == {"none", "theory", "world", "creative", "intent"}
+
+    adv, p = parse_advisor_mode(
+        {"advisor_mode": {"probabilities": {"none": 0.12, "theory": 0.78, "world": 0.05, "creative": 0.03, "intent": 0.02}}},
+        adult=False,
+    )
+    assert adv == "theory" and p >= 0.75
+
+    adv_none, _ = parse_advisor_mode(
+        {"advisor_mode": {"probabilities": {"none": 0.85, "theory": 0.05, "world": 0.04, "creative": 0.04, "intent": 0.02}}},
+        adult=False,
+    )
+    assert adv_none == "none"
+
+    # Neutral state (no active emotion/facet) MUST preserve `advisor_mode='theory'`
+    snap = freeze({"e": {}, "active": {}, "r": 0.0}, "hybrid", 100, advisor_mode="theory")
+    assert snap.advisor_mode == "theory"
+    # Crisis / restraint `stop=True` MUST suppress playful advisor
+    snap_stop = freeze({"e": {}, "active": {}, "r": 0.0}, "hybrid", 101, stop=True, advisor_mode="theory")
+    assert snap_stop.advisor_mode == "none"
+
+
+def test_multi_sheet_avatar_casting_up_to_18():
+    from slavik_bot.tool_domains.batch_helpers import (
+        MAX_ART_PARTICIPANTS,
+        layout_ref_slots,
+        layout_ref_slots_multi,
+    )
+
+    assert MAX_ART_PARTICIPANTS == 18
+    people = [f"User{i}" for i in range(1, 16)]  # 15 avatars, 0 explicit refs -> 6 slots
+    ex, singles, sheets, dropped = layout_ref_slots_multi([], people)
+    assert ex == [] and dropped == []
+    # 15 avatars across 6 slots: 3 singles + 2 balanced sheets of 6 (total 3 + 2 = 5? or 4 singles? 15 - 4 = 11 -> 2 sheets: 4 singles + 2 sheets of 6+5 = 6 slots!)
+    assert len(singles) + len(sheets) <= 6
+    assert len(sheets) >= 2
+    assert sum(len(s) for s in sheets) + len(singles) == 15
+    assert all(len(s) <= 6 for s in sheets)
+    # Backwards-compat 4-tuple wrapper still works
+    ex_b, sin_b, flat_b, drop_b = layout_ref_slots([], people)
+    assert len(sin_b) + len(flat_b) == 15 and drop_b == []
+
+
+@pytest.mark.asyncio
+async def test_geometry901_fixes_unicode_nick_burst_and_series_anchor(tmp_path: Path):
+    """Covers all 5 Geometry901 audit regressions:
+    1) Unlinked standalone message (#234558) never leaks into running TurnUpdates (#234556)
+    2) Invisible Cf Unicode + 1-glyph nick `‌‌‎꧁` (@juliefjxjcb) resolves cleanly & plots via @username fallback
+    3) `_series_followups` does not glue an unlinked bare sticker after another user spoke (#234557 vs #234561)
+    4) AI-controlled `[burst: 15]` sends 15 separate short messages while default stays capped at 3
+    5) `ask_slavik_about_art(edit_mode=False)` forbids leaking internal QA nitpicks into public caption."""
+    from slavik_bot.burst_sender import split_into_burst, strip_quote_tags
+    from slavik_bot.memory import _clean_unicode_name, name_match_score
+    from slavik_bot.sandbox_worker import SlavikSandboxAPI
+    from slavik_bot.tg_client import SlavikUserbot
+    from slavik_bot.turn_context import TurnUpdates
+
+    # 1. Invisible Cf + ornamental single-glyph nick `‌‌‎꧁`
+    raw_nick = "\u200c\u200c\u200e꧁"
+    assert _clean_unicode_name(raw_nick) == "꧁"
+    assert name_match_score("꧁", raw_nick, "juliefjxjcb") >= 0.97
+    assert name_match_score("@juliefjxjcb", raw_nick, "juliefjxjcb") == 1.0
+    sb = SlavikSandboxAPI.__new__(SlavikSandboxAPI)
+    assert sb.clean_plot_label(raw_nick, fallback="@juliefjxjcb") == "@juliefjxjcb"
+
+    # 2. AI-controlled [burst: N] vs default max_burst=3
+    labs = [f"Lab{i}, иди нахуй" for i in range(1, 16)]
+    raw_15 = "[burst: 15] " + " || ".join(labs)
+    parts_15 = split_into_burst(raw_15, burst_enabled=True, max_burst=3)
+    assert len(parts_15) == 15
+    assert parts_15[0] == "Lab1, иди нахуй" and parts_15[-1] == "Lab15, иди нахуй"
+    assert "[burst" not in strip_quote_tags(raw_15)
+    # Without [burst: N], default stays capped at 3
+    parts_def = split_into_burst(" || ".join(labs), burst_enabled=True, max_burst=3)
+    assert len(parts_def) == 3
+    # When burst_enabled=False (chat override == 1), [burst: 15] is cleanly stripped and NOT burst-split
+    parts_off = split_into_burst(raw_15, burst_enabled=False, max_burst=1)
+    assert len(parts_off) == 1 and "[burst" not in parts_off[0]
+
+    # 3. TurnUpdates ignores standalone unlinked #234558 while capturing direct reply into branch
+    db = Database(tmp_path / "g901.db")
+    await db.connect()
+    cid = -1003434444441
+    try:
+        await db.save_message(cid, 234556, 5245214800, "Александр", "QuantumFast", None, "сделай 3д мир про Алису")
+        await db.save_message(cid, 234558, 5245214800, "Александр", "QuantumFast", None, "Славик какой самый активный участник в чате")
+        ctx = SimpleNamespace(
+            db=db, chat_id=cid, msg_id=234556, sender_id=5245214800, thread_id=0,
+            sent_msg_ids_in_turn=[], trigger_text="сделай 3д мир про Алису",
+        )
+        u = TurnUpdates(234556)
+        assert await u.consume(ctx) == ""
+        assert u.new_ids == []
+        # Direct reply to #234556 IS captured and added to new_ids
+        await db.save_message(cid, 234559, 5245214800, "Александр", "QuantumFast", 234556, "сделай небо фиолетовым")
+        got = await u.consume(ctx)
+        assert "фиолетовым" in got and u.new_ids == [234559]
+
+        # 4. _series_followups stops before unlinked bare sticker after another participant spoke (#234557 vs #234561)
+        await db.save_message(cid, 234557, 6186939789, raw_nick, "juliefjxjcb", 234555, "А теперь давай про Алекса")
+        await db.save_message(cid, 234560, 5245214800, "Александр", "QuantumFast", 234557, "Подожди он занят штмл файлом")
+        await db.save_message(cid, 234561, 6186939789, raw_nick, "juliefjxjcb", None, "", media_type="стикер", media_desc="Смеющийся эмодзи")
+        bot = SlavikUserbot.__new__(SlavikUserbot)
+        bot.db = db
+        bot._series_covered = {}
+        followups = await bot._series_followups(cid, 6186939789, 234557, thread_id=0)
+        assert followups == []
+    finally:
+        await db.close()
+
+

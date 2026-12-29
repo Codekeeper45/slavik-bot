@@ -28,9 +28,10 @@ TITLE = "Активность чата · последние сообщения"
 # """)
 # Или, если нужны сырые сообщения (например с фильтрацией по датам/топикам): msgs = chat_recent(limit=6000) (использует быстрый SQLite fast-path!)
 
-def clean_nick(name: str, max_len: int = 22) -> str:
-    """Используй встроенный clean_plot_label() (с настоящей проверкой глифов DejaVuSans и NFKC!)."""
-    return clean_plot_label(name, max_len=max_len)
+def clean_nick(name: str, username: str = "", max_len: int = 22) -> str:
+    """Используй встроенный clean_plot_label() (с проверкой глифов DejaVuSans, NFKC и fallback на @username для символьных ников вроде ꧁!)."""
+    fb = f"@{username.lstrip('@')}" if username else ""
+    return clean_plot_label(name, max_len=max_len, fallback=fb)
 
 msgs_by = Counter()
 chars_by = Counter()

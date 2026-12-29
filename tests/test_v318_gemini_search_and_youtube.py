@@ -29,7 +29,7 @@ def _settings(tmp_path: Path, *, cliproxy_key: str = "test-key", gkeys: tuple[st
 
 
 def test_tool_schemas_budget_and_site_constraint_extraction():
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31_100
 
     norm_q, doms, prefs = fws._extract_site_constraints('"FRA3A" site:youtube.com/@')

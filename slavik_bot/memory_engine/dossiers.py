@@ -29,6 +29,7 @@ DOSSIER_SECTIONS: tuple[str, ...] = (
     "appearance",
     "character",
     "interests",
+    "preferences",
     "boundaries",
     "lore",
     "custom",
@@ -84,6 +85,7 @@ _SECTION_LABELS_RU: dict[str, str] = {
     "appearance": "Внешность",
     "character": "Характер и стиль",
     "interests": "Интересы и мир",
+    "preferences": "Предпочтения",
     "boundaries": "Границы и табу",
     "lore": "Лор и мемы",
     "custom": "Особое",
@@ -499,6 +501,11 @@ async def upsert_dossier_fields(
                             continue
                         if fk not in _PROTECTIVE_BOUNDARY_KEYS and fk != "rules":
                             blocked_fields.append(f"{fq}:boundary_requires_self_or_admin")
+                            continue
+                    if sec_k == "preferences" and eff_auth < 3:
+                        # Third parties cannot overwrite existing personal preferences.
+                        if fq in fmeta and cur_sec.get(fk):
+                            blocked_fields.append(f"{fq}:preference_protected")
                             continue
 
                 clean_v = _clean_field_value(raw_fv)
@@ -1171,13 +1178,43 @@ def _fmt_boundary_brief(boundaries: dict[str, Any]) -> str:
     return "; ".join(dict.fromkeys(b for b in bits if b))[:220]
 
 
+def _fmt_preferences_brief(prefs: dict[str, Any]) -> str:
+    if not isinstance(prefs, dict) or not prefs:
+        return ""
+    label_map = {
+        "slavik_look": "образ Славика",
+        "art_style": "стиль артов",
+        "interaction_style": "подача",
+        "reply_format": "формат",
+        "voice": "голос",
+        "address_as": "обращение",
+    }
+    bits: list[str] = []
+    ordered_keys = [k for k in ("slavik_look", "art_style", "interaction_style", "reply_format", "voice", "address_as") if k in prefs]
+    for k in prefs:
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+    for k in ordered_keys[:6]:
+        v = prefs.get(k)
+        if not v:
+            continue
+        lbl = label_map.get(k, k)
+        if isinstance(v, list):
+            vs = ", ".join(str(x)[:50] for x in v[:4] if str(x).strip())
+        else:
+            vs = str(v)[:100]
+        if vs:
+            bits.append(f"{lbl}: {vs}")
+    return "; ".join(bits)[:240]
+
+
 def format_dossier_compact_segments(
     dossier: Optional[dict[str, Any]],
     relations: Sequence[dict[str, Any]] = (),
     *,
     is_primary: bool = False,
 ) -> list[str]:
-    """Render ultra-compact prompt segments for a participant's dossier (boundaries ALWAYS first & untruncated)."""
+    """Render ultra-compact prompt segments for a participant's dossier (boundaries & active preferences ALWAYS first)."""
     if not dossier and not relations:
         return []
     segs: list[str] = []
@@ -1189,6 +1226,12 @@ def format_dossier_compact_segments(
     b_str = _fmt_boundary_brief(sections.get("boundaries") or {})
     if b_str:
         segs.append(f"⛔ Границы: {b_str}")
+
+    # 1b. Personal preferences for the active speaker (e.g., how to draw Slavik / preferred art style / reply format)
+    if is_primary:
+        p_str = _fmt_preferences_brief(sections.get("preferences") or {})
+        if p_str:
+            segs.append(f"🎯 Предпочтения: {p_str}")
 
     # 2. Identity compact tags (pronouns, age, role, nick tags)
     ident = sections.get("identity") or {}
@@ -1286,6 +1329,9 @@ async def format_chat_dossiers_digest(
         if intr.get("hobbies"):
             hb = ", ".join(intr["hobbies"][:3]) if isinstance(intr["hobbies"], list) else str(intr["hobbies"])[:50]
             bits.append(f"интересы: {hb}")
+        p_s = _fmt_preferences_brief(secs.get("preferences") or {})
+        if p_s:
+            bits.append(f"предпочтения: {p_s[:90]}")
         if bits:
             kind_tag = f"[{d.get('entity_kind')}] " if d.get("entity_kind") != "person" else ""
             p_lines.append(f"• {kind_tag}{nm}: " + "; ".join(bits)[:140])
@@ -1342,6 +1388,9 @@ async def get_art_dossier_hints(
         b_s = _fmt_boundary_brief(secs.get("boundaries") or {})
         if b_s:
             parts_h.append(f"границы: {b_s}")
+        p_s = _fmt_preferences_brief(secs.get("preferences") or {})
+        if p_s:
+            parts_h.append(f"предпочтения: {p_s}")
         if parts_h:
             hints.append(f"Анкета {d['display_name']} ({d['entity_kind']}): " + " | ".join(parts_h))
         vs = str(d.get("visual_entity_slug") or "").strip()
@@ -1369,6 +1418,76 @@ async def get_art_dossier_hints(
         for r in await cur.fetchall():
             await _collect_row(r)
     return hints[:6], vis_slugs[:6]
+
+
+async def get_requester_art_preferences(
+    engine: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    extra_chat_ids: Sequence[int] = (),
+) -> dict[str, Any]:
+    """Load the ordering user's personal `preferences` and `boundaries` for `ArtPipeline`
+    (checking the current chat first, then federated shared-group dossiers for DM parity)."""
+    empty = {"preferences": {}, "boundaries": {}, "display_name": "", "summary_line": "", "slavik_look": ""}
+    uid = int(user_id or 0)
+    if engine is None or uid <= 0:
+        return empty
+    await engine.ensure_schema()
+    ro = engine.ro_conn
+    cid = int(chat_id or 0)
+    ekey = f"u:{uid}"
+    rows: list[Any] = []
+    cur = await ro.execute(
+        "SELECT * FROM entity_dossiers WHERE scope_chat_id = ? AND entity_key = ? LIMIT 1",
+        (cid, ekey),
+    )
+    r_local = await cur.fetchone()
+    if r_local is not None:
+        rows.append(r_local)
+    peer_cids = [int(x) for x in (extra_chat_ids or ()) if int(x) and int(x) != cid]
+    if peer_cids:
+        ph = ",".join("?" for _ in peer_cids)
+        cur_p = await ro.execute(
+            f"SELECT * FROM entity_dossiers WHERE scope_chat_id IN ({ph}) AND entity_key = ? AND share_scope = 'federated' ORDER BY updated_at DESC LIMIT 4",
+            (*peer_cids, ekey),
+        )
+        rows.extend(await cur_p.fetchall())
+    if not rows:
+        return empty
+
+    merged_prefs: dict[str, Any] = {}
+    merged_bounds: dict[str, Any] = {}
+    disp_name = ""
+    # Apply federated rows oldest->newest first, then local chat row highest priority
+    for row in reversed(rows):
+        d = _parse_dossier_row(row)
+        if not disp_name and d.get("display_name"):
+            disp_name = str(d["display_name"])
+        secs = d.get("sections") or {}
+        if isinstance(secs.get("preferences"), dict):
+            merged_prefs.update({k: v for k, v in secs["preferences"].items() if v is not None and str(v).strip()})
+        if isinstance(secs.get("boundaries"), dict):
+            merged_bounds.update({k: v for k, v in secs["boundaries"].items() if v is not None and str(v).strip()})
+    if rows:
+        d0 = _parse_dossier_row(rows[0])
+        if d0.get("display_name"):
+            disp_name = str(d0["display_name"])
+
+    p_str = _fmt_preferences_brief(merged_prefs)
+    b_str = _fmt_boundary_brief(merged_bounds)
+    bits: list[str] = []
+    if p_str:
+        bits.append(f"предпочтения: {p_str}")
+    if b_str:
+        bits.append(f"границы: {b_str}")
+    return {
+        "preferences": merged_prefs,
+        "boundaries": merged_bounds,
+        "display_name": disp_name,
+        "summary_line": " | ".join(bits),
+        "slavik_look": str(merged_prefs.get("slavik_look") or "").strip()[:180],
+    }
 
 
 async def erase_user_dossiers(engine: Any, chat_id: int, user_id: int, *, all_chats: bool = False) -> dict[str, int]:
@@ -1424,5 +1543,6 @@ __all__ = [
     "format_dossier_compact_segments",
     "format_chat_dossiers_digest",
     "get_art_dossier_hints",
+    "get_requester_art_preferences",
     "erase_user_dossiers",
 ]

@@ -51,7 +51,7 @@ def _make_animated_gif() -> bytes:
 
 
 def test_prompt_and_schema_budgets_and_core_shas():
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     schema_len = len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
     assert schema_len < 30_850, f"TOOL_SCHEMAS too large: {schema_len}"
     assert "deliverables" in bt.TOOL_SCHEMA["function"]["parameters"]["properties"]

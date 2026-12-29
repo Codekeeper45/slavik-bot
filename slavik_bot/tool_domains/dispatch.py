@@ -835,16 +835,17 @@ class ToolDispatchMixin:
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ ({c.sender_name}): {format_quota_denial_reason(q)}"
                 # Same slot layout the art pipeline applies, so the reply names exactly what the generator gets.
-                from .batch_helpers import layout_ref_slots
+                from .batch_helpers import layout_ref_slots_multi
                 _explicit = ([f"фото #{rmid}" for rmid in ref_msg_ids_clean] + [f"сейф#{mid_v}" for mid_v in media_ids]
                              + [f"веб-реф ({ru[:45]})" for ru in ref_urls])
                 _avs = ([c.sender_name] if include_sender_av_arg else []) + [
                     rn for rn in resolved_names if not (include_sender_av_arg and rn == c.sender_name)
                 ]
-                _ex_used, _av_single, _av_sheet, _dropped = layout_ref_slots(_explicit, _avs)
+                _ex_used, _av_single, _av_sheets, _dropped = layout_ref_slots_multi(_explicit, _avs)
                 refs_planned: list[str] = list(_ex_used) + [f"аватар {rn}" for rn in _av_single]
-                if _av_sheet:
-                    refs_planned.append(f"аватары одной сеткой: {', '.join(_av_sheet)}")
+                for _si, _sh in enumerate(_av_sheets, 1):
+                    _tag = f" #{_si}/{len(_av_sheets)}" if len(_av_sheets) > 1 else ""
+                    refs_planned.append(f"аватары сеткой{_tag}: {', '.join(_sh)}")
                 refs_planned += [f"НЕ влез: {x if x.startswith(('фото', 'сейф', 'веб')) else 'аватар ' + x}" for x in _dropped]
                 as_sticker = bool(args.get("as_sticker", False))
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"

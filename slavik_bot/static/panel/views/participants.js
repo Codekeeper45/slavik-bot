@@ -272,6 +272,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
   const dApp = dSecs.appearance || {};
   const dChar = dSecs.character || {};
   const dIntr = dSecs.interests || {};
+  const dPrefs = dSecs.preferences || {};
   const dBound = dSecs.boundaries || {};
   const dLore = dSecs.lore || {};
   const dRels = dos.relations || [];
@@ -288,6 +289,21 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
     value: Array.isArray(dIntr.hobbies) ? dIntr.hobbies.join(", ") : (dIntr.hobbies || ""),
   });
   const dosLoreInp = el("input", { class: "inp", placeholder: "знаковый лор / мемы...", value: dLore.highlights || "" });
+  const dosPrefSlavikInp = el("input", {
+    class: "inp",
+    placeholder: "напр. всегда рисовать Славика парнем...",
+    value: dPrefs.slavik_look || "",
+  });
+  const dosPrefArtInp = el("input", {
+    class: "inp",
+    placeholder: "любимый стиль артов / палитра...",
+    value: dPrefs.art_style || "",
+  });
+  const dosPrefStyleInp = el("input", {
+    class: "inp",
+    placeholder: "формат ответов, голос, обращение...",
+    value: dPrefs.interaction_style || dPrefs.reply_format || "",
+  });
   const dosMinorChk = el("input", { type: "checkbox" });
   dosMinorChk.checked = Boolean(dBound.minor_flag);
   const dosNoShipChk = el("input", { type: "checkbox" });
@@ -313,6 +329,12 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
         appearance: { summary: dosAppInp.value.trim() || null },
         character: { vibe: dosVibeInp.value.trim() || null },
         interests: { hobbies: splitList(dosHobInp.value) },
+        preferences: {
+          ...dPrefs,
+          slavik_look: dosPrefSlavikInp.value.trim() || null,
+          art_style: dosPrefArtInp.value.trim() || null,
+          interaction_style: dosPrefStyleInp.value.trim() || null,
+        },
         lore: { highlights: dosLoreInp.value.trim() || null },
         boundaries: {
           minor_flag: dosMinorChk.checked ? true : null,
@@ -456,6 +478,11 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
       el("div", { class: "grid-2" },
         el("div", {}, el("label", { class: "lbl", text: "Интересы / хобби" }), dosHobInp),
         el("div", {}, el("label", { class: "lbl", text: "Лор и мемы" }), dosLoreInp),
+      ),
+      el("div", { class: "grid-3" },
+        el("div", {}, el("label", { class: "lbl", text: "🎯 Образ Славика для него" }), dosPrefSlavikInp),
+        el("div", {}, el("label", { class: "lbl", text: "🎯 Стиль артов" }), dosPrefArtInp),
+        el("div", {}, el("label", { class: "lbl", text: "🎯 Формат / подача" }), dosPrefStyleInp),
       ),
       el("div", { class: "row", style: "gap:14px; flex-wrap:wrap; align-items:center" },
         el("label", { class: "row", style: "gap:6px; cursor:pointer" }, dosMinorChk, el("span", { text: "⛔ Несовершеннолетний" })),

@@ -73,9 +73,15 @@ async def test_art_director_context_skips_self_look_on_no_refs_or_alternate_look
         assert "Рисование" in canon_no_refs
 
         canon_alt, _, _ = await pipe.art_director_context(
-            CID, allow_nsfw=True, order_text="Славик в образе взрослого парня в обычной одежде", no_refs=False
+            CID,
+            allow_nsfw=True,
+            order_text="Славик, нарисуй себя на кухне",
+            no_refs=False,
+            requester_preferences={"slavik_look": "всегда рисовать Славика парнем"},
+            requester_name="Усатый Шпион",
         )
         assert "Как он выглядит на картинках" not in canon_alt
+        assert "всегда рисовать Славика парнем" in canon_alt
         assert "Рисование" in canon_alt
     finally:
         await db.close()

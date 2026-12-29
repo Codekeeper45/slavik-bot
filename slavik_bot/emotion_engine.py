@@ -70,6 +70,21 @@ def questions(adult):
             "Взаимное романтическое тепло или личная симпатия",
             "Дружеский чат, деловая тема, разовый стёб или неуместно",
         ),
+        "advisor_mode": dict(
+            type="choice",
+            instructions=(
+                "Нужен ли Славику прямо сейчас скрытый мозговой штурм советника Gemini 4 Helium по этому сообщению? "
+                "Выбирай none на обычную болтовню, быстрый подкол, код, графики и простые запросы. "
+                "Выбирай не-none, когда просят смелую догадку/теорию/вайб-оценку/подборку, эрудицию о мире, нестандартный креатив или расшифровку тонкого подтекста."
+            ),
+            criteria=dict(
+                none="Обычная болтовня, быстрый подкол, код, график, прямое действие инструментами без нужды в предварительной гипотезе советника",
+                theory="Просьба дать смелую догадку, оценить психовозраст/характер/вайб по стилю речи, составить шуточный шип-лист, тир-лист, рейтинг участников, разбор лора или теорию по косвенным уликам",
+                world="Узнавание песни, игры, аниме, персонажа, мема, культурной отсылки или редкого энциклопедического факта",
+                creative="Нестандартный творческий сюжет, пародия, угадайка, смешной разгон или яркий образный ход",
+                intent="Скрытый сарказм, двойное дно или сложный социальный намёк, где буквальное чтение ошибётся",
+            ),
+        ),
     }
     if adult:
         q["lust_pull"] = flag(
@@ -131,6 +146,31 @@ def parse_answers(answers, adult):
     # Calibrated 4-level SystemOne score is 0..3; guard against finite range.
     u = number(raw_score, 3)
     return a, f, u, stop, mutual, p_a, p_f
+
+
+def parse_advisor_mode(answers, adult):
+    """Extract pure-AI `advisor_mode` choice (`none|theory|world|creative|intent`) from `gemini-decision-2` answers."""
+    if not isinstance(answers, dict) or "advisor_mode" not in answers:
+        return "none", 0.0
+    probs = (answers.get("advisor_mode") or {}).get("probabilities") or {}
+    valid = ("none", "theory", "world", "creative", "intent")
+    ranked = sorted(
+        ((float(v), k) for k, v in probs.items() if k in valid),
+        reverse=True,
+    )
+    if not ranked:
+        return "none", 0.0
+    top_p, top_k = ranked[0]
+    if top_k == "none":
+        # If non-none modes together clearly outweigh `none`, pick the leading specialist mode
+        non_none = [(p, k) for p, k in ranked if k != "none"]
+        if non_none and sum(p for p, _ in non_none) >= 0.58 and non_none[0][0] >= 0.36:
+            return non_none[0][1], non_none[0][0]
+        return "none", top_p
+    second_p = ranked[1][0] if len(ranked) > 1 else 0.0
+    if top_p >= 0.42 and (top_p - second_p) >= 0.08:
+        return top_k, top_p
+    return "none", top_p
 
 
 def decay(state, elapsed):
@@ -240,18 +280,23 @@ class TurnAffect:
     anchor: str = ""
     levels: tuple = ()
     stop: bool = False
+    advisor_mode: str = "none"
 
 
-def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, adult=True):
+def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, adult=True, advisor_mode: str = "none"):
     eff_pins = [k for k in pins if adult or k not in NSFW_ONLY_CARDS]
     pin_set = set(eff_pins)
     chosen = {k: 2 for k in eff_pins}
+    eff_adv = str(advisor_mode or "none").strip().lower()
+    if eff_adv not in ("none", "theory", "world", "creative", "intent"):
+        eff_adv = "none"
     if stop:
         return TurnAffect(
             "У собеседника беда или обозначена граница. Без игры, колкостей и флирта — спокойно и по-человечески.",
             "Сейчас бережно, без игры и колкостей." if mode == "hybrid" else "",
             (),
             stop=True,
+            advisor_mode="none",
         )
     distant = state["r"] >= 0.35
     for k in state["active"]:
@@ -271,7 +316,7 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, a
             if k not in pin_set:
                 chosen.pop(k, None)
     if not chosen and not distant:
-        return TurnAffect()
+        return TurnAffect(advisor_mode=eff_adv)
     tone, guides = [], []
     for k, intensity in chosen.items():
         if k in CARDS:
@@ -297,6 +342,7 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, a
         anchor_line if mode == "hybrid" else "",
         tuple(chosen.items()),
         stop=False,
+        advisor_mode=eff_adv,
     )
 
 
@@ -455,11 +501,16 @@ class Appraisal:
                     excluded_models={"scaledown"},
                 )
                 signal = parse_answers(result["answers"], adult)
+                adv_mode, adv_prob = parse_advisor_mode(result["answers"], adult)
+                if signal[3]:
+                    adv_mode = "none"
                 self.metrics.update(
                     assessed=True,
                     decision_ms=round(1000 * (time.monotonic() - self.started)),
                     provider=result.get("model", ""),
                     strength=round(signal[2], 3),
+                    advisor_mode=adv_mode,
+                    advisor_prob=round(adv_prob, 3),
                 )
                 for field, card in zip(("affect", "facet"), signal[:2]):
                     if card not in NSFW_ONLY_CARDS:
@@ -475,9 +526,13 @@ class Appraisal:
                     base=signal[1] == "base",
                     mutual=signal[4],
                     adult=adult,
+                    advisor_mode=adv_mode,
                 )
                 self.metrics["cards"] = [k for k, _ in snap.levels if k not in NSFW_ONLY_CARDS]
                 return snap
+            # Even if emotion_state row wasn't updated (e.g., mode switched mid-flight), still surface pure-AI advisor_mode
+            if adv_mode != "none":
+                return TurnAffect(advisor_mode=adv_mode)
         except Exception as exc:
             log.warning("emotion_v35 unavailable: %s", type(exc).__name__)
         return None

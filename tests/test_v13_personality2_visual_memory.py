@@ -685,9 +685,9 @@ async def test_v13_flooded_theater_vertical_slice_end_to_end(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_v13_hard_budgets_and_style_coach_editor_contract() -> None:
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     raw_s = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
-    assert len(raw_s) < 31100, f"TOOL_SCHEMAS={len(raw_s)} >= 31100"
+    assert len(raw_s) < 32500, f"TOOL_SCHEMAS={len(raw_s)} >= 31100"
 
     p_slavik = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
     s_nsfw = build_static_system_prompt(p_slavik, {"allow_stickers": 1, "allow_nsfw": 1}, [])

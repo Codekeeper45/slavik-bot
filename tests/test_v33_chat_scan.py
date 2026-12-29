@@ -417,5 +417,5 @@ async def test_analysis_job_sender_and_sqlite_first_respecting_erasure(tmp_path:
 
 
 def test_schema_budget_preserved():
-    assert len(TOOL_SCHEMAS) == 55
-    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
+    assert len(TOOL_SCHEMAS) == 56
+    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 32500

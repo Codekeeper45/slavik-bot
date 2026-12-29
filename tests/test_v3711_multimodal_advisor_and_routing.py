@@ -148,9 +148,9 @@ async def test_llm_client_blocks_heavy_gemini_on_free_keys_and_routes_custom_hel
 
 
 def test_style_consult_schema_budget_and_subsystems():
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     raw_len = len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
-    assert raw_len < 31100, f"TOOL_SCHEMAS={raw_len} >= 31100"
+    assert raw_len < 32500, f"TOOL_SCHEMAS={raw_len} >= 31100"
 
     sc_schema = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "style_consult")["function"]
     props = sc_schema["parameters"]["properties"]

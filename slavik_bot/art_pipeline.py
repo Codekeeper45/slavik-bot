@@ -2148,9 +2148,16 @@ class ArtPipeline:
         return "\n".join(lines)
 
     async def art_director_context(
-        self, chat_id: int, *, allow_nsfw: bool, order_text: str, no_refs: bool = False
+        self,
+        chat_id: int,
+        *,
+        allow_nsfw: bool,
+        order_text: str,
+        no_refs: bool = False,
+        requester_preferences: Optional[dict[str, Any]] = None,
+        requester_name: str = "",
     ) -> tuple[str, list[str], list[str]]:
-        """Slavik's taste and look (canon cards), the manner of this chat's last pictures, lessons from earlier ones."""
+        """Slavik's taste and look (canon cards), requester art preferences (0% regex), recent manners, and lessons."""
         canon_parts: list[str] = []
         if getattr(self.db, "conn", None) is not None:
             from .visual_identity import focus
@@ -2160,38 +2167,43 @@ class ArtPipeline:
                     canon_parts.append(visual)
             except Exception as exc:
                 log.debug("visual order context unavailable: %s", exc)
-        # Skip `self_look` (anime-girl sailor avatar) when `no_refs=True` or the order explicitly requests an
-        # alternate look for Slavik (different gender/species/age or rejecting canonical sailor/bow traits),
-        # while keeping `self_look` for role/costume prompts like "Славик в образе пирата".
-        _ord_s = str(order_text or "")
-        _alt_self_look = bool(
-            no_refs
-            or re.search(
-                r"(?<![а-яё])(?:славик\w*|себя|ты|тебя|меня|мне)"
-                r"(?:\s+—|\s+как|\s+в\s+(?:образе|виде)|\s+в)?\s+"
-                r"(?:(?!и(?![а-яё]))[а-яё-]+\s+){0,2}"
-                r"(?<![а-яё])(?:парн(?:я|ю|ем|е)|парень|мужик\w*|викинг\w*|кот(?:а|у|ом|е|ик\w*)?|кошк\w*|собак\w*|робот\w*|колоб\w*|сосиск\w*|старик\w*|дед\w*|девушк\w*|обычн\w+\s+одежд\w*|без\s+(?:берет\w*|матроск\w*|бант\w*))(?![а-яё])"
-                r"|(?<![а-яё])мужск\w+\s+верси\w*(?:\s+(?:славик\w*|тебя|себя))?(?![а-яё])",
-                _ord_s,
-                re.I,
+        # Pure AI + structured preferences (0% regex!):
+        # - Skip default anime-girl `self_look` when `no_refs=True` OR when the requester's dossier has an
+        #   explicit `preferences.slavik_look` (e.g., Spy prefers Slavik drawn as a guy).
+        # - Otherwise pass `self_look` clearly labeled as Slavik's DEFAULT look so Prompt Master AI itself
+        #   decides semantically whenever a prompt explicitly orders a different gender/species/form for Slavik.
+        req_prefs = requester_preferences if isinstance(requester_preferences, dict) else {}
+        req_slavik_look = str(req_prefs.get("slavik_look") or "").strip()
+        if req_slavik_look:
+            who_lbl = str(requester_name or "заказчик").strip()
+            canon_parts.append(
+                f"Постоянное предпочтение заказчика ({who_lbl}) для образа Славика: {req_slavik_look} "
+                "(ПРИОРИТЕТ ВЫШЕ базовой аватарки Славика: рисуй Славика именно в этом образе, "
+                "если текущий заказ явно не просит другой образ)."
             )
-            or (
-                not re.search(r"(?<![а-яё])славик\w*\s+в\s+матроск", _ord_s, re.I)
-                and re.search(
-                    r"(?<![а-яё])(?:без\s+(?:берет\w*|матроск\w*|бант\w*)|(?:в|во)\s+обычн\w+\s+одежд\w*|взросл\w+\s+парн\w*)(?![а-яё])",
-                    _ord_s,
-                    re.I,
-                )
+        req_art_style = str(req_prefs.get("art_style") or "").strip()
+        if req_art_style:
+            who_lbl = str(requester_name or "заказчик").strip()
+            canon_parts.append(
+                f"Любимый стиль артов заказчика ({who_lbl}): {req_art_style} "
+                "(учитывай, если текущий заказ не задаёт другой стиль)."
             )
-        )
-        _canon_slugs = ("self_drawing",) if _alt_self_look else ("self_drawing", "self_look")
+        _skip_default_self_look = bool(no_refs or req_slavik_look)
+        _canon_slugs = ("self_drawing",) if _skip_default_self_look else ("self_drawing", "self_look")
         for slug in _canon_slugs:
             try:
                 row = await self.db.get_lore(slug)
             except Exception:
                 row = None
             if row and str(row.get("content") or "").strip():
-                canon_parts.append(f"{row.get('title') or slug}: {str(row['content']).strip()[:800]}")
+                if slug == "self_look":
+                    canon_parts.append(
+                        f"{row.get('title') or slug} (базовый образ аватарки Славика ПО УМОЛЧАНИЮ — используй, "
+                        "когда рисуешь Славика и текущий заказ НЕ задаёт ему другой пол, возраст, биологический вид или отказ от матроски/берета/банта; "
+                        f"если в заказе для Славика прямо задан иной образ — рисуй строго заказанный): {str(row['content']).strip()[:800]}"
+                    )
+                else:
+                    canon_parts.append(f"{row.get('title') or slug}: {str(row['content']).strip()[:800]}")
         recent: list[str] = []
         try:
             for r in reversed(await self.db.list_recent_art_generations(int(chat_id), limit=6)):
@@ -3564,8 +3576,32 @@ class ArtPipeline:
             for entry, slot in zip(ref_entries, slots):
                 entry["slot"] = slot
 
-            # 2 & 3. Resolve participant list cleanly (no yellow AVATAR pixel banners on individual slots; only cast-sheet when > free slots!)
-            from .tool_domains.batch_helpers import layout_ref_slots, make_avatar_cast_sheet
+            # 2 & 3. Load requester dossier preferences FIRST (ALWAYS, even when include_sender_avatar=False!)
+            # so personal preferences like `slavik_look` suppress female avatar/self_look override automatically.
+            _mem_eng = getattr(self, "memory_engine", None) or getattr(self.db, "memory_engine", None)
+            if _mem_eng is None and self.db is not None:
+                try:
+                    from .memory_engine import MemoryEngine
+                    _mem_eng = MemoryEngine(self.db)
+                except Exception:
+                    _mem_eng = None
+            req_art_prefs_bundle: dict[str, Any] = {"preferences": {}, "boundaries": {}, "display_name": "", "summary_line": "", "slavik_look": ""}
+            if _mem_eng is not None and int(job.user_id or 0) > 0:
+                try:
+                    from .memory_engine.dossiers import get_requester_art_preferences
+                    req_art_prefs_bundle = await get_requester_art_preferences(
+                        _mem_eng,
+                        job.chat_id,
+                        int(job.user_id),
+                        extra_chat_ids=_allowed_rcids,
+                    )
+                except Exception:
+                    pass
+            req_prefs = req_art_prefs_bundle.get("preferences") or {}
+            req_slavik_look = str(req_art_prefs_bundle.get("slavik_look") or "").strip()
+
+            # Resolve participant list cleanly (multi-sheet cast up to 18 avatars @ 416px when > free slots!)
+            from .tool_domains.batch_helpers import layout_ref_slots_multi, make_avatar_cast_sheet
             # Only references Slavik passed explicitly go into the image (AGENTS.md p.2): no Prompt-Master guesses,
             # no name-matching on the request text. Reviews #1417/#1427/#1587/#1588: foreign avatars leaked in.
             _want_sender_av = bool(include_sender_avatar)
@@ -3576,7 +3612,7 @@ class ArtPipeline:
                 me_uid = 0
             all_pnames = list(dict.fromkeys([str(x).strip() for x in (participant_names or []) if str(x).strip()]))
 
-            pending_avs: list[tuple[str, str, str, tuple[bytes, str]]] = []   # (name, username, label, avatar)
+            pending_avs: list[tuple[str, str, str, tuple[bytes, str], bool]] = []   # (name, username, label, avatar, is_self_avatar)
             if _want_sender_av:
                 av = await self._fetch_avatar(client, job.user_id)
                 if av:
@@ -3586,19 +3622,27 @@ class ArtPipeline:
                         _sender_un = str(getattr(_u_ent, "username", "") or "")
                     except Exception:
                         _sender_un = ""
-                    pending_avs.append((job.user_name, _sender_un, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av))
+                    pending_avs.append((job.user_name, _sender_un, f"{job.user_name} (@{_sender_un})" if _sender_un else job.user_name, av, False))
                     seen_uids.add(job.user_id)
             unresolved_people: list[str] = []
             if _want_sender_av and job.user_id not in seen_uids:
                 unresolved_people.append(job.user_name or str(job.user_id))
+            skipped_self_av_for_pref = False
             for pname in all_pnames[:MAX_ART_PARTICIPANTS]:
                 resolved = await self._resolve_participant_across_chats(client, job.chat_id, str(pname), _allowed_rcids)
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, uname_r = resolved
+                    is_me = bool(me_uid and int(uid_r) == int(me_uid))
+                    if is_me and req_slavik_look:
+                        # Requester explicitly saved an alternate Slavik look in `preferences.slavik_look`:
+                        # do NOT attach the default female Telegram avatar PNG so diffusion doesn't lock gender!
+                        skipped_self_av_for_pref = True
+                        seen_uids.add(uid_r)
+                        continue
                     av = await self._fetch_avatar(client, uid_r)
                     if av:
                         un_s = str(uname_r or "")
-                        pending_avs.append((name_r, un_s, f"{name_r} (@{un_s})" if un_s else name_r, av))
+                        pending_avs.append((name_r, un_s, f"{name_r} (@{un_s})" if un_s else name_r, av, is_me))
                         seen_uids.add(uid_r)
                     else:
                         unresolved_people.append(name_r or str(pname))
@@ -3606,33 +3650,45 @@ class ArtPipeline:
                     unresolved_people.append(str(pname))
             # Index avatars by unique slot key so two members sharing display_name never overwrite each other
             av_keys = [str(i) for i in range(len(pending_avs))]
-            _, av_single_k, av_sheet_k, av_dropped_k = layout_ref_slots(["x"] * len(ref_images), av_keys)
+            _, av_single_k, av_sheets_k, av_dropped_k = layout_ref_slots_multi(["x"] * len(ref_images), av_keys)
             for sk in av_single_k:
-                nm, un_s, lbl, av = pending_avs[int(sk)]
+                nm, un_s, lbl, av, is_me_av = pending_avs[int(sk)]
                 ref_images.append(av)
                 slot_n += 1
                 slots.append(slot_n)
-                ref_labels.append(f"Reference image #{slot_n} is the Telegram avatar/character of {nm} — preserve their recognizable appearance/face/character style from this avatar!")
-                gen_ref_labels.append(f"Image #{slot_n}: character appearance reference for {nm}")
+                if is_me_av:
+                    ref_labels.append(
+                        f"Reference image #{slot_n} is the default Telegram avatar of {nm} — use this recognizable appearance by default, "
+                        "UNLESS the order or requester preferences explicitly specify a different gender, species, age, or form for Slavik!"
+                    )
+                    gen_ref_labels.append(
+                        f"Image #{slot_n}: default character appearance reference for {nm} (override if prompt requests a different gender/form for Slavik)"
+                    )
+                else:
+                    ref_labels.append(f"Reference image #{slot_n} is the Telegram avatar/character of {nm} — preserve their recognizable appearance/face/character style from this avatar!")
+                    gen_ref_labels.append(f"Image #{slot_n}: character appearance reference for {nm}")
                 ref_sources.append(f"аватар {nm}")
                 ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "slot": slot_n})
-            if av_sheet_k:
-                sheet_items = [pending_avs[int(sk)] for sk in av_sheet_k]
+            for sh_idx, sheet_keys in enumerate(av_sheets_k, 1):
+                if not sheet_keys:
+                    continue
+                sheet_items = [pending_avs[int(sk)] for sk in sheet_keys]
                 sheet_img = await asyncio.to_thread(
-                    make_avatar_cast_sheet, [(nm, av[0], av[1]) for nm, _un, _lbl, av in sheet_items], tile=416
+                    make_avatar_cast_sheet, [(nm, av[0], av[1]) for nm, _un, _lbl, av, _ime in sheet_items], tile=416
                 )
                 ref_images.append(sheet_img)
                 slot_n += 1
                 slots.append(slot_n)
-                cast_list_s = ", ".join(f"{i + 1}. {nm}" for i, (nm, _, _, _) in enumerate(sheet_items))
+                cast_list_s = ", ".join(f"{i + 1}. {nm}" for i, (nm, _, _, _, _) in enumerate(sheet_items))
+                sh_tag = f" #{sh_idx}/{len(av_sheets_k)}" if len(av_sheets_k) > 1 else ""
                 ref_labels.append(
-                    f"Reference image #{slot_n} is a CAST SHEET of {len(sheet_items)} chat members' Telegram avatars; each numbered "
+                    f"Reference image #{slot_n} is CAST SHEET{sh_tag} of {len(sheet_items)} chat members' Telegram avatars; each numbered "
                     f"tile is captioned with the member's name: {cast_list_s}. "
                     "Draw EACH of them as a separate recognizable character taken from their own tile; never draw the sheet, grid or captions."
                 )
-                gen_ref_labels.append(f"Image #{slot_n}: captioned avatar cast sheet ({cast_list_s}); draw each character separately without grid/captions")
-                ref_sources.append(f"аватары одной сеткой: {', '.join(nm for nm, _, _, _ in sheet_items)}")
-                for nm, un_s, _lbl, _av in sheet_items:
+                gen_ref_labels.append(f"Image #{slot_n}: captioned avatar cast sheet{sh_tag} ({cast_list_s}); draw each character separately without grid/captions")
+                ref_sources.append(f"аватары сеткой{sh_tag}: {', '.join(nm for nm, _, _, _, _ in sheet_items)}")
+                for nm, un_s, _lbl, _av, _ime in sheet_items:
                     ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "cast_sheet": True, "slot": slot_n})
             for sk in av_dropped_k:
                 nm = pending_avs[int(sk)][0]
@@ -3652,16 +3708,12 @@ class ArtPipeline:
                 f"{lr.get('title', '')}: {str(lr.get('content') or '')[:320]}"
                 for lr in pre_lore if str(lr.get("content") or "").strip()
             ]
-            # v37.28: Pull appearance/character/boundary hints for mentioned participants & OCs from structured dossiers!
+            # v37.28.1: Pull appearance/character/boundary/preference hints for mentioned participants, OCs & ALWAYS the requester!
             try:
-                _mem_eng = getattr(self, "memory_engine", None) or getattr(self.db, "memory_engine", None)
-                if _mem_eng is None and self.db is not None:
-                    from .memory_engine import MemoryEngine
-                    _mem_eng = MemoryEngine(self.db)
                 if _mem_eng is not None:
                     from .memory_engine.dossiers import get_art_dossier_hints
                     _d_names = list(dict.fromkeys(list(participant_names or ()) + expected_people_all))
-                    _d_uids = [int(job.user_id)] if (include_sender_avatar and int(job.user_id or 0) > 0) else []
+                    _d_uids = [int(job.user_id)] if int(job.user_id or 0) > 0 else []
                     _d_hints, _ = await get_art_dossier_hints(_mem_eng, job.chat_id, names=_d_names, user_ids=_d_uids)
                     for _dh in _d_hints:
                         if _dh not in pre_lore_ctx:
@@ -3669,6 +3721,12 @@ class ArtPipeline:
             except Exception:
                 pass
             order_ctx = await self.order_context(job.chat_id, job.ask, thread_id=int(thread_id or 0))
+            if req_art_prefs_bundle.get("summary_line"):
+                req_who = req_art_prefs_bundle.get("display_name") or job.user_name or f"id={job.user_id}"
+                pref_note = f"Постоянные предпочтения заказчика ({req_who}): {req_art_prefs_bundle['summary_line']}."
+                if skipped_self_av_for_pref:
+                    pref_note += " (Дефолтная женская аватарка Славика не прикреплена из-за предпочтения slavik_look.)"
+                order_ctx = pref_note + "\n" + order_ctx
             if expected_people_all:
                 order_ctx = f"Аватары загружены: {job_avatar_people}. Без аватара: {unresolved_people}.\n" + order_ctx
             if job.ask.get("exact_caption"):
@@ -3677,9 +3735,12 @@ class ArtPipeline:
                 order_ctx += "\nПроверь кому принадлежит деталь, её положение в кадре и что должно остаться без изменений."
             if use_prompt_master:
                 context = self.art_director_context(
-                    job.chat_id, allow_nsfw=allow_nsfw,
+                    job.chat_id,
+                    allow_nsfw=allow_nsfw,
                     order_text=f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}",
                     no_refs=bool(no_refs),
+                    requester_preferences=req_prefs,
+                    requester_name=str(req_art_prefs_bundle.get("display_name") or job.user_name or ""),
                 )
                 if concepts_task is not None:
                     (art_canon, recent_styles, art_lessons_now), creative_ideas = await asyncio.gather(
@@ -3891,7 +3952,7 @@ class ArtPipeline:
                             order=(job.ask or {}).get("text") or job.raw_request, full_order=job.full_order, remark=remark,
                             image_part=await asyncio.to_thread(_vision_part, img_bytes, mime, 1280, 88),
                             original_part=original, ref_parts=ref_thumbs,
-                            can_redo=not redone, can_say=not as_sticker, redone=redone, thread_id=int(thread_id or 0),
+                            can_redo=not redone, can_say=not as_sticker, redone=redone, edit_mode=bool(edit_mode), thread_id=int(thread_id or 0),
                         )
 
                         if not decision.available:

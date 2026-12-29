@@ -438,7 +438,9 @@ async def test_revise_job_while_running(ctx):
 
 
 async def test_unlinked_not_consumed(ctx):
+    """Unlinked standalone messages (reply_to_msg_id=None) must NOT leak into an unrelated running turn
+    (prevents double replies like Geometry901 #234558 during #234556)."""
     u=TurnUpdates(ctx.msg_id)
     await ctx.db.save_message(ctx.chat_id,ctx.msg_id+1,ctx.sender_id,"Автор","",None,"покажи ещё график")
-    assert "график" in await u.consume(ctx)
+    assert await u.consume(ctx) == ""
     assert not u.new_ids and not await u.poll(ctx)

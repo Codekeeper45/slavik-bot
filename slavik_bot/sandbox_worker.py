@@ -200,28 +200,35 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             cls._DEJAVU_CMAP = None
         return cls._DEJAVU_CMAP
 
-    def clean_plot_label(self, text: str, max_len: int = 32) -> str:
+    def clean_plot_label(self, text: str, max_len: int = 32, fallback: str = "") -> str:
         """Clean Telegram display names for matplotlib/DejaVu Sans using exact font glyph cmap + NFKC
-        (turns Math-Bold '𝐅𝐚𝐥𝐜𝐨𝐧' -> 'Falcon', '𝔩𝔢𝔳𝔢𝔯' -> 'lever', strips runes/emojis/Zalgo so ZERO Glyph warnings occur!)."""
-        s = unicodedata.normalize("NFKC", str(text or ""))
+        (turns Math-Bold '𝐅𝐚𝐥𝐜𝐨𝐧' -> 'Falcon', '𝔩𝔢𝔳𝔢𝔯' -> 'lever', strips runes/emojis/Zalgo so ZERO Glyph warnings occur!).
+        If all characters are unsupported (e.g. `‌‌‎꧁`), falls back to cleaned `fallback` (such as `@username`) or 'user'."""
         cmap = self._get_dejavu_cmap()
-        chars = []
-        for ch in s:
-            cat = unicodedata.category(ch)
-            if cat in ("Mn", "Me", "Cf", "Cs", "Co", "Cn"):
-                continue
-            code = ord(ch)
-            # Always drop dingbats/emoji symbols even if monochrome fallback exists, plus non-BMP
-            if code >= 0xFE00 or (0x2600 <= code <= 0x27BF) or (0x2B00 <= code <= 0x2BFF):
-                continue
-            if cmap is not None:
-                if code not in cmap:
+
+        def _filter_str(raw: str) -> str:
+            s = unicodedata.normalize("NFKC", str(raw or ""))
+            chars = []
+            for ch in s:
+                cat = unicodedata.category(ch)
+                if cat in ("Mn", "Me", "Cf", "Cs", "Co", "Cn"):
                     continue
-            else:
-                if code >= 0x2500:
+                code = ord(ch)
+                # Always drop dingbats/emoji symbols even if monochrome fallback exists, plus non-BMP
+                if code >= 0xFE00 or (0x2600 <= code <= 0x27BF) or (0x2B00 <= code <= 0x2BFF):
                     continue
-            chars.append(ch)
-        cleaned = re.sub(r"\s+", " ", "".join(chars)).strip()
+                if cmap is not None:
+                    if code not in cmap:
+                        continue
+                else:
+                    if code >= 0x2500:
+                        continue
+                chars.append(ch)
+            return re.sub(r"\s+", " ", "".join(chars)).strip()
+
+        cleaned = _filter_str(text)
+        if not cleaned and fallback:
+            cleaned = _filter_str(fallback)
         if not cleaned:
             cleaned = "user"
         lim = max(6, int(max_len or 32))

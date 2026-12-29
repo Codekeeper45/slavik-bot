@@ -225,8 +225,8 @@ async def test_v320_web_inspect_image_compare_msg_id_and_memo():
 
 
 def test_v320_budgets_strictly_respected():
-    assert len(TOOL_SCHEMAS) == 55
-    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31100
+    assert len(TOOL_SCHEMAS) == 56
+    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 32500
     s_sfw = p_mod.build_static_system_prompt(p_mod.DEFAULT_PERSONAS[0], {"chat_id": -10, "allow_nsfw": 0}, [])
     s_nsfw = p_mod.build_static_system_prompt(p_mod.DEFAULT_PERSONAS[0], {"chat_id": -10, "allow_nsfw": 1}, [])
     assert len(s_sfw) < 15600

@@ -737,12 +737,15 @@ class SlavikUserbot:
         t0 = float((trig or {}).get("ts") or 0.0)
         thr = int((trig or {}).get("thread_id") or thread_id or 0)
         out: list[dict[str, Any]] = []
+        other_spoke = False
         for row in await self.db.get_messages_since(chat_id, int(msg_id), limit=80):
+            if int(row.get("thread_id") or 0) != thr:
+                continue
             if row.get("is_bot") or int(row.get("sender_id") or 0) != int(sender_id):
+                if not row.get("is_bot"):
+                    other_spoke = True
                 continue
             if (int(chat_id), int(row.get("msg_id") or 0)) in self._series_map():
-                continue
-            if int(row.get("thread_id") or 0) != thr:
                 continue
             if t0 and float(row.get("ts") or 0.0) - t0 > self.SERIES_WINDOW_SEC:
                 break
@@ -756,6 +759,16 @@ class SlavikUserbot:
                 tgt = await self.db.get_message_by_id(chat_id, rid)
                 if tgt and not tgt.get("is_bot") and int(tgt.get("sender_id") or 0) != int(sender_id):
                     break
+            # If someone else already spoke after msg_id and this author posted an unlinked bare sticker/GIF
+            # (no text, no reply to msg_id), it reacts to the intervening chat (e.g. Geometry901 #234561), NOT to #msg_id!
+            # Follow-up reference photos/files (`фото`/`документ`) still attach cleanly to the user's request.
+            if (
+                other_spoke
+                and not txt
+                and rid != int(msg_id)
+                and str(row.get("media_type") or "").strip().lower() in ("стикер", "гифка", "sticker", "gif")
+            ):
+                break
             if not txt and not str(row.get("media_desc") or "").strip():
                 continue
             out.append(row)
@@ -3615,7 +3628,7 @@ class SlavikUserbot:
                 res = await self.llm.chat_complete(
                     [{"role": "user", "content": (
                         f"Ты Славик. Участник {sname} только что написал в чат и сразу удалил своё сообщение. "
-                        "Скинь ОДНУ короткую сухую ироничную реплику (2–7 слов, без кавычек, без `!` и без клише вроде «поздно, я всё видел ахаха» — каждый раз по-новому, живым языком). "
+                        "Скинь ОДНУ короткую сухую ироничную реплику (2–7 слов, с Заглавной, без кавычек, без точки в конце, без `!`, без длинного тире « — » и без клише вроде «поздно, я всё видел ахаха» — каждый раз по-новому, живым языком). "
                         "СТРОГО не цитируй и не пересказывай удалённый текст — человек мог удалить что-то личное. "
                         "Не идёт шутка — ответь `[SILENT]`."
                     )}],
@@ -3624,6 +3637,9 @@ class SlavikUserbot:
             line = (res.get("content") or "").strip().strip('"«»')
             if re.fullmatch(r"\s*`?\[?\s*SILENT\s*\]?`?\s*\.?\s*", line, flags=re.I):
                 return
+            line = re.sub(r"\s+[—–]\s+", ", ", line).strip()
+            if len(line) <= 120 and line.endswith(".") and not line.endswith(".."):
+                line = line[:-1].rstrip()
             if line and len(line) < 120 and txt.lower()[:20] not in line.lower():
                 try:
                     receipts = await self.sender.send_burst(
@@ -5702,6 +5718,10 @@ class SlavikUserbot:
             style_coach_block = ""
             style_coach_echo = ""
             _sc_bg_task: Optional[asyncio.Task] = None
+            _helium_advisor_task: Optional[asyncio.Task] = None
+            _helium_advisor_mode = ""
+            _helium_advisor_joined = False
+            _helium_advisor_started_t0 = 0.0
             _sc_delivery_stage = ""
             _sc_generated = False
             _sc_overlap_ms = 0
@@ -5877,6 +5897,57 @@ class SlavikUserbot:
                 )
                 if origin_note:
                     dyn_ctx += "\n\nИсточники воспоминаний\n" + origin_note
+
+            # v37.28.1 (Pure-AI Zero-Regex Advisor Routing): When Appraisal's `gemini-decision-2` selects
+            # `advisor_mode` (`theory|world|creative|intent`), launch Gemini 4 Helium in parallel (even under
+            # `consult_only`!), supplying chat dossier/boundaries digest + recent tail so Terra never falls
+            # into RLHF refusals on playful vibe/age/ship/tier-list or world-knowledge tasks.
+            _auto_adv_mode = str(getattr(affect, "advisor_mode", "none") or "none").strip().lower()
+            if (
+                _auto_adv_mode in ("theory", "world", "creative", "intent")
+                and not affect.stop
+                and trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous")
+                and hasattr(self.llm, "chat_complete")
+            ):
+                _helium_advisor_mode = _auto_adv_mode
+                _helium_advisor_started_t0 = time.monotonic()
+
+                async def _run_auto_helium_advisor() -> dict[str, Any]:
+                    from .style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, generate_multimodal_advisor_advice
+                    from .memory_engine.dossiers import format_chat_dossiers_digest
+                    _d_digest = ""
+                    if self.memory_engine is not None:
+                        try:
+                            _peer_ids_adv = [int(g["chat_id"]) for g in (shared_groups or ()) if int(g.get("chat_id") or 0) < 0]
+                            _d_digest = await format_chat_dossiers_digest(
+                                self.memory_engine, chat_id, extra_chat_ids=_peer_ids_adv, max_chars=1600
+                            )
+                        except Exception:
+                            _d_digest = ""
+                    _adv_mdl = (
+                        _sc_h_mdl
+                        or str(await self.db.get_setting("style_coach_helium_model", "") or "").strip()
+                        or DEFAULT_CREATIVE_ADVISOR_MODEL
+                    )
+                    return await generate_multimodal_advisor_advice(
+                        self.llm,
+                        mode=_auto_adv_mode,
+                        chat_id=chat_id,
+                        chat_title=str(chat.get("title") or chat_id),
+                        goal=str(trigger_text or "")[:800],
+                        facts=str(shared_recall or "")[:3000],
+                        recent_msgs=recent,
+                        model=_adv_mdl,
+                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                        owner_id=int(self.settings.owner_id or 0),
+                        timeout=12.0,
+                        affect_card=affect.coach,
+                        trigger_text=str(trigger_text or ""),
+                        sender_name=sender_name,
+                        extra_context=_d_digest,
+                    )
+
+                _helium_advisor_task = asyncio.create_task(_run_auto_helium_advisor())
             enrichment_bundle = (
                 _enrichment.result()
                 if (_enrichment.done() and not _enrichment.cancelled() and _enrichment.exception() is None)
@@ -6210,8 +6281,35 @@ class SlavikUserbot:
                     if getattr(self, "_historical_shadow", False) and getattr(self, "_shadow_compact", False):
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
+            if _helium_advisor_task is not None:
+                try:
+                    _h_rem = min(4.5, max(0.6, 5.5 - (time.monotonic() - _helium_advisor_started_t0)))
+                    _h_res = await asyncio.wait_for(asyncio.shield(_helium_advisor_task), timeout=_h_rem)
+                    if isinstance(_h_res, dict) and _h_res.get("ok") and str(_h_res.get("idea") or "").strip():
+                        _helium_advisor_joined = True
+                        _h_blk = (
+                            f"### МНЕНИЕ СОВЕТНИКА GEMINI 4 HELIUM (режим: {_helium_advisor_mode}; "
+                            "сырьё и смелый угол зрения — проверка фактов, инструменты и финальное решение за тобой)\n"
+                            + str(_h_res["idea"]).strip()[:1400]
+                        )
+                        style_coach_block = "\n\n".join(filter(None, (style_coach_block, _h_blk)))
+                        emit_event(
+                            "helium_auto_advisor",
+                            chat_id=chat_id,
+                            user_id=sender_id,
+                            msg_id=msg_id,
+                            turn_id=turn_id,
+                            ms=int(_h_res.get("latency_ms") or 0),
+                            ok=True,
+                            echo_info=False,
+                            data={"mode": _helium_advisor_mode, "model": str(_h_res.get("model") or ""), "stage": "step1"},
+                        )
+                except asyncio.TimeoutError:
+                    pass
+                except Exception as _he:
+                    log.debug("Auto Helium advisor skipped: %s", _he)
         except BaseException:
-            for _t in (_sc_bg_task, _s1_bg_task, _vec_warm_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
+            for _t in (_helium_advisor_task, _sc_bg_task, _s1_bg_task, _vec_warm_task, _art_orig_task, _traces_task, _native_vis_task, _terra_inputs, _enrichment):
                 if _t is not None and not _t.done():
                     _t.cancel()
             raise
@@ -6311,7 +6409,8 @@ class SlavikUserbot:
                 log.debug("series lookup skipped chat=%s msg=%s: %s", chat_id, msg_id, _ser_e)
                 series_rows = []
         series_ids = [int(r["msg_id"]) for r in series_rows]
-        reply_anchor = series_ids[-1] if series_ids else int(msg_id)
+        _text_series_ids = [int(r["msg_id"]) for r in series_rows if str(r.get("text") or "").strip()]
+        reply_anchor = _text_series_ids[-1] if _text_series_ids else int(msg_id)
         if series_rows:
             _ser_note = self._series_note(series_rows, sender_name)
             if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
@@ -6619,6 +6718,35 @@ class SlavikUserbot:
                             style_coach_echo = echo_for_turn(
                                 str(style_coach_res["hint"]), intensity=style_coach_res.get("intensity") or _sc_int
                             )
+                if (
+                    not _helium_advisor_joined
+                    and _helium_advisor_task is not None
+                    and _helium_advisor_task.done()
+                    and not _helium_advisor_task.cancelled()
+                    and _helium_advisor_task.exception() is None
+                ):
+                    _h_late = _helium_advisor_task.result()
+                    if isinstance(_h_late, dict) and _h_late.get("ok") and str(_h_late.get("idea") or "").strip():
+                        _helium_advisor_joined = True
+                        _h_late_blk = (
+                            f"\n\n### МНЕНИЕ СОВЕТНИКА GEMINI 4 HELIUM (режим: {_helium_advisor_mode})\n"
+                            + str(_h_late["idea"]).strip()[:1400]
+                        )
+                        if tool_idxs:
+                            messages[tool_idxs[-1]]["content"] += _h_late_blk
+                        else:
+                            messages.append({"role": "user", "content": _h_late_blk.strip()})
+                        emit_event(
+                            "helium_auto_advisor",
+                            chat_id=chat_id,
+                            user_id=sender_id,
+                            msg_id=msg_id,
+                            turn_id=turn_id,
+                            ms=int(_h_late.get("latency_ms") or 0),
+                            ok=True,
+                            echo_info=False,
+                            data={"mode": _helium_advisor_mode, "model": str(_h_late.get("model") or ""), "stage": "post_tool"},
+                        )
                 if style_coach_echo and (step > 0 or not _sc_delivery_stage):
                     if tool_idxs:
                         messages[tool_idxs[-1]]["content"] += style_coach_echo
@@ -7150,6 +7278,12 @@ class SlavikUserbot:
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
         finally:
+            if _helium_advisor_task is not None and not _helium_advisor_task.done():
+                _helium_advisor_task.cancel()
+                try:
+                    await _helium_advisor_task
+                except BaseException:
+                    pass
             if _sc_bg_task is not None:
                 if not _sc_bg_task.done():
                     _sc_bg_task.cancel()
@@ -7631,6 +7765,15 @@ class SlavikUserbot:
                 except Exception:
                     pass
             for rc in sent_receipts:
+                _rc_rep = int(rc.get("reply_to") or 0)
+                if _rc_rep > int(msg_id or 0) and _rc_rep not in series_ids:
+                    try:
+                        _rep_row_cov = await self.db.get_message_by_id(chat_id, _rc_rep)
+                        if _rep_row_cov and not _rep_row_cov.get("is_bot") and int(_rep_row_cov.get("sender_id") or 0) == int(sender_id or 0):
+                            series_ids.append(_rc_rep)
+                            self._cover_series(chat_id, [_rc_rep], turn_id)
+                    except Exception:
+                        pass
                 await self._save_bot_message(
                     chat_id,
                     int(rc["msg_id"]),

@@ -108,6 +108,9 @@ def _split_burst_outside_code(raw: str) -> list[str]:
 
 
 _STRUCTURED_PARA_RE = re.compile(r"^(?:\d+[.)]\s|[-•*—–]\s|\||#{1,6}\s|\[expand\])", re.I)
+_BURST_CAP_TAG_RE = re.compile(r"^\s*\[burst\s*[:=]?\s*(\d{1,2})\]\s*", re.I)
+_BURST_CAP_ANY_RE = re.compile(r"\[burst\s*[:=]?\s*\d{1,2}\]\s*", re.I)
+_MAX_AI_EXPLICIT_BURST = 16
 
 
 def split_into_burst(
@@ -117,11 +120,30 @@ def split_into_burst(
     *,
     is_dm: bool = False,
 ) -> list[str]:
-    """Split a Slavik response into 1..max_burst natural short Telegram messages."""
+    """Split a Slavik response into 1..max_burst natural short Telegram messages.
+    Supports an optional AI-controlled `[burst: N]` tag (2..16) at the start of the message when the user
+    explicitly asked for a sequence of separate short messages (0% regex on user text; ignored if burst_enabled=False)."""
     raw = (text or "").strip()
     if not raw:
         return []
+    ai_burst_n = 0
+    m_bc = _BURST_CAP_TAG_RE.match(raw)
+    if m_bc:
+        try:
+            ai_burst_n = max(1, min(_MAX_AI_EXPLICIT_BURST, int(m_bc.group(1))))
+        except ValueError:
+            ai_burst_n = 0
+        raw = raw[m_bc.end():].strip()
+    if not raw:
+        return []
+
+    eff_max_burst = max(1, int(max_burst or 1))
+    if burst_enabled and ai_burst_n > eff_max_burst:
+        eff_max_burst = min(_MAX_AI_EXPLICIT_BURST, ai_burst_n)
+
     raw_len_cap = 1100 if is_dm else 900
+    if ai_burst_n > 3 and burst_enabled:
+        raw_len_cap = max(raw_len_cap, eff_max_burst * 180)
     # Never split if it contains fenced code blocks, explicit [expand]/<blockquote> folds, or long structured reports
     raw_low = raw.lower()
     if not burst_enabled or "```" in raw or "[expand]" in raw_low or "<blockquote" in raw_low or len(raw) > raw_len_cap:
@@ -144,15 +166,14 @@ def split_into_burst(
             for ln in p.splitlines()
             if ln.strip()
         )
-        if 2 <= len(paras) <= max_burst and all(len(p) <= para_cap for p in paras) and not structured_list:
+        if 2 <= len(paras) <= eff_max_burst and all(len(p) <= para_cap for p in paras) and not structured_list:
             parts = paras
         else:
             parts = [raw]
 
-    max_burst = max(1, int(max_burst or 1))
-    if len(parts) > max_burst:
-        head = parts[: max_burst - 1]
-        tail = "\n".join(parts[max_burst - 1 :])
+    if len(parts) > eff_max_burst:
+        head = parts[: eff_max_burst - 1]
+        tail = "\n".join(parts[eff_max_burst - 1 :])
         parts = head + [tail]
 
     # Subtle Slavik punctuation hygiene: strip stray trailing single period on casual short lines
@@ -197,7 +218,8 @@ _MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
 
 
 def strip_quote_tags(text: str) -> str:
-    s = _REPLY_TAG_ANY_RE.sub("", text or "")
+    s = _BURST_CAP_ANY_RE.sub("", text or "")
+    s = _REPLY_TAG_ANY_RE.sub("", s)
     s = _QUOTE_TAG_ANY_RE.sub("", s)
     s = _QUOTE_RESIDUAL_LINE_RE.sub("", s)
     return s.strip()

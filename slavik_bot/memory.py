@@ -231,10 +231,24 @@ _RU_CASE_SUFFIXES = (
 )
 
 
+_INVISIBLE_NAME_CHARS = frozenset({
+    "\u2800",  # Braille Pattern Blank
+    "\u3164",  # Hangul Filler
+    "\u115f",  # Hangul Choseong Filler
+    "\u1160",  # Hangul Jungseong Filler
+    "\uffa0",  # Halfwidth Hangul Filler
+    "\u034f",  # Combining Grapheme Joiner
+})
+
+
 def _clean_unicode_name(text: str) -> str:
-    """Normalize fancy Unicode math/stylized fonts (𝐉𝐚𝐬𝐦𝐢𝐧𝐞, 𝐅𝐚𝐥𝐜𝐨𝐧, 𝙿𝚜𝚒𝕜𝕠𝕞) and strip Zalgo combining marks."""
+    """Normalize fancy Unicode math/stylized fonts (𝐉𝐚𝐬𝐦𝐢𝐧𝐞, 𝐅𝐚𝐥𝐜𝐨𝐧, 𝙿𝚜𝚒𝕜𝕠𝕞) and strip
+    Zalgo combining marks (`Mn`), invisible format characters (`Cf`: ZWNJ/ZWJ/LRM/BOM), and blank fillers."""
     s = unicodedata.normalize("NFKC", str(text or ""))
-    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return "".join(
+        ch for ch in s
+        if unicodedata.category(ch) not in ("Mn", "Cf") and ch not in _INVISIBLE_NAME_CHARS
+    )
 
 
 def _squeeze_repeats(s: str) -> str:
@@ -315,6 +329,15 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
     dn_norm = _norm_ident(dn_raw)
     un_norm = _norm_ident(un_raw)
     if not q_norm:
+        # Symbolic / CJK / ornamental single-glyph nicknames (e.g. `‌‌‎꧁` -> `꧁`)
+        q_vis = re.sub(r"\s+", "", q_raw)
+        dn_vis = re.sub(r"\s+", "", dn_raw)
+        if not q_vis or not dn_vis:
+            return 0.0
+        if q_vis == dn_vis:
+            return 0.97
+        if any(ord(ch) > 127 for ch in q_vis) and q_vis in dn_vis:
+            return 0.88
         return 0.0
 
     # Exact normalized matches

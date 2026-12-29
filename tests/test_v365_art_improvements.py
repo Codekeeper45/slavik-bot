@@ -112,6 +112,8 @@ async def test_prompt_master_budget_pins_and_phase2_rules(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_art_director_context_broadened_alt_self_look(tmp_path: Path):
+    """v37.28.1 (0% regex): requester `preferences.slavik_look` suppresses default anime-girl `self_look` cleanly,
+    while default mode passes `self_look` explicitly marked as overridable by Prompt Master AI."""
     db = Database(tmp_path / "v365_look.db")
     await db.connect()
     try:
@@ -119,24 +121,22 @@ async def test_art_director_context_broadened_alt_self_look(tmp_path: Path):
             await db.upsert_lore(it["slug"], it["title"], it["aliases"], it["content"], "", "global")
         pipe = ArtPipeline(settings=Settings(db_path=tmp_path / "v365_look.db"), db=db, llm=SimpleNamespace(), sender=None, quotas=None)  # type: ignore[arg-type]
 
-        for alt_order in (
-            "славик как суровый викинг",
-            "нарисуй Славика без берета и матроски",
-            "Славик в образе взрослого парня в обычной одежде",
-            "мужская версия Славика",
-            "Славик в образе кошки",
-            "нарисуй себя как девушку в худи",
-        ):
-            canon, _, _ = await pipe.art_director_context(CID, allow_nsfw=True, order_text=alt_order, no_refs=False)
-            assert "Как он выглядит на картинках" not in canon, f"Should drop self_look for: {alt_order!r}"
+        canon_pref, _, _ = await pipe.art_director_context(
+            CID,
+            allow_nsfw=True,
+            order_text="нарисуй себя с кофе",
+            no_refs=False,
+            requester_preferences={"slavik_look": "взрослый парень в обычной одежде"},
+            requester_name="Шпион",
+        )
+        assert "Как он выглядит на картинках" not in canon_pref
+        assert "взрослый парень в обычной одежде" in canon_pref
 
-        for keep_order in (
-            "Славик в образе пирата",
-            "Иван как суровый викинг, а рядом Славик в матроске",
-            "нарисуй Славика и BVS как антропоморфную сосиску",
-        ):
-            canon_keep, _, _ = await pipe.art_director_context(CID, allow_nsfw=True, order_text=keep_order, no_refs=False)
-            assert "Как он выглядит на картинках" in canon_keep, f"Should KEEP self_look for: {keep_order!r}"
+        canon_keep, _, _ = await pipe.art_director_context(
+            CID, allow_nsfw=True, order_text="Славик в образе пирата", no_refs=False
+        )
+        assert "Как он выглядит на картинках" in canon_keep
+        assert "ПО УМОЛЧАНИЮ" in canon_keep
     finally:
         await db.close()
 

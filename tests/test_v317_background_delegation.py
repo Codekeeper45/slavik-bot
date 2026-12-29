@@ -65,7 +65,7 @@ def _make_ctx(
 
 
 def test_schema_and_prompt_budgets_unchanged():
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31_100
     assert bt.TOOL_SCHEMA["function"]["name"] == "background_task"
     assert "background_task" not in [t["function"]["name"] for t in TOOL_SCHEMAS]
