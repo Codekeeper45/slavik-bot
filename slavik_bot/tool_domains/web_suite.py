@@ -17,6 +17,7 @@ from ..social_media import (
     detect_social_platform,
     enrich_social_urls,
     extract_social_post,
+    is_private_telegram_url,
     resolve_platform_domains,
     social_download_headers,
 )
@@ -1608,12 +1609,16 @@ class WebSuiteMixin:
         if memo_key in _fetch_memo:
             return _fetch_memo[memo_key]
 
-        # 0. Social media post extractor (Instagram / X / TikTok — ported from Raxel_bot)
+        # 0. Social media post extractor (Instagram / X / TikTok / Telegram)
+        if is_private_telegram_url(u):
+            return f"[TELEGRAM] Приватная ссылка Telegram ({u}): инвайт или /c/ недоступны через публичный веб."
         if detect_social_platform(u) is not None:
             try:
                 sp = await extract_social_post(u)
                 if sp and sp.ok:
                     return sp.format_text(max_text_chars=4500)
+                if sp and sp.platform == "telegram" and sp.error_code in ("deleted", "private"):
+                    return sp.format_text(max_text_chars=1200)
             except Exception as se:
                 log.debug("Social fetch_url bypass skipped for %s: %s", u[:80], se)
 

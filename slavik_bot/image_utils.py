@@ -153,6 +153,7 @@ def build_vision_fallback_chain(
         _add(a_clean)
 
     has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
+    has_opencode = bool(getattr(settings, "opencode_go_api_key", "")) if settings is not None else False
     has_cliproxy = bool(getattr(settings, "cliproxy_api_key", "")) if settings is not None else False
     has_google = bool(getattr(settings, "google_genai_api_keys", ())) if settings is not None else False
     has_custom = bool(
@@ -163,6 +164,11 @@ def build_vision_fallback_chain(
     # Direct official Google GenAI Free Tier pool (never CLIProxy/Antigravity) when official keys are configured.
     if has_google and not allow_nsfw:
         _add("gemini-3.5-flash-lite")
+
+    # OpenCode Go multimodal fallbacks (fast, cheap allowance: muse-ember-1.1 + deepseek-v4.1-flash).
+    if has_opencode and not (llm is not None and hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled()):
+        _add("opencode-go/muse-ember-1.1")
+        _add("opencode-go/deepseek-v4.1-flash")
 
     # CliProxy multimodal pool (gpt-6.1-terra -> gpt-6.2-sol -> gpt-6-luna) + OpenRouter backup.
     # No CLIProxy Gemini here: bare `gemini-*` ONLY enters the chain when `has_google` (official API keys) is True.

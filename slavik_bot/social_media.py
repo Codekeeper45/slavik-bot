@@ -343,7 +343,7 @@ def canonicalize_tiktok_url(url: str) -> Optional[str]:
     return None
 
 
-def _is_private_telegram_url(url: str) -> bool:
+def is_private_telegram_url(url: str) -> bool:
     raw = (url or "").strip()
     if not raw.startswith(("http://", "https://")):
         return False
@@ -356,6 +356,9 @@ def _is_private_telegram_url(url: str) -> bool:
         return False
     first = segs[0]
     return first.startswith("+") or first.lower() in ("joinchat", "c")
+
+
+_is_private_telegram_url = is_private_telegram_url
 
 
 def canonicalize_telegram_url(url: str) -> Optional[tuple[str, str, str, Optional[str]]]:

@@ -433,7 +433,14 @@ async def _run(api, user, ctx, args, executor=None):
     open_title = ""
     if open_url:
         t_open = time.monotonic()
-        new = await _request(api, user, "POST", "/tabs", sessionKey=user, url=url)
+        try:
+            new = await _request(api, user, "POST", "/tabs", sessionKey=user, url=url)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 500:
+                raise
+            # Camofox cold start from idle shutdown can race with tab_reaper_empty_session; retry once cleanly.
+            await asyncio.sleep(0.35)
+            new = await _request(api, user, "POST", "/tabs", sessionKey=user, url=url)
         open_timings["create_tab_ms"] = int(round((time.monotonic() - t_open) * 1000))
         tab = new["tabId"]
         source = new.get("url", url)

@@ -515,3 +515,64 @@ def test_schema_budgets_and_browser_agent_parity():
     assert parsed["frames_pending"] == 6
     assert parsed["partial"] is True
     assert parsed["timings_ms"] == {"create_tab_ms": 900}
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_telegram_deleted_and_private_and_browser_cold_start_retry(tmp_path: Path):
+    from slavik_bot.image_utils import build_vision_fallback_chain
+
+    db, ex = await _make_executor(tmp_path)
+    try:
+        # 1. Private Telegram link returns factual message without touching HTTP
+        out_priv = await ex._do_fetch_url("https://t.me/+InviteHash123")
+        assert "Приватная ссылка Telegram" in out_priv
+
+        # 2. Deleted Telegram post returns factual error without falling through to raw HTML
+        deleted = sm.SocialPostResult(
+            ok=False, platform="telegram", canonical_url="https://t.me/DeletedChan/999",
+            backend="telegram_embed", error_code="deleted", error="Channel with username @DeletedChan not found",
+        )
+        with (
+            patch("slavik_bot.tool_domains.web_suite.extract_social_post", new=AsyncMock(return_value=deleted)),
+            patch("slavik_bot.tool_domains.web_suite._call_safe_get", new=AsyncMock(side_effect=AssertionError("should not fall through"))),
+        ):
+            out_del = await ex._do_fetch_url("https://t.me/DeletedChan/999")
+        assert "DeletedChan not found" in out_del
+
+        # 3. Browser POST /tabs retries once on HTTP 500 cold-start race
+        attempts = {"post_tabs": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/tabs":
+                attempts["post_tabs"] += 1
+                if attempts["post_tabs"] == 1:
+                    return httpx.Response(500, json={"error": "new page retry timed out"})
+                return httpx.Response(200, json={"tabId": "t_warm", "url": "https://example.com/", "title": "Example"})
+            return httpx.Response(404)
+
+        api = httpx.AsyncClient(base_url="http://127.0.0.1:9381", transport=httpx.MockTransport(handler))
+        try:
+            with patch("slavik_bot.tool_domains.browser.assert_public_url", new=AsyncMock()):
+                res_open = await browser._run(api, "sl-test", ex.ctx, {"action": "open", "url": "https://example.com/", "view": "none"}, executor=ex)
+            assert attempts["post_tabs"] == 2
+            assert res_open["tab"] == "t_warm"
+        finally:
+            await api.aclose()
+
+        # 4. Vision fallback chain puts OpenCode Go AFTER primary google flash-lite
+        s_oc = SimpleNamespace(
+            google_genai_api_keys=("k1",),
+            opencode_go_api_key="oc_sk_test",
+            openrouter_api_key="",
+            cliproxy_api_key="cp_test",
+            custom_llm_base_url="",
+            custom_llm_api_key="",
+        )
+        chain = build_vision_fallback_chain("gemini-3.5-flash-lite", settings=s_oc)
+        assert chain[0] == "gemini-3.5-flash-lite"
+        assert "opencode-go/muse-ember-1.1" in chain
+        assert "opencode-go/deepseek-v4.1-flash" in chain
+        assert chain.index("opencode-go/muse-ember-1.1") > chain.index("gemini-3.5-flash-lite")
+    finally:
+        await db.close()
+
