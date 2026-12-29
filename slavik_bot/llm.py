@@ -1613,13 +1613,32 @@ class LLMClient:
             }
         }
 
+        def _shrink_aup_media(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            out_m: list[dict[str, Any]] = []
+            for it in items:
+                if it.get("type") == "image" and isinstance(it.get("data"), str) and len(it["data"]) > 160_000:
+                    try:
+                        raw_im = base64.b64decode(it["data"])
+                        small_b, small_mime = flatten_image_for_vision(raw_im, max_side=512, quality=72)
+                        out_m.append({
+                            "type": "image",
+                            "data": base64.b64encode(small_b).decode("ascii"),
+                            "mime_type": small_mime or "image/jpeg",
+                        })
+                        continue
+                    except Exception:
+                        pass
+                out_m.append(it)
+            return out_m
+
         async def _check_one_window(win_txt: str, win_media: list[dict[str, Any]]) -> str:
             state_in: Any
             if win_media:
+                shrunk_media = await asyncio.to_thread(_shrink_aup_media, win_media)
                 parts: list[dict[str, Any]] = []
                 if win_txt.strip():
                     parts.append({"type": "text", "text": win_txt.strip()[:2400]})
-                parts.extend(win_media)
+                parts.extend(shrunk_media)
                 state_in = parts
             else:
                 state_in = win_txt.strip()[:2800]
@@ -1629,7 +1648,7 @@ class LLMClient:
                     q_aup,
                     model="gemini-decision-2",
                     session_key="ihkdev_aup_gate",
-                    timeout=1.8,
+                    timeout=(6.0 if win_media else 2.4),
                     redact_telemetry=True,
                 )
                 answers = res.get("answers") if isinstance(res, dict) else None
