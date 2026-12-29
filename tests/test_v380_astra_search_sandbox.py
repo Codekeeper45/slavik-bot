@@ -949,5 +949,12 @@ async def test_p1_18_p1_19_p2_14_sandbox_bridge_quota_rollback_and_truthful_ok(t
             await ex._sandbox_rpc("send_album", {"paths": ["a.png", "b.png"]})
         assert seen_during_send == [1], "send_album must pre-reserve media budget BEFORE upload"
         assert ctx.media_sends_in_turn == 0, "send_album must refund media budget on failure"
+
+        # Verify identify_audio RPC passes valid kwargs to identify_audio_track
+        (ws / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        with patch("slavik_bot.media_identify.identify_audio_track", AsyncMock(return_value={"ok": True, "title": "Track", "artist": "Art"})) as m_id:
+            res_id = await ex._sandbox_rpc("identify_audio", {"target": "clip.mp4"})
+        assert res_id["ok"] is True and res_id["title"] == "Track"
+        m_id.assert_awaited_once()
     finally:
         await db.close()

@@ -2315,7 +2315,7 @@ class SandboxBridgeMixin:
                 ext_a = fp_a.suffix.lower() or ".mp4"
             if not raw_a:
                 return {"ok": False, "error": "Укажи target (#msg_id или путь в /workspace)"}
-            return await identify_audio_track(raw_a, suffix=ext_a)
+            return await identify_audio_track(raw_a)
 
         if method == "video_search":
             self._consume_rpc_budget("web", non_owner_max=10)
