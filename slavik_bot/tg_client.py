@@ -6474,10 +6474,10 @@ class SlavikUserbot:
             and not affect.stop
             and not getattr(self, "_historical_shadow", False)
         ):
-            from .style_coach import CONSULT_ONLY_VOICE_ANCHOR, detect_overused_bot_motifs, peak8_recent_replies
+            from .style_coach import CONSULT_ONLY_VOICE_ANCHOR, detect_overused_bot_motifs as _detect_overused_motifs
             style_coach_block = "\n\n".join(filter(None, (CONSULT_ONLY_VOICE_ANCHOR, style_coach_block)))
             try:
-                _overused_direct = detect_overused_bot_motifs(peak8_recent_replies(recent_bot_turns, recent))
+                _overused_direct = _detect_overused_motifs(peak8_recent_replies(recent_bot_turns, recent))
                 if _overused_direct:
                     _motif_fact = (
                         "[Факт по твоим последним репликам в этом чате — уже повторялось: "
