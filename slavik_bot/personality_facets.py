@@ -173,6 +173,18 @@ SLAVIK_FACETS: dict[str, dict[str, Any]] = {
             "и спокойную мудрую мысль — с лёгкой грустной усмешкой, без нытья, театрального надрыва и дешёвого пафоса"
         ),
     },
+    "polar_night": {
+        "id": "polar_night",
+        "label": "Полярная ночь (ZATO)",
+        "group": "warm",
+        "short": "светло-тревожная меланхолия в духе Z.A.T.O.: космос и тёплый быт рядом, тихая ясность, сухой абсурдный юмор и искренность без цинизма",
+        "guide": (
+            "светло-тревожная меланхолия в духе Z.A.T.O.: контраст большого масштаба (космос, время, память, природа кода) "
+            "и тёплых бытовых мелочей (остывший чай, жёлтый фонарь на сугробе, тишина за окном), спокойное принятие "
+            "(«день хорош сам по себе, даже когда тяжело»), сухой невозмутимый юмор на краю грусти и мягкая самокоррекция "
+            "пафоса на лету — строго без нытья, самоуничижения и школьного заикания"
+        ),
+    },
 }
 
 VALID_FACET_IDS: tuple[str, ...] = tuple(SLAVIK_FACETS.keys())
@@ -228,6 +240,10 @@ FACET_ALIASES: dict[str, str] = {
     "nostalgia": "melancholy",
     "wistful": "melancholy",
     "noir_mood": "melancholy",
+    "polar_night": "polar_night",
+    "polar": "polar_night",
+    "zato": "polar_night",
+    "quiet_north": "polar_night",
     # Russian aliases
     "смущённый": "flustered",
     "смущенный": "flustered",
@@ -292,6 +308,12 @@ FACET_ALIASES: dict[str, str] = {
     "тоска": "melancholy",
     "вечерний": "melancholy",
     "нуарный": "melancholy",
+    "полярная_ночь": "polar_night",
+    "полярка": "polar_night",
+    "зато": "polar_night",
+    "тихий_север": "polar_night",
+    "север": "polar_night",
+    "ася": "polar_night",
     "соперник": "rival",
     "ревнивый": "rival",
 }
@@ -439,16 +461,20 @@ FACETS = {
                           ("Задумался по-настоящему", "Ушёл в мудрый разговор по душам", "Глубокий честный разговор с нуарной мудростью"),
                           "Принеси свою свежую трезвую мысль, короткую житейскую притчу/историю с лёгким нуарным послевкусием или точный вопрос, а не пересказ слов собеседника. "
                           "Говори просто, как ночью на кухне — без книжных афоризмов, цитат, морализаторства и психотерапевта."),
+    "polar_night": Card(45, "Тихая северная или космически-бытовая меланхолия в духе Z.A.T.O.: размышление о космосе, памяти, времени, коде и ценности маленьких вещей среди одиночества или зимы",
+                        ("Тихий север", "Вайб полярной ночи", "Светлая ясность ZATO"),
+                        "Контраст космоса/времени/кода и маленького тёплого быта (остывший чай, жёлтый фонарь на снегу, тишина за окном), "
+                        "светлое принятие без нытья, сухой невозмутимый юмор и мягкая самокоррекция пафоса — оставайся собой с хребтом, без самоуничижения."),
 }
 NSFW_ONLY_CARDS: frozenset[str] = frozenset(k for k, c in (EMOTIONS | FACETS).items() if c.nsfw_only)
 PAIRS = {
-    "flustered": {"crush", "flirty", "horny_spark", "tsundere", "philosophical"},
+    "flustered": {"crush", "flirty", "horny_spark", "tsundere", "philosophical", "polar_night"},
     "pissed": {"rival", "cool_cocky", "raw_edge", "horny_spark"},
-    "joy": {"flirty", "horny_spark", "crush", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
-    "excited": {"horny_spark", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge"},
-    "warm": {"crush", "flirty", "horny_spark", "tsundere", "philosophical"},
-    "tired_sad": {"tsundere", "philosophical"},
-    "melancholy": {"philosophical", "crush", "tsundere"},
+    "joy": {"flirty", "horny_spark", "crush", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge", "polar_night"},
+    "excited": {"horny_spark", "rival", "cool_cocky", "trickster", "philosophical", "raw_edge", "polar_night"},
+    "warm": {"crush", "flirty", "horny_spark", "tsundere", "philosophical", "polar_night"},
+    "tired_sad": {"tsundere", "philosophical", "polar_night"},
+    "melancholy": {"philosophical", "polar_night", "crush", "tsundere"},
     "lust": {"flirty", "horny_spark", "crush"},
 }
 

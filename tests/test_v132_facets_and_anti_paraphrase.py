@@ -90,8 +90,8 @@ async def test_db_persona_facets_persistence_and_catalog(tmp_path: Path):
         assert ch_auto["persona_facets"] == ""
 
         meta = list_facets_meta()
-        assert len(meta) == len(SLAVIK_FACETS) == 15
-        assert len(list_facets_meta(include_nsfw=False)) == 14
+        assert len(meta) == len(SLAVIK_FACETS) == 16
+        assert len(list_facets_meta(include_nsfw=False)) == 15
     finally:
         await db.close()
 

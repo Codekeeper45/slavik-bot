@@ -181,6 +181,21 @@ def test_core_style_and_cache():
     assert pf.validate_v35_pins("меланхолия+философ", -1001, allow_nsfw=False) == ["melancholy", "philosophical"]
     assert "нуар" in pf.EMOTIONS["melancholy"].guide.lower()
     assert "нуар" in pf.FACETS["philosophical"].guide.lower()
+    # v38.1.11: slavik_zato persona, polar_night facet, and Z.A.T.O. lore
+    assert "slavik_zato" in by_id
+    zato_p = by_id["slavik_zato"]
+    assert "zato" in zato_p["name"].lower() and zato_p["id"] not in persona.NSFW_ONLY_PERSONA_IDS
+    zato_sys = persona.build_static_system_prompt(zato_p, {"allow_stickers": 1, "allow_nsfw": 0}, [])
+    assert persona.SLAVIK_DEEP_PROMPT.strip() in zato_sys
+    assert "полярной ночи" in zato_sys.lower() and "код и сердце" in zato_sys.lower()
+    assert pf.normalize_facet_list("меланхолия+зато") == ["melancholy", "polar_night"]
+    assert pf.validate_v35_pins("меланхолия+полярная_ночь", -1001, allow_nsfw=False) == ["melancholy", "polar_night"]
+    assert "polar_night" in pf.FACETS and "polar_night" in em.questions(False)["facet"]["criteria"]
+    lore_by_slug = {x["slug"]: x for x in persona.DEFAULT_LORE}
+    assert "zato_novel" in lore_by_slug
+    z_lore = lore_by_slug["zato_novel"]
+    for tok in ("воркута-5", "ася шубина", "ира грачевская", "марина каплан", "тося", "я тебя люблю"):
+        assert tok in z_lore["content"].lower()
     day = "спокойный ритм · кручу скрипт · Кадр комикса: ищу позу руки · чайник остыл"
     text = style_coach.build_style_coach_context(
         self_core=core, daily_hint_v35=day, affect_card="карточка"

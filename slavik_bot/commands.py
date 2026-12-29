@@ -57,7 +57,7 @@ USER_HELP_TEXT = """<b>📖 Справочник Славика</b>
 <blockquote expandable><b>🎭 1. Ролевые режимы и голоса</b>
 • <code>/слрежим список</code> — все 6 режимов и их голоса
 • <code>/слрежим &lt;режим&gt;</code> — переключить характер (владелец или в ЛС)
-  Доступны: <code>slavik</code> (база), <code>slavik_wise</code> (мудрый Славон), <code>noir_detective</code> (нуар), <code>tech_lead</code> (техлид), <code>radio_host</code> (радио), <code>slavik_critic</code> (критик), <code>slavik_chill</code> (чилл) и др.
+  Доступны: <code>slavik</code> (база), <code>slavik_wise</code> (мудрый Славон), <code>slavik_zato</code> (тихий север · ZATO), <code>noir_detective</code> (нуар), <code>tech_lead</code> (техлид), <code>radio_host</code> (радио), <code>slavik_critic</code> (критик), <code>slavik_chill</code> (чилл) и др.
   <i>Можно и русскими словами:</i> <code>/слрежим нуар</code> · <code>/слрежим база</code>
 
 <b>🎮 2. Игры в чате и лидерборд</b>
@@ -1926,6 +1926,8 @@ class CommandHandler:
                 "с_огоньком": "slavik_horny", "horny": "slavik_horny", "доминант": "slavik_horny",
                 "мудрый": "slavik_wise", "славон": "slavik_wise", "мудрый_славон": "slavik_wise",
                 "по_душам": "slavik_wise", "wise": "slavik_wise", "slavon": "slavik_wise",
+                "зато": "slavik_zato", "zato": "slavik_zato", "тихий_север": "slavik_zato",
+                "север": "slavik_zato", "полярная_ночь": "slavik_zato", "polar": "slavik_zato",
             }
             req_id = alias_map.get(low_first, args[0].strip())
             if not is_facets_cmd and len(args) == 1 and not chat_nsfw and req_id in NSFW_ONLY_PERSONA_IDS:

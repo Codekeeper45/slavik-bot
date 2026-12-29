@@ -578,7 +578,7 @@ def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
     return bool(wire and (not listed or wire in listed))
 
 
-_HELIUM_WARM_CARDS = frozenset({"warm", "flustered", "joy", "excited", "trickster", "tsundere", "crush", "philosophical", "melancholy"})
+_HELIUM_WARM_CARDS = frozenset({"warm", "flustered", "joy", "excited", "trickster", "tsundere", "crush", "philosophical", "melancholy", "polar_night"})
 _HELIUM_SHARP_CARDS = frozenset({"pissed", "rival", "cool_cocky", "raw_edge", "horny_spark"})
 
 
