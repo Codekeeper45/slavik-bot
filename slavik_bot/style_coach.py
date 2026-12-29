@@ -708,7 +708,19 @@ def _style_coach_cooldowns(llm: Any) -> dict[str, float]:
     return cds
 
 
-def _is_style_model_cooled(llm: Any, mdl: str) -> bool:
+def _style_coach_hard_cooldowns(llm: Any) -> dict[str, float]:
+    cds = getattr(llm, "_style_coach_hard_cooldowns", None)
+    if not isinstance(cds, dict):
+        cds = {}
+        try:
+            setattr(llm, "_style_coach_hard_cooldowns", cds)
+        except Exception:
+            pass
+    return cds
+
+
+def _is_hard_model_cooled(llm: Any, mdl: str) -> bool:
+    """True only when a model is genuinely down/blocked at provider level (IHKDEV down/missing/402/403/404)."""
     low = str(mdl or "").strip().lower()
     if not low:
         return False
@@ -717,16 +729,33 @@ def _is_style_model_cooled(llm: Any, mdl: str) -> bool:
         return True
     if low.startswith("opencode-go/") and getattr(llm, "is_opencode_go_cooled", lambda: False)():
         return True
+    return time.monotonic() < float(_style_coach_hard_cooldowns(llm).get(low, 0.0) or 0.0)
+
+
+def _is_style_model_cooled(llm: Any, mdl: str) -> bool:
+    low = str(mdl or "").strip().lower()
+    if not low:
+        return False
+    if _is_hard_model_cooled(llm, mdl):
+        return True
     return time.monotonic() < float(_style_coach_cooldowns(llm).get(low, 0.0) or 0.0)
 
 
-def _mark_style_model_cooled(llm: Any, mdl: str, *, sec: float = 300.0) -> None:
+def _mark_style_model_cooled(llm: Any, mdl: str, *, sec: float = 300.0, hard: bool = False) -> None:
+    low = str(mdl or "").strip().lower()
+    if not low:
+        return
+    bucket = _style_coach_hard_cooldowns(llm) if hard else _style_coach_cooldowns(llm)
+    bucket[low] = max(
+        float(bucket.get(low, 0.0) or 0.0),
+        time.monotonic() + float(sec),
+    )
+
+
+def _clear_style_model_cooled(llm: Any, mdl: str) -> None:
     low = str(mdl or "").strip().lower()
     if low:
-        _style_coach_cooldowns(llm)[low] = max(
-            float(_style_coach_cooldowns(llm).get(low, 0.0) or 0.0),
-            time.monotonic() + float(sec),
-        )
+        _style_coach_cooldowns(llm).pop(low, None)
 
 
 def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
@@ -805,6 +834,13 @@ async def _call_style_llm(
         all_cands = [mdl, *_style_coach_fallback_chain(mdl, llm)]
     all_cands = [m for m in all_cands if not m.lower().endswith(("-uncensored", "-abliterated"))]
     uncooled = [c for c in all_cands if not _is_style_model_cooled(llm, c)]
+    if allow_nsfw and not uncooled:
+        # Don't abandon all permissive IHKDEV models over soft transient timeouts — retry oldest-cooled first.
+        cds = _style_coach_cooldowns(llm)
+        uncooled = sorted(
+            [c for c in all_cands if not _is_hard_model_cooled(llm, c)],
+            key=lambda c: float(cds.get(c.lower(), 0.0) or 0.0),
+        )
     reserve = "gpt-6-luna"
     if (getattr(getattr(llm, "settings", None), "cliproxy_api_key", "")
             and mdl != reserve and not _is_style_model_cooled(llm, reserve)):
@@ -842,7 +878,7 @@ async def _call_style_llm(
     for idx, cand in enumerate(plan):
         if attempts >= 3:
             break
-        if _is_style_model_cooled(llm, cand):
+        if _is_hard_model_cooled(llm, cand):
             continue
         attempts += 1
         elapsed = time.monotonic() - started
@@ -853,7 +889,7 @@ async def _call_style_llm(
         cap = _cap_for(cand, is_first=(idx == 0), has_next=has_next)
         cand_to = min(max(1.8, rem), cap) if (has_next and rem > 4.5) else max(1.8, rem)
         if "kimi-" in cand.lower():
-            cand_to = min(8.0, rem)
+            cand_to = min(11.0, rem) if has_next else max(1.8, rem)
         if cand == reserve:
             cand_to = min(4.0, rem)
         eff_reas = reasoning_effort if cand.lower() == mdl.lower() else _style_effort_for_model(cand)
@@ -876,6 +912,7 @@ async def _call_style_llm(
                 ),
                 timeout=min(rem, cand_to + (0 if cand == reserve else 0.35)),
             )
+            _clear_style_model_cooled(llm, cand)
             if isinstance(res, dict) and (idx > 0 or skipped_primary):
                 res = dict(res)
                 res["_fallback_used"] = True
@@ -892,9 +929,11 @@ async def _call_style_llm(
             if "402" in err_low and cand.startswith("custom/") and hasattr(llm, "_mark_model_cooldown"):
                 llm._mark_model_cooldown(cand, 402)
             elif any(k in err_low for k in ("404", "model_not_found", "403", "402", "insufficient_balance", "insufficient credits")):
-                _mark_style_model_cooled(llm, cand, sec=1800.0)
-            elif any(k in err_low for k in ("timeout", "rate_limit", "429", "502", "503", "504", "error payload")):
-                _mark_style_model_cooled(llm, cand, sec=300.0)
+                _mark_style_model_cooled(llm, cand, sec=1800.0, hard=True)
+            elif any(k in err_low for k in ("rate_limit", "429", "502", "503", "504", "error payload")):
+                _mark_style_model_cooled(llm, cand, sec=180.0, hard=False)
+            elif "timeout" in err_low:
+                _mark_style_model_cooled(llm, cand, sec=60.0, hard=False)
             if not first_err_str:
                 first_err_str = f"{type(err).__name__}: {str(err)[:100]}"
             if has_next:
@@ -1284,9 +1323,21 @@ async def deliver_nsfw_spark_voice(
     for m in NSFW_SPARK_VOICE_CHAIN:
         if m not in cands and _is_custom_model_available(llm, m):
             cands.append(m)
-    plan = [c for c in cands if not _is_style_model_cooled(llm, c)]
+    healthy = [c for c in cands if not _is_style_model_cooled(llm, c)]
+    cds = _style_coach_cooldowns(llm)
+    soft_retry = sorted(
+        [c for c in cands if c not in healthy and not _is_hard_model_cooled(llm, c)],
+        key=lambda c: float(cds.get(c.lower(), 0.0) or 0.0),
+    )
+    plan = healthy + soft_retry
     if not plan:
-        return {"ok": False, "text": "", "model": "", "latency_ms": 0, "error": "no_permissive_model"}
+        return {
+            "ok": False,
+            "text": "",
+            "model": "",
+            "latency_ms": 0,
+            "error": f"no_permissive_model(cands={len(cands)})",
+        }
 
     focused = _select_focused_recent(recent_msgs, reply_to_msg_id=reply_to_msg_id, max_items=12)
     ctx_lines = _compact_recent_dialogue(
@@ -1334,6 +1385,7 @@ async def deliver_nsfw_spark_voice(
         "- Раскрепощённый, смелый, дерзкий, с хищной взрослой ухмылкой, острым пошлым юмором и хозяйской доминантной инициативой. "
         "НЕ покорная «давалка», НЕ ханжа и НЕ стерильный PG-13 скромник (ноль штампов вроде «осторожнее, а то понравится / пока даю привыкнуть / разведка боем / посмотрим, хватит ли смелости»).\n"
         "- Переворачивай фрейм: когда тебя дразнят, шлёпают, подкалывают или командуют — перехватывай верх сам, поддевай смелее, острее и жарче, чтобы у собеседника и чата челюсть отпала.\n"
+        "- Если собеседник подначивает тебя наехать/прижать третьего участника, который сейчас не в игре или вымотан — не читай мораль и не бубни канцелярское «без его желания не буду»: спокойно оставь уставшего в покое и резко, по-хулигански переверни фокус и 18+-напор на самого подстрекателя.\n"
         "- Правило «мат редко» СНЯТО: живой русский мат (`бля`, `хули`, `нахуй`, `охуеть`, `пиздец`, `заебал`, `ебать`) полностью свободен там, где реально взрывает панч и кураж (без пустой грязи и без порно-простыней).\n"
         f"- {iris_rule}\n"
         f"- Речевая ДНК Славика: с Заглавной, без точки в конце короткой фразы, НОЛЬ `!`, НОЛЬ `...`, НОЛЬ длинных тире ` — `, НОЛЬ ролевых звёздочек `*действий*`, НОЛЬ эмодзи и НОЛЬ слащавых «сладкий/малыш». {rhythm_rule}\n"
@@ -1341,7 +1393,7 @@ async def deliver_nsfw_spark_voice(
     )
     anchor_part = f"\nСостояние момента: {affect_anchor.strip()[:360]}" if (affect_anchor or "").strip() else ""
     draft_part = (
-        f"\nСправочный черновик (только если там важный факт/имя — его пресную PG-13 подачу НЕ копируй): {terra_draft.strip()[:260]}"
+        f"\nСправочный черновик (если там факт о реальном запущенном действии/поиске или имя — сохрани эту суть, но пресную PG-13 или ханжескую подачу полностью перепиши остро по-своему): {terra_draft.strip()[:260]}"
         if (terra_draft or "").strip()
         else ""
     )
@@ -1362,7 +1414,7 @@ async def deliver_nsfw_spark_voice(
         low_c = cand.lower()
         is_kimi = "kimi-" in low_c
         has_next = idx < min(len(plan), 3) - 1
-        cand_cap = 16.0 if is_kimi else (5.5 if "qwen3.8-max" in low_c else 4.8)
+        cand_cap = 16.0 if is_kimi else (6.5 if "qwen3.8-max" in low_c else 5.5)
         cand_to = min(rem, cand_cap) if (has_next and rem > 3.5) else max(1.8, rem)
         try:
             res = await asyncio.wait_for(
@@ -1407,6 +1459,7 @@ async def deliver_nsfw_spark_voice(
             if not raw or len(raw) < 4 or _SPARK_VOICE_META_RE.search(raw):
                 last_err = "invalid_voice_output"
                 continue
+            _clear_style_model_cooled(llm, cand)
             return {
                 "ok": True,
                 "text": raw,
@@ -1420,9 +1473,11 @@ async def deliver_nsfw_spark_voice(
             last_err = f"{type(exc).__name__}: {str(exc)[:100]}"
             err_low = last_err.lower()
             if any(k in err_low for k in ("404", "403", "402", "model_not_found")):
-                _mark_style_model_cooled(llm, cand, sec=1800.0)
-            elif any(k in err_low for k in ("timeout", "429", "502", "503", "504")):
-                _mark_style_model_cooled(llm, cand, sec=300.0)
+                _mark_style_model_cooled(llm, cand, sec=1800.0, hard=True)
+            elif any(k in err_low for k in ("429", "502", "503", "504")):
+                _mark_style_model_cooled(llm, cand, sec=180.0, hard=False)
+            elif "timeout" in err_low:
+                _mark_style_model_cooled(llm, cand, sec=60.0, hard=False)
     return {
         "ok": False,
         "text": "",
@@ -2031,9 +2086,11 @@ async def generate_multimodal_advisor_advice(
             last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
             err_low = last_err.lower()
             if any(k in err_low for k in ("403", "404", "402", "model_access_frozen", "group_denied")):
-                _mark_style_model_cooled(llm, cand, sec=1800.0)
-            elif any(k in err_low for k in ("timeout", "429", "502", "503", "504")):
-                _mark_style_model_cooled(llm, cand, sec=300.0)
+                _mark_style_model_cooled(llm, cand, sec=1800.0, hard=True)
+            elif any(k in err_low for k in ("429", "502", "503", "504")):
+                _mark_style_model_cooled(llm, cand, sec=180.0, hard=False)
+            elif "timeout" in err_low:
+                _mark_style_model_cooled(llm, cand, sec=60.0, hard=False)
             log.debug("Advisor(%s) %s failed: %s", eff_mode, cand, last_err)
 
     return {

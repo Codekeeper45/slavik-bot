@@ -221,6 +221,59 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
 
 
 @pytest.mark.asyncio
+async def test_deliver_nsfw_spark_voice_ignores_style_coach_soft_timeout_cascade():
+    """Regression (#48121): soft StyleCoach ReadTimeouts on all 3 IHKDEV models must NOT trigger 0ms `no_permissive_model`."""
+    seen: list[str] = []
+
+    async def _fake_cc(**kwargs):
+        seen.append(str(kwargs.get("model") or ""))
+        return {"content": "Лёху не трогаю, он со смены еле едет || А тебя, бля, сейчас самого прижму", "model": kwargs.get("model")}
+
+    llm = SimpleNamespace(
+        custom_base_url="https://ihkdev.test/v1",
+        custom_api_key="k",
+        custom_models=["kimi-k3.1-pro", "qwen3.8-max-0902", "deepseek-v4.1-flash-1214"],
+        chat_complete=_fake_cc,
+    )
+    # Simulate all 3 models soft-cooled by StyleCoach timeouts at staggered times (qwen oldest, kimi newest)
+    style_coach._mark_style_model_cooled(llm, "custom/qwen3.8-max-0902", sec=30.0, hard=False)
+    style_coach._mark_style_model_cooled(llm, "custom/deepseek-v4.1-flash-1214", sec=45.0, hard=False)
+    style_coach._mark_style_model_cooled(llm, "custom/kimi-k3.1-pro", sec=60.0, hard=False)
+
+    res = await style_coach.deliver_nsfw_spark_voice(
+        llm,
+        chat_id=-1002882360485,
+        chat_title="Sharys Team",
+        sender_name="Embro",
+        trigger_text="давай Славик размажь Алексея прижми его",
+        recent_msgs=[],
+        allow_nsfw=True,
+    )
+    assert res["ok"] is True
+    # Oldest-expiring soft-cooled model (qwen3.8-max-0902) is tried and healed immediately upon success
+    assert seen == ["custom/qwen3.8-max-0902"]
+    assert not style_coach._is_style_model_cooled(llm, "custom/qwen3.8-max-0902")
+
+    # Hard-cooled models (403/404 or provider-down) MUST still be skipped cleanly
+    seen.clear()
+    style_coach._mark_style_model_cooled(llm, "custom/kimi-k3.1-pro", sec=1800.0, hard=True)
+    style_coach._mark_style_model_cooled(llm, "custom/qwen3.8-max-0902", sec=1800.0, hard=True)
+    style_coach._mark_style_model_cooled(llm, "custom/deepseek-v4.1-flash-1214", sec=1800.0, hard=True)
+    blocked = await style_coach.deliver_nsfw_spark_voice(
+        llm,
+        chat_id=-1002882360485,
+        chat_title="Sharys Team",
+        sender_name="Embro",
+        trigger_text="прижми его",
+        recent_msgs=[],
+        allow_nsfw=True,
+    )
+    assert blocked["ok"] is False
+    assert blocked["error"].startswith("no_permissive_model")
+    assert not seen
+
+
+@pytest.mark.asyncio
 async def test_db_nsfw_toggle_auto_strips_horny_and_ram_scene_heat(tmp_path: Path):
     db = Database(tmp_path / "v3722.db")
     await db.connect()
