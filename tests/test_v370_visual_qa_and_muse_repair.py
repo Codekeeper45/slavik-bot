@@ -75,7 +75,7 @@ async def test_visual_qa_quadrant_grid_effort_and_localized_defects(tmp_path: Pa
 
         class _LLM:
             async def chat_complete(self, messages, **kw):
-                parts = messages[0]["content"]
+                parts = messages[-1]["content"]
                 img_count = sum(1 for p in parts if isinstance(p, dict) and p.get("type") == "image_url")
                 seen_calls.append({"effort": kw.get("reasoning_effort"), "img_count": img_count})
                 return {

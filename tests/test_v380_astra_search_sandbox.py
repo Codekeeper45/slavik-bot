@@ -115,7 +115,7 @@ async def test_p1_01_ihkdev_fail_closed_on_missing_verifier_and_overflow():
     assert reason != ""
     assert any(k in reason for k in ("no_verifier", "hard_nsfw", "borderline", "explicit", "csam"))
 
-    # With Google verifier present, huge untrusted overflow (> 6 windows * 2400 chars) must fail-closed!
+    # Huge untrusted overflow (> 8 windows * 2400 chars) must fail-closed!
     s_with_g = Settings(
         custom_llm_base_url="https://api.ikhdev.net/v1",
         custom_llm_api_key="k-ikh",
@@ -129,6 +129,20 @@ async def test_p1_01_ihkdev_fail_closed_on_missing_verifier_and_overflow():
         allow_nsfw_hint=False,
     )
     assert reason_ov == "untrusted_overflow_strict_ihkdev"
+
+    # Built-in static prompt_master / visual_qa / creative_director system prompts MUST NOT cause false overflow!
+    for hdr in (
+        "Ты — арт-директор Славика. " + ("инструкция " * 1200),
+        "Ты — строгий и дотошный Visual QA проверяющий готовый арт перед отправкой. " + ("правило " * 1000),
+        "Ты — креативный режиссёр визуальных сцен " + ("совет " * 400),
+        "Ты — скрытый энциклопедический и мультимодальный советник Славика " + ("факт " * 400),
+    ):
+        assert _is_trusted_static_system_prompt(hdr) is True
+        _, untrusted_only, _ = _extract_ihkdev_scan_payload_split(
+            [{"role": "system", "content": hdr}, {"role": "user", "content": "Нарисуй смешной комикс про верблюдов в пустыне"}]
+        )
+        assert "Нарисуй смешной комикс" in untrusted_only
+        assert len(untrusted_only) < 200
 
 
 @pytest.mark.asyncio

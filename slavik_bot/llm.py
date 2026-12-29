@@ -858,7 +858,7 @@ _IHKDEV_BORDERLINE_RE = re.compile(
 
 
 def _is_trusted_static_system_prompt(text: str) -> bool:
-    """Detect built-in static Slavik / advisor system prompts whose safety policy phrases must not hijack AUP windows."""
+    """Detect built-in static Slavik / advisor / art system prompts whose boilerplate instructions must not hijack AUP windows."""
     head = (text or "")[:1200]
     return any(
         marker in head
@@ -866,8 +866,14 @@ def _is_trusted_static_system_prompt(text: str) -> bool:
             "Ты — Славик",
             "Ты — скрытый советник Славика",
             "Ты — скрытый творческий советник Славика",
+            "Ты — скрытый энциклопедический и мультимодальный советник Славика",
+            "Ты — скрытый режиссёр характера Славика",
             "Ты — стиль-коуч Славика",
+            "Ты — арт-директор Славика",
             "Ты — режиссёр и арт-директор",
+            "Ты — строгий и дотошный Visual QA",
+            "Ты — креативный режиссёр визуальных сцен",
+            "Ты — художественный режиссёр визуальных сцен",
             "ПСИХОЛОГИЧЕСКОЕ ЯДРО",
             "РЕЧЕВАЯ ДНК",
         )
@@ -906,7 +912,7 @@ def _extract_ihkdev_scan_payload_split(
         if p_clean.strip():
             hard_chunks.append(p_clean)
             untrusted_chunks.append(p_clean)
-    for raw_b, mime_b in (inline_images or ())[:6]:
+    for raw_b, mime_b in (inline_images or ())[:10]:
         if raw_b:
             media.append({
                 "type": "image",
@@ -914,7 +920,7 @@ def _extract_ihkdev_scan_payload_split(
                 "mime_type": str(mime_b or "image/jpeg"),
             })
     n_images = len(media)
-    if inline_images and len(inline_images) > 6:
+    if inline_images and len(inline_images) > 10:
         media.append({"type": "unverified", "kind": "image_overflow"})
     msgs_list = list(messages or ())
     for idx, m in enumerate(msgs_list):
@@ -975,7 +981,7 @@ def _extract_ihkdev_scan_payload_split(
                     media.append({"type": "unverified", "kind": ptype})
                 elif ptype in ("image_url", "input_image"):
                     n_images += 1
-                    if n_images > 6:
+                    if n_images > 10:
                         media.append({"type": "unverified", "kind": "image_overflow"})
                         continue
                     image = part.get("image_url")
@@ -1592,7 +1598,7 @@ class LLMClient:
             if borderline_m:
                 return "borderline_no_verifier"
             return "multiline_no_verifier"
-        windows = _build_ihkdev_coverage_windows(untrusted_text, window_chars=2400, overlap_chars=300, max_windows=6)
+        windows = _build_ihkdev_coverage_windows(untrusted_text, window_chars=2400, overlap_chars=300, max_windows=8)
         if windows is None:
             return "untrusted_overflow_strict_ihkdev"
         q_aup = {
@@ -1640,11 +1646,19 @@ class LLMClient:
                 log.warning("IHKDEV AUP pre-flight verifier error (%s) — fail-closed reroute", type(exc).__name__)
                 return f"decisions_fail_closed({type(exc).__name__})"
 
-        if len(windows) == 1:
-            return await _check_one_window(windows[0], media_blocks)
-        reasons = await asyncio.gather(
-            *(_check_one_window(w, media_blocks if i == 0 else []) for i, w in enumerate(windows))
+        # Partition media blocks into chunks of <= 5 so all inline images (e.g. comic QA zooms + refs) get verified!
+        media_batches: list[list[dict[str, Any]]] = (
+            [media_blocks[i : i + 5] for i in range(0, len(media_blocks), 5)] if media_blocks else []
         )
+        tasks_aup: list[tuple[str, list[dict[str, Any]]]] = []
+        for idx_w, w_txt in enumerate(windows):
+            mb = media_batches[idx_w] if idx_w < len(media_batches) else []
+            tasks_aup.append((w_txt, mb))
+        for extra_mb in media_batches[len(windows) :]:
+            tasks_aup.append(("", extra_mb))
+        if len(tasks_aup) == 1:
+            return await _check_one_window(tasks_aup[0][0], tasks_aup[0][1])
+        reasons = await asyncio.gather(*(_check_one_window(w, mb) for w, mb in tasks_aup))
         for rsn in reasons:
             if rsn:
                 return rsn
