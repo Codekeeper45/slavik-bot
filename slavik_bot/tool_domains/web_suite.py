@@ -957,8 +957,9 @@ class WebSuiteMixin:
             )
         ]
         if want_wiki and not any(k in q_low for k in ("fandom", "wiki", "вики")):
+            wiki_kw = {"mode": "multi"} if not ws_mocked else {}
             coros_ws.append(
-                self._do_web_search(f"{q} fandom wiki", topic="general", max_results=4, search_depth="basic", include_images=False)
+                self._do_web_search(f"{q} fandom wiki", topic="general", max_results=6, search_depth="basic", include_images=False, **wiki_kw)
             )
         if img_idx_coro is not None:
             coros_ws.append(img_idx_coro)
@@ -994,7 +995,7 @@ class WebSuiteMixin:
                 if parsed_w:
                     if parsed_w[0] not in wiki_bases_seen:
                         wiki_bases_seen.append(parsed_w[0])
-                    if ru not in seen_wu and len(wiki_urls) < 2:
+                    if ru not in seen_wu and len(wiki_urls) < 4:
                         seen_wu.add(ru)
                         wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
 
@@ -1057,10 +1058,10 @@ class WebSuiteMixin:
         canon_wiki_pages: list[dict[str, Any]] = []
         if wiki_urls:
             mw_res = await asyncio.gather(
-                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls[:3]),
+                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls[:4]),
                 return_exceptions=True,
             )
-            for (wu, snip), mr in zip(wiki_urls[:3], mw_res):
+            for (wu, snip), mr in zip(wiki_urls[:4], mw_res):
                 if isinstance(mr, dict) and (mr.get("main_image") or mr.get("gallery_images")):
                     if not mr.get("appearance_hint") and snip:
                         mr["appearance_hint"] = snip

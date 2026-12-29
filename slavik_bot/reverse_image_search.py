@@ -422,6 +422,162 @@ async def _search_tracemoe(
         return {"status": f"error:{type(exc).__name__}", "anime_matches": []}
 
 
+def parse_iqdb_html(html_text: str, *, allow_nsfw: bool = False, max_results: int = 6) -> dict[str, Any]:
+    """Parse IQDB reverse-search HTML into structured booru/anime-art matches (>= 70% similarity)."""
+    if not html_text or "iqdb" not in html_text.lower():
+        return {"schema_recognized": False, "images": [], "pages": []}
+    pages: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+    seen_i: set[str] = set()
+    tables = re.findall(r"<table[^>]*>.*?</table>", html_text, flags=re.I | re.S)
+    recognized = bool(re.search(r"Best match|Additional match|Possible match|No relevant matches", html_text, re.I))
+    for tb in tables:
+        if "Your image" in tb or "No relevant matches" in tb:
+            continue
+        m_sim = re.search(r"(\d{1,3})%\s*similarity", tb, re.I)
+        if not m_sim:
+            continue
+        sim = int(m_sim.group(1))
+        if sim < 70:
+            continue
+        m_href = re.search(r'href="((?:https?:)?//[^"]+)"', tb, re.I)
+        if not m_href:
+            continue
+        pg_u = _abs_url(m_href.group(1))
+        if not pg_u or pg_u in seen_p:
+            continue
+        is_explicit = bool(re.search(r"\[Explicit\]|\[Ero\]", tb, re.I))
+        if is_explicit and not allow_nsfw:
+            continue
+        m_dim = re.search(r"(\d{2,5})\s*[×x]\s*(\d{2,5})", tb)
+        w = int(m_dim.group(1)) if m_dim else 0
+        h = int(m_dim.group(2)) if m_dim else 0
+        host = (urlsplit(pg_u).hostname or "booru").removeprefix("www.")
+        desc = f"sim={sim}%" + (f" | {w}x{h}" if (w and h) else "")
+        if not _safe_url_ok(pg_u, f"{host} {desc}", allow_nsfw):
+            continue
+        seen_p.add(pg_u)
+        pg_row: dict[str, Any] = {
+            "title": f"IQDB ({host})",
+            "url": pg_u,
+            "snippet": desc,
+            "backend": "iqdb",
+            "similarity": float(sim),
+        }
+        m_img = re.search(r'<img[^>]+src="([^"]+)"', tb, re.I)
+        thumb = ""
+        if m_img:
+            raw_t = m_img.group(1).strip()
+            if raw_t.startswith("/"):
+                raw_t = "https://iqdb.org" + raw_t
+            thumb = _abs_url(raw_t)
+        if thumb and thumb not in seen_i and _safe_url_ok(thumb, f"{host} {desc}", allow_nsfw):
+            seen_i.add(thumb)
+            pg_row["image_url"] = thumb
+            images.append({
+                "url": thumb,
+                "source_url": pg_u,
+                "title": f"IQDB ({host})",
+                "description": f"IQDB ({desc})",
+                "backend": "iqdb",
+                "match_kind": "booru_match",
+                "width": w,
+                "height": h,
+            })
+        pages.append(pg_row)
+        if len(pages) >= max_results:
+            break
+    return {"schema_recognized": recognized, "images": images[:max_results], "pages": pages[:max_results]}
+
+
+async def _search_iqdb(
+    client: httpx.AsyncClient,
+    jpg_bytes: bytes,
+    *,
+    allow_nsfw: bool = False,
+    max_results: int = 6,
+) -> dict[str, Any]:
+    try:
+        r = await client.post(
+            "https://iqdb.org/",
+            files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
+        )
+        if r.status_code == 429:
+            return {"status": "rate_limited", "images": [], "pages": []}
+        if r.status_code != 200:
+            return {"status": f"http_{r.status_code}", "images": [], "pages": []}
+        parsed = parse_iqdb_html(r.text, allow_nsfw=allow_nsfw, max_results=max_results)
+        if not parsed.get("schema_recognized"):
+            return {"status": "schema_unrecognized", "images": [], "pages": []}
+        pages = parsed["pages"]
+        return {
+            "status": f"ok ({len(pages)} pages)" if pages else "no_matches",
+            "images": parsed["images"],
+            "pages": pages,
+        }
+    except Exception as exc:
+        log.debug("iqdb failed: %s", exc)
+        return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
+
+
+def parse_saucenao_html(html_text: str, *, allow_nsfw: bool = False, max_results: int = 6) -> dict[str, Any]:
+    """Parse public SauceNAO HTML search output when no API key is configured (strict >= 60% similarity)."""
+    if not html_text or "resulttable" not in html_text.lower():
+        return {"schema_recognized": False, "images": [], "pages": []}
+    pages: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+    seen_i: set[str] = set()
+    blocks = re.split(r'<div\s+class="result">', html_text, flags=re.I)[1:]
+    for blk in blocks:
+        m_sim = re.search(r'class="resultsimilarityinfo">\s*([0-9]+(?:\.[0-9]+)?)%', blk, re.I)
+        if not m_sim:
+            continue
+        sim = float(m_sim.group(1))
+        if sim < 60.0:
+            continue
+        m_title = re.search(r'class="resulttitle"[^>]*>(.*?)</div>', blk, re.I | re.S)
+        title = re.sub(r"<[^>]+>", " ", _html.unescape(m_title.group(1))).strip() if m_title else "SauceNAO"
+        title = re.sub(r"\s+", " ", title)[:140]
+        ext_urls: list[str] = []
+        for raw_u in re.findall(r'href="(https?://[^"]+)"', blk, re.I):
+            u = _abs_url(_html.unescape(raw_u))
+            if not u or "saucenao.com" in u.lower() or "twitter.com/#!/saucenao" in u.lower():
+                continue
+            if u not in ext_urls:
+                ext_urls.append(u)
+        desc = f"sim={sim:.1f}%"
+        for eu in ext_urls[:2]:
+            if eu not in seen_p and _safe_url_ok(eu, f"{title} {desc}", allow_nsfw):
+                seen_p.add(eu)
+                pages.append({"title": title or "SauceNAO", "url": eu, "snippet": desc, "backend": "saucenao", "similarity": sim})
+        thumb = ""
+        m_img_tag = re.search(r'class="resultimage"[^>]*>.*?<img([^>]+)>', blk, re.I | re.S)
+        if m_img_tag:
+            img_attrs = m_img_tag.group(1)
+            for attr_name in ("data-src2", "data-src", "src"):
+                m_a = re.search(rf'\b{attr_name}="([^"]+)"', img_attrs, re.I)
+                if m_a:
+                    cand_t = _abs_url(_html.unescape(m_a.group(1)))
+                    if cand_t:
+                        thumb = cand_t
+                        break
+        if thumb and thumb not in seen_i and _safe_url_ok(thumb, f"{title} {desc}", allow_nsfw):
+            seen_i.add(thumb)
+            images.append({
+                "url": thumb,
+                "source_url": ext_urls[0] if ext_urls else "",
+                "title": title,
+                "description": f"SauceNAO ({desc})",
+                "backend": "saucenao",
+                "match_kind": "art_source",
+            })
+        if len(pages) >= max_results:
+            break
+    return {"schema_recognized": True, "images": images[:max_results], "pages": pages[:max_results]}
+
+
 async def _search_saucenao(
     client: httpx.AsyncClient,
     jpg_bytes: bytes,
@@ -432,7 +588,30 @@ async def _search_saucenao(
 ) -> dict[str, Any]:
     key = str(api_key or "").strip()
     if not key:
-        return {"status": "not_configured", "images": [], "pages": []}
+        # Keyless fallback: SauceNAO public web form (strict >= 60% similarity, respects 429 cleanly)
+        try:
+            r_pub = await client.post(
+                "https://saucenao.com/search.php",
+                files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
+            )
+            if r_pub.status_code == 429:
+                return {"status": "rate_limited", "images": [], "pages": []}
+            if r_pub.status_code != 200:
+                return {"status": f"http_{r_pub.status_code}", "images": [], "pages": []}
+            if _is_captcha_response(str(r_pub.url), r_pub.text):
+                return {"status": "captcha_gated", "images": [], "pages": []}
+            parsed_sn = parse_saucenao_html(r_pub.text, allow_nsfw=allow_nsfw, max_results=max_results)
+            if not parsed_sn.get("schema_recognized"):
+                return {"status": "schema_unrecognized", "images": [], "pages": []}
+            pgs = parsed_sn["pages"]
+            return {
+                "status": f"ok_public ({len(pgs)} pages)" if pgs else "no_matches",
+                "images": parsed_sn["images"],
+                "pages": pgs,
+            }
+        except Exception as exc:
+            log.debug("saucenao public failed: %s", exc)
+            return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
     try:
         r = await client.post(
             "https://saucenao.com/search.php",
@@ -490,6 +669,7 @@ _REV_PROVIDER_ALIASES = {
     "tracemoe": "tracemoe",
     "trace.moe": "tracemoe",
     "saucenao": "saucenao",
+    "iqdb": "iqdb",
 }
 
 
@@ -513,7 +693,7 @@ async def reverse_search_image(
             if norm:
                 wanted.add(norm)
     if not wanted:
-        wanted = {"yandex_cbir", "tracemoe", "saucenao"}
+        wanted = {"yandex_cbir", "tracemoe", "saucenao", "iqdb"}
 
     async def _skip(empty: dict[str, Any]) -> dict[str, Any]:
         return {"status": "skipped", **empty}
@@ -523,7 +703,7 @@ async def reverse_search_image(
         follow_redirects=True,
         headers=_BROWSER_HEADERS,
     ) as client:
-        y_res, t_res, s_res = await asyncio.gather(
+        y_res, t_res, s_res, i_res = await asyncio.gather(
             (
                 _search_yandex_cbir(client, jpg_bytes, allow_nsfw=allow_nsfw, max_results=max_results)
                 if "yandex_cbir" in wanted
@@ -539,6 +719,11 @@ async def reverse_search_image(
                 if "saucenao" in wanted
                 else _skip({"images": [], "pages": []})
             ),
+            (
+                _search_iqdb(client, jpg_bytes, allow_nsfw=allow_nsfw, max_results=max_results)
+                if "iqdb" in wanted
+                else _skip({"images": [], "pages": []})
+            ),
         )
 
     cap_img = max(max_results, 10)
@@ -548,19 +733,21 @@ async def reverse_search_image(
     seen_i: set[str] = set()
     seen_p: set[str] = set()
 
-    # Balanced merge: SauceNAO art pages first, but cap SauceNAO thumbnails so Yandex high-res images are never crowded out
+    # Balanced merge: exact booru/art sources (SauceNAO + IQDB) interleaved with Yandex CBIR
     s_pages = list(s_res.get("pages") or [])
+    i_pages = list(i_res.get("pages") or [])
     y_pages = list(y_res.get("pages") or [])
-    for p in (*s_pages[: max(3, cap_pg // 2)], *y_pages, *s_pages[max(3, cap_pg // 2) :]):
+    for p in (*s_pages[:3], *i_pages[:3], *y_pages, *s_pages[3:], *i_pages[3:]):
         u = str(p.get("url") or "")
         if u and u not in seen_p:
             seen_p.add(u)
             pages.append(p)
 
     s_imgs = list(s_res.get("images") or [])
+    i_imgs = list(i_res.get("images") or [])
     y_imgs = list(y_res.get("images") or [])
     sn_img_quota = max(2, cap_img // 3)
-    for im in (*y_imgs[: max(4, cap_img - sn_img_quota)], *s_imgs[:sn_img_quota], *y_imgs[max(4, cap_img - sn_img_quota) :], *s_imgs[sn_img_quota:]):
+    for im in (*y_imgs[: max(4, cap_img - sn_img_quota)], *s_imgs[: max(1, sn_img_quota - 1)], *i_imgs[:2], *y_imgs[max(4, cap_img - sn_img_quota) :], *s_imgs[max(1, sn_img_quota - 1) :], *i_imgs[2:]):
         u = str(im.get("url") or "")
         if u and u not in seen_i:
             seen_i.add(u)
@@ -574,6 +761,7 @@ async def reverse_search_image(
         "yandex_cbir": str(y_res.get("status") or "unknown"),
         "tracemoe": str(t_res.get("status") or "unknown"),
         "saucenao": str(s_res.get("status") or "not_configured"),
+        "iqdb": str(i_res.get("status") or "unknown"),
     }
     by_provider = {
         "yandex_cbir": {
@@ -587,6 +775,11 @@ async def reverse_search_image(
             "status": backend_status["saucenao"],
             "images": s_imgs[:cap_img],
             "pages": s_pages[:cap_pg],
+        },
+        "iqdb": {
+            "status": backend_status["iqdb"],
+            "images": i_imgs[:cap_img],
+            "pages": i_pages[:cap_pg],
         },
         "tracemoe": {
             "status": backend_status["tracemoe"],

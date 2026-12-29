@@ -212,6 +212,31 @@ async function resourceBytes(page, key) {
     mime: row.mime, url: row.url, source_page: row.frame_url });
 }
 
+async function cachedResourceByUrl(page, url) {
+  if (!url || !/^https?:/.test(url)) return null;
+  const s = attachTap(page);
+  const clean = url.split('#')[0];
+  let matchedKey = null;
+  for (const [k, row] of s.resources) {
+    if (row.url === url || row.url.split('#')[0] === clean) matchedKey = k;
+  }
+  if (!matchedKey) return null;
+  await s.pending.get(matchedKey);
+  const body = s.bodies.get(matchedKey);
+  const row = s.resources.get(matchedKey);
+  if (!body || !row) return null;
+  s.bodies.delete(matchedKey);
+  s.bodies.set(matchedKey, body);
+  return capture(body, {
+    method: 'response',
+    capture_kind: 'original_resource',
+    status: row.status,
+    mime: row.mime,
+    url: row.url,
+    source_page: row.frame_url || page.url(),
+  });
+}
+
 // Executed inside each frame. Weak element identities survive DOM reordering without
 // inserting attributes into the site. A new Document always gets a new registry.
 function scanDocument({ token, locate, links }) {
@@ -224,14 +249,6 @@ function scanDocument({ token, locate, links }) {
     }
     return state.ids.get(el);
   };
-  const elements = [];
-  function walk(root) {
-    for (const el of root.querySelectorAll('*')) {
-      elements.push(el);
-      if (el.shadowRoot) walk(el.shadowRoot);
-    }
-  }
-  walk(document);
   const legacy = new Map(Array.from(document.querySelectorAll('video,audio,img,canvas'), (el, i) => [el, i]));
   const rows = [], matches = [], overlays = [], anchors = [];
   const abs = value => {
@@ -242,23 +259,57 @@ function scanDocument({ token, locate, links }) {
     } catch { return ''; }
   };
   const lower = s => String(s || '').trim().toLowerCase();
-  const mediaTags = ['img', 'video', 'audio', 'canvas', 'image', 'svg'];
+  const mediaTags = new Set(['img', 'video', 'audio', 'canvas', 'image', 'svg']);
+  const skipStyleTags = new Set(['script', 'style', 'noscript', 'meta', 'link', 'title', 'head', 'br', 'hr', 'wbr', 'option', 'path', 'g', 'defs', 'clippath', 'lineargradient', 'stop', 'use', 'circle', 'rect', 'line', 'polygon', 'polyline', 'p', 'strong', 'em', 'b', 'i', 'small', 'code', 'pre']);
+
+  // Collect candidate elements fast: avoid calling getComputedStyle() on 5000+ irrelevant text/SVG nodes!
+  const elements = [];
+  const seenEl = new Set();
+  const pushEl = el => { if (el && !seenEl.has(el)) { seenEl.add(el); elements.push(el); } };
+  if (locate) {
+    const walkLocate = root => {
+      for (const el of root.querySelectorAll('*')) {
+        pushEl(el);
+        if (el.shadowRoot) walkLocate(el.shadowRoot);
+      }
+    };
+    walkLocate(document);
+  } else {
+    const walkMedia = root => {
+      // 1. Direct media, metadata, inline-style background images, and optional links
+      const sel = 'img,video,audio,canvas,image,svg,meta[property*="image" i],meta[name*="image" i],script[type="application/ld+json"],[style*="url("]' + (links ? ',a[href]' : '');
+      for (const el of root.querySelectorAll(sel)) pushEl(el);
+      // 2. Bounded scan of layout containers for CSS class-based background-image (e.g. hero banners/readers)
+      let bgChecked = 0;
+      for (const el of root.querySelectorAll('div,section,figure,article,header,a,span')) {
+        if (el.shadowRoot) walkMedia(el.shadowRoot);
+        if (seenEl.has(el)) continue;
+        if (bgChecked < 350) {
+          bgChecked++;
+          pushEl(el);
+        }
+      }
+    };
+    walkMedia(document);
+  }
+
   for (const el of elements) {
     const tag = el.localName;
     const attr = k => el.getAttribute(k);
-    const style = globalThis.getComputedStyle?.(el);
-    const r = el.getBoundingClientRect();
-    const rect = [r.x, r.y, r.width, r.height].map(Math.round);
-    const visible = r.width > 0 && r.height > 0 && style?.visibility !== 'hidden' &&
-      style?.display !== 'none' && style?.opacity !== '0';
     if (links && tag === 'a' && abs(el.href).startsWith('http'))
       anchors.push({ url: abs(el.href), text: String(el.innerText || attr('aria-label') || '').trim().slice(0, 160) });
     if (locate) {
+      if (skipStyleTags.has(tag)) continue;
       const role = attr('role') || ({ button: 'button', a: el.href && 'link', img: 'img',
         select: el.multiple ? 'listbox' : 'combobox', textarea: 'textbox', dialog: 'dialog',
         input: ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button',
           reset: 'button', search: 'searchbox', range: 'slider', number: 'spinbutton' })[el.type] || 'textbox',
       })[tag] || (el.isContentEditable ? 'textbox' : '');
+      const style = globalThis.getComputedStyle?.(el);
+      const r = el.getBoundingClientRect();
+      const rect = [r.x, r.y, r.width, r.height].map(Math.round);
+      const visible = r.width > 0 && r.height > 0 && style?.visibility !== 'hidden' &&
+        style?.display !== 'none' && style?.opacity !== '0';
       const dialog = ['dialog', 'alertdialog'].includes(role) || attr('aria-modal') === 'true';
       const overlay = visible && (dialog || ['fixed', 'sticky'].includes(style?.position) ||
         (style?.position === 'absolute' && Number(style.zIndex) > 0));
@@ -296,6 +347,11 @@ function scanDocument({ token, locate, links }) {
       if (overlay) overlays.push(entry);
       continue;
     }
+    const isMediaTag = mediaTags.has(tag);
+    const isMetaOrJsonLd = (tag === 'meta' && /^og:image(?::url|:secure_url)?$/i.test(attr('property') || attr('name'))) ||
+      (tag === 'script' && el.type === 'application/ld+json');
+    if (!isMediaTag && !isMetaOrJsonLd && skipStyleTags.has(tag)) continue;
+
     const variants = [];
     function add(via, value, props = {}) {
       const url = abs(value);
@@ -307,7 +363,7 @@ function scanDocument({ token, locate, links }) {
       for (const [, url, n, unit] of (list || '').matchAll(pattern))
         add(via, url, { ...props, ...(unit === 'w' ? { width: +n, w: +n } : unit ? { x: +n } : {}) });
     }
-    if (mediaTags.includes(tag)) {
+    if (isMediaTag) {
       add('currentSrc', el.currentSrc);
       add('src', attr('src') || (typeof el.src === 'string' ? el.src : ''));
       if (tag === 'image') add('href', el.href?.baseVal);
@@ -322,18 +378,21 @@ function scanDocument({ token, locate, links }) {
       }
     }
     const backgrounds = (css, via) => {
-      if (!css || css === 'none') return;
+      if (!css || css === 'none' || !css.includes('url(') && !css.includes('image-set(')) return;
       for (const m of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)|(?:image-set\(|,)\s*["']([^"']+)["']/gi)) {
         const descriptor = css.slice(m.index + m[0].length).match(/^\s*([\d.]+)(?:x|dppx)/);
         add(via, m[1] || m[2] || m[3] || m[4], descriptor ? { x: +descriptor[1] } : {});
       }
     };
-    backgrounds(style?.backgroundImage, 'background-image');
-    for (const pseudo of ['::before', '::after']) {
-      const ps = globalThis.getComputedStyle?.(el, pseudo);
-      if (ps?.content && ps.content !== 'none') backgrounds(ps.backgroundImage, pseudo);
+    let style = null;
+    if (!isMetaOrJsonLd) {
+      style = globalThis.getComputedStyle?.(el);
+      backgrounds(style?.backgroundImage, 'background-image');
+      if (!variants.length && !isMediaTag && el.style?.backgroundImage) {
+        backgrounds(el.style.backgroundImage, 'background-image');
+      }
     }
-    let kind = mediaTags.includes(tag) ? tag : 'background';
+    let kind = isMediaTag ? tag : 'background';
     if (tag === 'meta' && /^og:image(?::url|:secure_url)?$/i.test(attr('property') || attr('name'))) {
       kind = 'og:image';
       add(kind, el.content);
@@ -353,7 +412,11 @@ function scanDocument({ token, locate, links }) {
         visit(JSON.parse(el.textContent));
       } catch {}
     }
-    if (!variants.length && !mediaTags.includes(tag)) continue;
+    if (!variants.length && !isMediaTag) continue;
+    const r = isMetaOrJsonLd ? { x: 0, y: 0, width: 0, height: 0 } : el.getBoundingClientRect();
+    const rect = [r.x, r.y, r.width, r.height].map(Math.round);
+    const visible = !isMetaOrJsonLd && r.width > 0 && r.height > 0 && style?.visibility !== 'hidden' &&
+      style?.display !== 'none' && style?.opacity !== '0';
     add('parent_href', el.closest?.('a[href]')?.href);
     const nw = Number(el.naturalWidth ?? el.videoWidth ?? el.width?.baseVal?.value ?? el.width) || 0;
     const nh = Number(el.naturalHeight ?? el.videoHeight ?? el.height?.baseVal?.value ?? el.height) || 0;
@@ -366,16 +429,35 @@ function scanDocument({ token, locate, links }) {
   return { token: state.token, rows, matches, overlays, anchors, screen: [innerWidth, innerHeight], legacy: legacy.size };
 }
 
+async function evalWithTimeout(frame, fn, arg, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      frame.evaluate(fn, arg),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('frame eval timeout')), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 async function scan(page, options = {}) {
   const s = attachTap(page);
   const result = { media: [], matches: [], overlays: [], links: [], frames: [], errors: [] };
   let nextIndex = 0;
-  for (const frame of page.frames?.() || [page]) {
+  const allFrames = page.frames?.() || [page];
+  const mainFrame = page.mainFrame?.() || page;
+  for (const frame of allFrames) {
+    const isMain = frame === mainFrame || frame === page;
+    const fUrl = frame.url?.() || '';
+    // Skip empty/ad/tracking iframes on heavy sites unless explicitly requested via frame_ref
+    if (!isMain && !options.frame_ref && (!fUrl || fUrl === 'about:blank' || fUrl.startsWith('javascript:') ||
+        /(?:doubleclick|googlesyndication|adnxs|amazon-adsystem|criteo|taboola|outbrain|pubmatic|rubiconproject|openx|casalemedia|sharethrough|3lift|indexww|adsafeprotected|safeframe)/i.test(fUrl))) {
+      continue;
+    }
     let data;
-    try { data = await frame.evaluate(scanDocument, { token: ref('d'), ...options }); }
+    try { data = await evalWithTimeout(frame, scanDocument, { token: ref('d'), ...options }, isMain ? 12000 : 2200); }
     catch (err) {
-      if (frame === page.mainFrame?.() || frame === page) throw err;
-      result.errors.push({ frame_url: frame.url(), error: 'frame unavailable' });
+      if (isMain) throw err;
+      result.errors.push({ frame_url: fUrl, error: 'frame unavailable' });
       continue;
     }
     let f = s.frames.get(frame);
@@ -462,12 +544,19 @@ async function readPage(page, offset = 0, limit = 7500) {
   const safeOff = Math.max(0, Number.isInteger(offset) ? offset : 0);
   const safeLim = Math.max(500, Math.min(12000, Number.isInteger(limit) ? limit : 7500));
   return page.evaluate(({ off, lim }) => {
-    const raw = String(document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+    const bodyText = String(document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+    const mainEl = document.querySelector('main, article, [role="main"], #mw-content-text, .entry-body, .post-content');
+    const mainText = mainEl ? String(mainEl.innerText || '').replace(/\n{3,}/g, '\n\n').trim() : '';
+    const useMain = mainText.length >= 200 && (bodyText.length === 0 || mainText.length >= bodyText.length * 0.25);
+    const raw = useMain ? mainText : bodyText;
     const chunk = raw.slice(off, off + lim);
     const hasMore = off + lim < raw.length;
+    const canonical = document.querySelector('link[rel="canonical"]')?.href || '';
     return {
       url: location.href,
+      canonicalUrl: /^https?:/.test(canonical) ? canonical : undefined,
       title: String(document.title || '').slice(0, 200),
+      scope: useMain ? 'article' : 'body',
       text: chunk,
       totalChars: raw.length,
       hasMore,
@@ -479,6 +568,70 @@ async function readPage(page, offset = 0, limit = 7500) {
       imagesCount: document.querySelectorAll('img').length,
     };
   }, { off: safeOff, lim: safeLim });
+}
+
+async function annotatedScreenshot(page, { fullPage = false, clip = null } = {}) {
+  // Set-of-Mark (inspired by browser-use): paint crisp numbered badges over visible controls & images, capture PNG, then clean up DOM.
+  const marks = await page.evaluate(() => {
+    const idAttr = 'data-slavik-som-overlay';
+    document.getElementById(idAttr)?.remove();
+    const layer = document.createElement('div');
+    layer.id = idAttr;
+    layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;font-family:monospace;';
+    const picked = [];
+    const seenRects = [];
+    const overlaps = (r) => seenRects.some(o => Math.abs(o[0] - r[0]) < 14 && Math.abs(o[1] - r[1]) < 14);
+    const addMark = (el, kind, color, label) => {
+      if (picked.length >= 36) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return;
+      const st = getComputedStyle(el);
+      if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return;
+      const rect = [Math.round(Math.max(0, r.left)), Math.round(Math.max(0, r.top)), Math.round(Math.min(innerWidth - r.left, r.width)), Math.round(Math.min(innerHeight - r.top, r.height))];
+      if (rect[2] < 12 || rect[3] < 12 || overlaps(rect)) return;
+      seenRects.push(rect);
+      const n = picked.length + 1;
+      const box = document.createElement('div');
+      box.style.cssText = `position:fixed;left:${rect[0]}px;top:${rect[1]}px;width:${rect[2]}px;height:${rect[3]}px;border:2px solid ${color};box-sizing:border-box;`;
+      const tag = document.createElement('span');
+      tag.textContent = String(n);
+      tag.style.cssText = `position:absolute;left:0;top:0;background:${color};color:#fff;font-size:11px;font-weight:700;padding:0 4px;line-height:14px;`;
+      box.appendChild(tag);
+      layer.appendChild(box);
+      picked.push({
+        mark: n,
+        kind,
+        tag: el.localName,
+        text: String(label || '').replace(/\s+/g, ' ').trim().slice(0, 90),
+        rect,
+        center: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)],
+        ...(kind === 'image' && el.currentSrc ? { url: String(el.currentSrc).slice(0, 260) } : {}),
+      });
+    };
+    for (const img of document.querySelectorAll('img,canvas')) {
+      const r = img.getBoundingClientRect();
+      if (r.width >= 64 && r.height >= 64) addMark(img, 'image', '#d946ef', img.alt || img.title || 'image');
+    }
+    for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')) {
+      const lbl = el.innerText || el.getAttribute('aria-label') || el.placeholder || el.value || el.title || '';
+      addMark(el, 'control', '#0284c7', lbl);
+    }
+    document.documentElement.appendChild(layer);
+    return picked;
+  });
+  try {
+    let png;
+    if (Array.isArray(clip) && clip.length === 4 && clip.every(Number.isFinite)) {
+      const [cx, cy, cw, ch] = clip.map(Math.round);
+      if (cx < 0 || cy < 0 || cw < 32 || ch < 32 || cw > 4000 || ch > 4000) throw Error('invalid clip rect');
+      png = await page.screenshot({ type: 'png', scale: 'css', clip: { x: cx, y: cy, width: cw, height: ch }, timeout: 15000 });
+    } else {
+      png = await page.screenshot({ type: 'png', scale: 'css', fullPage: !!fullPage, timeout: 15000 });
+    }
+    return capture(png, { method: 'screenshot', capture_kind: 'rendered_screenshot', mime: 'image/png', marks });
+  } finally {
+    await page.evaluate(() => document.getElementById('data-slavik-som-overlay')?.remove()).catch(() => {});
+  }
 }
 
 async function findElements(page, query = '', limit = 20) {
@@ -799,18 +952,33 @@ async function downloadMedia(page, opts) {
   if (opts.op === 'context_fetch' && opts.resource_ref) {
     const row = attachTap(page).resources.get(opts.resource_ref);
     if (!row) throw Error('resource_ref unavailable');
+    const cached = await cachedResourceByUrl(page, row.url);
+    if (cached) return cached;
     return contextFetch(page, row.url, row.frame_url || page.url());
   }
-  if (opts.op === 'context_fetch' && opts.url) return contextFetch(page, opts.url, page.url());
+  if (opts.op === 'context_fetch' && opts.url) {
+    const cached = await cachedResourceByUrl(page, opts.url);
+    if (cached) return cached;
+    return contextFetch(page, opts.url, page.url());
+  }
   const target = await mediaTarget(page, opts);
   const { item, frame, url, policy } = target;
   const source_page = item?.frame_url || frame.url();
-  if (opts.op === 'context_fetch') return contextFetch(page, url, source_page, policy);
+  if (opts.op === 'context_fetch') {
+    // Prefer real Camoufox network response bytes already captured in RAM (avoids Node TLS 403 on Cloudflare CDNs like Danbooru!)
+    const cached = await cachedResourceByUrl(page, url);
+    if (cached) return cached;
+    return contextFetch(page, url, source_page, policy);
+  }
   const screenshot = async el => capture(await el.screenshot({ type: 'png', timeout: 15000 }),
     { method: 'screenshot', capture_kind: 'rendered_screenshot', mime: 'image/png', source_page });
   if (opts.op === 'element_screenshot') return withElement(target, screenshot);
   const canvas = item?.kind === 'canvas' && !opts.variant;
-  if (!canvas && /^https?:/.test(url)) await publicUrl(url);
+  if (!canvas && /^https?:/.test(url)) {
+    await publicUrl(url);
+    const cached = await cachedResourceByUrl(page, url);
+    if (cached) return cached;
+  }
   const read = async (el, args) => {
     const { canvas, url, limit } = args || el;
     let blob;
@@ -1031,6 +1199,9 @@ export function install(app, { sessions, normalizeUserId, findTab, withTabLock, 
           return readFile(entry.filePath);
         }
         if (op === 'screen') {
+          if (req.body.annotate) {
+            return annotatedScreenshot(page, { fullPage: !!fullPage && !clip, clip });
+          }
           if (Array.isArray(clip) && clip.length === 4 && clip.every(Number.isFinite)) {
             const [cx, cy, cw, ch] = clip.map(Math.round);
             if (cx < 0 || cy < 0 || cw < 32 || ch < 32 || cw > 4000 || ch > 4000) throw Error('invalid clip rect');
