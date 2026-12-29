@@ -1290,14 +1290,27 @@ async def deliver_nsfw_spark_voice(
     )
     cur_sender = "Embro" if is_owner else _safe_display_name(sender_name)[:40]
     iris_seen = any("iris" in str(m.get("sender_name") or "").lower() for m in focused)
+    recent_bot_iris = [
+        str(m.get("text") or "").strip().split()[0]
+        for m in focused
+        if m.get("is_bot")
+        and str(m.get("text") or "").strip()
+        and len(str(m.get("text") or "").strip().split()) == 1
+        and len(str(m.get("text") or "").strip()) <= 16
+    ]
+    used_iris_note = (
+        f" Недавние команды Славика ({', '.join(dict.fromkeys(recent_bot_iris[-3:]))}) НЕ повторяй подряд — выбери другую команду или ответь вообще без команды."
+        if recent_bot_iris
+        else ""
+    )
     if allow_burst:
         iris_rule = (
             "Команды бота Iris в чате (`Шлёпнуть`, `Поцеловать`, `Укусить`, `Прижать`, `Обнять`, `Погладить`, `Связать`, `Лизнуть`): "
             "когда уместно ударить ответным РП-действием, ставь ОДНО слово-команду 1-м пузырём до `||`, а после `||` — цельную острую реплику "
-            "(например: `Шлёпнуть || полная фраза`). Никогда не пиши ник после команды (Iris берёт цель из реплая), не ставь команду на 2-й пузырь, "
-            "не повторяй одну и ту же команду подряд и не лепи команду на каждый ход без повода."
+            "(например: `Шлёпнуть || Полная фраза`). Меняй команды под момент (не залипай в одно «Прижать»), никогда не пиши ник после команды (Iris берёт цель из реплая), "
+            f"не ставь команду на 2-й пузырь и не лепи команду на каждый ход без повода.{used_iris_note}"
             if iris_seen
-            else "Если в чате есть бот Iris и по игре уместно ответить РП-действием, ставь ОДНО слово-команду 1-м пузырём до `||` (`Шлёпнуть || цельная реплика`)."
+            else "Если в чате есть бот Iris и по игре уместно ответить РП-действием, ставь ОДНО слово-команду 1-м пузырём до `||` (`Шлёпнуть || Цельная реплика`)."
         )
         rhythm_rule = "Коротко и хлёстко: 1–2 фразы (или `заход || добивка`)."
     else:
@@ -1373,6 +1386,17 @@ async def deliver_nsfw_spark_voice(
             raw = re.sub(r"!+", "", raw).strip()
             if not allow_burst and "||" in raw:
                 raw = re.sub(r"\s*\|\|\s*", "\n", raw).strip()
+            elif "||" in raw:
+                bubbles = []
+                for b in raw.split("||"):
+                    bs = b.strip()
+                    if bs and bs[0].islower() and "а" <= bs[0] <= "я" or (bs and bs[0] == "ё"):
+                        bs = bs[0].upper() + bs[1:]
+                    if bs:
+                        bubbles.append(bs)
+                raw = " || ".join(bubbles)
+            elif raw and (("а" <= raw[0] <= "я") or raw[0] == "ё"):
+                raw = raw[0].upper() + raw[1:]
             if not raw or len(raw) < 4 or _SPARK_VOICE_META_RE.search(raw):
                 last_err = "invalid_voice_output"
                 continue
