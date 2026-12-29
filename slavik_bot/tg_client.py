@@ -1112,18 +1112,24 @@ class SlavikUserbot:
             t.cancel()
         if all_tasks:
             try:
-                await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=5.0)
+                await asyncio.wait(all_tasks, timeout=5.0)
             except Exception:
                 pass
         self.games.stop_timers()
-        await self.sandbox.stop_all()
+        try:
+            await asyncio.wait_for(self.sandbox.stop_all(), timeout=15.0)
+        except Exception as e:
+            log.warning("Sandbox stop_all timeout/error on shutdown: %s", e)
         if getattr(self, "fish", None) and hasattr(self.fish, "aclose"):
             try:
-                await self.fish.aclose()
+                await asyncio.wait_for(self.fish.aclose(), timeout=4.0)
             except Exception:
                 pass
         if self.client and self.connected:
-            await self.client.disconnect()
+            try:
+                await asyncio.wait_for(self.client.disconnect(), timeout=8.0)
+            except Exception as e:
+                log.warning("Telegram client disconnect timeout/error on shutdown: %s", e)
             self.connected = False
 
     # ---- Interactive Web-Panel Auth Helpers ----

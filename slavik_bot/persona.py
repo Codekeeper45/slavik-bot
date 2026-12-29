@@ -831,6 +831,35 @@ def build_dynamic_context_block(
             + "\nДополнить такой заказ: `generate_art(amend_job_id=…, prompt=\"что изменить\")`, лимит не тратится. "
             "Вызов без amend_job_id рисует отдельную картинку."
         )
+    elif recent_actions:
+        _delivered_jids = {
+            str(g.get("job_id") or "").strip().lower()
+            for g in (recent_art_generations or ())
+            if isinstance(g, dict) and str(g.get("job_id") or "").strip()
+        }
+        _failed_jids: set[str] = set()
+        _started_jids: list[str] = []
+        for tr in recent_actions[:5]:
+            for st in (tr.get("steps") or []):
+                tn = str(st.get("tool") or "").strip()
+                if tn == "art_failed":
+                    for m_f in re.finditer(r"(?:job_id=|job=#?|#)([0-9a-f]{6,12})\b", f"{st.get('args') or ''} {st.get('out') or ''}", re.I):
+                        _failed_jids.add(m_f.group(1).lower())
+                elif tn in ("generate_art", "create_sticker_pack"):
+                    out_s = str(st.get("out") or "")
+                    if "status=queued" in out_s or "запущено" in out_s or "Фоновое задание" in out_s:
+                        m_j = re.search(r"(?:job_id=|#)([0-9a-f]{6,12})\b", out_s, re.I)
+                        if m_j:
+                            jid = m_j.group(1).lower()
+                            if jid not in _started_jids:
+                                _started_jids.append(jid)
+        _missing_jids = [j for j in _started_jids if j not in _delivered_jids and j not in _failed_jids][:3]
+        if _missing_jids:
+            parts.append(
+                "\n### ФАКТ СРЕДЫ: ФОНОВЫЕ АРТ-ЗАДАЧИ В ЭТОМ ЧАТЕ\n"
+                f"Активных арт-задач в фоне сейчас нет (0). Недавний запуск ({', '.join('#' + j for j in _missing_jids)}) "
+                "отсутствует среди активных задач и среди доставленных артов."
+            )
     if recent_art_generations:
         import time as _t_art
         from .tool_domains.batch_helpers import (

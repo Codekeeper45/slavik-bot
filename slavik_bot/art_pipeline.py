@@ -14,7 +14,7 @@ import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import httpx
 import numpy as np
@@ -1069,6 +1069,8 @@ class ArtPipeline:
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self._task_specs: dict[asyncio.Task, tuple[ArtJob, dict[str, Any]]] = {}
+        self._persist_lock = asyncio.Lock()
+        self._draining = False
         self._art_orig_cache_max_files = 60
         self._art_orig_cache_max_bytes = 120 * 1024 * 1024
         self._ref_bytes_cache: OrderedDict[tuple[int, int], tuple[float, bytes, str]] = OrderedDict()
@@ -3225,8 +3227,11 @@ class ArtPipeline:
             # Cancellation before the coroutine's first tick bypasses its exception handler.
             if t.cancelled() and album is not None and album_slot >= 0:
                 asyncio.create_task(album.withdraw(album_slot))
+            if not self._draining:
+                self._schedule_pending_sync()
 
         task.add_done_callback(_cleanup_art_task)
+        self._schedule_pending_sync()
         return job
 
     async def _effective_allow_nsfw(self, chat, ref_msg_chat_map, ref_media_ids):
@@ -4101,6 +4106,7 @@ class ArtPipeline:
             if job.status == "cancelled":
                 raise asyncio.CancelledError
             job.status = "delivering"
+            await self._sync_pending_art_jobs(timeout=2.0)
             flight.record("art.selected",dict(qa=job.qa_verdict, caption=caption, ref_notes=ref_notes_clean),job=job.job_id,artifact=flight.digest(img_bytes))
 
 
@@ -4501,45 +4507,105 @@ class ArtPipeline:
         def _cleanup_sheet_task(t: asyncio.Task) -> None:
             self._tasks.discard(t)
             self._task_specs.pop(t, None)
+            if not self._draining:
+                self._schedule_pending_sync()
 
         task.add_done_callback(_cleanup_sheet_task)
+        self._schedule_pending_sync()
         return job
+
+    def _collect_resumable_specs(
+        self,
+        tasks_subset: Optional[Iterable[asyncio.Task]] = None,
+    ) -> list[dict[str, Any]]:
+        """Collect specs of active undelivered jobs safe to auto-resume after a restart or crash."""
+        specs: list[dict[str, Any]] = []
+        items = (
+            [(t, self._task_specs[t]) for t in tasks_subset if t in self._task_specs]
+            if tasks_subset is not None
+            else list(self._task_specs.items())
+        )
+        for t, (job, spec) in items:
+            if t.done():
+                continue
+            if job.delivered or job.status in ("delivering", "done", "failed", "cancelled"):
+                continue
+            specs.append(dict(spec))
+        return specs[:20]
+
+    async def _sync_pending_art_jobs(self, *, timeout: float = 4.0) -> int:
+        """Write-ahead persist currently active undelivered art specs to SQLite so even SIGKILL/crash preserves them."""
+        if self.db is None or not hasattr(self.db, "set_setting"):
+            return 0
+        async with self._persist_lock:
+            specs = self._collect_resumable_specs()
+            payload = json.dumps(specs, ensure_ascii=False) if specs else ""
+            try:
+                await asyncio.wait_for(self.db.set_setting("pending_art_jobs", payload), timeout=timeout)
+                return len(specs)
+            except Exception as e:
+                log.debug("Write-ahead pending_art_jobs sync skipped: %s", e)
+                return 0
+
+    def _schedule_pending_sync(self) -> None:
+        if self.db is None or not hasattr(self.db, "set_setting"):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_closed():
+                return
+            loop.create_task(self._sync_pending_art_jobs())
+        except RuntimeError:
+            pass
 
     async def drain_active_jobs(self, timeout: float = 25.0) -> dict[str, int]:
         """Gracefully wait for active art/sticker tasks before shutdown.
-        Any undelivered task still running after timeout is cancelled and persisted to SQLite for clean auto-resume."""
+        Any undelivered task still running after timeout is persisted to SQLite BEFORE cancellation
+        and cancelled with a strictly bounded wait (never blocks shutdown on stuck tasks)."""
         active = [t for t in list(self._tasks) if not t.done()]
         if not active:
+            await self._sync_pending_art_jobs(timeout=3.0)
             return {"drained": 0, "persisted": 0}
         log.info("Draining %d active art job(s) before shutdown (timeout=%.0fs)...", len(active), timeout)
-        done, pending = await asyncio.wait(active, timeout=max(0.0, float(timeout)))
-        pending_entries: list[tuple[ArtJob, dict[str, Any]]] = []
-        for t in pending:
-            entry = self._task_specs.get(t)
-            if entry:
-                pending_entries.append(entry)
-            t.cancel()
-        if pending:
-            try:
-                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
-            except Exception:
-                pass
-        # Only persist jobs that have NOT already started/completed Telegram delivery (prevents duplicate posts!)
-        persisted_specs: list[dict[str, Any]] = []
-        for job, spec in pending_entries:
-            if not job.delivered and job.status != "delivering":
-                job.status = "interrupted"
-                job.finished_at = time.time()
-                persisted_specs.append(spec)
-        persisted_count = 0
-        if persisted_specs:
-            try:
-                await self.db.set_setting("pending_art_jobs", json.dumps(persisted_specs, ensure_ascii=False))
-                persisted_count = len(persisted_specs)
-                log.info("Persisted %d interrupted art job(s) for auto-resume on next start", persisted_count)
-            except Exception as e:
-                log.warning("Failed to persist interrupted art jobs: %s", e)
-        return {"drained": len(done), "persisted": persisted_count}
+        self._draining = True
+        try:
+            done, pending = await asyncio.wait(active, timeout=max(0.0, float(timeout)))
+            pending_entries: list[tuple[ArtJob, dict[str, Any]]] = []
+            for t in pending:
+                entry = self._task_specs.get(t)
+                if entry:
+                    pending_entries.append(entry)
+            # Write-ahead persist BEFORE cancelling so even a slow/stuck cancellation never loses pending jobs!
+            persisted_specs: list[dict[str, Any]] = []
+            for job, spec in pending_entries:
+                if not job.delivered and job.status != "delivering":
+                    job.status = "interrupted"
+                    job.finished_at = time.time()
+                    persisted_specs.append(spec)
+            persisted_count = 0
+            if persisted_specs:
+                try:
+                    await asyncio.wait_for(
+                        self.db.set_setting("pending_art_jobs", json.dumps(persisted_specs, ensure_ascii=False)),
+                        timeout=4.0,
+                    )
+                    persisted_count = len(persisted_specs)
+                    log.info("Persisted %d interrupted art job(s) for auto-resume on next start", persisted_count)
+                except Exception as e:
+                    log.warning("Failed to persist interrupted art jobs: %s", e)
+            else:
+                try:
+                    await asyncio.wait_for(self.db.set_setting("pending_art_jobs", ""), timeout=3.0)
+                except Exception:
+                    pass
+            for t in pending:
+                t.cancel()
+            if pending:
+                # Use asyncio.wait (NOT wait_for(gather)) so shutdown strictly respects the 3s bound!
+                await asyncio.wait(pending, timeout=3.0)
+            return {"drained": len(done), "persisted": persisted_count}
+        finally:
+            self._draining = False
 
     async def resume_interrupted_jobs(self, client: TelegramClient, max_age_sec: float = 600.0) -> int:
         """Resume any art/sticker jobs that were interrupted by a service restart within max_age_sec."""
@@ -4932,6 +4998,7 @@ class ArtPipeline:
 
             # Send up to 3 preview stickers from the pack so the chat isn't flooded + truthful status!
             job.status = "delivering"
+            await self._sync_pending_art_jobs(timeout=2.0)
             sent_ids: list[int] = []
             preview_n = min(3, len(input_docs) if input_docs else len(sliced_webps))
             for i in range(preview_n):
