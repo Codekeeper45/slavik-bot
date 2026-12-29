@@ -115,7 +115,7 @@ async def test_p1_01_ihkdev_fail_closed_on_missing_verifier_and_overflow():
     assert reason != ""
     assert any(k in reason for k in ("no_verifier", "hard_nsfw", "borderline", "explicit", "csam"))
 
-    # Huge untrusted overflow (> 8 windows * 2400 chars) must fail-closed!
+    # Normal long text (~25,000 chars) MUST NOT be falsely dropped — covered in 3x10k windows via gemini-decision-2!
     s_with_g = Settings(
         custom_llm_base_url="https://api.ikhdev.net/v1",
         custom_llm_api_key="k-ikh",
@@ -123,9 +123,25 @@ async def test_p1_01_ihkdev_fail_closed_on_missing_verifier_and_overflow():
         google_genai_api_keys=("AIzaFakeKey1234567890",),
     )
     llm_g = LLMClient(s_with_g)
-    huge_benign = "привет мир тест " * 1400  # ~22,400 chars on a single line!
+    seen_wins: list[int] = []
+
+    async def _fake_dec(state_in, *_a, **_kw):
+        seen_wins.append(len(state_in) if isinstance(state_in, str) else 0)
+        return {"answers": {"ihkdev_aup_risk": {"noul": 0.01}}}
+
+    llm_g._call_google_decisions = _fake_dec  # type: ignore[method-assign]
+    long_benign = "привет мир тест " * 1550  # ~24,800 chars
+    reason_long = await llm_g._ihkdev_aup_risk_reason(
+        [{"role": "user", "content": long_benign}],
+        allow_nsfw_hint=False,
+    )
+    assert reason_long == ""
+    assert len(seen_wins) == 3 and all(w <= 10200 for w in seen_wins)
+
+    # Extreme untrusted overflow (> 8 windows * 10,000 chars = ~76.5k) still fails closed!
+    extreme_huge = "привет мир тест " * 5500  # ~88,000 chars
     reason_ov = await llm_g._ihkdev_aup_risk_reason(
-        [{"role": "user", "content": huge_benign}],
+        [{"role": "user", "content": extreme_huge}],
         allow_nsfw_hint=False,
     )
     assert reason_ov == "untrusted_overflow_strict_ihkdev"

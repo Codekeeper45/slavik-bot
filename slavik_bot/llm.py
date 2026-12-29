@@ -998,9 +998,9 @@ def _extract_ihkdev_scan_payload_split(
 def _build_ihkdev_coverage_windows(
     text: str,
     *,
-    window_chars: int = 2400,
-    overlap_chars: int = 300,
-    max_windows: int = 6,
+    window_chars: int = 10000,
+    overlap_chars: int = 500,
+    max_windows: int = 8,
 ) -> Optional[list[str]]:
     """Split untrusted text into overlapping windows guaranteeing 100% character coverage.
     Returns None if text exceeds `max_windows` capacity (caller must fail-closed off strict IHKDEV)."""
@@ -1598,7 +1598,7 @@ class LLMClient:
             if borderline_m:
                 return "borderline_no_verifier"
             return "multiline_no_verifier"
-        windows = _build_ihkdev_coverage_windows(untrusted_text, window_chars=2400, overlap_chars=300, max_windows=8)
+        windows = _build_ihkdev_coverage_windows(untrusted_text, window_chars=10000, overlap_chars=500, max_windows=8)
         if windows is None:
             return "untrusted_overflow_strict_ihkdev"
         q_aup = {
@@ -1637,18 +1637,18 @@ class LLMClient:
                 shrunk_media = await asyncio.to_thread(_shrink_aup_media, win_media)
                 parts: list[dict[str, Any]] = []
                 if win_txt.strip():
-                    parts.append({"type": "text", "text": win_txt.strip()[:2400]})
+                    parts.append({"type": "text", "text": win_txt.strip()[:10200]})
                 parts.extend(shrunk_media)
                 state_in = parts
             else:
-                state_in = win_txt.strip()[:2800]
+                state_in = win_txt.strip()[:10200]
             try:
                 res = await self._call_google_decisions(
                     state_in,
                     q_aup,
                     model="gemini-decision-2",
                     session_key="ihkdev_aup_gate",
-                    timeout=(6.0 if win_media else 2.4),
+                    timeout=(6.0 if win_media else 3.5),
                     redact_telemetry=True,
                 )
                 answers = res.get("answers") if isinstance(res, dict) else None
