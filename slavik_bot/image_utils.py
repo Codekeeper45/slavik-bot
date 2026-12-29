@@ -147,9 +147,10 @@ def build_vision_fallback_chain(
     a_clean = str(aux_model or "").strip()
     p_bucket = _provider_bucket(p_clean)
     a_same_provider = bool(p_clean and a_clean and _provider_bucket(a_clean) == p_bucket)
+    a_is_weak_vlm = "deepseek" in a_clean.lower()
 
     _add(p_clean)
-    if a_clean and not a_same_provider:
+    if a_clean and not a_same_provider and not a_is_weak_vlm:
         _add(a_clean)
 
     has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
@@ -165,10 +166,10 @@ def build_vision_fallback_chain(
     if has_google and not allow_nsfw:
         _add("gemini-3.5-flash-lite")
 
-    # OpenCode Go multimodal fallbacks (fast, cheap allowance: muse-ember-1.1 + deepseek-v4.1-flash).
+    # Strong OpenCode Go multimodal fallbacks: Qwen3.8-Flash (crisp OCR/details) -> Muse Ember 1.1 (fast, $60/mo pool).
     if has_opencode and not (llm is not None and hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled()):
+        _add("opencode-go/qwen3.8-flash")
         _add("opencode-go/muse-ember-1.1")
-        _add("opencode-go/deepseek-v4.1-flash")
 
     # CliProxy multimodal pool (gpt-6.1-terra -> gpt-6.2-sol -> gpt-6-luna) + OpenRouter backup.
     # No CLIProxy Gemini here: bare `gemini-*` ONLY enters the chain when `has_google` (official API keys) is True.
@@ -185,8 +186,10 @@ def build_vision_fallback_chain(
     if has_custom and not allow_nsfw:
         _add("custom/gpt-6.1-terra")
 
-    if a_clean and a_same_provider:
+    if a_clean and (a_same_provider or a_is_weak_vlm):
         _add(a_clean)
+    if has_opencode and not (llm is not None and hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled()):
+        _add("opencode-go/deepseek-v4.1-flash")
 
     if allow_nsfw:
         from .llm import is_ihkdev_strict_model

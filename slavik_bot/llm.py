@@ -1279,6 +1279,12 @@ class LLMClient:
             oc_rem = max(_OPENCODE_429_UNTIL, getattr(self, "_opencode_429_until", 0.0)) - now_m
             if oc_rem > rem:
                 rem = oc_rem
+        else:
+            wire_g = low_spec.rsplit("/", 1)[-1]
+            if wire_g.startswith("gemini-") and getattr(self.settings, "google_genai_api_keys", ()):
+                g_rem = self.google_keys_cooldown_remaining(wire_g)
+                if g_rem > rem:
+                    rem = g_rem
         key = self._cooldown_key(mdl_spec)
         entry = getattr(self, "_model_cooldowns", {}).get(key)
         if not entry:
@@ -1705,31 +1711,28 @@ class LLMClient:
             return
         cds: dict[tuple[int, str], float] = self.health.google_keys
         self._google_key_cooldowns = cds
+        low = str(body_text or "").lower()
         if status_code == 404:
             dur = 86400.0
-        elif status_code == 401 and key.startswith("opencode-go/"):
+        elif status_code in (401, 403):
             dur = 3600.0
-            self._opencode_429_until = max(
-                float(getattr(self, "_opencode_429_until", 0.0) or 0.0),
-                time.monotonic() + dur,
-            )
-            self._opencode_limit_text = str(body_text or "HTTP 401 Invalid credential")[:400]
-            reason = "opencode_401_auth"
-        elif status_code == 400 and ("muse-ember" in key or "muse-spark" in key):
-            dur = 1800.0
-            reason = "muse_400_unsupported"
         elif status_code == 402:
             dur = 21600.0
         elif status_code == 429:
-            low = str(body_text or "").lower()
-            is_daily = any(tok in low for tok in ("perday", "per_day", "daily", "requests_per_day", "quota exceeded for metric"))
-            is_qps_burst = bool(low) and not is_daily and any(
-                tok in low for tok in ("resource_exhausted", "rate", "per minute", "per_minute", "too many requests", "qps", "burst")
+            is_daily = any(
+                tok in low
+                for tok in (
+                    "perday", "per_day", "daily", "requests_per_day",
+                    "quota exceeded for metric", "free_tier_requests",
+                )
             )
-            dur = 8.0 if is_qps_burst else 90.0
+            dur = 1800.0 if is_daily else 70.0
+        elif status_code in (500, 502, 503, 504):
+            dur = 120.0
         else:
-            dur = 300.0
-        cds[(key_idx, wire_model)] = time.monotonic() + dur
+            dur = 120.0
+        prev_until = float(cds.get((key_idx, wire_model), 0.0) or 0.0)
+        cds[(key_idx, wire_model)] = max(prev_until, time.monotonic() + dur)
 
     def _resolve_endpoint(self, model_spec: str, session_key: str = "") -> tuple[str, dict[str, str], str]:
         if model_spec.startswith(CUSTOM_PREFIX) and self.custom_base_url:
@@ -1758,21 +1761,29 @@ class LLMClient:
             model_spec,
         )
 
-    def has_google_embeddings(self) -> bool:
+    def google_keys_cooldown_remaining(self, wire_model: str) -> float:
+        """Return 0.0 if at least one Google GenAI key is ready for `wire_model`, else shortest remaining cooldown (s)."""
+        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
+        if not keys:
+            return 0.0
+        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
+        now = time.monotonic()
+        rems = [float(cds.get((idx, wire_model), 0.0) or 0.0) - now for idx in range(len(keys))]
+        if any(r <= 0.0 for r in rems):
+            return 0.0
+        return max(0.0, min(rems))
+
+    def has_google_keys_for(self, wire_model: str) -> bool:
         keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
         if not keys:
             return False
-        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
-        now = time.monotonic()
-        return any(float(cds.get((idx, "gemini-embedding-2"), 0.0) or 0.0) <= now for idx in range(len(keys)))
+        return self.google_keys_cooldown_remaining(wire_model) <= 0.0
+
+    def has_google_embeddings(self) -> bool:
+        return self.has_google_keys_for("gemini-embedding-2")
 
     def has_google_decisions(self, wire_model: str = "gemini-decision-2") -> bool:
-        keys = tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip())
-        if not keys:
-            return False
-        cds: dict[tuple[int, str], float] = getattr(self, "_google_key_cooldowns", None) or {}
-        now = time.monotonic()
-        return any(float(cds.get((idx, wire_model), 0.0) or 0.0) <= now for idx in range(len(keys)))
+        return self.has_google_keys_for(wire_model)
 
     def has_embeddings_available(self) -> bool:
         if self.has_google_embeddings():
@@ -1835,8 +1846,8 @@ class LLMClient:
                         json=payload,
                         timeout=timeout,
                     )
-                    if r.status_code in (401, 402, 403, 404, 429):
-                        self._cool_google_key(g_idx, wire, r.status_code)
+                    if r.status_code in (401, 402, 403, 404, 429, 503):
+                        self._cool_google_key(g_idx, wire, r.status_code, body_text=r.text)
                         last_exc = RuntimeError(f"Google embed HTTP {r.status_code}: {r.text[:160]}")
                         continue
                     if r.status_code >= 500:
@@ -3190,9 +3201,9 @@ class LLMClient:
                 if base_url == GOOGLE_OPENAI_URL:
                     g_keys_n = len(tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip()))
                     for _ in range(max(0, g_keys_n - 1)):
-                        if r.status_code not in (401, 403, 404, 429):
+                        if r.status_code not in (401, 403, 404, 429, 503):
                             break
-                        self._cool_google_key(g_key_idx, wire_model, r.status_code)
+                        self._cool_google_key(g_key_idx, wire_model, r.status_code, body_text=r.text)
                         g_key_idx, headers = self._pick_google_key(wire_model)  # a spent or older key: the next one may still have the model
                         if g_key_idx < 0:
                             break
@@ -3204,8 +3215,8 @@ class LLMClient:
                         r = await chat_post(self._provider_post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
-                    if r.status_code in (401, 403, 404, 429):
-                        self._cool_google_key(g_key_idx, wire_model, r.status_code)
+                    if r.status_code in (401, 403, 404, 429, 503):
+                        self._cool_google_key(g_key_idx, wire_model, r.status_code, body_text=r.text)
                 if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key", "temperature")):
                     body_low = (r.text or "").lower()
                     stripped_any = False
@@ -3556,6 +3567,11 @@ class LLMClient:
                             cands.append(_fb_m)
             if allow_fallback:
                 google_vis_fb = ("gemini-3.5-flash-lite",) if self.settings.google_genai_api_keys else ()
+                opencode_vis_fb = (
+                    ("opencode-go/qwen3.8-flash", DEFAULT_MUSE_OPENCODE_MODEL)
+                    if (self.settings.opencode_go_api_key and not self.is_opencode_go_cooled())
+                    else ()
+                )
                 custom_vis_fb = (
                     ("custom/gpt-6.1-terra",)
                     if (self.custom_base_url and self.custom_api_key and not allow_nsfw)
@@ -3564,9 +3580,10 @@ class LLMClient:
                 for fm in [
                     *(fallback_models or ()),
                     *google_vis_fb,
+                    *opencode_vis_fb,
+                    self.settings.default_chat_model,
                     *custom_vis_fb,
                     self.settings.default_aux_model,
-                    self.settings.default_chat_model,
                     *FALLBACK_VISION_MODELS,
                 ]:
                     fms = str(fm or "").strip()
@@ -3669,9 +3686,18 @@ class LLMClient:
         if not image_bytes or len(image_bytes) < 64:
             return ""
         fb_m = (fallback_model or "").strip() or self.settings.default_aux_model
-        if (not allow_nsfw) and self.settings.google_genai_api_keys:
+        oc_ocr_fb = (
+            ["opencode-go/qwen3.8-flash", DEFAULT_MUSE_OPENCODE_MODEL]
+            if (self.settings.opencode_go_api_key and not self.is_opencode_go_cooled())
+            else []
+        )
+        if (not allow_nsfw) and self.has_google_keys_for("gemini-3.5-flash-lite"):
             mdl = "gemini-3.5-flash-lite"
-            fb_list = [fb_m] if fb_m and fb_m != mdl else None
+            fb_list = [*oc_ocr_fb, *([fb_m] if fb_m and fb_m != mdl and fb_m not in oc_ocr_fb else [])] or None
+            ocr_effort = "none"
+        elif oc_ocr_fb:
+            mdl = oc_ocr_fb[0]
+            fb_list = [*oc_ocr_fb[1:], *([fb_m] if fb_m and fb_m not in oc_ocr_fb else [])] or None
             ocr_effort = "none"
         else:
             pref_muse = "" if allow_nsfw else preferred_muse_vision_model(self.settings)
@@ -4955,7 +4981,7 @@ class LLMClient:
                 error_kind=f"http_{r.status_code}", latency_ms=lat_ms, ok=False, error=last_err,
             )
             if r.status_code in (401, 402, 403, 404, 429, 503):
-                self._cool_google_key(g_idx, wire, r.status_code)
+                self._cool_google_key(g_idx, wire, r.status_code, body_text=r.text)
                 continue
             break
         return {
