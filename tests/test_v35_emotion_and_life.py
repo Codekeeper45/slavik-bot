@@ -168,6 +168,19 @@ def test_core_style_and_cache():
     assert "сторителлинг" in persona.SLAVIK_DEEP_PROMPT.lower()
     assert "байку" in style_coach.CONSULT_ONLY_VOICE_ANCHOR.lower()
     assert "анекдот" in style_coach.CONSULT_ONLY_VOICE_ANCHOR.lower()
+    by_id = {p["id"]: p for p in persona.DEFAULT_PERSONAS}
+    assert "slavik_wise" in by_id
+    wise_p = by_id["slavik_wise"]
+    assert "мудрый славон" in wise_p["name"].lower()
+    assert wise_p["id"] not in persona.NSFW_ONLY_PERSONA_IDS
+    wise_sys = persona.build_static_system_prompt(wise_p, {"allow_stickers": 1, "allow_nsfw": 0}, [])
+    assert persona.SLAVIK_DEEP_PROMPT.strip() in wise_sys
+    assert "мудрый славон" in wise_sys.lower() and "нуар" in wise_sys.lower()
+    from slavik_bot import personality_facets as pf
+    assert pf.normalize_facet_list("меланхолия+мудрый") == ["melancholy", "philosophical"]
+    assert pf.validate_v35_pins("меланхолия+философ", -1001, allow_nsfw=False) == ["melancholy", "philosophical"]
+    assert "нуар" in pf.EMOTIONS["melancholy"].guide.lower()
+    assert "нуар" in pf.FACETS["philosophical"].guide.lower()
     day = "спокойный ритм · кручу скрипт · Кадр комикса: ищу позу руки · чайник остыл"
     text = style_coach.build_style_coach_context(
         self_core=core, daily_hint_v35=day, affect_card="карточка"
