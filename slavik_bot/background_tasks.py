@@ -1278,10 +1278,8 @@ class BackgroundTaskManager:
                     "job_id": existing.job_id,
                     "status": existing.status,
                     "deduplicated": True,
-                    "note": (
-                        f"Такая фоновая задача уже запущена ({existing.job_id}, шагов: {existing.steps_used}). "
-                        "Новую копию не создаю — просто коротко скажи в чате, что она уже в работе."
-                    ),
+                    "steps_used": existing.steps_used,
+                    "note": f"Активная задача {existing.job_id} уже выполняется (шагов: {existing.steps_used}); дубликат не создан.",
                 }
 
         if self.active_jobs_count(cid) >= MAX_BG_TASKS_PER_CHAT:
@@ -1548,7 +1546,7 @@ class BackgroundTaskManager:
         ]
         if eff_anchors:
             user_parts.append(
-                "### КОРНЕВОЙ ПОСТ / ЦЕПОЧКА РЕПЛАЕВ ВЕТКИ (исходное условие, на которое ссылается обсуждение)\n"
+                "### СТРУКТУРА РЕПЛАЕВ В ОКНЕ ЧАТА (факт: прямая цепочка реплая или пост с наибольшим числом ответов в окне)\n"
                 + "\n".join(eff_anchors)
             )
         if job.deliverables:
@@ -1798,8 +1796,9 @@ class BackgroundTaskManager:
                 fn = item["fn"]
                 pa = item["parsed_args"]
                 act = str(pa.get("action") or "").strip()
-                job.current_tool = f"{fn}({act})" if act else fn
-                job.tools_run.append(job.current_tool)
+                tool_label = f"{fn}({act})" if act else fn
+                job.current_tool = tool_label
+                job.tools_run.append(tool_label)
                 rem = MAX_BG_WALL_SEC - (time.monotonic() - t0)
                 to_sec = max(10.0, min(_tool_timeout_sec(fn, pa), rem + 15.0))
                 try:
@@ -1815,15 +1814,15 @@ class BackgroundTaskManager:
                             timeout=to_sec,
                         )
                     if not out.ok:
-                        worker_tool_errors.append(f"шаг {step + 1}: {job.current_tool} -> error")
+                        worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> error")
                     return out.display_out
                 except asyncio.TimeoutError:
-                    worker_tool_errors.append(f"шаг {step + 1}: {job.current_tool} -> timeout({int(to_sec)}s)")
+                    worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> timeout({int(to_sec)}s)")
                     return f"Таймаут инструмента {fn} ({int(to_sec)}с)."
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    worker_tool_errors.append(f"шаг {step + 1}: {job.current_tool} -> {type(exc).__name__}")
+                    worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> {type(exc).__name__}")
                     return f"Ошибка инструмента {fn}: {type(exc).__name__}: {str(exc)[:180]}"
 
             # Execute consecutive read-only calls in parallel, mutating calls sequentially

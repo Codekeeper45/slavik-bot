@@ -4045,8 +4045,9 @@ class ArtPipeline:
                         if not decision.available:
                             job.qa_verdict += f" Решение недоступно: {decision.error}"
                             # Better to deliver an already-generated picture than discard it when the reviewer fails!
-                            if (not redone) and ("NOOP_EDIT" in str(remark or "")):
-                                _noop_fix = str(remark or "").partition("|| FIX:")[2].strip()
+                            remark_s = str(remark or "")
+                            if (not redone) and ("NOOP_EDIT" in remark_s):
+                                _noop_fix = remark_s.partition("|| FIX:")[2].strip()
                                 return ArtCall(
                                     available=True,
                                     redo=True,
@@ -4059,7 +4060,13 @@ class ArtPipeline:
                                 job.job_id,
                             )
                             job.qa_verdict += " (ревьюер недоступен — отправлен готовый результат)"
-                            return ArtCall(available=True, redo=False, say="")
+                            _fallback_say = ""
+                            if redone and (not as_sticker):
+                                if "переделать не получилось" in remark_s:
+                                    _fallback_say = "Переделать правку сейчас не получилось — отдаю прежний готовый вариант."
+                                elif "NOOP_EDIT" in remark_s:
+                                    _fallback_say = "Правка почти не изменила кадр — отдаю что вышло, скажи, если перерисовать иначе."
+                            return ArtCall(available=True, redo=False, say=_fallback_say)
                         return decision
 
                     call = await _slavik_decides(hint, redone=False)

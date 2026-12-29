@@ -1847,6 +1847,7 @@ class MemoryManager:
         if self.memory_engine is None:
             return None
         t0 = time.monotonic()
+        turn_source_ts = time.time()
         import asyncio
         from .memory_engine.equations import AuthorityTier
         epoch_before = (
@@ -1902,7 +1903,12 @@ class MemoryManager:
                 timeout=22.0,
             )
         obj = self._parse_json_obj(res.get("content") or "")
-        if not obj or not obj.get("worth_saving") or obj.get("is_injection_or_manipulation"):
+        _raw_pp_chk = obj.get("preference_patch") if isinstance(obj, dict) else None
+        _has_pp_chk = bool(
+            isinstance(_raw_pp_chk, dict)
+            and any(str(v or "").strip() for v in _raw_pp_chk.values())
+        )
+        if not obj or obj.get("is_injection_or_manipulation") or (not obj.get("worth_saving") and not _has_pp_chk):
             emit_event(
                 "memory_reflect",
                 chat_id=chat_id,
@@ -1937,7 +1943,7 @@ class MemoryManager:
             )
             return None
 
-        lesson = normalize_owner_name(str(obj.get("lesson") or "").strip())[:340]
+        lesson = normalize_owner_name(str(obj.get("lesson") or "").strip())[:340] if obj.get("worth_saving") else ""
         situation = normalize_owner_name(str(obj.get("situation") or "").strip())[:300]
         raw_pref_patch = obj.get("preference_patch")
         clean_pref_patch: dict[str, str] = {}
@@ -1965,7 +1971,9 @@ class MemoryManager:
                 return None
             lesson = ""
 
-        # Apply durable personal/work preferences straight to the speaker's dossier (`section='preferences'`)
+        # Apply durable personal/work preferences to the speaker's local dossier (`section='preferences'`)
+        # Strictly as `stance='inferred'` with erasure/epoch guards so background extraction can NEVER overwrite
+        # explicit `self_confirmed`/`admin` fields or resurrect forgotten users after `/forget_me`.
         pref_saved_keys: list[str] = []
         if clean_pref_patch and int(sender_id or 0) > 0:
             try:
@@ -1977,14 +1985,17 @@ class MemoryManager:
                     user_id=int(sender_id),
                     display_name=("Embro" if is_owner else sender_name),
                     sections_patch={"preferences": clean_pref_patch},
-                    stance="self_confirmed",
-                    authority_tier=int(AuthorityTier.ADMIN_POLICY if is_owner else AuthorityTier.EXPLICIT_SELF_CONFIRMATION),
+                    stance="inferred",
+                    authority_tier=0,
                     actor_uid=int(sender_id),
-                    is_admin=bool(is_owner),
+                    is_admin=False,
                     source_msg_id=int(msg_id or 0),
+                    share_scope="local",
+                    expected_epochs=({int(sender_id): epoch_before} if epoch_before is not None else None),
+                    source_ts=turn_source_ts,
                 )
                 if up_pref.get("ok"):
-                    pref_saved_keys = list(clean_pref_patch.keys())
+                    pref_saved_keys = list(up_pref.get("updated_fields") or [])
             except Exception as _pe:
                 log.debug("memory_reflect preference_patch skipped: %s", _pe)
 

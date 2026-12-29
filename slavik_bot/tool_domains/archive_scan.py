@@ -221,10 +221,13 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
                 fp.write("\n" + json.dumps(dict(id=v, hits=hits[start:], dropped=dropped-before), ensure_ascii=False) + "\n")
 
     ordered_vids = [v for v in sorted(vids, key=lambda v: -len(lines[v])) if v not in done]
-    # Cold-route 1-request probe: verify model availability on 1 real stream before fanning out 32 readers
+    # Cold-route 1-request probe: verify model availability on the shortest non-empty stream first
+    # (fast verification + avoids false 413 payload errors on the longest stream before fanning out).
     if ordered_vids and _verified_long_read_model != active_lr_model:
-        probe_v = ordered_vids.pop(0)
-        await read(probe_v)
+        probe_idx = next((i for i in range(len(ordered_vids) - 1, -1, -1) if lines.get(ordered_vids[i])), None)
+        if probe_idx is not None:
+            probe_v = ordered_vids.pop(probe_idx)
+            await read(probe_v)
 
     if ordered_vids and not abort_evt.is_set():
         tasks = [asyncio.create_task(read(v)) for v in ordered_vids]

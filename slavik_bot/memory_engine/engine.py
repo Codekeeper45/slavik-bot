@@ -3105,6 +3105,9 @@ class MemoryEngine:
 
         # Lift up to 2 high-signal active work lessons/corrections bound to the current speaker (`sender_id`),
         # so ultra-short follow-up commands ("Славик, давай", "переделай") never miss that requester's learned corrections.
+        # Kept strictly non-destructive: never evicts search hits, never inflates `strong_s1_hits` / `admitted_count`
+        # (so vector semantic supplement still runs), and renders in its own dedicated block.
+        author_lessons_lifted: list[dict[str, Any]] = []
         if int(sender_id or 0) > 0:
             _adm_ids = {int(f["id"]) for f in admitted_facts}
             _author_lessons: list[dict[str, Any]] = []
@@ -3140,21 +3143,30 @@ class MemoryEngine:
                     "source_chat_title": peer_titles.get(src_cid_al, "") if is_fed_al else "",
                     "is_federated": is_fed_al,
                     "exact_hit": False,
-                    "focus_overlap": 1,
-                    "is_strong_hit": True,
-                    "tier": "L2",
+                    "focus_overlap": 0,
+                    "is_strong_hit": False,
+                    "rank_lex": None,
+                    "score_lex": None,
+                    "p_lex": 0.0,
+                    "rank_dense": None,
+                    "score_dense": None,
+                    "p_dense": 0.0,
+                    "rrf_key": (0, 0.0),
+                    "tier": "HOT" if (bool(row_al["pinned"]) or int(row_al["salience"]) >= 8) else "WARM",
+                    "author_lesson_lift": True,
                 })
             if _author_lessons:
                 _author_lessons.sort(
                     key=lambda x: (
                         0 if not x["is_federated"] else 1,
                         -int(x["pinned"]),
-                        -int(x["verified_use_count"]),
                         -int(x["salience"]),
                         -float(x["authored_at"]),
+                        -int(x["verified_use_count"]),
                     )
                 )
-                admitted_facts = (admitted_facts[:8] + _author_lessons[:2])[:10]
+                author_lessons_lifted = _author_lessons[:2]
+                admitted_facts = admitted_facts + author_lessons_lifted
 
         # --- Channel 2: Rich Relational Portraits + Speaker Facts (local wins; federated only as fallback; batch-loaded!) ---
         portraits_by_uid: dict[int, dict[str, Any]] = {}
@@ -3674,6 +3686,26 @@ class MemoryEngine:
         else:
             o_lines = []
 
+        if author_lessons_lifted:
+            al_lines = []
+            used_al = 0
+            cap_al = 520
+            for it_al in author_lessons_lifted:
+                iid_al = int(it_al["id"])
+                if iid_al in already_rendered_ids:
+                    continue
+                age_al = max(0, int((time.time() - it_al["authored_at"]) / 86400))
+                v_al = int(it_al.get("version_num") or 1)
+                ln_al = f"• [M-{iid_al} v{v_al} · {it_al['kind']}, {age_al} д. назад] {str(it_al['statement'])[:220]}"
+                if used_al + len(ln_al) > cap_al and al_lines:
+                    break
+                al_lines.append(ln_al)
+                used_al += len(ln_al)
+                already_rendered_ids.add(iid_al)
+                shown_refs.append(f"M-{iid_al}")
+            if al_lines:
+                dyn_sections.append("### УРОКИ И ПОПРАВКИ ПО РАБОТЕ С ЭТИМ СОБЕСЕДНИКОМ\n" + "\n".join(al_lines))
+
         deduped_in_render = 0
         if admitted_facts:
             f_lines = []
@@ -3721,7 +3753,8 @@ class MemoryEngine:
 
         vec_semantic_ids: list[int] = []
         vec_sem_stats: dict[str, Any] = {}
-        strong_s1_hits = sum(1 for x in admitted_facts if x.get("is_strong_hit"))
+        search_admitted_count = sum(1 for x in admitted_facts if not x.get("author_lesson_lift"))
+        strong_s1_hits = sum(1 for x in admitted_facts if x.get("is_strong_hit") and not x.get("author_lesson_lift"))
         if mode != "lite" and not timed_out and not getattr(self, "_disable_vec_semantic", False):
             _force_sem = bool(getattr(self, "_force_vec_semantic", False))
             _vec_mem_ref = getattr(self, "vec_mem", None)
@@ -3742,7 +3775,7 @@ class MemoryEngine:
                     limit=4,
                     min_sim=0.38,
                     timeout_sec=(1.2 if _force_sem else 0.45),
-                    admitted_count=len(admitted_facts),
+                    admitted_count=search_admitted_count,
                     strong_s1_hits=strong_s1_hits,
                     force=_force_sem,
                 )
@@ -3795,10 +3828,10 @@ class MemoryEngine:
                             "family": x["family"],
                             "kind": x["kind"],
                             "tier": x["tier"],
-                            "p_lex": x["p_lex"],
-                            "p_dense": x["p_dense"],
-                            "exact": x["exact_hit"],
-                            "fed": x["is_federated"],
+                            "p_lex": x.get("p_lex", 0.0),
+                            "p_dense": x.get("p_dense", 0.0),
+                            "exact": x.get("exact_hit", False),
+                            "fed": x.get("is_federated", False),
                             "stmt": str(x["statement"])[:160],
                         }
                         for x in admitted_facts
@@ -3839,7 +3872,8 @@ class MemoryEngine:
                 "eligible_count": len(eligible_ids),
                 "lex_candidates": len(lex_hits),
                 "dense_candidates": len(dense_hits),
-                "admitted_count": len(admitted_facts),
+                "admitted_count": search_admitted_count,
+                "author_lessons_lifted": len(author_lessons_lifted),
                 "deduped_in_render": deduped_in_render,
                 "rejected_sample": rejected_trace[:12],
                 "encoder_id": self.local_dense.encoder_id if use_dense else None,

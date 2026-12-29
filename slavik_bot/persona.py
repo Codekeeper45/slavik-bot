@@ -195,11 +195,22 @@ def compose_persona_core(
     deep = SLAVIK_DEEP_PROMPT.strip()
     if pid_s in NSFW_ONLY_PERSONA_IDS and not allow_nsfw:
         return deep
-    is_family = is_slavik_family_persona(pid_s)
-    if worker_mode and is_family:
-        return deep
+    is_stock_id = pid_s in STOCK_SLAVIK_PERSONA_IDS
+    stock_sp = next(
+        (str(dp.get("system_prompt") or "").strip() for dp in DEFAULT_PERSONAS if dp.get("id") == pid_s),
+        "",
+    ) if is_stock_id else ""
     if not raw_sp or raw_sp == deep:
         return deep
+    if worker_mode:
+        # Strip unmodified stock roleplay overlays in worker/review mode, while ALWAYS honoring manual Web Panel edits
+        # to `slavik`, edited stock personas, and custom `slavik_*` user personas.
+        if is_stock_id and pid_s != "slavik" and raw_sp == stock_sp:
+            return deep
+        if is_stock_id and pid_s != "slavik" and not raw_sp.startswith("Ты — Славик (иногда тебя называют Слава"):
+            return f"{deep}\n\n{raw_sp}"
+        return raw_sp
+    is_family = is_slavik_family_persona(pid_s)
     if is_family and pid_s != "slavik" and not raw_sp.startswith("Ты — Славик (иногда тебя называют Слава"):
         return (
             f"{deep}\n\n### ПОСТОЯННАЯ СТОРОНА ЛИЧНОСТИ В ЭТОМ ЧАТЕ\n"

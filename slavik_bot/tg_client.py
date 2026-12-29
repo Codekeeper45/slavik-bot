@@ -5571,16 +5571,20 @@ class SlavikUserbot:
 
         _reply_media_cue = ""
         if reply_to_id:
-            for _rm_s1 in (recent or ()):
-                if int(_rm_s1.get("msg_id") or 0) == int(reply_to_id):
-                    _rm_mt = str(_rm_s1.get("media_type") or "").strip()
-                    _rm_md = str(_rm_s1.get("media_desc") or "").strip()[:140]
-                    _rm_tx = str(_rm_s1.get("text") or "").strip()[:120]
-                    if _rm_md:
-                        _reply_media_cue = f"[{_rm_mt or 'медиа'}: {_rm_md}]"
-                    elif _rm_tx:
-                        _reply_media_cue = _rm_tx
-                    break
+            _rm_src = tgt_for_recall
+            if _rm_src is None:
+                for _rm_s1 in (recent or ()):
+                    if int(_rm_s1.get("msg_id") or 0) == int(reply_to_id):
+                        _rm_src = _rm_s1
+                        break
+            if _rm_src is not None:
+                _rm_mt = str(_rm_src.get("media_type") or "").strip()
+                _rm_md = str(_rm_src.get("media_desc") or "").strip()[:140]
+                _rm_tx = str(_rm_src.get("text") or "").strip()[:120]
+                if _rm_md:
+                    _reply_media_cue = f"[{_rm_mt or 'медиа'}: {_rm_md}]"
+                elif _rm_tx:
+                    _reply_media_cue = _rm_tx
         if _reply_media_cue and _reply_media_cue not in recall_query:
             recall_query = (recall_query + "\n" + _reply_media_cue).strip()
         _sem_focus_q = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip(), _reply_media_cue]))[:280]
@@ -6013,7 +6017,7 @@ class SlavikUserbot:
                         _adv_anchor_txt = ""
                     if _adv_anchor_txt:
                         _d_digest = (
-                            f"Корневые посты / реплаи активной ветки:\n{_adv_anchor_txt}"
+                            f"Структура реплаев в окне чата:\n{_adv_anchor_txt}"
                             + (f"\n\n{_d_digest}" if _d_digest else "")
                         )[:3200]
                     # Also include a factual active-speaker roster grouped by sender_id (UID) from recent SQLite messages for `theory` mode

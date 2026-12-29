@@ -838,6 +838,9 @@ async def _call_style_llm(
         all_cands = [mdl, *_style_coach_fallback_chain(mdl, llm)]
     all_cands = [m for m in all_cands if not m.lower().endswith(("-uncensored", "-abliterated"))]
     uncooled = [c for c in all_cands if not _is_style_model_cooled(llm, c)]
+    if allow_nsfw and uncooled:
+        is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
+        uncooled = [c for c in uncooled if not is_deg(c)] + [c for c in uncooled if is_deg(c)]
     if allow_nsfw and not uncooled:
         # Don't abandon all permissive IHKDEV models over soft transient timeouts — retry oldest-cooled first.
         cds = _style_coach_cooldowns(llm)

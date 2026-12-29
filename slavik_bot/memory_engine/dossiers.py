@@ -393,22 +393,38 @@ async def _is_blocked_by_erasure_or_epoch(
         for u in uids:
             if u not in expected_epochs:
                 continue
+            exp_val = expected_epochs[u]
             try:
-                cur = await conn.execute(
-                    "SELECT COALESCE(MAX(epoch), 0) AS ep FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
-                    (cid, u),
-                )
-                r = await cur.fetchone()
-                cur_ep = int(r["ep"] or 0) if r else 0
-                if cur_ep > int(expected_epochs[u]):
-                    return True
+                if isinstance(exp_val, (tuple, list)) and len(exp_val) >= 2:
+                    exp_g, exp_c = int(exp_val[0] or 0), int(exp_val[1] or 0)
+                    cur = await conn.execute(
+                        "SELECT chat_id, epoch FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
+                        (cid, u),
+                    )
+                    cur_g, cur_c = 0, 0
+                    for er in await cur.fetchall():
+                        if int(er["chat_id"] or 0) == 0:
+                            cur_g = int(er["epoch"] or 0)
+                        else:
+                            cur_c = int(er["epoch"] or 0)
+                    if cur_g > exp_g or cur_c > exp_c:
+                        return True
+                else:
+                    cur = await conn.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) AS ep FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
+                        (cid, u),
+                    )
+                    r = await cur.fetchone()
+                    cur_ep = int(r["ep"] or 0) if r else 0
+                    if cur_ep > int(exp_val):
+                        return True
             except Exception:
                 pass
     if source_ts and source_ts > 0:
         for u in uids:
             try:
                 cur_f = await conn.execute(
-                    "SELECT COALESCE(MAX(erased_before_ts), 0.0) AS ft FROM memory_erasure_fences WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
+                    "SELECT COALESCE(MAX(cutoff_ts), 0.0) AS ft FROM memory_erasure_fences WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
                     (cid, u),
                 )
                 rf = await cur_f.fetchone()
@@ -537,12 +553,16 @@ async def upsert_dossier_fields(
         if is_admin:
             eff_stance = "admin"
             eff_auth = 4
+        elif req_stance == "inferred":
+            # Background/auxiliary inference NEVER self-elevates to self_confirmed/admin authority.
+            eff_stance = "inferred"
+            eff_auth = 0
         elif actor_is_subject or actor_is_oc_owner:
             eff_stance = "vetoed_by_target" if req_stance == "vetoed_by_target" else "self_confirmed"
             eff_auth = 3
         else:
             # Non-owner third party CANNOT self-elevate to self_confirmed/mutual/vetoed_by_target/admin!
-            eff_stance = "inferred" if req_stance == "inferred" else "peer_report"
+            eff_stance = "peer_report"
             eff_auth = min(int(authority_tier) if authority_tier is not None else int(STANCE_AUTHORITY.get(eff_stance, 1)), 2)
 
         # Auto-attach zero-token pronouns/nick_tags for person dossiers when absent
@@ -585,10 +605,17 @@ async def upsert_dossier_fields(
                             blocked_fields.append(f"{fq}:boundary_requires_self_or_admin")
                             continue
                     if sec_k == "preferences" and eff_auth < 3:
-                        # Third parties cannot overwrite existing personal preferences.
+                        # Third parties / inferred extraction cannot overwrite self_confirmed/admin/peer preferences;
+                        # subject's own newer inferred turn may refine an earlier unconfirmed inferred preference.
                         if fq in fmeta and cur_sec.get(fk):
-                            blocked_fields.append(f"{fq}:preference_protected")
-                            continue
+                            if not (
+                                actor_is_subject
+                                and eff_stance == "inferred"
+                                and prev_stance == "inferred"
+                                and prev_auth <= 0
+                            ):
+                                blocked_fields.append(f"{fq}:preference_protected")
+                                continue
 
                 clean_v = _clean_field_value(raw_fv)
                 if clean_v is None:
@@ -687,7 +714,7 @@ async def upsert_dossier_fields(
                     eff_raw,
                     eff_un,
                     eff_vis,
-                    share if share_scope else str(row["share_scope"] or share),
+                    str(row["share_scope"] or share) if eff_stance == "inferred" else (share if share_scope else str(row["share_scope"] or share)),
                     json.dumps(sections, ensure_ascii=False),
                     json.dumps(fmeta, ensure_ascii=False),
                     eff_auth,
@@ -1387,30 +1414,55 @@ def _fmt_preferences_brief(prefs: dict[str, Any]) -> str:
         "voice": "голос",
         "address_as": "обращение",
     }
-    bits: list[str] = []
-    ordered_keys = [
-        k
-        for k in (
-            "delivery_format", "translation_format", "work_style", "check_rules",
-            "slavik_look", "art_style", "interaction_style", "reply_format", "voice", "address_as",
-        )
-        if k in prefs
-    ]
-    for k in prefs:
-        if k not in ordered_keys:
-            ordered_keys.append(k)
-    for k in ordered_keys[:6]:
+    work_keys = ("delivery_format", "translation_format", "work_style", "check_rules")
+    identity_keys = ("slavik_look", "address_as", "art_style", "interaction_style", "reply_format", "voice")
+
+    def _fmt_entry(k: str, max_val: int) -> str:
         v = prefs.get(k)
         if not v:
-            continue
+            return ""
         lbl = label_map.get(k, k)
         if isinstance(v, list):
-            vs = ", ".join(str(x)[:60] for x in v[:4] if str(x).strip())
+            vs = ", ".join(str(x)[:50] for x in v[:4] if str(x).strip())[:max_val]
         else:
-            vs = str(v)[:150]
-        if vs:
-            bits.append(f"{lbl}: {vs}")
-    return "; ".join(bits)[:340]
+            vs = str(v)[:max_val]
+        return f"{lbl}: {vs}" if vs else ""
+
+    # Reserve dedicated budget for personal identity/look keys so long work rules never push out `slavik_look`/`address_as`.
+    id_bits: list[str] = []
+    id_used = 0
+    for k in identity_keys:
+        if k not in prefs:
+            continue
+        ent = _fmt_entry(k, 75)
+        if ent and (id_used + len(ent) <= 150 or not id_bits):
+            id_bits.append(ent)
+            id_used += len(ent) + 2
+
+    work_budget = max(140, 380 - id_used)
+    work_bits: list[str] = []
+    work_used = 0
+    for k in work_keys:
+        if k not in prefs:
+            continue
+        ent = _fmt_entry(k, 95)
+        if ent and (work_used + len(ent) <= work_budget or not work_bits):
+            work_bits.append(ent)
+            work_used += len(ent) + 2
+
+    extra_bits: list[str] = []
+    rem_budget = max(0, 380 - work_used - id_used)
+    for k in prefs:
+        if k in work_keys or k in identity_keys:
+            continue
+        ent = _fmt_entry(k, 75)
+        if ent and rem_budget >= len(ent) + 2:
+            extra_bits.append(ent)
+            rem_budget -= len(ent) + 2
+        if len(work_bits) + len(id_bits) + len(extra_bits) >= 7:
+            break
+
+    return "; ".join([*work_bits, *id_bits, *extra_bits])[:380]
 
 
 def format_dossier_compact_segments(

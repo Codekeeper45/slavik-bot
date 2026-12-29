@@ -1117,16 +1117,19 @@ def _parse_ikhdev_usage_probes(data: Optional[dict], now: float) -> Optional[tup
                 if isinstance(k, str) and k.strip() and isinstance(v, dict):
                     merged[k.strip().lower()] = v
 
+    def _safe_code(val: Any) -> int:
+        try:
+            return int(val or 0)
+        except (TypeError, ValueError):
+            return 0
+
     down: set[str] = set()
     degraded: set[str] = set()
     for name, probe in merged.items():
         st = str(probe.get("state") or "").strip().lower()
         ist = str(probe.get("inst_state") or "").strip().lower()
         reason = str(probe.get("reason") or "").strip().lower()
-        try:
-            code = int(probe.get("code") or 0)
-        except (TypeError, ValueError):
-            code = 0
+        code = _safe_code(probe.get("code"))
         try:
             ts_val = float(probe.get("ts") or 0.0)
         except (TypeError, ValueError):
@@ -1134,7 +1137,9 @@ def _parse_ikhdev_usage_probes(data: Optional[dict], now: float) -> Optional[tup
         if ts_val > 1e12:
             ts_val /= 1000.0
         max_age = 14400.0 if name.startswith("free-") else 1800.0
-        if st == "stale" or (ts_val > 0 and st != "err" and (now - ts_val) > max_age):
+        err_max_age = 14400.0 if name.startswith("free-") else 3600.0
+        eff_max_age = err_max_age if (st == "err" or ist == "err") else max_age
+        if st == "stale" or (ts_val > 0 and (now - ts_val) > eff_max_age):
             continue
 
         is_err = (
@@ -1148,7 +1153,7 @@ def _parse_ikhdev_usage_probes(data: Optional[dict], now: float) -> Optional[tup
             hist = probe.get("history")
             if isinstance(hist, list) and len(hist) >= 4:
                 tail4 = hist[-4:]
-                if all(isinstance(pt, dict) and int(pt.get("code") or 0) == 429 for pt in tail4):
+                if all(isinstance(pt, dict) and _safe_code(pt.get("code")) == 429 for pt in tail4):
                     is_err = True
         if is_err:
             down.add(name)
@@ -1635,8 +1640,8 @@ class LLMClient:
             dur = 1800.0
             reason = "muse_unavailable"
         elif status_code in (502, 503, 504):
-            dur = 120.0
-            reason = "upstream_5xx"
+            dur = 45.0 if "client_timeout" in low else 120.0
+            reason = "client_timeout" if "client_timeout" in low else "upstream_5xx"
         elif status_code == 429:
             dur = 60.0
             reason = "http_429"
@@ -1657,11 +1662,22 @@ class LLMClient:
         wire = low_spec[len(CUSTOM_PREFIX):].strip()
         return wire in (getattr(self, "_custom_degraded_models", None) or ())
 
-    def _order_candidates_by_cooldown(self, candidates: list[str]) -> list[str]:
+    def _order_candidates_by_cooldown(
+        self,
+        candidates: list[str],
+        *,
+        preserve_primary_on_degraded: bool = False,
+    ) -> list[str]:
         if len(candidates) <= 1:
             return list(candidates)
         ready = [c for c in candidates if self._cooldown_remaining(c) <= 0.0]
         if ready:
+            if preserve_primary_on_degraded and ready[0] == candidates[0]:
+                head = [ready[0]]
+                rest = ready[1:]
+                return head + [c for c in rest if not self.is_custom_model_degraded(c)] + [
+                    c for c in rest if self.is_custom_model_degraded(c)
+                ]
             healthy = [c for c in ready if not self.is_custom_model_degraded(c)]
             degraded = [c for c in ready if self.is_custom_model_degraded(c)]
             return healthy + degraded
@@ -1693,7 +1709,7 @@ class LLMClient:
             cands = [m for m in cands if not is_ihkdev_strict_model(m)]
             if is_ihkdev_strict_model(prim):
                 _insert_substitutes(cands, 0, self._ihkdev_safe_substitutes(prim, allow_nsfw=True))
-        ordered = self._order_candidates_by_cooldown(cands)
+        ordered = self._order_candidates_by_cooldown(cands, preserve_primary_on_degraded=True)
         return ordered[0] if ordered else prim
 
     def _ihkdev_safe_substitutes(
@@ -3164,7 +3180,9 @@ class LLMClient:
                 and any(k in low_m for k in ("not included", "unavailable", "does not exist", "unknown model", "invalid model", "missingsessionid"))
             ):
                 retryable, scope = False, "model"
-            elif r.status_code == 400 and any(k in low_m for k in ("context", "too large", "too long", "maximum", "token")):
+            elif r.status_code in (408, 409):
+                retryable, scope = True, "transient"
+            elif r.status_code in (400, 413, 422):
                 retryable, scope = False, "doc"
             elif r.status_code == 429:
                 retryable, scope = True, "route"
@@ -3173,7 +3191,7 @@ class LLMClient:
             elif r.status_code >= 500:
                 retryable, scope = True, "transient"
             else:
-                retryable, scope = False, "model"
+                retryable, scope = False, "doc"
             raise LongReadError(
                 f"{LONG_READ_MODEL} HTTP {r.status_code}: {raw_txt[:240]}",
                 http_status=r.status_code,
@@ -3452,7 +3470,11 @@ class LLMClient:
             _insert_substitutes(raw_candidates, 0, self._ihkdev_safe_substitutes(
                 primary, allow_nsfw=True, needs_vision=_has_inline_images(messages),
             ))
-        candidates = list(self._order_candidates_by_cooldown(raw_candidates) if allow_fallback else raw_candidates)
+        candidates = list(
+            self._order_candidates_by_cooldown(raw_candidates, preserve_primary_on_degraded=bool(dialogue))
+            if allow_fallback
+            else raw_candidates
+        )
         last_err: Optional[Exception] = None
         started = time.monotonic()
         aup_checked = False
@@ -3868,8 +3890,10 @@ class LLMClient:
             except (httpx.TimeoutException, httpx.TransportError, DecisionProviderCooldownError) as e:
                 if (
                     isinstance(e, httpx.TimeoutException)
+                    and not isinstance(e, httpx.PoolTimeout)
                     and mdl_spec.lower().startswith(CUSTOM_PREFIX)
                     and float(rem_budget or 0.0) >= 25.0
+                    and not str(session_key or "").startswith("vision")
                 ):
                     self._mark_model_cooldown(mdl_spec, 504, "client_timeout")
                 log.warning("Model %s route error (%s), trying fallback...", mdl_spec, type(e).__name__)

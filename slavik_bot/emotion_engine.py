@@ -927,7 +927,7 @@ async def apply_self_state_shift(
             levels=snap.levels,
             stop=snap.stop,
             advisor_mode=snap.advisor_mode,
-            spark_live=bool(snap.spark_live or (eff_adult and active_sp["persona_id"] in NSFW_ONLY_PERSONA_IDS)),
+            spark_live=snap.spark_live,
         )
 
     cards_detail = []
@@ -968,9 +968,9 @@ async def resolve_reply_graph_anchors(
     «давай угадай» without an explicit reply still surface the active post (e.g. a riddle + its image desc)
     for Appraisal, Auto-Advisor, and background worker handoffs.
     """
-    recent_list = list(recent or ())
+    recent_list = [m for m in (recent or ()) if not m.get("_other_topic")]
     by_id = {int(m.get("msg_id") or 0): m for m in recent_list if int(m.get("msg_id") or 0) > 0}
-    anchor_ids: list[int] = []
+    anchor_entries: list[tuple[int, str, int]] = []  # (msg_id, kind, reply_count)
 
     async def _fetch_msg(mid: int) -> dict | None:
         if mid <= 0:
@@ -993,54 +993,61 @@ async def resolve_reply_graph_anchors(
                 return None
         return None
 
-    # 1. Walk direct reply chain up to 3 hops
+    # 1. When replying explicitly, walk ONLY the direct reply chain (up to 3 hops) — never mix unrelated threads.
     cur_rid = int(reply_to_id or 0)
     hops = 0
-    while cur_rid > 0 and hops < 3 and cur_rid not in anchor_ids:
-        anchor_ids.append(cur_rid)
+    seen_ids: set[int] = set()
+    while cur_rid > 0 and hops < 3 and cur_rid not in seen_ids:
+        seen_ids.add(cur_rid)
+        anchor_entries.append((cur_rid, "reply_chain", 0))
         msg_obj = await _fetch_msg(cur_rid)
         if not msg_obj:
             break
         cur_rid = int(msg_obj.get("reply_to_msg_id") or 0)
         hops += 1
 
-    # 2. Identify the active thread root referenced by recent replies in the window (even when reply_to_id is None!)
-    counts: dict[int, int] = {}
-    latest_pos: dict[int, int] = {}
-    tail_win = recent_list[-window:]
-    for idx, m in enumerate(tail_win):
-        rid = int(m.get("reply_to_msg_id") or 0)
-        if rid <= 0:
-            continue
-        # Follow up to 2 hops within `by_id` to find the root of that sub-thread
-        root = rid
-        for _ in range(2):
-            parent = by_id.get(root)
-            if not parent:
-                break
-            p_rid = int(parent.get("reply_to_msg_id") or 0)
-            if p_rid > 0 and p_rid != root:
-                root = p_rid
-            else:
-                break
-        counts[root] = counts.get(root, 0) + 1
-        latest_pos[root] = idx
+    # 2. Only when trigger has NO explicit reply_to_id, report a genuinely active same-topic root (>=2 replies in window).
+    if not int(reply_to_id or 0):
+        counts: dict[int, int] = {}
+        latest_pos: dict[int, int] = {}
+        tail_win = recent_list[-window:]
+        for idx, m in enumerate(tail_win):
+            rid = int(m.get("reply_to_msg_id") or 0)
+            if rid <= 0:
+                continue
+            # Follow up to 2 hops within same-topic `by_id` to find the root of that sub-thread
+            root = rid
+            for _ in range(2):
+                parent = by_id.get(root)
+                if not parent:
+                    break
+                p_rid = int(parent.get("reply_to_msg_id") or 0)
+                if p_rid > 0 and p_rid != root:
+                    root = p_rid
+                else:
+                    break
+            counts[root] = counts.get(root, 0) + 1
+            latest_pos[root] = idx
 
-    if counts:
-        top_root = max(counts, key=lambda mid_k: (counts[mid_k], latest_pos.get(mid_k, -1)))
-        # Surface active thread root whenever >=2 replies reference it (or it's the only reply target when trigger had no reply)
-        if top_root not in anchor_ids and (counts[top_root] >= 2 or not reply_to_id):
-            anchor_ids.append(top_root)
+        if counts:
+            top_root = max(counts, key=lambda mid_k: (counts[mid_k], latest_pos.get(mid_k, -1)))
+            if top_root not in seen_ids and counts[top_root] >= 2:
+                seen_ids.add(top_root)
+                anchor_entries.append((top_root, "active_thread_root", counts[top_root]))
 
     out: list[dict] = []
-    seen: set[int] = set()
-    for mid_a in anchor_ids:
-        if mid_a in seen:
+    out_seen: set[int] = set()
+    for mid_a, kind_a, cnt_a in anchor_entries:
+        if mid_a in out_seen:
             continue
-        seen.add(mid_a)
+        out_seen.add(mid_a)
         m_obj = await _fetch_msg(mid_a)
         if m_obj:
-            out.append(m_obj)
+            copied = dict(m_obj)
+            copied["_anchor_kind"] = kind_a
+            if cnt_a > 0:
+                copied["_anchor_reply_count"] = cnt_a
+            out.append(copied)
     return out
 
 
@@ -1061,6 +1068,9 @@ def format_anchor_snippet(msg: dict, *, max_chars: int = 700) -> str:
     body = " ".join(bits).strip()
     if len(body) > max_chars:
         body = body[: max_chars - 1].rstrip() + "…"
+    cnt = int(msg.get("_anchor_reply_count") or 0)
+    if mid and msg.get("_anchor_kind") == "active_thread_root" and cnt > 0:
+        return f"#{mid} (на него в окне ответили {cnt} раз) {who}: {body}"
     return f"#{mid} {who}: {body}" if mid else f"{who}: {body}"
 
 
