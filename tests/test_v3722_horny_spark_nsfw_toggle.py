@@ -214,6 +214,11 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
     assert on["text"].startswith("Прижать || ")
     assert "!" not in on["text"] and "—" not in on["text"] and not on["text"].startswith("«")
 
+    # Regression guard: Appraisal (`automatic`) must run for ALL `slavik_*` personas (including `slavik_horny`), not only `id == "slavik"`!
+    tg_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    assert 'automatic = mode != "off" and _is_slavik_persona' in tg_src
+    assert 'automatic = mode != "off" and persona.get("id") == "slavik"' not in tg_src
+
 
 @pytest.mark.asyncio
 async def test_db_nsfw_toggle_auto_strips_horny_and_ram_scene_heat(tmp_path: Path):

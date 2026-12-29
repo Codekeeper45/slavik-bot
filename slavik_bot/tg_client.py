@@ -5283,7 +5283,7 @@ class SlavikUserbot:
 
         mode = getattr(self.db, "v35_mode", "off")
         self_core = self_core_for(self.db)
-        automatic = mode != "off" and persona.get("id") == "slavik"
+        automatic = mode != "off" and _is_slavik_persona
         echo_for_turn = post_tool_echo_v35 if automatic else format_style_coach_post_tool_echo
         relation = asyncio.create_task(_timed_gather_branch(
             "rel_brief",
@@ -6924,7 +6924,7 @@ class SlavikUserbot:
                         continue
                     # v38.1: Direct permissive 18+ voice delivery pass when AI Appraisal detects live `horny_spark`/`lust`/`flirty`
                     # on a 0-tool conversational turn from a PG-13 primary model (keeps Terra's full tool mastery on task turns!).
-                    _spark_passive_tools = {"send_sticker", "react_to_message", "delivery_target"}
+                    _spark_passive_tools = {"send_sticker", "react_to_message", "delivery_target", "background_task"}
                     if (
                         _spark_direct_voice
                         and draft_text
