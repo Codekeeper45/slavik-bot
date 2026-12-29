@@ -988,3 +988,77 @@ async def test_p1_18_p1_19_p2_14_sandbox_bridge_quota_rollback_and_truthful_ok(t
         m_id.assert_awaited_once()
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v381_auto_trim_letterbox_and_artifact_shorthand(tmp_path: Path):
+    import io
+    from PIL import Image, ImageDraw
+    from slavik_bot.reverse_image_search import auto_trim_letterbox
+    from slavik_bot.tools import ToolContext, ToolExecutor
+
+    # 1. Phone screenshot (720x1600) with black top/bottom bars + white top-right `×` UI icon
+    shot = Image.new("RGB", (720, 1600), (0, 0, 0))
+    draw = ImageDraw.Draw(shot)
+    draw.ellipse((630, 80, 690, 140), fill=(40, 40, 40), outline=(240, 240, 240), width=4)
+    draw.rectangle((0, 280, 719, 1319), fill=(250, 235, 238))
+    draw.rectangle((100, 420, 620, 1200), fill=(210, 90, 130))
+    buf = io.BytesIO()
+    shot.save(buf, format="JPEG", quality=92)
+    out_b, _m, meta = auto_trim_letterbox(buf.getvalue())
+    assert meta["auto_trimmed_letterbox"] is True
+    assert meta["orig_size"] == [720, 1600]
+    x0, y0, cw, ch = meta["crop_px"]
+    assert x0 == 0 and cw == 720
+    assert 275 <= y0 <= 285 and 1030 <= ch <= 1045
+    assert len(out_b) > 1000
+
+    # 2. Normal white-background anime art must NOT be trimmed
+    art = Image.new("RGB", (800, 1000), (255, 255, 255))
+    ImageDraw.Draw(art).ellipse((200, 250, 600, 750), fill=(180, 70, 90))
+    buf_w = io.BytesIO()
+    art.save(buf_w, format="PNG")
+    raw_w = buf_w.getvalue()
+    out_w, _mw, meta_w = auto_trim_letterbox(raw_w)
+    assert meta_w["auto_trimmed_letterbox"] is False
+    assert out_w == raw_w
+
+    # 3. _load_source_image_bytes resolves `artifact="msg:48039"` & `artifact="ws:..."` shorthands
+    db = Database(tmp_path / "art_short.db")
+    await db.connect()
+    try:
+        mgr = SandboxManager(tmp_path, Path(__file__))
+        ws = mgr.workspace_for(-99)
+        (ws / "crop.png").write_bytes(raw_w)
+
+        fake_msg = SimpleNamespace(id=48039, media=object())
+        fake_client = MagicMock()
+        fake_client.get_messages = AsyncMock(return_value=fake_msg)
+        ctx = ToolContext(
+            client=fake_client,
+            db=db,
+            llm=MagicMock(),
+            memory=MagicMock(),
+            art=MagicMock(),
+            fish=None,
+            sandbox=mgr,
+            quotas=MagicMock(),
+            sender=MagicMock(),
+            settings=Settings(),
+            chat={"chat_id": -99, "title": "T", "allow_nsfw": 1},
+            chat_id=-99,
+            sender_id=10,
+            sender_name="U",
+            sender_username="u",
+            msg_id=1,
+        )
+        ex = ToolExecutor(ctx)
+        with patch("slavik_bot.tool_domains.web_suite.download_best_visual", AsyncMock(return_value=(raw_w, "image/png"))):
+            rb, lbl, err = await ex._load_source_image_bytes(artifact="msg:48039")
+        assert err == "" and rb == raw_w and lbl == "msg:#48039"
+        assert 48039 in ctx.verified_msg_ids
+
+        rb2, lbl2, err2 = await ex._load_source_image_bytes(artifact="ws:crop.png")
+        assert err2 == "" and rb2 == raw_w and lbl2 == "ws:crop.png"
+    finally:
+        await db.close()

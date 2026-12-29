@@ -205,6 +205,107 @@ def apply_image_crop(
         }
 
 
+def auto_trim_letterbox(
+    raw: bytes,
+    *,
+    dark_thr: int = 24,
+    row_dark_ratio: float = 0.88,
+    min_bar_ratio: float = 0.06,
+    min_removed_area_ratio: float = 0.08,
+) -> tuple[bytes, str, dict[str, Any]]:
+    """Trim solid dark phone-screenshot letterbox/pillarbox bars (tolerating tiny UI icons like `×` or clock).
+
+    Returns `(bytes, mime, meta)`. When no unambiguous letterbox bars exist, returns the original bytes untouched
+    with `auto_trimmed_letterbox: False`.
+    """
+    if not raw:
+        raise ValueError("Пустые байты изображения.")
+    with Image.open(io.BytesIO(raw)) as im:
+        orig_w, orig_h = int(im.width), int(im.height)
+        orig_mime = f"image/{(im.format or 'JPEG').lower()}"
+        unchanged_meta = {
+            "orig_size": [orig_w, orig_h],
+            "out_size": [orig_w, orig_h],
+            "auto_trimmed_letterbox": False,
+        }
+        if orig_w < 200 or orig_h < 200:
+            return raw, orig_mime, unchanged_meta
+        rgb = im.convert("RGB")
+        px = rgb.load()
+        step_x = max(1, orig_w // 180)
+        step_y = max(1, orig_h // 180)
+        xs = range(0, orig_w, step_x)
+        ys = range(0, orig_h, step_y)
+        nx = max(1, len(xs))
+        ny = max(1, len(ys))
+
+        def _row_is_dark(y: int) -> bool:
+            dark = 0
+            for x in xs:
+                r, g, b = px[x, y]
+                if r <= dark_thr and g <= dark_thr and b <= dark_thr:
+                    dark += 1
+            return (dark / nx) >= row_dark_ratio
+
+        def _col_is_dark(x: int, y_lo: int, y_hi: int) -> bool:
+            c_ys = range(y_lo, y_hi, step_y)
+            cnt = max(1, len(c_ys))
+            dark = 0
+            for y in c_ys:
+                r, g, b = px[x, y]
+                if r <= dark_thr and g <= dark_thr and b <= dark_thr:
+                    dark += 1
+            return (dark / cnt) >= row_dark_ratio
+
+        top = 0
+        while top < orig_h and _row_is_dark(top):
+            top += 1
+        bot = orig_h - 1
+        while bot > top and _row_is_dark(bot):
+            bot -= 1
+        y0 = top if top >= max(24, int(orig_h * min_bar_ratio)) else 0
+        y1 = (bot + 1) if (orig_h - 1 - bot) >= max(24, int(orig_h * min_bar_ratio)) else orig_h
+
+        left = 0
+        while left < orig_w and _col_is_dark(left, y0, y1):
+            left += 1
+        right = orig_w - 1
+        while right > left and _col_is_dark(right, y0, y1):
+            right -= 1
+        x0 = left if left >= max(24, int(orig_w * min_bar_ratio)) else 0
+        x1 = (right + 1) if (orig_w - 1 - right) >= max(24, int(orig_w * min_bar_ratio)) else orig_w
+
+        cw, ch = x1 - x0, y1 - y0
+        if (x0 == 0 and y0 == 0 and x1 == orig_w and y1 == orig_h) or cw < 140 or ch < 140:
+            return raw, orig_mime, unchanged_meta
+        kept_area = (cw * ch) / float(orig_w * orig_h)
+        if kept_area < 0.35 or (1.0 - kept_area) < min_removed_area_ratio:
+            return raw, orig_mime, unchanged_meta
+
+        # Verify interior is not itself mostly pitch-black (avoid cropping night-sky / dark scenes)
+        in_xs = range(x0, x1, max(1, cw // 32))
+        in_ys = range(y0, y1, max(1, ch // 32))
+        lum_sum = 0
+        lum_n = 0
+        for y in in_ys:
+            for x in in_xs:
+                r, g, b = px[x, y]
+                lum_sum += (r + g + b)
+                lum_n += 3
+        if lum_n <= 0 or (lum_sum / lum_n) < 32.0:
+            return raw, orig_mime, unchanged_meta
+
+        trimmed = rgb.crop((x0, y0, x1, y1))
+        buf = io.BytesIO()
+        trimmed.save(buf, format="JPEG", quality=93, optimize=True)
+        return buf.getvalue(), "image/jpeg", {
+            "orig_size": [orig_w, orig_h],
+            "crop_px": [x0, y0, cw, ch],
+            "out_size": [cw, ch],
+            "auto_trimmed_letterbox": True,
+        }
+
+
 def _prepare_upload_jpeg(raw: bytes, *, max_side: int = 1600) -> bytes:
     """Normalize arbitrary image bytes to clean RGB JPEG <= max_side for reverse-search upload."""
     with Image.open(io.BytesIO(raw)) as im:

@@ -869,13 +869,32 @@ class WebSuiteMixin:
     ) -> tuple[Optional[bytes], str, str]:
         """Load raw image bytes from a chat message, media vault, /workspace file, or public URL.
         Returns `(raw_bytes, source_label, error_or_empty)`."""
-        if artifact:
+        art_s = str(artifact or "").strip()
+        if art_s:
+            m_msg = re.fullmatch(r"(?:msg:#?|#)(\d+)", art_s, re.I)
+            m_vault = re.fullmatch(r"(?:vault|media):(\d+)", art_s, re.I)
+            if m_msg:
+                source_msg_id = int(m_msg.group(1))
+                art_s = ""
+            elif m_vault:
+                media_id = int(m_vault.group(1))
+                art_s = ""
+            elif art_s.lower().startswith("ws:"):
+                file_path = art_s[3:].strip()
+                art_s = ""
+            elif art_s.startswith("/workspace/"):
+                file_path = art_s
+                art_s = ""
+            elif art_s.lower().startswith(("http://", "https://")):
+                image_url = art_s
+                art_s = ""
+        if art_s:
             from . import browser_files
             try:
-                _, data = await browser_files.read_artifact(self.ctx, artifact)
+                _, data = await browser_files.read_artifact(self.ctx, art_s)
             except (ValueError, OSError) as exc:
                 return None, "", str(exc) if isinstance(exc, ValueError) else "Файл недоступен"
-            return data, "artifact:" + artifact, ""
+            return data, "artifact:" + art_s, ""
         if int(media_id or 0) > 0 and self.ctx.db is not None:
             it = await self.ctx.db.get_media_item_for_chat(int(media_id), self.ctx.chat_id)
             if not it or not Path(str(it.get("file_path") or "")).is_file():
@@ -917,7 +936,7 @@ class WebSuiteMixin:
     ) -> dict[str, Any]:
         """Run host-level reverse visual search (Yandex CBIR + Ascii2D color/bovw + SauceNAO + IQDB + Trace.moe)
         across 1 image/crop, batch regions, OR extracted video/GIF keyframes (`frame_secs`)."""
-        from ..reverse_image_search import apply_image_crop, reverse_search_image
+        from ..reverse_image_search import apply_image_crop, auto_trim_letterbox, reverse_search_image
 
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         sn_key = str(getattr(self.ctx.settings, "saucenao_api_key", "") or "").strip()
@@ -1054,9 +1073,12 @@ class WebSuiteMixin:
 
         crop_meta: dict[str, Any] = {}
         try:
-            search_bytes, _cmime, crop_meta = await asyncio.to_thread(
-                apply_image_crop, raw, crop, upscale_small=False
-            )
+            if crop is None:
+                search_bytes, _cmime, crop_meta = await asyncio.to_thread(auto_trim_letterbox, raw)
+            else:
+                search_bytes, _cmime, crop_meta = await asyncio.to_thread(
+                    apply_image_crop, raw, crop, upscale_small=False
+                )
         except Exception as ce:
             return {"error": f"Ошибка crop: {ce}"}
 

@@ -385,9 +385,13 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 lines.append(f"### {header_lbl}\n⚠️ {blk['error']}")
                 return
             im_m = blk.get("image_meta") or {}
-            crop_s = f", crop={im_m['crop_px']} из {im_m.get('orig_size')}" if im_m.get("crop_px") else (
-                f", размер={im_m['orig_size']}" if im_m.get("orig_size") else ""
-            )
+            if im_m.get("crop_px"):
+                _c_lbl = "авто-трим рамок" if im_m.get("auto_trimmed_letterbox") else "crop"
+                crop_s = f", {_c_lbl}={im_m['crop_px']} из {im_m.get('orig_size')}"
+            elif im_m.get("orig_size"):
+                crop_s = f", размер={im_m['orig_size']}"
+            else:
+                crop_s = ""
             if blk.get("op") == "ocr":
                 up_s = ", upscale=2x" if im_m.get("upscaled") else ""
                 lines.append(f"### {header_lbl} [OCR] ({blk.get('id') or 'region'}{crop_s}{up_s})")
