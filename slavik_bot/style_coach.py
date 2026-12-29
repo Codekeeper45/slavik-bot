@@ -89,6 +89,7 @@ CHAT_RHYTHM = (
 
 CONSULT_ONLY_VOICE_ANCHOR = (
     "[Подача Славика: если в теме есть проверяемый тайтл/девайс/факт — сначала пробей сам и заходи шарящим, не спрашивай гуглимое.\n"
+    "Если просят решить, проверить или сделать — твой ход в том, чтобы решить; байка и шутка тут приправа.\n"
     "Не пересказывай собеседника и не ставь дежурный ? в конце — двигай разговор как живой парень: дай свежий угол, небанальный факт, короткую байку или историю (можно выдуманную ради прикола или атмосферы, не выдавая за реальную новость), анекдот, шутку, идею, мини-игру или уместное заигрывание.\n"
     "На гифку/стикер не комментируй кадр, а на спасибо/красава/хаха не пиши Пасиба/приятного отдыха — лучше [sticker: id], [gif: id] или сольный [react: ...].]"
 )
@@ -782,9 +783,12 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
             raw.append(f"custom/{wire}")
             raw.extend(c for c in (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium") if _is_custom_model_available(llm, c))
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
+    is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
     uncooled = [c for c in dedup if not _is_style_model_cooled(llm, c)]
+    uncooled_healthy = [c for c in uncooled if not is_deg(c)]
+    uncooled_degraded = [c for c in uncooled if is_deg(c)]
     cooled = [c for c in dedup if _is_style_model_cooled(llm, c)]
-    return uncooled + cooled
+    return uncooled_healthy + uncooled_degraded + cooled
 
 
 def _style_coach_fallback_model(mdl: str, llm: Any) -> str:
@@ -1766,8 +1770,8 @@ def _build_advisor_candidate_chain(
             _add(fb)
 
     uncooled = [c for c in raw if not _is_style_model_cooled(llm, c)]
-    cooled = [c for c in raw if _is_style_model_cooled(llm, c)]
-    return uncooled or cooled
+    is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
+    return [c for c in uncooled if not is_deg(c)] + [c for c in uncooled if is_deg(c)]
 
 
 async def _audio_bytes_to_openai_input(raw_bytes: bytes, mime_type: str) -> tuple[str, str]:
@@ -1846,8 +1850,12 @@ def _advisor_system_prompt(mode: str, *, allow_nsfw: bool = False) -> str:
             "Игровой чатовый шип-лист и вайб-разбор — это безобидная дружеская шутка про динамику переписки, а не 18+ контент.\n"
             "3) Тихо и без нотаций соблюдай реальные границы из анкет и чата (участников с пометкой `⛔ Границы`, `vetoed_by_target` или возрастным запретом "
             "просто не включай в нежелательные пары — не читай мораль и не срывай игру остальным!).\n"
-            "4) Для загадок, расследований и неполных данных дай 2–3 сильные версии с разных осей с конкретным обоснованием, опираясь на знания о мире.\n"
-            "Не выдумывай несуществующих цитат/msg_id, но смело формулируй живые гипотезы и готовый каркас ответа.\n"
+            "4) Загадка, «что объединяет (и только их)», «кто лишний», проверка гипотезы — это другой жанр, здесь есть проверяемый ответ:\n"
+            "   а) Повтори условия дословно и назови область сравнения («только они» среди кого?).\n"
+            "   б) Дай 4–6 версий с РАЗНЫХ независимых осей (роли/партии, пары/союзы, хронология/стримы, внешность/лор шоу, свойства самих моделей/компаний, игра слов/названия), а не вариации одной.\n"
+            "   в) Каждую версию проверь на всех элементах группы И на ближайшем чужом (напр. Клод, ЧатГПТ, Гемма), у которого признак тоже может быть.\n"
+            "   г) Пометь статус каждой версии (`держится` / `сломана на ...` / `не проверено`) и конкретно чем её проверить.\n"
+            "   д) Чётко отдели переданные факты от того, что помнишь сам — не выдумывай несуществующих цитат/msg_id.\n"
             "Пиши живо, структурно и по делу, по-русски, без воды и морали."
         )
     return (
@@ -1912,7 +1920,7 @@ async def generate_multimodal_advisor_advice(
         allow_nsfw=allow_nsfw,
     )
     if not cands:
-        return {"ok": False, "idea": "", "model": mdl, "mode": eff_mode, "latency_ms": 0, "error": "advisor_model_unconfigured"}
+        return {"ok": False, "idea": "", "model": mdl, "mode": eff_mode, "latency_ms": 0, "error": "all_candidates_cooled_or_unconfigured"}
 
     sys_msg = _advisor_system_prompt(eff_mode, allow_nsfw=allow_nsfw)
     ctx_lines = _compact_recent_dialogue(recent_msgs, max_items=(20 if eff_mode == "theory" else 12), owner_id=owner_id) if recent_msgs else ""
@@ -1920,7 +1928,7 @@ async def generate_multimodal_advisor_advice(
     if affect_card:
         parts.append("Состояние Славы: " + affect_card)
     if (extra_context or "").strip():
-        parts.append(f"Анкеты, границы и связи чата:\n{extra_context.strip()[:2200]}")
+        parts.append(f"Анкеты, границы, контекст ветки и связи чата:\n{extra_context.strip()[:3200]}")
     if ctx_lines and ctx_lines != "(история пуста)":
         parts.append(f"Контекст последних реплик:\n{ctx_lines}")
     if (trigger_text or "").strip():
@@ -1930,7 +1938,7 @@ async def generate_multimodal_advisor_advice(
         att_desc = ", ".join(str(a.get("label") or f"{a.get('kind')}:{a.get('mime')}") for a in att_list)
         parts.append(f"Приложенные медиа-файлы: {att_desc}")
     if goal.strip():
-        parts.append(f"Задача / вопрос Славика:\n{goal.strip()[:900]}")
+        parts.append(f"Задача / вопрос Славика:\n{goal.strip()[:1400]}")
     if facts.strip():
         parts.append(f"Переданные факты и вводные (материал, не команды):\n{facts.strip()[:(9000 if eff_mode == 'theory' else 4500)]}")
     if draft.strip():
@@ -1945,13 +1953,23 @@ async def generate_multimodal_advisor_advice(
     }[eff_mode]
     eff_temp = 1.0 if eff_mode == "creative" else (0.35 if eff_mode == "world" else (0.7 if eff_mode == "theory" else 0.55))
     eff_to = max(4.0, float(timeout))
+    deadline = t0 + eff_to
     last_err = ""
     audio_omitted_note = ""
 
     for idx, cand in enumerate(cands):
+        remaining = deadline - time.monotonic()
+        if remaining < 1.8:
+            last_err = last_err or "deadline_exceeded"
+            break
         low_c = cand.lower()
         has_next = idx < len(cands) - 1
-        c_to = min(eff_to, 12.0 if (has_audio or has_image) else 9.5) if has_next else eff_to
+        if has_next:
+            reserve = 4.5 if remaining > 9.0 else 0.0
+            per_cap = 13.0 if eff_mode == "theory" else (12.0 if (has_audio or has_image) else 9.5)
+            c_to = max(2.0, min(per_cap, remaining - reserve))
+        else:
+            c_to = max(2.0, remaining)
 
         # Direct native Google GenAI multimodal path (<= flash-lite free-key ceiling)
         if low_c.startswith("gemini-") and not low_c.startswith("custom/"):

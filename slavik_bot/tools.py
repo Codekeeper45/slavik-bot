@@ -120,10 +120,17 @@ class ToolContext:
     bg_turn_tools: list[dict[str, Any]] = field(default_factory=list)
     bg_recent_snapshot: str = ""
     bg_turn_findings: list[dict[str, Any]] = field(default_factory=list)
+    bg_reply_anchors: list[str] = field(default_factory=list)
+    started_bg_job_ids: list[str] = field(default_factory=list)
+    pending_advisor_task: Any = None
+    pending_advisor_mode: str = "none"
+    advisor_handed_off: bool = False
+    used_factual_consult: bool = False
     affect_card: str = ""
     affect_override: Any = None
     affect_pins: tuple[str, ...] = ()
     appraisal_stop: bool = False
+    turn_advisor_mode: str = "none"
     scene_persona_in_turn: str = ""
     shared_groups: list[dict[str, Any]] = field(default_factory=list)
     dm_sent_targets_in_turn: set[int] = field(default_factory=set)

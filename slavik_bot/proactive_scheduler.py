@@ -19,7 +19,7 @@ from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, UserBa
 from .time_parser import compute_next_recurrence
 from .memory_engine.associations import extract_focus_terms
 from .memory_engine.dream import run_chat_dream
-from .persona import DEFAULT_PERSONAS, build_static_system_prompt, self_core_for
+from .persona import DEFAULT_PERSONAS, build_static_system_prompt, is_slavik_family_persona, self_core_for
 from .memory import format_history_lines
 from .telemetry import emit_event
 from .tools import TOOL_SCHEMAS, ToolContext, ToolExecutor
@@ -368,7 +368,13 @@ async def _run_proactive_agenda_turn_scoped(
     mdl = chat.get("model_override") or await bot.db.get_setting("chat_model", bot.settings.default_chat_model)
     persona = await bot.db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
     allow_stickers = bool(chat.get("allow_stickers", 1))
-    stickers = await bot.db.list_stickers(approved_only=True) if allow_stickers else []
+    if allow_stickers:
+        try:
+            stickers = await bot.db.list_stickers(approved_only=True, chat_id=cid)
+        except TypeError:
+            stickers = await bot.db.list_stickers(approved_only=True)
+    else:
+        stickers = []
     recent = await bot.db.get_recent_messages(cid, limit=18, thread_id=(tid or None))
     summary_row = await bot.db.get_summary(cid)
     dl = bot.living.get_cached_daily_life() if hasattr(bot, "living") else {}
@@ -388,7 +394,7 @@ async def _run_proactive_agenda_turn_scoped(
             stable_world = s1.stable_world_block or ""
         except Exception:
             pass
-    if str(persona.get("id") or "slavik") == "slavik":
+    if is_slavik_family_persona(persona):
         core = self_core_for(bot.db)
         stable_world = (core + "\n\n" + stable_world) if stable_world.strip() else core
     static_sys = build_static_system_prompt(persona=persona, chat=chat, stickers=stickers)

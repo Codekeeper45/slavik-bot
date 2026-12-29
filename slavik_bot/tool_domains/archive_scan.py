@@ -41,6 +41,8 @@ PAGE_CHARS = 110_000     # Embro 20.12: completeness beats context — full scan
 _TOK = re.compile(r"[0-9a-zа-яё]+", re.I)
 _one = asyncio.Lock()
 _running: dict[str, tuple["asyncio.Task[dict[str, Any]]", dict[str, Any]]] = {}
+_verified_long_read_model: str = ""
+_SCAN_AVAILABLE_ACTIONS: tuple[str, ...] = ("compare", "games", "sql", "search", "find", "read", "videos")
 
 READ_PROMPT = """Ты ищешь ответ на вопрос в автосубтитрах одного видео шоу «Мафия с нейросетями». Строка: [секунда] говорящий: текст.
 Подпись говорящего может ошибаться на стыках реплик и у края кадра, имена внутри текста искажены: Гимини, Джимини, Гемени это Гемини; Кини, Тими, Ими это Кими;
@@ -108,11 +110,14 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
         vecs = []
     hints = await asyncio.to_thread(_hints, arch, lines, vecs, wordings)
     from .toster_archive import _date_h
+    global _verified_long_read_model
+    from .. import llm as _llm_mod
+    active_lr_model = str(getattr(_llm_mod, "LONG_READ_MODEL", "subq-savant-1.5") or "subq-savant-1.5")
     sem, unread, dropped = asyncio.Semaphore(READERS), [], 0
     hits: list[dict[str, Any]] = []
     cov = {**data["coverage"], "videos_read_whole": 0, "videos_asked": len(vids)}
     res = live if live is not None else {}
-    res.update(task=task, hits=hits, games={v: games[v] for v in vids if v in games}, coverage=cov, videos=vids)
+    res.update(task=task, hits=hits, games={v: games[v] for v in vids if v in games}, coverage=cov, videos=vids, model=active_lr_model)
 
     done: set[str] = set()
     if checkpoint and checkpoint.is_file():
@@ -128,9 +133,15 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
     cov.update(videos_read_whole=len(done), resumed=len(done), lines_asked=sum(map(len, lines.values())),
                lines_read=sum(len(lines[v]) for v in done), vectors=len(vecs), quotes_dropped=dropped)
 
+    fatal_err: Optional[dict[str, Any]] = None
+    abort_evt = asyncio.Event()
+    attempted_failed: set[str] = set()
+    succeeded_vids: set[str] = set(done)
+
     async def read(v: str) -> None:
-        nonlocal dropped
-        if v in done:
+        global _verified_long_read_model
+        nonlocal dropped, fatal_err
+        if v in done or abort_evt.is_set():
             return
         if not lines[v]:
             unread.append(v)
@@ -141,13 +152,39 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
                 + (f"\nДругие формулировки: {'; '.join(queries)}" if queries else "")
                 + (f"\nПохожие места по смыслу и словам, проверь их, но читай всё: {', '.join(map(str, hints[v]))}" if hints.get(v) else ""))
         async with sem:
+            if abort_evt.is_set():
+                return
             try:
                 got = await _ask(llm, LONG, READ_PROMPT, body, max_tokens=0, tries=2, timeout=READ_TIMEOUT)
                 if not isinstance(got.get("hits"), list) or not isinstance(got.get("also", []), list):
                     raise ValueError("invalid scan result")
+                _verified_long_read_model = active_lr_model
+            except asyncio.CancelledError:
+                return
             except Exception as e:  # noqa: BLE001 - named in coverage, never silent
                 log.warning("archive scan %s: %s", v, str(e)[:160])
                 unread.append(v)
+                attempted_failed.add(v)
+                is_fatal_route = (
+                    getattr(e, "retryable", True) is False
+                    and str(getattr(e, "scope", "")) in ("model", "route")
+                )
+                if is_fatal_route:
+                    _verified_long_read_model = ""
+                    if fatal_err is None:
+                        fatal_err = (
+                            e.to_dict()
+                            if hasattr(e, "to_dict")
+                            else {
+                                "message": str(e)[:260],
+                                "code": type(e).__name__,
+                                "http_status": int(getattr(e, "http_status", 0) or 0),
+                                "model": active_lr_model,
+                                "retryable": False,
+                                "scope": str(getattr(e, "scope", "model")),
+                            }
+                        )
+                    abort_evt.set()
                 return
         start, before = len(hits), dropped
         starts = [ln[0] for ln in lines[v]]
@@ -175,6 +212,7 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
                 hits.append({"video_id": v, "t": s, "speaker": who, "quote": tx[:110], "kind": "косвенно", "fact": ""})
 
         cov["videos_read_whole"] += 1
+        succeeded_vids.add(v)
         cov["lines_read"] += len(lines[v])
         cov["quotes_dropped"] = dropped
         if checkpoint:
@@ -182,24 +220,103 @@ async def scan(arch: Any, llm: Any, task: str, *, queries: list[str], video: str
             with checkpoint.open("a", encoding="utf-8") as fp:
                 fp.write("\n" + json.dumps(dict(id=v, hits=hits[start:], dropped=dropped-before), ensure_ascii=False) + "\n")
 
-    await asyncio.gather(*(read(v) for v in sorted(vids, key=lambda v: -len(lines[v]))))
-    if unread:
-        cov["not_read"] = [{"video_id": v, "title": vids[v]["title"]} for v in unread]
-        cov["note"] = "эти видео прочитать не удалось: скажи об этом или повтори scan с video по каждому"
+    ordered_vids = [v for v in sorted(vids, key=lambda v: -len(lines[v])) if v not in done]
+    # Cold-route 1-request probe: verify model availability on 1 real stream before fanning out 32 readers
+    if ordered_vids and _verified_long_read_model != active_lr_model:
+        probe_v = ordered_vids.pop(0)
+        await read(probe_v)
+
+    if ordered_vids and not abort_evt.is_set():
+        tasks = [asyncio.create_task(read(v)) for v in ordered_vids]
+        abort_waiter = asyncio.create_task(abort_evt.wait())
+        try:
+            done_t, pending_t = await asyncio.wait(
+                [*tasks, abort_waiter],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if abort_evt.is_set():
+                for pt in tasks:
+                    if not pt.done():
+                        pt.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            else:
+                # One task finished cleanly without abort; wait for the remaining stream tasks (watching abort_evt)
+                while True:
+                    live_tasks = [t for t in tasks if not t.done()]
+                    if not live_tasks:
+                        break
+                    await asyncio.wait([*live_tasks, abort_waiter], return_when=asyncio.FIRST_COMPLETED)
+                    if abort_evt.is_set():
+                        for pt in live_tasks:
+                            if not pt.done():
+                                pt.cancel()
+                        await asyncio.gather(*live_tasks, return_exceptions=True)
+                        break
+        finally:
+            if not abort_waiter.done():
+                abort_waiter.cancel()
+                try:
+                    await abort_waiter
+                except BaseException:
+                    pass
+
+    vids_read_n = int(cov.get("videos_read_whole") or 0)
+    if abort_evt.is_set():
+        remaining_unread = [v for v in ordered_vids if v not in succeeded_vids and v not in attempted_failed and v not in unread]
+        all_unread = list(dict.fromkeys([*unread, *remaining_unread]))
+        cov["videos_failed"] = len(attempted_failed)
+        cov["videos_not_started"] = max(0, len(vids) - vids_read_n - len(attempted_failed))
+    else:
+        all_unread = list(dict.fromkeys(unread))
+        cov["videos_failed"] = len(all_unread)
+        cov["videos_not_started"] = 0
+
+    if all_unread:
+        cov["not_read"] = [{"video_id": v, "title": vids[v]["title"]} for v in all_unread]
+
     res["stats"] = {"sec": round(time.monotonic() - t0), "quotes_dropped": dropped, "hints": sum(map(len, hints.values())),
                     "vectors": bool(vecs)}
+    if fatal_err is not None and vids_read_n == 0:
+        res["ok"] = False
+        res["state"] = "failed"
+        res["error"] = fatal_err
+        res["available_actions"] = list(_SCAN_AVAILABLE_ACTIONS)
+        res["results"] = []
+        return res
+    if fatal_err is not None:
+        res["state"] = "partial"
+        res["error"] = fatal_err
+        res["available_actions"] = list(_SCAN_AVAILABLE_ACTIONS)
+    elif all_unread:
+        res["state"] = "partial" if vids_read_n > 0 else "failed"
+        if vids_read_n == 0:
+            res["ok"] = False
+            res["error"] = {
+                "message": f"Ни одно видео не прочитано (0/{len(vids)})",
+                "code": "AllStreamsFailed",
+                "model": active_lr_model,
+                "retryable": True,
+                "scope": "transient",
+            }
+            res["available_actions"] = list(_SCAN_AVAILABLE_ACTIONS)
+            res["results"] = []
+    else:
+        res["state"] = "complete"
     return res
 
 
 async def run(arch: Any, llm: Any, task: str, *, queries: list[str], video: str, date_from: str, date_to: str,
               offset: int, root: str) -> dict[str, Any]:
     """Page of a finished reading, or progress while it goes on. One reading at a time; a finished one is kept on disk."""
+    from .. import llm as _llm_mod
+    active_lr_model = str(getattr(_llm_mod, "LONG_READ_MODEL", "subq-savant-1.5") or "subq-savant-1.5")
+    prompt_sig = hashlib.sha256(READ_PROMPT.encode("utf-8")).hexdigest()[:12]
     args = {"task": task, "queries": queries, "video": video, "from": date_from, "to": date_to}
     from .archive_games import GAMES_DB
     def fingerprint(path: Path):
         return (s.st_mtime_ns, s.st_size, s.st_ino) if path.is_file() and (s := path.stat()) else None
     st = Path(arch.path).stat()
-    args["version"] = [2, st.st_mtime_ns, st.st_ino, fingerprint(Path(arch.path).with_name(GAMES_DB))]
+    args["version"] = [3, active_lr_model, prompt_sig, st.st_mtime_ns, st.st_ino, fingerprint(Path(arch.path).with_name(GAMES_DB))]
     key = hashlib.sha256(json.dumps([args, int(st.st_mtime), st.st_size], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]
     kept = Path(root) / f"{key}.json"
     checkpoint = Path(root).with_name(Path(root).name + "_pending") / f"{key}.jsonl"
@@ -209,7 +326,7 @@ async def run(arch: Any, llm: Any, task: str, *, queries: list[str], video: str,
     async def work(live: dict[str, Any]) -> dict[str, Any]:
         async with _one:
             res = await scan(arch, llm, task, queries=queries, video=video, date_from=date_from, date_to=date_to, live=live, checkpoint=checkpoint)
-        if not res.get("error") and not res["coverage"].get("not_read"):
+        if res.get("ok", True) is not False and not res.get("error") and not (res.get("coverage") or {}).get("not_read"):
             kept.parent.mkdir(parents=True, exist_ok=True)
             tmp = kept.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(json.dumps(res, ensure_ascii=False), "utf-8")
@@ -224,12 +341,20 @@ async def run(arch: Any, llm: Any, task: str, *, queries: list[str], video: str,
     await asyncio.wait({job}, timeout=WAIT_SEC)
     if not job.done():
         part = page(live, 0, in_progress=True) if live.get("videos") else {"task": task, "provisional": True, "pagination_stable": False}
-        return {"status": "ещё читаю: ниже только найденное к этой минуте, это НЕ полный ответ",
-                "hint": "вызови scan с теми же query и queries ещё раз (без сдвига offset), он дождётся остального", **part}
+        return {"ok": True, "state": "running", **part}
     if _running.get(key, (None,))[0] is job:
         _running.pop(key, None)
     res = job.result()
-    return res if res.get("error") else page(res, offset, in_progress=False)
+    if res.get("state") == "failed" or res.get("ok") is False:
+        return res
+    if res.get("error") and not (res.get("coverage") or {}).get("videos_read_whole"):
+        return {"ok": False, "state": "failed", **res}
+    out_p = page(res, offset, in_progress=False)
+    if res.get("error"):
+        out_p["error"] = res["error"]
+    if res.get("available_actions"):
+        out_p["available_actions"] = res["available_actions"]
+    return out_p
 
 
 _RANK = {"прямо": 0, "частично": 1, "косвенно": 2, "против": 3}
@@ -282,6 +407,7 @@ def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> 
     remaining_blocks = max(0, len(chunks) - end)
     game_keys = [f"{v}#{n}" for (v, n), _ in order]
     ans: dict[str, Any] = {
+        "state": "running" if in_progress and not incomplete else ("partial" if incomplete else "complete"),
         "task": res["task"],
         "coverage": cov_d,
         "provisional": bool(in_progress),
@@ -298,16 +424,8 @@ def page(res: dict[str, Any], offset: int = 0, *, in_progress: bool = False) -> 
         "remaining_videos": max(0, vids_total - vids_read),
         "shown": f"{eff_offset + 1}–{end} блоков из {len(chunks)}" if out else "0",
         "results": out,
-        "note": "kind — как место отвечает на вопрос, «против» — прямо отвечает «нет»; game — справка о партии. Спорное сверь через read",
     }
-    if incomplete:
-        ans["pending_cursor_note"] = "Часть видео не прочитана. При повторном scan порядок может измениться, начни без offset."
-    elif in_progress:
-        ans["pending_cursor_note"] = (
-            "Скан ещё выполняется — список и порядок блоков предварительные, курсор offset не зафиксирован. "
-            "Повтори scan с теми же query/queries без offset, чтобы дождаться стабильной полной пагинации."
-        )
-    elif end < len(chunks):
+    if end < len(chunks) and not in_progress:
         ans["next_offset"] = end
     return ans
 

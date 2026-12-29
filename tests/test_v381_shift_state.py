@@ -252,7 +252,9 @@ async def test_shift_state_scene_persona_ttl_thread_isolation_and_kv_stability(t
 def test_tg_client_spark_passive_tools_and_affect_override_wired():
     src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
     assert "SHIFT_STATE_SCHEMA" in src
-    assert '"background_task", "shift_state", "style_consult"' in src
+    assert '"shift_state", "style_consult"' in src
+    assert "not tctx.started_bg_job_ids" in src
+    assert "not tctx.used_factual_consult" in src
     assert "_eff_affect = tctx.affect_override or affect" in src
     assert "affect_anchor=_eff_affect.anchor" in src
     assert "affect_card=_eff_affect.coach" in src

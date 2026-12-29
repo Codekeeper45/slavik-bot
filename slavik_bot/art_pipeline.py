@@ -2489,8 +2489,9 @@ class ArtPipeline:
                 if callable(rem_fn) and cands and all(float(rem_fn(m) or 0.0) > ART_DIRECTOR_RETRY_SEC + 15.0 for m in cands):
                     break
                 await asyncio.sleep(ART_DIRECTOR_RETRY_SEC)
-            for call_model in cands:
+            for idx_cm, call_model in enumerate(cands):
                 try:
+                    pm_timeout = 75.0 if idx_cm < len(cands) - 1 else 105.0
                     res = await self.llm.chat_complete(
                         [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
                         model=call_model,
@@ -2500,6 +2501,7 @@ class ArtPipeline:
                         session_key="prompt_master",
                         # `_models()` already encodes the exact ordered fallback chain (both with and without refs).
                         allow_fallback=False,
+                        timeout=pm_timeout,
                     )
                     data = _extract_json_obj(res.get("content") or "")
                     if data and isinstance(data.get("prompt"), str) and data["prompt"].strip():
@@ -2731,6 +2733,7 @@ class ArtPipeline:
         last_qa_err: Optional[Exception] = None
         for idx_qm, qa_mdl in enumerate(qa_models):
             try:
+                qa_timeout = 65.0 if idx_qm < len(qa_models) - 1 else 90.0
                 res = await self.llm.chat_complete(
                     [{"role": "system", "content": qa_sys_msg}, {"role": "user", "content": content}],
                     model=qa_mdl,
@@ -2739,6 +2742,7 @@ class ArtPipeline:
                     max_tokens=qa_max_toks,
                     session_key="vision_art_qa",
                     allow_fallback=(idx_qm == len(qa_models) - 1),
+                    timeout=qa_timeout,
                 )
                 break
             except Exception as e_qa:

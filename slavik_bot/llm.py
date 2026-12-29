@@ -323,7 +323,47 @@ def _format_google_decision_questions(questions: dict[str, dict[str, Any]]) -> d
         else:
             clean_qs[str(qk)] = {"type": "noul", "instructions": instr}
     return clean_qs
-LONG_READ_MODEL = "subq-savant-1.4-free"
+LONG_READ_MODEL = "subq-savant-1.5"
+
+
+class LongReadError(RuntimeError):
+    """Typed provider/protocol error for `LLMClient.long_read` (enables instant fail-fast on 410/401/403/400)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 0,
+        provider_code: str = "",
+        model: str = "",
+        retryable: bool = True,
+        scope: str = "transient",
+        retry_after: float = 0.0,
+        replacement: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.http_status = int(http_status or 0)
+        self.provider_code = str(provider_code or "")
+        self.model = str(model or LONG_READ_MODEL)
+        self.retryable = bool(retryable)
+        self.scope = str(scope or "transient")
+        self.retry_after = float(retry_after or 0.0)
+        self.replacement = str(replacement or "")
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "message": str(self)[:260],
+            "code": self.provider_code or (f"HTTP_{self.http_status}" if self.http_status else "LongReadError"),
+            "http_status": self.http_status,
+            "model": self.model,
+            "retryable": self.retryable,
+            "scope": self.scope,
+        }
+        if self.replacement:
+            out["replacement"] = self.replacement
+        if self.retry_after > 0:
+            out["retry_after_sec"] = round(self.retry_after, 1)
+        return out
 # Process-wide OpenCode Go HTTP 429 cooldown (set only on real HTTP 429 from OpenCode Go so parallel/subsequent calls skip wasted 429 stalls)
 _OPENCODE_429_UNTIL: float = 0.0
 _OPENCODE_MONTHLY_COOLDOWN_SEC: float = 21600.0  # 6h pause on monthly GoUsageLimitError (avoids retrying every 3m all month)
@@ -1049,6 +1089,88 @@ def _parse_custom_down(data: Optional[dict], now: float) -> Optional[set[str]]:
     return down
 
 
+def _parse_ikhdev_usage_probes(data: Optional[dict], now: float) -> Optional[tuple[set[str], set[str]]]:
+    """Parse IHKDEV `/api/usage-lite.json` live model probes into `(down_models, degraded_models)`.
+
+    Follows IHKDEV's own status.js state classification:
+    - Merges `probes` with `status_group_probes.paid` (paid overrides mirrored models for paid keys).
+    - Ignores stale probes (`state == 'stale'` or expired timestamp when `state != 'err'`).
+    - `err` (`down_models`): `state=='err'`, `inst_state=='err'`, `code>=500`, `code==403`,
+      `reason=='no_active_route'`, or 4 consecutive `code==429` points in recent history.
+    - `warn` (`degraded_models`): `state=='warn'`, `inst_state=='warn'`, `reason=='probe_deadline'`,
+      or high non-image latency (`ms >= 35000`).
+    """
+    if not isinstance(data, dict):
+        return None
+    probes_raw = data.get("probes")
+    if not isinstance(probes_raw, dict):
+        return None
+    merged: dict[str, dict[str, Any]] = {}
+    for k, v in probes_raw.items():
+        if isinstance(k, str) and k.strip() and isinstance(v, dict):
+            merged[k.strip().lower()] = v
+    sgp = data.get("status_group_probes")
+    if isinstance(sgp, dict):
+        paid_map = sgp.get("paid")
+        if isinstance(paid_map, dict):
+            for k, v in paid_map.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, dict):
+                    merged[k.strip().lower()] = v
+
+    down: set[str] = set()
+    degraded: set[str] = set()
+    for name, probe in merged.items():
+        st = str(probe.get("state") or "").strip().lower()
+        ist = str(probe.get("inst_state") or "").strip().lower()
+        reason = str(probe.get("reason") or "").strip().lower()
+        try:
+            code = int(probe.get("code") or 0)
+        except (TypeError, ValueError):
+            code = 0
+        try:
+            ts_val = float(probe.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ts_val = 0.0
+        if ts_val > 1e12:
+            ts_val /= 1000.0
+        max_age = 14400.0 if name.startswith("free-") else 1800.0
+        if st == "stale" or (ts_val > 0 and st != "err" and (now - ts_val) > max_age):
+            continue
+
+        is_err = (
+            st == "err"
+            or ist == "err"
+            or code >= 500
+            or code == 403
+            or reason == "no_active_route"
+        )
+        if not is_err and code == 429:
+            hist = probe.get("history")
+            if isinstance(hist, list) and len(hist) >= 4:
+                tail4 = hist[-4:]
+                if all(isinstance(pt, dict) and int(pt.get("code") or 0) == 429 for pt in tail4):
+                    is_err = True
+        if is_err:
+            down.add(name)
+            continue
+
+        try:
+            ms_val = float(probe.get("ms") or 0.0)
+        except (TypeError, ValueError):
+            ms_val = 0.0
+        is_image_mdl = any(tok in name for tok in ("image", "banana", "imagen", "flux", "seedream"))
+        is_warn = (
+            st == "warn"
+            or ist == "warn"
+            or reason == "probe_deadline"
+            or (not is_image_mdl and ms_val >= 35000.0)
+        )
+        if is_warn:
+            degraded.add(name)
+
+    return down, degraded
+
+
 IHKDEV_TEXT_CHAIN = (
     "custom/qwen3.8-max-0902",
     "custom/deepseek-v4.1-flash-1214",
@@ -1160,10 +1282,12 @@ class LLMClient:
         self._quota_checks = 0
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._custom_down_models: set[str] = set()
+        self._custom_probe_down_models: set[str] = set()
+        self._custom_degraded_models: set[str] = set()
         self._custom_live_models: set[str] = set()
         self._custom_gateway_down_until: float = 0.0
         self._custom_generation = 0
-        self._custom_live_updated_mono = self._custom_down_updated_mono = 0.0
+        self._custom_live_updated_mono = self._custom_down_updated_mono = self._custom_probe_updated_mono = 0.0
         self._custom_status_last_err: str = ""
         self._usage_cb: Optional[Any] = None
         self.health = ProviderHealth()
@@ -1185,9 +1309,11 @@ class LLMClient:
             # The shared LLMClient owns this account. Never leak credit state to another account/test.
             self.health.reset("custom")
             self._custom_down_models = set()
+            self._custom_probe_down_models = set()
+            self._custom_degraded_models = set()
             self._custom_live_models = set()
             self._custom_gateway_down_until = 0.0
-            self._custom_live_updated_mono = self._custom_down_updated_mono = 0.0
+            self._custom_live_updated_mono = self._custom_down_updated_mono = self._custom_probe_updated_mono = 0.0
             for key in list(self._model_cooldowns):
                 if key.startswith(CUSTOM_PREFIX):
                     self._model_cooldowns.pop(key)
@@ -1235,10 +1361,16 @@ class LLMClient:
                 return 0, str(exc)[:120]
 
         tasks: list[Any] = [_get_json(f"{base}/models", headers={"Authorization": f"Bearer {key}"})]
+        idx_down = idx_health = idx_usage = -1
         if origin:
+            idx_down = len(tasks)
             tasks.append(_get_json(f"{origin}/api/model-down.json?t={int(time.time())}", headers={"User-Agent": "slavik-bot/1.0"}))
         if health_url:
+            idx_health = len(tasks)
             tasks.append(_get_json(health_url, headers={"User-Agent": "slavik-bot/1.0"}))
+        if origin:
+            idx_usage = len(tasks)
+            tasks.append(_get_json(f"{origin}/api/usage-lite.json?t={int(time.time())}", headers={"User-Agent": "slavik-bot/1.0"}))
 
         generation = self._custom_generation
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1248,6 +1380,8 @@ class LLMClient:
         now_m = time.monotonic()
 
         def body(index: int) -> Optional[dict]:
+            if index < 0 or index >= len(results):
+                return None
             result = results[index]
             if isinstance(result, tuple) and result[0] == 200 and isinstance(result[1], dict):
                 return result[1]
@@ -1261,16 +1395,31 @@ class LLMClient:
             self._custom_live_updated_mono = now_m
             updated_any = True
 
-        if origin:
-            down = _parse_custom_down(body(1), time.time())
+        if idx_down >= 0:
+            down = _parse_custom_down(body(idx_down), time.time())
             if down is not None:
                 self._custom_down_models = down
                 self._custom_down_updated_mono = now_m
                 updated_any = True
 
+        if idx_usage >= 0:
+            parsed_probes = _parse_ikhdev_usage_probes(body(idx_usage), time.time())
+            if parsed_probes is not None:
+                p_down, p_deg = parsed_probes
+                prev_pair = (self._custom_probe_down_models, self._custom_degraded_models)
+                self._custom_probe_down_models = p_down
+                self._custom_degraded_models = p_deg
+                self._custom_probe_updated_mono = now_m
+                updated_any = True
+                if (p_down, p_deg) != prev_pair:
+                    log.info(
+                        "IHKDEV live status updated: err=%d %s | warn=%d %s",
+                        len(p_down), sorted(p_down)[:8], len(p_deg), sorted(p_deg)[:8],
+                    )
+
         # 3. /healthz (IHKDEV gateway pulse)
-        if health_url and len(results) >= 3:
-            r_hz = results[2]
+        if idx_health >= 0 and idx_health < len(results):
+            r_hz = results[idx_health]
             if isinstance(r_hz, tuple):
                 code_hz, body_hz = r_hz
                 if code_hz == 200 and isinstance(body_hz, dict) and str(body_hz.get("status") or "").lower() == "ok":
@@ -1287,7 +1436,9 @@ class LLMClient:
         return {
             "ok": updated_any,
             "live_count": len(self._custom_live_models),
-            "down_count": len(self._custom_down_models),
+            "down_count": len(self._custom_down_models | self._custom_probe_down_models),
+            "probe_down_count": len(self._custom_probe_down_models),
+            "degraded_count": len(self._custom_degraded_models),
             "gateway_down": time.monotonic() < float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0),
         }
 
@@ -1360,6 +1511,10 @@ class LLMClient:
             wire = low_spec[len(CUSTOM_PREFIX):].strip()
             if (self._custom_down_updated_mono and now_m - self._custom_down_updated_mono < 300
                     and wire in self._custom_down_models):
+                rem = max(rem, 90.0)
+            if (getattr(self, "_custom_probe_updated_mono", 0.0)
+                    and now_m - float(getattr(self, "_custom_probe_updated_mono", 0.0)) < 300
+                    and wire in (getattr(self, "_custom_probe_down_models", None) or ())):
                 rem = max(rem, 90.0)
             if (self._custom_live_updated_mono and now_m - self._custom_live_updated_mono < 300
                     and self._custom_live_models and wire != "jev-1.14"
@@ -1491,12 +1646,25 @@ class LLMClient:
                 cds = self._model_cooldowns = {}
             cds[key] = (time.monotonic() + dur, reason)
 
+    def is_custom_model_degraded(self, mdl_spec: str) -> bool:
+        """True when IHKDEV live probes report this `custom/*` model in `warn`/degraded state."""
+        low_spec = str(mdl_spec or "").strip().lower()
+        if not low_spec.startswith(CUSTOM_PREFIX):
+            return False
+        upd = float(getattr(self, "_custom_probe_updated_mono", 0.0) or 0.0)
+        if not upd or (time.monotonic() - upd) >= 300.0:
+            return False
+        wire = low_spec[len(CUSTOM_PREFIX):].strip()
+        return wire in (getattr(self, "_custom_degraded_models", None) or ())
+
     def _order_candidates_by_cooldown(self, candidates: list[str]) -> list[str]:
         if len(candidates) <= 1:
             return list(candidates)
         ready = [c for c in candidates if self._cooldown_remaining(c) <= 0.0]
         if ready:
-            return ready
+            healthy = [c for c in ready if not self.is_custom_model_degraded(c)]
+            degraded = [c for c in ready if self.is_custom_model_degraded(c)]
+            return healthy + degraded
         return sorted(candidates, key=lambda c: self._cooldown_remaining(c))
 
     def effective_dialogue_route(self, primary: str = "") -> str:
@@ -1691,13 +1859,18 @@ class LLMClient:
             rem = max(0.0, float(until) - now)
             if rem > 0.0:
                 cooldowns[str(mdl)] = {"retry_after_s": round(rem, 1), "reason": str(reason)}
-        st_upd = max(self._custom_live_updated_mono, self._custom_down_updated_mono)
+        st_upd = max(self._custom_live_updated_mono, self._custom_down_updated_mono, getattr(self, "_custom_probe_updated_mono", 0.0))
+        all_down = (getattr(self, "_custom_down_models", None) or set()) | (getattr(self, "_custom_probe_down_models", None) or set())
+        all_deg = getattr(self, "_custom_degraded_models", None) or set()
         custom_status = {
             "live_count": len(getattr(self, "_custom_live_models", None) or ()),
-            "down_count": len(getattr(self, "_custom_down_models", None) or ()),
-            "down_sample": sorted(getattr(self, "_custom_down_models", None) or ())[:12],
+            "down_count": len(all_down),
+            "down_sample": sorted(all_down)[:16],
+            "degraded_count": len(all_deg),
+            "degraded_sample": sorted(all_deg)[:12],
             "live_age_s": round(now - self._custom_live_updated_mono, 1) if self._custom_live_updated_mono else None,
             "down_age_s": round(now - self._custom_down_updated_mono, 1) if self._custom_down_updated_mono else None,
+            "probe_age_s": round(now - self._custom_probe_updated_mono, 1) if getattr(self, "_custom_probe_updated_mono", 0.0) else None,
             "age_s": round(max(0.0, now - st_upd), 1) if st_upd > 0.0 else None,
             "gateway_down": now < float(getattr(self, "_custom_gateway_down_until", 0.0) or 0.0),
         }
@@ -2940,17 +3113,77 @@ class LLMClient:
 
     async def long_read(self, system: str, body: str, *, effort: str = "low", max_tokens: int = 16000,
                         session_key: str = "long_read", timeout: float = 600.0) -> str:
-        """One whole long document (a stream of several hours) read by SubQ Savant, 4M tokens of context, free on Go.
+        """One whole long document (a stream of several hours) read by SubQ Savant (4M context on OpenCode Go).
 
         Measured 15.12.2026: one video at a time it finds everything; the whole archive in one request it answers
         confidently and wrongly, so callers keep one document per call."""
         t0 = time.monotonic()
-        r = await self._http.post(
-            f"{LONG_READ_BASE_URL}/responses", headers=self._opencode_headers(session_key), timeout=timeout,
-            json={"model": LONG_READ_MODEL, "instructions": system, "input": body, "reasoning": {"effort": effort},
-                  "max_output_tokens": int(max_tokens)})
+        try:
+            r = await self._http.post(
+                f"{LONG_READ_BASE_URL}/responses", headers=self._opencode_headers(session_key), timeout=timeout,
+                json={"model": LONG_READ_MODEL, "instructions": system, "input": body, "reasoning": {"effort": effort},
+                      "max_output_tokens": int(max_tokens)})
+        except httpx.TimeoutException as exc:
+            raise LongReadError(
+                f"{LONG_READ_MODEL} timeout ({type(exc).__name__})",
+                provider_code="Timeout", model=LONG_READ_MODEL, retryable=True, scope="transient",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LongReadError(
+                f"{LONG_READ_MODEL} transport error ({type(exc).__name__}: {str(exc)[:140]})",
+                provider_code=type(exc).__name__, model=LONG_READ_MODEL, retryable=True, scope="transient",
+            ) from exc
         if r.status_code != 200:
-            raise RuntimeError(f"{LONG_READ_MODEL} HTTP {r.status_code}: {r.text[:240]}")
+            raw_txt = r.text[:320]
+            p_code, p_msg, repl = "", raw_txt, ""
+            try:
+                err_j = r.json()
+                err_obj = err_j.get("error") if isinstance(err_j, dict) else None
+                if isinstance(err_obj, dict):
+                    p_code = str(err_obj.get("type") or err_obj.get("code") or "")
+                    p_msg = str(err_obj.get("message") or raw_txt)
+                meta_obj = err_j.get("metadata") if isinstance(err_j, dict) else None
+                if isinstance(meta_obj, dict):
+                    repl = str(meta_obj.get("replacement") or "")
+                elif isinstance(err_obj, dict) and err_obj.get("replacement"):
+                    repl = str(err_obj.get("replacement") or "")
+            except Exception:
+                pass
+            low_m = f"{p_code} {p_msg}".lower()
+            ra = 0.0
+            try:
+                ra = float(r.headers.get("retry-after") or 0.0)
+            except (TypeError, ValueError):
+                ra = 0.0
+            if r.status_code == 410 or "deprecated" in low_m or "modeldeprecated" in low_m:
+                retryable, scope = False, "model"
+            elif r.status_code in (401, 403):
+                retryable, scope = False, "route"
+            elif r.status_code == 404 or (
+                r.status_code == 400
+                and any(k in low_m for k in ("not included", "unavailable", "does not exist", "unknown model", "invalid model", "missingsessionid"))
+            ):
+                retryable, scope = False, "model"
+            elif r.status_code == 400 and any(k in low_m for k in ("context", "too large", "too long", "maximum", "token")):
+                retryable, scope = False, "doc"
+            elif r.status_code == 429:
+                retryable, scope = True, "route"
+                if "gousagelimiterror" in low_m or ("usage limit reached" in low_m and "monthly" in low_m):
+                    retryable = False
+            elif r.status_code >= 500:
+                retryable, scope = True, "transient"
+            else:
+                retryable, scope = False, "model"
+            raise LongReadError(
+                f"{LONG_READ_MODEL} HTTP {r.status_code}: {raw_txt[:240]}",
+                http_status=r.status_code,
+                provider_code=p_code or f"HTTP_{r.status_code}",
+                model=LONG_READ_MODEL,
+                retryable=retryable,
+                scope=scope,
+                retry_after=ra,
+                replacement=repl,
+            )
         data = r.json()
         use = data.get("usage") or {}
         self._dispatch_usage(
@@ -2960,7 +3193,11 @@ class LLMClient:
         text = "".join(str(c.get("text") or "") for o in data.get("output") or [] if o.get("type") == "message"
                        for c in o.get("content") or [])
         if data.get("status") != "completed" or not text.strip():
-            raise RuntimeError(f"{LONG_READ_MODEL}: ответ не закончен ({data.get('status')})")
+            raise LongReadError(
+                f"{LONG_READ_MODEL}: ответ не закончен ({data.get('status')})",
+                http_status=200, provider_code="IncompleteResponse", model=LONG_READ_MODEL,
+                retryable=True, scope="transient",
+            )
         return text
 
     async def score_chat_chunks(
@@ -3452,6 +3689,10 @@ class LLMClient:
                                 err_code = 402
                             elif low_code in ("model_not_found", "not_found"):
                                 err_code = 404
+                            elif "timeout" in low_code or "timed out" in str(err_obj).lower():
+                                err_code = 504
+                            elif "overloaded" in low_code or "unavailable" in low_code:
+                                err_code = 503
                             else:
                                 err_code = 0
                     if err_code in (402, 404, 429, 502, 503, 504):
@@ -3625,6 +3866,12 @@ class LLMClient:
                     "finish_reason": choice.get("finish_reason") or "",
                 }
             except (httpx.TimeoutException, httpx.TransportError, DecisionProviderCooldownError) as e:
+                if (
+                    isinstance(e, httpx.TimeoutException)
+                    and mdl_spec.lower().startswith(CUSTOM_PREFIX)
+                    and float(rem_budget or 0.0) >= 25.0
+                ):
+                    self._mark_model_cooldown(mdl_spec, 504, "client_timeout")
                 log.warning("Model %s route error (%s), trying fallback...", mdl_spec, type(e).__name__)
                 if idx < len(candidates):
                     emit_event(

@@ -173,11 +173,13 @@ async def ask_slavik_about_art(
         res: Any = None
         got_response = False
         last_exc: Optional[Exception] = None
+        from .persona import compose_persona_core
+        _art_sys = compose_persona_core(persona, allow_nsfw=bool(allow_nsfw), worker_mode=True)
         for idx, cand_model in enumerate(review_chain):
             try:
                 res = await asyncio.wait_for(
                     llm.chat_complete(
-                        [{"role": "system", "content": str(persona.get("system_prompt") or "")}, {"role": "user", "content": content}],
+                        [{"role": "system", "content": _art_sys}, {"role": "user", "content": content}],
                         model=cand_model, temperature=0.35, reasoning_effort="low",
                         max_tokens=1100, session_key=f"art_call_{chat_id}",
                         allow_fallback=(idx == len(review_chain) - 1),

@@ -110,11 +110,14 @@ from . import visual_identity
 from .persona import (
     DEFAULT_LORE,
     DEFAULT_PERSONAS,
+    LEGACY_STOCK_PERSONA_HASHES,
     SELF_LORE,
+    STOCK_SLAVIK_PERSONA_IDS,
     self_core_for,
     auto_photo_title_from_desc,
     build_dynamic_context_block,
     build_static_system_prompt,
+    is_slavik_family_persona,
     without_bot_name,
 )
 from .quotas import QuotaManager
@@ -836,12 +839,13 @@ class SlavikUserbot:
                     tts_provider=str(p.get("tts_provider") or ""),
                 )
                 await self.db.set_setting(hash_key, code_hash)
-            elif p["id"] == "slavik" or p["id"].startswith("slavik_"):
+            elif p["id"] in STOCK_SLAVIK_PERSONA_IDS:
                 cur_db_hash = hashlib.sha256(str(existing_p.get("system_prompt") or "").encode("utf-8")).hexdigest()[:16]
+                legacy_hashes = LEGACY_STOCK_PERSONA_HASHES.get(p["id"], ())
                 if cur_db_hash == code_hash:
                     if prev_hash != code_hash:
                         await self.db.set_setting(hash_key, code_hash)
-                elif prev_hash and cur_db_hash == prev_hash:
+                elif (prev_hash and cur_db_hash == prev_hash) or (cur_db_hash in legacy_hashes):
                     await self.db.upsert_persona(
                         p["id"], p["name"], p["description"], p["system_prompt"],
                         p["burst_enabled"], p["max_burst"], p["temperature"], p["is_default"],
@@ -964,7 +968,7 @@ class SlavikUserbot:
                     except Exception as _st_e:
                         log.debug("Custom provider status poll skipped: %s", _st_e)
                     try:
-                        await asyncio.sleep(90.0)
+                        await asyncio.sleep(60.0)
                     except asyncio.CancelledError:
                         raise
             self._spawn_bg(_custom_status_poller())
@@ -5218,7 +5222,7 @@ class SlavikUserbot:
                 timeout_sec=3.0,
             ),
         )
-        _is_slavik_persona = str(persona.get("id") or "slavik").startswith("slavik")
+        _is_slavik_persona = is_slavik_family_persona(persona)
         live_direct = trigger_kind == "direct" and (
             not str(trigger_reason or "").startswith("shadow_bench:")
             or getattr(self, "_historical_shadow", False)
@@ -5865,8 +5869,8 @@ class SlavikUserbot:
                             or (bool(chat.get("allow_nsfw", 0)) and _active_sp["persona_id"] in _NSFW_PIDS_SP)
                         )
                         affect = TurnAffect(
-                            coach=" ".join(filter(None, (affect.coach, _sp_tail)))[:820],
-                            anchor="\n".join(filter(None, (affect.anchor, _sp_tail)))[:900],
+                            coach=" ".join(filter(None, (affect.coach, _sp_tail)))[:960],
+                            anchor="\n".join(filter(None, (affect.anchor, _sp_tail)))[:1050],
                             levels=affect.levels,
                             stop=affect.stop,
                             advisor_mode=affect.advisor_mode,
@@ -5963,6 +5967,7 @@ class SlavikUserbot:
                 async def _run_auto_helium_advisor() -> dict[str, Any]:
                     from .style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, generate_multimodal_advisor_advice
                     from .memory_engine.dossiers import format_chat_dossiers_digest_with_meta
+                    from .emotion_engine import format_anchor_snippet, resolve_reply_graph_anchors
                     from .llm import escalate_ihkdev_nsfw
                     _d_digest = ""
                     _eff_adv_nsfw = bool(chat.get("allow_nsfw", 0))
@@ -5982,6 +5987,21 @@ class SlavikUserbot:
                                             break
                         except Exception:
                             _d_digest = ""
+                    # Surface reply-graph anchor posts (direct reply chain + most-referenced active thread root)
+                    _adv_anchor_txt = ""
+                    try:
+                        _adv_anchors = await resolve_reply_graph_anchors(self.db, chat_id, recent, reply_to_id)
+                        if _adv_anchors:
+                            _adv_anchor_txt = "\n".join(
+                                format_anchor_snippet(a, max_chars=800) for a in _adv_anchors[:3]
+                            )
+                    except Exception:
+                        _adv_anchor_txt = ""
+                    if _adv_anchor_txt:
+                        _d_digest = (
+                            f"Корневые посты / реплаи активной ветки:\n{_adv_anchor_txt}"
+                            + (f"\n\n{_d_digest}" if _d_digest else "")
+                        )[:3200]
                     # Also include a factual active-speaker roster grouped by sender_id (UID) from recent SQLite messages for `theory` mode
                     if _auto_adv_mode == "theory" and self.db is not None and hasattr(self.db, "ro_conn"):
                         try:
@@ -6008,9 +6028,12 @@ class SlavikUserbot:
                                 _d_digest = (
                                     (_d_digest + "\n\n" if _d_digest else "")
                                     + f"Активные участники последних 600 сообщений чата: {roster_s}"
-                                )[:2200]
+                                )[:3200]
                         except Exception:
                             pass
+                    _adv_goal = str(trigger_text or "").strip()[:800]
+                    if _adv_anchor_txt:
+                        _adv_goal = f"{_adv_goal}\n\nКонтекст исходного поста/реплая:\n{_adv_anchor_txt[:900]}"[:1400]
                     _adv_mdl = (
                         _sc_h_mdl
                         or str(await self.db.get_setting("style_coach_helium_model", "") or "").strip()
@@ -6021,13 +6044,13 @@ class SlavikUserbot:
                         mode=_auto_adv_mode,
                         chat_id=chat_id,
                         chat_title=str(chat.get("title") or chat_id),
-                        goal=str(trigger_text or "")[:800],
+                        goal=_adv_goal,
                         facts=str(shared_recall or "")[:3000],
                         recent_msgs=recent,
                         model=_adv_mdl,
                         allow_nsfw=_eff_adv_nsfw,
                         owner_id=int(self.settings.owner_id or 0),
-                        timeout=12.0,
+                        timeout=(18.0 if _auto_adv_mode == "theory" else 12.0),
                         affect_card=affect.coach,
                         trigger_text=str(trigger_text or ""),
                         sender_name=sender_name,
@@ -6370,15 +6393,18 @@ class SlavikUserbot:
                     style_coach_echo = echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
             if _helium_advisor_task is not None:
                 try:
-                    _h_rem = min(6.5, max(1.0, 7.5 - (time.monotonic() - _helium_advisor_started_t0)))
+                    _h_total_wait = 11.5 if _helium_advisor_mode == "theory" else 7.5
+                    _h_sync_cap = 10.5 if _helium_advisor_mode == "theory" else 6.5
+                    _h_rem = min(_h_sync_cap, max(1.0, _h_total_wait - (time.monotonic() - _helium_advisor_started_t0)))
                     _h_res = await asyncio.wait_for(asyncio.shield(_helium_advisor_task), timeout=_h_rem)
                     if isinstance(_h_res, dict) and _h_res.get("ok") and str(_h_res.get("idea") or "").strip():
                         _helium_advisor_joined = True
                         _h_mdl_s1 = str(_h_res.get("model") or "советник").strip()
+                        _h_lim_s1 = 3200 if _helium_advisor_mode == "theory" else 1800
                         _h_blk = (
                             f"### МНЕНИЕ СОВЕТНИКА ({_h_mdl_s1}, режим: {_helium_advisor_mode}; "
                             "сырьё и смелый угол зрения — проверка фактов, инструменты и финальное решение за тобой)\n"
-                            + str(_h_res["idea"]).strip()[:1400]
+                            + str(_h_res["idea"]).strip()[:_h_lim_s1]
                         )
                         style_coach_block = "\n\n".join(filter(None, (style_coach_block, _h_blk)))
                         emit_event(
@@ -6513,7 +6539,7 @@ class SlavikUserbot:
         base_messages = list(messages)
 
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
-        temp = float(persona.get("temperature") or 0.85)
+        temp = float(persona["temperature"]) if persona.get("temperature") is not None else 0.85
 
         emit_event(
             "turn_start",
@@ -6584,6 +6610,9 @@ class SlavikUserbot:
             affect_card=affect.coach,
             affect_pins=tuple(appraisal.pins) if appraisal else (),
             appraisal_stop=bool(affect.stop),
+            turn_advisor_mode=str(getattr(affect, "advisor_mode", "none") or _helium_advisor_mode or "none"),
+            pending_advisor_task=(None if _helium_advisor_joined else _helium_advisor_task),
+            pending_advisor_mode=str(_helium_advisor_mode or "none"),
             client=self.client,
             db=self.db,
             llm=self.llm,
@@ -6649,6 +6678,12 @@ class SlavikUserbot:
                 _rm_txt = str(_rm.get("text") or _rm.get("media_desc") or "").replace("\n", " ").strip()[:240]
                 _snap_lines.append(f"#{_rm_id} {_rm_who}{_rm_med}: {_rm_txt}")
             tctx.bg_recent_snapshot = "\n".join(_snap_lines)
+            try:
+                from .emotion_engine import format_anchor_snippet, resolve_reply_graph_anchors
+                _bg_anchors = await resolve_reply_graph_anchors(self.db, chat_id, recent, reply_to_id)
+                tctx.bg_reply_anchors = [format_anchor_snippet(a, max_chars=900) for a in _bg_anchors[:3]]
+            except Exception:
+                tctx.bg_reply_anchors = []
         tctx.ledger.turn_id = turn_id
         tctx.ledger.prefix_hash = assembled.prefix_hash
         tctx.ledger.dynamic_hash = assembled.dynamic_hash
@@ -6822,15 +6857,16 @@ class SlavikUserbot:
                     _h_late = _helium_advisor_task.result()
                     if isinstance(_h_late, dict) and _h_late.get("ok") and str(_h_late.get("idea") or "").strip():
                         _helium_advisor_joined = True
+                        tctx.pending_advisor_task = None
                         _h_mdl_lbl = str(_h_late.get("model") or "советник").strip()
+                        _h_lim_late = 3200 if _helium_advisor_mode == "theory" else 1800
                         _h_late_blk = (
-                            f"\n\n### МНЕНИЕ СОВЕТНИКА ({_h_mdl_lbl}, режим: {_helium_advisor_mode})\n"
-                            + str(_h_late["idea"]).strip()[:1400]
+                            f"### МНЕНИЕ СОВЕТНИКА ({_h_mdl_lbl}, режим: {_helium_advisor_mode}; "
+                            "не вывод инструмента — проверь факты самостоятельно)\n"
+                            + str(_h_late["idea"]).strip()[:_h_lim_late]
                         )
-                        if tool_idxs:
-                            messages[tool_idxs[-1]]["content"] += _h_late_blk
-                        else:
-                            messages.append({"role": "user", "content": _h_late_blk.strip()})
+                        # Always attach advisor commentary as a separate user block — NEVER contaminate role="tool"!
+                        messages.append({"role": "user", "content": _h_late_blk})
                         emit_event(
                             "helium_auto_advisor",
                             chat_id=chat_id,
@@ -6843,10 +6879,8 @@ class SlavikUserbot:
                             data={"mode": _helium_advisor_mode, "model": str(_h_late.get("model") or ""), "stage": "post_tool"},
                         )
                 if style_coach_echo and (step > 0 or not _sc_delivery_stage):
-                    if tool_idxs:
-                        messages[tool_idxs[-1]]["content"] += style_coach_echo
-                    else:
-                        messages.append({"role": "user", "content": style_coach_echo})
+                    # Always attach style_coach_echo as a separate user note — NEVER mix into role="tool" facts!
+                    messages.append({"role": "user", "content": style_coach_echo.strip()})
                     style_coach_echo = ""
                     if not _sc_delivery_stage:
                         _sc_delivery_stage = "step2_late_join" if step else "step1"
@@ -6959,10 +6993,14 @@ class SlavikUserbot:
                     )
                     _spark_passive_tools = {
                         "send_sticker", "react_to_message", "delivery_target",
-                        "background_task", "shift_state", "style_consult",
+                        "shift_state", "style_consult",
                     }
+                    _eff_turn_adv_mode = str(getattr(_eff_affect, "advisor_mode", "") or _helium_advisor_mode or "none").strip().lower()
                     if (
                         _eff_spark_direct_voice
+                        and _eff_turn_adv_mode not in ("theory", "world")
+                        and not tctx.used_factual_consult
+                        and not tctx.started_bg_job_ids
                         and draft_text
                         and draft_text.strip() != "[SILENT]"
                         and len(draft_text) <= 480
@@ -7404,10 +7442,11 @@ class SlavikUserbot:
                         tctx.ledger.res_handles[rk_here] = fn
                         flight.record("tool_result", dict(handle=rk_here, tool=fn, length=len(store_full)))
                         tool_msg_handles[msg_idx] = rk_here
-                    if tc_ok and ToolExecutor.is_read_only_call(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else None):
+                    if ToolExecutor.is_read_only_call(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else None):
                         tctx.bg_turn_findings.append({
                             "tool": fn,
                             "args": str(raw_args)[:280],
+                            "ok": bool(tc_ok),
                             "handle": rk_here,
                             "content": store_full[:6000],
                             "full_len": len(store_full),
@@ -7429,23 +7468,17 @@ class SlavikUserbot:
                         )
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
-                        # Keep GLM StyleCoach voice fresh right after tool outputs (zero KV-cache mutation!)
+                        # Pure factual state notes only (zero imperative instructions in tool outputs)
                         if item.get("sent_ids") and fn != "chat_update":
-                            out_s += "\n[В чат уже доставлены сообщения " + str(item["sent_ids"]) + ". Если просьба выполнена, можно закончить без текста.]"
+                            out_s += "\n[доставлены сообщения: " + str(item["sent_ids"]) + "]"
                         elif item.get("status") == "queued":
-                            out_s += "\n[Фоновая задача принята. Результат придёт отдельно.]"
-                        else:
-                            if _is_slavik_persona and fn in ("web_search", "web_extract", "fetch_url", "web_research"):
-                                out_s += "\n[Факты из выдачи дай коротко и по сути, без отчёта о поиске и воды.]"
+                            out_s += "\n[фоновая задача принята в очередь]"
                         _search_calls_so_far = sum(
                             1 for st_s in trace_steps
                             if str(st_s.get("tool") or "") in ("web_search", "web_image_search", "web_research", "chat_search", "chat_ant_search", "hybrid_search")
                         )
                         if _search_calls_so_far == 4 and _elapsed_turn >= 35.0:
-                            out_s += (
-                                "\n[Поиск идёт уже 4+ шага: не крути похожие запросы по кругу — "
-                                "синтезируй, что реально нашёл, и если не хватает зацепки, коротко уточни у собеседника.]"
-                            )
+                            out_s += f"\n[поиск: вызовов={_search_calls_so_far}, прошло {int(_elapsed_turn)}с]"
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -7454,7 +7487,7 @@ class SlavikUserbot:
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
         finally:
-            if _helium_advisor_task is not None and not _helium_advisor_task.done():
+            if _helium_advisor_task is not None and not _helium_advisor_task.done() and not tctx.advisor_handed_off:
                 _helium_advisor_task.cancel()
                 try:
                     await _helium_advisor_task
@@ -8557,14 +8590,10 @@ class SlavikUserbot:
             notes.append(f"step={step + 1}/{MAX_TOOL_STEPS}, remaining_sec={int(remaining_sec)}")
 
         if step + 1 in (12, 18, 24):
-            notes.append(
-                f"уже шаг {step + 1}/{MAX_TOOL_STEPS} — не мельчи, объединяй оставшееся в 1 скрипт и выходи на итоговый ответ"
-            )
+            notes.append(f"шаг {step + 1}/{MAX_TOOL_STEPS}, прошло {int(max(0, elapsed_sec))}с")
         elif not budget_time_nudged and remaining_sec <= 120 and step >= 2:
             budget_time_nudged = True
-            notes.append(
-                f"осталось ~{int(max(1, remaining_sec))}с до лимита хода — сворачивай промежуточные пробы и выдавай результат"
-            )
+            notes.append(f"осталось ~{int(max(1, remaining_sec))}с до лимита хода")
 
         if (
             allow_progress_updates
@@ -8751,8 +8780,8 @@ class SlavikUserbot:
             sender_username=sender_uname,
             summary_row={},
             matched_lore=await self.db.search_lore(prompt_text, limit=3, kind="community"),
-            self_lore=(await self.db.search_lore(prompt_text, limit=2, kind="self") if str(persona.get("id") or "slavik") == "slavik" else None),
-            include_self_core=(str(persona.get("id") or "slavik") == "slavik"),
+            self_lore=(await self.db.search_lore(prompt_text, limit=2, kind="self") if is_slavik_family_persona(persona) else None),
+            include_self_core=is_slavik_family_persona(persona),
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": static_sys}]
         for turn in (history or [])[-12:]:
@@ -8762,7 +8791,8 @@ class SlavikUserbot:
         mdl = model_override or await self.db.get_setting("chat_model", self.settings.default_chat_model)
         effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
         res = await self.llm.chat_complete(
-            msgs, model=mdl, temperature=float(persona.get("temperature") or 0.85),
+            msgs, model=mdl,
+            temperature=(float(persona["temperature"]) if persona.get("temperature") is not None else 0.85),
             reasoning_effort=effort, max_tokens=1500, session_key="sandbox",
         )
         from .burst_sender import split_into_burst

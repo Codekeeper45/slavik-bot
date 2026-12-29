@@ -159,6 +159,9 @@ class ToolDispatchMixin:
                     record_call_effect("bg_task", {k: parsed_bg.get(k) for k in ("job_id", "status", "focus")})
                     if str(args.get("action") or "").strip().lower() == "start" and parsed_bg.get("status") == "running":
                         record_call_effect("status", "queued")
+                        _jid_started = str(parsed_bg["job_id"])
+                        if _jid_started not in c.started_bg_job_ids:
+                            c.started_bg_job_ids.append(_jid_started)
                 return raw_bg
             # 0. DIRECT COMPACTED HANDLE READER + CONSOLIDATED TOOL ROUTER (100% backward-compatible with legacy names!)
             # ---- v9.6 ORTHOGONAL FUNDAMENTAL PRIMITIVES ----
@@ -208,6 +211,7 @@ class ToolDispatchMixin:
                     adult=bool((c.chat or {}).get("allow_nsfw", 0)),
                     pins=tuple(getattr(c, "affect_pins", ()) or ()),
                     appraisal_stop=bool(getattr(c, "appraisal_stop", False)),
+                    advisor_mode=str(getattr(c, "turn_advisor_mode", "none") or "none"),
                 )
                 if not res_ss.get("ok"):
                     set_call_ok(False)
@@ -248,6 +252,8 @@ class ToolDispatchMixin:
                     generate_style_coach_hint,
                 )
                 mode_sc = str(args.get("mode") or "style").strip().lower()
+                if mode_sc in ("theory", "world", "intent", "creative"):
+                    c.used_factual_consult = True
                 sc_on = str(await c.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
                 # All 4 Gemini 4 Helium advisor modes (`world`, `intent`, `theory`, `creative`) stay ALWAYS available!
                 if mode_sc not in ("world", "intent", "theory", "creative") and not sc_on:

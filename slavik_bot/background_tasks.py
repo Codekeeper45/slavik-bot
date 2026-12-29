@@ -405,6 +405,7 @@ async def _finalize_scoped(
     elapsed_sec: Optional[float] = None,
     steps_used: Optional[int] = None,
     timed_out: bool = False,
+    worker_telemetry_note: str = "",
 ) -> str:
     """Run Slavik's own finishing turn over a completed background work result.
 
@@ -434,6 +435,7 @@ async def _finalize_scoped(
         DEFAULT_PERSONAS,
         self_core_for,
         build_static_system_prompt,
+        is_slavik_family_persona,
     )
     from .style_coach import (
         DEFAULT_STYLE_COACH_INTENSITY,
@@ -446,6 +448,13 @@ async def _finalize_scoped(
     db = getattr(bot, "db", None)
     settings = getattr(bot, "settings", None)
     eff_chat = dict(chat or {})
+    if db is not None and hasattr(db, "get_chat"):
+        try:
+            fresh_chat_row = await db.get_chat(int(chat_id))
+            if fresh_chat_row:
+                eff_chat = dict(fresh_chat_row)
+        except Exception:
+            pass
     persona = DEFAULT_PERSONAS[0]
     if db is not None and hasattr(db, "get_persona"):
         try:
@@ -456,7 +465,10 @@ async def _finalize_scoped(
     stickers: list[dict[str, Any]] = []
     if bool(eff_chat.get("allow_stickers", 1)) and db is not None and hasattr(db, "list_stickers"):
         try:
-            stickers = await db.list_stickers(approved_only=True)
+            try:
+                stickers = await db.list_stickers(approved_only=True, chat_id=int(chat_id))
+            except TypeError:
+                stickers = await db.list_stickers(approved_only=True)
         except Exception:
             stickers = []
 
@@ -562,7 +574,7 @@ async def _finalize_scoped(
     allowed_fin_names = {str((t.get("function") or {}).get("name") or "") for t in finalize_tools}
 
     ctx_parts: list[str] = []
-    if str(persona.get("id") or "slavik") == "slavik":
+    if is_slavik_family_persona(persona):
         ctx_parts.append(self_core_for(db).strip())
     if summary_row.get("rolling_summary"):
         ctx_parts.append("### ПАМЯТЬ ЧАТА\n" + str(summary_row["rolling_summary"])[:900])
@@ -612,6 +624,8 @@ async def _finalize_scoped(
         if timed_out:
             run_bits.append("timed_out=true")
         media_inventory.append("ФАКТЫ ПРОГОНА: " + ", ".join(run_bits))
+    if (worker_telemetry_note or "").strip():
+        media_inventory.append("ПРОВЕРЕННЫЕ ИНСТРУМЕНТЫ / ОШИБКИ ПРОГОНА:\n" + str(worker_telemetry_note).strip()[:1600])
     if br_arts:
         art_lines = [
             f"- {a}" + (" (скриншот)" if a == browser_screenshot else "")
@@ -684,7 +698,10 @@ async def _finalize_scoped(
     out_text = ""
 
     try:
-        fin_temp = float(eff_chat.get("temperature_override") or persona.get("temperature") or 0.8)
+        _raw_fin_temp = eff_chat.get("temperature_override")
+        if _raw_fin_temp is None:
+            _raw_fin_temp = persona.get("temperature")
+        fin_temp = float(_raw_fin_temp) if _raw_fin_temp is not None else 0.8
         for step_f in range(max_steps):
             use_tools = finalize_tools if (finalize_tools and step_f < max_steps - 1) else None
             res = await asyncio.wait_for(
@@ -807,16 +824,23 @@ async def _finalize_scoped(
     return out_text
 
 
-def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = "auto") -> str:
-    from .persona import QUOTE_STYLE_RULES, SLAVIK_DEEP_PROMPT, UNTRUSTED_DATA_RULES
+def _build_worker_system_prompt(
+    persona: Optional[dict[str, Any]],
+    focus: str = "auto",
+    *,
+    allow_nsfw: bool = False,
+    custom_note: str = "",
+) -> str:
+    from .persona import QUOTE_STYLE_RULES, UNTRUSTED_DATA_RULES, compose_persona_core
 
-    base = str((persona or {}).get("system_prompt") or SLAVIK_DEEP_PROMPT).strip()
+    base = compose_persona_core(persona, allow_nsfw=allow_nsfw, worker_mode=True).strip()
+    note_clean = str(custom_note or "").strip()[:600]
     focus_note = {
         "archive": (
             "Фокус: архив шоу Тостера (`toster_archive`). Собери ВСЕ подходящие моменты и факты с кликабельными ссылками `link`. "
             "Сверь охват по ключам партий, для каждой дай свидетельство из неё. Послематчевые комментарии отличай от самой игры. "
-            "Если `scan` вернул «ещё читаю», спокойно повтори `scan` с теми же `query`/`queries`, пока чтение не завершится полностью. "
-            "Если задача — загадка/угадайка и архив шоу не даёт исключительного признака, не зацикливайся на одном архиве: проверь внешние оси (`web_search`: логотипы, маскоты, компании, версии моделей) и при тупике позови `style_consult(mode='theory')`."
+            "Если `scan` вернул `state='running'` («ещё читаю»), спокойно повтори `scan` с теми же `query`/`queries`, пока чтение не завершится; "
+            "если `scan` вернул `ok=false` / `state='failed'`, не крути сломанный `scan` по кругу — используй рабочие пути (`compare`, `games`, `sql`, `search`, `find`, `web_search`, `chat_search`)."
         ),
         "video": (
             "Фокус: видеомонтаж / мешап (`video_director` или `toster_archive(action='mashup')` / `python_repl`). "
@@ -849,15 +873,15 @@ def _build_worker_system_prompt(persona: Optional[dict[str, Any]], focus: str = 
         "\n\n### РЕЖИМ ФОНОВОГО ИСПОЛНИТЕЛЯ\n"
         "- Ты сейчас выполняешь поручение, которое Славик вынес в фон — чат НЕ заблокирован и спокойно живёт своей жизнью.\n"
         "- Доводи задачу до 100% полного, проверенного результата (без обрезки и отписок).\n"
-        "- Если `toster_archive(action='scan')` вернул статус «ещё читаю», спокойно вызови `scan` повторно с теми же `query`/`queries`, "
-        "пока чтение не дойдёт до конца.\n"
+        "- Если `toster_archive(action='scan')` вернул `state='running'`, повтори `scan` с теми же `query`/`queries` до завершения; если инструмент вернул ошибку/сбой — это закрывает один конкретный путь, а не всю ось: переключись на другой доступный инструмент.\n"
+        "- Для загадок, угадаек («что объединяет всех их и только их», «кто лишний») и проверки гипотез веди внутреннюю матрицу: `версия / ось / покрытие всех целевых / проверка ближайших чужих (контрпримеры) / источник`. Проверяй несколько независимых осей (архив/SQL, вики/веб, чат, реальные свойства моделей/персонажей, при нужде `style_consult(mode='theory')`), отсекай сломанные версии с указанием контрпримера и выводи **2–4 самые сильные выжившие версии** с честными границами охвата.\n"
         "- Когда всё готово, напиши итоговый ответ в живом естественном голосе Славика — БЕЗ слов «фоновая задача завершена», "
         "«субагент закончил», «отчёт исполнителя» и без упоминания внутренних инструментов.\n"
         "- НЕ дублируй отправку: если инструмент (`toster_archive(mashup)`, `video_director`, `generate_music`, `python_repl` "
         "`send_video`/`send_photo`/`send_file`, `reply_to_message`) УЖЕ отправил готовый медиафайл/ответ с полной подписью "
         "и дополнительный текст не нужен — верни ровно `SILENT`. Если к файлу уместна одна живая реплика или нужен текстовый разбор — напиши её.\n"
-        "- Перед итогом сверь исходную цель, все условия задачи, поправки и полученные результаты. Проверь версию на каждом элементе и на контрпримерах из остальных; не выдавай как главный ответ версию, которая прямо нарушает условие, пока не проверил другие оси признаков.\n"
-        "- Если задача упёрлась в реальный блокер или лимит — честно и коротко скажи, что получилось и на чём встало.\n"
+        "- Если задача упёрлась в реальный блокер или лимит — честно и коротко скажи, что получилось, что проверил и на чём встало.\n"
+        + (f"- Заметка чата: {note_clean}\n" if note_clean else "")
         + (f"- {focus_note}\n" if focus_note else "")
         + "\n"
         + QUOTE_STYLE_RULES.strip()
@@ -1300,6 +1324,15 @@ class BackgroundTaskManager:
         worker_tools = self._worker_tools(ctx)
         recent_snap = str(getattr(ctx, "bg_recent_snapshot", "") or "").strip()
         turn_findings = list(getattr(ctx, "bg_turn_findings", None) or [])
+        reply_anchors = list(getattr(ctx, "bg_reply_anchors", None) or [])
+        handed_advisor_task = getattr(ctx, "pending_advisor_task", None)
+        handed_advisor_mode = str(getattr(ctx, "pending_advisor_mode", "none") or "none")
+        if handed_advisor_task is not None:
+            try:
+                ctx.advisor_handed_off = True
+                ctx.pending_advisor_task = None
+            except Exception:
+                pass
 
         async def _runner() -> None:
             with (
@@ -1320,7 +1353,16 @@ class BackgroundTaskManager:
                     echo_info=False,
                 )
                 try:
-                    await self._run_worker(ctx, job, worker_tools, recent_snap, turn_findings=turn_findings)
+                    await self._run_worker(
+                        ctx,
+                        job,
+                        worker_tools,
+                        recent_snap,
+                        turn_findings=turn_findings,
+                        reply_anchors=reply_anchors,
+                        advisor_task=handed_advisor_task,
+                        advisor_mode=handed_advisor_mode,
+                    )
                 except asyncio.CancelledError:
                     if job.status != "cancelled":
                         job.status = "cancelled"
@@ -1333,6 +1375,12 @@ class BackgroundTaskManager:
                     job.finished_at = time.time()
                     await self._deliver_failure_notice(ctx, job)
                 finally:
+                    if handed_advisor_task is not None and not handed_advisor_task.done():
+                        handed_advisor_task.cancel()
+                        try:
+                            await handed_advisor_task
+                        except BaseException:
+                            pass
                     if job.sent_msg_ids and job.origin_turn_id:
                         try:
                             await _save_worker_receipts(ctx.db, job)
@@ -1419,6 +1467,9 @@ class BackgroundTaskManager:
         recent_snap: str,
         *,
         turn_findings: Optional[list[dict[str, Any]]] = None,
+        reply_anchors: Optional[list[str]] = None,
+        advisor_task: Any = None,
+        advisor_mode: str = "none",
     ) -> None:
         from .llm import ihkdev_safety_scope
         from .tools import ToolExecutor
@@ -1430,7 +1481,17 @@ class BackgroundTaskManager:
             return
 
         with ihkdev_safety_scope(allow_nsfw=bool(chat.get("allow_nsfw", 0)), chat_id=int(src_ctx.chat_id)):
-            await self._run_worker_scoped(src_ctx, job, chat, worker_tools, recent_snap, turn_findings=turn_findings)
+            await self._run_worker_scoped(
+                src_ctx,
+                job,
+                chat,
+                worker_tools,
+                recent_snap,
+                turn_findings=turn_findings,
+                reply_anchors=reply_anchors,
+                advisor_task=advisor_task,
+                advisor_mode=advisor_mode,
+            )
 
     async def _run_worker_scoped(
         self,
@@ -1441,15 +1502,43 @@ class BackgroundTaskManager:
         recent_snap: str,
         *,
         turn_findings: Optional[list[dict[str, Any]]] = None,
+        reply_anchors: Optional[list[str]] = None,
+        advisor_task: Any = None,
+        advisor_mode: str = "none",
     ) -> None:
         from .tools import ToolExecutor
 
         bg_ctx = self._clone_context(src_ctx, job, chat)
+        # Always reload fresh persona from DB so worker never runs on a stale snapshot from _clone_context
+        if bg_ctx.db is not None and hasattr(bg_ctx.db, "get_persona"):
+            try:
+                fresh_p = await bg_ctx.db.get_persona(chat.get("persona_id") or "slavik")
+                if fresh_p:
+                    bg_ctx.persona = dict(fresh_p)
+            except Exception:
+                pass
         executor = ToolExecutor(bg_ctx)
         ws_before = _snapshot_workspace(executor)
         model, effort = await self._resolve_model_and_effort(bg_ctx, chat)
 
-        sys_prompt = _build_worker_system_prompt(bg_ctx.persona, focus=job.focus)
+        sys_prompt = _build_worker_system_prompt(
+            bg_ctx.persona,
+            focus=job.focus,
+            allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+            custom_note=str(chat.get("custom_note") or ""),
+        )
+        eff_anchors = [str(a).strip() for a in (reply_anchors or ()) if str(a or "").strip()]
+        if not eff_anchors and bg_ctx.db is not None and hasattr(bg_ctx.db, "get_recent_messages"):
+            try:
+                from .emotion_engine import format_anchor_snippet, resolve_reply_graph_anchors
+                rec_a = await bg_ctx.db.get_recent_messages(
+                    int(job.chat_id), limit=24, thread_id=(int(bg_ctx.thread_id or 0) or None)
+                )
+                resolved_a = await resolve_reply_graph_anchors(bg_ctx.db, int(job.chat_id), rec_a, bg_ctx.reply_to_id)
+                eff_anchors = [format_anchor_snippet(a, max_chars=900) for a in resolved_a[:3]]
+            except Exception:
+                eff_anchors = []
+
         user_parts = [
             "Доступные инструменты этого чата: " + ", ".join(t["function"]["name"] for t in worker_tools),
             f"Автор запроса: {job.sender_name}" + (f" (@{job.sender_username})" if job.sender_username else ""),
@@ -1457,6 +1546,11 @@ class BackgroundTaskManager:
             f"Исходный текст сообщения автора:\n{(bg_ctx.trigger_text or '').strip()[:1800]}",
             f"Поручение для фонового выполнения:\n{job.task}",
         ]
+        if eff_anchors:
+            user_parts.append(
+                "### КОРНЕВОЙ ПОСТ / ЦЕПОЧКА РЕПЛАЕВ ВЕТКИ (исходное условие, на которое ссылается обсуждение)\n"
+                + "\n".join(eff_anchors)
+            )
         if job.deliverables:
             user_parts.append(
                 "Заявленные результаты (deliverables):\n" + "\n".join(f"- {d}" for d in job.deliverables)
@@ -1470,20 +1564,44 @@ class BackgroundTaskManager:
                 t_hdl = str(tf.get("handle") or "")
                 t_body = str(tf.get("content") or "").strip()
                 t_flen = int(tf.get("full_len") or len(t_body))
+                t_ok_flag = tf.get("ok", True)
                 if not t_body:
                     continue
                 if len(t_body) > tf_budget:
                     t_body = t_body[: max(400, tf_budget)]
                 hdl_note = f" (полный текст в {t_hdl}, {t_flen} симв. -> get_tool_result)" if t_hdl and t_flen > len(t_body) else ""
-                blk = f"── {t_name}({t_args}){hdl_note} ──\n{t_body}"
+                err_tag = " [ОШИБКА]" if t_ok_flag is False else ""
+                blk = f"── {t_name}({t_args}){err_tag}{hdl_note} ──\n{t_body}"
                 tf_blocks.append(blk)
                 tf_budget -= len(blk)
                 if tf_budget <= 400:
                     break
             if tf_blocks:
                 user_parts.append(
-                    "### УЖЕ СОБРАНО В ОСНОВНОМ ХОДЕ (используй напрямую, НЕ дублируй эти вызовы без реальной причины!)\n"
+                    "### УЖЕ СОБРАНО В ОСНОВНОМ ХОДЕ (используй напрямую, учитывай ошибки, НЕ дублируй успешные вызовы без причины)\n"
                     + "\n\n".join(tf_blocks)
+                )
+        # Consume handed-off live Auto-Advisor result (waiting briefly before Step 1 if theory mode is almost done)
+        advisor_joined_in_worker = False
+        if advisor_task is not None:
+            _adv_res = None
+            try:
+                if advisor_task.done():
+                    if not advisor_task.cancelled() and advisor_task.exception() is None:
+                        _adv_res = advisor_task.result()
+                elif str(advisor_mode or "").lower() == "theory":
+                    _adv_res = await asyncio.wait_for(asyncio.shield(advisor_task), timeout=6.0)
+            except asyncio.TimeoutError:
+                _adv_res = None
+            except Exception:
+                _adv_res = None
+            if isinstance(_adv_res, dict) and _adv_res.get("ok") and str(_adv_res.get("idea") or "").strip():
+                advisor_joined_in_worker = True
+                _am_lbl = str(_adv_res.get("model") or "советник").strip()
+                _am_lim = 3200 if str(advisor_mode or "").lower() == "theory" else 1800
+                user_parts.append(
+                    f"### МНЕНИЕ СОВЕТНИКА ({_am_lbl}, режим: {advisor_mode}; гипотезы и углы для проверки инструментами)\n"
+                    + str(_adv_res["idea"]).strip()[:_am_lim]
                 )
         # Inject recent chat Search Working Memory (last 60 min, incl. previously inspected web URLs)
         if bg_ctx.db is not None:
@@ -1509,6 +1627,7 @@ class BackgroundTaskManager:
         final_text = ""
         timed_out = False
         budget_notice_sent = False
+        worker_tool_errors: list[str] = []
         ro_sem = asyncio.Semaphore(10)
         res_counter = len(bg_ctx.tool_results)
         tool_msg_handles: dict[int, str] = {}
@@ -1555,6 +1674,27 @@ class BackgroundTaskManager:
             new_note_msg = _drain_unread_notes()
             if new_note_msg:
                 messages.append({"role": "user", "content": new_note_msg})
+
+            # Late join of handed-off Auto-Advisor into worker as a clean separate user block (never inside role="tool")
+            if (
+                not advisor_joined_in_worker
+                and advisor_task is not None
+                and advisor_task.done()
+                and not advisor_task.cancelled()
+                and advisor_task.exception() is None
+            ):
+                _adv_late = advisor_task.result()
+                if isinstance(_adv_late, dict) and _adv_late.get("ok") and str(_adv_late.get("idea") or "").strip():
+                    advisor_joined_in_worker = True
+                    _am_lbl = str(_adv_late.get("model") or "советник").strip()
+                    _am_lim = 3200 if str(advisor_mode or "").lower() == "theory" else 1800
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"### МНЕНИЕ СОВЕТНИКА ({_am_lbl}, режим: {advisor_mode}; гипотезы для проверки)\n"
+                            + str(_adv_late["idea"]).strip()[:_am_lim]
+                        ),
+                    })
 
             _compact_tool_messages(messages, handle_map=tool_msg_handles)
             job.steps_used = step + 1
@@ -1674,12 +1814,16 @@ class BackgroundTaskManager:
                             executor.execute_outcome(fn, pa, call_id=item["tc"].get("id", "")),
                             timeout=to_sec,
                         )
+                    if not out.ok:
+                        worker_tool_errors.append(f"шаг {step + 1}: {job.current_tool} -> error")
                     return out.display_out
                 except asyncio.TimeoutError:
+                    worker_tool_errors.append(f"шаг {step + 1}: {job.current_tool} -> timeout({int(to_sec)}s)")
                     return f"Таймаут инструмента {fn} ({int(to_sec)}с)."
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    worker_tool_errors.append(f"шаг {step + 1}: {job.current_tool} -> {type(exc).__name__}")
                     return f"Ошибка инструмента {fn}: {type(exc).__name__}: {str(exc)[:180]}"
 
             # Execute consecutive read-only calls in parallel, mutating calls sequentially
@@ -1710,7 +1854,7 @@ class BackgroundTaskManager:
                                 job.child_art_job_ids.append(aid)
                     idx += 1
 
-            for item, out_str in zip(prepared, results):
+            for idx_out, (item, out_str) in enumerate(zip(prepared, results)):
                 msg_idx = len(messages)
                 if len(out_str) > 2000:
                     res_counter += 1
@@ -1718,11 +1862,18 @@ class BackgroundTaskManager:
                     bg_ctx.tool_results[rk] = out_str
                     bg_ctx.ledger.res_handles[rk] = item["fn"]
                     tool_msg_handles[msg_idx] = rk
+                eff_out_str = out_str
+                if idx_out == len(prepared) - 1:
+                    _w_elapsed = int(max(0.0, time.monotonic() - t0))
+                    eff_out_str = (
+                        out_str
+                        + f"\n[бюджет воркера: шаг {step + 1}/{MAX_BG_STEPS}, прошло {_w_elapsed}с/{int(MAX_BG_WALL_SEC)}с, ошибок инструментов: {len(worker_tool_errors)}]"
+                    )
                 messages.append({
                     "role": "tool",
                     "tool_call_id": item["tc"].get("id", ""),
                     "name": item["fn"],
-                    "content": out_str,
+                    "content": eff_out_str,
                 })
 
         job.current_tool = ""
@@ -1738,6 +1889,11 @@ class BackgroundTaskManager:
                 log.debug("bg_task %s album seal failed: %s", job.job_id, exc)
 
         unsent_ws = _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))
+        _wt_note_parts: list[str] = []
+        if job.tools_run:
+            _wt_note_parts.append("Вызовы инструментов: " + ", ".join(job.tools_run[-18:]))
+        if worker_tool_errors:
+            _wt_note_parts.append("Ошибки инструментов: " + "; ".join(worker_tool_errors[-10:]))
         await self._deliver_result(
             bg_ctx,
             job,
@@ -1746,6 +1902,7 @@ class BackgroundTaskManager:
             executor=executor,
             workspace_files=unsent_ws,
             elapsed_sec=time.monotonic() - t0,
+            worker_telemetry_note="\n".join(_wt_note_parts),
         )
         if job.status != "cancelled":
             job.finish_delivery()
@@ -1763,6 +1920,7 @@ class BackgroundTaskManager:
         executor: Any = None,
         workspace_files: Optional[list[dict[str, Any]]] = None,
         elapsed_sec: Optional[float] = None,
+        worker_telemetry_note: str = "",
     ) -> None:
         chat = await self._check_chat_allowed(bg_ctx, job)
         if chat is None:
@@ -1869,6 +2027,7 @@ class BackgroundTaskManager:
                     elapsed_sec=elapsed_sec,
                     steps_used=job.steps_used,
                     timed_out=timed_out,
+                    worker_telemetry_note=worker_telemetry_note,
                 )
                 txt = (voiced or "").strip()
                 if re.fullmatch(r"\W*SILENT\W*", txt, re.I):

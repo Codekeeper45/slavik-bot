@@ -104,9 +104,9 @@ def questions(adult):
             ),
             criteria=dict(
                 none="Обычная болтовня, быстрый подкол, код, график, прямое действие инструментами без нужды в предварительной гипотезе советника",
-                theory="Просьба дать смелую догадку, оценить психовозраст/характер/вайб по стилю речи, составить шуточный шип-лист, тир-лист, рейтинг участников, разбор лора или теорию по косвенным уликам",
+                theory="Загадка или угадайка, которую надо решить; «что объединяет», «кто лишний»; просьба доказать или проверить гипотезу; версия по косвенным уликам; вайб, психовозраст, шип-лист, тир-лист, разбор лора",
                 world="Узнавание песни, игры, аниме, персонажа, мема, культурной отсылки или редкого энциклопедического факта",
-                creative="Нестандартный творческий сюжет, пародия, угадайка, смешной разгон или яркий образный ход",
+                creative="Придумать своё: сюжет, пародия, разгон, образ, загадка или угадайка для других",
                 intent="Скрытый сарказм, двойное дно или сложный социальный намёк, где буквальное чтение ошибётся",
             ),
         ),
@@ -359,13 +359,23 @@ def freeze(
         for k in ("lust", "crush", "flirty", "horny_spark", "trickster"):
             if k not in pin_set:
                 chosen.pop(k, None)
-    # AI-assessed live 18+ flirt/spark state (strictly from dynamic AI appraisal/RAM scene_heat, NEVER static pins alone!)
+    # AI-assessed live 18+ flirt/spark state: strictly tied to final `chosen` (never raw `state["active"]` when
+    # overridden by incompatible pins/base/mutual, and never static owner pins alone).
+    _chosen_dynamic_spark = any(
+        k in ("horny_spark", "lust", "flirty") and k in state["active"]
+        for k in chosen
+    )
+    _live_spark_unblocked = bool(
+        live_spark
+        and not any(p in FACETS and p not in ("horny_spark", "flirty") for p in pin_set)
+        and not any(p in EMOTIONS and p not in ("lust", "warm", "joy", "excited") for p in pin_set)
+    )
     eff_spark_live = bool(
         adult
         and not stop
         and not distant
         and not base
-        and (live_spark or any(k in ("horny_spark", "lust", "flirty") for k in state["active"]))
+        and (_chosen_dynamic_spark or _live_spark_unblocked)
     )
     if not chosen and not distant:
         return TurnAffect(advisor_mode=eff_adv, spark_live=eff_spark_live)
@@ -516,7 +526,7 @@ def get_active_scene_persona(db, pair, thread: int = 0, *, adult: bool = False, 
     }
 
 
-def format_scene_persona_tail(persona_id: str, *, max_chars: int = 440) -> str:
+def format_scene_persona_tail(persona_id: str, *, max_chars: int = 700) -> str:
     """Compact dynamic-tail directive for an active temporary scene persona (zero `static_sys` / KV-cache churn)."""
     pmap = _default_persona_map()
     p = pmap.get(str(persona_id or "").strip().lower())
@@ -613,6 +623,7 @@ async def apply_self_state_shift(
     adult: bool = False,
     pins=(),
     appraisal_stop: bool = False,
+    advisor_mode: str = "none",
     now: float | None = None,
 ) -> dict:
     """Atomically apply Slavik's conscious state choice (`shift|release|inspect`) with CAS safety and Zero-Leak AUP."""
@@ -739,6 +750,14 @@ async def apply_self_state_shift(
 
         revision = int(row["revision"]) if row else 0
         prev_mid = int(row["last_msg_id"]) if row else 0
+        if eff_mode != "off" and mid > 0 and prev_mid > 0 and mid < prev_mid:
+            return {
+                "ok": False,
+                "error": "stale_msg_id",
+                "msg_id": mid,
+                "last_msg_id": prev_mid,
+                "persisted": False,
+            }
         raw = json.loads(row["state_json"]) if row and row["state_json"] else {}
         raw = _merge_scene_heat_into_raw(db, pair, thread, raw, adult=eff_adult)
         state = decay(raw, ts_now - row["last_ts"] if row and row["last_ts"] else 0)
@@ -746,6 +765,7 @@ async def apply_self_state_shift(
         active = dict(state["active"])
         r = float(state.get("r") or 0.0)
         cooldown = list(state.get("cooldown") or [])
+        sp_op = "keep"  # "keep" | "clear" | "set"
 
         if act == "release":
             specific = bool(emo or fac or sp_id or sp_clear)
@@ -754,7 +774,7 @@ async def apply_self_state_shift(
                 active.clear()
                 r = 0.0
                 cooldown.clear()
-                sp_store.pop(pair, None)
+                sp_op = "clear"
             else:
                 if emo:
                     e.pop(emo, None)
@@ -765,7 +785,7 @@ async def apply_self_state_shift(
                     e.pop(fac, None)
                     active.pop(fac, None)
                 if sp_id or sp_clear:
-                    sp_store.pop(pair, None)
+                    sp_op = "clear"
         else:
             # Apply requested emotion (replacing any previous active emotion + incompatible facet)
             if emo:
@@ -799,15 +819,11 @@ async def apply_self_state_shift(
                 cooldown = [k for k in cooldown if k != fac]
                 if fac in ("crush", "flirty", "horny_spark", "philosophical", "polar_night"):
                     r = 0.0
-            # Apply or clear temporary RAM scene persona
+            # Stage temporary RAM scene persona change (applied only after SQLite CAS commit succeeds)
             if sp_clear:
-                sp_store.pop(pair, None)
+                sp_op = "clear"
             elif sp_id:
-                sp_store[pair] = {
-                    "persona_id": sp_id,
-                    "thread": thread,
-                    "expires_at": ts_now + SCENE_PERSONA_TTL_SEC,
-                }
+                sp_op = "set"
 
         new_state = dict(e=e, active=active, r=r if r >= 0.20 else 0.0, cooldown=cooldown)
         public = {k: {i: v for i, v in new_state[k].items() if i not in NSFW_ONLY_CARDS} for k in ("e", "active")}
@@ -816,7 +832,7 @@ async def apply_self_state_shift(
         nsfw_active = {k: v for k, v in new_state["active"].items() if k in NSFW_ONLY_CARDS} if eff_adult else {}
 
         if eff_mode != "off":
-            store_mid = max(mid, prev_mid)
+            store_mid = mid if mid > 0 else prev_mid
             try:
                 cur = await db.conn.execute(
                     """
@@ -833,6 +849,24 @@ async def apply_self_state_shift(
             except Exception as exc:
                 log.warning("shift_state DB write failed: %s", exc)
                 persisted = False
+            if not persisted:
+                return {
+                    "ok": False,
+                    "error": "cas_conflict",
+                    "msg_id": mid,
+                    "last_msg_id": prev_mid,
+                    "persisted": False,
+                }
+
+        # Apply RAM side-effects (scene_heat + scene_personas) strictly AFTER SQLite CAS commit succeeded.
+        if sp_op == "clear":
+            sp_store.pop(pair, None)
+        elif sp_op == "set":
+            sp_store[pair] = {
+                "persona_id": sp_id,
+                "thread": thread,
+                "expires_at": ts_now + SCENE_PERSONA_TTL_SEC,
+            }
 
         if eff_adult and nsfw_e:
             db.scene_heat[pair] = {"thread": thread, "e": nsfw_e, "active": nsfw_active}
@@ -847,6 +881,22 @@ async def apply_self_state_shift(
                 db.scene_heat.pop(pair, None)
 
     active_sp = get_active_scene_persona(db, pair, thread, adult=eff_adult, now=ts_now)
+    # Preserve non-conflicting owner pins (explicitly requested emotion/facet or release overrides its own layer)
+    eff_pins_out: list[str] = []
+    if act != "release" or bool(emo or fac or sp_id or sp_clear):
+        for pk in (pins or ()):
+            pk_s = str(pk or "").strip().lower()
+            if not pk_s or (not eff_adult and pk_s in NSFW_ONLY_CARDS):
+                continue
+            if act == "release" and (pk_s == emo or pk_s == fac):
+                continue
+            if act == "shift":
+                if emo and (pk_s in EMOTIONS or (pk_s in FACETS and pk_s not in PAIRS.get(emo, ()) and emo not in PAIRS.get(pk_s, ()))):
+                    continue
+                if fac and (pk_s in FACETS or (pk_s in EMOTIONS and fac not in PAIRS.get(pk_s, ()) and pk_s not in PAIRS.get(fac, ()))):
+                    continue
+            eff_pins_out.append(pk_s)
+
     eff_live_spark = bool(
         eff_adult
         and not appraisal_stop
@@ -859,24 +909,25 @@ async def apply_self_state_shift(
         new_state,
         "hybrid" if eff_mode == "off" else eff_mode,
         mid,
-        pins=(),
-        stop=False,
+        pins=tuple(eff_pins_out),
+        stop=bool(appraisal_stop),
         base=False,
         mutual=bool(eff_adult and "lust" in new_state["active"]),
         adult=eff_adult,
+        advisor_mode=str(advisor_mode or "none"),
         live_spark=eff_live_spark,
     )
-    if active_sp:
+    if active_sp and not snap.stop:
         sp_tail = format_scene_persona_tail(active_sp["persona_id"])
         merged_anchor = "\n".join(filter(None, (snap.anchor, sp_tail)))
-        merged_coach = " ".join(filter(None, (snap.coach, sp_tail)))[:820]
+        merged_coach = " ".join(filter(None, (snap.coach, sp_tail)))[:960]
         snap = TurnAffect(
             coach=merged_coach,
-            anchor=merged_anchor[:900],
+            anchor=merged_anchor[:1050],
             levels=snap.levels,
             stop=snap.stop,
             advisor_mode=snap.advisor_mode,
-            spark_live=snap.spark_live,
+            spark_live=bool(snap.spark_live or (eff_adult and active_sp["persona_id"] in NSFW_ONLY_PERSONA_IDS)),
         )
 
     cards_detail = []
@@ -901,6 +952,116 @@ async def apply_self_state_shift(
         "scene_persona": active_sp,
         "spark_live": snap.spark_live,
     }
+
+
+async def resolve_reply_graph_anchors(
+    db,
+    chat_id: int,
+    recent,
+    reply_to_id=None,
+    *,
+    window: int = 22,
+) -> list[dict]:
+    """Return structural reply-chain anchor messages (direct reply chain + most-referenced active thread root).
+
+    Pure structural reply-graph facts (zero regex / zero intent guessing): ensures short replies like
+    «давай угадай» without an explicit reply still surface the active post (e.g. a riddle + its image desc)
+    for Appraisal, Auto-Advisor, and background worker handoffs.
+    """
+    recent_list = list(recent or ())
+    by_id = {int(m.get("msg_id") or 0): m for m in recent_list if int(m.get("msg_id") or 0) > 0}
+    anchor_ids: list[int] = []
+
+    async def _fetch_msg(mid: int) -> dict | None:
+        if mid <= 0:
+            return None
+        if mid in by_id:
+            return by_id[mid]
+        if db is not None and hasattr(db, "ro_conn"):
+            try:
+                async with db.ro_conn.execute(
+                    "SELECT msg_id, sender_id, sender_name, is_bot, reply_to_msg_id, media_type, media_desc, text "
+                    "FROM messages WHERE chat_id=? AND msg_id=?",
+                    (int(chat_id), int(mid)),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row:
+                    d = dict(row)
+                    by_id[mid] = d
+                    return d
+            except Exception:
+                return None
+        return None
+
+    # 1. Walk direct reply chain up to 3 hops
+    cur_rid = int(reply_to_id or 0)
+    hops = 0
+    while cur_rid > 0 and hops < 3 and cur_rid not in anchor_ids:
+        anchor_ids.append(cur_rid)
+        msg_obj = await _fetch_msg(cur_rid)
+        if not msg_obj:
+            break
+        cur_rid = int(msg_obj.get("reply_to_msg_id") or 0)
+        hops += 1
+
+    # 2. Identify the active thread root referenced by recent replies in the window (even when reply_to_id is None!)
+    counts: dict[int, int] = {}
+    latest_pos: dict[int, int] = {}
+    tail_win = recent_list[-window:]
+    for idx, m in enumerate(tail_win):
+        rid = int(m.get("reply_to_msg_id") or 0)
+        if rid <= 0:
+            continue
+        # Follow up to 2 hops within `by_id` to find the root of that sub-thread
+        root = rid
+        for _ in range(2):
+            parent = by_id.get(root)
+            if not parent:
+                break
+            p_rid = int(parent.get("reply_to_msg_id") or 0)
+            if p_rid > 0 and p_rid != root:
+                root = p_rid
+            else:
+                break
+        counts[root] = counts.get(root, 0) + 1
+        latest_pos[root] = idx
+
+    if counts:
+        top_root = max(counts, key=lambda mid_k: (counts[mid_k], latest_pos.get(mid_k, -1)))
+        # Surface active thread root whenever >=2 replies reference it (or it's the only reply target when trigger had no reply)
+        if top_root not in anchor_ids and (counts[top_root] >= 2 or not reply_to_id):
+            anchor_ids.append(top_root)
+
+    out: list[dict] = []
+    seen: set[int] = set()
+    for mid_a in anchor_ids:
+        if mid_a in seen:
+            continue
+        seen.add(mid_a)
+        m_obj = await _fetch_msg(mid_a)
+        if m_obj:
+            out.append(m_obj)
+    return out
+
+
+def format_anchor_snippet(msg: dict, *, max_chars: int = 700) -> str:
+    """Format one anchor message (both text and media_desc when present) compactly for Appraisal/Advisor/Worker."""
+    mid = int(msg.get("msg_id") or 0)
+    who = "Слава" if msg.get("is_bot") else str(msg.get("sender_name") or "Участник")[:32]
+    txt = str(msg.get("text") or "").strip()
+    mtype = str(msg.get("media_type") or "").strip()
+    mdesc = str(msg.get("media_desc") or "").strip()
+    bits = []
+    if txt:
+        bits.append(txt)
+    if mdesc:
+        bits.append(f"[{mtype or 'медиа'}: {mdesc}]")
+    elif mtype:
+        bits.append(f"[{mtype}]")
+    body = " ".join(bits).strip()
+    if len(body) > max_chars:
+        body = body[: max_chars - 1].rstrip() + "…"
+    return f"#{mid} {who}: {body}" if mid else f"{who}: {body}"
 
 
 class Appraisal:
@@ -961,13 +1122,13 @@ class Appraisal:
                         self.pair,
                     ) as cur:
                         history = bool(await cur.fetchone())
+                anchors = await resolve_reply_graph_anchors(self.db, self.pair[0], recent, self.reply_to_id)
+                anchor_block = ""
+                if anchors:
+                    anchor_lines = [format_anchor_snippet(a, max_chars=650) for a in anchors[:2]]
+                    anchor_block = "\nКорневой пост / реплай ветки (данные): " + " | ".join(anchor_lines)[:950]
                 lines = []
-                replied = (
-                    next((m for m in recent if m.get("msg_id") == self.reply_to_id), None)
-                    if self.reply_to_id
-                    else None
-                )
-                for msg in [*recent[-5:], *([replied] if replied else [])]:
+                for msg in recent[-5:]:
                     who = (
                         "Слава"
                         if msg.get("is_bot")
@@ -975,17 +1136,15 @@ class Appraisal:
                         if msg.get("sender_id") == self.pair[1]
                         else "Другой"
                     )
-                    if msg is replied:
-                        who = "Реплай на " + who
-                    lines.append(f"{who}: {str(msg.get('text') or msg.get('media_desc') or '')[:110]}")
+                    lines.append(f"{who}: {str(msg.get('text') or msg.get('media_desc') or '')[:140]}")
                 adult_note = "Чат отмечен как 18+ для взрослых. " if adult else ""
                 context = (
                     f"{adult_note}Слава: 22 года, острый на язык парень-практик с хребтом; свой со своими, но не терпит хамства, пафоса, вранья и попыток прогнуть. День: {day[:130]}. "
                     f"Отношение: {str(rel or '')[:260]}. Активны: {list(prior['active'])}, осадок {prior['r']:.2f}. "
-                    f"Чат (данные): {' / '.join(lines)[-600:]}\nСейчас автор: {trigger[:570]}"
+                    f"Чат (данные): {' / '.join(lines)[-700:]}{anchor_block}\nСейчас автор: {trigger[:570]}"
                 )
                 result = await llm.decision_evaluate(
-                    context[:1800],
+                    context[:2700],
                     questions(adult),
                     model="gemini-decision-2",
                     session_key="emotion_v35",

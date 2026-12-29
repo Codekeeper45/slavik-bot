@@ -371,7 +371,7 @@ def _json(text: str) -> dict[str, Any]:
 async def _ask(llm: Any, model: str, system: str, body: str, *, max_tokens: int, tries: int = 3,
                timeout: float = 600.0) -> dict[str, Any]:
     err: Exception = RuntimeError("нет ответа")
-    for k in range(tries):
+    for k in range(max(1, int(tries))):
         try:
             if model.startswith(LONG):
                 return _json(await llm.long_read(system, body, effort="high" if k or model.endswith("high") else "low", max_tokens=32000,
@@ -383,7 +383,12 @@ async def _ask(llm: Any, model: str, system: str, body: str, *, max_tokens: int,
             return _json(r.get("content") or "")
         except Exception as e:  # noqa: BLE001 - a truncated or refused answer is asked again, then reported
             err = e
-            await asyncio.sleep(4 * (k + 1))
+            if getattr(e, "retryable", True) is False:
+                raise
+            if k + 1 < tries:
+                ra = float(getattr(e, "retry_after", 0.0) or 0.0)
+                delay = min(max(4.0 * (k + 1), ra), 30.0)
+                await asyncio.sleep(delay)
     raise err
 
 

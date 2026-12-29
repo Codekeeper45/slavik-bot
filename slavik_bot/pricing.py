@@ -24,7 +24,8 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "opencode-go/glm-5.3-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
     "opencode-go/qwen4-max": {"in": 0.40, "cached_in": 0.10, "out": 1.60},
     "opencode-go/mimo-v2.6-flash": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
-    # SystemOne Decision & Embeddings
+    # SystemOne Decision, Long-Read & Embeddings
+    "opencode-go/subq-savant-1.5": {"in": 0.10, "cached_in": 0.01, "out": 0.50},
     "opencode-go/subq-savant-1.4-free": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "opencode-go/gemini-decision-1": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
     "opencode-go/gemini-decision-2": {"in": 0.075, "cached_in": 0.02, "out": 0.30},
@@ -222,6 +223,8 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "advisor_world"
     if sk.startswith("advisor_intent"):
         return "advisor_intent"
+    if sk.startswith("advisor_theory"):
+        return "advisor_theory"
     if sk.startswith("creative_consult"):
         return "creative_consult"
     if sk.startswith("chat_"):

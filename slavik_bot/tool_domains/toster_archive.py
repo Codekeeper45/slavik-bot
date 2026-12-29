@@ -42,8 +42,8 @@ TOOL_SCHEMA: dict[str, Any] = {
             "games: справка по всем партиям мафии: кто дон, мафия, шериф, кто победил, ничьи, число выставленных за день и ключевые события партии (notes с таймкодами, если партий ≤50) (speaker — игрок, role, winner, tie, nominated_min, video, даты), "
             "со ссылками и процентом побед; для долей ролей используй role_table (все участия, пропуски, диапазон), чёрные = дон + мафия + маньяк, если автор так задал; с неё начинай вопросы о ролях, победах, «лучший игрок», «список игр», «как победил»; "
             "scan: каждая стенограмма целиком читается ради одного вопроса (query — вопрос полным предложением, queries — "
-            "другие формулировки; сузить video/датами). Минуты, бесплатно. Бери, когда search проверил не всех кандидатов (checked) или ответа нет; "
-            "если в ответе status — вызови ещё раз с теми же query и queries; "
+            "другие формулировки; сузить video/датами). Минуты, расход квоты Go — для структурированных ролей/игр/исходов быстрее и дешевле compare/games/sql/search; "
+            "если state='running', повторный scan с теми же query и queries без offset вернёт продолжение; "
             "pending: новые видео до индексации. С query точная фраза, с video вся стенограмма по страницам, авторство не установлено. "
             "related: поиск похожих фрагментов по готовому примеру video и t без сетевой модели, даже на лимите; "
             "похожие фрагменты — наводки. Пересказ прошлой игры не образует новую партию. "
@@ -1799,7 +1799,10 @@ async def _execute(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             out = await _scan(arch, ctx.llm, task, queries=qs[1:], video=str(args.get("video") or ""),
                               date_from=str(args.get("date_from") or ""), date_to=str(args.get("date_to") or ""),
                               offset=_safe_int(args.get("offset"), 0), root=str(Path(settings.cache_dir) / "archive_scans"))
-            return {"ok": not bool(out.get("error")), **out}
+            is_ok = (out.get("ok") is not False) and (out.get("state") != "failed") and not (
+                bool(out.get("error")) and not int((out.get("coverage") or {}).get("videos_read_whole") or 0)
+            )
+            return {"ok": bool(is_ok), **out}
         if action == "events":
             out = await asyncio.to_thread(arch.events, args.get("queries") or [args.get("query") or ""],
                 video=str(args.get("video") or ""), speaker=str(args.get("speaker") or ""),
