@@ -134,13 +134,15 @@ def parse_answers(answers, adult):
     if adult and not stop and a == "lust" and not mutual and lust_noul >= 0.42 and f in ("hold", "cool_cocky"):
         # Playful 18+ banter that triggers affect=lust with moderate pull should fuel horny_spark instead of dropping to empty hold.
         f, p_f = "horny_spark", max(p_f, p_a, 0.55)
-    if adult and not stop and f == "hold" and (mutual or rom >= 0.48 or lust_noul >= 0.45):
+    if adult and not stop and f == "hold":
         f_probs = answers["facet"]["probabilities"]
         p_hs = number(f_probs.get("horny_spark", 0.0))
         p_fl = number(f_probs.get("flirty", 0.0))
-        if p_hs >= 0.28 and p_hs >= p_fl:
+        if (mutual or rom >= 0.48 or lust_noul >= 0.42) and p_hs >= 0.25 and p_hs >= p_fl:
             f, p_f = "horny_spark", p_hs
-        elif p_fl >= 0.34:
+        elif p_hs >= 0.32 and p_hs >= p_fl:
+            f, p_f = "horny_spark", p_hs
+        elif (mutual or rom >= 0.48) and p_fl >= 0.34:
             f, p_f = "flirty", p_fl
     if f == "crush" and rom < 0.55:
         f = "hold"
@@ -284,9 +286,22 @@ class TurnAffect:
     levels: tuple = ()
     stop: bool = False
     advisor_mode: str = "none"
+    spark_live: bool = False
 
 
-def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, adult=True, advisor_mode: str = "none"):
+def freeze(
+    state,
+    mode,
+    mid,
+    pins=(),
+    *,
+    stop=False,
+    base=False,
+    mutual=False,
+    adult=True,
+    advisor_mode: str = "none",
+    live_spark: bool = False,
+):
     eff_pins = [k for k in pins if adult or k not in NSFW_ONLY_CARDS]
     pin_set = set(eff_pins)
     chosen = {k: 2 for k in eff_pins}
@@ -300,6 +315,7 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, a
             (),
             stop=True,
             advisor_mode="none",
+            spark_live=False,
         )
     distant = state["r"] >= 0.35
     for k in state["active"]:
@@ -318,8 +334,16 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, a
         for k in ("lust", "crush", "flirty", "horny_spark", "trickster"):
             if k not in pin_set:
                 chosen.pop(k, None)
+    # AI-assessed live 18+ flirt/spark state (strictly from dynamic AI appraisal/RAM scene_heat, NEVER static pins alone!)
+    eff_spark_live = bool(
+        adult
+        and not stop
+        and not distant
+        and not base
+        and (live_spark or any(k in ("horny_spark", "lust", "flirty") for k in state["active"]))
+    )
     if not chosen and not distant:
-        return TurnAffect(advisor_mode=eff_adv)
+        return TurnAffect(advisor_mode=eff_adv, spark_live=eff_spark_live)
     tone, guides = [], []
     for k, intensity in chosen.items():
         if k in CARDS:
@@ -346,6 +370,7 @@ def freeze(state, mode, mid, pins=(), *, stop=False, base=False, mutual=False, a
         tuple(chosen.items()),
         stop=False,
         advisor_mode=eff_adv,
+        spark_live=eff_spark_live,
     )
 
 
@@ -528,6 +553,11 @@ class Appraisal:
                         self.metrics[field] = card
                 state = advance(prior, signal, history=history)
             if await save_state(self.db, self.pair, revision, self.mid, now, self.thread, self.mode, state):
+                _live_spark_now = bool(
+                    adult
+                    and not signal[3]
+                    and (signal[0] == "lust" or signal[1] in ("horny_spark", "flirty"))
+                )
                 snap = freeze(
                     state,
                     self.mode,
@@ -538,6 +568,7 @@ class Appraisal:
                     mutual=signal[4],
                     adult=adult,
                     advisor_mode=adv_mode,
+                    live_spark=_live_spark_now,
                 )
                 self.metrics["cards"] = [k for k, _ in snap.levels if k not in NSFW_ONLY_CARDS]
                 return snap

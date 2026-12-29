@@ -5895,14 +5895,25 @@ class SlavikUserbot:
                     _eff_primary_now = self.llm.effective_dialogue_route(_eff_primary_now)
                 except Exception:
                     pass
+            _spark_direct_voice = (
+                bool(chat.get("allow_nsfw", 0))
+                and _is_slavik_persona
+                and getattr(affect, "spark_live", False)
+                and not affect.stop
+                and trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous")
+                and not _eff_primary_now.strip().lower().startswith("custom/")
+                and not getattr(self, "_historical_shadow", False)
+            )
             _nsfw_spark_wake = (
                 bool(chat.get("allow_nsfw", 0))
                 and not affect.stop
+                and not _spark_direct_voice
                 and trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous")
                 and any(k in ("horny_spark", "lust", "flirty") for k, _ in (affect.levels or ()))
             )
             _skip_sc = (
                 (trigger_kind == "bot_callback_prompt")
+                or _spark_direct_voice
                 or (_sc_mode == "consult_only" and not _nsfw_spark_wake)
                 or (_eff_primary_now.strip().lower() == _sc_mdl.strip().lower())
                 or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
@@ -6911,6 +6922,74 @@ class SlavikUserbot:
                         continue
                     if tctx.updates and not last_step and await tctx.updates.poll(tctx):
                         continue
+                    # v38.1: Direct permissive 18+ voice delivery pass when AI Appraisal detects live `horny_spark`/`lust`/`flirty`
+                    # on a 0-tool conversational turn from a PG-13 primary model (keeps Terra's full tool mastery on task turns!).
+                    _spark_passive_tools = {"send_sticker", "react_to_message", "delivery_target"}
+                    if (
+                        _spark_direct_voice
+                        and draft_text
+                        and draft_text.strip() != "[SILENT]"
+                        and len(draft_text) <= 480
+                        and "```" not in draft_text
+                        and "[expand]" not in draft_text
+                        and "http://" not in draft_text
+                        and "https://" not in draft_text
+                        and not tctx.sent_media_in_turn
+                        and not tctx.sent_voice_in_turn
+                        and all(str(tn) in _spark_passive_tools for tn in tool_names)
+                        and not str(used_model or model or "").strip().lower().startswith("custom/")
+                        and (time.monotonic() - turn_t0) < (MAX_TURN_WALL_SEC - 10.0)
+                    ):
+                        from .style_coach import deliver_nsfw_spark_voice
+                        _sv_t0 = time.monotonic()
+                        _sv_res: dict[str, Any] = {"ok": False, "text": "", "model": "", "error": ""}
+                        _sv_accepted = False
+                        try:
+                            _sv_res = await deliver_nsfw_spark_voice(
+                                self.llm,
+                                chat_id=chat_id,
+                                chat_title=str(chat.get("title") or chat_id),
+                                sender_name=sender_name,
+                                trigger_text=trigger_text,
+                                recent_msgs=recent,
+                                terra_draft=draft_text,
+                                affect_anchor=affect.anchor,
+                                preferred_model=_sc_mdl,
+                                allow_nsfw=True,
+                                allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
+                                is_dm=is_dm,
+                                is_owner=eff_is_owner,
+                                owner_id=int(self.settings.owner_id or 0),
+                                reply_to_msg_id=int(reply_to_id or 0),
+                                extra_reply_targets=extra_reply_targets,
+                                timeout=10.0,
+                            )
+                            _sv_txt = str(_sv_res.get("text") or "").strip()
+                            if _sv_res.get("ok") and _sv_txt and not self._text_integrity_issue(_sv_txt, trigger_text):
+                                # Preserve inline [sticker:...]/[gif:...]/[react:...] tags Terra added if voice didn't include them
+                                _inline_tags = re.findall(r"\[(?:sticker|gif|react(?:\s+#\d+)?)\s*:[^\]]+\]", draft_text, re.I)
+                                for _tg in _inline_tags:
+                                    if _tg not in _sv_txt:
+                                        _sv_txt = f"{_sv_txt} {_tg}".strip()
+                                draft_text = _sv_txt
+                                _sv_accepted = True
+                        except Exception as _sv_e:
+                            log.debug("NSFW spark voice pass skipped: %s", _sv_e)
+                        emit_event(
+                            "nsfw_spark_voice",
+                            chat_id=chat_id,
+                            user_id=sender_id,
+                            msg_id=msg_id,
+                            turn_id=turn_id,
+                            ms=int((time.monotonic() - _sv_t0) * 1000),
+                            ok=_sv_accepted,
+                            echo_info=False,
+                            data={
+                                "model": str(_sv_res.get("model") or ""),
+                                "accepted": _sv_accepted,
+                                "error": str(_sv_res.get("error") or "")[:120],
+                            },
+                        )
                     # GLM sees everything the tools found and directs the wording; Terra writes it once more.
                     if (
                         _sc_enabled and _is_slavik_persona and _sc_mode != "consult_only" and draft_text

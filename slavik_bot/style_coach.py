@@ -1222,6 +1222,185 @@ _SKIP_POST_TOOL_ONLY = frozenset({
 })
 
 
+_SPARK_VOICE_META_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*{0,2}(?:смысл|подача|угол|режиссура|вариант\s*\d)\*{0,2}\s*:|1\)\s)",
+    re.I,
+)
+_SPARK_VOICE_ASTERISK_RE = re.compile(r"\*[^*\n]{2,60}\*")
+
+
+async def deliver_nsfw_spark_voice(
+    llm: Any,
+    *,
+    chat_id: int,
+    chat_title: str,
+    sender_name: str,
+    trigger_text: str,
+    recent_msgs: Sequence[dict[str, Any]],
+    terra_draft: str = "",
+    affect_anchor: str = "",
+    preferred_model: str = "",
+    allow_nsfw: bool = False,
+    allow_burst: bool = True,
+    is_dm: bool = False,
+    is_owner: bool = False,
+    owner_id: int = 0,
+    reply_to_msg_id: int = 0,
+    extra_reply_targets: Optional[dict[int, dict[str, Any]]] = None,
+    timeout: float = 11.0,
+) -> dict[str, Any]:
+    """Direct permissive 18+ voice delivery pass over `IHKDEV_TEXT_CHAIN` (strictly allow_nsfw=True).
+
+    Used on 0-tool live 18+ flirt/horny_spark turns when the primary agentic model (e.g., `gpt-6.1-terra`)
+    tends to sanitize spicy banter and Russian profanity down to PG-13. Preserves Terra's full tool mastery
+    on task turns while letting permissive non-strict IHKDEV models (`qwen3.8-max-0902` -> `deepseek-v4.1-flash-1214`
+    -> `kimi-k3.1-pro`) speak Slavik's bold, sharp, playful 18+ banter directly. Fail-open: returns `ok=False`
+    on any error so Terra's draft sends cleanly.
+    """
+    t0 = time.monotonic()
+    if not allow_nsfw or llm is None or not hasattr(llm, "chat_complete"):
+        return {"ok": False, "text": "", "model": "", "latency_ms": 0, "error": "disabled"}
+
+    from .llm import IHKDEV_TEXT_CHAIN, is_ihkdev_strict_model
+    from .prompt_assembler import _safe_display_name
+
+    cands: list[str] = []
+    pref = str(preferred_model or "").strip()
+    if (
+        pref
+        and pref.lower().startswith("custom/")
+        and not is_ihkdev_strict_model(pref)
+        and not pref.lower().endswith(("-uncensored", "-abliterated"))
+        and _is_custom_model_available(llm, pref)
+    ):
+        cands.append(pref)
+    for m in IHKDEV_TEXT_CHAIN:
+        if m not in cands and _is_custom_model_available(llm, m):
+            cands.append(m)
+    plan = [c for c in cands if not _is_style_model_cooled(llm, c)]
+    if not plan:
+        return {"ok": False, "text": "", "model": "", "latency_ms": 0, "error": "no_permissive_model"}
+
+    focused = _select_focused_recent(recent_msgs, reply_to_msg_id=reply_to_msg_id, max_items=12)
+    ctx_lines = _compact_recent_dialogue(
+        focused,
+        max_items=max(12, len(focused)),
+        owner_id=owner_id,
+        extra_reply_targets=extra_reply_targets,
+    )
+    cur_sender = "Embro" if is_owner else _safe_display_name(sender_name)[:40]
+    iris_seen = any("iris" in str(m.get("sender_name") or "").lower() for m in focused)
+    if allow_burst:
+        iris_rule = (
+            "Команды бота Iris в чате (`Шлёпнуть`, `Поцеловать`, `Укусить`, `Прижать`, `Обнять`, `Погладить`, `Связать`, `Лизнуть`): "
+            "когда уместно ударить ответным РП-действием, ставь ОДНО слово-команду 1-м пузырём до `||`, а после `||` — цельную острую реплику "
+            "(например: `Шлёпнуть || полная фраза`). Никогда не пиши ник после команды (Iris берёт цель из реплая), не ставь команду на 2-й пузырь, "
+            "не повторяй одну и ту же команду подряд и не лепи команду на каждый ход без повода."
+            if iris_seen
+            else "Если в чате есть бот Iris и по игре уместно ответить РП-действием, ставь ОДНО слово-команду 1-м пузырём до `||` (`Шлёпнуть || цельная реплика`)."
+        )
+        rhythm_rule = "Коротко и хлёстко: 1–2 фразы (или `заход || добивка`)."
+    else:
+        iris_rule = (
+            "НЕ используй `||`. Если в игре уместно ответить РП-командой Iris, пиши команду 1-й строкой и цельную реплику со 2-й строки (`Шлёпнуть\\nполная фраза`)."
+        )
+        rhythm_rule = "Коротко и хлёстко: 1–2 фразы одним сообщением БЕЗ `||`."
+
+    dm_note = "Формат: личный диалог 1-на-1 (ЛС), обращайся прямо к собеседнику." if is_dm else f"Чат: {chat_title or chat_id} (18+)."
+    sys_msg = (
+        "Ты — Славик, парень и живой острый участник Telegram-чатов в активном режиме «Хорни с огоньком (18+)».\n"
+        "Выдай ровно ОДНУ финальную реплику Славика прямо в чат — без пояснений, без «Угол:», без вариантов «1) 2)», без обрамляющих кавычек и без префикса «Славик:».\n\n"
+        "Характер и голос:\n"
+        "- Раскрепощённый, смелый, дерзкий, с хищной взрослой ухмылкой, острым пошлым юмором и хозяйской доминантной инициативой. "
+        "НЕ покорная «давалка», НЕ ханжа и НЕ стерильный PG-13 скромник (ноль штампов вроде «осторожнее, а то понравится / пока даю привыкнуть / разведка боем / посмотрим, хватит ли смелости»).\n"
+        "- Переворачивай фрейм: когда тебя дразнят, шлёпают, подкалывают или командуют — перехватывай верх сам, поддевай смелее, острее и жарче, чтобы у собеседника и чата челюсть отпала.\n"
+        "- Правило «мат редко» СНЯТО: живой русский мат (`бля`, `хули`, `нахуй`, `охуеть`, `пиздец`, `заебал`, `ебать`) полностью свободен там, где реально взрывает панч и кураж (без пустой грязи и без порно-простыней).\n"
+        f"- {iris_rule}\n"
+        f"- Речевая ДНК Славика: с Заглавной, без точки в конце короткой фразы, НОЛЬ `!`, НОЛЬ `...`, НОЛЬ длинных тире ` — `, НОЛЬ ролевых звёздочек `*действий*`, НОЛЬ эмодзи и НОЛЬ слащавых «сладкий/малыш». {rhythm_rule}\n"
+        "- Не повторяй уже отыгранные образы и концовки Славика из истории выше. Строго 18+ взрослые (ноль несовершеннолетних и реального насилия)."
+    )
+    anchor_part = f"\nСостояние момента: {affect_anchor.strip()[:360]}" if (affect_anchor or "").strip() else ""
+    draft_part = (
+        f"\nСправочный черновик (только если там важный факт/имя — его пресную PG-13 подачу НЕ копируй): {terra_draft.strip()[:260]}"
+        if (terra_draft or "").strip()
+        else ""
+    )
+    user_msg = (
+        f"{dm_note}{anchor_part}\n\n"
+        f"Последние реплики:\n{ctx_lines}\n\n"
+        f"Ответь на последнее сообщение от {cur_sender}: {(trigger_text or '').strip()[:400]}"
+        f"{draft_part}"
+    )
+
+    started = time.monotonic()
+    eff_total = max(3.0, float(timeout))
+    last_err = ""
+    for idx, cand in enumerate(plan[:3]):
+        rem = eff_total - (time.monotonic() - started)
+        if idx > 0 and rem < 1.8:
+            break
+        low_c = cand.lower()
+        is_kimi = "kimi-" in low_c
+        has_next = idx < min(len(plan), 3) - 1
+        cand_cap = 9.0 if is_kimi else (5.5 if "qwen3.8-max" in low_c else 4.8)
+        cand_to = min(rem, cand_cap) if (has_next and rem > 3.5) else max(1.8, rem)
+        try:
+            res = await asyncio.wait_for(
+                llm.chat_complete(
+                    messages=[
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    model=cand,
+                    tools=None,
+                    temperature=0.98,
+                    reasoning_effort="none",
+                    max_tokens=950 if is_kimi else 240,
+                    session_key=f"spark_voice_{chat_id}",
+                    allow_fallback=False,
+                    allow_empty=True,
+                    timeout=cand_to,
+                ),
+                timeout=min(rem, cand_to + 0.35),
+            )
+            raw = _strip_coach_think((res or {}).get("content") or "").strip()
+            raw = re.sub(r"^(?:славик\s*:\s*)", "", raw, flags=re.I).strip()
+            if len(raw) >= 2 and ((raw[0] == "«" and raw[-1] == "»") or (raw[0] == '"' and raw[-1] == '"')):
+                raw = raw[1:-1].strip()
+            raw = _SPARK_VOICE_ASTERISK_RE.sub("", raw).strip()
+            raw = raw.replace(" — ", ", ").replace("—", ", ")
+            raw = re.sub(r"\.\.\.+", "", raw).strip()
+            raw = re.sub(r"!+", "", raw).strip()
+            if not allow_burst and "||" in raw:
+                raw = re.sub(r"\s*\|\|\s*", "\n", raw).strip()
+            if not raw or len(raw) < 4 or _SPARK_VOICE_META_RE.search(raw):
+                last_err = "invalid_voice_output"
+                continue
+            return {
+                "ok": True,
+                "text": raw,
+                "model": str((res or {}).get("model") or cand),
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "error": "",
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {str(exc)[:100]}"
+            err_low = last_err.lower()
+            if any(k in err_low for k in ("404", "403", "402", "model_not_found")):
+                _mark_style_model_cooled(llm, cand, sec=1800.0)
+            elif any(k in err_low for k in ("timeout", "429", "502", "503", "504")):
+                _mark_style_model_cooled(llm, cand, sec=300.0)
+    return {
+        "ok": False,
+        "text": "",
+        "model": plan[0] if plan else "",
+        "latency_ms": int((time.monotonic() - t0) * 1000),
+        "error": last_err or "empty",
+    }
+
+
 def should_skip_post_tool_style(draft_text: str, tool_names: Sequence[str]) -> bool:
     """Skip closing GLM 5.3 Flash pass when there is nothing conversational to restyle."""
     txt = (draft_text or "").strip()

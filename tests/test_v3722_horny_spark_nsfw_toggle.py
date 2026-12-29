@@ -166,6 +166,56 @@ async def test_scene_heat_preserved_when_other_topic_saves_neutral_turn(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
+    # Static owner pin horny_spark alone does NOT set spark_live on a neutral PC-hardware turn!
+    neutral_snap = em.freeze(em.decay({}, 0), "hybrid", 10, pins=["horny_spark"], adult=True, live_spark=False)
+    assert any(k == "horny_spark" for k, _ in neutral_snap.levels)
+    assert neutral_snap.spark_live is False
+
+    # AI-assessed live horny_spark/lust/flirty DOES set spark_live=True in 18+ chat, and False in SFW / stop
+    hot_st = em.advance(em.decay({}, 0), ("joy", "horny_spark", 0.70, False, False, 0.72, 0.75))
+    hot_snap = em.freeze(hot_st, "hybrid", 11, adult=True, live_spark=True)
+    assert hot_snap.spark_live is True
+    assert em.freeze(hot_st, "hybrid", 11, adult=False, live_spark=True).spark_live is False
+    assert em.freeze(hot_st, "hybrid", 11, stop=True, adult=True, live_spark=True).spark_live is False
+
+    # deliver_nsfw_spark_voice runs strictly on permissive IHKDEV models (never strict claude/gemini/gpt) & cleans output
+    seen_models: list[str] = []
+
+    async def _fake_cc(**kw):
+        seen_models.append(kw["model"])
+        return {"content": '«Прижать || Бля, ну давай — покажи, на что способен!»', "model": kw["model"]}
+
+    llm = SimpleNamespace(
+        custom_base_url="https://ihkdev.test/v1",
+        custom_api_key="k",
+        custom_models=["qwen3.8-max-0902", "deepseek-v4.1-flash-1214", "gemini-4-helium"],
+        chat_complete=_fake_cc,
+    )
+    # Disabled when allow_nsfw=False
+    off = await style_coach.deliver_nsfw_spark_voice(
+        llm, chat_id=-100, chat_title="SFW", sender_name="Max", trigger_text="привет", recent_msgs=[], allow_nsfw=False
+    )
+    assert off["ok"] is False and not seen_models
+
+    # Enabled in 18+ chat: ignores strict gemini preference, picks qwen3.8-max-0902, strips quotes/! and em-dash
+    on = await style_coach.deliver_nsfw_spark_voice(
+        llm,
+        chat_id=-100,
+        chat_title="Sharys Team",
+        sender_name="S.T.R.E.L.O.K.",
+        trigger_text="Шлёпнуть",
+        recent_msgs=[{"msg_id": 1, "sender_name": "Iris | Deep Purple", "text": "👏 | ST шлёпнул Slavik", "ts": time.time()}],
+        preferred_model="custom/gemini-4-helium",
+        allow_nsfw=True,
+    )
+    assert on["ok"] is True
+    assert seen_models == ["custom/qwen3.8-max-0902"]
+    assert on["text"].startswith("Прижать || ")
+    assert "!" not in on["text"] and "—" not in on["text"] and not on["text"].startswith("«")
+
+
+@pytest.mark.asyncio
 async def test_db_nsfw_toggle_auto_strips_horny_and_ram_scene_heat(tmp_path: Path):
     db = Database(tmp_path / "v3722.db")
     await db.connect()
