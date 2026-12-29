@@ -54,7 +54,7 @@ def _corrupt_word(word: str) -> str:
 
 
 def maybe_inject_human_typo(text: str, chance: float = 0.07) -> str:
-    """Apply at most 1 subtle realistic keyboard typo on ~7% of casual short messages (never mangling names/ALLCAPS)."""
+    """Apply at most 1 subtle realistic keyboard typo on ~7% of casual short messages (never mangling names/ALLCAPS/bot commands)."""
     raw = text or ""
     if not raw or len(raw) > 200 or len(raw) < 16:
         return raw
@@ -62,9 +62,17 @@ def maybe_inject_human_typo(text: str, chance: float = 0.07) -> str:
         return raw
     if random.random() > chance:
         return raw
+    # Never corrupt a leading 1-2 word bot RP command line (e.g. "Поцеловать\n..." for Iris).
+    first_nl = raw.find("\n")
+    min_pos = 0
+    if 0 < first_nl <= 32:
+        first_ln = raw[:first_nl].strip()
+        if first_ln and len(first_ln.split()) <= 2 and not re.search(r"[.!?,:;]", first_ln):
+            min_pos = first_nl + 1
     matches = [
         m for m in WORD_RE.finditer(raw)
-        if not m.group(0).isupper()
+        if m.start() >= min_pos
+        and not m.group(0).isupper()
         and (m.start() == 0 or not m.group(0)[0].isupper())
     ]
     if not matches:

@@ -96,10 +96,73 @@ def test_emotion_engine_gates_horny_spark_and_lust_strictly_by_adult():
     assert "horny_spark" not in st_stop["active"]
     assert em.freeze(st_stop, "hybrid", 11, stop=True, adult=True).stop is True
 
-    # StyleCoach intensity dynamically elevates to spicy for horny_spark / slavik_horny
+    # StyleCoach intensity dynamically elevates to spicy for horny_spark / lust / flirty / slavik_horny
     assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, affect_levels=(("horny_spark", 2),)) == "spicy"
+    assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, affect_levels=(("lust", 2),)) == "spicy"
+    assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, affect_levels=(("flirty", 2),)) == "spicy"
     assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, persona_id="slavik_horny") == "spicy"
     assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=True, affect_levels=(("horny_spark", 2),), affect_stop=True) == "sharp"
+    assert style_coach.resolve_turn_style_intensity("sharp", allow_nsfw=False, affect_levels=(("flirty", 2),)) == "sharp"
+
+
+def test_horny_spark_parse_promotion_iris_rules_and_typo_protection():
+    from slavik_bot import typos
+
+    # Moderate lust_pull + horny_spark/lust promotes cleanly into horny_spark instead of collapsing to hold
+    ans = {
+        "affect": {"probabilities": {"lust": 0.52, "joy": 0.30, "hold": 0.18}},
+        "facet": {"probabilities": {"hold": 0.44, "horny_spark": 0.31, "cool_cocky": 0.25}},
+        "strength": {"score": 1.6},
+        "restraint": {"noul": 0.02},
+        "romantic_pull": {"noul": 0.40},
+        "lust_pull": {"noul": 0.55},
+        "advisor_mode": {"probabilities": {"none": 0.9, "theory": 0.1}},
+    }
+    a, f, _u, stop, mutual, _pa, _pf = em.parse_answers(ans, adult=True)
+    assert stop is False and mutual is False
+    assert f == "horny_spark"
+
+    # Prompt carries explicit Iris RP command placement (bubble 1 before ||) & lifted profanity rule in 18+ chats
+    by_id = {p["id"]: p for p in persona.DEFAULT_PERSONAS}
+    sys_horny = persona.build_static_system_prompt(by_id["slavik_horny"], {"allow_stickers": 1, "allow_nsfw": 1}, [])
+    assert "Шлёпнуть ||" in sys_horny
+    assert "СНЯТО" in sys_horny
+    tail_spicy = style_coach.format_style_coach_tail_block("Шлёпнуть || Ответный панч", intensity="spicy", allow_nsfw=True)
+    assert "PG-13" in tail_spicy
+
+    # Human typo injector must NEVER corrupt a leading Iris RP command line
+    for _ in range(40):
+        out = typos.maybe_inject_human_typo("Поцеловать\nну вот теперь продолжай, командир", chance=1.0)
+        assert out.startswith("Поцеловать\n")
+
+
+@pytest.mark.asyncio
+async def test_scene_heat_preserved_when_other_topic_saves_neutral_turn(tmp_path: Path):
+    db = Database(tmp_path / "heat_topic.db")
+    await db.connect()
+    try:
+        await db.set_setting("slavik_v35_mode", "hybrid")
+        cid = -10077719
+        await db.upsert_chat(cid, "Forum NSFW Chat", "", "supergroup")
+        await db.update_chat(cid, allow_nsfw=1)
+
+        # Turn in topic 0 activates horny_spark
+        st_hot = em.advance(em.decay({}, 0), ("joy", "horny_spark", 0.72, False, False, 0.75, 0.78))
+        assert await em.save_state(db, (cid, 42), 0, 100, time.time(), 0, "hybrid", st_hot)
+        assert "horny_spark" in db.scene_heat[(cid, 42)]["e"]
+
+        # Unrelated neutral turn by the same user in another topic (27034) must NOT wipe topic 0's scene_heat!
+        st_news = em.advance(em.decay({}, 0), ("joy", "hold", 0.40, False, False, 0.50, 0.50))
+        assert await em.save_state(db, (cid, 42), 1, 105, time.time(), 27034, "hybrid", st_news)
+        assert (cid, 42) in db.scene_heat
+        assert db.scene_heat[(cid, 42)]["thread"] == 0
+        assert "horny_spark" in db.scene_heat[(cid, 42)]["e"]
+
+        # Neutral turn in the SAME topic 0 cleanly clears topic 0's heat once decayed/gone
+        assert await em.save_state(db, (cid, 42), 2, 110, time.time(), 0, "hybrid", st_news)
+        assert (cid, 42) not in db.scene_heat
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio

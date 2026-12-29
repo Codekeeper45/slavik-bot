@@ -122,7 +122,8 @@ def parse_answers(answers, adult):
 
     stop = number(answers["restraint"]["noul"]) >= 0.65
     rom = number((answers.get("romantic_pull") or {}).get("noul", 0.0))
-    mutual = adult and number(answers["lust_pull"]["noul"]) >= 0.72
+    lust_noul = number(answers["lust_pull"]["noul"]) if adult else 0.0
+    mutual = adult and lust_noul >= 0.62
     a, p_a = choice("affect", "hold")
     f, p_f = choice("facet", "hold")
     if not adult:
@@ -130,11 +131,14 @@ def parse_answers(answers, adult):
             a = "hold"
         if f in NSFW_ONLY_CARDS:
             f = "hold"
-    if adult and not stop and f == "hold" and (mutual or rom >= 0.55):
+    if adult and not stop and a == "lust" and not mutual and lust_noul >= 0.42 and f in ("hold", "cool_cocky"):
+        # Playful 18+ banter that triggers affect=lust with moderate pull should fuel horny_spark instead of dropping to empty hold.
+        f, p_f = "horny_spark", max(p_f, p_a, 0.55)
+    if adult and not stop and f == "hold" and (mutual or rom >= 0.48 or lust_noul >= 0.45):
         f_probs = answers["facet"]["probabilities"]
         p_hs = number(f_probs.get("horny_spark", 0.0))
         p_fl = number(f_probs.get("flirty", 0.0))
-        if p_hs >= 0.34 and p_hs >= p_fl:
+        if p_hs >= 0.28 and p_hs >= p_fl:
             f, p_f = "horny_spark", p_hs
         elif p_fl >= 0.34:
             f, p_f = "flirty", p_fl
@@ -401,9 +405,17 @@ async def save_state(db, pair, revision, mid, now, thread, mode, state):
         await db.conn.commit()
         if not cur.rowcount:
             return False
-        db.scene_heat.pop(pair, None)
         if nsfw_e:
             db.scene_heat[pair] = {"thread": thread, "e": nsfw_e, "active": nsfw_active}
+        else:
+            prev_heat = db.scene_heat.get(pair)
+            prev_thr = (
+                prev_heat.get("thread")
+                if isinstance(prev_heat, dict)
+                else (prev_heat[0] if isinstance(prev_heat, (tuple, list)) and prev_heat else None)
+            )
+            if prev_heat is not None and prev_thr == thread:
+                db.scene_heat.pop(pair, None)
         return True
 
 
@@ -442,7 +454,7 @@ class Appraisal:
                     return None
                 revision = row["revision"] if row else 0
                 raw = json.loads(row["state_json"]) if row else {}
-                heat = self.db.scene_heat.pop(self.pair, None)
+                heat = self.db.scene_heat.get(self.pair)
                 if heat and adult:
                     if isinstance(heat, dict):
                         if heat.get("thread") == self.thread:

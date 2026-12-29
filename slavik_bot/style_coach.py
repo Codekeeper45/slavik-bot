@@ -605,7 +605,9 @@ def resolve_turn_style_intensity(
     if (
         pid_s == "slavik_raw" or "raw_edge" in pins_s or "raw_edge" in active_ids
         or (allow_nsfw and (
-            pid_s == "slavik_horny" or "horny_spark" in pins_s or "horny_spark" in active_ids
+            pid_s == "slavik_horny"
+            or "horny_spark" in pins_s
+            or bool(active_ids & {"horny_spark", "lust", "flirty"})
         ))
     ):
         return "spicy"
@@ -821,6 +823,8 @@ async def _call_style_llm(
             return 8.0
         if lm.endswith("/glm-5.4") or lm == "glm-5.4":
             return 5.5 if is_first else 6.0
+        if "qwen3.8-max" in lm:
+            return 7.5 if is_first else 6.5
         if "deepseek-" in lm:
             return 4.8
         if lm.endswith("/glm-5.3-flash") or lm == "glm-5.3-flash":
@@ -958,9 +962,20 @@ async def generate_style_coach_hint(
         dm_sys_note = f"\n\n{DM_STYLE_COACH_NOTE}"
         if not allow_burst:
             dm_sys_note += "\n- В этом ЛС включён режим одного сообщения: НЕ используй `||`."
+    nsfw_spicy_boost = (
+        "\nРЕЖИМ 18+ С ОГОНЬКОМ (раскрепощённый флирт, острая пошлая подача и команды Iris): "
+        "НЕ стесняйся, не тухни и НЕ скатывайся в пресные PG-13 штампы (никаких «остуди шоколад / неси ложку / пока даю привыкнуть / осторожнее, а то понравится / посмотрим, хватит ли смелости»). "
+        "В заигрывании, подколах и провокациях давай смелые, горячие, игриво-пошлые и хозяйские доминантные заходы, "
+        "свободно усиливая искру и панч живым русским матом (`бля`, `хули`, `нахуй`, `охуеть`, `пиздец`, `ебать`) там, где он реально добавляет огня и остроты "
+        "(без звёздочек `*...*`, без соплей, без порно-простыней и строго без несовершеннолетних). "
+        "Если в ветке выше играет бот Iris (`Шлёпнуть`, `Поцеловать`, `Обнять` и т.п.), можешь предложить ответный РП-ход Ириса 1-м пузырём: `Команда || <цельная острая реплика>` (никогда не обрывок фразы после `||`!). "
+        "Пиши ультра-лаконично (до 4 коротких строк, без `---` и без воды)."
+        if (allow_nsfw and lvl == "spicy")
+        else ""
+    )
     sys_msg = (
         f"{sys_base}\n\n"
-        f"Сейчас {now_str}. Активный градус режиссуры ({lvl}): {lvl_desc}{affect_prio}\n"
+        f"Сейчас {now_str}. Активный градус режиссуры ({lvl}): {lvl_desc}{affect_prio}{nsfw_spicy_boost}\n"
         "Опорные принципы:\n"
         f"{COACH_PRINCIPLES}"
         f"{dm_sys_note}"
@@ -975,7 +990,7 @@ async def generate_style_coach_hint(
         extra_reply_targets=extra_reply_targets,
     )
     nsfw_tag = (
-        "18+ / свободный чат (допустим жёстче юмор/мат по делу; в артах допустима игривая взрослая комедия и флирт в одежде через адаптацию промпта — НЕ пиши, что генератор строго SFW)"
+        "18+ / свободный взрослый чат (правило «мат редко» снято: смелый раскрепощённый флирт, острые пошлые подколы, доминантная игра и живой мат по делу полностью свободны; в артах допустима игривая взрослая комедия и флирт в одежде через адаптацию промпта — НЕ пиши, что генератор строго SFW)"
         if allow_nsfw
         else "обычный чат (остро и дерзко, но без перебора жести)"
     )
@@ -1020,7 +1035,13 @@ async def generate_style_coach_hint(
     strong = low_mdl.endswith("/glm-5.4") or low_mdl == "glm-5.4"
     is_gemini = "gemini-" in low_mdl
     eff_reas = _style_effort_for_model(mdl, is_consult=is_consult_call)
-    eff_max_tok = 2200 if (strong and is_consult_call) else (900 if (strong or (is_gemini and is_consult_call)) else (500 if is_gemini else 700))
+    is_qwen38 = "qwen3.8-max" in low_mdl
+    eff_max_tok = (
+        2200 if (strong and is_consult_call)
+        else (320 if (is_qwen38 and not is_consult_call)
+              else (900 if (strong or (is_gemini and is_consult_call))
+                    else (500 if is_gemini else 700)))
+    )
     try:
         res = await _call_style_llm(
             llm,
@@ -1141,13 +1162,13 @@ def format_style_coach_tail_block(hint: str, *, intensity: str = DEFAULT_STYLE_C
                                   is_dm: bool = False, allow_burst: bool = True) -> str:
     """Explicitly pinned owner settings only. Unpinned chats get the December note unchanged."""
     if not pinned_facets:
-        return _director_tail(hint, intensity, is_dm=is_dm, allow_burst=allow_burst)
+        return _director_tail(hint, intensity, is_dm=is_dm, allow_burst=allow_burst, allow_nsfw=allow_nsfw)
     from .personality_facets import format_pinned_facets_block
-    return "\n\n".join(filter(None, (_director_tail(hint, intensity, is_dm=is_dm, allow_burst=allow_burst),
+    return "\n\n".join(filter(None, (_director_tail(hint, intensity, is_dm=is_dm, allow_burst=allow_burst, allow_nsfw=allow_nsfw),
                          format_pinned_facets_block(pinned_facets, allow_nsfw=allow_nsfw))))
 
 
-def _director_tail(hint: str, intensity: str, *, is_dm: bool = False, allow_burst: bool = True) -> str:
+def _director_tail(hint: str, intensity: str, *, is_dm: bool = False, allow_burst: bool = True, allow_nsfw: bool = False) -> str:
     """Compact positive director's note injected at the end of `volatile_tail` (keeps media & burst alive)."""
     h = (hint or "").strip()
     if not h:
@@ -1159,12 +1180,17 @@ def _director_tail(hint: str, intensity: str, *, is_dm: bool = False, allow_burs
         else ""
     )
     burst_cue = " Двойной ход — через ||." if allow_burst else ""
+    nsfw_cue = (
+        " Не сглаживай и не цензурируй остроту, пошлую искру и живой мат из совета до вежливого PG-13."
+        if (allow_nsfw and str(intensity or "").strip().lower() == "spicy")
+        else ""
+    )
     return (
         f"### Совет по подаче (градус={intensity}; решение, факты и инструменты твои)\n"
         f"{h}\n"
         "[Скажи по-своему, прямо из роли — без вступлений, покаяний, объяснения шутки и ёлочек. "
         "Если тут к месту стикер/GIF/мем — ставь [sticker: id]/[gif: id] или send_sticker/media_vault (можно сольно)."
-        f"{burst_cue} Поручение доведи до результата.{dm_cue}]"
+        f"{burst_cue} Поручение доведи до результата.{nsfw_cue}{dm_cue}]"
     )
 
 

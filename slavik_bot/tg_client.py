@@ -5895,9 +5895,15 @@ class SlavikUserbot:
                     _eff_primary_now = self.llm.effective_dialogue_route(_eff_primary_now)
                 except Exception:
                     pass
+            _nsfw_spark_wake = (
+                bool(chat.get("allow_nsfw", 0))
+                and not affect.stop
+                and trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous")
+                and any(k in ("horny_spark", "lust", "flirty") for k, _ in (affect.levels or ()))
+            )
             _skip_sc = (
                 (trigger_kind == "bot_callback_prompt")
-                or (_sc_mode == "consult_only")
+                or (_sc_mode == "consult_only" and not _nsfw_spark_wake)
                 or (_eff_primary_now.strip().lower() == _sc_mdl.strip().lower())
                 or should_skip_style_coach_trivial(trigger_text, has_media=_trig_has_media)
             )
@@ -6305,8 +6311,10 @@ class SlavikUserbot:
                 _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)
                 _sc_wait_t0 = time.monotonic()
                 try:
-                    # Cap synchronous wait before step 1: 4.6s total overlap (max 2.8s sync block) lets fast ~3.2s intent-first coach land in step 1 without stalling banter_0tool!
-                    remaining = min(2.8, max(0.0, 4.6 - (time.monotonic() - _sc_started_t0)))
+                    # Cap synchronous wait before step 1: 4.6s total overlap (max 2.8s sync block; 6.0s on 18+ spark wake so permissive Qwen/Kimi lands cleanly!).
+                    _sc_max_sync = 6.0 if _nsfw_spark_wake else 2.8
+                    _sc_max_total = 7.5 if _nsfw_spark_wake else 4.6
+                    remaining = min(_sc_max_sync, max(0.0, _sc_max_total - (time.monotonic() - _sc_started_t0)))
                     style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=remaining)
                 except asyncio.TimeoutError:
                     pass
@@ -6326,8 +6334,8 @@ class SlavikUserbot:
                     _sc_hint_txt = str(style_coach_res["hint"])
                     _sc_eff_int = str(style_coach_res.get("intensity") or DEFAULT_STYLE_COACH_INTENSITY)
                     style_coach_block = format_style_coach_tail_block(
-                        _sc_hint_txt, intensity=_sc_eff_int, is_dm=is_dm,
-                        allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
+                        _sc_hint_txt, intensity=_sc_eff_int, allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                        is_dm=is_dm, allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
                     )
                     if getattr(self, "_historical_shadow", False) and getattr(self, "_shadow_compact", False):
                         style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
