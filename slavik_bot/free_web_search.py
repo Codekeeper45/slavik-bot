@@ -506,8 +506,15 @@ async def bing_image_search(query: str, max_results: int = 8, *, allow_nsfw: boo
                             include_domains=None, exclude_domains=None, timeout: float = 18.0) -> dict[str, Any]:
     scope = DomainScope.build(query, include_domains, exclude_domains)
     applied = {"adlt": "off" if allow_nsfw else "moderate"}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+    }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True) as client:
             response = await client.get("https://www.bing.com/images/async", params={
                 "q": query, "first": 1, "count": max_results, **applied,
             })

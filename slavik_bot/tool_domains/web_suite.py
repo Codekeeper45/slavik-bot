@@ -505,7 +505,8 @@ class WebSuiteMixin:
 
     async def _image_pages(self, query, source, prefer_canon, scope, allow_nsfw, time_range):
         options = dict(max_results=WEB_SEARCH_MAX_RESULTS, include_images=False, platform=source,
-                       time_range=time_range, include_domains=list(scope.include), exclude_domains=list(scope.exclude))
+                       time_range=time_range, include_domains=list(scope.include), exclude_domains=list(scope.exclude),
+                       **({"mode": "multi"} if prefer_canon else {}))
         data = await self._do_web_search(query, **options)
         rows = list(data.get("results") or [])
         errors = list(data.get("provider_errors") or [])
@@ -536,7 +537,7 @@ class WebSuiteMixin:
                 images.append(dict(url=url, source_url=post["url"], post_url=post["url"],
                                    author=post.get("author_handle") or post.get("author"),
                                    description=post.get("text", "")[:200], detected_via="social_post"))
-        page_data = await asyncio.gather(*(self._page_media(page, allow_nsfw, prefer_canon) for page in pages[:3]))
+        page_data = await asyncio.gather(*(self._page_media(page, allow_nsfw, prefer_canon) for page in pages[: (4 if prefer_canon else 3)]))
         for page, (media, wiki, failures) in zip(pages, page_data):
             images.extend(media)
             errors.extend(f"{page['url']}: {reason}" for reason in failures)

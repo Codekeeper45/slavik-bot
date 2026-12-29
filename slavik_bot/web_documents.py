@@ -270,15 +270,26 @@ def parse_json_document(data, base_url: str = "") -> dict[str, Any]:
     return parser.result(raw)
 
 
+_TRACKING_BEACON_RE = re.compile(
+    r"(?:^https?://(?:mc\.yandex\.ru/watch/|www\.google-analytics\.com/|analytics\.|pixel\.|stats\.|"
+    r"top-fwz1\.mail\.ru/counter|counter\.yadro\.ru/|sb\.scorecardresearch\.com/)|"
+    r"/(?:1x1|pixel|spacer|blank)\.(?:gif|png)(?:$|[?#]))",
+    re.I,
+)
+
+
 def extract_media_candidates(document: dict, *, allow_nsfw=False, limit=None) -> list[MediaCandidate]:
     from .llm import is_hard_banned_web_query_or_url, is_unsafe_web_query_or_url
     blocked = is_hard_banned_web_query_or_url if allow_nsfw else is_unsafe_web_query_or_url
     out = []
     for item in document.get("images") or []:
+        u = str(item.get("url") or "")
+        path_low = urlsplit(u).path.lower()
         if ((0 < item.get("width", 0) < 48 or 0 < item.get("height", 0) < 48)
-                or urlsplit(item["url"]).path.lower().endswith("/favicon.ico")):
+                or path_low.endswith(("/favicon.ico", ".svg"))
+                or _TRACKING_BEACON_RE.search(u)):
             continue
-        if blocked(f"{item['url']} {item.get('alt', '')}")[0]:
+        if blocked(f"{u} {item.get('alt', '')}")[0]:
             continue
         variants = [v for v in item.get("variants", []) if not blocked(v["url"])[0]]
         out.append(dict(item, index=len(out) + 1, variants=variants))
