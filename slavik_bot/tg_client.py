@@ -5846,6 +5846,32 @@ class SlavikUserbot:
                     log.debug("AssociationEngine skipped: %s", _as_e)
 
             affect = await appraisal.snapshot() if appraisal else TurnAffect()
+            from .emotion_engine import format_scene_persona_tail, get_active_scene_persona
+            from .persona import NSFW_ONLY_PERSONA_IDS as _NSFW_PIDS_SP
+            if affect.stop:
+                getattr(self.db, "scene_personas", {}).pop((int(chat_id), int(sender_id)), None)
+            else:
+                _active_sp = get_active_scene_persona(
+                    self.db,
+                    (int(chat_id), int(sender_id)),
+                    int(thread_id or 0),
+                    adult=bool(chat.get("allow_nsfw", 0)),
+                )
+                if _active_sp:
+                    _sp_tail = format_scene_persona_tail(_active_sp["persona_id"])
+                    if _sp_tail:
+                        _sp_spark = bool(
+                            affect.spark_live
+                            or (bool(chat.get("allow_nsfw", 0)) and _active_sp["persona_id"] in _NSFW_PIDS_SP)
+                        )
+                        affect = TurnAffect(
+                            coach=" ".join(filter(None, (affect.coach, _sp_tail)))[:820],
+                            anchor="\n".join(filter(None, (affect.anchor, _sp_tail)))[:900],
+                            levels=affect.levels,
+                            stop=affect.stop,
+                            advisor_mode=affect.advisor_mode,
+                            spark_live=_sp_spark,
+                        )
             _sc_int = resolve_turn_style_intensity(
                 _base_sc_int,
                 chat_override=_chat_int_ov,
@@ -6556,6 +6582,8 @@ class SlavikUserbot:
 
         tctx = ToolContext(
             affect_card=affect.coach,
+            affect_pins=tuple(appraisal.pins) if appraisal else (),
+            appraisal_stop=bool(affect.stop),
             client=self.client,
             db=self.db,
             llm=self.llm,
@@ -6683,6 +6711,10 @@ class SlavikUserbot:
         from . import bot_buttons as _bb
         if (not is_dm) or _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
+        # v38.1.12: Conscious self-state/facet/scene_persona switching for Slavik personas (100% KV-cache stable, 0 bytes added to static TOOL_SCHEMAS!)
+        if _is_slavik_persona:
+            from .emotion_engine import SHIFT_STATE_SCHEMA
+            turn_tools = list(turn_tools) + [SHIFT_STATE_SCHEMA]
         # v37.15 / v37.20: Stable per-mode DM/group dynamic tools (0 bytes added to static TOOL_SCHEMAS, KV-cache safe!)
         from .dm_bridge import SEND_DM_SCHEMA, SHARED_GROUP_MESSAGES_SCHEMA, augment_tools_for_dm
         if is_dm and (shared_groups or eff_is_owner):
@@ -6913,11 +6945,24 @@ class SlavikUserbot:
                         continue
                     if tctx.updates and not last_step and await tctx.updates.poll(tctx):
                         continue
-                    # v38.1: Direct permissive 18+ voice delivery pass when AI Appraisal detects live `horny_spark`/`lust`/`flirty`
-                    # on a 0-tool conversational turn from a PG-13 primary model (keeps Terra's full tool mastery on task turns!).
-                    _spark_passive_tools = {"send_sticker", "react_to_message", "delivery_target", "background_task"}
+                    # v38.1: Direct permissive 18+ voice delivery pass when AI Appraisal or Slavik's own `shift_state`
+                    # detects/activates live `horny_spark`/`lust`/`flirty` on a passive-tool conversational turn from a PG-13 primary model.
+                    _eff_affect = tctx.affect_override or affect
+                    _eff_spark_direct_voice = (
+                        bool(chat.get("allow_nsfw", 0))
+                        and _is_slavik_persona
+                        and getattr(_eff_affect, "spark_live", False)
+                        and not _eff_affect.stop
+                        and trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous")
+                        and not _eff_primary_now.strip().lower().startswith("custom/")
+                        and not getattr(self, "_historical_shadow", False)
+                    )
+                    _spark_passive_tools = {
+                        "send_sticker", "react_to_message", "delivery_target",
+                        "background_task", "shift_state", "style_consult",
+                    }
                     if (
-                        _spark_direct_voice
+                        _eff_spark_direct_voice
                         and draft_text
                         and draft_text.strip() != "[SILENT]"
                         and len(draft_text) <= 480
@@ -6944,7 +6989,7 @@ class SlavikUserbot:
                                 trigger_text=trigger_text,
                                 recent_msgs=recent,
                                 terra_draft=draft_text,
-                                affect_anchor=affect.anchor,
+                                affect_anchor=_eff_affect.anchor,
                                 preferred_model=_sc_chat_override,
                                 allow_nsfw=True,
                                 allow_burst=(int(chat.get("max_burst_override") or 0) != 1),
@@ -6997,7 +7042,7 @@ class SlavikUserbot:
                                 sender_name=sender_name, trigger_text=trigger_text, recent_msgs=recent,
                                 tool_evidence=[f"{s['tool']}: {s['out']}" for s in trace_steps
                                                if s.get("out") and s.get("tool") not in ("chat_update", "delivery_target")],
-                                gpt_draft=draft_text, affect_card=affect.coach, model=_sc_mdl, intensity=_sc_int, custom_prompt=_sc_prm,
+                                gpt_draft=draft_text, affect_card=_eff_affect.coach, model=_sc_mdl, intensity=_sc_int, custom_prompt=_sc_prm,
                                 allow_nsfw=bool(chat.get("allow_nsfw", 0)), is_owner=eff_is_owner,
                                 is_dm=is_dm,
                                 owner_id=int(self.settings.owner_id or 0), timeout=9.0,

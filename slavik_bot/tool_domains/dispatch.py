@@ -191,6 +191,53 @@ class ToolDispatchMixin:
                 ms = getattr(c, "music", None) or MusicStudio(c.settings, c.db, c.llm)
                 return await ms.execute_tool(self, args)
 
+            if name == "shift_state":
+                from ..emotion_engine import apply_self_state_shift
+
+                act_ss = str(args.get("action") or "shift").strip().lower()
+                res_ss = await apply_self_state_shift(
+                    c.db,
+                    (int(c.chat_id), int(c.sender_id)),
+                    int(c.msg_id or 0),
+                    int(getattr(c, "thread_id", 0) or 0),
+                    action=act_ss,
+                    emotion=str(args.get("emotion") or ""),
+                    facet=str(args.get("facet") or ""),
+                    scene_persona=str(args.get("scene_persona") or ""),
+                    level_req=int(args.get("level") or 2),
+                    adult=bool((c.chat or {}).get("allow_nsfw", 0)),
+                    pins=tuple(getattr(c, "affect_pins", ()) or ()),
+                    appraisal_stop=bool(getattr(c, "appraisal_stop", False)),
+                )
+                if not res_ss.get("ok"):
+                    set_call_ok(False)
+                    return json.dumps(res_ss, ensure_ascii=False)
+                if act_ss == "inspect":
+                    return json.dumps(res_ss, ensure_ascii=False)
+                new_aff = res_ss["affect"]
+                c.affect_override = new_aff
+                c.affect_card = new_aff.coach
+                sp_info = res_ss.get("scene_persona")
+                c.scene_persona_in_turn = str((sp_info or {}).get("persona_id") or "")
+                lines_ss = [
+                    f"Состояние обновлено (action={act_ss}, persisted={res_ss.get('persisted')}, spark_live={bool(new_aff.spark_live)})."
+                ]
+                cards_ss = res_ss.get("cards") or []
+                if cards_ss:
+                    for cd in cards_ss:
+                        lines_ss.append(
+                            f"- [{cd['kind']}] {cd['id']} (ур.{cd['level']}: {cd['label']}, полураспад {cd['half_life_min']}м): {cd['guide']}"
+                        )
+                else:
+                    lines_ss.append("- Активные карточки эмоций/граней: нет (нейтральный базовый тон).")
+                if sp_info:
+                    lines_ss.append(
+                        f"- Временный сценический образ ({sp_info['persona_id']} · {sp_info['name']}, TTL {sp_info['remaining_sec']}с):\n{sp_info['prompt']}"
+                    )
+                else:
+                    lines_ss.append("- Временный сценический образ: нет.")
+                return "\n".join(lines_ss)
+
             if name == "style_consult":
                 from ..style_coach import (
                     DEFAULT_CREATIVE_ADVISOR_MODEL,

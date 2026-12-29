@@ -990,6 +990,7 @@ class Database:
         self._write_lock = _RollbackSafeWriteLock(self)
         self.v35_mode = "off"
         self.scene_heat = {}
+        self.scene_personas = {}
         self._lore_cache_ver = 0
         self._lore_load_lock = asyncio.Lock()
         self._lore_cache: Optional[list[dict[str, Any]]] = None
@@ -1226,6 +1227,7 @@ class Database:
             if switch:
                 self.v35_mode = value
                 self.scene_heat.clear()
+                self.scene_personas.clear()
 
     async def reset_emotion(self, chat_id, user_id):
         async with self._write_lock:
@@ -1233,6 +1235,7 @@ class Database:
                 ON CONFLICT(chat_id,user_id) DO UPDATE SET revision=revision+1,state_json='{}'""", (chat_id,user_id))
             await self.conn.commit()
             self.scene_heat.pop((chat_id,user_id), None)
+            self.scene_personas.pop((chat_id, user_id), None)
 
     async def get_all_settings(self) -> dict[str, str]:
         cur = await self.ro_conn.execute("SELECT key, value FROM settings")
@@ -1356,9 +1359,13 @@ class Database:
             await self.conn.execute(f"UPDATE chats SET {sets} WHERE chat_id = ?", vals)
         await self.conn.commit()
         if turning_nsfw_off:
+            from .persona import NSFW_ONLY_PERSONA_IDS
             for pair in list(self.scene_heat):
                 if pair[0] == chat_id:
                     del self.scene_heat[pair]
+            for pair, sp in list(self.scene_personas.items()):
+                if pair[0] == chat_id and str((sp or {}).get("persona_id") or "") in NSFW_ONLY_PERSONA_IDS:
+                    del self.scene_personas[pair]
         return await self.get_chat(chat_id)
 
     # ---- Messages ----
@@ -2004,6 +2011,9 @@ class Database:
                 for k in list(self.scene_heat):
                     if k[0] == chat_id:
                         del self.scene_heat[k]
+                for k in list(self.scene_personas):
+                    if k[0] == chat_id:
+                        del self.scene_personas[k]
                 await self._delete_vec_by_query_locked("chat_id = ? AND kind = 'msg'", [int(chat_id)])
                 await self.conn.commit()
 

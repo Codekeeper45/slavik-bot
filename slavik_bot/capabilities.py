@@ -57,6 +57,7 @@ _SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("web_inspect_image", frozenset({"read", "external_llm"}), parallel_safe=True, quota_kind="vision"),
     CapabilitySpec("inspect_video", frozenset({"read", "external_llm"}), parallel_safe=False, quota_kind="vision"),
     CapabilitySpec("style_consult", frozenset({"read", "external_llm"}), parallel_safe=True, quota_kind="llm"),
+    CapabilitySpec("shift_state", frozenset({"mutate", "local"}), parallel_safe=False, transports=frozenset({"llm"})),
     CapabilitySpec("llm", frozenset({"read", "external_llm"}), parallel_safe=True, quota_kind="llm"),
     # File / art generation (resource-heavy / quota-mutating -> ordered unless specialized batch)
     CapabilitySpec("download_chat_media", frozenset({"read"}), parallel_safe=True),

@@ -21,6 +21,31 @@ LONG = {"crush", "rival"}
 DEADLINE = 4.20
 ENTER_THR = 0.42
 EXIT_THR = 0.24
+SELF_SHIFT_LEVEL_ENERGY = {1: 0.48, 2: 0.68, 3: 0.88}
+SCENE_PERSONA_TTL_SEC = 1800.0
+_RESTRAINT_BLOCKED_EMOTIONS = frozenset({"lust", "pissed", "joy", "excited"})
+_RESTRAINT_BLOCKED_FACETS = frozenset({"horny_spark", "flirty", "trickster", "cool_cocky", "raw_edge", "tsundere"})
+
+SHIFT_STATE_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "shift_state",
+        "description": (
+            "Сменить, сбросить (release) или посмотреть (inspect) своё текущее состояние, грань или временный сценический образ "
+            "в этом диалоге. Не меняет постоянные настройки чата."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["shift", "release", "inspect"]},
+                "emotion": {"type": "string", "description": "flustered|pissed|joy|excited|warm|tired_sad|melancholy|lust"},
+                "facet": {"type": "string", "description": "crush|flirty|horny_spark|tsundere|rival|cool_cocky|raw_edge|trickster|philosophical|polar_night"},
+                "scene_persona": {"type": "string", "description": "slavik_wise|slavik_zato|slavik_horny|slavik_raw|slavik_chill|slavik_critic|noir_detective|radio_host|tech_lead|none"},
+                "level": {"type": "integer", "description": "Интенсивность 1..3 (по умолч. 2)"},
+            },
+        },
+    },
+}
 
 
 def questions(adult):
@@ -442,6 +467,440 @@ async def save_state(db, pair, revision, mid, now, thread, mode, state):
             if prev_heat is not None and prev_thr == thread:
                 db.scene_heat.pop(pair, None)
         return True
+
+
+def _default_persona_map() -> dict[str, dict]:
+    from .persona import DEFAULT_PERSONAS
+    return {str(p["id"]): p for p in DEFAULT_PERSONAS}
+
+
+def _scene_personas_store(db) -> dict:
+    store = getattr(db, "scene_personas", None)
+    if store is None:
+        store = {}
+        try:
+            db.scene_personas = store
+        except Exception:
+            pass
+    return store
+
+
+def get_active_scene_persona(db, pair, thread: int = 0, *, adult: bool = False, now: float | None = None) -> dict | None:
+    """Return active temporary RAM scene persona for `(chat_id, user_id)` if unexpired, same thread, and AUP-allowed."""
+    from .persona import NSFW_ONLY_PERSONA_IDS
+
+    store = _scene_personas_store(db)
+    entry = store.get(pair)
+    if not isinstance(entry, dict):
+        return None
+    ts_now = time.time() if now is None else float(now)
+    pid = str(entry.get("persona_id") or "").strip().lower()
+    if not pid or float(entry.get("expires_at") or 0.0) <= ts_now:
+        store.pop(pair, None)
+        return None
+    if not adult and pid in NSFW_ONLY_PERSONA_IDS:
+        store.pop(pair, None)
+        return None
+    if int(entry.get("thread") or 0) != int(thread or 0):
+        return None
+    pmap = _default_persona_map()
+    p = pmap.get(pid)
+    if not p:
+        store.pop(pair, None)
+        return None
+    return {
+        "persona_id": pid,
+        "name": str(p.get("name") or pid),
+        "prompt": str(p.get("system_prompt") or "").strip(),
+        "remaining_sec": max(0, int(float(entry["expires_at"]) - ts_now)),
+    }
+
+
+def format_scene_persona_tail(persona_id: str, *, max_chars: int = 440) -> str:
+    """Compact dynamic-tail directive for an active temporary scene persona (zero `static_sys` / KV-cache churn)."""
+    pmap = _default_persona_map()
+    p = pmap.get(str(persona_id or "").strip().lower())
+    if not p:
+        return ""
+    name = str(p.get("name") or persona_id).strip()
+    body = " ".join(str(p.get("system_prompt") or "").split())
+    if len(body) > max_chars:
+        body = body[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+    return f"Временный сценический образ с этим собеседником ({name}): {body}"
+
+
+def _merge_scene_heat_into_raw(db, pair, thread: int, raw: dict, *, adult: bool) -> dict:
+    heat = getattr(db, "scene_heat", {}).get(pair)
+    if heat and adult:
+        if isinstance(heat, dict):
+            if int(heat.get("thread") or 0) == int(thread or 0):
+                for hk, hv in (heat.get("e") or {}).items():
+                    raw.setdefault("e", {})[hk] = hv
+                for hk, hv in (heat.get("active") or {}).items():
+                    if hv:
+                        raw.setdefault("active", {})[hk] = hv
+        elif isinstance(heat, (tuple, list)) and len(heat) >= 3 and int(heat[0] or 0) == int(thread or 0):
+            raw.setdefault("e", {})["lust"] = heat[1]
+            if heat[2]:
+                raw.setdefault("active", {})["lust"] = heat[2]
+    return raw
+
+
+async def inspect_self_state(db, pair, thread: int = 0, *, adult: bool = False, pins=(), now: float | None = None) -> dict:
+    """Return objective facts about Slavik's current emotion/facet/scene_persona state and available IDs."""
+    from .persona import NSFW_ONLY_PERSONA_IDS
+
+    ts_now = time.time() if now is None else float(now)
+    row = None
+    try:
+        async with db.ro_conn.execute(
+            "SELECT * FROM emotion_state WHERE chat_id=? AND user_id=?", pair
+        ) as cur:
+            row = await cur.fetchone()
+    except Exception:
+        row = None
+    raw = json.loads(row["state_json"]) if row and row["state_json"] else {}
+    raw = _merge_scene_heat_into_raw(db, pair, int(thread or 0), raw, adult=adult)
+    state = decay(raw, ts_now - row["last_ts"] if row and row["last_ts"] else 0)
+    active_cards = [
+        {
+            "id": k,
+            "kind": "emotion" if k in EMOTIONS else "facet",
+            "level": level(state["e"][k]),
+            "energy": round(state["e"][k], 3),
+            "label": CARDS[k].levels[level(state["e"][k]) - 1],
+        }
+        for k in state["active"]
+        if k in CARDS and (adult or k not in NSFW_ONLY_CARDS)
+    ]
+    sp = get_active_scene_persona(db, pair, int(thread or 0), adult=adult, now=ts_now)
+    pmap = _default_persona_map()
+    avail_emotions = [k for k, c in EMOTIONS.items() if adult or not c.nsfw_only]
+    avail_facets = [k for k, c in FACETS.items() if adult or not c.nsfw_only]
+    avail_personas = [pid for pid in pmap if pid != "slavik" and (adult or pid not in NSFW_ONLY_PERSONA_IDS)]
+    return {
+        "ok": True,
+        "action": "inspect",
+        "allow_nsfw": bool(adult),
+        "v35_mode": str(getattr(db, "v35_mode", "off")),
+        "active": active_cards,
+        "residue": round(float(state.get("r") or 0.0), 3),
+        "pins": [k for k in (pins or ()) if adult or k not in NSFW_ONLY_CARDS],
+        "scene_persona": (
+            {"id": sp["persona_id"], "name": sp["name"], "remaining_sec": sp["remaining_sec"]}
+            if sp
+            else None
+        ),
+        "available": {
+            "emotions": avail_emotions,
+            "facets": avail_facets,
+            "scene_personas": avail_personas,
+        },
+    }
+
+
+async def apply_self_state_shift(
+    db,
+    pair,
+    mid: int,
+    thread: int = 0,
+    *,
+    action: str = "shift",
+    emotion: str = "",
+    facet: str = "",
+    scene_persona: str = "",
+    level_req: int = 2,
+    adult: bool = False,
+    pins=(),
+    appraisal_stop: bool = False,
+    now: float | None = None,
+) -> dict:
+    """Atomically apply Slavik's conscious state choice (`shift|release|inspect`) with CAS safety and Zero-Leak AUP."""
+    from .persona import NSFW_ONLY_PERSONA_IDS
+
+    act = str(action or "shift").strip().lower()
+    if act not in ("shift", "release", "inspect"):
+        return {"ok": False, "error": "invalid_action", "allowed_actions": ["shift", "release", "inspect"]}
+
+    ts_now = time.time() if now is None else float(now)
+    pair = (int(pair[0]), int(pair[1]))
+    mid = int(mid or 0)
+    thread = int(thread or 0)
+
+    # Authoritative DB check for allow_nsfw when the chat row exists (never trust stale snapshot alone)
+    eff_adult = bool(adult)
+    try:
+        async with db.ro_conn.execute("SELECT allow_nsfw FROM chats WHERE chat_id=?", (pair[0],)) as cur:
+            crow = await cur.fetchone()
+        if crow is not None:
+            eff_adult = bool(crow[0] == 1)
+    except Exception:
+        pass
+
+    if act == "inspect":
+        return await inspect_self_state(db, pair, thread, adult=eff_adult, pins=pins, now=ts_now)
+
+    emo = str(emotion or "").strip().lower()
+    fac = str(facet or "").strip().lower()
+    sp_req = str(scene_persona or "").strip().lower()
+
+    # Normalize common legacy alias `tired_real` -> `tired_sad`
+    if emo == "tired_real":
+        emo = "tired_sad"
+    if fac == "tired_real":
+        if not emo:
+            emo = "tired_sad"
+        fac = ""
+
+    sp_clear = sp_req in ("none", "clear", "off", "slavik", "base")
+    if sp_clear:
+        sp_id = ""
+    else:
+        sp_id = sp_req
+
+    pmap = _default_persona_map()
+
+    if act == "shift":
+        if not (emo or fac or sp_id or sp_clear):
+            return {
+                "ok": False,
+                "error": "empty_shift_args",
+                "available_emotions": [k for k, c in EMOTIONS.items() if eff_adult or not c.nsfw_only],
+                "available_facets": [k for k, c in FACETS.items() if eff_adult or not c.nsfw_only],
+                "available_scene_personas": [pid for pid in pmap if pid != "slavik" and (eff_adult or pid not in NSFW_ONLY_PERSONA_IDS)],
+            }
+        if emo and emo not in EMOTIONS:
+            return {"ok": False, "error": "unknown_emotion", "emotion": emo, "available_emotions": [k for k, c in EMOTIONS.items() if eff_adult or not c.nsfw_only]}
+        if fac and fac not in FACETS:
+            return {"ok": False, "error": "unknown_facet", "facet": fac, "available_facets": [k for k, c in FACETS.items() if eff_adult or not c.nsfw_only]}
+        if sp_id and sp_id not in pmap:
+            return {"ok": False, "error": "unknown_scene_persona", "scene_persona": sp_id, "available_scene_personas": [pid for pid in pmap if pid != "slavik" and (eff_adult or pid not in NSFW_ONLY_PERSONA_IDS)]}
+
+        # Hard Zero-Leak AUP gate: 18+ cards and personas are physically blocked when allow_nsfw=0
+        if not eff_adult and (
+            emo in NSFW_ONLY_CARDS
+            or fac in NSFW_ONLY_CARDS
+            or sp_id in NSFW_ONLY_PERSONA_IDS
+        ):
+            return {"ok": False, "error": "nsfw_disabled_in_chat", "allow_nsfw": False}
+
+        # Respect active crisis/boundary stop-brake from Appraisal
+        if appraisal_stop and (
+            emo in _RESTRAINT_BLOCKED_EMOTIONS
+            or fac in _RESTRAINT_BLOCKED_FACETS
+            or sp_id in NSFW_ONLY_PERSONA_IDS
+        ):
+            return {"ok": False, "error": "restraint_active", "stop": True}
+
+        # Validate explicit pair compatibility when both emotion and facet are requested together
+        if emo and fac:
+            if fac not in PAIRS.get(emo, ()) and emo not in PAIRS.get(fac, ()):
+                compat = sorted(k for k in PAIRS.get(emo, ()) if eff_adult or k not in NSFW_ONLY_CARDS)
+                return {
+                    "ok": False,
+                    "error": "incompatible_pair",
+                    "emotion": emo,
+                    "facet": fac,
+                    "compatible_facets": compat,
+                }
+
+    try:
+        lvl = max(1, min(3, int(level_req or 2)))
+    except (TypeError, ValueError):
+        lvl = 2
+    energy = SELF_SHIFT_LEVEL_ENERGY[lvl]
+
+    sp_store = _scene_personas_store(db)
+    persisted = False
+    eff_mode = str(getattr(db, "v35_mode", "off") or "off")
+
+    async with db._write_lock:
+        # Re-verify allow_nsfw inside write lock before any 18+ state mutation
+        try:
+            async with db.conn.execute("SELECT allow_nsfw FROM chats WHERE chat_id=?", (pair[0],)) as cchk:
+                crow2 = await cchk.fetchone()
+            if crow2 is not None:
+                eff_adult = bool(crow2[0] == 1)
+        except Exception:
+            pass
+        if act == "shift" and not eff_adult and (
+            emo in NSFW_ONLY_CARDS or fac in NSFW_ONLY_CARDS or sp_id in NSFW_ONLY_PERSONA_IDS
+        ):
+            return {"ok": False, "error": "nsfw_disabled_in_chat", "allow_nsfw": False}
+
+        row = None
+        try:
+            async with db.conn.execute(
+                "SELECT * FROM emotion_state WHERE chat_id=? AND user_id=?", pair
+            ) as cur:
+                row = await cur.fetchone()
+        except Exception:
+            row = None
+
+        revision = int(row["revision"]) if row else 0
+        prev_mid = int(row["last_msg_id"]) if row else 0
+        raw = json.loads(row["state_json"]) if row and row["state_json"] else {}
+        raw = _merge_scene_heat_into_raw(db, pair, thread, raw, adult=eff_adult)
+        state = decay(raw, ts_now - row["last_ts"] if row and row["last_ts"] else 0)
+        e = dict(state["e"])
+        active = dict(state["active"])
+        r = float(state.get("r") or 0.0)
+        cooldown = list(state.get("cooldown") or [])
+
+        if act == "release":
+            specific = bool(emo or fac or sp_id or sp_clear)
+            if not specific:
+                e.clear()
+                active.clear()
+                r = 0.0
+                cooldown.clear()
+                sp_store.pop(pair, None)
+            else:
+                if emo:
+                    e.pop(emo, None)
+                    active.pop(emo, None)
+                    if emo == "pissed":
+                        r = 0.0
+                if fac:
+                    e.pop(fac, None)
+                    active.pop(fac, None)
+                if sp_id or sp_clear:
+                    sp_store.pop(pair, None)
+        else:
+            # Apply requested emotion (replacing any previous active emotion + incompatible facet)
+            if emo:
+                for old_k in list(active):
+                    if old_k in EMOTIONS and old_k != emo:
+                        active.pop(old_k, None)
+                        e.pop(old_k, None)
+                if not fac:
+                    for old_k in list(active):
+                        if old_k in FACETS and old_k not in PAIRS.get(emo, ()) and emo not in PAIRS.get(old_k, ()):
+                            active.pop(old_k, None)
+                            e.pop(old_k, None)
+                e[emo] = energy
+                active[emo] = 1
+                cooldown = [k for k in cooldown if k != emo]
+                if emo != "pissed":
+                    r = 0.0
+            # Apply requested facet (replacing any previous active facet + incompatible emotion)
+            if fac:
+                for old_k in list(active):
+                    if old_k in FACETS and old_k != fac:
+                        active.pop(old_k, None)
+                        e.pop(old_k, None)
+                if not emo:
+                    for old_k in list(active):
+                        if old_k in EMOTIONS and fac not in PAIRS.get(old_k, ()) and old_k not in PAIRS.get(fac, ()):
+                            active.pop(old_k, None)
+                            e.pop(old_k, None)
+                e[fac] = energy
+                active[fac] = 1
+                cooldown = [k for k in cooldown if k != fac]
+                if fac in ("crush", "flirty", "horny_spark", "philosophical", "polar_night"):
+                    r = 0.0
+            # Apply or clear temporary RAM scene persona
+            if sp_clear:
+                sp_store.pop(pair, None)
+            elif sp_id:
+                sp_store[pair] = {
+                    "persona_id": sp_id,
+                    "thread": thread,
+                    "expires_at": ts_now + SCENE_PERSONA_TTL_SEC,
+                }
+
+        new_state = dict(e=e, active=active, r=r if r >= 0.20 else 0.0, cooldown=cooldown)
+        public = {k: {i: v for i, v in new_state[k].items() if i not in NSFW_ONLY_CARDS} for k in ("e", "active")}
+        public.update(r=new_state["r"], cooldown=[k for k in new_state["cooldown"] if k not in NSFW_ONLY_CARDS])
+        nsfw_e = {k: v for k, v in new_state["e"].items() if k in NSFW_ONLY_CARDS} if eff_adult else {}
+        nsfw_active = {k: v for k, v in new_state["active"].items() if k in NSFW_ONLY_CARDS} if eff_adult else {}
+
+        if eff_mode != "off":
+            store_mid = max(mid, prev_mid)
+            try:
+                cur = await db.conn.execute(
+                    """
+                    INSERT INTO emotion_state VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(chat_id,user_id) DO UPDATE SET revision=excluded.revision,
+                      last_msg_id=excluded.last_msg_id,last_ts=excluded.last_ts,
+                      thread_id=excluded.thread_id,state_json=excluded.state_json
+                    WHERE revision=? AND last_msg_id <= ?
+                    """,
+                    (*pair, revision + 1, store_mid, ts_now, thread, json.dumps(public), revision, store_mid),
+                )
+                await db.conn.commit()
+                persisted = bool(cur.rowcount)
+            except Exception as exc:
+                log.warning("shift_state DB write failed: %s", exc)
+                persisted = False
+
+        if eff_adult and nsfw_e:
+            db.scene_heat[pair] = {"thread": thread, "e": nsfw_e, "active": nsfw_active}
+        else:
+            prev_heat = db.scene_heat.get(pair)
+            prev_thr = (
+                prev_heat.get("thread")
+                if isinstance(prev_heat, dict)
+                else (prev_heat[0] if isinstance(prev_heat, (tuple, list)) and prev_heat else None)
+            )
+            if prev_heat is not None and (prev_thr == thread or not eff_adult):
+                db.scene_heat.pop(pair, None)
+
+    active_sp = get_active_scene_persona(db, pair, thread, adult=eff_adult, now=ts_now)
+    eff_live_spark = bool(
+        eff_adult
+        and not appraisal_stop
+        and (
+            any(k in ("horny_spark", "lust", "flirty") for k in new_state["active"])
+            or (active_sp and active_sp["persona_id"] in NSFW_ONLY_PERSONA_IDS)
+        )
+    )
+    snap = freeze(
+        new_state,
+        "hybrid" if eff_mode == "off" else eff_mode,
+        mid,
+        pins=(),
+        stop=False,
+        base=False,
+        mutual=bool(eff_adult and "lust" in new_state["active"]),
+        adult=eff_adult,
+        live_spark=eff_live_spark,
+    )
+    if active_sp:
+        sp_tail = format_scene_persona_tail(active_sp["persona_id"])
+        merged_anchor = "\n".join(filter(None, (snap.anchor, sp_tail)))
+        merged_coach = " ".join(filter(None, (snap.coach, sp_tail)))[:820]
+        snap = TurnAffect(
+            coach=merged_coach,
+            anchor=merged_anchor[:900],
+            levels=snap.levels,
+            stop=snap.stop,
+            advisor_mode=snap.advisor_mode,
+            spark_live=snap.spark_live,
+        )
+
+    cards_detail = []
+    for k, intensity in snap.levels:
+        if k in CARDS:
+            cards_detail.append({
+                "id": k,
+                "kind": "emotion" if k in EMOTIONS else "facet",
+                "level": intensity,
+                "label": CARDS[k].levels[intensity - 1],
+                "guide": CARDS[k].guide,
+                "half_life_min": CARDS[k].minutes,
+            })
+
+    return {
+        "ok": True,
+        "action": act,
+        "persisted": persisted,
+        "allow_nsfw": eff_adult,
+        "affect": snap,
+        "cards": cards_detail,
+        "scene_persona": active_sp,
+        "spark_live": snap.spark_live,
+    }
 
 
 class Appraisal:

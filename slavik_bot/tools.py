@@ -121,6 +121,10 @@ class ToolContext:
     bg_recent_snapshot: str = ""
     bg_turn_findings: list[dict[str, Any]] = field(default_factory=list)
     affect_card: str = ""
+    affect_override: Any = None
+    affect_pins: tuple[str, ...] = ()
+    appraisal_stop: bool = False
+    scene_persona_in_turn: str = ""
     shared_groups: list[dict[str, Any]] = field(default_factory=list)
     dm_sent_targets_in_turn: set[int] = field(default_factory=set)
     origin_is_dm: Optional[bool] = None
@@ -1898,6 +1902,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return not str(a.get("button_text") or "").strip() and int(a.get("row", -1)) < 0 and int(a.get("col", -1)) < 0
         if name == "manage_self_settings":
             return act in ("get_settings", "ignore_list")
+        if name == "shift_state":
+            return act == "inspect"
         return False
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
@@ -2017,7 +2023,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(raw_k, None)
                     self.ctx.tool_cache.pop(f"__raw__:{raw_k}", None)
-                elif name in ("dossier", "memory_change", "remember_user", "remember_lore", "forget_me") and k_old.startswith(f"{name}:") and k_old != key:
+                elif name in ("dossier", "memory_change", "remember_user", "remember_lore", "forget_me", "shift_state") and k_old.startswith(f"{name}:") and k_old != key:
                     # State-dependent mutations (e.g. dossier update -> remove_field -> same update) must invalidate prior cached mutations!
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(f"__raw__:{k_old}", None)

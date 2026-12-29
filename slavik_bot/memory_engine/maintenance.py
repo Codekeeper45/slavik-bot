@@ -149,6 +149,9 @@ async def forget_user(
         for pair in list(engine.db.scene_heat):
             if pair[1] == uid and (all_chats or pair[0] == cid):
                 del engine.db.scene_heat[pair]
+        for pair in list(getattr(engine.db, "scene_personas", ())):
+            if pair[1] == uid and (all_chats or pair[0] == cid):
+                del engine.db.scene_personas[pair]
         if all_chats:
             await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
             await engine.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))
