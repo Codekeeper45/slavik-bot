@@ -314,6 +314,7 @@ class SlavikUserbot:
             self.llm.set_helper_callback(self._on_helper_state)
         self.vec_mem = HybridVectorMemory(db, llm, enable_micro_batch=True, batch_delay_sec=30.0)
         self.memory_engine = MemoryEngine(db, vec_mem=self.vec_mem)
+        setattr(db, "memory_engine", self.memory_engine)
         self.associations = AssociationEngine()
         from .personality_engine import MemeLifecycleTracker, OpenLoopCallbackTracker
         self.meme_tracker = MemeLifecycleTracker()
@@ -345,6 +346,7 @@ class SlavikUserbot:
         self.art = ArtPipeline(
             settings, db, llm, self.sender,
             media_gate=self.media_gate, sticker_pack=self.sticker_pack, vec_mem=self.vec_mem, quotas=self.quotas,
+            memory_engine=self.memory_engine,
         )
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
@@ -737,17 +739,22 @@ class SlavikUserbot:
         t0 = float((trig or {}).get("ts") or 0.0)
         thr = int((trig or {}).get("thread_id") or thread_id or 0)
         out: list[dict[str, Any]] = []
-        other_spoke = False
+        other_count = 0
+        last_author_ts = t0
+        bot_name_low = str(getattr(getattr(self, "settings", None), "bot_name", "") or "славик").strip().lower()
+        bot_un_low = str(getattr(getattr(self, "me", None), "username", "") or "").strip().lower()
         for row in await self.db.get_messages_since(chat_id, int(msg_id), limit=80):
             if int(row.get("thread_id") or 0) != thr:
                 continue
-            if row.get("is_bot") or int(row.get("sender_id") or 0) != int(sender_id):
-                if not row.get("is_bot"):
-                    other_spoke = True
+            if row.get("is_bot"):
+                break
+            if int(row.get("sender_id") or 0) != int(sender_id):
+                other_count += 1
                 continue
             if (int(chat_id), int(row.get("msg_id") or 0)) in self._series_map():
                 continue
-            if t0 and float(row.get("ts") or 0.0) - t0 > self.SERIES_WINDOW_SEC:
+            row_ts = float(row.get("ts") or 0.0)
+            if t0 and row_ts - t0 > self.SERIES_WINDOW_SEC:
                 break
             txt = str(row.get("text") or "").strip()
             if txt.startswith("/"):
@@ -755,23 +762,28 @@ class SlavikUserbot:
             if str(row.get("media_type") or "").strip() and not str(row.get("media_desc") or "").strip():
                 break
             rid = int(row.get("reply_to_msg_id") or 0)
-            if rid and rid != int(msg_id) and rid not in {int(x["msg_id"]) for x in out}:
+            series_ids = {int(x["msg_id"]) for x in out}
+            if rid and rid != int(msg_id) and rid not in series_ids:
                 tgt = await self.db.get_message_by_id(chat_id, rid)
                 if tgt and not tgt.get("is_bot") and int(tgt.get("sender_id") or 0) != int(sender_id):
                     break
-            # If someone else already spoke after msg_id and this author posted an unlinked bare sticker/GIF
-            # (no text, no reply to msg_id), it reacts to the intervening chat (e.g. Geometry901 #234561), NOT to #msg_id!
-            # Follow-up reference photos/files (`фото`/`документ`) still attach cleanly to the user's request.
-            if (
-                other_spoke
-                and not txt
-                and rid != int(msg_id)
-                and str(row.get("media_type") or "").strip().lower() in ("стикер", "гифка", "sticker", "gif")
-            ):
-                break
+            # P1-12: If other participants spoke in between and this message isn't an explicit reply into the series,
+            # break when the conversation moved on (>=3 bystander messages, >15s gap, or fresh direct invocation)
+            # while still keeping rapid multi-bubble continuations (<=15s after 1-2 bystander remarks).
+            if other_count > 0 and rid != int(msg_id) and rid not in series_ids:
+                gap_sec = (row_ts - last_author_ts) if (row_ts and last_author_ts) else 0.0
+                txt_low = txt.lower()
+                fresh_call = bool(
+                    (bot_un_low and f"@{bot_un_low}" in txt_low)
+                    or (bot_name_low and re.match(rf"^(?:эй[,\s]+)?{re.escape(bot_name_low)}\b", txt_low))
+                )
+                if other_count >= 3 or gap_sec > 15.0 or fresh_call:
+                    break
             if not txt and not str(row.get("media_desc") or "").strip():
                 continue
             out.append(row)
+            if row_ts:
+                last_author_ts = row_ts
             if len(out) >= self.SERIES_MAX_MSGS:
                 break
         return out
@@ -5914,35 +5926,47 @@ class SlavikUserbot:
 
                 async def _run_auto_helium_advisor() -> dict[str, Any]:
                     from .style_coach import DEFAULT_CREATIVE_ADVISOR_MODEL, generate_multimodal_advisor_advice
-                    from .memory_engine.dossiers import format_chat_dossiers_digest
+                    from .memory_engine.dossiers import format_chat_dossiers_digest_with_meta
+                    from .llm import escalate_ihkdev_nsfw
                     _d_digest = ""
+                    _eff_adv_nsfw = bool(chat.get("allow_nsfw", 0))
                     if self.memory_engine is not None:
                         try:
                             _peer_ids_adv = [int(g["chat_id"]) for g in (shared_groups or ()) if int(g.get("chat_id") or 0) < 0]
-                            _d_digest = await format_chat_dossiers_digest(
+                            _d_digest, _dos_srcs = await format_chat_dossiers_digest_with_meta(
                                 self.memory_engine, chat_id, extra_chat_ids=_peer_ids_adv, max_chars=1400
                             )
+                            if not _eff_adv_nsfw and _dos_srcs and self.db is not None:
+                                for _scid in _dos_srcs:
+                                    if int(_scid) != int(chat_id):
+                                        _sc_chat = await self.db.get_chat(int(_scid))
+                                        if _sc_chat and _sc_chat.get("allow_nsfw"):
+                                            _eff_adv_nsfw = True
+                                            escalate_ihkdev_nsfw()
+                                            break
                         except Exception:
                             _d_digest = ""
-                    # Also include a factual active-speaker roster from recent SQLite messages for `theory` mode
+                    # Also include a factual active-speaker roster grouped by sender_id (UID) from recent SQLite messages for `theory` mode
                     if _auto_adv_mode == "theory" and self.db is not None and hasattr(self.db, "ro_conn"):
                         try:
                             cur_act = await self.db.ro_conn.execute(
-                                """SELECT sender_name, sender_username, COUNT(*) AS cnt
+                                """SELECT sender_id, MAX(sender_name) AS sender_name, MAX(sender_username) AS sender_username, COUNT(*) AS cnt
                                    FROM (
-                                       SELECT sender_name, sender_username, is_bot
+                                       SELECT sender_id, sender_name, sender_username, is_bot
                                        FROM messages
-                                       WHERE chat_id = ? AND is_bot = 0 AND coalesce(sender_name, '') != ''
+                                       WHERE chat_id = ? AND is_bot = 0 AND sender_id > 0 AND coalesce(sender_name, '') != ''
                                        ORDER BY msg_id DESC LIMIT 600
                                    )
-                                   GROUP BY sender_name
+                                   GROUP BY sender_id
                                    ORDER BY cnt DESC LIMIT 28""",
                                 (int(chat_id),),
                             )
                             act_rows = await cur_act.fetchall()
                             if act_rows:
                                 roster_s = ", ".join(
-                                    f"{str(r['sender_name'])[:32]} ({int(r['cnt'])} сообщ.)"
+                                    f"{str(r['sender_name'])[:32]}"
+                                    + (f" (@{str(r['sender_username'])[:24]})" if r["sender_username"] else f" (id={int(r['sender_id'])})")
+                                    + f": {int(r['cnt'])} сообщ."
                                     for r in act_rows
                                 )
                                 _d_digest = (
@@ -5965,7 +5989,7 @@ class SlavikUserbot:
                         facts=str(shared_recall or "")[:3000],
                         recent_msgs=recent,
                         model=_adv_mdl,
-                        allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+                        allow_nsfw=_eff_adv_nsfw,
                         owner_id=int(self.settings.owner_id or 0),
                         timeout=12.0,
                         affect_card=affect.coach,
@@ -6314,8 +6338,9 @@ class SlavikUserbot:
                     _h_res = await asyncio.wait_for(asyncio.shield(_helium_advisor_task), timeout=_h_rem)
                     if isinstance(_h_res, dict) and _h_res.get("ok") and str(_h_res.get("idea") or "").strip():
                         _helium_advisor_joined = True
+                        _h_mdl_s1 = str(_h_res.get("model") or "советник").strip()
                         _h_blk = (
-                            f"### МНЕНИЕ СОВЕТНИКА GEMINI 4 HELIUM (режим: {_helium_advisor_mode}; "
+                            f"### МНЕНИЕ СОВЕТНИКА ({_h_mdl_s1}, режим: {_helium_advisor_mode}; "
                             "сырьё и смелый угол зрения — проверка фактов, инструменты и финальное решение за тобой)\n"
                             + str(_h_res["idea"]).strip()[:1400]
                         )
@@ -6622,8 +6647,8 @@ class SlavikUserbot:
         if not sandbox_allowed:
             _hidden_tools.add("python_repl")
             _hidden_tools.add("video_director")
-        if not _sc_enabled:
-            _hidden_tools.add("style_consult")
+        # Keep `style_consult` available for its 4 intellectual advisor modes (`theory|world|creative|intent`)
+        # even when voice StyleCoach (`style_coach_enabled=0`) is toggled off!
         turn_tools = (
             TOOL_SCHEMAS
             if not _hidden_tools
@@ -6644,7 +6669,7 @@ class SlavikUserbot:
         if _ms.offered(self.settings, chat):
             turn_tools = list(turn_tools) + [_ms.TOOL_SCHEMA]
         # Stable group-chat capability: include click_bot_button consistently in all group chats so
-        # turn_tools NEVER flips mid-conversation (preserves 100% KV-cache prefix while keeping TOOL_SCHEMAS == 54!)
+        # turn_tools NEVER flips mid-conversation (preserves 100% KV-cache prefix while keeping TOOL_SCHEMAS compact!)
         from . import bot_buttons as _bb
         if (not is_dm) or _bb.should_offer_bot_button_tool(recent, reply_block=reply_block, trigger_text=trigger_text):
             turn_tools = list(turn_tools) + [_bb.TOOL_SCHEMA]
@@ -6755,8 +6780,9 @@ class SlavikUserbot:
                     _h_late = _helium_advisor_task.result()
                     if isinstance(_h_late, dict) and _h_late.get("ok") and str(_h_late.get("idea") or "").strip():
                         _helium_advisor_joined = True
+                        _h_mdl_lbl = str(_h_late.get("model") or "советник").strip()
                         _h_late_blk = (
-                            f"\n\n### МНЕНИЕ СОВЕТНИКА GEMINI 4 HELIUM (режим: {_helium_advisor_mode})\n"
+                            f"\n\n### МНЕНИЕ СОВЕТНИКА ({_h_mdl_lbl}, режим: {_helium_advisor_mode})\n"
                             + str(_h_late["idea"]).strip()[:1400]
                         )
                         if tool_idxs:
@@ -7741,6 +7767,7 @@ class SlavikUserbot:
                     reply_to=reply_anchor,
                     burst_enabled=(bool(persona.get("burst_enabled", 1)) and eff_max_burst > 1),
                     max_burst=eff_max_burst,
+                    hard_max_burst=(chat_burst_cap if chat_burst_cap > 0 else 0),
                     human_typos=bool(cur_chat.get("human_typos", 0)),
                     quote_lookup=quote_lookup,
                     chat_username=chat_un,
@@ -7796,7 +7823,13 @@ class SlavikUserbot:
                 if _rc_rep > int(msg_id or 0) and _rc_rep not in series_ids:
                     try:
                         _rep_row_cov = await self.db.get_message_by_id(chat_id, _rc_rep)
-                        if _rep_row_cov and not _rep_row_cov.get("is_bot") and int(_rep_row_cov.get("sender_id") or 0) == int(sender_id or 0):
+                        if (
+                            _rep_row_cov
+                            and not _rep_row_cov.get("is_bot")
+                            and int(_rep_row_cov.get("sender_id") or 0) == int(sender_id or 0)
+                            and int(_rep_row_cov.get("thread_id") or 0) == int(delivery_thread or 0)
+                            and _rc_rep in getattr(tctx, "verified_msg_ids", set())
+                        ):
                             series_ids.append(_rc_rep)
                             self._cover_series(chat_id, [_rc_rep], turn_id)
                     except Exception:

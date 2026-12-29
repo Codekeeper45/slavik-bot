@@ -332,11 +332,19 @@ class SandboxManager:
     @staticmethod
     def _swap_workspace_into_warm(target_ws: Path, warm_ws: Path) -> None:
         """Atomically bind target_ws path onto warm_ws inode (which the warm container already mounted at /workspace),
-        preserving any existing files in target_ws with zero cross-chat exposure."""
+        NON-DESTRUCTIVELY preserving all existing files in target_ws even if rename fails (P1-20)."""
         target_ws.mkdir(parents=True, exist_ok=True)
+
+        def _link_or_copy(src: str, dst: str) -> str:
+            try:
+                os.link(src, dst)
+                return dst
+            except OSError:
+                return shutil.copy2(src, dst)
+
         for item in list(target_ws.iterdir()):
             dst = warm_ws / item.name
-            if dst.exists():
+            if dst.exists() or dst.is_symlink():
                 if dst.is_dir() and not dst.is_symlink():
                     shutil.rmtree(dst, ignore_errors=True)
                 else:
@@ -344,17 +352,25 @@ class SandboxManager:
                         dst.unlink()
                     except OSError:
                         pass
-            shutil.move(str(item), str(dst))
-        # Remove empty target_ws and rename warm_ws -> target_ws (same filesystem O(1) inode preservation!)
+            if item.is_symlink():
+                os.symlink(os.readlink(item), dst)
+            elif item.is_dir():
+                shutil.copytree(item, dst, symlinks=True, copy_function=_link_or_copy)
+            else:
+                _link_or_copy(str(item), str(dst))
+        # Atomic swap: target_ws keeps intact copies in backup until warm_ws is fully moved into place
         backup = target_ws.with_name(f"{target_ws.name}._swap_{uuid.uuid4().hex[:6]}")
         os.rename(target_ws, backup)
+        swapped = False
         try:
             os.rename(warm_ws, target_ws)
+            swapped = True
         except Exception:
             os.rename(backup, target_ws)
             raise
         finally:
-            shutil.rmtree(backup, ignore_errors=True)
+            if swapped:
+                shutil.rmtree(backup, ignore_errors=True)
         try:
             target_ws.chmod(0o777)
         except Exception:
@@ -595,6 +611,7 @@ class SandboxManager:
         hard_deadline = t_start + timeout_sec + RPC_EXTRA_BUDGET_SEC
         rpc_calls_used = 0
         rpc_wall_sec = 0.0
+        sub_rpc_ledger: list[dict[str, Any]] = []
         noise: list[str] = []
         stderr_seq0 = sess.stderr_seq
 
@@ -660,6 +677,15 @@ class SandboxManager:
                     _rpc_dt = time.monotonic() - t_rpc
                     rpc_wall_sec += _rpc_dt
                     deadline += _rpc_dt
+                    sub_rpc_ledger.append(
+                        {
+                            "seq": rpc_calls_used,
+                            "method": method,
+                            "ok": bool(rpc_reply.get("ok")),
+                            "ms": int(_rpc_dt * 1000),
+                            "batch": False,
+                        }
+                    )
                     try:
                         json.dumps(rpc_reply, ensure_ascii=False, default=str)
                     except Exception:
@@ -668,6 +694,126 @@ class SandboxManager:
                     if write_rem <= 0:
                         raise asyncio.TimeoutError("Sandbox execution timed out before RPC reply")
                     await self._write_line(sess, rpc_reply, timeout=min(15.0, write_rem))
+                    continue
+
+                if mtype == "rpc_batch":
+                    from .capabilities import is_parallel_safe_rpc
+
+                    rpc_eid = str(msg.get("exec_id") or "")
+                    req_id = msg.get("req_id", "")
+                    if rpc_eid != exec_id:
+                        log.warning("Rejected stale/unbound sandbox RPC batch exec_id=%r (expected %r) chat=%s", rpc_eid, exec_id, chat_id)
+                        await self._write_line(
+                            sess,
+                            {"type": "rpc_batch_res", "req_id": req_id, "ok": False, "error": "RPC batch отклонён: неверный exec_id"},
+                            timeout=max(1.0, min(10.0, hard_deadline - time.monotonic())),
+                        )
+                        continue
+                    raw_calls = msg.get("calls")
+                    if not isinstance(raw_calls, list):
+                        await self._write_line(
+                            sess,
+                            {"type": "rpc_batch_res", "req_id": req_id, "ok": False, "error": "calls должен быть списком"},
+                            timeout=max(1.0, min(10.0, hard_deadline - time.monotonic())),
+                        )
+                        continue
+                    max_conc = max(1, min(6, int(msg.get("max_concurrency") or 6)))
+                    t_batch0 = time.monotonic()
+                    batch_items = raw_calls[:24]
+                    results: list[dict[str, Any]] = [
+                        {"ok": False, "error": "не выполнено"} for _ in range(len(batch_items))
+                    ]
+                    # Reserve RPC slots and partition consecutive parallel-safe read-only calls vs sequential writes
+                    runnable: list[tuple[int, int, str, dict[str, Any], bool]] = []
+                    for idx_b, item_b in enumerate(batch_items):
+                        if not isinstance(item_b, dict) or not item_b.get("method"):
+                            results[idx_b] = {"ok": False, "error": "некорректный элемент батча"}
+                            continue
+                        m_b = str(item_b.get("method") or "")
+                        a_b = item_b.get("args") if isinstance(item_b.get("args"), dict) else {}
+                        rpc_calls_used += 1
+                        if rpc_calls_used > MAX_RPC_PER_EXEC:
+                            results[idx_b] = {
+                                "ok": False,
+                                "error": f"Превышен лимит вызовов API за один запуск ({MAX_RPC_PER_EXEC})",
+                            }
+                            sub_rpc_ledger.append(
+                                {"seq": rpc_calls_used, "method": m_b, "ok": False, "ms": 0, "batch": True}
+                            )
+                            continue
+                        runnable.append((idx_b, rpc_calls_used, m_b, a_b, is_parallel_safe_rpc(m_b, a_b)))
+
+                    sem = asyncio.Semaphore(max_conc)
+
+                    async def _run_one_batch(
+                        idx_b: int, seq_no: int, m_b: str, a_b: dict[str, Any], *, use_sem: bool
+                    ) -> None:
+                        t_one = time.monotonic()
+                        try:
+                            budget = max(1.0, hard_deadline - t_one)
+                            if use_sem:
+                                async with sem:
+                                    val = await asyncio.wait_for(rpc_handler(m_b, a_b), timeout=budget)
+                            else:
+                                val = await asyncio.wait_for(rpc_handler(m_b, a_b), timeout=budget)
+                            results[idx_b] = {"ok": True, "result": val}
+                        except asyncio.TimeoutError:
+                            results[idx_b] = {"ok": False, "error": f"RPC {m_b}: превышено время"}
+                        except Exception as e_b:
+                            results[idx_b] = {"ok": False, "error": str(e_b)[:500]}
+                        sub_rpc_ledger.append(
+                            {
+                                "seq": seq_no,
+                                "method": m_b,
+                                "ok": bool(results[idx_b].get("ok")),
+                                "ms": int((time.monotonic() - t_one) * 1000),
+                                "batch": True,
+                            }
+                        )
+
+                    pos = 0
+                    while pos < len(runnable):
+                        if runnable[pos][4]:
+                            grp = []
+                            while pos < len(runnable) and runnable[pos][4]:
+                                grp.append(runnable[pos])
+                                pos += 1
+                            if len(grp) > 1:
+                                await asyncio.gather(
+                                    *(_run_one_batch(i, s, m, a, use_sem=True) for i, s, m, a, _ in grp)
+                                )
+                            else:
+                                i, s, m, a, _ = grp[0]
+                                await _run_one_batch(i, s, m, a, use_sem=False)
+                        else:
+                            i, s, m, a, _ = runnable[pos]
+                            await _run_one_batch(i, s, m, a, use_sem=False)
+                            pos += 1
+
+                    _batch_dt = time.monotonic() - t_batch0
+                    rpc_wall_sec += _batch_dt
+                    deadline += _batch_dt
+                    batch_reply: dict[str, Any] = {
+                        "type": "rpc_batch_res",
+                        "req_id": req_id,
+                        "ok": True,
+                        "results": results,
+                    }
+                    try:
+                        json.dumps(batch_reply, ensure_ascii=False, default=str)
+                    except Exception:
+                        safe_res = []
+                        for r_item in results:
+                            try:
+                                json.dumps(r_item, ensure_ascii=False, default=str)
+                                safe_res.append(r_item)
+                            except Exception:
+                                safe_res.append({"ok": False, "error": "Результат RPC не сериализуется"})
+                        batch_reply["results"] = safe_res
+                    write_rem = hard_deadline - time.monotonic()
+                    if write_rem <= 0:
+                        raise asyncio.TimeoutError("Sandbox execution timed out before RPC batch reply")
+                    await self._write_line(sess, batch_reply, timeout=min(15.0, write_rem))
                     continue
 
                 if mtype == "result" and msg.get("id") == exec_id:
@@ -713,6 +859,8 @@ class SandboxManager:
                     })
                     sess.last_resources = res_meta
                     msg["resources"] = res_meta
+                    if sub_rpc_ledger:
+                        msg["sub_rpc_ledger"] = sub_rpc_ledger
                     return msg
         except asyncio.CancelledError:
             log.warning("Sandbox execution cancelled chat=%s (owner=%s) -> resetting container", chat_id, sess.is_owner)
@@ -776,24 +924,35 @@ class SandboxManager:
 
     @classmethod
     def _enforce_workspace_quota_with_stats(cls, ws: Path) -> tuple[str, float, int]:
-        """Enforce /workspace disk & file-count quota and return (quota_note, used_mb, file_count)."""
-        entries: list[tuple[float, int, str]] = []
+        """Enforce /workspace disk & file-count quota and return (quota_note, used_mb, file_count).
+        P1-20: Evicts ephemeral `_tmp/` / `tmp/` / `.tmp_` files FIRST before touching saved user artifacts."""
+        entries: list[tuple[int, float, int, str]] = []
         total = 0
-        for root, dirs, files in os.walk(ws, followlinks=False):
+        ws_root = Path(ws)
+        for root, dirs, files in os.walk(ws_root, followlinks=False):
             for name in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
                 fp = os.path.join(root, name)
                 try:
                     st = os.lstat(fp)
                 except OSError:
                     continue
-                entries.append((st.st_mtime, st.st_size, fp))
+                try:
+                    rel = os.path.relpath(fp, ws_root).replace("\\", "/")
+                except Exception:
+                    rel = name
+                is_tmp = (
+                    rel.startswith(("_tmp/", "tmp/", ".tmp_", "_sheet_"))
+                    or name.startswith((".tmp_", "_sheet_", ".last_chart.py.tmp"))
+                )
+                prio = 0 if is_tmp else 1
+                entries.append((prio, st.st_mtime, st.st_size, fp))
                 total += st.st_size
         if total <= WORKSPACE_MAX_BYTES and len(entries) <= WORKSPACE_MAX_FILES:
             return "", round(total / 1_048_576.0, 1), len(entries)
         entries.sort()
         removed = 0
         while entries and (total > WORKSPACE_MAX_BYTES or len(entries) > WORKSPACE_MAX_FILES):
-            _, size, fp = entries.pop(0)
+            _, _, size, fp = entries.pop(0)
             try:
                 os.unlink(fp)
                 total -= size
@@ -866,7 +1025,11 @@ class SandboxManager:
             tmp_u = float(res.get("tmp_used_mb") or 0.0)
             tmp_l = int(round(float(res.get("tmp_limit_mb") or SANDBOX_TMPFS_MB)))
             bits.append(f"RAM {mem_u:.0f}/{mem_lim} МБ ({mem_pct:.0f}%)")
+            if res.get("cgroup_mem_peak_mb") is not None:
+                bits.append(f"пик RAM {float(res['cgroup_mem_peak_mb']):.0f} МБ")
             bits.append(f"CPU {cpus:.1f} vCPU")
+            if res.get("cgroup_cpu_sec") is not None:
+                bits.append(f"cgCPU {float(res['cgroup_cpu_sec']):.1f}с")
             bits.append(f"PIDs {pids_c}/{pids_l}")
             bits.append(f"/tmp {tmp_u:.0f}/{tmp_l} МБ")
             if mem_pct >= 75.0:

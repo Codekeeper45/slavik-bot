@@ -28,7 +28,9 @@ class SandboxBridgeMixin:
         permission flags and quotas as the direct tools (no bypass via python_repl)."""
         c = self.ctx
         args = args if isinstance(args, dict) else {}
-        if (method.startswith("send_") or method == "reply_to_message") and getattr(c, "updates", None):
+        from ..capabilities import requires_turn_update_check
+
+        if requires_turn_update_check(method, args) and getattr(c, "updates", None):
             update = await c.updates.poll(c)
             if update:
                 raise RuntimeError("Отправка отложена. Уточнение автора — " + update)
@@ -333,9 +335,12 @@ class SandboxBridgeMixin:
                     ref_urls=ref_urls, ref_notes=str(args.get("ref_notes") or ""), edit_mode=bool(args.get("edit_mode", False)),
                     use_prompt_master=bool(args.get("use_prompt_master", True)), aspect_ratio=str(args.get("aspect_ratio") or ""),
                 )
-            except Exception:
+            except BaseException:
                 if hasattr(c.quotas, "refund_art"):
-                    await c.quotas.refund_art(c.chat_id, c.quota_user_id, q)
+                    try:
+                        await asyncio.shield(c.quotas.refund_art(c.chat_id, c.quota_user_id, q))
+                    except Exception:
+                        pass
                 raise
             finally:
                 for p in tmp_refs:
@@ -1432,18 +1437,17 @@ class SandboxBridgeMixin:
             return {"ok": False, "error": "RefEngine unavailable"}
 
         if method == "send_voice":
-            return {
-                "ok": True,
-                "result": await self._do_send_voice(
-                    str(args.get("text") or ""),
-                    str(args.get("voice_id") or ""),
-                    style=str(args.get("style") or ""),
-                    scene=str(args.get("scene") or ""),
-                    pace=str(args.get("pace") or ""),
-                    accent=str(args.get("accent") or ""),
-                    speakers=args.get("speakers") if isinstance(args.get("speakers"), list) else None,
-                ),
-            }
+            out_sv = await self._do_send_voice(
+                str(args.get("text") or ""),
+                str(args.get("voice_id") or ""),
+                style=str(args.get("style") or ""),
+                scene=str(args.get("scene") or ""),
+                pace=str(args.get("pace") or ""),
+                accent=str(args.get("accent") or ""),
+                speakers=args.get("speakers") if isinstance(args.get("speakers"), list) else None,
+            )
+            ok_sv = str(out_sv or "").startswith("Голосовое отправлено")
+            return {"ok": ok_sv, "result": out_sv}
 
         if method == "send_sticker":
             return {"result": await self._send_sticker_by_id(
@@ -1502,10 +1506,12 @@ class SandboxBridgeMixin:
 
         if method == "delete_my_message":
             mids = args.get("msg_ids") if isinstance(args.get("msg_ids"), list) else None
-            return {"ok": True, "result": await self._do_delete_my_messages(
+            out_del = await self._do_delete_my_messages(
                 mids, int(args.get("last_n") or 1), str(args.get("query") or ""),
                 move_to_topic=int(args.get("move_to_topic") or 0),
-            )}
+            )
+            ok_del = "Удалил свои сообщения:" in str(out_del or "")
+            return {"ok": ok_del, "result": out_del}
 
         if method == "send_quote":
             txt = str(args.get("text") or "").strip()[:3800]
@@ -1718,12 +1724,17 @@ class SandboxBridgeMixin:
                 bios.append(b)
                 names.append(b.name)
                 kinds.append("video" if m_kind == "video" else "photo")
-            ids = await c.sender.send_album_safe(
-                c.client, c.chat_id, bios, caption=cap, reply_to=c.delivery_reply,
-                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                thread_id=c.delivery_topic,
-            )
+            # P1-18: Reserve outgoing media budget BEFORE Telegram upload, refunding on any failure/cancellation
             self._consume_media_send()
+            try:
+                ids = await c.sender.send_album_safe(
+                    c.client, c.chat_id, bios, caption=cap, reply_to=c.delivery_reply,
+                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                    thread_id=c.delivery_topic,
+                )
+            except BaseException:
+                c.media_sends_in_turn = max(0, int(c.media_sends_in_turn or 0) - 1)
+                raise
             for idx_a, aid in enumerate(ids):
                 m_t = kinds[idx_a] if idx_a < len(kinds) else "photo"
                 await self._record_bot_media(
@@ -2260,11 +2271,74 @@ class SandboxBridgeMixin:
         if method == "remember_user":
             return await self._do_remember_user(args.get("target", "sender"), str(args.get("fact") or ""))
 
+        if method == "dossier":
+            from .memory_agency import handle_memory_tool
+
+            raw_d = await handle_memory_tool(self, "dossier", args)
+            try:
+                return json.loads(raw_d) if isinstance(raw_d, str) else raw_d
+            except Exception:
+                return {"ok": True, "raw": str(raw_d or "")}
+
+        if method == "reverse_image_search":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            return await self._do_reverse_image_search(
+                source_msg_id=int(args.get("source_msg_id") or 0),
+                media_id=int(args.get("media_id") or 0),
+                file_path=str(args.get("file_path") or ""),
+                image_url=str(args.get("image_url") or ""),
+                providers=args.get("providers") if isinstance(args.get("providers"), list) else None,
+                max_results=int(args.get("max_results") or 8),
+                crop=args.get("crop") if isinstance(args.get("crop"), list) else None,
+                regions=args.get("regions") if isinstance(args.get("regions"), list) else None,
+                frame_secs=args.get("frame_secs") if isinstance(args.get("frame_secs"), list) else None,
+            )
+
+        if method == "identify_audio":
+            from ..media_identify import identify_audio_track
+
+            tgt_a = args.get("target")
+            raw_a = b""
+            ext_a = ".mp4"
+            if isinstance(tgt_a, int) or (isinstance(tgt_a, str) and tgt_a.strip().lstrip("#").isdigit()):
+                mid_a = int(str(tgt_a).strip().lstrip("#"))
+                if c.client is None:
+                    return {"ok": False, "error": "telegram_client_unavailable"}
+                m_a = await c.client.get_messages(c.chat_id, ids=mid_a)
+                if not m_a or not m_a.media:
+                    return {"ok": False, "error": f"В сообщении #{mid_a} нет аудио/видео"}
+                _, ext_m, _ = await self._detect_media_meta(m_a)
+                ext_a = f".{str(ext_m or 'mp4').lstrip('.')[:8]}"
+                raw_a = await self._download_msg_media(m_a, max_bytes=20 * 1024 * 1024)
+            elif tgt_a:
+                fp_a, raw_a = self._read_ws_file(str(tgt_a), max_bytes=20 * 1024 * 1024)
+                ext_a = fp_a.suffix.lower() or ".mp4"
+            if not raw_a:
+                return {"ok": False, "error": "Укажи target (#msg_id или путь в /workspace)"}
+            return await identify_audio_track(raw_a, suffix=ext_a)
+
+        if method == "video_search":
+            self._consume_rpc_budget("web", non_owner_max=10)
+            from ..media_identify import search_videos_ytdlp
+
+            return await search_videos_ytdlp(
+                str(args.get("query") or ""),
+                max_results=int(args.get("max_results") or 5),
+                platform=str(args.get("platform") or "youtube"),
+            )
+
+        if method == "chat_analytics":
+            return await self._execute_inner("chat_analytics", args)
+
+        if method == "style_consult":
+            self._consume_rpc_budget("llm", non_owner_max=5)
+            return await self._execute_inner("style_consult", args)
+
         if method == "get_dossier":
             uid, dname, uname = await self._resolve_user(args.get("target", "sender"))
             facts_u = [r["statement"] for r in await c.memory_engine.get_active_facts_for_user(c.chat_id, uid, limit=20)] if c.memory_engine else []
             port_u = await c.memory_engine.get_user_portrait(c.chat_id, uid) if c.memory_engine else None
-            return {
+            out_gd: dict[str, Any] = {
                 "user_id": uid,
                 "display_name": dname,
                 "username": uname,
@@ -2274,6 +2348,25 @@ class SandboxBridgeMixin:
                 "trust": int(port_u.get("trust") or 0) if port_u else 0,
                 "friction": int(port_u.get("friction") or 0) if port_u else 0,
             }
+            if c.memory_engine is not None and uid:
+                try:
+                    from ..memory_engine.dossiers import get_dossier_360
+
+                    d360 = await get_dossier_360(
+                        c.memory_engine,
+                        int(c.chat_id),
+                        entity_key=f"u:{int(uid)}",
+                        user_id=int(uid),
+                        include_slavik_private=bool(c.effective_origin_is_dm),
+                    )
+                    if isinstance(d360, dict):
+                        out_gd["dossier"] = d360
+                        out_gd["sections"] = d360.get("sections") or {}
+                        out_gd["preferences"] = (d360.get("sections") or {}).get("preferences") or {}
+                        out_gd["boundaries"] = (d360.get("sections") or {}).get("boundaries") or {}
+                except Exception:
+                    pass
+            return out_gd
 
         if method == "save_memory":
             title = str(args.get("title") or "").strip()[:160]
@@ -2314,32 +2407,6 @@ class SandboxBridgeMixin:
 
         raise ValueError(f"Неизвестный RPC метод песочницы: {method}")
 
-    @staticmethod
-    def _find_headless_chromium() -> tuple[Optional[Path], bool]:
-        """Locate an already-installed headless Chromium binary on the host (0 extra Docker image size).
-        Returns `(binary_path, needs_headless_new_flag)`."""
-        import shutil as _shutil
-
-        cache_root = Path.home() / ".cache" / "ms-playwright"
-        if cache_root.is_dir():
-            # Prefer lightweight chrome-headless-shell first
-            shells = sorted(
-                cache_root.glob("chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell"),
-                reverse=True,
-            )
-            for p in shells:
-                if p.is_file() and os.access(p, os.X_OK):
-                    return p, False
-            chromes = sorted(cache_root.glob("chromium-*/chrome-*/chrome"), reverse=True)
-            for p in chromes:
-                if p.is_file() and os.access(p, os.X_OK):
-                    return p, True
-        for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
-            found = _shutil.which(name)
-            if found:
-                return Path(found), True
-        return None, False
-
     async def _do_render_html_browser(
         self,
         *,
@@ -2349,14 +2416,18 @@ class SandboxBridgeMixin:
         height: int = 800,
         wait_ms: int = 1500,
     ) -> dict[str, Any]:
-        """Render a workspace HTML file to PNG using host headless Chromium with full CSS/JS
-        while blocking ALL outbound & localhost network access (`--proxy-server=127.0.0.1:1`)."""
+        """P1-17: Render a workspace HTML file to PNG inside an isolated one-shot locked-down Docker container
+        (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`).
+        Never executes untrusted HTML/JS on the host or via `--no-sandbox` Chromium!"""
         c = self.ctx
         if c.sandbox is None:
             return {"ok": False, "error": "sandbox_unavailable"}
-        bin_path, need_headless_flag = self._find_headless_chromium()
-        if bin_path is None:
-            return {"ok": False, "error": "chromium_unavailable"}
+
+        import shutil as _shutil
+
+        docker_bin = _shutil.which("docker")
+        if not docker_bin:
+            return {"ok": False, "error": "container_render_unavailable: docker_not_found"}
 
         ws_root = self._ws_root().resolve()
         src = c.sandbox.resolve_workspace_path(c.chat_id, path, is_owner=c.is_owner, for_write=False)
@@ -2367,7 +2438,6 @@ class SandboxBridgeMixin:
 
         vw = max(240, min(2400, int(width or 1280)))
         vh = max(240, min(2400, int(height or 800)))
-        wms = max(300, min(5000, int(wait_ms or 1500)))
         out_name = _safe_fname(output, f"preview_{src.stem}.png")
         if not out_name.lower().endswith(".png"):
             out_name += ".png"
@@ -2376,13 +2446,31 @@ class SandboxBridgeMixin:
             ".html", ".htm", ".css", ".js", ".mjs", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif",
             ".woff", ".woff2", ".ttf", ".otf", ".json",
         })
+        from ..sandbox_repl import SANDBOX_IMAGE
+
+        render_script = (
+            "import pathlib, sys, fitz, weasyprint\n"
+            "src = pathlib.Path('/in') / sys.argv[1]\n"
+            "vw, vh = int(sys.argv[2]), int(sys.argv[3])\n"
+            "css = weasyprint.CSS(string=f'@page {{ size: {vw}px {vh}px; margin: 0; }}')\n"
+            "pdf_p = '/tmp/render.pdf'\n"
+            "weasyprint.HTML(filename=str(src), base_url='/in').write_pdf(pdf_p, stylesheets=[css])\n"
+            "with fitz.open(pdf_p) as doc:\n"
+            "    pix = doc[0].get_pixmap(dpi=144)\n"
+            "    pix.save('/out/shot.png')\n"
+        )
         with tempfile.TemporaryDirectory(prefix="slavik_html_shot_") as td:
             td_p = Path(td)
             staged_dir = td_p / "site"
-            prof_dir = td_p / "prof"
-            out_png = td_p / "shot.png"
+            out_dir = td_p / "out"
+            out_png = out_dir / "shot.png"
             staged_dir.mkdir(parents=True, exist_ok=True)
-            prof_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                staged_dir.chmod(0o755)
+                out_dir.chmod(0o777)
+            except Exception:
+                pass
 
             # Copy target HTML + safe sibling local assets (no symlinks, bounded size)
             src_parent = src.parent.resolve()
@@ -2411,42 +2499,40 @@ class SandboxBridgeMixin:
                     except Exception:
                         continue
 
-            cmd = [str(bin_path)]
-            if need_headless_flag:
-                cmd.append("--headless=new")
-            cmd.extend([
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--hide-scrollbars",
-                f"--user-data-dir={prof_dir}",
-                "--proxy-server=http://127.0.0.1:1",
-                "--proxy-bypass-list=<-loopback>",
-                "--disable-background-networking",
-                "--disable-extensions",
-                f"--virtual-time-budget={wms}",
-                f"--window-size={vw},{vh}",
-                f"--screenshot={out_png}",
-                staged_html.as_uri(),
-            ])
+            cmd = [
+                docker_bin, "run", "--rm",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--memory=512m",
+                "--memory-swap=512m",
+                "--cpus=1.0",
+                "--pids-limit=32",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
+                "-v", f"{staged_dir}:/in:ro",
+                "-v", f"{out_dir}:/out:rw",
+                SANDBOX_IMAGE,
+                "python3", "-c", render_script, src.name, str(vw), str(vh),
+            ]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
             try:
-                _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+                _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=25.0)
             except asyncio.TimeoutError:
                 try:
                     proc.kill()
                     await proc.wait()
                 except Exception:
                     pass
-                return {"ok": False, "error": "chromium_timeout"}
+                return {"ok": False, "error": "container_render_timeout"}
 
             if proc.returncode != 0 or not out_png.is_file() or out_png.stat().st_size < 64:
                 err_s = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:200]
-                return {"ok": False, "error": f"chromium_failed(rc={proc.returncode}): {err_s}"}
+                return {"ok": False, "error": f"container_render_failed(rc={proc.returncode}): {err_s}"}
 
             png_bytes = out_png.read_bytes()
             if len(png_bytes) > 20 * 1024 * 1024:
@@ -2464,8 +2550,8 @@ class SandboxBridgeMixin:
             "width": int(real_w),
             "height": int(real_h),
             "bytes": len(png_bytes),
-            "renderer": "chromium_headless",
-            "js_executed": True,
+            "renderer": "container_weasyprint",
+            "js_executed": False,
         }
 
     # ---------- Shared guarded actions (direct tools + sandbox RPC) ----------

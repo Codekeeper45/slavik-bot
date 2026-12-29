@@ -123,6 +123,28 @@ class ToolContext:
     affect_card: str = ""
     shared_groups: list[dict[str, Any]] = field(default_factory=list)
     dm_sent_targets_in_turn: set[int] = field(default_factory=set)
+    origin_is_dm: Optional[bool] = None
+
+    @property
+    def effective_origin_is_dm(self) -> bool:
+        if self.origin_is_dm is not None:
+            return bool(self.origin_is_dm)
+        return bool(self.is_dm)
+
+    @property
+    def shared_group_ids(self) -> list[int]:
+        out: list[int] = []
+        for g in self.shared_groups or ():
+            if isinstance(g, dict):
+                cid_v = int(g.get("chat_id") or 0)
+            else:
+                try:
+                    cid_v = int(g)
+                except (TypeError, ValueError):
+                    cid_v = 0
+            if cid_v < 0 and cid_v not in out:
+                out.append(cid_v)
+        return out
 
     @property
     def delivery_topic(self):
@@ -447,6 +469,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         """Create a lightweight read-scoped ToolExecutor targeting an authorized shared group from a DM turn."""
         import copy as _copy
         sub_ctx = _copy.copy(self.ctx)
+        sub_ctx.origin_is_dm = bool(self.ctx.effective_origin_is_dm)
         sub_ctx.chat_id = int(target_cid)
         sub_ctx.chat = dict(target_chat or {"chat_id": int(target_cid)})
         sub_ctx.thread_id = 0
@@ -639,12 +662,16 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
         best_score = 0.0
         best_hit: Optional[tuple[int, str, str]] = None
+        scored_hits: dict[int, tuple[float, str, str]] = {}
 
         def _consider(uid: int, name: str, uname: str) -> None:
             nonlocal best_score, best_hit
             if uid <= 0:
                 return
             sc = name_match_score(t_str, name, uname)
+            prev = scored_hits.get(uid)
+            if sc > 0 and (prev is None or sc > prev[0]):
+                scored_hits[uid] = (sc, name or str(uid), uname or "")
             if sc > best_score:
                 best_score = sc
                 best_hit = (uid, name or str(uid), uname or "")
@@ -659,6 +686,17 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             seen_uids.add(uid)
             _consider(uid, m.get("sender_name") or "", m.get("sender_username") or "")
         if best_score >= 0.86 and best_hit:
+            ties = [
+                (u_k, nm_k, un_k, sc_k)
+                for u_k, (sc_k, nm_k, un_k) in scored_hits.items()
+                if sc_k >= (best_score - 0.02)
+            ]
+            if len(ties) > 1 and best_score < 0.96:
+                self._last_resolve_candidates = [
+                    {"user_id": u_k, "display_name": nm_k, "username": un_k, "score": round(sc_k, 3)}
+                    for u_k, nm_k, un_k, sc_k in sorted(ties, key=lambda x: -x[3])[:5]
+                ]
+                raise ValueError(f"Неоднозначный участник '{target}': несколько совпадений ({len(ties)}) — укажи точный u:<uid> или @username")
             self._last_resolve_candidates = []
             return best_hit
 
@@ -1440,7 +1478,6 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         c.sent_media_in_turn = True
         c.sent_voice_in_turn = True
         try:
-            from .harness import record_call_effect
             record_call_effect("delivery_status", "delivered")
             if sent_id:
                 record_call_effect("sent_media_ids", [int(sent_id)])
@@ -1980,6 +2017,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(raw_k, None)
                     self.ctx.tool_cache.pop(f"__raw__:{raw_k}", None)
+                elif name in ("dossier", "memory_change", "remember_user", "remember_lore", "forget_me") and k_old.startswith(f"{name}:") and k_old != key:
+                    # State-dependent mutations (e.g. dossier update -> remove_field -> same update) must invalidate prior cached mutations!
+                    self.ctx.tool_cache.pop(k_old, None)
+                    self.ctx.tool_cache.pop(f"__raw__:{k_old}", None)
         if not is_failed:
             self.ctx.tool_cache[key] = out
             if len(raw_out) > len(out):

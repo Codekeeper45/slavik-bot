@@ -119,10 +119,11 @@ def split_into_burst(
     max_burst: int = 3,
     *,
     is_dm: bool = False,
+    hard_max_burst: int = 0,
 ) -> list[str]:
     """Split a Slavik response into 1..max_burst natural short Telegram messages.
     Supports an optional AI-controlled `[burst: N]` tag (2..16) at the start of the message when the user
-    explicitly asked for a sequence of separate short messages (0% regex on user text; ignored if burst_enabled=False)."""
+    explicitly asked for a sequence of separate short messages, strictly capped by `hard_max_burst` when set."""
     raw = (text or "").strip()
     if not raw:
         return []
@@ -140,6 +141,8 @@ def split_into_burst(
     eff_max_burst = max(1, int(max_burst or 1))
     if burst_enabled and ai_burst_n > eff_max_burst:
         eff_max_burst = min(_MAX_AI_EXPLICIT_BURST, ai_burst_n)
+    if hard_max_burst and int(hard_max_burst) > 0:
+        eff_max_burst = min(eff_max_burst, int(hard_max_burst))
 
     raw_len_cap = 1100 if is_dm else 900
     if ai_burst_n > 3 and burst_enabled:
@@ -218,11 +221,22 @@ _MEDIA_PREFIX_IN_QUOTE_RE = re.compile(
 
 
 def strip_quote_tags(text: str) -> str:
-    s = _BURST_CAP_ANY_RE.sub("", text or "")
-    s = _REPLY_TAG_ANY_RE.sub("", s)
-    s = _QUOTE_TAG_ANY_RE.sub("", s)
-    s = _QUOTE_RESIDUAL_LINE_RE.sub("", s)
-    return s.strip()
+    """Strip internal quote/reply/burst directive tags outside fenced and inline code spans."""
+    raw = text or ""
+    if not raw:
+        return ""
+    segs = re.split(r"(```.*?```|`[^`\n]+`)", raw, flags=re.S)
+    out: list[str] = []
+    for seg in segs:
+        if seg.startswith("`"):
+            out.append(seg)
+            continue
+        s = _BURST_CAP_ANY_RE.sub("", seg)
+        s = _REPLY_TAG_ANY_RE.sub("", s)
+        s = _QUOTE_TAG_ANY_RE.sub("", s)
+        s = _QUOTE_RESIDUAL_LINE_RE.sub("", s)
+        out.append(s)
+    return "".join(out).strip()
 
 
 def _utf16_len(s: str) -> int:
@@ -284,7 +298,7 @@ def parse_chunk_quote(
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\(((?:https?|tg)://[^\s)]+)\)")
 _MD_MSG_LINK_RE = re.compile(r"\[([^\]\n]{1,180})\]\((?:#(?:msg[_:]?)?|msg[_:]|tg://msg/)(\d{1,12})\)")
 _BARE_MSG_ID_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9_/&])#(\d{3,10})(?![A-Za-z0-9_])")
-_BARE_URL_RE = re.compile(r'(?<!["=])((?:https?|tg)://[^\s<>")]+)')
+_BARE_URL_RE = re.compile(r'(?<!["=])((?:https?|tg)://[^\s<>")\[\]]+)')
 _TG_URL_RE = re.compile(
     r"(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>\"')]+|tg://[^\s<>\"')]+)",
     re.I,
@@ -1007,11 +1021,18 @@ class AntiBanSender:
         valid_msg_ids: Optional[set[int]] = None,
         already_typed_ms: int = 0,
         is_dm: bool = False,
+        hard_max_burst: int = 0,
     ) -> list:
         if parse_mode == "html" and not burst_enabled and len(strip_html_tags(text)) <= TG_MAX_TEXT:
             parts = [text.strip()] if (text or "").strip() else []
         else:
-            parts = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst, is_dm=is_dm)
+            parts = split_into_burst(
+                text,
+                burst_enabled=burst_enabled,
+                max_burst=max_burst,
+                is_dm=is_dm,
+                hard_max_burst=hard_max_burst,
+            )
         if not parts:
             return []
         sent_ids: list[int] = []

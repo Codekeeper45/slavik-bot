@@ -154,6 +154,8 @@ async def test_ihkdev_aup_sfw_hard_text_vs_casual_swear_vs_borderline_decisions(
     from slavik_bot.persona import DEFAULT_PERSONAS, build_static_system_prompt
     from slavik_bot.style_coach import DEFAULT_STYLE_COACH_PROMPT
 
+    # Isolate Google Decisions transport before any call that may invoke Tier-2 screening
+    llm._call_google_decisions = AsyncMock(return_value={"answers": {"ihkdev_aup_risk": {"noul": 0.02}}})  # type: ignore[method-assign]
     sfw_sys = build_static_system_prompt(DEFAULT_PERSONAS[0], {"chat_id": -1, "allow_nsfw": 0}, [])
     assert await llm._ihkdev_aup_risk_reason([{"role": "system", "content": sfw_sys}, {"role": "user", "content": "привет, проверь голый json"}]) == ""
     assert await llm._ihkdev_aup_risk_reason([{"role": "system", "content": DEFAULT_STYLE_COACH_PROMPT}, {"role": "user", "content": "как дела"}]) == ""

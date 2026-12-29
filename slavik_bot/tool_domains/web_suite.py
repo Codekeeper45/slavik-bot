@@ -553,6 +553,7 @@ class WebSuiteMixin:
         return dict(images=images, pages=pages, canon_wiki_pages=wiki_pages, status=status, errors=errors, queries=queries)
 
     async def _image_snapshot(self, query, names, scope, source, prefer_canon, allow_nsfw, filters):
+        from ..media_identify import danbooru_tag_search, safebooru_tag_search
         kwargs = dict(max_results=20, include_domains=list(scope.include or scope.platform),
                       exclude_domains=list(scope.exclude))
         branches = {
@@ -560,6 +561,8 @@ class WebSuiteMixin:
             "bing_images": lambda: bing_image_search(query, allow_nsfw=allow_nsfw, **kwargs),
             "ddgs_images": lambda: free_image_search_ex(query, allow_nsfw=allow_nsfw, **kwargs, **filters),
             "commons": lambda: commons_image_search(query, **kwargs),
+            "danbooru": lambda: danbooru_tag_search(query, max_results=12, allow_nsfw=allow_nsfw),
+            "safebooru": lambda: safebooru_tag_search(query, max_results=10),
         }
         batches = await asyncio.gather(*(branches[name]() for name in names), return_exceptions=True)
         statuses, errors, groups = {}, [], []
@@ -655,6 +658,8 @@ class WebSuiteMixin:
         source = str(source or "all").strip().lower()
         if image_providers is not None:
             default_img_provs = image_providers
+        elif source in ("booru", "anime", "danbooru"):
+            default_img_provs = ("danbooru", "safebooru", "pages", "bing_images")
         elif (
             "_do_web_search" in vars(self)
             and bing_image_search is _ORIG_BING_IMAGE_SEARCH
@@ -662,9 +667,9 @@ class WebSuiteMixin:
         ):
             default_img_provs = ("pages",)
         else:
-            default_img_provs = ("pages", "bing_images", "ddgs_images")
+            default_img_provs = ("pages", "bing_images", "ddgs_images", "danbooru", "safebooru")
         names = tuple(dict.fromkeys(str(p).strip().lower() for p in default_img_provs))
-        unknown = [p for p in names if p not in ("pages", "bing_images", "ddgs_images", "commons")]
+        unknown = [p for p in names if p not in ("pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru")]
         if not names or unknown:
             return {"error": "unsupported_provider: " + ", ".join(unknown or ["[]"]),
                     "provider_status": "unsupported_provider", "images": []}
@@ -907,10 +912,65 @@ class WebSuiteMixin:
         crop: Any = None,
         regions: Optional[list[dict[str, Any]]] = None,
         providers: Optional[list[str]] = None,
+        frame_secs: Optional[list[float]] = None,
         max_results: int = 8,
     ) -> dict[str, Any]:
-        """Run host-level reverse visual search (Yandex CBIR + Trace.moe + optional SauceNAO) across 1 crop or batch regions."""
+        """Run host-level reverse visual search (Yandex CBIR + Ascii2D color/bovw + SauceNAO + IQDB + Trace.moe)
+        across 1 image/crop, batch regions, OR extracted video/GIF keyframes (`frame_secs`)."""
         from ..reverse_image_search import apply_image_crop, reverse_search_image
+
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+        sn_key = str(getattr(self.ctx.settings, "saucenao_api_key", "") or "").strip()
+        lim = max(1, min(12, int(max_results or 8)))
+        prov_list = [str(p).strip().lower() for p in (providers or []) if str(p).strip()] or None
+
+        # Video/GIF keyframe reverse search when `frame_secs` is passed OR message contains a video!
+        raw_vid_bytes: Optional[bytes] = None
+        vid_label = ""
+        if frame_secs or (int(source_msg_id or 0) > 0 and self.ctx.client is not None):
+            try:
+                if int(source_msg_id or 0) > 0 and self.ctx.client is not None:
+                    _m_chk = await self.ctx.client.get_messages(self.ctx.chat_id, ids=int(source_msg_id))
+                    _dm_chk, _dsz_chk = msg_mime_and_size(_m_chk) if _m_chk and getattr(_m_chk, "media", None) else ("", 0)
+                    if _m_chk and (_dm_chk.startswith("video/") or _dm_chk == "image/gif" or frame_secs):
+                        if _dm_chk.startswith("video/") or _dm_chk == "image/gif":
+                            if not _dsz_chk or _dsz_chk <= 45_000_000:
+                                raw_vid_bytes = await self._download_msg_media(_m_chk, max_bytes=45_000_000)
+                                vid_label = f"video:msg:#{int(source_msg_id)}"
+                elif str(file_path or "").strip() and frame_secs:
+                    _fp_v, raw_vid_bytes = self._read_ws_file(str(file_path).strip())
+                    vid_label = f"video:ws:{_fp_v.name}"
+            except Exception:
+                raw_vid_bytes = None
+
+        if raw_vid_bytes:
+            from ..media_identify import extract_video_keyframes
+            kframes = await extract_video_keyframes(raw_vid_bytes, frame_secs=frame_secs, count=3)
+            if kframes:
+                async def _run_kf(ts_s: float, fbytes: bytes) -> dict[str, Any]:
+                    kf_kw: dict[str, Any] = {
+                        "allow_nsfw": allow_nsfw,
+                        "max_results": lim,
+                        "saucenao_api_key": sn_key,
+                    }
+                    if prov_list:
+                        kf_kw["providers"] = prov_list
+                    rr = await reverse_search_image(fbytes, **kf_kw)
+                    return {"id": f"t={ts_s:.1f}s", "op": "search", "image_meta": {}, **rr}
+
+                kf_outs = list(await asyncio.gather(*(_run_kf(t_v, fb_v) for t_v, fb_v in kframes[:3]), return_exceptions=True))
+                norm_kfs: list[dict[str, Any]] = []
+                for (t_v, _), ko in zip(kframes[:3], kf_outs):
+                    if isinstance(ko, BaseException):
+                        norm_kfs.append({"id": f"t={t_v:.1f}s", "ok": False, "error": str(ko)[:200]})
+                    else:
+                        norm_kfs.append(ko)
+                return {
+                    "ok": any(bool(r.get("ok")) for r in norm_kfs),
+                    "multi_region": True,
+                    "source_label": vid_label,
+                    "regions": norm_kfs,
+                }
 
         raw, src_label, err = await self._load_source_image_bytes(
             source_msg_id=source_msg_id,
@@ -921,10 +981,6 @@ class WebSuiteMixin:
         )
         if err or not raw:
             return {"error": err or "Не удалось загрузить исходное изображение."}
-        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-        sn_key = str(getattr(self.ctx.settings, "saucenao_api_key", "") or "").strip()
-        lim = max(1, min(12, int(max_results or 8)))
-        prov_list = [str(p).strip().lower() for p in (providers or []) if str(p).strip()] or None
 
         # Multi-region batch reverse search & OCR (`regions=[{"id":"full","op":"search"}, {"id":"text","crop":[...],"op":"ocr"}]`)
         clean_regions: list[dict[str, Any]] = []
@@ -1666,6 +1722,31 @@ class WebSuiteMixin:
             except Exception as e:
                 log.debug("Fandom MediaWiki bypass skipped for %s: %s", u[:80], e)
 
+        # 1b. YouTube structured extraction via yt_dlp (description + top/pinned comments + author + duration!)
+        from ..link_digest import extract_youtube_id
+        if extract_youtube_id(u):
+            try:
+                from ..media_identify import extract_youtube_full_meta
+                ym = await extract_youtube_full_meta(u, include_comments=True, max_comments=6, timeout=18.0)
+                if ym.get("ok"):
+                    yt_lines = [
+                        f"[YouTube: {ym.get('title') or u}]",
+                        f"Канал: {ym.get('uploader') or '?'} | Длительность: {ym.get('duration_sec') or 0}с | Просмотры: {ym.get('view_count') or 0}",
+                    ]
+                    if ym.get("description"):
+                        yt_lines.append("Описание:\n" + str(ym["description"])[:3600])
+                    if ym.get("comments"):
+                        yt_lines.append("Топ/закреплённые комментарии:")
+                        for cm in ym["comments"][:6]:
+                            pin_t = "[PIN] " if cm.get("is_pinned") else ""
+                            yt_lines.append(f"- {pin_t}{cm.get('author') or '?'}: {cm.get('text') or ''}")
+                    if ym.get("thumbnail"):
+                        yt_lines.append(f"Превью: {ym['thumbnail']}")
+                    out_yt = "\n\n".join(yt_lines)
+                    return out_yt[off : off + (cap_override if cap_override > 0 else 6200)]
+            except Exception as e_yt:
+                log.debug("YouTube yt_dlp fetch_url skipped: %s", e_yt)
+
         # 2. Direct SSRF-guarded HTTP GET
         failure = None
         txt_slice = ""
@@ -1700,10 +1781,16 @@ class WebSuiteMixin:
             body_cap = max(1400, total_budget - len(img_tail))
             txt_slice = full_txt[off : off + body_cap]
             low_t = full_txt[:3000].lower()
+            is_empty_reddit_shell = (
+                "reddit.com" in (urlsplit(u).hostname or "").lower()
+                and len(full_txt.strip()) < 160
+                and not page_imgs
+            )
             is_cf_gate = (
                 "just a moment" in low_t
                 or "checking your browser" in low_t
                 or "enable javascript and cookies" in low_t
+                or is_empty_reddit_shell
                 or ("text/html" in (ct or "") and not full_txt.strip() and not page_imgs)
             )
             if not is_cf_gate:
@@ -1729,6 +1816,41 @@ class WebSuiteMixin:
                     _fetch_memo[memo_key] = out_fetch
                 return out_fetch
             fallback_reason = "Cloudflare/JS-заглушка"
+
+        # 3a. Reddit fast fallback via PullPush archive / quick Camofox browser tab (avoids 403 empty "Reddit" shell!)
+        if "reddit.com" in (urlsplit(u).hostname or "").lower():
+            m_rid = re.search(r"/comments/([a-z0-9]{5,10})(?:/|$|\?)", u, re.I)
+            if m_rid:
+                try:
+                    r_pp = await _call_safe_get(
+                        f"https://api.pullpush.io/reddit/search/submission/?ids={m_rid.group(1)}",
+                        max_bytes=500_000,
+                        timeout=10.0,
+                    )
+                    if r_pp.status_code == 200:
+                        pp_rows = (r_pp.json() or {}).get("data") or []
+                        if pp_rows and isinstance(pp_rows[0], dict):
+                            sub = pp_rows[0]
+                            r_lines = [
+                                f"[Reddit r/{sub.get('subreddit') or '?'}: {sub.get('title') or ''}]",
+                                f"Автор: u/{sub.get('author') or '?'} | URL: {sub.get('url') or u}",
+                            ]
+                            if sub.get("selftext"):
+                                r_lines.append(str(sub["selftext"])[:2400])
+                            if sub.get("url") and _DIRECT_IMG_EXT_RE.search(urlsplit(str(sub["url"])).path):
+                                r_lines.append(f"=== ИЗОБРАЖЕНИЯ НА СТРАНИЦЕ ===\n1. [reddit_direct] {sub['url']}")
+                            return "\n\n".join(r_lines)
+                except Exception:
+                    pass
+            if getattr(self.ctx, "browser_enabled", False):
+                try:
+                    from . import browser as _br
+                    if _br.available():
+                        b_out = await _br.run(self.ctx, {"action": "open", "url": u, "view": "media"})
+                        if isinstance(b_out, str) and len(b_out.strip()) > 120:
+                            return f"[Извлечено через Camofox browser после {fallback_reason}]\n" + b_out[: (cap_override if cap_override > 0 else 5800)]
+                except Exception:
+                    pass
 
         # 3. Auto-fallback to free keyless Extract ring on 403/429/Cloudflare/empty SPA
         if _allow_tavily_fallback:

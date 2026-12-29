@@ -149,6 +149,29 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             )
         )
         datas = [({"error": str(d)} if isinstance(d, BaseException) else d) for d in raw_datas]
+        if plat_arg == "youtube":
+            from ..media_identify import search_videos_ytdlp
+            yt_hits_all = await asyncio.gather(
+                *(search_videos_ytdlp(qs, max_results=5, timeout=14.0) for qs in q_list[:2]),
+                return_exceptions=True,
+            )
+            for idx_yt, yt_list in enumerate(yt_hits_all):
+                if isinstance(yt_list, list) and yt_list and idx_yt < len(datas) and isinstance(datas[idx_yt], dict):
+                    ex_res = list(datas[idx_yt].get("results") or [])
+                    ex_urls = {str(r.get("url") or "") for r in ex_res}
+                    for v_it in yt_list:
+                        if v_it["url"] not in ex_urls:
+                            dur_s = f"{v_it['duration_sec']}с" if v_it.get("duration_sec") else "?"
+                            vw_s = f", {v_it['view_count']:,} просм." if v_it.get("view_count") else ""
+                            ex_res.append({
+                                "title": f"{v_it['title']} [{dur_s}{vw_s}]",
+                                "url": v_it["url"],
+                                "snippet": f"Канал: {v_it.get('uploader') or '?'} | Превью: {v_it.get('thumbnail') or '—'}",
+                                "provider": "yt_dlp",
+                            })
+                            ex_urls.add(v_it["url"])
+                    datas[idx_yt]["results"] = ex_res
+                    datas[idx_yt].pop("error", None)
         lines = []
         seen_urls_ws: set[str] = set()
         total_hits_ws = 0
@@ -280,6 +303,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         rev_crop = args.get("crop")
         rev_regions = args.get("regions") if isinstance(args.get("regions"), list) else None
         rev_providers = args.get("providers") if isinstance(args.get("providers"), list) else None
+        rev_frame_secs = args.get("frame_secs") if isinstance(args.get("frame_secs"), list) else None
         has_reverse = bool(rev_mid > 0 or rev_vid > 0 or rev_fp or rev_url or rev_artifact)
         if not q_imgs and not has_reverse:
             return "Нет запроса или изображения для поиска."
@@ -347,6 +371,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 rev_call_kw["regions"] = rev_regions
             if rev_providers:
                 rev_call_kw["providers"] = rev_providers
+            if rev_frame_secs:
+                rev_call_kw["frame_secs"] = rev_frame_secs
             coros.append(executor._do_reverse_image_search(**rev_call_kw))
         raw_all = list(await asyncio.gather(*coros, return_exceptions=True))
         raw_img_datas = raw_all[: len(q_imgs)]

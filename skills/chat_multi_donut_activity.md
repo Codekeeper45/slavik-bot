@@ -19,14 +19,8 @@ TOP_N = 20
 OUT_PATH = "/workspace/chat_activity_donuts.png"
 TITLE = "Активность чата · последние сообщения"
 
-# --- Быстрое получение данных за ~10 мс через chat_sql (вместо медленной выгрузки 6000 словарей!) ---
-# Можно взять агрегат по последним N сообщениям прямо в SQL:
-# res = chat_sql("""
-#   WITH last_n AS (SELECT sender_name, text FROM chat_messages WHERE is_tg_bot=0 ORDER BY msg_id DESC LIMIT 6000)
-#   SELECT sender_name, COUNT(*) AS msgs, SUM(char_len(text)) AS chars, SUM(word_count(text)) AS words
-#   FROM last_n WHERE sender_name != '' GROUP BY sender_name ORDER BY msgs DESC LIMIT 20
-# """)
-# Или, если нужны сырые сообщения (например с фильтрацией по датам/топикам): msgs = chat_recent(limit=6000) (использует быстрый SQLite fast-path!)
+# --- Быстрое получение данных за ~10 мс через chat_recent / chat_sql ---
+msgs = chat_recent(limit=6000)
 
 def clean_nick(name: str, username: str = "", max_len: int = 22) -> str:
     """Используй встроенный clean_plot_label() (с проверкой глифов DejaVuSans, NFKC и fallback на @username для символьных ников вроде ꧁!)."""
@@ -36,24 +30,27 @@ def clean_nick(name: str, username: str = "", max_len: int = 22) -> str:
 msgs_by = Counter()
 chars_by = Counter()
 words_by = Counter()
+meta_by_uid = {}
 
 for m in msgs:
-    name = m.get("sender_name")
-    if not name:
+    uid = m.get("sender_id") or m.get("sender_name")
+    name = m.get("sender_name") or ""
+    if not uid or (not name and not m.get("sender_username")):
         continue
+    meta_by_uid[uid] = (name, m.get("sender_username") or "")
     txt = m.get("text") or ""
-    msgs_by[name] += 1
-    chars_by[name] += len(txt)
-    words_by[name] += len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", txt))
+    msgs_by[uid] += 1
+    chars_by[uid] += len(txt)
+    words_by[uid] += len(re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", txt))
 
 if not msgs_by:
     raise RuntimeError("Нет данных для построения графиков")
 
-# Единый порядок участников: по сообщениям (топ-N), чтобы легенды были сопоставимы
-ordered = [n for n, _ in msgs_by.most_common(TOP_N)]
+# Единый порядок участников по UID: по сообщениям (топ-N), тёзки не схлопываются
+ordered = [uid for uid, _ in msgs_by.most_common(TOP_N)]
 
 def series(counter):
-    return [counter.get(n, 0) for n in ordered]
+    return [counter.get(u, 0) for u in ordered]
 
 datasets = [
     ("Сообщения", series(msgs_by)),
@@ -79,8 +76,8 @@ for ax, (title, vals) in zip(axes, datasets):
         wedgeprops=dict(width=0.42, edgecolor="white", linewidth=1),
     )
     legend_labels = [
-        f"{i+1}. {clean_nick(n)} · {v:,}"
-        for i, (n, v) in enumerate(zip(ordered, vals))
+        f"{i+1}. {clean_nick(*meta_by_uid[u])} · {v:,}"
+        for i, (u, v) in enumerate(zip(ordered, vals))
     ]
     ax.legend(
         wedges, legend_labels,

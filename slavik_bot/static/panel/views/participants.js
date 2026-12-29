@@ -316,33 +316,69 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
     value: Array.isArray(dBound.rules) ? dBound.rules.join(", ") : (dBound.rules || ""),
   });
 
+  const initialDosState = {
+    pronouns: dIdent.pronouns || "",
+    age_note: dIdent.age_note || "",
+    role: dIdent.role || "",
+    appearance_summary: dApp.summary || "",
+    vibe: dChar.vibe || "",
+    hobbies: Array.isArray(dIntr.hobbies) ? dIntr.hobbies.join(", ") : (dIntr.hobbies || ""),
+    slavik_look: dPrefs.slavik_look || "",
+    art_style: dPrefs.art_style || "",
+    interaction_style: dPrefs.interaction_style || dPrefs.reply_format || "",
+    lore_highlights: dLore.highlights || "",
+    minor_flag: Boolean(dBound.minor_flag),
+    no_shipping: Boolean(dBound.no_shipping),
+    no_nsfw: Boolean(dBound.no_nsfw),
+    rules: Array.isArray(dBound.rules) ? dBound.rules.join(", ") : (dBound.rules || ""),
+  };
   const saveDosBtn = el("button", { class: "btn primary sm", text: "Сохранить анкету" });
   saveDosBtn.addEventListener("click", async () => {
     try {
       const splitList = (s) => String(s || "").split(",").map((x) => x.trim()).filter(Boolean);
-      const sections = {
-        identity: {
-          pronouns: dosPronInp.value.trim() || null,
-          age_note: dosAgeInp.value.trim() || null,
-          role: dosRoleInp.value.trim() || null,
-        },
-        appearance: { summary: dosAppInp.value.trim() || null },
-        character: { vibe: dosVibeInp.value.trim() || null },
-        interests: { hobbies: splitList(dosHobInp.value) },
-        preferences: {
-          ...dPrefs,
-          slavik_look: dosPrefSlavikInp.value.trim() || null,
-          art_style: dosPrefArtInp.value.trim() || null,
-          interaction_style: dosPrefStyleInp.value.trim() || null,
-        },
-        lore: { highlights: dosLoreInp.value.trim() || null },
-        boundaries: {
-          minor_flag: dosMinorChk.checked ? true : null,
-          no_shipping: dosNoShipChk.checked ? true : null,
-          no_nsfw: dosNoNsfwChk.checked ? true : null,
-          rules: splitList(dosRulesInp.value),
-        },
+      const normList = (s) => JSON.stringify(splitList(s));
+      const sections = {};
+      const putDiff = (sec, key, curVal, initVal, asList = false, asBool = false) => {
+        if (asBool) {
+          if (Boolean(curVal) !== Boolean(initVal)) {
+            sections[sec] = sections[sec] || {};
+            sections[sec][key] = curVal ? true : null;
+          }
+          return;
+        }
+        if (asList) {
+          if (normList(curVal) !== normList(initVal)) {
+            const arr = splitList(curVal);
+            sections[sec] = sections[sec] || {};
+            sections[sec][key] = arr.length ? arr : null;
+          }
+          return;
+        }
+        const cTrim = String(curVal || "").trim();
+        const iTrim = String(initVal || "").trim();
+        if (cTrim !== iTrim) {
+          sections[sec] = sections[sec] || {};
+          sections[sec][key] = cTrim || null;
+        }
       };
+      putDiff("identity", "pronouns", dosPronInp.value, initialDosState.pronouns);
+      putDiff("identity", "age_note", dosAgeInp.value, initialDosState.age_note);
+      putDiff("identity", "role", dosRoleInp.value, initialDosState.role);
+      putDiff("appearance", "summary", dosAppInp.value, initialDosState.appearance_summary);
+      putDiff("character", "vibe", dosVibeInp.value, initialDosState.vibe);
+      putDiff("interests", "hobbies", dosHobInp.value, initialDosState.hobbies, true);
+      putDiff("preferences", "slavik_look", dosPrefSlavikInp.value, initialDosState.slavik_look);
+      putDiff("preferences", "art_style", dosPrefArtInp.value, initialDosState.art_style);
+      putDiff("preferences", "interaction_style", dosPrefStyleInp.value, initialDosState.interaction_style);
+      putDiff("lore", "highlights", dosLoreInp.value, initialDosState.lore_highlights);
+      putDiff("boundaries", "minor_flag", dosMinorChk.checked, initialDosState.minor_flag, false, true);
+      putDiff("boundaries", "no_shipping", dosNoShipChk.checked, initialDosState.no_shipping, false, true);
+      putDiff("boundaries", "no_nsfw", dosNoNsfwChk.checked, initialDosState.no_nsfw, false, true);
+      putDiff("boundaries", "rules", dosRulesInp.value, initialDosState.rules, true);
+      if (!Object.keys(sections).length) {
+        toast("Изменений в анкете нет", "info");
+        return;
+      }
       await apiFetch(`/api/v2/chats/${cid}/dossiers/${encodeURIComponent(`u:${uid}`)}`, {
         method: "PATCH",
         body: {
@@ -352,6 +388,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
           username: unInp.value.trim().replace(/^@/, "") || port.username || "",
           sections,
           merge_lists: false,
+          expected_updated_at: dos.updated_at ? Number(dos.updated_at) : null,
         },
       });
       toast("Анкета сохранена", "ok");
@@ -441,7 +478,7 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
     if (!nm) return toast("Введи имя ОСа", "warn");
     const slug = nm.toLowerCase().replace(/[^a-zа-яё0-9_]+/gi, "_").replace(/^_+|_+$/g, "") || "oc";
     try {
-      await apiFetch(`/api/v2/chats/${cid}/dossiers/${encodeURIComponent(`oc:${slug}`)}`, {
+      await apiFetch(`/api/v2/chats/${cid}/dossiers/${encodeURIComponent(`oc:${uid}:${slug}`)}`, {
         method: "PATCH",
         body: {
           entity_kind: "oc",

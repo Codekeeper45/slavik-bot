@@ -600,11 +600,80 @@ class ChatHistoryMixin:
                     start_utc = start_dt.astimezone(timezone.utc) if start_dt else None
                     end_utc = end_dt.astimezone(timezone.utc) if end_dt else None
 
+                    async def _iter_server_topic_search(kw: dict[str, Any], tid_v: int, lim_v: int):
+                        """Use MTProto SearchRequest(top_msg_id=tid) instead of Telethon's iter_messages(reply_to=tid, search=...),
+                        which silently falls back to GetRepliesRequest and downloads the ENTIRE forum topic client-side!"""
+                        from telethon import functions as _tl_fn, types as _tl_ty
+                        peer = await self.ctx.client.get_input_entity(self.ctx.chat_id)
+                        from_ent = None
+                        if kw.get("from_user"):
+                            try:
+                                from_ent = await self.ctx.client.get_input_entity(kw["from_user"])
+                            except Exception:
+                                from_ent = None
+                        flt = kw.get("filter") or _tl_ty.InputMessagesFilterEmpty()
+                        off_id = int(kw.get("offset_id") or 0)
+                        min_i = int(kw.get("min_id") or 0)
+                        max_dt = kw.get("offset_date")
+                        yielded = 0
+                        while yielded < lim_v:
+                            page_sz = min(100, lim_v - yielded)
+                            req = _tl_fn.messages.SearchRequest(
+                                peer=peer,
+                                q=str(kw.get("search") or ""),
+                                filter=flt,
+                                min_date=None,
+                                max_date=max_dt,
+                                offset_id=off_id,
+                                add_offset=0,
+                                limit=page_sz,
+                                max_id=0,
+                                min_id=min_i,
+                                hash=0,
+                                from_id=from_ent,
+                                top_msg_id=int(tid_v),
+                            )
+                            resp = await self.ctx.client(req)
+                            msgs_p = list(getattr(resp, "messages", None) or ())
+                            if not msgs_p:
+                                break
+                            users_map = {int(u.id): u for u in (getattr(resp, "users", None) or ()) if getattr(u, "id", None)}
+                            chats_map = {int(ch.id): ch for ch in (getattr(resp, "chats", None) or ()) if getattr(ch, "id", None)}
+                            for mp in msgs_p:
+                                # Attach cached sender entity when present so _get_sender_fast never calls get_entity
+                                sid_p = getattr(mp, "sender_id", None)
+                                if sid_p and getattr(mp, "_sender", None) is None:
+                                    ent_p = users_map.get(int(sid_p)) or chats_map.get(abs(int(sid_p)))
+                                    if ent_p is not None:
+                                        try:
+                                            mp._sender = ent_p
+                                        except Exception:
+                                            pass
+                                yield mp
+                                yielded += 1
+                                if yielded >= lim_v:
+                                    break
+                            last_id = int(getattr(msgs_p[-1], "id", 0) or 0)
+                            if len(msgs_p) < page_sz or not last_id or last_id == off_id:
+                                break
+                            off_id = last_id
+
                     async def _run_iter(kw: dict[str, Any], local_media_filter: bool, _tid_hint: int = target_tid, _elim: int = eff_term_lim) -> int:
                         nonlocal hit_server_cap
                         added_here = 0
                         scanned_here = 0
-                        async for m in self.ctx.client.iter_messages(self.ctx.chat_id, **kw):
+                        use_srv_topic_search = bool(
+                            _tid_hint > 0
+                            and (kw.get("search") or kw.get("from_user") or kw.get("filter"))
+                            and not kw.get("reverse")
+                            and callable(self.ctx.client)
+                            and hasattr(self.ctx.client, "get_input_entity")
+                        )
+                        if use_srv_topic_search:
+                            msg_stream = _iter_server_topic_search(kw, _tid_hint, _elim)
+                        else:
+                            msg_stream = self.ctx.client.iter_messages(self.ctx.chat_id, **kw)
+                        async for m in msg_stream:
                             if not m:
                                 continue
                             scanned_here += 1
@@ -933,6 +1002,87 @@ class ChatHistoryMixin:
         if c.client is not None:
             for target_tid in iter_topic_targets:
                 for q_term in terms:
+                    if target_tid > 0:
+                        # Server-side SearchRequest(top_msg_id=target_tid) avoids Telethon's GetRepliesRequest full-topic scan!
+                        try:
+                            from telethon.tl.functions.messages import SearchRequest
+                            from telethon.tl.types import InputMessagesFilterEmpty
+
+                            peer = await c.client.get_input_entity(c.chat_id)
+                            from_peer = await c.client.get_input_entity(from_user_id) if from_user_id else None
+                            off_id = 0
+                            page_n = 0
+                            while len(matches) < cap and page_n < 15:
+                                page_n += 1
+                                req_cm = SearchRequest(
+                                    peer=peer,
+                                    q=q_term,
+                                    filter=InputMessagesFilterEmpty(),
+                                    min_date=None,
+                                    max_date=None,
+                                    offset_id=off_id,
+                                    add_offset=0,
+                                    limit=min(100, cap - len(matches)),
+                                    max_id=0,
+                                    min_id=0,
+                                    hash=0,
+                                    from_id=from_peer,
+                                    top_msg_id=int(target_tid),
+                                )
+                                res_s = await c.client(req_cm)
+                                if page_n == 1:
+                                    tot_i = int(getattr(res_s, "count", 0) or len(getattr(res_s, "messages", None) or []))
+                                    server_totals[f"{q_term} [topic={target_tid}]"] = tot_i
+                                batch_m = list(getattr(res_s, "messages", None) or [])
+                                if not batch_m:
+                                    break
+                                users_map = {int(u.id): u for u in (getattr(res_s, "users", None) or []) if getattr(u, "id", None)}
+                                for m in batch_m:
+                                    if not m or getattr(m, "id", None) is None or int(m.id) in seen_ids:
+                                        continue
+                                    mid_i = int(m.id)
+                                    sid_m = int(getattr(getattr(m, "from_id", None), "user_id", 0) or getattr(m, "sender_id", 0) or 0)
+                                    u_obj = users_map.get(sid_m)
+                                    if u_obj is not None:
+                                        sname_m = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip() or (getattr(u_obj, "username", "") or str(sid_m))
+                                        sun_m = str(getattr(u_obj, "username", "") or "")
+                                    else:
+                                        sid_m, sname_m, sun_m = await self._extract_tg_sender(m, sender_cache)
+                                    if sender.strip() and not from_user_id:
+                                        if name_match_score(sender.strip(), sname_m, sun_m) < 0.72:
+                                            continue
+                                    txt_m = (getattr(m, "message", None) or getattr(m, "raw_text", None) or "").strip()
+                                    seen_ids.add(mid_i)
+                                    c.verified_msg_ids.add(mid_i)
+                                    mtid = self._msg_topic_id(m) or int(target_tid)
+                                    ts_m = m.date.timestamp() if getattr(m, "date", None) else 0.0
+                                    dt_m = m.date.astimezone(TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if getattr(m, "date", None) else ""
+                                    matches.append({
+                                        "msg_id": mid_i,
+                                        "sender_id": sid_m,
+                                        "sender": sname_m,
+                                        "username": sun_m,
+                                        "topic_id": mtid,
+                                        "topic_title": topic_title_map.get(mtid, ""),
+                                        "ts": int(ts_m),
+                                        "date_local": dt_m,
+                                        "text": txt_m[:200],
+                                    })
+                                    if len(matches) >= cap:
+                                        break
+                                last_id = min(int(m.id) for m in batch_m if getattr(m, "id", None) is not None)
+                                if len(batch_m) < 100 or last_id == off_id:
+                                    break
+                                off_id = last_id
+                            continue
+                        except FloodWaitError as fw:
+                            log.warning("count_mentions SearchRequest FloodWait %ss (q=%r), keeping %d matches", fw.seconds, q_term, len(matches))
+                            if fw.seconds <= 6:
+                                await asyncio.sleep(fw.seconds + 1)
+                            continue
+                        except Exception as e_sr:
+                            log.debug("count_mentions SearchRequest(top_msg_id=%s) fallback: %s", target_tid, e_sr)
+
                     # 1) Fast exact server total count via get_messages(..., limit=0).total
                     try:
                         cnt_kw: dict[str, Any] = {"search": q_term, "limit": 0}
@@ -1171,8 +1321,47 @@ class ChatHistoryMixin:
                 "is_target": (rid == mid),
             }
 
-        # 1. Live Telethon window fetch (when client available)
-        if self.ctx.client is not None:
+        # 1. SQLite-first fast-path: if local `slavik.db` already has target `mid` and surrounding context,
+        # serve immediately in <5ms with ZERO Telegram GetHistoryRequest FloodWait!
+        db_has_target = False
+        if self.ctx.db is not None and getattr(self.ctx.db, "conn", None) is not None:
+            try:
+                async with self.ctx.db.conn.execute(
+                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
+                       FROM (
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
+                         FROM messages WHERE chat_id=? AND msg_id <= ? ORDER BY msg_id DESC LIMIT ?
+                       )
+                       UNION
+                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
+                       FROM (
+                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
+                         FROM messages WHERE chat_id=? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?
+                       )
+                       ORDER BY msg_id ASC""",
+                    (self.ctx.chat_id, mid, neighbor_b + 1, self.ctx.chat_id, mid, neighbor_a),
+                ) as cur:
+                    db_rows = await cur.fetchall()
+                for r in db_rows:
+                    d_r = _fmt_db_row(r)
+                    by_id[d_r["msg_id"]] = d_r
+                    self.ctx.verified_msg_ids.add(d_r["msg_id"])
+                db_has_target = (mid in by_id)
+            except Exception as dbe:
+                log.debug("chat_read_context DB fast-path error: %s", dbe)
+
+        _before_cnt = sum(1 for k in by_id if k < mid)
+        _after_cnt = sum(1 for k in by_id if k > mid)
+        _need_live_fetch = (
+            self.ctx.client is not None
+            and (
+                not db_has_target
+                or (_before_cnt < min(neighbor_b, 3) and mid > 5)
+                or (is_thread and _after_cnt < min(neighbor_a, 3))
+            )
+        )
+        # 2. Live Telethon fetch ONLY when local SQLite lacks the target or surrounding window!
+        if _need_live_fetch:
             try:
                 before_msgs: list[Any] = []
                 async for m in self.ctx.client.iter_messages(self.ctx.chat_id, offset_id=mid, limit=neighbor_b):
@@ -1189,30 +1378,6 @@ class ChatHistoryMixin:
                 live_after_ids = [int(m.id) for m in after_msgs if m]
             except Exception as e:
                 log.debug("chat_read_context live error: %s", e)
-
-        # 2. Local SQLite fallback if live fetch returned empty
-        if not by_id and self.ctx.db is not None and getattr(self.ctx.db, "conn", None) is not None:
-            try:
-                async with self.ctx.db.conn.execute(
-                    """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
-                       FROM (
-                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
-                         FROM messages WHERE chat_id=? AND msg_id <= ? ORDER BY msg_id DESC LIMIT ?
-                       )
-                       UNION
-                       SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
-                       FROM (
-                         SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
-                         FROM messages WHERE chat_id=? AND msg_id > ? ORDER BY msg_id ASC LIMIT ?
-                       )
-                       ORDER BY msg_id ASC""",
-                    (self.ctx.chat_id, mid, b + 1, self.ctx.chat_id, mid, a),
-                ) as cur:
-                    for r in await cur.fetchall():
-                        d_r = _fmt_db_row(r)
-                        by_id[d_r["msg_id"]] = d_r
-            except Exception as dbe:
-                log.debug("chat_read_context DB fallback error: %s", dbe)
 
         if not by_id:
             return []

@@ -845,12 +845,15 @@ def layout_ref_slots_multi(
     return ex, singles, sheets, dropped + extra_drop
 
 
-def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:
-    """One high-detail reference image with several chat members' avatars, each tile captioned with the member's name, so a group
-    scene can carry more people than the generator has image slots."""
+def make_avatar_cast_sheet_detailed(
+    items: Sequence[tuple[str, bytes, str]], tile: int = 256
+) -> tuple[Optional[tuple[bytes, str]], list[int], list[int]]:
+    """Build a captioned cast-sheet image and return `(sheet_or_None, ok_indices, failed_indices)`.
+    Never fabricates a blank sheet when zero avatars decode successfully."""
     from PIL import ImageOps as _ImgOps
-    decoded: list[tuple[str, Image.Image]] = []
-    for label, raw, _mime in items:
+    decoded: list[tuple[int, str, Image.Image]] = []
+    failed_indices: list[int] = []
+    for idx, (label, raw, _mime) in enumerate(items):
         try:
             with Image.open(io.BytesIO(raw)) as im0:
                 im = _ImgOps.exif_transpose(im0)
@@ -861,32 +864,43 @@ def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 
                 else:
                     rgb = im.convert("RGB")
                 rgb.thumbnail((tile - 8, tile - 8), Image.Resampling.LANCZOS)
-                decoded.append((str(label or ""), rgb))
+                decoded.append((idx, str(label or ""), rgb))
         except Exception:
+            failed_indices.append(idx)
             continue
     if not decoded:
-        buf = io.BytesIO()
-        Image.new("RGB", (tile, tile), (32, 36, 44)).save(buf, format="JPEG", quality=92)
-        return buf.getvalue(), "image/jpeg"
+        return None, [], failed_indices
     n = len(decoded)
     cols = min(4, max(2, math.ceil(math.sqrt(n))))
     rows = math.ceil(n / cols)
     cap_h = 40 if tile >= 360 else 34
     sheet = Image.new("RGB", (cols * tile, rows * (tile + cap_h)), (24, 27, 34))
     draw = ImageDraw.Draw(sheet)
-    font = _load_bold_font(18 if tile >= 360 else 15)
-    max_cap_px = tile - 16
-    for i, (label, rgb) in enumerate(decoded):
-        x0, y0 = (i % cols) * tile, (i // cols) * (tile + cap_h)
-        sheet.paste(rgb, (x0 + (tile - rgb.width) // 2, y0 + cap_h + (tile - rgb.height) // 2))
-        clean = re.sub(r"\s+", " ", label).strip()[:28]
-        txt = f"{i + 1}. {clean}"
-        # Trim caption so it never bleeds across into the adjacent tile
-        while len(txt) > 5 and draw.textlength(txt, font=font) > max_cap_px:
-            txt = txt[:-2].rstrip() + "…"
-        draw.text((x0 + 8, y0 + 10), txt, fill=(255, 238, 130), font=font)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 20 if tile >= 360 else 16)
+    except Exception:
+        font = ImageFont.load_default()
+    for pos, (_idx, lbl, rgb) in enumerate(decoded):
+        r, c = divmod(pos, cols)
+        x0, y0 = c * tile, r * (tile + cap_h)
+        ox = x0 + (tile - rgb.width) // 2
+        oy = y0 + (tile - rgb.height) // 2
+        sheet.paste(rgb, (ox, oy))
+        draw.rectangle([x0, y0 + tile, x0 + tile, y0 + tile + cap_h], fill=(16, 18, 24))
+        cap = f"{pos + 1}. {lbl[:22]}"
+        draw.text((x0 + 8, y0 + tile + 8), cap, fill=(242, 245, 250), font=font)
     buf = io.BytesIO()
     sheet.save(buf, format="JPEG", quality=92, optimize=True)
+    return (buf.getvalue(), "image/jpeg"), [i for i, _, _ in decoded], failed_indices
+
+
+def make_avatar_cast_sheet(items: Sequence[tuple[str, bytes, str]], tile: int = 256) -> tuple[bytes, str]:
+    """Backwards-compatible wrapper returning `(jpeg_bytes, 'image/jpeg')`."""
+    res, _, _ = make_avatar_cast_sheet_detailed(items, tile=tile)
+    if res is not None:
+        return res
+    buf = io.BytesIO()
+    Image.new("RGB", (tile, tile), (32, 36, 44)).save(buf, format="JPEG", quality=92)
     return buf.getvalue(), "image/jpeg"
 
 

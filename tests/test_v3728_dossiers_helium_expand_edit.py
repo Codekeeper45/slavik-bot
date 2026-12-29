@@ -160,7 +160,7 @@ async def test_dossiers_epistemic_veto_federation_art_and_forget_me(tmp_path: Pa
             stance="self_confirmed",
             actor_uid=606,
         )
-        assert r_oc["ok"] and r_oc["entity_key"] == "oc:звёздочка"
+        assert r_oc["ok"] and r_oc["entity_key"] == "oc:606:звёздочка"
         hints, vis_slugs = await get_art_dossier_hints(eng, cid, names=["Звёздочка"])
         assert any("синий шарф" in h for h in hints)
         assert "riya_star" in vis_slugs
@@ -280,6 +280,8 @@ def test_burst_sender_expand_block_rendering_and_no_split():
 
 @pytest.mark.asyncio
 async def test_mention_allows_edit_but_forbids_full_delete():
+    from telethon.tl.types import MessageEntityMentionName
+
     me = SimpleNamespace(id=6783932220)
     now_dt = datetime.datetime.now(datetime.timezone.utc)
     bot_msg = SimpleNamespace(
@@ -287,6 +289,7 @@ async def test_mention_allows_edit_but_forbids_full_delete():
         sender_id=me.id,
         date=now_dt,
         raw_text="Подтверждённый:\n• Рия × Стрелок\nМаловероятный:\n• Postavshchik × Усатый Шпион",
+        entities=[MessageEntityMentionName(offset=52, length=12, user_id=77777)],
         reply_to=SimpleNamespace(reply_to_msg_id=829843),
     )
 

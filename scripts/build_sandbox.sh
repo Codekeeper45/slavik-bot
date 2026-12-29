@@ -30,6 +30,12 @@ if [[ ! -d "${IMG_DIR}" ]]; then
   exit 1
 fi
 
+# Reproducible clean-checkout guard: if gitignored offline wheel/site_packages cache is absent,
+# create an empty directory so COPY doesn't abort and base image falls back to pip packages.
+if [[ ! -d "${IMG_DIR}/site_packages" ]]; then
+  mkdir -p "${IMG_DIR}/site_packages"
+fi
+
 echo "==> Building Slavik Sandbox chain via ${ENGINE} (context: ${IMG_DIR})"
 run_cmd "${ENGINE}" build -f "${IMG_DIR}/Dockerfile"        -t slavik-sandbox:v4.3-base "${IMG_DIR}"
 run_cmd "${ENGINE}" build -f "${IMG_DIR}/Dockerfile.extend" -t slavik-sandbox:latest    "${IMG_DIR}"

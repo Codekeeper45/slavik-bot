@@ -66,6 +66,7 @@ class DossierPatchReq(BaseModel):
     sections: dict[str, dict[str, Any]] = {}
     share_scope: str = ""
     merge_lists: bool = False
+    expected_updated_at: Optional[float] = None
 
 
 class RelationUpsertReq(BaseModel):
@@ -383,7 +384,7 @@ def build_router(pctx: PanelContext) -> APIRouter:
     async def patch_dossier_ep(chat_id: int, entity_key: str, req: DossierPatchReq) -> dict[str, Any]:
         eng = _get_engine(pctx)
         from ...memory_engine.dossiers import upsert_dossier_fields
-        return await upsert_dossier_fields(
+        res_p = await upsert_dossier_fields(
             eng,
             chat_id=int(chat_id),
             entity_kind=req.entity_kind,
@@ -400,7 +401,18 @@ def build_router(pctx: PanelContext) -> APIRouter:
             is_admin=True,
             share_scope=req.share_scope,
             merge_lists=bool(req.merge_lists),
+            expected_updated_at=req.expected_updated_at,
         )
+        if res_p.get("conflict"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "stale_dossier",
+                    "message": "Анкета была обновлена после открытия карточки — перезагрузи карточку перед сохранением.",
+                    "current_updated_at": res_p.get("current_updated_at"),
+                },
+            )
+        return res_p
 
     @router.post("/chats/{chat_id}/relations")
     async def upsert_relation_ep(chat_id: int, req: RelationUpsertReq) -> dict[str, Any]:

@@ -249,16 +249,34 @@ class ToolDispatchMixin:
                         or DEFAULT_STYLE_COACH_MODEL
                     )
                     recent_adv = await c.db.get_recent_messages(
-                        c.chat_id, limit=(20 if mode_sc == "theory" else 12), thread_id=(int(c.thread_id) if c.thread_id else None)
+                        c.chat_id,
+                        limit=(20 if mode_sc == "theory" else 12),
+                        thread_id=(int(getattr(c, "thread_id", 0) or 0) or None),
                     )
                     dossier_digest = ""
-                    if c.memory_engine is not None:
+                    eff_adv_nsfw = bool(c.chat.get("allow_nsfw", 0))
+                    if getattr(c, "memory_engine", None) is not None:
                         try:
-                            from ..memory_engine.dossiers import format_chat_dossiers_digest
+                            from ..memory_engine.dossiers import format_chat_dossiers_digest_with_meta
+                            from ..llm import escalate_ihkdev_nsfw
+                            origin_dm = bool(getattr(c, "effective_origin_is_dm", getattr(c, "is_dm", False)))
+                            is_dm_scoped_group = bool(origin_dm and not getattr(c, "is_dm", False))
                             extra_cids_sc = list(getattr(c, "shared_group_ids", None) or ()) if getattr(c, "is_dm", False) else []
-                            dossier_digest = await format_chat_dossiers_digest(
-                                c.memory_engine, c.chat_id, extra_chat_ids=extra_cids_sc, max_chars=1800
+                            dossier_digest, dos_src_cids = await format_chat_dossiers_digest_with_meta(
+                                c.memory_engine,
+                                c.chat_id,
+                                extra_chat_ids=extra_cids_sc,
+                                max_chars=1800,
+                                federated_only=is_dm_scoped_group,
                             )
+                            if not eff_adv_nsfw and dos_src_cids and c.db is not None:
+                                for scid in dos_src_cids:
+                                    if int(scid) != int(c.chat_id):
+                                        sc_row = await c.db.get_chat(int(scid))
+                                        if sc_row and sc_row.get("allow_nsfw"):
+                                            eff_adv_nsfw = True
+                                            escalate_ihkdev_nsfw()
+                                            break
                         except Exception:
                             dossier_digest = ""
                     res_adv = await generate_multimodal_advisor_advice(
@@ -274,8 +292,8 @@ class ToolDispatchMixin:
                         attachments=adv_atts,
                         model=adv_mdl,
                         fallback_model=adv_fb,
-                        allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
-                        owner_id=int(c.settings.owner_id or 0),
+                        allow_nsfw=eff_adv_nsfw,
+                        owner_id=int(getattr(getattr(c, "settings", None), "owner_id", 0) or 0),
                         timeout=(26.0 if (adv_atts or mode_sc == "theory") else 16.0),
                         trigger_text=str(getattr(c, "trigger_text", "") or ""),
                         sender_name=str(getattr(c, "sender_name", "") or ""),
@@ -365,7 +383,7 @@ class ToolDispatchMixin:
                             allow_reactions=bool(c.chat.get("allow_reactions", 1)),
                             is_owner=bool(c.is_owner_verified),
                             is_dm=_sc_is_dm,
-                            owner_id=int(c.settings.owner_id or 0),
+                            owner_id=int(getattr(getattr(c, "settings", None), "owner_id", 0) or 0),
                             timeout=12.0,
                             consult_request=req_sc, extra_context=card,
                         )
@@ -614,6 +632,9 @@ class ToolDispatchMixin:
                             "warm_reused": bool(_rsrc.get("warm_reused", int(_rsrc.get("boot_ms") or 0) == 0)),
                         },
                     )
+                _sub_ledger = res.get("sub_rpc_ledger") if isinstance(res.get("sub_rpc_ledger"), list) else []
+                if _sub_ledger:
+                    record_call_effect("sub_rpc_ledger", _sub_ledger[:40])
                 raw_parts = []
                 if res.get("stdout"):
                     raw_parts.append(f"STDOUT:\n{res['stdout'][:220000]}")
@@ -622,7 +643,11 @@ class ToolDispatchMixin:
                 if res.get("stderr"):
                     raw_parts.append(f"STDERR:\n{res['stderr'][:16000]}")
                 if raw_parts:
-                    set_call_raw_out("\n".join(raw_parts))
+                    full_raw = "\n".join(raw_parts)
+                    set_call_raw_out(full_raw)
+                    if len(full_raw) > 5500 and isinstance(getattr(c, "tool_results", None), dict):
+                        rk_py = f"res#{len(c.tool_results) + 1}"
+                        c.tool_results[rk_py] = full_raw
                 parts = []
                 if res.get("stdout"):
                     parts.append(f"STDOUT:\n{res['stdout'][:6000]}")
@@ -634,6 +659,14 @@ class ToolDispatchMixin:
                     parts.append(f"WORKSPACE FILES: {', '.join(res['files'][:20])}")
                 if res.get("vars"):
                     parts.append(f"PERSISTENT VARS: {', '.join(res['vars'][:20])}")
+                if _sub_ledger:
+                    _b_cnt = sum(1 for x in _sub_ledger if x.get("batch"))
+                    _ok_cnt = sum(1 for x in _sub_ledger if x.get("ok"))
+                    parts.append(
+                        f"SUB-RPC: {len(_sub_ledger)} ({_ok_cnt} ok"
+                        + (f", {_b_cnt} batch" if _b_cnt else "")
+                        + ")"
+                    )
                 if c.repl_notes:
                     parts.append("ЗАМЕТКИ: " + " | ".join(c.repl_notes[:4]))
                     c.repl_notes.clear()

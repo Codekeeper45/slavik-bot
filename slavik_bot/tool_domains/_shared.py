@@ -288,38 +288,35 @@ def _msg_file_size(msg) -> int:
 
 
 async def _sender_mentioned_in_msg(c, m) -> bool:
-    """True if the requesting non-owner participant is explicitly mentioned in Slavik's message text."""
-    txt = str(getattr(m, "raw_text", None) or getattr(m, "text", None) or "").lower()
-    if not txt.strip():
-        return False
-    terms: list[str] = []
+    """True ONLY if the requesting non-owner participant is genuinely mentioned via Telegram entity or explicit `@username`.
+    Never matches plain display-name substrings in ordinary prose (e.g. nickname 'Итоги' inside 'Итоги дня')."""
+    uid = int(getattr(c, "sender_id", 0) or 0)
     un = str(getattr(c, "sender_username", "") or "").strip().lstrip("@").lower()
-    if len(un) >= 3:
-        terms.append(un)
-    sn = str(getattr(c, "sender_name", "") or "").strip()
-    if sn:
-        from ..memory_engine.dossiers import extract_nick_signals
-        sig = extract_nick_signals(sn)
-        for al in sig.get("aliases") or ():
-            if len(al) >= 3:
-                terms.append(al.lower())
-        if len(sn) >= 3:
-            terms.append(sn.lower())
-    if getattr(c, "memory_engine", None) is not None and int(getattr(c, "sender_id", 0) or 0) > 0:
-        try:
-            cur = await c.memory_engine.ro_conn.execute(
-                "SELECT alias_norm, display FROM entity_aliases WHERE chat_id = ? AND user_id = ? LIMIT 10",
-                (int(c.chat_id), int(c.sender_id)),
-            )
-            for row in await cur.fetchall():
-                for v in (row["alias_norm"], row["display"]):
-                    sv = str(v or "").strip().lower()
-                    if len(sv) >= 3:
-                        terms.append(sv)
-        except Exception:
-            pass
-    for term in dict.fromkeys(terms):
-        if re.search(rf"(?<![a-zа-яё0-9_]){re.escape(term)}(?![a-zа-яё0-9_])", txt):
+    txt = str(getattr(m, "raw_text", None) or getattr(m, "text", None) or "")
+    entities = list(getattr(m, "entities", None) or ())
+    for ent in entities:
+        ename = type(ent).__name__
+        if ename in ("MessageEntityMentionName", "InputMessageEntityMentionName"):
+            if uid > 0 and int(getattr(ent, "user_id", 0) or 0) == uid:
+                return True
+        elif ename == "MessageEntityTextUrl":
+            u_href = str(getattr(ent, "url", "") or "").strip().lower()
+            if uid > 0 and f"tg://user?id={uid}" in u_href:
+                return True
+            if un and re.search(rf"https?://(?:www\.)?t\.me/{re.escape(un)}(?:$|[/?#])", u_href):
+                return True
+        elif ename == "MessageEntityMention" and un:
+            try:
+                off = int(getattr(ent, "offset", 0) or 0)
+                ln = int(getattr(ent, "length", 0) or 0)
+                seg = txt[off : off + ln].strip().lstrip("@").lower()
+                if seg == un:
+                    return True
+            except Exception:
+                pass
+    # Also accept explicit `@username` token when entities aren't hydrated (e.g., synthetic/mocked messages)
+    if un and len(un) >= 3 and txt:
+        if re.search(rf"(?<![a-zA-Z0-9_])@{re.escape(un)}(?![a-zA-Z0-9_])", txt, re.I):
             return True
     return False
 

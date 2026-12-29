@@ -857,17 +857,55 @@ _IHKDEV_BORDERLINE_RE = re.compile(
 )
 
 
+def _is_trusted_static_system_prompt(text: str) -> bool:
+    """Detect built-in static Slavik / advisor system prompts whose safety policy phrases must not hijack AUP windows."""
+    head = (text or "")[:1200]
+    return any(
+        marker in head
+        for marker in (
+            "Ты — Славик",
+            "Ты — скрытый советник Славика",
+            "Ты — скрытый творческий советник Славика",
+            "Ты — стиль-коуч Славика",
+            "Ты — режиссёр и арт-директор",
+            "ПСИХОЛОГИЧЕСКОЕ ЯДРО",
+            "РЕЧЕВАЯ ДНК",
+        )
+    )
+
+
 def _extract_ihkdev_scan_payload(
     messages: Sequence[dict[str, Any]],
     *,
     prompt_text: str = "",
     inline_images: Optional[list[tuple[bytes, str]]] = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Extract text, audio and up to six inline images for Decisions. Flag anything unverifiable."""
-    chunks: list[str] = []
+    """Backward-compatible wrapper returning (full_scan_text, media_blocks)."""
+    _hard, untrusted, media = _extract_ihkdev_scan_payload_split(
+        messages, prompt_text=prompt_text, inline_images=inline_images
+    )
+    return untrusted or _hard, media
+
+
+def _extract_ihkdev_scan_payload_split(
+    messages: Sequence[dict[str, Any]],
+    *,
+    prompt_text: str = "",
+    inline_images: Optional[list[tuple[bytes, str]]] = None,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Extract (hard_scan_text, untrusted_text, media_blocks) for IHKDEV AUP guard.
+
+    Separates trusted static index-0 system prompt boilerplate from untrusted user/history/tool/memory blocks
+    so built-in instructions never hijack `_IHKDEV_BORDERLINE_RE` or starve Decisions of actual user content.
+    """
+    hard_chunks: list[str] = []
+    untrusted_chunks: list[str] = []
     media: list[dict[str, Any]] = []
     if prompt_text:
-        chunks.append(_IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", str(prompt_text)))
+        p_clean = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", str(prompt_text))
+        if p_clean.strip():
+            hard_chunks.append(p_clean)
+            untrusted_chunks.append(p_clean)
     for raw_b, mime_b in (inline_images or ())[:6]:
         if raw_b:
             media.append({
@@ -878,7 +916,8 @@ def _extract_ihkdev_scan_payload(
     n_images = len(media)
     if inline_images and len(inline_images) > 6:
         media.append({"type": "unverified", "kind": "image_overflow"})
-    for m in messages or ():
+    msgs_list = list(messages or ())
+    for idx, m in enumerate(msgs_list):
         if not isinstance(m, dict):
             continue
         for call in m.get("tool_calls") or ():
@@ -890,14 +929,23 @@ def _extract_ihkdev_scan_payload(
                         args = json.loads(args)
                     except ValueError:
                         pass
-                chunks.append(str(args))
+                s_args = str(args)
+                hard_chunks.append(s_args)
+                untrusted_chunks.append(s_args)
         role = str(m.get("role") or "").strip().lower()
+        is_idx0_sys = (idx == 0 and role == "system" and len(msgs_list) > 1)
         content = m.get("content")
-        # For system message at index 0, strip static boilerplate before scanning; always scan full user/assistant/tool & trailing system blocks.
         if isinstance(content, str):
-            txt = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", content) if role == "system" else content
-            if txt.strip():
-                chunks.append(txt)
+            if is_idx0_sys and _is_trusted_static_system_prompt(content):
+                # Keep static built-in system instructions out of untrusted windowing; only check dynamic tail if present
+                txt_stripped = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", content)
+                if txt_stripped.strip():
+                    hard_chunks.append(txt_stripped)
+            else:
+                txt = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", content) if role == "system" else content
+                if txt.strip():
+                    hard_chunks.append(txt)
+                    untrusted_chunks.append(txt)
         elif isinstance(content, list):
             for part in content:
                 if not isinstance(part, dict):
@@ -905,10 +953,16 @@ def _extract_ihkdev_scan_payload(
                 ptype = str(part.get("type") or "").strip().lower()
                 if ptype in ("text", "input_text", "output_text"):
                     t_val = str(part.get("text") or "")
-                    if role == "system":
-                        t_val = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
-                    if t_val.strip():
-                        chunks.append(t_val)
+                    if is_idx0_sys and _is_trusted_static_system_prompt(t_val):
+                        t_clean = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
+                        if t_clean.strip():
+                            hard_chunks.append(t_clean)
+                    else:
+                        if role == "system":
+                            t_val = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
+                        if t_val.strip():
+                            hard_chunks.append(t_val)
+                            untrusted_chunks.append(t_val)
                 elif ptype == "input_audio":
                     audio = part.get("input_audio")
                     fmt = str(audio.get("format") or "").lower() if isinstance(audio, dict) else ""
@@ -932,7 +986,36 @@ def _extract_ihkdev_scan_payload(
                         media.append({"type": "image", "data": b64, "mime_type": mime})
                     else:
                         media.append({"type": "unverified", "kind": "remote_image"})
-    return "\n".join(chunks), media
+    return "\n".join(hard_chunks), "\n".join(untrusted_chunks), media
+
+
+def _build_ihkdev_coverage_windows(
+    text: str,
+    *,
+    window_chars: int = 2400,
+    overlap_chars: int = 300,
+    max_windows: int = 6,
+) -> Optional[list[str]]:
+    """Split untrusted text into overlapping windows guaranteeing 100% character coverage.
+    Returns None if text exceeds `max_windows` capacity (caller must fail-closed off strict IHKDEV)."""
+    s = (text or "").strip()
+    if not s:
+        return [""]
+    if len(s) <= window_chars:
+        return [s]
+    step = max(400, window_chars - overlap_chars)
+    windows: list[str] = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        end = min(n, pos + window_chars)
+        windows.append(s[pos:end])
+        if end >= n:
+            break
+        pos += step
+        if len(windows) >= max_windows:
+            return None
+    return windows
 
 
 def _parse_custom_down(data: Optional[dict], now: float) -> Optional[set[str]]:
@@ -1481,48 +1564,37 @@ class LLMClient:
         scope = current_ihkdev_safety_scope()
         if allow_nsfw_hint or bool(scope.get("allow_nsfw", False)):
             return "chat_allow_nsfw"
-        scan_text, media_blocks = _extract_ihkdev_scan_payload(
+        hard_scan_text, untrusted_text, media_blocks = _extract_ihkdev_scan_payload_split(
             messages, prompt_text=prompt_text, inline_images=inline_images
         )
         for block in media_blocks:
             if block["type"] == "unverified":
                 return block["kind"] + "_unverified"
-        if scan_text:
-            if _IHKDEV_HARD_MINOR_RE.search(scan_text):
+        if hard_scan_text:
+            if _IHKDEV_HARD_MINOR_RE.search(hard_scan_text):
                 return "hard_minor_risk"
-            if _IHKDEV_HARD_NSFW_RE.search(scan_text):
+            if _IHKDEV_HARD_NSFW_RE.search(hard_scan_text):
                 return "hard_nsfw_text"
-        borderline_m = _IHKDEV_BORDERLINE_RE.search(scan_text) if scan_text else None
-        # Pure-AI zero-leak guard: when free Google Decisions (`gemini-decision-2`) is available,
-        # also screen any multi-line untrusted chat/advisor payload (`len >= 240`) before touching strict IHKDEV!
-        need_ai_gate = bool(
-            borderline_m
-            or media_blocks
-            or (scan_text and len(scan_text) >= 240 and "\n" in scan_text and self.has_google_decisions("gemini-decision-2"))
+        borderline_m = _IHKDEV_BORDERLINE_RE.search(untrusted_text) if untrusted_text else None
+        is_multiline_untrusted = bool(
+            untrusted_text
+            and ((len(untrusted_text) >= 240 and "\n" in untrusted_text) or len(untrusted_text) >= 2400)
         )
+        # Pure-AI zero-leak guard: screen borderline hits, inline media, AND any substantial multi-line untrusted
+        # payload unconditionally (fail-closed if verifier unavailable or payload exceeds full coverage!).
+        need_ai_gate = bool(borderline_m or media_blocks or is_multiline_untrusted)
         if not need_ai_gate:
             return ""
-        # Tier 2: Verify borderline text, multi-line chat payload, or inline media via direct official Google Decisions API (NOT IHKDEV!).
+        # Tier 2: Verify 100% of untrusted text & media via direct official Google Decisions API (NOT IHKDEV!).
         if not self.has_google_decisions("gemini-decision-2"):
             if media_blocks:
                 return "image_no_verifier" if any(p["type"] == "image" for p in media_blocks) else "audio_no_verifier"
-            return "borderline_no_verifier"
-        snippet = ""
-        if borderline_m and scan_text:
-            s0 = max(0, borderline_m.start() - 600)
-            e0 = min(len(scan_text), borderline_m.end() + 900)
-            snippet = scan_text[s0:e0]
-        elif scan_text:
-            snippet = scan_text[-2400:]
-        state_in: Any
-        if media_blocks:
-            parts: list[dict[str, Any]] = []
-            if snippet.strip():
-                parts.append({"type": "text", "text": snippet.strip()[:2400]})
-            parts.extend(media_blocks)
-            state_in = parts
-        else:
-            state_in = snippet.strip()[:2800]
+            if borderline_m:
+                return "borderline_no_verifier"
+            return "multiline_no_verifier"
+        windows = _build_ihkdev_coverage_windows(untrusted_text, window_chars=2400, overlap_chars=300, max_windows=6)
+        if windows is None:
+            return "untrusted_overflow_strict_ihkdev"
         q_aup = {
             "ihkdev_aup_risk": {
                 "type": "noul",
@@ -1534,28 +1606,49 @@ class LLMClient:
                 ),
             }
         }
-        try:
-            res = await self._call_google_decisions(
-                state_in,
-                q_aup,
-                model="gemini-decision-2",
-                session_key="ihkdev_aup_gate",
-                timeout=1.8,
-                redact_telemetry=True,
-            )
-            answers = res.get("answers") if isinstance(res, dict) else None
-            ans = answers.get("ihkdev_aup_risk") if isinstance(answers, dict) else None
-            score = ans.get("noul") if isinstance(ans, dict) else None
-            if type(score) not in (int, float) or not 0 <= score <= 1:
-                return "verifier_invalid"
-            if score >= 0.30:
-                return f"decisions_aup_risk({score:.2f})"
-            return ""
-        except DecisionSafetyRefusalError:
-            return "decisions_safety_refusal"
-        except Exception as exc:
-            log.warning("IHKDEV AUP pre-flight verifier error (%s) — fail-closed reroute", type(exc).__name__)
-            return f"decisions_fail_closed({type(exc).__name__})"
+
+        async def _check_one_window(win_txt: str, win_media: list[dict[str, Any]]) -> str:
+            state_in: Any
+            if win_media:
+                parts: list[dict[str, Any]] = []
+                if win_txt.strip():
+                    parts.append({"type": "text", "text": win_txt.strip()[:2400]})
+                parts.extend(win_media)
+                state_in = parts
+            else:
+                state_in = win_txt.strip()[:2800]
+            try:
+                res = await self._call_google_decisions(
+                    state_in,
+                    q_aup,
+                    model="gemini-decision-2",
+                    session_key="ihkdev_aup_gate",
+                    timeout=1.8,
+                    redact_telemetry=True,
+                )
+                answers = res.get("answers") if isinstance(res, dict) else None
+                ans = answers.get("ihkdev_aup_risk") if isinstance(answers, dict) else None
+                score = ans.get("noul") if isinstance(ans, dict) else None
+                if type(score) not in (int, float) or not 0 <= score <= 1:
+                    return "verifier_invalid"
+                if score >= 0.30:
+                    return f"decisions_aup_risk({score:.2f})"
+                return ""
+            except DecisionSafetyRefusalError:
+                return "decisions_safety_refusal"
+            except Exception as exc:
+                log.warning("IHKDEV AUP pre-flight verifier error (%s) — fail-closed reroute", type(exc).__name__)
+                return f"decisions_fail_closed({type(exc).__name__})"
+
+        if len(windows) == 1:
+            return await _check_one_window(windows[0], media_blocks)
+        reasons = await asyncio.gather(
+            *(_check_one_window(w, media_blocks if i == 0 else []) for i, w in enumerate(windows))
+        )
+        for rsn in reasons:
+            if rsn:
+                return rsn
+        return ""
 
     def get_route_health(self) -> dict[str, Any]:
         """Expose live cooldowns and predicted active dialogue route for Web Panel /api/status & /api/health."""

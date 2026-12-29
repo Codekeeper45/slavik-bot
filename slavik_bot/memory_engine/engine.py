@@ -538,6 +538,16 @@ class MemoryEngine:
             if "last_used_at" not in me_cols:
                 await self.conn.execute("ALTER TABLE memory_edges ADD COLUMN last_used_at REAL NOT NULL DEFAULT 0.0")
                 await self.conn.execute("UPDATE memory_edges SET last_used_at = created_at WHERE last_used_at = 0.0")
+            # v38.0 idempotent migration: multi-endpoint veto tracking on entity_relations
+            cur_erl_cols = await self.conn.execute("PRAGMA table_info(entity_relations)")
+            erl_cols = {str(r["name"]) for r in await cur_erl_cols.fetchall()}
+            if "vetoed_by_uids_json" not in erl_cols:
+                await self.conn.execute(
+                    "ALTER TABLE entity_relations ADD COLUMN vetoed_by_uids_json TEXT NOT NULL DEFAULT '[]'"
+                )
+                await self.conn.execute(
+                    "UPDATE entity_relations SET vetoed_by_uids_json = '[' || vetoed_by_uid || ']' WHERE vetoed_by_uid > 0 AND vetoed_by_uids_json = '[]'"
+                )
             if "use_count" not in me_cols:
                 await self.conn.execute("ALTER TABLE memory_edges ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0")
             await self.conn.commit()
@@ -3412,57 +3422,85 @@ class MemoryEngine:
         already_rendered_ids: set[int] = set(snapshot_included_ids)
         shown_refs: list[str] = []
         dyn_sections: list[str] = []
+        # Pre-load parsed structured dossiers & relations for ALL active/mentioned speakers (even without a legacy portrait!)
+        from .dossiers import _parse_dossier_row, format_dossier_compact_segments
+        _all_speaker_uids: list[int] = []
+        for _u_cand in (
+            [int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0]
+            + [int(u) for u in target_p_uids if int(u or 0) > 0]
+            + ([int(sender_id)] if int(sender_id or 0) > 0 else [])
+        ):
+            if _u_cand > 0 and _u_cand not in _all_speaker_uids:
+                _all_speaker_uids.append(_u_cand)
+        _dossiers_by_uid: dict[int, dict[str, Any]] = {}
+        _rels_by_key: dict[str, list[dict[str, Any]]] = {}
+        if _all_speaker_uids:
+            try:
+                _u_keys = [f"u:{u}" for u in _all_speaker_uids]
+                _ph_u = ",".join("?" for _ in _u_keys)
+                cur_ds = await self.ro_conn.execute(
+                    f"SELECT * FROM entity_dossiers WHERE scope_chat_id = ? AND entity_key IN ({_ph_u})",
+                    (cid, *_u_keys),
+                )
+                for dr in await cur_ds.fetchall():
+                    dd = _parse_dossier_row(dr)
+                    duid = int(dd.get("user_id") or 0)
+                    if duid > 0:
+                        _dossiers_by_uid[duid] = dd
+                _missing_keys = [k for k in _u_keys if int(k.split(":", 1)[1]) not in _dossiers_by_uid]
+                if _missing_keys and peer_ids:
+                    _ph_m = ",".join("?" for _ in _missing_keys)
+                    _ph_p = ",".join("?" for _ in peer_ids)
+                    cur_df = await self.ro_conn.execute(
+                        f"""SELECT * FROM entity_dossiers
+                            WHERE scope_chat_id IN ({_ph_p}) AND share_scope = 'federated' AND entity_key IN ({_ph_m})
+                            ORDER BY updated_at DESC""",
+                        (*peer_ids, *_missing_keys),
+                    )
+                    for dr in await cur_df.fetchall():
+                        dd = _parse_dossier_row(dr)
+                        duid = int(dd.get("user_id") or 0)
+                        if duid > 0 and duid not in _dossiers_by_uid:
+                            _dossiers_by_uid[duid] = dd
+                cur_rl = await self.ro_conn.execute(
+                    f"""SELECT src_key, dst_key, src_label, dst_label, rel_type, status, ship_name, note
+                        FROM entity_relations
+                        WHERE scope_chat_id = ? AND (src_key IN ({_ph_u}) OR dst_key IN ({_ph_u}))
+                        ORDER BY CASE status WHEN 'vetoed_by_target' THEN 0 WHEN 'canon' THEN 1 WHEN 'mutual' THEN 2 ELSE 3 END, updated_at DESC
+                        LIMIT 40""",
+                    (cid, *_u_keys, *_u_keys),
+                )
+                for rr in await cur_rl.fetchall():
+                    rd = dict(rr)
+                    _rels_by_key.setdefault(str(rd["src_key"]).lower(), []).append(rd)
+                    _rels_by_key.setdefault(str(rd["dst_key"]).lower(), []).append(rd)
+            except Exception:
+                pass
+        # Synthesize compact portrait cards for speakers who have a structured dossier/relation but no legacy portrait row yet
+        _existing_p_uids = {int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0}
+        for _duid in _all_speaker_uids:
+            if _duid in _existing_p_uids:
+                continue
+            _d_only = _dossiers_by_uid.get(_duid)
+            _r_only = _rels_by_key.get(f"u:{_duid}")
+            if _d_only or _r_only:
+                portraits_out.append({
+                    "id": 0,
+                    "user_id": _duid,
+                    "display_name": str((_d_only or {}).get("display_name") or f"id={_duid}"),
+                    "username": str((_d_only or {}).get("username") or ""),
+                    "statement": "",
+                    "dynamic_note": "",
+                    "respect": 0,
+                    "trust": 0,
+                    "friction": 0,
+                })
+                _existing_p_uids.add(_duid)
         if portraits_out:
             from ..persona import format_relationship_vector
-            from .dossiers import format_dossier_compact_segments
             p_lines = []
             used_p = 0
             cap_p = max(250, int(pol.get("l3_portrait_char_budget", 2200)))
-            # Pre-load compact dossier + relation headers for active speakers (single fast ro_conn pass!)
-            _p_uids = [int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0]
-            _dossiers_by_uid: dict[int, dict[str, Any]] = {}
-            _rels_by_key: dict[str, list[dict[str, Any]]] = {}
-            if _p_uids:
-                try:
-                    _u_keys = [f"u:{u}" for u in _p_uids]
-                    _ph_u = ",".join("?" for _ in _u_keys)
-                    cur_ds = await self.ro_conn.execute(
-                        f"SELECT * FROM entity_dossiers WHERE scope_chat_id = ? AND entity_key IN ({_ph_u})",
-                        (cid, *_u_keys),
-                    )
-                    for dr in await cur_ds.fetchall():
-                        dd = dict(dr)
-                        _dossiers_by_uid[int(dd.get("user_id") or 0)] = dd
-                    # Also pull federated dossiers from peer chats if missing locally (e.g. DM!)
-                    _missing_keys = [k for k in _u_keys if int(k.split(":", 1)[1]) not in _dossiers_by_uid]
-                    if _missing_keys and peer_ids:
-                        _ph_m = ",".join("?" for _ in _missing_keys)
-                        _ph_p = ",".join("?" for _ in peer_ids)
-                        cur_df = await self.ro_conn.execute(
-                            f"""SELECT * FROM entity_dossiers
-                                WHERE scope_chat_id IN ({_ph_p}) AND share_scope = 'federated' AND entity_key IN ({_ph_m})
-                                ORDER BY updated_at DESC""",
-                            (*peer_ids, *_missing_keys),
-                        )
-                        for dr in await cur_df.fetchall():
-                            dd = dict(dr)
-                            duid = int(dd.get("user_id") or 0)
-                            if duid not in _dossiers_by_uid:
-                                _dossiers_by_uid[duid] = dd
-                    cur_rl = await self.ro_conn.execute(
-                        f"""SELECT src_key, dst_key, src_label, dst_label, rel_type, status, ship_name, note
-                            FROM entity_relations
-                            WHERE scope_chat_id = ? AND (src_key IN ({_ph_u}) OR dst_key IN ({_ph_u}))
-                            ORDER BY CASE status WHEN 'vetoed_by_target' THEN 0 WHEN 'canon' THEN 1 WHEN 'mutual' THEN 2 ELSE 3 END, updated_at DESC
-                            LIMIT 40""",
-                        (cid, *_u_keys, *_u_keys),
-                    )
-                    for rr in await cur_rl.fetchall():
-                        rd = dict(rr)
-                        _rels_by_key.setdefault(str(rd["src_key"]).lower(), []).append(rd)
-                        _rels_by_key.setdefault(str(rd["dst_key"]).lower(), []).append(rd)
-                except Exception:
-                    pass
             for p_idx, p in enumerate(portraits_out):
                 uid_p = int(p["user_id"])
                 is_own = bool(owner_id and uid_p == int(owner_id))
@@ -4545,6 +4583,22 @@ class MemoryEngine:
         self, chat_id: int, user_id: int, *, limit: int = 5, query: str = ""
     ) -> list[dict[str, Any]]:
         return await _rel.get_relationship_events(self, chat_id, user_id, limit=limit, query=query)
+
+    async def add_alias(self, chat_id: int, user_id: int, alias: str, *, confidence: float = 0.85) -> bool:
+        """Persist a normalized user alias into `entity_aliases` and invalidate alias lookup caches."""
+        await self.ensure_schema()
+        cid, uid = int(chat_id or 0), int(user_id or 0)
+        an = _norm_alias(str(alias or ""))
+        if uid <= 0 or len(an) < 2:
+            return False
+        async with self.db._write_lock:
+            await self.conn.execute(
+                "INSERT OR IGNORE INTO entity_aliases(chat_id, alias_norm, display, user_id, valid_from, confidence) VALUES(?, ?, ?, ?, ?, ?)",
+                (cid, an, str(alias).strip()[:64], uid, time.time(), float(confidence)),
+            )
+            await self.conn.commit()
+        self.invalidate_alias_cache(cid)
+        return True
 
     async def list_unresolved_relationship_notes(
         self, chat_id: int, *, min_age_sec: float = 0.0, max_age_sec: float = 7 * 86400.0, limit: int = 5

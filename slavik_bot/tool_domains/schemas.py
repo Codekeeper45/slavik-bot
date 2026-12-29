@@ -15,9 +15,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "python_repl",
             "description": (
-                "КОГДА: создать и скинуть файлом/ZIP готовую программу, скрипт, сайт или проект; графики/гифки, стата, PDF/Office, монтаж (`ffmpeg`, `video_studio`), стримы, OCR, скачать песню/файл. "
+                "КОГДА: код/ZIP/проект, графики, PDF/Office, монтаж (`ffmpeg`), стримы, OCR, песня/файл. "
                 "Docker (/workspace 250МБ). Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
-                "SDK: `package_files`, `inspect_artifact`, `render_preview`, `generate_arts_to_files`, `download_audio`, `download_media`, `fetch_file`, `extract_frames`, `inspect_video`, `media_*`, `tts_to_file`, `toster_archive_query`, `clean_plot_label`, `chat_*`, `web_*`, `compare_records`, `help_api`."
+                "SDK: `api.batch`, `package_files`, `inspect_artifact`, `render_preview`, `generate_arts_to_files`, `download_audio`/`media`, `fetch_file`, `reverse_image_search`, `identify_audio`, `dossier`, `chat_*`, `web_*`, `help_api`."
             ),
             "parameters": {
                 "type": "object",
@@ -85,7 +85,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "generate_sticker_set",
-            "description": "Набор 4 (2x2) или 6 (3x2) стикеров в едином стиле (512x512 WebP → пак Славика). Передавай рефы; custom_pack_title='' по умолч.",
+            "description": "Набор 4 (2x2) или 6 (3x2) стикеров WebP в паке Славика. Передавай рефы; custom_pack_title='' по умолч.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -136,11 +136,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_voice",
-            "description": (
-                "КОГДА: ГС/озвучка/песня (Fish s3-pro-free; резерв Gemini TTS). "
-                "Голос → voice_settings(action='search'); speakers=[...]. Песня: текст через web_search. "
-                "Теги: [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause]."
-            ),
+            "description": "ГС/озвучка/песня (Fish s3-pro-free; резерв Gemini). Голос→voice_settings(search); speakers=[...]. Теги: [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -187,7 +183,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "Сейф. looks: внешность query/автора. learn_look: персонаж query (или без query на своё фото), note, message_id. forget_look/similar: message_id. box=[x1,y1,x2,y2] 0..1000.",
+            "description": "Сейф: looks, learn_look (query/своё фото, note, message_id), forget_look, similar, save_chat/web, list, send, fandom; box=[x1,y1,x2,y2].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -612,7 +608,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "КОГДА: реплики темы, кто что сказал, связи и ответы → lane='connections', query='слово|фрагмент|@ник', msg_id до. all: сохранённые факты, портреты, лор, обещания. my_trace свои шаги, artifact_history арт, visual, research поиски за 48 ч.",
+            "description": "Реплики/связи темы → lane='connections', query='слово|@ник', msg_id. all: факты, портреты, лор, обещания; my_trace, artifact_history, visual, research.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -644,7 +640,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "КОГДА: тихо запомнить факт/портрет (portrait+target_user), знание темы чата (domain+title+cues), опыт (self_evolution) или визуал/стикер в refs (sticker/vault/art/msg:id). research_ref=R-id: заметка в исследование.",
+            "description": "Запомнить факт/портрет (portrait+target_user), знание темы (domain+title+cues), опыт (self_evolution), refs (sticker/vault/art/msg:id); research_ref=R-id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -688,7 +684,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "dossier",
-            "description": "КОГДА: анкеты людей/ОСов/персонажей/ботов, личные предпочтения заказчика (preferences: slavik_look, art_style, format), границы и шипы. read (public_view=true), list, update, remove_field, link.",
+            "description": "Анкеты людей/ОСов/персонажей/ботов, предпочтения (slavik_look, art_style, format), границы, шипы: read (public_view), list, update, remove_field, link.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -867,15 +863,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "Текст — image_providers, файл — providers, crop, regions. prefer_canon добавляет «fandom wiki» при пустой выдаче.",
+            "description": "Поиск картинок (pages, bing_images, ddgs_images, commons, danbooru, safebooru) и обратный поиск фото/видео (yandex, saucenao, ascii2d, iqdb, tracemoe; crop, regions, frame_secs).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "artifact": {"type": "string"},
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
-                    "image_providers": {"type": "array", "items": {"type": "string", "enum": ["pages", "bing_images", "ddgs_images", "commons"]}},
-                    "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok", "telegram"]},
+                    "image_providers": {"type": "array", "items": {"type": "string", "enum": ["pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru"]}},
+                    "source": {"type": "string", "enum": ["all", "web", "booru", "anime", "x", "instagram", "tiktok", "telegram"]},
                     "prefer_canon": {"type": "boolean"},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "region": {"type": "string"},
@@ -892,6 +888,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "image_url": {"type": "string"},
                     "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
                     "regions": {"type": "array", "items": {"type": "object"}},
+                    "frame_secs": {"type": "array", "items": {"type": "number"}},
                 },
             },
         },
@@ -1036,9 +1033,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "chat_sql",
             "description": (
-                "КОГДА: SQL SELECT (~10мс) по `chat_messages` "
-                "(msg_id, ts, date_local, hour_local, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, is_tg_bot, thread_id; "
-                "word_count/char_len/lower). С period/date_from дозагрузит из TG (`coverage`)."
+                "SQL SELECT (~10мс) по `chat_messages` (msg_id, ts, date_local, hour_local, sender_id/name/username, reply_to_msg_id, text, media_type/desc, is_bot, is_tg_bot, thread_id). "
+                "С period/date_from дозагрузит из TG (`coverage`)."
             ),
             "parameters": {
                 "type": "object",
@@ -1096,11 +1092,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "video_director",
-            "description": (
-                "КОГДА: монтаж, бит-эдит, клип Kimo MCP, мешап (простой: toster_archive mashup) или дубляж "
-                "(монтажный субагент подбирает исходники/голоса, монтирует, проверяет, шлёт). "
-                "Без пометок «монтаж»; синтез не запрещай без просьбы."
-            ),
+            "description": "Монтаж, бит-эдит, Kimo MCP, мешап (простой: toster_archive mashup) или дубляж. Без пометок «монтаж».",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1121,9 +1113,9 @@ _IMAGE_SEARCH = next(t["function"] for t in TOOL_SCHEMAS if t["function"]["name"
 REVERSE_IMAGE_SEARCH = {
     "type": "function", "function": {
         "name": "reverse_image_search",
-        "description": "Обратный поиск по файлу из браузера с crop=[x,y,w,h] или regions=[{id,crop}] и providers.",
+        "description": "Обратный поиск по файлу/видео с crop, regions, frame_secs и providers (yandex, saucenao, ascii2d, iqdb, tracemoe).",
         "parameters": {"type": "object", "required": ["artifact"], "properties": {
-            k: _IMAGE_SEARCH["parameters"]["properties"][k] for k in ("artifact", "crop", "regions", "providers", "max_results")
+            k: _IMAGE_SEARCH["parameters"]["properties"][k] for k in ("artifact", "crop", "regions", "providers", "frame_secs", "max_results")
         }},
     },
 }

@@ -60,6 +60,8 @@ class Settings:
     google_genai_api_keys: tuple[str, ...] = _load_google_genai_keys()
     gemini_tts_model: str = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
+    saucenao_api_key: str = os.getenv("SAUCENAO_API_KEY", "")
+    serpapi_api_key: str = os.getenv("SERPAPI_API_KEY", "")
 
     web_host: str = os.getenv("WEB_HOST", "100.85.202.124")
     web_port: int = int(os.getenv("WEB_PORT", "8790"))

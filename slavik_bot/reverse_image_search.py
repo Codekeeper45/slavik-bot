@@ -773,58 +773,233 @@ async def _search_saucenao(
     rem_api = _cooldown_remaining(engine_key)
     if rem_api > 0:
         return {"status": "cooldown", "retry_after": round(rem_api, 1), "images": [], "pages": []}
+    async with _get_public_saucenao_lock():
+        rem_api2 = _cooldown_remaining(engine_key)
+        if rem_api2 > 0:
+            return {"status": "cooldown", "retry_after": round(rem_api2, 1), "images": [], "pages": []}
+        health = get_engine_health(engine_key)
+        health.in_flight += 1
+        try:
+            r = await client.post(
+                "https://saucenao.com/search.php",
+                params={"output_type": 2, "numres": max(4, min(10, int(max_results))), "api_key": key},
+                files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
+            )
+            if r.status_code == 429:
+                ra = _record_rate_limit(engine_key, r.headers.get("Retry-After"), default=32.0)
+                return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": []}
+            if r.status_code != 200:
+                health.last_status = f"http_{r.status_code}"
+                return {"status": f"http_{r.status_code}", "images": [], "pages": []}
+            data = r.json()
+            hdr_top = data.get("header") if isinstance(data, dict) else {}
+            if isinstance(hdr_top, dict):
+                try:
+                    short_rem = int(hdr_top.get("short_remaining")) if hdr_top.get("short_remaining") is not None else 99
+                    long_rem = int(hdr_top.get("long_remaining")) if hdr_top.get("long_remaining") is not None else 99
+                    if long_rem <= 0:
+                        _record_rate_limit(engine_key, None, default=3600.0)
+                    elif short_rem <= 0:
+                        # Basic SauceNAO API allows 4 req / 30s; soft cooldown prevents 429 storms on multi-region batches!
+                        _record_rate_limit(engine_key, None, default=31.0)
+                except (TypeError, ValueError):
+                    pass
+            pages: list[dict[str, Any]] = []
+            images: list[dict[str, Any]] = []
+            for res in (data.get("results") or []):
+                hdr = res.get("header") or {}
+                dat = res.get("data") or {}
+                try:
+                    sim = float(hdr.get("similarity") or 0.0)
+                except (TypeError, ValueError):
+                    sim = 0.0
+                if sim < 55.0:
+                    continue
+                ext_urls = [u for u in (dat.get("ext_urls") or []) if _abs_url(u)]
+                title = str(dat.get("title") or dat.get("source") or dat.get("material") or hdr.get("index_name") or "").strip()[:140]
+                author = str(dat.get("member_name") or dat.get("creator") or dat.get("author_name") or "").strip()[:80]
+                chars = str(dat.get("characters") or "").strip()[:120]
+                desc = " | ".join(x for x in (f"sim={sim:.1f}%", f"автор: {author}" if author else "", f"перс: {chars}" if chars else "") if x)
+                for eu in ext_urls[:2]:
+                    if _safe_url_ok(eu, f"{title} {desc}", allow_nsfw):
+                        pages.append({"title": title or "SauceNAO", "url": eu, "snippet": desc, "backend": "saucenao", "similarity": sim})
+                thumb = _abs_url(hdr.get("thumbnail") or "")
+                if thumb and _safe_url_ok(thumb, f"{title} {desc}", allow_nsfw):
+                    images.append({
+                        "url": thumb,
+                        "source_url": ext_urls[0] if ext_urls else "",
+                        "title": title,
+                        "description": f"SauceNAO ({desc})",
+                        "backend": "saucenao",
+                        "match_kind": "art_source",
+                    })
+            st = f"ok ({len(pages)} pages)" if pages else "no_matches"
+            health.last_status = st
+            return {"status": st, "images": images, "pages": pages}
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            health.last_status = "timeout"
+            return {"status": "timeout", "images": [], "pages": []}
+        except Exception as exc:
+            log.debug("saucenao failed: %s", exc)
+            health.last_status = f"error:{type(exc).__name__}"
+            return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
+        finally:
+            health.in_flight = max(0, health.in_flight - 1)
+
+
+def parse_ascii2d_html(
+    html_text: str,
+    *,
+    mode: str = "color",
+    allow_nsfw: bool = False,
+    max_results: int = 6,
+) -> dict[str, Any]:
+    """Parse Ascii2D color/bovw HTML result boxes into structured Pixiv/X/Twitter/Booru matches."""
+    if not html_text or "item-box" not in html_text:
+        return {"schema_recognized": False, "images": [], "pages": []}
+    boxes = re.split(r'<div\s+class="row\s+item-box">', html_text, flags=re.I)[1:]
+    pages: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+    seen_i: set[str] = set()
+    # Skip box 0 (the uploaded query preview box)
+    for blk in boxes[1:]:
+        ext_links: list[tuple[str, str]] = []
+        for m_a in re.finditer(r'<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', blk, flags=re.I | re.S):
+            u = _abs_url(_html.unescape(m_a.group(1)))
+            lbl = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _html.unescape(m_a.group(2)))).strip()[:120]
+            if not u or "ascii2d.net" in u.lower():
+                continue
+            if not any(x[0] == u for x in ext_links):
+                ext_links.append((u, lbl))
+        if not ext_links:
+            continue
+        m_dim = re.search(r"(\d{2,5})x(\d{2,5})", blk)
+        w = int(m_dim.group(1)) if m_dim else 0
+        h = int(m_dim.group(2)) if m_dim else 0
+        dims_s = f"{w}x{h}" if (w and h) else ""
+        title_lbl = ext_links[0][1] or "Ascii2D"
+        author_lbl = ext_links[1][1] if len(ext_links) > 1 else ""
+        desc = " | ".join(x for x in (f"ascii2d:{mode}", dims_s, f"автор: {author_lbl}" if author_lbl else "") if x)
+        m_img = re.search(r'<img[^>]+src="([^"]+)"', blk, flags=re.I)
+        thumb = ""
+        if m_img:
+            raw_t = _html.unescape(m_img.group(1)).strip()
+            if raw_t.startswith("/"):
+                raw_t = "https://ascii2d.net" + raw_t
+            thumb = _abs_url(raw_t)
+        primary_u = ext_links[0][0]
+        if primary_u not in seen_p and _safe_url_ok(primary_u, f"{title_lbl} {desc}", allow_nsfw):
+            seen_p.add(primary_u)
+            pg_row: dict[str, Any] = {
+                "title": title_lbl,
+                "url": primary_u,
+                "snippet": desc,
+                "backend": f"ascii2d_{mode}",
+            }
+            if thumb and _safe_url_ok(thumb, f"{title_lbl} {desc}", allow_nsfw):
+                pg_row["image_url"] = thumb
+            pages.append(pg_row)
+        if thumb and thumb not in seen_i and _safe_url_ok(thumb, f"{title_lbl} {desc}", allow_nsfw):
+            seen_i.add(thumb)
+            images.append({
+                "url": thumb,
+                "source_url": primary_u,
+                "title": title_lbl,
+                "description": desc,
+                "backend": f"ascii2d_{mode}",
+                "match_kind": "bovw_match" if mode == "bovw" else "color_match",
+                "width": w,
+                "height": h,
+            })
+        if len(pages) >= max_results:
+            break
+    return {"schema_recognized": True, "images": images[:max_results], "pages": pages[:max_results]}
+
+
+async def _search_ascii2d(
+    client: httpx.AsyncClient,
+    jpg_bytes: bytes,
+    *,
+    allow_nsfw: bool = False,
+    max_results: int = 6,
+) -> dict[str, Any]:
+    """Run sanctioned Ascii2D Color + BoVW (feature/crop/translated-comic) reverse search.
+    Strictly reports `captcha_gated` if Cloudflare/CAPTCHA intervenes (never bypasses)."""
+    engine_key = "ascii2d"
+    rem = _cooldown_remaining(engine_key)
+    if rem > 0:
+        return {"status": "cooldown", "retry_after": round(rem, 1), "images": [], "pages": []}
     health = get_engine_health(engine_key)
     health.in_flight += 1
     try:
-        r = await client.post(
-            "https://saucenao.com/search.php",
-            params={"output_type": 2, "numres": max(4, min(10, int(max_results))), "api_key": key},
+        r0 = await client.get("https://ascii2d.net/")
+        if r0.status_code == 429:
+            ra = _record_rate_limit(engine_key, r0.headers.get("Retry-After"))
+            return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": []}
+        if _is_captcha_response(str(r0.url), r0.text) or r0.status_code == 403:
+            health.last_status = "captcha_gated"
+            return {"status": "captcha_gated", "images": [], "pages": []}
+        if r0.status_code != 200:
+            health.last_status = f"http_{r0.status_code}"
+            return {"status": f"http_{r0.status_code}", "images": [], "pages": []}
+        m_tok = (
+            re.search(r'name="authenticity_token"\s+value="([^"]+)"', r0.text)
+            or re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', r0.text)
+        )
+        form_data = {"authenticity_token": m_tok.group(1)} if m_tok else {}
+        r_col = await client.post(
+            "https://ascii2d.net/search/file",
+            data=form_data,
             files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
         )
-        if r.status_code == 429:
-            ra = _record_rate_limit(engine_key, r.headers.get("Retry-After"))
+        if r_col.status_code == 429:
+            ra = _record_rate_limit(engine_key, r_col.headers.get("Retry-After"))
             return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": []}
-        if r.status_code != 200:
-            health.last_status = f"http_{r.status_code}"
-            return {"status": f"http_{r.status_code}", "images": [], "pages": []}
-        data = r.json()
+        if _is_captcha_response(str(r_col.url), r_col.text) or r_col.status_code == 403:
+            health.last_status = "captcha_gated"
+            return {"status": "captcha_gated", "images": [], "pages": []}
+        if r_col.status_code != 200:
+            health.last_status = f"http_{r_col.status_code}"
+            return {"status": f"http_{r_col.status_code}", "images": [], "pages": []}
+
+        col_parsed = parse_ascii2d_html(r_col.text, mode="color", allow_nsfw=allow_nsfw, max_results=max_results)
+        # Follow up with BoVW feature search (`/search/bovw/<hash>`) — handles crops & translated comics!
+        bovw_parsed: dict[str, Any] = {"schema_recognized": False, "images": [], "pages": []}
+        col_url = str(r_col.url)
+        if "/search/color/" in col_url:
+            bovw_url = col_url.replace("/search/color/", "/search/bovw/")
+            try:
+                r_bovw = await client.get(bovw_url)
+                if r_bovw.status_code == 200 and not _is_captcha_response(str(r_bovw.url), r_bovw.text):
+                    bovw_parsed = parse_ascii2d_html(r_bovw.text, mode="bovw", allow_nsfw=allow_nsfw, max_results=max_results)
+            except Exception:
+                pass
+        if not col_parsed.get("schema_recognized") and not bovw_parsed.get("schema_recognized"):
+            health.last_status = "schema_unrecognized"
+            return {"status": "schema_unrecognized", "images": [], "pages": []}
+
+        # Interleave BoVW feature matches and Color matches (deduped by URL)
         pages: list[dict[str, Any]] = []
         images: list[dict[str, Any]] = []
-        for res in (data.get("results") or []):
-            hdr = res.get("header") or {}
-            dat = res.get("data") or {}
-            try:
-                sim = float(hdr.get("similarity") or 0.0)
-            except (TypeError, ValueError):
-                sim = 0.0
-            if sim < 55.0:
-                continue
-            ext_urls = [u for u in (dat.get("ext_urls") or []) if _abs_url(u)]
-            title = str(dat.get("title") or dat.get("source") or dat.get("material") or hdr.get("index_name") or "").strip()[:140]
-            author = str(dat.get("member_name") or dat.get("creator") or dat.get("author_name") or "").strip()[:80]
-            chars = str(dat.get("characters") or "").strip()[:120]
-            desc = " | ".join(x for x in (f"sim={sim:.1f}%", f"автор: {author}" if author else "", f"перс: {chars}" if chars else "") if x)
-            for eu in ext_urls[:2]:
-                if _safe_url_ok(eu, f"{title} {desc}", allow_nsfw):
-                    pages.append({"title": title or "SauceNAO", "url": eu, "snippet": desc, "backend": "saucenao", "similarity": sim})
-            thumb = _abs_url(hdr.get("thumbnail") or "")
-            if thumb and _safe_url_ok(thumb, f"{title} {desc}", allow_nsfw):
-                images.append({
-                    "url": thumb,
-                    "source_url": ext_urls[0] if ext_urls else "",
-                    "title": title,
-                    "description": f"SauceNAO ({desc})",
-                    "backend": "saucenao",
-                    "match_kind": "art_source",
-                })
+        seen_p: set[str] = set()
+        seen_i: set[str] = set()
+        for p in (*(bovw_parsed.get("pages") or [])[:3], *(col_parsed.get("pages") or [])[:4], *(bovw_parsed.get("pages") or [])[3:]):
+            if p["url"] not in seen_p:
+                seen_p.add(p["url"])
+                pages.append(p)
+        for im in (*(bovw_parsed.get("images") or [])[:3], *(col_parsed.get("images") or [])[:4], *(bovw_parsed.get("images") or [])[3:]):
+            if im["url"] not in seen_i:
+                seen_i.add(im["url"])
+                images.append(im)
         st = f"ok ({len(pages)} pages)" if pages else "no_matches"
         health.last_status = st
-        return {"status": st, "images": images, "pages": pages}
+        return {"status": st, "images": images[:max_results], "pages": pages[:max_results]}
     except (httpx.TimeoutException, asyncio.TimeoutError):
         health.last_status = "timeout"
         return {"status": "timeout", "images": [], "pages": []}
     except Exception as exc:
-        log.debug("saucenao failed: %s", exc)
+        log.debug("ascii2d failed: %s", exc)
         health.last_status = f"error:{type(exc).__name__}"
         return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
     finally:
@@ -839,6 +1014,8 @@ _REV_PROVIDER_ALIASES = {
     "trace.moe": "tracemoe",
     "saucenao": "saucenao",
     "iqdb": "iqdb",
+    "ascii2d": "ascii2d",
+    "bovw": "ascii2d",
 }
 
 
@@ -862,7 +1039,7 @@ async def reverse_search_image(
             if norm:
                 wanted.add(norm)
     if not wanted:
-        wanted = {"yandex_cbir", "tracemoe", "saucenao", "iqdb"}
+        wanted = {"yandex_cbir", "tracemoe", "saucenao", "iqdb", "ascii2d"}
 
     async def _skip(empty: dict[str, Any]) -> dict[str, Any]:
         return {"status": "skipped", **empty}
@@ -872,7 +1049,7 @@ async def reverse_search_image(
         follow_redirects=True,
         headers=_BROWSER_HEADERS,
     ) as client:
-        y_res, t_res, s_res, i_res = await asyncio.gather(
+        y_res, t_res, s_res, i_res, a_res = await asyncio.gather(
             (
                 _search_yandex_cbir(client, jpg_bytes, allow_nsfw=allow_nsfw, max_results=max_results)
                 if "yandex_cbir" in wanted
@@ -893,30 +1070,46 @@ async def reverse_search_image(
                 if "iqdb" in wanted
                 else _skip({"images": [], "pages": []})
             ),
+            (
+                _search_ascii2d(client, jpg_bytes, allow_nsfw=allow_nsfw, max_results=max_results)
+                if "ascii2d" in wanted
+                else _skip({"images": [], "pages": []})
+            ),
         )
 
     cap_img = max(max_results, 10)
-    cap_pg = max(max_results, 8)
+    cap_pg = max(max_results, 10)
     images: list[dict[str, Any]] = []
     pages: list[dict[str, Any]] = []
     seen_i: set[str] = set()
     seen_p: set[str] = set()
 
-    # Balanced merge: exact booru/art sources (SauceNAO + IQDB) interleaved with Yandex CBIR
+    # Balanced merge: exact art/comic sources (SauceNAO + Ascii2D BoVW/Color + IQDB) interleaved with Yandex CBIR
     s_pages = list(s_res.get("pages") or [])
+    a_pages = list(a_res.get("pages") or [])
     i_pages = list(i_res.get("pages") or [])
     y_pages = list(y_res.get("pages") or [])
-    for p in (*s_pages[:3], *i_pages[:3], *y_pages, *s_pages[3:], *i_pages[3:]):
+    for p in (*s_pages[:3], *a_pages[:3], *i_pages[:2], *y_pages, *s_pages[3:], *a_pages[3:], *i_pages[2:]):
         u = str(p.get("url") or "")
         if u and u not in seen_p:
             seen_p.add(u)
             pages.append(p)
 
     s_imgs = list(s_res.get("images") or [])
+    a_imgs = list(a_res.get("images") or [])
     i_imgs = list(i_res.get("images") or [])
     y_imgs = list(y_res.get("images") or [])
     sn_img_quota = max(2, cap_img // 3)
-    for im in (*y_imgs[: max(4, cap_img - sn_img_quota)], *s_imgs[: max(1, sn_img_quota - 1)], *i_imgs[:2], *y_imgs[max(4, cap_img - sn_img_quota) :], *s_imgs[max(1, sn_img_quota - 1) :], *i_imgs[2:]):
+    for im in (
+        *y_imgs[: max(4, cap_img - sn_img_quota)],
+        *s_imgs[: max(1, sn_img_quota - 1)],
+        *a_imgs[:2],
+        *i_imgs[:2],
+        *y_imgs[max(4, cap_img - sn_img_quota) :],
+        *s_imgs[max(1, sn_img_quota - 1) :],
+        *a_imgs[2:],
+        *i_imgs[2:],
+    ):
         u = str(im.get("url") or "")
         if u and u not in seen_i:
             seen_i.add(u)
@@ -938,6 +1131,7 @@ async def reverse_search_image(
         "tracemoe": _fmt_st(t_res),
         "saucenao": _fmt_st(s_res, "not_configured"),
         "iqdb": _fmt_st(i_res),
+        "ascii2d": _fmt_st(a_res),
     }
     by_provider = {
         "yandex_cbir": {
@@ -953,6 +1147,12 @@ async def reverse_search_image(
             **({"retry_after": s_res["retry_after"]} if s_res.get("retry_after") else {}),
             "images": s_imgs[:cap_img],
             "pages": s_pages[:cap_pg],
+        },
+        "ascii2d": {
+            "status": backend_status["ascii2d"],
+            **({"retry_after": a_res["retry_after"]} if a_res.get("retry_after") else {}),
+            "images": a_imgs[:cap_img],
+            "pages": a_pages[:cap_pg],
         },
         "iqdb": {
             "status": backend_status["iqdb"],

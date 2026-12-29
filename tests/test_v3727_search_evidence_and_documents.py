@@ -48,7 +48,7 @@ def test_schema_contract():
     assert "telegram" in tools["web_search"]["platform"]["enum"]
     assert "telegram" in tools["web_image_search"]["source"]["enum"]
     assert set(tools["web_image_search"]["image_providers"]["items"]["enum"]) == {
-        "pages", "bing_images", "ddgs_images", "commons",
+        "pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru",
     }
 
 

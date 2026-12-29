@@ -10,11 +10,13 @@ stderr and fd 0 at /dev/null, so `print` from subprocesses (ffmpeg, os.system), 
 """
 from __future__ import annotations
 
+import contextvars
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -100,16 +102,66 @@ class CappedIO(io.TextIOBase):
         return val
 
 
-_CURRENT_EXEC_ID: str = ""
+_EXEC_TOKEN_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("slavik_exec_token", default="")
+_ACTIVE_EXEC_TOKENS: set[str] = set()
+_ACTIVE_EXEC_THREAD_ID: int = 0
+_EXEC_STATE_LOCK = threading.Lock()
 _CURRENT_IS_OWNER: bool = False
 _RPC_LOCK = threading.Lock()
 
 
+def _require_active_exec_token() -> str:
+    """P1-16: Bind every RPC strictly to the active exec token AND main execution thread.
+    Lingering background threads spawned in an earlier turn cannot hijack a later turn's exec_id."""
+    tok = _EXEC_TOKEN_VAR.get("")
+    tid = threading.get_ident()
+    with _EXEC_STATE_LOCK:
+        if not tok or tok not in _ACTIVE_EXEC_TOKENS or tid != _ACTIVE_EXEC_THREAD_ID:
+            raise PermissionError(
+                "RPC запрещён вне активного запуска/потока (фоновые потоки не наследуют exec_id; "
+                "для параллельных вызовов используй api.batch([...]))"
+            )
+    return tok
+
+
+def _terminate_child_processes() -> None:
+    """Terminate lingering child processes spawned during an exec cell (best-effort)."""
+    my_pid = os.getpid()
+    try:
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return
+        children: list[int] = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid <= 1 or pid == my_pid:
+                continue
+            try:
+                status_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+                for ln in status_txt.splitlines():
+                    if ln.startswith("PPid:"):
+                        if int(ln.split(":", 1)[1].strip()) == my_pid:
+                            children.append(pid)
+                        break
+            except Exception:
+                continue
+        for cpid in children:
+            try:
+                os.kill(cpid, signal.SIGTERM)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def _rpc_call(method: str, **kwargs: Any) -> Any:
-    """Invoke a host-side capability over the stdio JSON-RPC bridge, serialized across threads via _RPC_LOCK."""
+    """Invoke a host-side capability over the stdio JSON-RPC bridge, bound to the active exec token."""
+    tok = _require_active_exec_token()
     req_id = uuid.uuid4().hex[:10]
     with _RPC_LOCK:
-        _send({"type": "rpc", "exec_id": _CURRENT_EXEC_ID, "req_id": req_id, "method": method, "args": kwargs})
+        _send({"type": "rpc", "exec_id": tok, "req_id": req_id, "method": method, "args": kwargs})
         while True:
             line = PROTO_IN.readline()
             if not line:
@@ -127,8 +179,67 @@ def _rpc_call(method: str, **kwargs: Any) -> Any:
                 return msg.get("result")
 
 
+def _rpc_batch(calls: list[dict[str, Any]], *, max_concurrency: int = 6) -> list[dict[str, Any]]:
+    """Invoke multiple host-side capabilities in a single batch RPC frame (parallel-safe reads run concurrently on host)."""
+    tok = _require_active_exec_token()
+    req_id = uuid.uuid4().hex[:10]
+    norm_calls: list[dict[str, Any]] = []
+    for item in calls:
+        if isinstance(item, dict) and item.get("method"):
+            norm_calls.append({"method": str(item["method"]), "args": dict(item.get("args") or {})})
+        elif isinstance(item, (tuple, list)) and len(item) >= 1:
+            m = str(item[0])
+            a = dict(item[1]) if len(item) >= 2 and isinstance(item[1], dict) else {}
+            norm_calls.append({"method": m, "args": a})
+        else:
+            raise ValueError("Каждый элемент api.batch должен быть (method, kwargs_dict) или api.defer.<method>(...)")
+    if not norm_calls:
+        return []
+    with _RPC_LOCK:
+        _send(
+            {
+                "type": "rpc_batch",
+                "exec_id": tok,
+                "req_id": req_id,
+                "calls": norm_calls,
+                "max_concurrency": max(1, min(6, int(max_concurrency or 6))),
+            }
+        )
+        while True:
+            line = PROTO_IN.readline()
+            if not line:
+                raise RuntimeError("Host RPC channel closed")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("type") == "rpc_batch_res" and msg.get("req_id") == req_id:
+                if not msg.get("ok"):
+                    raise RuntimeError(msg.get("error") or "RPC batch failed")
+                res = msg.get("results")
+                return list(res) if isinstance(res, list) else []
+
+
+class _DeferProxy:
+    """Deferred RPC call builder for `api.batch([api.defer.web_search(query=...), ...])`."""
+
+    def __getattr__(self, method: str) -> Any:
+        if method.startswith("_"):
+            raise AttributeError(method)
+
+        def _builder(**kwargs: Any) -> dict[str, Any]:
+            return {"method": method, "args": kwargs}
+
+        return _builder
+
+
 class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
     """Capability-based SDK pre-loaded inside the persistent IPython REPL."""
+
+    defer = _DeferProxy()
 
     @staticmethod
     def _workspace_dir() -> Path:
@@ -137,6 +248,16 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
     @staticmethod
     def _rpc_invoke(method: str, **kwargs: Any) -> Any:
         return _rpc_call(method, **kwargs)
+
+    def call(self, method: str, **kwargs: Any) -> Any:
+        """Generic capability invocation by name (matches host Capability Registry)."""
+        return _rpc_call(str(method), **kwargs)
+
+    def batch(self, calls: list[Any], *, max_concurrency: int = 6) -> list[dict[str, Any]]:
+        """Execute multiple RPC calls in one round-trip; pure read-only calls run concurrently on the host (up to 6).
+        Accepts tuples `(method, kwargs_dict)` or `api.defer.<method>(...)` objects.
+        Returns a list of `{"ok": bool, "result": ..., "error": ...}` in input order."""
+        return _rpc_batch(list(calls or []), max_concurrency=max_concurrency)
 
     # --- AI & Generation ---
     def generate_image(
@@ -1060,8 +1181,72 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         return _rpc_call("remember_user", target=target, fact=fact)
 
     def get_dossier(self, target: str | int) -> dict[str, Any]:
-        """Read a participant's dossier by user_id, @username, or display name."""
+        """Read a participant's dossier (facts, portrait, structured sections/preferences/boundaries)."""
         return _rpc_call("get_dossier", target=target)
+
+    def dossier(self, action: str = "read", **kwargs: Any) -> dict[str, Any]:
+        """Full structured dossier tool (action='read'|'list'|'update'|'remove_field'|'link')."""
+        return _rpc_call("dossier", action=str(action or "read"), **kwargs)
+
+    def reverse_image_search(
+        self,
+        *,
+        source_msg_id: int = 0,
+        media_id: int = 0,
+        file_path: str = "",
+        image_url: str = "",
+        providers: Optional[list[str]] = None,
+        crop: Optional[list[float]] = None,
+        regions: Optional[list[dict[str, Any]]] = None,
+        frame_secs: Optional[list[float]] = None,
+        max_results: int = 8,
+    ) -> dict[str, Any]:
+        """Reverse image/video-keyframe search (Yandex, SauceNAO, Ascii2D color+bovw, IQDB, trace.moe)."""
+        return _rpc_call(
+            "reverse_image_search",
+            source_msg_id=int(source_msg_id or 0),
+            media_id=int(media_id or 0),
+            file_path=str(file_path or ""),
+            image_url=str(image_url or ""),
+            providers=list(providers) if providers is not None else None,
+            crop=list(crop) if crop is not None else None,
+            regions=list(regions) if regions is not None else None,
+            frame_secs=list(frame_secs) if frame_secs is not None else None,
+            max_results=int(max_results or 8),
+        )
+
+    def identify_audio(self, target: str | int) -> dict[str, Any]:
+        """Identify music/song in a /workspace file or chat #msg_id via Shazam."""
+        return _rpc_call("identify_audio", target=target)
+
+    def video_search(self, query: str, max_results: int = 5, platform: str = "youtube") -> dict[str, Any]:
+        """Search YouTube/video platforms via yt-dlp with full metadata (title, channel, duration, url, views)."""
+        return _rpc_call("video_search", query=str(query or ""), max_results=int(max_results or 5), platform=str(platform or "youtube"))
+
+    def chat_analytics(self, **kwargs: Any) -> str:
+        """Run chat analytics (period, target_user, terms, top_n, date_from, date_to, include_bots)."""
+        return str(_rpc_call("chat_analytics", **kwargs))
+
+    def style_consult(
+        self,
+        mode: str = "theory",
+        *,
+        facts: str = "",
+        draft: str = "",
+        goal: str = "",
+        intensity: str = "balanced",
+    ) -> str:
+        """Consult Slavik's Helium/GLM advisors (mode='theory'|'world'|'creative'|'intent'|'style'|'muse')."""
+        return str(
+            _rpc_call(
+                "style_consult",
+                mode=str(mode or "theory"),
+                facts=str(facts or ""),
+                draft=str(draft or ""),
+                goal=str(goal or ""),
+                intensity=str(intensity or "balanced"),
+            )
+        )
 
     def save_memory(
         self, title: str, content: str, aliases: str = "", slug: str = "", image_path: str = "", scope: str = "chat"
@@ -1676,7 +1861,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "cyrillic_fonts_count": len(fonts),
             "sample_cyrillic_fonts": [f["name"] for f in fonts[:24]],
             "workspace_files": _workspace_listing(is_owner=_CURRENT_IS_OWNER)[:30],
-            "limits": {"ram_mb": 1024, "cpus": 2, "network": "offline (use RPC web_*/fetch_file for web)", "max_rpc_per_exec": 50},
+            "limits": {"ram_mb": 1024, "cpus": 2, "network": "offline (use RPC web_*/fetch_file for web)", "max_rpc_per_exec": 80},
         }
 
     def make_sticker_webp(
@@ -2049,7 +2234,10 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "save_media(source, title, tags, note) / list_media(query='') / send_saved_media(media_id, caption='')",
             "reply_to_message(...) / send_message(...) / edit_my_message(...) / delete_my_message(...) / react(msg_id, emoji) / send_poll(...) / send_dice(...)",
             "list_skills() / read_skill(name) / get_tool_result('res#N') / propose_skill(...) / help_api('имя_функции')",
-            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 50 RPC/запуск, до 4 отправок медиа за ход. НИКОГДА не делай glob('/**', recursive=True) по корню / (вешает контейнер на 90с!) — ищи только в /workspace и /skills.",
+            "=== Параллельный батч и расширенные RPC-возможности (Sandbox v2) ===",
+            "api.batch([api.defer.web_search(query='...'), api.defer.chat_search(query='...')], max_concurrency=6) — истинно параллельное выполнение read-only RPC за 1 round-trip!",
+            "dossier(action='read'|'list'|'update'|'link', ...) / reverse_image_search(source_msg_id=..., file_path=..., frame_secs=[...], providers=['saucenao','ascii2d','yandex']) / identify_audio(target) / video_search(query) / chat_analytics(...) / style_consult(mode='theory'|'world', facts='...')",
+            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 80 RPC/запуск, до 4 отправок медиа за ход. НИКОГДА не делай glob('/**', recursive=True) по корню / (вешает контейнер на 90с!) — ищи только в /workspace и /skills.",
         ]
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
 
@@ -2159,6 +2347,7 @@ def main() -> None:
             "make_contact_sheet", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
             "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",
+            "call", "batch", "dossier", "reverse_image_search", "identify_audio", "video_search", "chat_analytics", "style_consult",
         )
         if k in ns
     }
@@ -2201,12 +2390,15 @@ def main() -> None:
         if req.get("type") != "exec":
             continue
 
-        global _CURRENT_EXEC_ID, _CURRENT_IS_OWNER
+        global _CURRENT_IS_OWNER, _ACTIVE_EXEC_THREAD_ID
         exec_id = str(req.get("id", "0"))
-        _CURRENT_EXEC_ID = exec_id
         code = str(req.get("code", ""))
         ctx = req.get("context") or {}
         _CURRENT_IS_OWNER = bool(ctx.get("is_owner", False))
+        with _EXEC_STATE_LOCK:
+            _ACTIVE_EXEC_TOKENS.add(exec_id)
+            _ACTIVE_EXEC_THREAD_ID = threading.get_ident()
+        _tok_reset = _EXEC_TOKEN_VAR.set(exec_id)
         shell.push(
             {
                 **protected_sdk,
@@ -2254,7 +2446,11 @@ def main() -> None:
             ok = False
             err_buf.write(traceback.format_exc()[-STDERR_CAP:])
         finally:
-            _CURRENT_EXEC_ID = ""
+            with _EXEC_STATE_LOCK:
+                _ACTIVE_EXEC_TOKENS.discard(exec_id)
+                _ACTIVE_EXEC_THREAD_ID = 0
+            _EXEC_TOKEN_VAR.reset(_tok_reset)
+            _terminate_child_processes()
             sys.stdout, sys.stderr = saved
             err_holder["buf"] = None
 
@@ -2329,6 +2525,21 @@ def _collect_container_resources(user_ns: dict[str, Any], reserved: set[str]) ->
     pids_cur = _read_int_file("/sys/fs/cgroup/pids.current")
     pids_limit = _read_int_file("/sys/fs/cgroup/pids.max")
 
+    cgroup_mem_peak_b = _read_int_file("/sys/fs/cgroup/memory.peak")
+    if cgroup_mem_peak_b is None:
+        cgroup_mem_peak_b = _read_int_file("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")
+    cgroup_mem_peak_mb = round(cgroup_mem_peak_b / 1_048_576.0, 1) if (cgroup_mem_peak_b and cgroup_mem_peak_b > 0) else None
+
+    cgroup_cpu_sec: Optional[float] = None
+    try:
+        cpu_stat = Path("/sys/fs/cgroup/cpu.stat").read_text(encoding="utf-8", errors="ignore")
+        for ln in cpu_stat.splitlines():
+            if ln.startswith("usage_usec "):
+                cgroup_cpu_sec = round(int(ln.split()[1]) / 1_000_000.0, 3)
+                break
+    except Exception:
+        pass
+
     tmp_used_mb = 0.0
     tmp_limit_mb = 256.0
     try:
@@ -2359,7 +2570,7 @@ def _collect_container_resources(user_ns: dict[str, Any], reserved: set[str]) ->
             continue
     heavy.sort(key=lambda x: x[0], reverse=True)
 
-    return {
+    out_res: dict[str, Any] = {
         "mem_used_mb": mem_used_mb,
         "mem_limit_mb": mem_limit_mb,
         "mem_pct": mem_pct,
@@ -2369,6 +2580,11 @@ def _collect_container_resources(user_ns: dict[str, Any], reserved: set[str]) ->
         "tmp_limit_mb": tmp_limit_mb,
         "heavy_vars": [lbl for _, lbl in heavy[:5]],
     }
+    if cgroup_cpu_sec is not None:
+        out_res["cgroup_cpu_sec"] = cgroup_cpu_sec
+    if cgroup_mem_peak_mb is not None:
+        out_res["cgroup_mem_peak_mb"] = cgroup_mem_peak_mb
+    return out_res
 
 
 if __name__ == "__main__":

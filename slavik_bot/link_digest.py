@@ -108,33 +108,61 @@ async def fetch_link_content(url: str, *, tavily_api_key: str = "") -> dict[str,
                 "has_source_text": bool(sp.text or sp.quoted_text or sp.image_urls),
             }
 
-    # 2. YouTube
+    # 2. YouTube (enrich with yt_dlp description + top/pinned comments so artist/source credits are never missed!)
     yt_id = extract_youtube_id(u)
     if yt_id:
         title = ""
         author = ""
+        yt_desc = ""
+        yt_comments_txt = ""
+        yt_dur = 0
         try:
-            oe = await safe_get(
-                f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={yt_id}&format=json",
-                max_bytes=200_000,
-                timeout=10.0,
-            )
-            if oe.is_success:
-                meta = oe.json()
-                title = str(meta.get("title") or "")
-                author = str(meta.get("author_name") or "")
+            from .media_identify import extract_youtube_full_meta
+            ym = await extract_youtube_full_meta(u, include_comments=True, max_comments=5, timeout=16.0)
+            if ym.get("ok"):
+                title = str(ym.get("title") or "")
+                author = str(ym.get("uploader") or "")
+                yt_desc = str(ym.get("description") or "").strip()
+                yt_dur = int(ym.get("duration_sec") or 0)
+                c_lines = []
+                for cm in (ym.get("comments") or [])[:5]:
+                    pin_tag = "[PIN] " if cm.get("is_pinned") else ""
+                    c_lines.append(f"- {pin_tag}{cm.get('author') or '?'}: {cm.get('text') or ''}")
+                if c_lines:
+                    yt_comments_txt = "Топ/закреплённые комментарии:\n" + "\n".join(c_lines)
         except Exception:
             pass
+        if not title:
+            try:
+                oe = await safe_get(
+                    f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={yt_id}&format=json",
+                    max_bytes=200_000,
+                    timeout=10.0,
+                )
+                if oe.is_success:
+                    meta = oe.json()
+                    title = str(meta.get("title") or "")
+                    author = str(meta.get("author_name") or author or "")
+            except Exception:
+                pass
         try:
             transcript, lang = await asyncio.wait_for(asyncio.to_thread(_fetch_yt_transcript_sync, yt_id), timeout=20.0)
         except asyncio.TimeoutError:
             transcript, lang = "", ""
-        body = transcript[:26000]
+        body_parts = []
+        if yt_desc:
+            body_parts.append(f"Описание видео:\n{yt_desc[:4000]}")
+        if yt_comments_txt:
+            body_parts.append(yt_comments_txt)
+        if transcript:
+            body_parts.append(f"Субтитры ({lang}):\n{transcript[:20000]}")
+        body = "\n\n".join(body_parts)[:26000]
+        dur_s = f" | Длительность: {yt_dur}с" if yt_dur > 0 else ""
         return {
             "kind": "youtube",
             "url": u,
             "title": title or f"YouTube {yt_id}",
-            "meta": f"Канал: {author or '?'} | Субтитры: {lang or 'нет'}",
+            "meta": f"Канал: {author or '?'}{dur_s} | Субтитры: {lang or 'нет'}",
             "text": body,
             "has_transcript": bool(transcript),
             "has_source_text": bool(body.strip()),

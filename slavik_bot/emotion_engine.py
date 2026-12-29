@@ -149,28 +149,27 @@ def parse_answers(answers, adult):
 
 
 def parse_advisor_mode(answers, adult):
-    """Extract pure-AI `advisor_mode` choice (`none|theory|world|creative|intent`) from `gemini-decision-2` answers."""
+    """Extract pure-AI `advisor_mode` choice (`none|theory|world|creative|intent`) monotonically from probabilities."""
     if not isinstance(answers, dict) or "advisor_mode" not in answers:
         return "none", 0.0
     probs = (answers.get("advisor_mode") or {}).get("probabilities") or {}
     valid = ("none", "theory", "world", "creative", "intent")
-    ranked = sorted(
-        ((float(v), k) for k, v in probs.items() if k in valid),
+    clean = {k: max(0.0, float(probs[k])) for k in valid if k in probs}
+    if not clean:
+        return "none", 0.0
+    none_p = clean.get("none", 0.0)
+    specialists = sorted(
+        ((p, k) for k, p in clean.items() if k != "none"),
         reverse=True,
     )
-    if not ranked:
-        return "none", 0.0
-    top_p, top_k = ranked[0]
-    if top_k == "none":
-        # If non-none modes together clearly outweigh `none`, pick the leading specialist mode
-        non_none = [(p, k) for p, k in ranked if k != "none"]
-        if non_none and sum(p for p, _ in non_none) >= 0.58 and non_none[0][0] >= 0.36:
-            return non_none[0][1], non_none[0][0]
-        return "none", top_p
-    second_p = ranked[1][0] if len(ranked) > 1 else 0.0
-    if top_p >= 0.42 and (top_p - second_p) >= 0.08:
-        return top_k, top_p
-    return "none", top_p
+    if not specialists:
+        return "none", none_p
+    best_p, best_k = specialists[0]
+    spec_mass = sum(p for p, _ in specialists)
+    # Strictly monotonic activation: increasing best_p or decreasing none_p can ONLY turn activation ON, never OFF!
+    if best_p >= 0.40 and (best_p >= none_p or spec_mass >= 0.58):
+        return best_k, best_p
+    return "none", none_p
 
 
 def decay(state, elapsed):

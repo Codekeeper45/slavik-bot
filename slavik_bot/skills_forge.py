@@ -81,6 +81,40 @@ class SkillsForge:
         self._custom_skill_cache: dict[str, tuple[float, str, set[str]]] = {}
         self._custom_skill_files_cache: tuple[float, list[Path]] = (0.0, [])
 
+    def validate_recipe(
+        self,
+        *,
+        slug: str,
+        title: str,
+        description: str,
+        code_recipe: str,
+        method: bool = False,
+        allow_overwrite_custom: bool = False,
+    ) -> tuple[str, str, str, str]:
+        """Unified strict validator for BOTH auto-reflected and manually proposed skill drafts (P2-16)."""
+        clean_slug = sanitize_skill_slug(slug or title)
+        if not clean_slug or not _SLUG_RE.match(clean_slug):
+            raise ValueError("Недопустимый slug скилла (нужны латинские буквы/цифры/_ длиной 3..48)")
+        if clean_slug in _BUILTIN_SKILL_SLUGS:
+            raise ValueError(f"Имя '{clean_slug}' зарезервировано встроенным скиллом и не может быть перезаписано")
+        if not allow_overwrite_custom and (self.skills_dir / f"{clean_slug}.md").is_file():
+            raise ValueError(f"Скилл '{clean_slug}' уже существует — выбери другое имя или суффикс версии (_v2)")
+        clean_title = (title or clean_slug).strip()[:120]
+        clean_desc = (description or "").strip()[:300]
+        clean_code = (code_recipe or "").strip()[:8000]
+        clean_code = re.sub(r"^```(?:python|py)?\s*\n?", "", clean_code, flags=re.I)
+        clean_code = re.sub(r"\n?```\s*$", "", clean_code).strip()
+        if not clean_code or len(clean_code) < (24 if method else 40):
+            raise ValueError("Нужен содержательный рецепт или метод для черновика скилла")
+        if _SECRET_RE.search(clean_code) or _SECRET_RE.search(clean_desc):
+            raise ValueError("Рецепт отклонён: обнаружен возможный секрет/токен")
+        if not method:
+            try:
+                ast.parse(clean_code)
+            except SyntaxError as se:
+                raise ValueError(f"Синтаксическая ошибка в Python-рецепте: {se.msg} (строка {se.lineno})") from None
+        return clean_slug, clean_title, clean_desc, clean_code
+
     async def create_draft(
         self,
         *,
@@ -93,12 +127,13 @@ class SkillsForge:
         source_chat_id: int = 0,
         proposed_by: int = 0,
     ) -> dict[str, Any]:
-        clean_slug = sanitize_skill_slug(slug or title)
-        clean_title = (title or clean_slug).strip()[:120]
-        clean_desc = (description or "").strip()[:300]
-        clean_code = (code_recipe or "").strip()[:8000]
-        if not clean_code:
-            raise ValueError("Нужен рецепт или метод для черновика скилла")
+        clean_slug, clean_title, clean_desc, clean_code = self.validate_recipe(
+            slug=slug,
+            title=title,
+            description=description,
+            code_recipe=code_recipe,
+            method=method,
+        )
 
         triggers = [re.sub(r"[\r\n]+", " ", str(x)).strip()[:120] for x in (when_to_use or []) if str(x).strip()][:5]
         when_block = ""
@@ -134,17 +169,41 @@ class SkillsForge:
         slug = sanitize_skill_slug(draft["slug"])
         if not _SLUG_RE.match(slug):
             raise ValueError("Недопустимый slug скилла")
+        if slug in _BUILTIN_SKILL_SLUGS:
+            raise ValueError(f"Нельзя перезаписать встроенный скилл '{slug}'")
         md = (edited_markdown if edited_markdown is not None else draft["markdown"]).strip()
         if not md:
             raise ValueError("Пустой текст скилла")
+        # Re-validate Python recipe block if present before publishing!
+        m_py = re.search(r"```python\s*\n(.*?)```", md, flags=re.S | re.I)
+        if m_py:
+            try:
+                ast.parse(m_py.group(1))
+            except SyntaxError as se:
+                raise ValueError(f"Синтаксическая ошибка в Python-коде скилла: {se.msg}") from None
         dest = (self.skills_dir / f"{slug}.md").resolve()
         if self.skills_dir.resolve() not in dest.parents:
             raise ValueError("Path escape blocked")
-        dest.write_text(md + "\n", encoding="utf-8")
-        dest.chmod(0o644)
+        # Versioned backup if updating an existing custom skill, then atomic write + DB sync
+        prev_content: Optional[str] = None
+        if dest.is_file():
+            prev_content = dest.read_text(encoding="utf-8", errors="replace")
+            bak_dir = self.skills_dir / ".versions"
+            bak_dir.mkdir(exist_ok=True)
+            (bak_dir / f"{slug}.{int(time.time())}.md").write_text(prev_content, encoding="utf-8")
+        tmp_dest = dest.with_suffix(".md.tmp")
+        tmp_dest.write_text(md + "\n", encoding="utf-8")
+        tmp_dest.chmod(0o644)
+        try:
+            await self.db.set_skill_draft_status(int(draft_id), "approved", markdown=md)
+            tmp_dest.replace(dest)
+        except Exception:
+            tmp_dest.unlink(missing_ok=True)
+            if prev_content is not None:
+                dest.write_text(prev_content, encoding="utf-8")
+            raise
         self._custom_skill_cache.pop(slug, None)
         self._custom_skill_files_cache = (0.0, [])
-        await self.db.set_skill_draft_status(int(draft_id), "approved", markdown=md)
         log.info("Approved skill draft #%s -> %s", draft_id, dest)
         return {"ok": True, "draft_id": draft_id, "slug": slug, "path": str(dest)}
 

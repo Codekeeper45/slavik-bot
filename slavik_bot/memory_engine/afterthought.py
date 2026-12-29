@@ -114,6 +114,7 @@ def verify_afterthought_output(
     valid_user_ids: set[int],
     valid_media_refs: set[str],
     chat_id: int,
+    msg_author_by_id: Optional[dict[int, int]] = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """Deterministically verify every citation, user_id, and media ref before writing to MemoryEngine."""
     kept = 0
@@ -274,6 +275,8 @@ def verify_afterthought_output(
         kept += 1
 
     from .dossiers import DOSSIER_SECTIONS, FIELD_STANCES, RELATION_STATUSES, RELATION_TYPES
+    _llm_allowed_stances = {s for s in FIELD_STANCES if s != "admin"}
+    _msg_authors = msg_author_by_id or {}
     for du in (data.get("dossier_updates") or [])[:3]:
         if not isinstance(du, dict):
             dropped += 1
@@ -283,16 +286,21 @@ def verify_afterthought_output(
         sec_d = str(du.get("section") or "").strip().lower()
         flds = du.get("fields")
         stance_d = str(du.get("stance") or "peer_report").strip().lower()
-        if stance_d not in FIELD_STANCES:
+        if stance_d not in _llm_allowed_stances:
             stance_d = "peer_report"
-        if uid_d <= 0 or uid_d not in valid_user_ids or sec_d not in DOSSIER_SECTIONS or not isinstance(flds, dict) or not flds or (mid_d > 0 and mid_d not in valid_msg_ids):
+        if uid_d <= 0 or uid_d not in valid_user_ids or sec_d not in DOSSIER_SECTIONS or not isinstance(flds, dict) or not flds or mid_d <= 0 or mid_d not in valid_msg_ids:
             dropped += 1
             continue
+        real_author_uid = int(_msg_authors.get(mid_d) or 0)
+        # Only allow self_confirmed / vetoed_by_target when msg_id was genuinely authored by uid_d!
+        if stance_d in ("self_confirmed", "vetoed_by_target") and real_author_uid != uid_d:
+            stance_d = "peer_report"
         out["dossier_updates"].append({
             "user_id": uid_d,
             "section": sec_d,
             "fields": flds,
             "stance": stance_d,
+            "actor_uid": real_author_uid,
             "msg_id": mid_d,
         })
         kept += 1
@@ -310,7 +318,11 @@ def verify_afterthought_output(
         if rt_r not in RELATION_TYPES or st_r not in RELATION_STATUSES:
             dropped += 1
             continue
-        if src_u <= 0 or src_u not in valid_user_ids or (dst_u <= 0 and not dst_l) or (dst_u > 0 and dst_u not in valid_user_ids) or (mid_r > 0 and mid_r not in valid_msg_ids):
+        if src_u <= 0 or src_u not in valid_user_ids or (dst_u <= 0 and not dst_l) or (dst_u > 0 and dst_u not in valid_user_ids) or mid_r <= 0 or mid_r not in valid_msg_ids:
+            dropped += 1
+            continue
+        real_rel_author = int(_msg_authors.get(mid_r) or 0)
+        if st_r == "vetoed_by_target" and real_rel_author not in (src_u, dst_u):
             dropped += 1
             continue
         out["relation_updates"].append({
@@ -319,6 +331,7 @@ def verify_afterthought_output(
             "dst_label": dst_l,
             "rel_type": rt_r,
             "status": st_r,
+            "actor_uid": real_rel_author,
             "ship_name": re.sub(r"\s+", " ", str(ru.get("ship_name") or "")).strip()[:64],
             "note": re.sub(r"\s+", " ", str(ru.get("note") or "")).strip()[:200],
             "msg_id": mid_r,
@@ -626,6 +639,30 @@ async def run_chat_afterthought(
         or str((chat or {}).get("aux_model_override") or "").strip()
         or str(await db.get_setting("aux_model", "opencode-go/deepseek-v4.1-flash") or "").strip()
     )
+    # Snapshot per-user memory_epochs & message author map BEFORE calling the LLM (prevents forget_me race & spoofing!)
+    _msg_author_by_id: dict[int, int] = {}
+    _msg_ts_by_id: dict[int, float] = {}
+    for _mid_k, _mrow in (msgs_map or {}).items():
+        if int(_mid_k or 0) > 0 and isinstance(_mrow, dict):
+            _sid_m = int(_mrow.get("sender_id") or 0)
+            if _sid_m > 0:
+                _msg_author_by_id[int(_mid_k)] = _sid_m
+            if _mrow.get("ts"):
+                _msg_ts_by_id[int(_mid_k)] = float(_mrow["ts"])
+    _epochs_before: dict[int, int] = {}
+    if valid_user_ids and getattr(memory_engine, "ro_conn", None) is not None:
+        try:
+            for _eu in sorted(valid_user_ids):
+                _cur_ep = await memory_engine.ro_conn.execute(
+                    "SELECT COALESCE(MAX(epoch), 0) AS ep FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
+                    (cid, int(_eu)),
+                )
+                _rep = await _cur_ep.fetchone()
+                _epochs_before[int(_eu)] = int(_rep["ep"] or 0) if _rep else 0
+        except Exception:
+            _epochs_before = {}
+    _snapshot_ts = time.time()
+
     t0 = time.monotonic()
     from ..llm import ihkdev_safety_scope
     with ihkdev_safety_scope(allow_nsfw=bool((chat or {}).get("allow_nsfw")), chat_id=cid):
@@ -657,6 +694,7 @@ async def run_chat_afterthought(
         valid_user_ids=valid_user_ids,
         valid_media_refs=valid_media_refs,
         chat_id=cid,
+        msg_author_by_id=_msg_author_by_id,
     )
 
     applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "resolved_open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0, "dossiers": 0, "relations": 0}
@@ -814,6 +852,7 @@ async def run_chat_afterthought(
         from .dossiers import make_entity_key, upsert_dossier_fields, upsert_relation
         for du in verified.get("dossier_updates") or ():
             try:
+                _src_ts_d = float(_msg_ts_by_id.get(int(du["msg_id"]), _snapshot_ts))
                 r_du = await upsert_dossier_fields(
                     memory_engine,
                     chat_id=cid,
@@ -822,8 +861,10 @@ async def run_chat_afterthought(
                     section=du["section"],
                     fields=du["fields"],
                     stance=du["stance"],
-                    actor_uid=(du["user_id"] if du["stance"] in ("self_confirmed", "vetoed_by_target") else 0),
+                    actor_uid=int(du.get("actor_uid") or 0),
                     source_msg_id=du["msg_id"],
+                    expected_epochs=_epochs_before,
+                    source_ts=_src_ts_d,
                 )
                 if r_du.get("ok") and r_du.get("updated_fields"):
                     applied["dossiers"] += 1
@@ -831,6 +872,7 @@ async def run_chat_afterthought(
                 pass
         for ru in verified.get("relation_updates") or ():
             try:
+                _src_ts_r = float(_msg_ts_by_id.get(int(ru["msg_id"]), _snapshot_ts))
                 dk = f"u:{ru['dst_uid']}" if ru["dst_uid"] > 0 else make_entity_key("oc", name_or_slug=ru["dst_label"])
                 r_ru = await upsert_relation(
                     memory_engine,
@@ -842,8 +884,10 @@ async def run_chat_afterthought(
                     status=ru["status"],
                     ship_name=ru["ship_name"],
                     note=ru["note"],
-                    actor_uid=(ru["src_uid"] if ru["status"] == "vetoed_by_target" else 0),
+                    actor_uid=int(ru.get("actor_uid") or 0),
                     source_msg_id=ru["msg_id"],
+                    expected_epochs=_epochs_before,
+                    source_ts=_src_ts_r,
                 )
                 if r_ru.get("ok"):
                     applied["relations"] += 1

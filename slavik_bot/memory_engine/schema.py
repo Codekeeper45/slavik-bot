@@ -524,6 +524,7 @@ CREATE TABLE IF NOT EXISTS entity_relations (
     note            TEXT NOT NULL DEFAULT '',
     asserted_by_uid INTEGER NOT NULL DEFAULT 0,
     vetoed_by_uid   INTEGER NOT NULL DEFAULT 0,
+    vetoed_by_uids_json TEXT NOT NULL DEFAULT '[]',
     source_msg_id   INTEGER NOT NULL DEFAULT 0,
     share_scope     TEXT NOT NULL DEFAULT 'federated',
     created_at      REAL NOT NULL,

@@ -957,16 +957,21 @@ async def handle_memory_tool(
         act = str(args.get("action") or "read").strip().lower()
         extra_cids = list(getattr(c, "shared_group_ids", None) or ()) if getattr(c, "is_dm", False) else []
 
-        async def _resolve_endpoint(raw_target: str, kind_hint: str = "") -> tuple[str, int, str, str, str]:
+        async def _resolve_endpoint(raw_target: str, kind_hint: str = "", *, require_member_for_uid: bool = False) -> tuple[str, int, str, str, str]:
             """Resolve target string to (entity_key, user_id, entity_kind, display_name, username)."""
             t_str = str(raw_target or "").strip()
             kh = str(kind_hint or "").strip().lower()
             if not t_str:
                 return f"u:{int(c.sender_id)}", int(c.sender_id), "person", str(c.sender_name or ""), ""
-            if re.fullmatch(r"(?:u:\d+|(?:oc|canon|bot):[a-zа-яё0-9_]+)", t_str.lower()):
+            if re.fullmatch(r"(?:u:\d+|(?:oc|canon|bot):[a-zа-яё0-9_:]+)", t_str.lower()):
                 ek_r = t_str.lower()
                 if ek_r.startswith("u:"):
-                    return ek_r, int(ek_r.split(":", 1)[1]), "person", "", ""
+                    uid_ex = int(ek_r.split(":", 1)[1])
+                    if require_member_for_uid and uid_ex != int(c.sender_id) and hasattr(executor, "_is_user_in_current_chat"):
+                        in_cur = await executor._is_user_in_current_chat(uid_ex)
+                        if not in_cur and not c.is_owner:
+                            raise PermissionError(f"Участник u:{uid_ex} не найден в текущем чате")
+                    return ek_r, uid_ex, "person", "", ""
                 return ek_r, 0, ek_r.split(":", 1)[0], t_str.split(":", 1)[1], ""
             if kh in ("oc", "canon", "bot"):
                 return make_entity_key(kh, name_or_slug=t_str), 0, kh, t_str[:64], ""
@@ -975,6 +980,9 @@ async def handle_memory_tool(
                 t_uid, t_name, t_uname = await executor._resolve_user(t_str)
                 if t_uid and int(t_uid) > 0:
                     return f"u:{int(t_uid)}", int(t_uid), "person", str(t_name or t_str)[:64], str(t_uname or "")[:64]
+            except ValueError as ve:
+                if "неоднознач" in str(ve).lower() or "ambiguous" in str(ve).lower():
+                    raise
             except Exception:
                 pass
             # Fallback: existing OC/canon/bot dossier match
@@ -993,6 +1001,7 @@ async def handle_memory_tool(
             return make_entity_key(fallback_kind, name_or_slug=t_str), 0, fallback_kind, t_str[:64], ""
 
         if act == "list":
+            pub_v = bool(args.get("public_view", False))
             res_l = await list_chat_dossiers(
                 c.memory_engine,
                 c.chat_id,
@@ -1000,7 +1009,16 @@ async def handle_memory_tool(
                 include_relations=bool(args.get("include_relations", True)),
                 extra_chat_ids=extra_cids,
                 limit=40,
+                public_view=pub_v,
             )
+            if not bool(c.chat.get("allow_nsfw", 0)) and c.db is not None:
+                from ..llm import escalate_ihkdev_nsfw
+                for scid in (res_l.get("source_chat_ids") or ()):
+                    if int(scid) != int(c.chat_id):
+                        sc_row = await c.db.get_chat(int(scid))
+                        if sc_row and sc_row.get("allow_nsfw"):
+                            escalate_ihkdev_nsfw()
+                            break
             return json.dumps(res_l, ensure_ascii=False)
 
         if act == "read":
@@ -1033,7 +1051,14 @@ async def handle_memory_tool(
         if act == "update":
             target_s = str(args.get("target") or "").strip()
             kh = str(args.get("entity_kind") or "").strip().lower()
-            ek, uid_r, ekind, dn_r, un_r = await _resolve_endpoint(target_s, kh)
+            try:
+                ek, uid_r, ekind, dn_r, un_r = await _resolve_endpoint(target_s, kh, require_member_for_uid=True)
+            except (ValueError, PermissionError) as re_err:
+                cands_u = list(getattr(executor, "_last_resolve_candidates", None) or [])[:5]
+                return json.dumps(
+                    {"ok": False, "error": str(re_err), "target": target_s, "candidates": cands_u},
+                    ensure_ascii=False,
+                )
             if kh == "person" and uid_r <= 0:
                 cands_u = list(getattr(executor, "_last_resolve_candidates", None) or [])[:5]
                 return json.dumps(
@@ -1041,15 +1066,16 @@ async def handle_memory_tool(
                     ensure_ascii=False,
                 )
             own_uid = 0
-            owner_s = str(args.get("owner_user") or "").strip()
-            if owner_s:
-                try:
-                    ou, _, _ = await executor._resolve_user(owner_s)
-                    own_uid = int(ou or 0)
-                except Exception:
-                    own_uid = 0
-            elif ekind == "oc" and not target_s:
-                own_uid = int(c.sender_id)
+            if ekind == "oc":
+                owner_s = str(args.get("owner_user") or "").strip()
+                if owner_s:
+                    try:
+                        ou, _, _ = await executor._resolve_user(owner_s)
+                        own_uid = int(ou or 0)
+                    except Exception:
+                        own_uid = 0
+                elif not target_s:
+                    own_uid = int(c.sender_id)
             sec_arg = str(args.get("section") or "identity").strip().lower()
             fields_arg = args.get("fields") if isinstance(args.get("fields"), dict) else None
             secs_arg = args.get("sections") if isinstance(args.get("sections"), dict) else None

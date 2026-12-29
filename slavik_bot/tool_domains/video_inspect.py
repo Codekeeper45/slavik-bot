@@ -153,6 +153,13 @@ class VideoInspectMixin:
         if in_director:
             prompt += (" Для проверки монтажа сравни начало, середину и конец с таймкодами. "
                        "Какие движения объектов видны, что меняется только за счёт камеры, где кадр неподвижен?")
+        # Run Shazam audio-track identification in parallel for short clips with audio (pure factual metadata!)
+        aud_id_task = None
+        if raw_video and len(raw_video) <= 20_000_000 and mime != "image/gif":
+            from ..media_identify import identify_audio_track
+            aud_id_task = asyncio.create_task(
+                identify_audio_track(raw_video, start_sec=s0, duration_sec=18.0, timeout=14.0)
+            )
         res = await self.ctx.llm.video_describe(
             raw_video,
             mime_type=mime,
@@ -166,18 +173,28 @@ class VideoInspectMixin:
             allow_nsfw=allow_nsfw,
             video_timeout_sec=(42.0 if in_director else 55.0),
         )
+        aud_track_note = ""
+        if aud_id_task is not None:
+            try:
+                aud_res = await asyncio.wait_for(aud_id_task, timeout=2.0)
+                if isinstance(aud_res, dict) and aud_res.get("ok") and aud_res.get("title"):
+                    yr_s = f" ({aud_res['year']})" if aud_res.get("year") else ""
+                    url_s = f" | {aud_res['shazam_url']}" if aud_res.get("shazam_url") else ""
+                    aud_track_note = f"\n[Распознанный трек (Shazam): {aud_res.get('artist') or '?'} — {aud_res['title']}{yr_s}{url_s}]"
+            except Exception:
+                aud_id_task.cancel()
         record_call_effect("video", {key: res.get(key) for key in (
             "native_video", "frames_decoded", "visual_status", "audio_status", "model", "error_kind"
         )})
         if not res.get("ok") or not str(res.get("text") or "").strip():
             set_call_ok(False)
-            return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('error_kind') or res.get('fallback_reason') or 'ошибка модели'}."
+            return f"Не удалось проанализировать видео ({source_label}): {res.get('error') or res.get('error_kind') or res.get('fallback_reason') or 'ошибка модели'}." + aud_track_note
         meta = res.get("meta") or {}
         hdr = (
             f"[ВИДЕО: {source_label} | {meta.get('duration', '?')}с, {meta.get('width', '?')}x{meta.get('height', '?')}, "
             f"звук={'да' if meta.get('has_audio') else 'нет'} | модель={res.get('model') or res.get('engine')}, визуал={res.get('visual_status')}, аудио={res.get('audio_status')}]"
         )
-        out_txt = f"{hdr}\n{res.get('text') or ''}".strip()
+        out_txt = f"{hdr}{aud_track_note}\n{res.get('text') or ''}".strip()
         if mid_inspected > 0 and self.ctx.db is not None and res.get("text"):
             try:
                 from ..llm import is_usable_vision_desc
