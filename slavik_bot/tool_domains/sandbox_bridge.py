@@ -45,6 +45,9 @@ class SandboxBridgeMixin:
                 exclude_domains=args.get("exclude_domains"),
                 include_raw_content=bool(args.get("include_raw_content", False)),
                 platform=str(args.get("platform") or ""),
+                mode=str(args.get("mode") or "fast"),
+                providers=args.get("providers") if isinstance(args.get("providers"), list) else None,
+                read_top=int(args.get("read_top") or 0),
             )
         if method == "web_image_search":
             self._consume_rpc_budget("web", non_owner_max=10)
@@ -53,6 +56,14 @@ class SandboxBridgeMixin:
                 max_results=int(args.get("max_results") or 6),
                 prefer_canon=bool(args.get("prefer_canon", False)),
                 source=str(args.get("source") or "all"),
+                time_range=str(args.get("time_range") or ""),
+                region=str(args.get("region") or ""),
+                size=str(args.get("size") or ""),
+                image_type=str(args.get("image_type") or ""),
+                include_domains=args.get("include_domains"),
+                exclude_domains=args.get("exclude_domains"),
+                cursor=int(args.get("cursor") or 0),
+                image_providers=args.get("image_providers") if isinstance(args.get("image_providers"), list) else None,
             )
         if method == "web_inspect_image":
             return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))

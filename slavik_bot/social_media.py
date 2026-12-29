@@ -46,6 +46,8 @@ SOCIAL_PLATFORM_DOMAINS: dict[str, list[str]] = {
     "instagram": ["instagram.com"],
     "ig": ["instagram.com"],
     "tiktok": ["tiktok.com"],
+    "telegram": ["t.me", "telegram.me"],
+    "tg": ["t.me", "telegram.me"],
     "youtube": ["youtube.com", "youtu.be"],
     "yt": ["youtube.com", "youtu.be"],
     "reddit": ["reddit.com"],
@@ -74,6 +76,19 @@ _TIKTOK_HOSTS = frozenset({
     "tiktok.com", "www.tiktok.com", "m.tiktok.com",
     "vm.tiktok.com", "vt.tiktok.com",
 })
+
+_TELEGRAM_HOSTS = frozenset({
+    "t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog", "www.telegram.dog",
+})
+_TELEGRAM_MEDIA_HOST_SUFFIXES = (".telesco.pe", ".telegram-cdn.org", ".cdn-telegram.org")
+_TELEGRAM_MEDIA_HOSTS = frozenset({"telesco.pe", "telegram-cdn.org", "cdn-telegram.org"})
+_TELEGRAM_RESERVED_SEGS = frozenset({
+    "s", "c", "joinchat", "addstickers", "addemoji", "addtheme", "addlist",
+    "proxy", "socks", "bg", "iv", "share", "login", "setlanguage", "contact",
+    "confirmphone", "boost", "giftcode", "invoice", "nft",
+})
+_TELEGRAM_CHANNEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+_TELEGRAM_POST_ID_RE = re.compile(r"^\d{1,12}$")
 
 _SUBPROCESS_SEM = asyncio.Semaphore(2)
 _SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
@@ -167,6 +182,45 @@ class SocialPostResult:
         return "\n".join(lines)
 
 
+@dataclass
+class SocialFeedResult(SocialPostResult):
+    """Public channel/profile feed containing ordered posts and pagination links."""
+
+    description: str = ""
+    posts: list[SocialPostResult] = field(default_factory=list)
+    next_before: str = ""
+    next_after: str = ""
+
+    def format_text(self, *, max_text_chars: int = 2400) -> str:
+        if not self.ok:
+            return f"[{self.platform.upper()}] Не удалось прочитать ленту ({self.canonical_url}): {self.error or self.error_code or 'недоступно'}"
+        who = f"{self.author} (@{self.author_handle.lstrip('@')})" if (self.author and self.author_handle) else (self.author or f"@{self.author_handle.lstrip('@')}" if self.author_handle else self.platform)
+        lines = [f"[{self.platform.upper()} ЛЕНТА] {who}", f"URL: {self.canonical_url}"]
+        if self.description:
+            lines.append(f"Описание: {self.description[:300]}")
+        lines.append(f"Публикаций на странице: {len(self.posts)}")
+        per_post_cap = max(140, min(420, max_text_chars // max(1, min(len(self.posts), 8))))
+        for idx, p in enumerate(self.posts[:12], 1):
+            dt = f" | 📅 {p.published_at[:25]}" if p.published_at else ""
+            vw = f" | views={p.stats['views']}" if p.stats.get("views") else ""
+            fwd = f" | fwd={p.quoted_author}" if p.quoted_author else ""
+            lines.append(f"\n{idx}. {p.canonical_url}{dt}{vw}{fwd}")
+            if p.text:
+                lines.append("   " + p.text.strip().replace("\n", " ")[:per_post_cap])
+            for mi_i, iu in enumerate(p.image_urls[:3], 1):
+                lines.append(f"   🖼 Фото #{mi_i}: {iu}")
+            for mv_i, vu in enumerate(p.video_urls[:2], 1):
+                lines.append(f"   🎬 Видео #{mv_i}: {vu}")
+        pag_bits = []
+        if self.next_before:
+            pag_bits.append(f"earlier={self.next_before}")
+        if self.next_after:
+            pag_bits.append(f"newer={self.next_after}")
+        if pag_bits:
+            lines.append("\nПагинация: " + " | ".join(pag_bits))
+        return "\n".join(lines)[: max(max_text_chars + 1600, 3200)]
+
+
 def _strip_host(url: str) -> str:
     try:
         return (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
@@ -186,8 +240,15 @@ def is_x_media_host(url: str) -> bool:
     return host == "twimg.com" or host.endswith(".twimg.com")
 
 
+def is_telegram_media_host(url: str) -> bool:
+    host = _strip_host(url)
+    if not host:
+        return False
+    return host in _TELEGRAM_MEDIA_HOSTS or any(host.endswith(suf) for suf in _TELEGRAM_MEDIA_HOST_SUFFIXES)
+
+
 def social_download_headers(url: str) -> dict[str, str]:
-    """Return polite CDN Referer/UA headers needed for Instagram / X direct image fetches."""
+    """Return polite CDN Referer/UA headers needed for Instagram / X / Telegram direct image fetches."""
     if is_instagram_media_host(url):
         return {
             "User-Agent": "Mozilla/5.0",
@@ -198,6 +259,12 @@ def social_download_headers(url: str) -> dict[str, str]:
         return {
             "User-Agent": "Mozilla/5.0",
             "Referer": "https://x.com/",
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
+    if is_telegram_media_host(url):
+        return {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://t.me/",
             "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
         }
     return {}
@@ -276,6 +343,65 @@ def canonicalize_tiktok_url(url: str) -> Optional[str]:
     return None
 
 
+def _is_private_telegram_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return False
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host not in _TELEGRAM_HOSTS:
+        return False
+    segs = [s for s in (parts.path or "").split("/") if s]
+    if not segs:
+        return False
+    first = segs[0]
+    return first.startswith("+") or first.lower() in ("joinchat", "c")
+
+
+def canonicalize_telegram_url(url: str) -> Optional[tuple[str, str, str, Optional[str]]]:
+    """Return (canonical_url, kind, channel, post_id) for public Telegram post/feed URLs, else None.
+
+    kind is 'post' for t.me/<ch>/<id> or t.me/s/<ch>/<id>, or 'feed' for t.me/s/<ch> or t.me/<ch>.
+    Explicitly returns None for private links (t.me/+..., t.me/joinchat/..., t.me/c/...).
+    """
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return None
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host not in _TELEGRAM_HOSTS:
+        return None
+    segs = [s for s in (parts.path or "").split("/") if s]
+    if not segs:
+        return None
+    first = segs[0]
+    if first.startswith("+") or first.lower() in ("joinchat", "c"):
+        return None
+    if first.lower() == "s":
+        if len(segs) < 2:
+            return None
+        ch = segs[1]
+        if ch.lower() in _TELEGRAM_RESERVED_SEGS or not _TELEGRAM_CHANNEL_RE.fullmatch(ch):
+            return None
+        if len(segs) >= 3 and _TELEGRAM_POST_ID_RE.fullmatch(segs[2]):
+            pid = segs[2]
+            return (f"https://t.me/{ch}/{pid}", "post", ch, pid)
+        # Preserve safe pagination/search query params on public channel feed
+        from urllib.parse import parse_qsl, urlencode
+        kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=False) if k in ("before", "after", "q") and v]
+        qs = f"?{urlencode(kept)}" if kept else ""
+        return (f"https://t.me/s/{ch}{qs}", "feed", ch, None)
+    ch = first
+    if ch.lower() in _TELEGRAM_RESERVED_SEGS or not _TELEGRAM_CHANNEL_RE.fullmatch(ch):
+        return None
+    if len(segs) >= 2 and _TELEGRAM_POST_ID_RE.fullmatch(segs[1]):
+        pid = segs[1]
+        return (f"https://t.me/{ch}/{pid}", "post", ch, pid)
+    if len(segs) == 1:
+        return (f"https://t.me/s/{ch}", "feed", ch, None)
+    return None
+
+
 def detect_social_platform(url: str) -> Optional[str]:
     if canonicalize_instagram_url(url) is not None:
         return "instagram"
@@ -283,6 +409,8 @@ def detect_social_platform(url: str) -> Optional[str]:
         return "x"
     if canonicalize_tiktok_url(url) is not None:
         return "tiktok"
+    if canonicalize_telegram_url(url) is not None:
+        return "telegram"
     return None
 
 
@@ -925,8 +1053,324 @@ async def extract_tiktok_post(url: str) -> SocialPostResult:
     )
 
 
+# ------------------------------------------------------------------------------
+# Telegram Public Post & Channel Feed Extractor (t.me/<ch>/<id>?embed=1 & t.me/s/<ch>)
+# ------------------------------------------------------------------------------
+
+_TG_MSG_SPLIT_RE = re.compile(
+    r'(?=<div\b[^>]*class="[^"]*\btgme_widget_message\b[^"]*"[^>]*data-post=")',
+    re.I,
+)
+_TG_DATA_POST_RE = re.compile(r'data-post="([A-Za-z][A-Za-z0-9_]{3,31})/(\d{1,12})"', re.I)
+_TG_OWNER_NAME_RE = re.compile(r'class="[^"]*tgme_widget_message_owner_name[^"]*"[^>]*>(.*?)</a>', re.I | re.S)
+_TG_FWD_NAME_RE = re.compile(r'class="[^"]*tgme_widget_message_forwarded_from_name[^"]*"[^>]*>(.*?)</(?:a|span)>', re.I | re.S)
+_TG_TEXT_RE = re.compile(r'class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', re.I | re.S)
+_TG_VIEWS_RE = re.compile(r'class="[^"]*tgme_widget_message_views[^"]*"[^>]*>([^<]+)<', re.I)
+_TG_TIME_RE = re.compile(r'<time\b[^>]*datetime="([^"]+)"', re.I)
+_TG_PHOTO_BG_RE = re.compile(
+    r'class="[^"]*tgme_widget_message_photo_wrap[^"]*"[^>]*style="[^"]*background-image\s*:\s*url\(\s*[\'"]?(https?://[^\'")]+)[\'"]?\s*\)',
+    re.I | re.S,
+)
+_TG_VIDEO_THUMB_RE = re.compile(
+    r'class="[^"]*tgme_widget_message_video_thumb[^"]*"[^>]*style="[^"]*background-image\s*:\s*url\(\s*[\'"]?(https?://[^\'")]+)[\'"]?\s*\)',
+    re.I | re.S,
+)
+_TG_VIDEO_SRC_RE = re.compile(r'<video\b[^>]*src="(https?://[^"]+)"', re.I)
+_TG_ERROR_RE = re.compile(r'class="[^"]*tgme_widget_message_error[^"]*"[^>]*>(.*?)</div>', re.I | re.S)
+_TG_META_RE = re.compile(
+    r'<meta\b[^>]+(?:property|name)="([^"]+)"[^>]+content="([^"]*)"',
+    re.I,
+)
+_TG_PAGINATION_RE = re.compile(r'href="([^"]*/s/[^"?]+\?(?:[^"]*&amp;)?(?:before|after)=\d+[^"]*)"', re.I)
+
+
+def _tg_clean_html_text(fragment: str) -> str:
+    if not fragment:
+        return ""
+    s = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
+    s = re.sub(r"</p\s*>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = _html.unescape(s)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in s.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _parse_single_tg_message_block(block: str, fallback_channel: str = "", fallback_post_id: str = "") -> Optional[SocialPostResult]:
+    m_dp = _TG_DATA_POST_RE.search(block)
+    ch = m_dp.group(1) if m_dp else fallback_channel
+    pid = m_dp.group(2) if m_dp else fallback_post_id
+    if not ch or not pid:
+        return None
+    canon = f"https://t.me/{ch}/{pid}"
+
+    m_err = _TG_ERROR_RE.search(block)
+    if m_err:
+        err_txt = _tg_clean_html_text(m_err.group(1))
+        err_low = err_txt.lower()
+        code = "deleted" if any(k in err_low for k in ("not found", "deleted", "не найден")) else "unavailable"
+        return SocialPostResult(
+            ok=False, platform="telegram", canonical_url=canon, author_handle=ch,
+            backend="telegram_web", error_code=code, error=err_txt or "Публикация недоступна.",
+        )
+
+    m_owner = _TG_OWNER_NAME_RE.search(block)
+    author = _tg_clean_html_text(m_owner.group(1)) if m_owner else ""
+    m_fwd = _TG_FWD_NAME_RE.search(block)
+    fwd_author = _tg_clean_html_text(m_fwd.group(1)) if m_fwd else ""
+
+    # Multiple .tgme_widget_message_text divs can appear (e.g., reply quote vs body); take the last/body text
+    text_matches = _TG_TEXT_RE.findall(block)
+    text = _tg_clean_html_text(text_matches[-1]) if text_matches else ""
+
+    m_time = _TG_TIME_RE.search(block)
+    published_at = _html.unescape(m_time.group(1)).strip() if m_time else ""
+
+    stats: dict[str, Any] = {}
+    m_views = _TG_VIEWS_RE.search(block)
+    if m_views:
+        v_s = _html.unescape(m_views.group(1)).strip()
+        if v_s:
+            stats["views"] = v_s
+
+    media: list[SocialMediaItem] = []
+    seen_u: set[str] = set()
+    for raw_p in _TG_PHOTO_BG_RE.findall(block):
+        pu = _html.unescape(raw_p).strip()
+        if pu.startswith(("http://", "https://")) and pu not in seen_u:
+            seen_u.add(pu)
+            media.append(SocialMediaItem(url=pu, kind="photo"))
+
+    vid_thumbs = [_html.unescape(u).strip() for u in _TG_VIDEO_THUMB_RE.findall(block)]
+    vid_srcs = [_html.unescape(u).strip() for u in _TG_VIDEO_SRC_RE.findall(block)]
+    dedup_vids: list[str] = []
+    for vs in vid_srcs:
+        if vs.startswith(("http://", "https://")) and vs not in dedup_vids:
+            dedup_vids.append(vs)
+    for idx_v, vs in enumerate(dedup_vids):
+        th = vid_thumbs[idx_v] if idx_v < len(vid_thumbs) else (vid_thumbs[0] if vid_thumbs else "")
+        media.append(SocialMediaItem(url=vs, kind="video", thumbnail_url=th))
+    if not dedup_vids:
+        for th in vid_thumbs:
+            if th.startswith(("http://", "https://")) and th not in seen_u:
+                seen_u.add(th)
+                media.append(SocialMediaItem(url=th, kind="photo", alt="video_thumb"))
+
+    if not text and not media:
+        return SocialPostResult(
+            ok=False, platform="telegram", canonical_url=canon, author=author, author_handle=ch,
+            published_at=published_at, backend="telegram_web", error_code="empty",
+            error="Пост не содержит публичного текста или медиа.",
+        )
+
+    return SocialPostResult(
+        ok=True,
+        platform="telegram",
+        canonical_url=canon,
+        author=author,
+        author_handle=ch,
+        text=text,
+        published_at=published_at,
+        stats=stats,
+        quoted_author=fwd_author,
+        media=media,
+        backend="telegram_web",
+    )
+
+
+def parse_telegram_post_html(
+    html_text: str,
+    canonical_url: str,
+    channel: str,
+    post_id: str,
+) -> SocialPostResult:
+    """Parse a public Telegram post from ?embed=1 or /s/<ch>/<id> HTML."""
+    raw = html_text or ""
+    m_top_err = _TG_ERROR_RE.search(raw)
+    chunks = _TG_MSG_SPLIT_RE.split(raw)
+    msg_blocks = [c for c in chunks if _TG_DATA_POST_RE.search(c)]
+    target_key = f"{channel.lower()}/{post_id}"
+    selected = ""
+    for blk in msg_blocks:
+        m_dp = _TG_DATA_POST_RE.search(blk)
+        if m_dp and f"{m_dp.group(1).lower()}/{m_dp.group(2)}" == target_key:
+            selected = blk
+            break
+    if not selected and msg_blocks:
+        selected = msg_blocks[-1]
+    if selected:
+        parsed = _parse_single_tg_message_block(selected, fallback_channel=channel, fallback_post_id=post_id)
+        if parsed is not None:
+            return parsed
+    if m_top_err:
+        err_txt = _tg_clean_html_text(m_top_err.group(1))
+        err_low = err_txt.lower()
+        code = "deleted" if any(k in err_low for k in ("not found", "deleted", "не найден")) else "unavailable"
+        return SocialPostResult(
+            ok=False, platform="telegram", canonical_url=canonical_url, author_handle=channel,
+            backend="telegram_embed", error_code=code, error=err_txt or "Пост недоступен.",
+        )
+    return SocialPostResult(
+        ok=False, platform="telegram", canonical_url=canonical_url, author_handle=channel,
+        backend="telegram_embed", error_code="unavailable",
+        error="Публикация Telegram не найдена или недоступна публично.",
+    )
+
+
+def parse_telegram_feed_html(
+    html_text: str,
+    canonical_url: str,
+    channel: str,
+) -> SocialFeedResult:
+    """Parse a public Telegram channel feed (/s/<channel>) into SocialFeedResult."""
+    raw = html_text or ""
+    metas = {k.lower(): _html.unescape(v).strip() for k, v in _TG_META_RE.findall(raw)}
+    title = metas.get("og:title") or ""
+    if title.lower().startswith("telegram: contact @"):
+        title = ""
+    description = metas.get("og:description") or ""
+
+    chunks = _TG_MSG_SPLIT_RE.split(raw)
+    posts: list[SocialPostResult] = []
+    agg_media: list[SocialMediaItem] = []
+    seen_media: set[str] = set()
+    for blk in chunks:
+        if not _TG_DATA_POST_RE.search(blk):
+            continue
+        p = _parse_single_tg_message_block(blk, fallback_channel=channel)
+        if p and p.ok:
+            posts.append(p)
+            for m in p.media:
+                if m.url not in seen_media and len(agg_media) < 20:
+                    seen_media.add(m.url)
+                    agg_media.append(m)
+
+    next_before = ""
+    next_after = ""
+    for raw_href in _TG_PAGINATION_RE.findall(raw):
+        href = _html.unescape(raw_href).strip()
+        full_href = f"https://t.me{href}" if href.startswith("/") else href
+        if "before=" in full_href and not next_before:
+            next_before = full_href
+        elif "after=" in full_href and not next_after:
+            next_after = full_href
+
+    if not posts:
+        return SocialFeedResult(
+            ok=False,
+            platform="telegram",
+            canonical_url=canonical_url,
+            author=title,
+            author_handle=channel,
+            description=description,
+            backend="telegram_feed",
+            error_code="unavailable",
+            error="У канала нет публичной веб-ленты (/s/) или публикации отсутствуют.",
+        )
+
+    summary_lines = []
+    for p in posts[-8:]:
+        snip = (p.text or "").replace("\n", " ").strip()[:200]
+        summary_lines.append(f"[{p.canonical_url}] {snip}" if snip else f"[{p.canonical_url}] ({len(p.media)} медиа)")
+    return SocialFeedResult(
+        ok=True,
+        platform="telegram",
+        canonical_url=canonical_url,
+        author=title or (posts[-1].author if posts else ""),
+        author_handle=channel,
+        text="\n".join(summary_lines),
+        published_at=posts[-1].published_at if posts else "",
+        stats={"posts": len(posts)},
+        media=agg_media,
+        backend="telegram_feed",
+        description=description,
+        posts=posts,
+        next_before=next_before,
+        next_after=next_after,
+    )
+
+
+async def extract_telegram_post(url: str) -> SocialPostResult:
+    """Extract a public Telegram post (t.me/<ch>/<id>) or public channel feed (t.me/s/<ch>)."""
+    if _is_private_telegram_url(url):
+        return SocialPostResult(
+            ok=False,
+            platform="telegram",
+            canonical_url=url,
+            backend="telegram_web",
+            error_code="private",
+            error="Приватная ссылка Telegram (инвайт или /c/) недоступна через публичный веб.",
+        )
+    parsed = canonicalize_telegram_url(url)
+    if not parsed:
+        return SocialPostResult(
+            ok=False,
+            platform="telegram",
+            canonical_url=url,
+            backend="telegram_web",
+            error_code="unsupported",
+            error="Нераспознанная публичная ссылка Telegram.",
+        )
+    canon, kind, channel, post_id = parsed
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "ru,en;q=0.9",
+    }
+
+    if kind == "feed":
+        try:
+            r = await safe_get(canon, max_bytes=1_500_000, timeout=14.0, headers=headers)
+            if r.status_code != 200:
+                return SocialFeedResult(
+                    ok=False, platform="telegram", canonical_url=canon, author_handle=channel,
+                    backend="telegram_feed", error_code=f"http_{r.status_code}",
+                    error=f"Telegram вернул HTTP {r.status_code}.",
+                )
+            return parse_telegram_feed_html(r.text(), canon, channel)
+        except SSRFError as se:
+            return SocialFeedResult(ok=False, platform="telegram", canonical_url=canon, error_code="unsupported", error=str(se))
+        except Exception as e:
+            log.debug("Telegram feed fetch failed for %s: %s", canon, e)
+            return SocialFeedResult(
+                ok=False, platform="telegram", canonical_url=canon, author_handle=channel,
+                backend="telegram_feed", error_code="network_error", error=f"Ошибка загрузки Telegram: {type(e).__name__}",
+            )
+
+    # kind == "post": 1) try ?embed=1&mode=tme first (fast, lightweight), 2) fallback to /s/<ch>/<id>
+    assert post_id is not None
+    embed_url = f"https://t.me/{channel}/{post_id}?embed=1&mode=tme"
+    last_res: Optional[SocialPostResult] = None
+    try:
+        r_emb = await safe_get(embed_url, max_bytes=512_000, timeout=12.0, headers=headers)
+        if r_emb.status_code == 200:
+            res_emb = parse_telegram_post_html(r_emb.text(), canon, channel, post_id)
+            if res_emb.ok or res_emb.error_code == "deleted":
+                return res_emb
+            last_res = res_emb
+    except SSRFError as se:
+        return SocialPostResult(ok=False, platform="telegram", canonical_url=canon, error_code="unsupported", error=str(se))
+    except Exception as e:
+        log.debug("Telegram embed failed for %s: %s", canon, e)
+
+    try:
+        r_s = await safe_get(f"https://t.me/s/{channel}/{post_id}", max_bytes=1_500_000, timeout=14.0, headers=headers)
+        if r_s.status_code == 200:
+            res_s = parse_telegram_post_html(r_s.text(), canon, channel, post_id)
+            if res_s.ok:
+                res_s.backend = "telegram_s_post"
+                return res_s
+            last_res = res_s
+    except Exception as e:
+        log.debug("Telegram /s/ post fallback failed for %s: %s", canon, e)
+
+    return last_res or SocialPostResult(
+        ok=False, platform="telegram", canonical_url=canon, author_handle=channel,
+        backend="telegram_embed+s", error_code="unavailable",
+        error="Не удалось прочитать публикацию Telegram (возможно, удалена или канал закрыт).",
+    )
+
+
 async def extract_social_post(url: str) -> Optional[SocialPostResult]:
-    """Dispatch Instagram / X / TikTok URLs to their dedicated safe extractor; returns None for non-social URLs."""
+    """Dispatch Instagram / X / TikTok / Telegram URLs to their dedicated safe extractor; returns None for non-social URLs."""
     plat = detect_social_platform(url)
     if plat == "instagram":
         return await extract_instagram_post(url)
@@ -934,6 +1378,8 @@ async def extract_social_post(url: str) -> Optional[SocialPostResult]:
         return await extract_x_post(url)
     if plat == "tiktok":
         return await extract_tiktok_post(url)
+    if plat == "telegram":
+        return await extract_telegram_post(url)
     return None
 
 

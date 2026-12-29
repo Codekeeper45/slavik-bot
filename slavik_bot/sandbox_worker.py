@@ -246,8 +246,11 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         include_images: bool = False,
         include_raw_content: bool = False,
         platform: str = "",
+        mode: str = "fast",
+        providers: Optional[list[str]] = None,
+        read_top: int = 0,
     ) -> dict[str, Any]:
-        """Search the web or social platforms (platform='web'|'x'|'instagram'|'tiktok'|'reddit'|'github') via Tavily + social post enrichment."""
+        """Search the web or social platforms (platform='web'|'x'|'instagram'|'tiktok'|'telegram'|'reddit'|'github')."""
         return _rpc_call(
             "web_search",
             query=query,
@@ -260,6 +263,9 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             include_images=bool(include_images),
             include_raw_content=bool(include_raw_content),
             platform=str(platform or ""),
+            mode=str(mode or "fast"),
+            providers=list(providers) if providers is not None else None,
+            read_top=int(read_top or 0),
         )
 
     def tavily_api(self, endpoint: str, payload: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
@@ -270,9 +276,38 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             body.update(kwargs)
         return _rpc_call("tavily_api", endpoint=str(endpoint), payload=body)
 
-    def web_image_search(self, query: str, max_results: int = 6, source: str = "all", prefer_canon: bool = False) -> dict[str, Any]:
-        """Search safe images on the web or social platforms (source='all'|'web'|'x'|'instagram'|'tiktok', prefer_canon=True for wiki/canon refs)."""
-        return _rpc_call("web_image_search", query=query, max_results=int(max_results), source=str(source or "all"), prefer_canon=bool(prefer_canon))
+    def web_image_search(
+        self,
+        query: str,
+        max_results: int = 6,
+        source: str = "all",
+        prefer_canon: bool = False,
+        *,
+        time_range: str = "",
+        region: str = "",
+        size: str = "",
+        image_type: str = "",
+        include_domains: Optional[list[str]] = None,
+        exclude_domains: Optional[list[str]] = None,
+        cursor: int = 0,
+        image_providers: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Search safe images across web/social/pages/bing_images/ddgs_images/commons."""
+        return _rpc_call(
+            "web_image_search",
+            query=query,
+            max_results=int(max_results),
+            source=str(source or "all"),
+            prefer_canon=bool(prefer_canon),
+            time_range=str(time_range or ""),
+            region=str(region or ""),
+            size=str(size or ""),
+            image_type=str(image_type or ""),
+            include_domains=list(include_domains) if include_domains else None,
+            exclude_domains=list(exclude_domains) if exclude_domains else None,
+            cursor=int(cursor or 0),
+            image_providers=list(image_providers) if image_providers is not None else None,
+        )
 
     def pinterest_search(self, query: str, max_results: int = 6) -> dict[str, Any]:
         """Public Pinterest search (returns direct i.pinimg.com URLs & titles; NSFW filtered)."""

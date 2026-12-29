@@ -17,9 +17,16 @@ import threading
 import time
 import uuid
 from typing import Any, Optional, Sequence
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 import httpx
+
+from .web_evidence import (
+    DomainScope, ProviderResult, _path_matches, annotate_provider_rows as _annotate_provider_rows,
+    canonicalize_url as _canonicalize_url_for_dedup, extract_site_constraints as _extract_site_constraints,
+    rrf_fuse_batches, without_sites,
+)
 
 log = logging.getLogger("slavik.free_web")
 
@@ -34,12 +41,6 @@ _KEENABLE_TITLE = "slavik-agent"
 _SEARCH_RING: tuple[str, ...] = ("parallel", "keenable", "exa")
 _EXTRACT_RING: tuple[str, ...] = ("parallel", "exa", "keenable")
 _ALL_SEARCH_PROVIDERS: frozenset[str] = frozenset({"parallel", "keenable", "exa", "ddgs"})
-_SITE_OP_RE = re.compile(r"(?:^|\s)site:([A-Za-z0-9._-]+(?:/[^\s]*)?)", re.I)
-_TRACKING_QUERY_KEYS: frozenset[str] = frozenset({
-    "fbclid", "gclid", "yclid", "dclid", "msclkid", "mc_cid", "mc_eid",
-    "igshid", "si", "spm", "_hsenc", "_hsmi", "ref_src", "ref_url",
-})
-
 _ring_lock = threading.Lock()
 _search_cursor = int(_SESSION_ID, 16) % len(_SEARCH_RING)
 _extract_cursor = int(_SESSION_ID, 16) % len(_EXTRACT_RING)
@@ -66,6 +67,15 @@ class FreeWebError(RuntimeError):
     """Raised when a free keyless vendor fails on transport, rate-limit, or protocol."""
 
 
+class NoSearchResults(FreeWebError):
+    """Legacy callers expect an exception. The orchestrator also needs the individual statuses."""
+
+    def __init__(self, data):
+        self.data = data
+        detail = ", ".join(f"{name}: {status}" for name, status in data["provider_status"].items())
+        super().__init__(detail or "empty")
+
+
 def _next_order(ring: tuple[str, ...], *, for_extract: bool = False) -> list[str]:
     global _search_cursor, _extract_cursor
     with _ring_lock:
@@ -89,80 +99,15 @@ def _is_failover_error(msg: str) -> bool:
     return False
 
 
-def _host_matches(url: str, domains: list[str]) -> bool:
-    if not domains:
-        return True
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except Exception:
-        return False
-    if not host:
-        return False
-    for d in domains:
-        dl = d.lower().lstrip(".")
-        if host == dl or host.endswith("." + dl):
-            return True
-    return False
-
-
-def _extract_site_constraints(query: str) -> tuple[str, list[str], list[str]]:
-    """Extract `site:host[/path]` from query into (normalized_query, domains, path_prefixes).
-
-    Prevents providers like Exa that ignore `site:` from returning unrelated domains (e.g. NCBI
-    gene pages for `FRA3A site:youtube.com/@`), and strips `/path` from `site:host/path` so
-    `parallel` / `ddgs` don't fail on path suffixes while enforcing the prefix after retrieval.
-    """
-    domains: list[str] = []
-    prefixes: list[str] = []
-
-    def _repl(m: re.Match) -> str:
-        lead = m.group(0)[: len(m.group(0)) - len(m.group(0).lstrip())]
-        tok = m.group(1).strip().rstrip(".,;:")
-        if "/" in tok:
-            host, rest = tok.split("/", 1)
-            host_c = host.lower().removeprefix("www.")
-            if host_c and host_c not in domains:
-                domains.append(host_c)
-            pref = "/" + rest.lstrip("/")
-            if pref != "/" and pref.lower() not in prefixes:
-                prefixes.append(pref.lower())
-            return f"{lead}site:{host_c}" if host_c else lead
-        host_c = tok.lower().removeprefix("www.")
-        if host_c and host_c not in domains:
-            domains.append(host_c)
-        return m.group(0)
-
-    norm_q = _SITE_OP_RE.sub(_repl, query or "").strip()
-    return norm_q, domains, prefixes
-
-
 def _filter_results_by_domains(
     rows: list[dict[str, Any]],
     include_domains: Optional[list[str]] = None,
     exclude_domains: Optional[list[str]] = None,
     path_prefixes: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
-    inc = [str(d).strip().lower().removeprefix("www.") for d in (include_domains or []) if str(d).strip()]
-    exc = [str(d).strip().lower().removeprefix("www.") for d in (exclude_domains or []) if str(d).strip()]
-    prefs = [str(p).strip().lower() for p in (path_prefixes or []) if str(p).strip()]
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        u = str(r.get("url") or "").strip()
-        if not u.startswith(("http://", "https://")):
-            continue
-        if exc and _host_matches(u, exc):
-            continue
-        if inc and not _host_matches(u, inc):
-            continue
-        if prefs:
-            try:
-                p_low = (urlparse(u).path or "").lower()
-            except Exception:
-                p_low = ""
-            if not any(p_low.startswith(pf) for pf in prefs):
-                continue
-        out.append(r)
-    return out
+    scope = DomainScope.build("", include_domains, exclude_domains)
+    return [r for r in rows if scope.allows(r.get("url"))
+            and (not path_prefixes or any(_path_matches(urlsplit(r["url"]).path, p) for p in path_prefixes))]
 
 
 def _apply_domain_scope_to_query(query: str, include_domains: Optional[list[str]]) -> str:
@@ -341,129 +286,7 @@ async def _keenable_search(query: str, limit: int, *, timeout: float = 18.0) -> 
     return out
 
 
-def _canonicalize_url_for_dedup(url: str) -> str:
-    """Normalize URL for cross-provider dedup while preserving signed CDN tokens and functional query params."""
-    u = str(url or "").strip()
-    if not u:
-        return ""
-    try:
-        sp = urlsplit(u)
-        scheme = (sp.scheme or "https").lower()
-        host = (sp.hostname or "").lower().removeprefix("www.")
-        if not host:
-            return u
-        port = f":{sp.port}" if sp.port and not ((scheme == "http" and sp.port == 80) or (scheme == "https" and sp.port == 443)) else ""
-        path = sp.path or "/"
-        if len(path) > 1 and path.endswith("/"):
-            path = path.rstrip("/")
-        kept_q: list[tuple[str, str]] = []
-        if sp.query:
-            for k, v in parse_qsl(sp.query, keep_blank_values=True):
-                kl = k.lower()
-                if kl.startswith("utm_") or kl in _TRACKING_QUERY_KEYS:
-                    continue
-                kept_q.append((k, v))
-            kept_q.sort(key=lambda kv: (kv[0], kv[1]))
-        query_s = urlencode(kept_q, doseq=True) if kept_q else ""
-        return urlunsplit((scheme, f"{host}{port}", path, query_s, ""))
-    except Exception:
-        return u
-
-
-def _annotate_provider_rows(rows: list[dict[str, Any]], provider: str) -> list[dict[str, Any]]:
-    """Ensure every search result carries factual provider/rank/discovery provenance."""
-    out: list[dict[str, Any]] = []
-    for idx, r in enumerate(rows, 1):
-        if not isinstance(r, dict):
-            continue
-        row = dict(r)
-        content = str(row.get("content") or row.get("snippet") or "").strip()
-        row.setdefault("provider", provider)
-        row.setdefault("providers", [row["provider"]])
-        row.setdefault("provider_rank", idx)
-        row.setdefault("discovery", "search_index")
-        snip_kind = row.get("snippet_kind") or row.get("content_kind") or ("search_snippet" if content else "url_only")
-        row["snippet_kind"] = snip_kind
-        row.setdefault("content_kind", snip_kind)
-        pub = str(row.get("published_date") or "").strip()
-        row["published_date"] = pub
-        row.setdefault("published_at", pub or None)
-        row.setdefault("date_source", ("provider_metadata" if pub else None))
-        out.append(row)
-    return out
-
-
-def _rrf_fuse_results(
-    provider_batches: list[tuple[str, list[dict[str, Any]]]],
-    *,
-    limit: int = 10,
-    k: int = 60,
-) -> list[dict[str, Any]]:
-    """Fuse multi-provider rankings via Reciprocal Rank Fusion while preserving original URLs & provenance."""
-    merged: dict[str, dict[str, Any]] = {}
-    rrf_scores: dict[str, float] = {}
-    for prov, rows in provider_batches:
-        for rank, raw in enumerate(rows, 1):
-            u = str(raw.get("url") or "").strip()
-            if not u.startswith(("http://", "https://")):
-                continue
-            key = _canonicalize_url_for_dedup(u)
-            rrf_scores[key] = rrf_scores.get(key, 0.0) + (1.0 / float(k + rank))
-            content = str(raw.get("content") or raw.get("snippet") or "").strip()
-            pub = str(raw.get("published_date") or "").strip()
-            prov_name = str(raw.get("provider") or prov)
-            disc = str(raw.get("discovery") or "search_index")
-            snip_kind = str(raw.get("snippet_kind") or raw.get("content_kind") or ("search_snippet" if content else "url_only"))
-            if key not in merged:
-                merged[key] = {
-                    "title": str(raw.get("title") or u).strip(),
-                    "url": u,
-                    "provider": prov_name,
-                    "providers": [prov_name],
-                    "provider_rank": rank,
-                    "provider_ranks": {prov_name: rank},
-                    "discovery": disc,
-                    "published_date": pub,
-                    "published_at": raw.get("published_at") or (pub or None),
-                    "date_source": raw.get("date_source") or ("provider_metadata" if pub else None),
-                    "content": content,
-                    "snippet_kind": snip_kind,
-                    "content_kind": snip_kind,
-                }
-            else:
-                cur = merged[key]
-                if prov_name not in cur["providers"]:
-                    cur["providers"].append(prov_name)
-                prev_r = cur["provider_ranks"].get(prov_name)
-                if prev_r is None or rank < prev_r:
-                    cur["provider_ranks"][prov_name] = rank
-                if rank < int(cur.get("provider_rank") or 999):
-                    cur["provider_rank"] = rank
-                # Prefer real index/grounding discovery over generated_text
-                if cur.get("discovery") == "generated_text" and disc != "generated_text":
-                    cur["discovery"] = disc
-                # Prefer direct search snippet over empty or generative-only summary when richer
-                if content and (not cur.get("content") or (cur.get("snippet_kind") != "search_snippet" and snip_kind == "search_snippet") or len(content) > len(cur.get("content") or "") + 60):
-                    cur["content"] = content
-                    cur["snippet_kind"] = snip_kind
-                    cur["content_kind"] = snip_kind
-                if pub and not cur.get("published_date"):
-                    cur["published_date"] = pub
-                    cur["published_at"] = raw.get("published_at") or pub
-                    cur["date_source"] = raw.get("date_source") or "provider_metadata"
-                if len(str(raw.get("title") or "")) > len(str(cur.get("title") or "")) and str(cur.get("title") or "").startswith("http"):
-                    cur["title"] = str(raw.get("title") or "").strip()
-
-    ordered_keys = sorted(
-        merged.keys(),
-        key=lambda ky: (-rrf_scores[ky], -len(merged[ky]["providers"]), int(merged[ky]["provider_rank"])),
-    )
-    out: list[dict[str, Any]] = []
-    for ky in ordered_keys[: max(1, int(limit))]:
-        item = merged[ky]
-        item["score"] = round(rrf_scores[ky], 5)
-        out.append(item)
-    return out
+_rrf_fuse_results = rrf_fuse_batches  # legacy imports
 
 
 _DDGS_WORKER_CODE = r"""
@@ -623,6 +446,112 @@ _DDGS_IMAGE_TYPE_MAP = {
 }
 
 
+def error_status(exc: BaseException) -> str:
+    message = str(exc).lower()
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "timeout" in message or "timed out" in message:
+        return "timeout"
+    if any(marker in message for marker in _RATE_LIMIT_MARKERS):
+        return "rate_limited"
+    return "provider_error"
+
+
+class _BingImages(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs).get("m")
+        if not data:
+            return
+        try:
+            item = json.loads(data)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(item, dict) and item.get("murl"):
+            self.rows.append({
+                "url": item["murl"], "thumbnail_url": item.get("turl") or "",
+                "source_url": item.get("purl") or "", "title": item.get("t") or "",
+                "width": item.get("w"), "height": item.get("h"),
+            })
+
+
+def _image_batch(provider, rows, scope, limit, applied):
+    images = []
+    seen = set()
+    for row in rows:
+        url = str(row.get("url") or "")
+        key = _canonicalize_url_for_dedup(url)
+        if not key or key in seen or not scope.allows(url, row.get("source_url")):
+            continue
+        seen.add(key)
+        for field in ("width", "height"):
+            try:
+                row[field] = int(row.get(field) or 0)
+            except (TypeError, ValueError, OverflowError):
+                row[field] = 0
+        images.append(dict(row, provider=provider, detected_via="image_index"))
+        if len(images) >= limit:
+            break
+    return {"provider": provider, "images": images, "applied_filters": applied, "error": "",
+            "status": "ok" if images else ("filtered" if rows else "empty")}
+
+
+def _image_failure(provider, exc, applied):
+    return {"provider": provider, "images": [], "applied_filters": applied,
+            "status": error_status(exc), "error": str(exc)[:200] or type(exc).__name__}
+
+
+async def bing_image_search(query: str, max_results: int = 8, *, allow_nsfw: bool = False,
+                            include_domains=None, exclude_domains=None, timeout: float = 18.0) -> dict[str, Any]:
+    scope = DomainScope.build(query, include_domains, exclude_domains)
+    applied = {"adlt": "off" if allow_nsfw else "moderate"}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get("https://www.bing.com/images/async", params={
+                "q": query, "first": 1, "count": max_results, **applied,
+            })
+            response.raise_for_status()
+        parser = _BingImages()
+        parser.feed(response.text)
+        parser.close()
+        return _image_batch("bing_images", parser.rows, scope, max_results, applied)
+    except Exception as exc:
+        return _image_failure("bing_images", exc, applied)
+
+
+async def commons_image_search(query: str, max_results: int = 8, *, include_domains=None,
+                               exclude_domains=None, timeout: float = 18.0) -> dict[str, Any]:
+    scope = DomainScope.build(query, include_domains, exclude_domains)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(
+                "https://commons.wikimedia.org/w/api.php",
+                headers={"User-Agent": "SlavikBot/1.0 (+https://github.com/slavik-bot; contact@slavik-bot.local)"},
+                params={"action": "query", "generator": "search", "gsrnamespace": 6,
+                        "gsrsearch": without_sites(query), "gsrlimit": max_results, "prop": "imageinfo",
+                        "iiprop": "url|size|mime|timestamp", "format": "json", "formatversion": 2},
+            )
+            response.raise_for_status()
+        data = response.json()
+        if data.get("error"):
+            raise FreeWebError(str(data["error"].get("code") or "API error"))
+        pages = (data.get("query") or {}).get("pages") or []
+        rows = []
+        for page in sorted(pages, key=lambda p: p.get("index", 0)):
+            info = (page.get("imageinfo") or [{}])[0]
+            if not str(info.get("mime") or "").startswith("image/") or not info.get("url"):
+                continue
+            rows.append({
+                "url": info["url"], "source_url": info.get("descriptionurl") or "",
+                "title": page.get("title") or "", "width": info.get("width"), "height": info.get("height"),
+                "mime": info["mime"], "timestamp": info.get("timestamp"), "date_source": "upload",
+            })
+        return _image_batch("commons", rows, scope, max_results, {})
+    except Exception as exc:
+        return _image_failure("commons", exc, {})
+
+
 async def free_image_search_ex(
     query: str,
     max_results: int = 8,
@@ -637,16 +566,15 @@ async def free_image_search_ex(
     timeout: float = 18.0,
 ) -> dict[str, Any]:
     """Structured free image search via DDGS().images() with explicit status and zero HTML-URL confusion."""
-    q = (query or "").strip()
+    scope = DomainScope.build(query, include_domains, exclude_domains)
+    q = without_sites(query)
     if not q:
         return {"images": [], "status": "empty", "error": "", "provider": "ddgs_images", "applied_filters": {}}
     tl = _TIME_RANGE_TO_DDGS.get((time_range or "").strip().lower(), "")
     sz = _DDGS_SIZE_MAP.get((size or "").strip().lower(), "")
     itp = _DDGS_IMAGE_TYPE_MAP.get((image_type or "").strip().lower(), "")
     reg = (region or "").strip()
-    inc = [str(d).strip().lower().removeprefix("www.") for d in (include_domains or []) if str(d).strip()]
-    exc = [str(d).strip().lower().removeprefix("www.") for d in (exclude_domains or []) if str(d).strip()]
-    fetch_cap = max(1, min(24, int(max_results or 8) + (6 if (inc or exc) else 0)))
+    fetch_cap = min(24, max(1, max_results) + (6 if scope.include or scope.exclude or scope.sites else 0))
     applied = {
         "time_range": time_range if tl else "",
         "region": reg,
@@ -667,8 +595,7 @@ async def free_image_search_ex(
         )
     except Exception as exc_err:
         err_s = str(exc_err)[:200]
-        low_e = err_s.lower()
-        st = "timeout" if "timed out" in low_e else ("rate_limited" if any(m in low_e for m in _RATE_LIMIT_MARKERS) else "provider_error")
+        st = error_status(exc_err)
         log.warning("free_image_search (ddgs) failed (%s) q=%r: %s", st, q[:80], err_s)
         return {"images": [], "status": st, "error": err_s, "provider": "ddgs_images", "applied_filters": applied}
 
@@ -684,10 +611,7 @@ async def free_image_search_ex(
             continue
         src_page = str(r.get("url") or r.get("source") or "").strip()
         thumb_u = str(r.get("thumbnail") or "").strip()
-        if exc and (_host_matches(u, exc) or (src_page.startswith(("http://", "https://")) and _host_matches(src_page, exc))):
-            filtered_out += 1
-            continue
-        if inc and not (_host_matches(u, inc) or (src_page.startswith(("http://", "https://")) and _host_matches(src_page, inc))):
+        if not scope.allows(u, src_page):
             filtered_out += 1
             continue
         seen.add(u)
@@ -710,6 +634,7 @@ async def free_image_search_ex(
             "height": hi,
             "provider": "ddgs_images",
             "discovered_via": "image_index",
+            "detected_via": "image_index",
         }
         if thumb_u.startswith(("http://", "https://")):
             row["thumbnail_url"] = thumb_u
@@ -778,6 +703,106 @@ async def _run_one_search_provider(
     )
 
 
+async def fetch_free_search_batches(
+    query: str,
+    *,
+    topic: str = "general",
+    time_range: str = "",
+    max_results: int = 5,
+    include_images: bool = False,
+    include_domains: Optional[list[str]] = None,
+    exclude_domains: Optional[list[str]] = None,
+    allow_nsfw: bool = False,
+    mode: str = "fast",
+    providers: Optional[Sequence[str]] = None,
+    region: str = "",
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Return filtered batches with pre-filter ranks. No ranking fusion here."""
+    started = time.monotonic()
+    q = query.strip()
+    n = max(1, min(12, int(max_results or 5)))
+    tr = time_range if time_range in _TIME_RANGE_TO_DDGS else ""
+    scope = DomainScope.build(q, include_domains, exclude_domains)
+    normalized, sites, _ = _extract_site_constraints(q)
+    scoped = _apply_domain_scope_to_query(normalized, include_domains)
+    fetch_limit = min(15, n + (4 if sites or include_domains or exclude_domains else 0))
+    multi = mode.strip().lower() == "multi"
+    if providers is not None:
+        order = list(dict.fromkeys(str(p).strip().lower() for p in providers))
+    else:
+        order = _next_order(_SEARCH_RING)
+        if sites or include_domains:
+            order.sort(key=lambda p: p == "exa")
+        # The standalone multi route retains its existing three-index fanout.
+        order = (order[:2] if multi else order) + ["ddgs"]
+    if topic == "news" or tr in ("day", "week") or region:
+        order.sort(key=lambda p: p != "ddgs")
+
+    async def run(provider: str) -> ProviderResult:
+        t0 = time.monotonic()
+        result = ProviderResult(provider=provider, results=[], errors=[], applied_filters={},
+                                requested_filters={"topic": topic, "time_range": tr})
+        if provider not in _ALL_SEARCH_PROVIDERS:
+            result.update(status="unsupported_provider", errors=["unsupported_provider"])
+        else:
+            try:
+                raw = await _run_one_search_provider(
+                    provider, scoped, fetch_limit, topic=topic, time_range=tr, region=region,
+                    allow_nsfw=allow_nsfw, timeout=min(timeout, 16.0) if multi else timeout,
+                )
+                rows = [r for r in _annotate_provider_rows(raw, provider) if scope.allows(r["url"])]
+                result.update(results=rows, status="ok" if rows else ("filtered" if raw else "empty"))
+                if provider == "ddgs":
+                    result["applied_filters"] = {"time_range": tr, "news": topic == "news", "region": region}
+            except Exception as exc:
+                result.update(status=error_status(exc), errors=[str(exc)[:180] or type(exc).__name__])
+        result["elapsed_ms"] = round(1000 * (time.monotonic() - t0))
+        return result
+
+    async def collect():
+        if multi:
+            return await asyncio.gather(*(run(p) for p in order))
+        attempts = []
+        for name in order:
+            attempts.append(await run(name))
+            if attempts[-1]["results"]:
+                break
+        return attempts
+
+    images = []
+    if include_images and (providers is None or "ddgs" in order):
+        attempts, media = await asyncio.gather(
+            collect(), free_image_search(q, max_results=max(8, n), allow_nsfw=allow_nsfw,
+                                         include_domains=include_domains, exclude_domains=exclude_domains,
+                                         time_range=tr, region=region, timeout=min(timeout, 18.0)),
+            return_exceptions=True,
+        )
+        if isinstance(attempts, BaseException):
+            raise attempts
+        if isinstance(media, list):
+            images = media
+    else:
+        attempts = await collect()
+    batches = [(a["provider"], a["results"]) for a in attempts if a["results"]]
+    succeeded = [name for name, _ in batches]
+    backend = "+".join(succeeded)
+    if len(succeeded) > 1:
+        backend = "multi:" + backend
+    tf = "none" if not tr else "unsupported"
+    if tr and "ddgs" in succeeded:
+        tf = "native" if len(succeeded) == 1 else "partial_native"
+    return {
+        "query": q, "answer": "", "batches": batches, "images": images,
+        "backend": backend or ("ddgs_images" if images else "none"),
+        "mode": "multi" if multi else "fast", "providers_tried": [a["provider"] for a in attempts],
+        "provider_status": {a["provider"]: a["status"] for a in attempts},
+        "provider_details": [{k: v for k, v in a.items() if k != "results"} for a in attempts],
+        "provider_errors": [f"{a['provider']}: {e}" for a in attempts for e in a["errors"]],
+        "requested_time_range": tr, "time_filter": tf, "response_time": round(time.monotonic() - started, 2),
+    }
+
+
 async def free_web_search(
     query: str,
     *,
@@ -793,168 +818,23 @@ async def free_web_search(
     region: str = "",
     timeout: float = 20.0,
 ) -> dict[str, Any]:
-    """Hermes-style free web search: fast failover (`mode='fast'`) or parallel RRF metasearch (`mode='multi'`)."""
-    q_raw = (query or "").strip()
-    if not q_raw:
-        return {"query": "", "answer": "", "results": [], "images": [], "backend": "none", "requested_time_range": "", "time_filter": "none"}
-
-    t0 = time.monotonic()
-    n_res = max(1, min(12, int(max_results or 5)))
-    mode_norm = "multi" if str(mode or "").strip().lower() == "multi" else "fast"
-    req_tr = time_range if time_range in ("day", "week", "month", "year") else ""
-    norm_q, site_domains, site_prefixes = _extract_site_constraints(q_raw)
-    eff_include = list(dict.fromkeys([*(include_domains or []), *site_domains])) or None
-    fetch_lim = min(15, n_res + (4 if (eff_include or exclude_domains or site_prefixes) else 0))
-    scoped_q = _apply_domain_scope_to_query(norm_q or q_raw, eff_include)
-
-    # Start free image search concurrently if requested so total wall latency stays low
-    img_task: Optional[asyncio.Task[list[dict[str, Any]]]] = None
-    if include_images:
-        img_task = asyncio.create_task(
-            free_image_search(
-                scoped_q,
-                max_results=max(8, n_res),
-                allow_nsfw=allow_nsfw,
-                time_range=req_tr,
-                region=region,
-                timeout=min(timeout, 18.0),
-            )
-        )
-
-    explicit_provs: list[str] = []
-    if providers:
-        for p in providers:
-            pn = str(p or "").strip().lower()
-            if pn in _ALL_SEARCH_PROVIDERS and pn not in explicit_provs:
-                explicit_provs.append(pn)
-
-    if explicit_provs:
-        prov_order = explicit_provs
+    if not (query or "").strip():
+        return {"query": "", "answer": "", "results": [], "images": [], "backend": "none",
+                "requested_time_range": "", "time_filter": "none"}
+    data = await fetch_free_search_batches(
+        query, topic=topic, time_range=time_range, max_results=max_results, include_images=include_images,
+        include_domains=include_domains, exclude_domains=exclude_domains, allow_nsfw=allow_nsfw,
+        mode=mode, providers=providers, region=region, timeout=timeout,
+    )
+    batches = data.pop("batches")
+    if not batches and not data["images"]:
+        raise NoSearchResults(data)
+    limit = max(1, min(12, int(max_results or 5)))
+    if data["mode"] == "multi":
+        data["results"] = rrf_fuse_batches(batches, limit=limit)
     else:
-        prefer_ddgs_first = (topic == "news") or bool(req_tr in ("day", "week")) or bool(region)
-        ring_order = _next_order(_SEARCH_RING, for_extract=False)
-        if eff_include:
-            # Exa ignores `site:` operators in queries; try strict domain-aware providers first.
-            ring_order = [p for p in ring_order if p != "exa"] + [p for p in ring_order if p == "exa"]
-        prov_order = (["ddgs"] + ring_order) if prefer_ddgs_first else (ring_order + ["ddgs"])
-
-    errors: list[str] = []
-    results: list[dict[str, Any]] = []
-    served_by = ""
-    succeeded_provs: list[str] = []
-    providers_tried: list[str] = []
-
-    if mode_norm == "multi":
-        selected = prov_order[:3]
-        if not explicit_provs and "ddgs" not in selected and len(selected) >= 3:
-            # Include DDGS alongside 2 keyless MCP providers for genuine multi-index diversity
-            selected = [selected[0], selected[1], "ddgs"]
-        providers_tried = list(selected)
-        raw_batches = await asyncio.gather(
-            *(
-                _run_one_search_provider(
-                    prov,
-                    scoped_q,
-                    fetch_lim,
-                    topic=topic,
-                    time_range=req_tr,
-                    region=region,
-                    allow_nsfw=allow_nsfw,
-                    timeout=min(timeout, 16.0),
-                )
-                for prov in selected
-            ),
-            return_exceptions=True,
-        )
-        valid_batches: list[tuple[str, list[dict[str, Any]]]] = []
-        for prov, batch in zip(selected, raw_batches):
-            if isinstance(batch, BaseException):
-                err_s = str(batch)[:180]
-                errors.append(f"{prov}: {err_s}")
-                log.debug("free_web_search(multi) provider=%s failed q=%r: %s", prov, q_raw[:70], err_s)
-                continue
-            filtered = _filter_results_by_domains(
-                batch,
-                include_domains=eff_include,
-                exclude_domains=exclude_domains,
-                path_prefixes=site_prefixes or None,
-            )
-            if filtered:
-                valid_batches.append((prov, _annotate_provider_rows(filtered, prov)))
-                succeeded_provs.append(prov)
-            else:
-                errors.append(f"{prov}: empty")
-        if valid_batches:
-            results = _rrf_fuse_results(valid_batches, limit=n_res)
-            served_by = "multi:" + "+".join(succeeded_provs) if len(succeeded_provs) > 1 else succeeded_provs[0]
-    else:
-        for prov in prov_order:
-            providers_tried.append(prov)
-            try:
-                raw_rows = await _run_one_search_provider(
-                    prov,
-                    scoped_q,
-                    fetch_lim,
-                    topic=topic,
-                    time_range=req_tr,
-                    region=region,
-                    allow_nsfw=allow_nsfw,
-                    timeout=timeout,
-                )
-                filtered = _filter_results_by_domains(
-                    raw_rows,
-                    include_domains=eff_include,
-                    exclude_domains=exclude_domains,
-                    path_prefixes=site_prefixes or None,
-                )
-                if filtered:
-                    results = _annotate_provider_rows(filtered[:n_res], prov)
-                    served_by = prov
-                    succeeded_provs.append(prov)
-                    break
-                if raw_rows and not eff_include and not site_prefixes and not exclude_domains:
-                    results = _annotate_provider_rows(raw_rows[:n_res], prov)
-                    served_by = prov
-                    succeeded_provs.append(prov)
-                    break
-                errors.append(f"{prov}: empty")
-            except Exception as exc:
-                err_s = str(exc)[:180]
-                errors.append(f"{prov}: {err_s}")
-                log.debug("free_web_search provider=%s failed q=%r: %s", prov, q_raw[:70], err_s)
-
-    images: list[dict[str, Any]] = []
-    if img_task is not None:
-        try:
-            images = await img_task
-        except Exception:
-            images = []
-
-    if not results and not images and errors:
-        raise FreeWebError(f"Бесплатный веб-поиск не смог получить результаты ({'; '.join(errors[:4])})")
-
-    if not req_tr:
-        time_filter = "none"
-    elif "ddgs" in succeeded_provs and len(succeeded_provs) == 1:
-        time_filter = "native"
-    elif "ddgs" in succeeded_provs:
-        time_filter = "partial_native"
-    else:
-        time_filter = "unsupported"
-
-    return {
-        "query": q_raw,
-        "answer": "",
-        "results": results,
-        "images": images,
-        "backend": served_by or ("ddgs_images" if images else "none"),
-        "mode": mode_norm,
-        "providers_tried": providers_tried,
-        "provider_errors": errors,
-        "requested_time_range": req_tr,
-        "time_filter": time_filter,
-        "response_time": round(time.monotonic() - t0, 2),
-    }
+        data["results"] = batches[0][1][:limit] if batches else []
+    return data
 
 
 async def _parallel_extract(urls: list[str], *, timeout: float = 25.0) -> list[dict[str, Any]]:

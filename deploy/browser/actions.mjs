@@ -439,27 +439,21 @@ async function evalWithTimeout(frame, fn, arg, ms) {
   } finally { clearTimeout(timer); }
 }
 
-async function scan(page, options = {}) {
+export async function scan(page, options = {}) {
+  const tStart = Date.now();
   const s = attachTap(page);
-  const result = { media: [], matches: [], overlays: [], links: [], frames: [], errors: [] };
+  const result = {
+    media: [], matches: [], overlays: [], links: [], frames: [], errors: [],
+    frames_total: 0, frames_scanned: 0, frames_pending: 0, frames_failed: 0,
+    partial: false, elapsed_ms: 0,
+  };
   let nextIndex = 0;
   const allFrames = page.frames?.() || [page];
   const mainFrame = page.mainFrame?.() || page;
-  for (const frame of allFrames) {
-    const isMain = frame === mainFrame || frame === page;
-    const fUrl = frame.url?.() || '';
-    // Skip empty/ad/tracking iframes on heavy sites unless explicitly requested via frame_ref
-    if (!isMain && !options.frame_ref && (!fUrl || fUrl === 'about:blank' || fUrl.startsWith('javascript:') ||
-        /(?:doubleclick|googlesyndication|adnxs|amazon-adsystem|criteo|taboola|outbrain|pubmatic|rubiconproject|openx|casalemedia|sharethrough|3lift|indexww|adsafeprotected|safeframe)/i.test(fUrl))) {
-      continue;
-    }
-    let data;
-    try { data = await evalWithTimeout(frame, scanDocument, { token: ref('d'), ...options }, isMain ? 12000 : 2200); }
-    catch (err) {
-      if (isMain) throw err;
-      result.errors.push({ frame_url: fUrl, error: 'frame unavailable' });
-      continue;
-    }
+  result.frames_total = allFrames.length;
+
+  const ingestFrame = (frame, data) => {
+    if (frame.isDetached?.()) return null;
     let f = s.frames.get(frame);
     if (f?.token !== data.token) {
       f = { token: data.token, frame_ref: ref('f'), elements: new Map(), media: new Map(), identities: new Map() };
@@ -472,7 +466,6 @@ async function scan(page, options = {}) {
       result.revision = data.token;
       nextIndex = data.legacy;
     }
-    if (options.frame_ref && options.frame_ref !== f.frame_ref) continue;
     const element = node => {
       if (!f.elements.has(node)) f.elements.set(node, ref('el'));
       return f.elements.get(node);
@@ -493,8 +486,92 @@ async function scan(page, options = {}) {
       f.media.set(media_ref, { node, item, variants, policy, frame, token: data.token });
       result.media.push(item);
     }
+    return f;
+  };
+
+  // Targeted frame_ref path: evaluate ONLY the requested frame without scanning sibling frames.
+  if (options.frame_ref) {
+    let targetFrame = null;
+    let targetState = null;
+    for (const [fr, st] of s.frames) {
+      if (st.frame_ref === options.frame_ref) {
+        targetFrame = fr;
+        targetState = st;
+        break;
+      }
+    }
+    if (!targetFrame || targetFrame.isDetached?.() || !allFrames.includes(targetFrame)) {
+      throw Error('stale frame_ref');
+    }
+    const isMainTarget = targetFrame === mainFrame || targetFrame === page;
+    const data = await evalWithTimeout(
+      targetFrame,
+      scanDocument,
+      { token: ref('d'), ...options },
+      isMainTarget ? 12000 : 4000,
+    );
+    if (data.token !== targetState.token) throw Error('stale frame_ref');
+    ingestFrame(targetFrame, data);
+    result.frames_scanned = result.frames.length;
+    result.elapsed_ms = Date.now() - tStart;
+    return result;
   }
-  if (options.frame_ref && !result.frames.some(x => x.frame_ref === options.frame_ref)) throw Error('stale frame_ref');
+
+  // 1. Always evaluate main document first.
+  const mainData = await evalWithTimeout(mainFrame, scanDocument, { token: ref('d'), ...options }, 12000);
+  ingestFrame(mainFrame, mainData);
+
+  // 2. Scan child frames concurrently (pool=4) under ONE shared bounded deadline (no domain regex).
+  const childFrames = allFrames.filter(fr => fr !== mainFrame && fr !== page);
+  const contentChildren = childFrames.filter(fr => {
+    const u = fr.url?.() || '';
+    return Boolean(u && u !== 'about:blank' && !u.startsWith('javascript:'));
+  });
+  const childBudgetMs = Math.max(150, Math.min(8000, Number(options.childBudgetMs) || 1800));
+  const childDeadline = Date.now() + childBudgetMs;
+  const queue = [...contentChildren];
+  const childOutcomes = new Map();
+  let framesFailed = 0;
+
+  const worker = async () => {
+    while (queue.length) {
+      const remaining = childDeadline - Date.now();
+      if (remaining <= 35) break;
+      const frame = queue.shift();
+      if (frame.isDetached?.()) continue;
+      const fUrl = frame.url?.() || '';
+      const perFrameMs = Math.min(remaining, 1500);
+      try {
+        const data = await evalWithTimeout(frame, scanDocument, { token: ref('d'), ...options }, perFrameMs);
+        childOutcomes.set(frame, { ok: true, data, fUrl });
+      } catch {
+        framesFailed++;
+        childOutcomes.set(frame, { ok: false, fUrl });
+      }
+    }
+  };
+
+  if (contentChildren.length) {
+    const poolSize = Math.min(4, contentChildren.length);
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
+  }
+
+  const framesPending = queue.length;
+  for (const frame of contentChildren) {
+    const out = childOutcomes.get(frame);
+    if (!out) continue;
+    if (out.ok) {
+      ingestFrame(frame, out.data);
+    } else {
+      result.errors.push({ frame_url: out.fUrl, error: 'frame unavailable' });
+    }
+  }
+
+  result.frames_scanned = result.frames.length;
+  result.frames_pending = framesPending;
+  result.frames_failed = framesFailed;
+  result.partial = framesPending > 0 || framesFailed > 0;
+  result.elapsed_ms = Date.now() - tStart;
   return result;
 }
 
@@ -523,21 +600,28 @@ async function withElement(target, action) {
   } finally { await handle.dispose(); }
 }
 
-async function scene(page, { offset = 0, includeTiny, index, order = 'area', media_ref } = {}) {
+export async function scene(page, { offset = 0, includeTiny, index, order = 'area', media_ref, frame_ref, childBudgetMs } = {}) {
   if (!['dom', 'area'].includes(order)) throw Error('invalid order');
   if (media_ref) {
     const { item } = await resolveRef(page, media_ref, true);
     return { media: [item], total: 1, revision: item.revision };
   }
-  const { media, screen, frames, revision, errors } = await scan(page);
+  const {
+    media, screen, frames, revision, errors,
+    frames_total, frames_scanned, frames_pending, frames_failed, partial, elapsed_ms,
+  } = await scan(page, { ...(frame_ref ? { frame_ref } : {}), ...(childBudgetMs ? { childBudgetMs } : {}) });
   const area = m => Math.max(m.rect[2] * m.rect[3], m.natural[0] * m.natural[1]);
   const ordered = media.filter(m => Number.isInteger(index) ? m.index === index :
     includeTiny || m.kind !== 'img' || Math.max(...m.rendered, ...m.natural) >= 48 || !Math.max(...m.natural));
   if (order === 'area') ordered.sort((a, b) => area(b) - area(a) || a.index - b.index);
   const start = Number.isInteger(index) ? 0 : Math.max(0, offset);
-  return { screen, frames, revision, errors, order, canvases: media.filter(m => m.kind === 'canvas').slice(0, 12).map(m => m.rect),
+  return {
+    screen, frames, revision, errors, order,
+    frames_total, frames_scanned, frames_pending, frames_failed, partial, elapsed_ms,
+    canvases: media.filter(m => m.kind === 'canvas').slice(0, 12).map(m => m.rect),
     media: ordered.slice(start, start + 24), total: ordered.length, totalRaw: media.length,
-    next_offset: start + 24 < ordered.length ? start + 24 : null };
+    next_offset: start + 24 < ordered.length ? start + 24 : null,
+  };
 }
 
 async function readPage(page, offset = 0, limit = 7500) {
@@ -570,25 +654,83 @@ async function readPage(page, offset = 0, limit = 7500) {
   }, { off: safeOff, lim: safeLim });
 }
 
-async function annotatedScreenshot(page, { fullPage = false, clip = null } = {}) {
-  // Set-of-Mark (inspired by browser-use): paint crisp numbered badges over visible controls & images, capture PNG, then clean up DOM.
-  const marks = await page.evaluate(() => {
+export async function annotatedScreenshot(page, { fullPage = false, clip = null } = {}) {
+  // Set-of-Mark: paint numbered badges over visible, unoccluded, semantically meaningful images & controls,
+  // skipping empty transparent wrappers (e.g. ad overlays) while preserving icon buttons, SVG controls, and inputs.
+  const clipBounds = (Array.isArray(clip) && clip.length === 4 && clip.every(Number.isFinite))
+    ? clip.map(Math.round)
+    : null;
+  const marks = await page.evaluate((clipArg) => {
     const idAttr = 'data-slavik-som-overlay';
     document.getElementById(idAttr)?.remove();
     const layer = document.createElement('div');
     layer.id = idAttr;
     layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;font-family:monospace;';
+    const bounds = clipArg
+      ? [clipArg[0], clipArg[1], clipArg[0] + clipArg[2], clipArg[1] + clipArg[3]]
+      : [0, 0, innerWidth, innerHeight];
     const picked = [];
     const seenRects = [];
-    const overlaps = (r) => seenRects.some(o => Math.abs(o[0] - r[0]) < 14 && Math.abs(o[1] - r[1]) < 14);
+    const isVisibleStyle = (node) => {
+      for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const st = getComputedStyle(cur);
+        if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
+      }
+      return true;
+    };
+    const isDuplicateRect = (r) => seenRects.some(o => {
+      if (Math.abs(o[0] - r[0]) < 14 && Math.abs(o[1] - r[1]) < 14) return true;
+      const ix = Math.max(0, Math.min(o[0] + o[2], r[0] + r[2]) - Math.max(o[0], r[0]));
+      const iy = Math.max(0, Math.min(o[1] + o[3], r[1] + r[3]) - Math.max(o[1], r[1]));
+      const inter = ix * iy;
+      const minArea = Math.min(o[2] * o[3], r[2] * r[3]);
+      return minArea > 0 && (inter / minArea) >= 0.82;
+    });
+    const hasVisibleGraphicChild = (el) => {
+      for (const child of el.querySelectorAll('img,svg,canvas,picture')) {
+        const cr = child.getBoundingClientRect();
+        if (cr.width >= 8 && cr.height >= 8 && isVisibleStyle(child)) return true;
+      }
+      return false;
+    };
+    const accessibleName = (el) => {
+      const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+        .map(k => document.getElementById(k)?.textContent || '').join(' ');
+      const txt = String(el.innerText || '').replace(/\s+/g, ' ').trim();
+      const raw = labelled || el.getAttribute('aria-label') || el.getAttribute('title')
+        || el.placeholder || (el.localName === 'input' ? el.value : '') || txt || '';
+      return String(raw).replace(/\s+/g, ' ').trim();
+    };
+    const isOccluded = (el, rect) => {
+      if (typeof document.elementFromPoint !== 'function') return false;
+      const pts = [
+        [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2],
+        [rect[0] + Math.min(8, rect[2] / 4), rect[1] + Math.min(8, rect[3] / 4)],
+      ];
+      for (const [px, py] of pts) {
+        if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue;
+        const top = document.elementFromPoint(px, py);
+        if (!top || el.contains(top) || top.contains(el)) return false;
+      }
+      return true;
+    };
     const addMark = (el, kind, color, label) => {
       if (picked.length >= 36) return;
       const r = el.getBoundingClientRect();
-      if (r.width < 12 || r.height < 12 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return;
+      if (r.width < 12 || r.height < 12) return;
+      const x0 = Math.max(bounds[0], r.left);
+      const y0 = Math.max(bounds[1], r.top);
+      const x1 = Math.min(bounds[2], r.right);
+      const y1 = Math.min(bounds[3], r.bottom);
+      const w = x1 - x0;
+      const h = y1 - y0;
+      if (w < 12 || h < 12) return;
+      if (!isVisibleStyle(el)) return;
       const st = getComputedStyle(el);
-      if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return;
-      const rect = [Math.round(Math.max(0, r.left)), Math.round(Math.max(0, r.top)), Math.round(Math.min(innerWidth - r.left, r.width)), Math.round(Math.min(innerHeight - r.top, r.height))];
-      if (rect[2] < 12 || rect[3] < 12 || overlaps(rect)) return;
+      if (kind === 'control' && st.pointerEvents === 'none') return;
+      const rect = [Math.round(x0), Math.round(y0), Math.round(w), Math.round(h)];
+      if (isOccluded(el, rect)) return;
+      if (isDuplicateRect(rect)) return;
       seenRects.push(rect);
       const n = picked.length + 1;
       const box = document.createElement('div');
@@ -612,17 +754,20 @@ async function annotatedScreenshot(page, { fullPage = false, clip = null } = {})
       const r = img.getBoundingClientRect();
       if (r.width >= 64 && r.height >= 64) addMark(img, 'image', '#d946ef', img.alt || img.title || 'image');
     }
+    const nativeInputs = new Set(['input', 'textarea', 'select']);
     for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')) {
-      const lbl = el.innerText || el.getAttribute('aria-label') || el.placeholder || el.value || el.title || '';
-      addMark(el, 'control', '#0284c7', lbl);
+      const lbl = accessibleName(el);
+      const isNative = nativeInputs.has(el.localName);
+      if (!lbl && !isNative && !hasVisibleGraphicChild(el)) continue;
+      addMark(el, 'control', '#0284c7', lbl || el.localName);
     }
     document.documentElement.appendChild(layer);
     return picked;
-  });
+  }, clipBounds);
   try {
     let png;
-    if (Array.isArray(clip) && clip.length === 4 && clip.every(Number.isFinite)) {
-      const [cx, cy, cw, ch] = clip.map(Math.round);
+    if (clipBounds) {
+      const [cx, cy, cw, ch] = clipBounds;
       if (cx < 0 || cy < 0 || cw < 32 || ch < 32 || cw > 4000 || ch > 4000) throw Error('invalid clip rect');
       png = await page.screenshot({ type: 'png', scale: 'css', clip: { x: cx, y: cy, width: cw, height: ch }, timeout: 15000 });
     } else {
@@ -846,10 +991,17 @@ async function waitForText(page, text, timeoutMs = 6000) {
 }
 
 async function locateElements(page, opts) {
-  const { matches, overlays, frames, errors, screen } = await scan(page, { locate: opts, frame_ref: opts.frame_ref });
+  const {
+    matches, overlays, frames, errors, screen,
+    frames_total, frames_scanned, frames_pending, frames_failed, partial, elapsed_ms,
+  } = await scan(page, { locate: opts, frame_ref: opts.frame_ref });
   const start = opts.offset || 0, end = start + (opts.limit || 20);
-  return { matches: matches.slice(start, end), total: matches.length, next_offset: end < matches.length ? end : null,
-    overlays, dialogs: overlays.filter(o => o.dialog), frames, screen, errors, url: page.url() };
+  return {
+    matches: matches.slice(start, end), total: matches.length, next_offset: end < matches.length ? end : null,
+    overlays, dialogs: overlays.filter(o => o.dialog), frames, screen, errors,
+    frames_total, frames_scanned, frames_pending, frames_failed, partial, elapsed_ms,
+    url: page.url(),
+  };
 }
 
 async function interact(page, opts) {

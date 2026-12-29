@@ -761,13 +761,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Веб-поиск (≤6 queries, platform, mode='fast'|'multi'); URL→fetch_url/browser; курсы→live_quote.",
+            "description": "До 6 запросов. read_top читает N разных URL на пакет.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
-                    "platform": {"type": "string", "enum": ["web", "youtube", "x", "instagram", "tiktok", "reddit", "github"]},
+                    "read_top": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "platform": {"type": "string", "enum": ["web", "youtube", "x", "instagram", "tiktok", "reddit", "github", "telegram"]},
                     "mode": {"type": "string", "enum": ["fast", "multi"]},
                     "providers": {"type": "array", "items": {"type": "string"}},
                     "topic": {"type": "string", "enum": ["general", "news", "finance"]},
@@ -785,7 +786,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": "Полный текст 1–5 страниц/постов. Для карты картинок включи include_images.",
+            "description": "Текст и метаданные 1–5 URL, include_images для медиа.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -834,14 +835,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "Поиск фото/вики по тексту или обратный поиск (artifact/source_msg_id/file_path/image_url, crop/regions).",
+            "description": "Текст — image_providers, файл — providers, crop, regions. prefer_canon добавляет «fandom wiki» при пустой выдаче.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "artifact": {"type": "string"},
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
-                    "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok"]},
+                    "image_providers": {"type": "array", "items": {"type": "string", "enum": ["pages", "bing_images", "ddgs_images", "commons"]}},
+                    "source": {"type": "string", "enum": ["all", "web", "x", "instagram", "tiktok", "telegram"]},
                     "prefer_canon": {"type": "boolean"},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
                     "region": {"type": "string"},
@@ -933,7 +935,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Прочитать 1–5 URL/постов X/IG/TikTok/вики (offset — продолжение).",
+            "description": "Чтение 1–5 URL с offset.",
             "parameters": {
                 "type": "object",
                 "properties": {

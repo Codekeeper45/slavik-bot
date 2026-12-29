@@ -13,14 +13,19 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import datetime
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import html as _html
 import io
 import json
 import logging
 import os
 import re
+import time
 from typing import Any, Optional, Sequence
 from urllib.parse import parse_qs, urlsplit
+import weakref
 
 import httpx
 from PIL import Image, ImageFilter
@@ -39,6 +44,82 @@ _BROWSER_HEADERS = {
 }
 
 _DATA_STATE_RE = re.compile(r'data-state="(\{[^"]{24,})"', re.DOTALL)
+_DIRECT_IMG_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|avif|bmp)(?:$|[?#])", re.I)
+
+
+@dataclass
+class EngineHealth:
+    cooldown_until_monotonic: float = 0.0
+    last_status: str = ""
+    retry_after: float = 0.0
+    in_flight: int = 0
+
+
+_ENGINE_HEALTH: dict[str, EngineHealth] = {}
+_PUBLIC_SAUCENAO_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def get_engine_health(engine_key: str) -> EngineHealth:
+    h = _ENGINE_HEALTH.get(engine_key)
+    if h is None:
+        h = EngineHealth()
+        _ENGINE_HEALTH[engine_key] = h
+    return h
+
+
+def reset_engine_health() -> None:
+    """Clear per-engine cooldown state (used by unit tests)."""
+    _ENGINE_HEALTH.clear()
+
+
+def _get_public_saucenao_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lk = _PUBLIC_SAUCENAO_LOCKS.get(loop)
+    if lk is None:
+        lk = asyncio.Lock()
+        _PUBLIC_SAUCENAO_LOCKS[loop] = lk
+    return lk
+
+
+def parse_retry_after(header_value: Optional[str], *, default: float = 60.0) -> float:
+    """Parse RFC 9110 Retry-After (delay-seconds or HTTP-date), clamped to [1s, 3600s]."""
+    raw = str(header_value or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        secs = float(raw)
+        if secs > 0:
+            return max(1.0, min(3600.0, secs))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        delta = (dt - now).total_seconds()
+        if delta > 0:
+            return max(1.0, min(3600.0, delta))
+        return 1.0
+    except Exception:
+        return float(default)
+
+
+def _cooldown_remaining(engine_key: str) -> float:
+    h = _ENGINE_HEALTH.get(engine_key)
+    if not h:
+        return 0.0
+    rem = h.cooldown_until_monotonic - time.monotonic()
+    return rem if rem > 0 else 0.0
+
+
+def _record_rate_limit(engine_key: str, retry_after_header: Optional[str], *, default: float = 60.0) -> float:
+    secs = parse_retry_after(retry_after_header, default=default)
+    h = get_engine_health(engine_key)
+    h.cooldown_until_monotonic = time.monotonic() + secs
+    h.retry_after = round(secs, 1)
+    h.last_status = "rate_limited"
+    return h.retry_after
 
 
 def probe_image_size(raw: bytes) -> Optional[tuple[int, int]]:
@@ -182,7 +263,7 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
     st: Optional[dict[str, Any]] = None
     for m in _DATA_STATE_RE.finditer(html_text or ""):
         raw_json = _html.unescape(m.group(1))
-        if "cbirSites" not in raw_json and "cbirSimilar" not in raw_json and "cbirTags" not in raw_json:
+        if not any(tok in raw_json for tok in ("cbirSites", "cbirSimilar", "cbirTags", "cbirOcr", "cbirOtherSizes")):
             continue
         try:
             obj = json.loads(raw_json)
@@ -213,36 +294,43 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
     if isinstance(ocr_raw, str) and ocr_raw.strip():
         ocr_text = re.sub(r"\s+", " ", ocr_raw).strip()[:600]
 
-    # 3. Other sizes / higher-res exact copies
+    # 3. Other sizes / higher-res copies (NEVER treat webpage item['url'] as an image URL!)
     os_blk = st.get("cbirOtherSizes") or {}
     other_sizes = _as_items(os_blk.get("sites") or os_blk.get("items"))
+    other_size_pages: list[dict[str, Any]] = []
     for item in other_sizes[:max_results]:
         if not isinstance(item, dict):
             continue
-        orig_u = _abs_url(
-            (item.get("originalImage") or {}).get("url")
-            or item.get("imageUrl")
-            or item.get("url")
-            or ""
-        )
+        oi = item.get("originalImage") if isinstance(item.get("originalImage"), dict) else {}
+        orig_u = _abs_url(oi.get("url") or item.get("imageUrl") or "")
         pg_u = _abs_url(item.get("url") or item.get("pageUrl") or "")
+        if not orig_u and pg_u and _DIRECT_IMG_EXT_RE.search(urlsplit(pg_u).path):
+            orig_u = pg_u
+            pg_u = _abs_url(item.get("pageUrl") or "")
         title = str(item.get("title") or "").strip()[:140]
         if orig_u and orig_u not in seen_img and _safe_url_ok(orig_u, title, allow_nsfw):
             seen_img.add(orig_u)
             row: dict[str, Any] = {
                 "url": orig_u,
                 "title": title,
-                "description": "Точное совпадение (другой размер, Yandex CBIR)",
+                "description": "Другой размер (Yandex CBIR)",
                 "backend": "yandex_cbir",
-                "match_kind": "exact_other_size",
+                "match_kind": "other_size",
             }
             if pg_u and pg_u != orig_u:
                 row["source_url"] = pg_u
-            oi = item.get("originalImage") or {}
-            if isinstance(oi, dict) and oi.get("width") and oi.get("height"):
+            if oi.get("width") and oi.get("height"):
                 row["width"] = int(oi["width"])
                 row["height"] = int(oi["height"])
             out_images.append(row)
+        elif not orig_u and pg_u and pg_u not in seen_pg and _safe_url_ok(pg_u, title, allow_nsfw):
+            seen_pg.add(pg_u)
+            other_size_pages.append({
+                "title": title or str(item.get("domain") or "Страница"),
+                "url": pg_u,
+                "snippet": "Страница из cbirOtherSizes (Yandex CBIR)",
+                "backend": "yandex_cbir",
+            })
 
     # 4. Exact pages containing this image (`cbirSites`)
     sites = _as_items((st.get("cbirSites") or {}).get("sites"))
@@ -278,6 +366,7 @@ def parse_yandex_cbir_html(html_text: str, *, allow_nsfw: bool = False, max_resu
                 out_images.append(img_row)
                 pg_row["image_url"] = orig_img_u
             out_pages.append(pg_row)
+    out_pages.extend(other_size_pages)
 
     # 5. Visually similar images (`cbirSimilar.thumbs` — unwrap direct `img_url` from `linkUrl`!)
     thumbs = _as_items((st.get("cbirSimilar") or {}).get("thumbs"))
@@ -329,6 +418,11 @@ async def _search_yandex_cbir(
     allow_nsfw: bool = False,
     max_results: int = 8,
 ) -> dict[str, Any]:
+    rem = _cooldown_remaining("yandex_cbir")
+    if rem > 0:
+        return {"status": "cooldown", "retry_after": round(rem, 1), "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
+    health = get_engine_health("yandex_cbir")
+    health.in_flight += 1
     try:
         r_up = await client.post(
             "https://yandex.com/images/search",
@@ -339,9 +433,14 @@ async def _search_yandex_cbir(
             },
             files={"upfile": ("query.jpg", jpg_bytes, "image/jpeg")},
         )
+        if r_up.status_code == 429:
+            ra = _record_rate_limit("yandex_cbir", r_up.headers.get("Retry-After"))
+            return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         if _is_captcha_response(str(r_up.url), r_up.text):
+            health.last_status = "captcha_gated"
             return {"status": "captcha_gated", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         if r_up.status_code != 200:
+            health.last_status = f"http_{r_up.status_code}"
             return {"status": f"http_{r_up.status_code}", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         data_up = r_up.json()
         blocks = data_up.get("blocks") or []
@@ -349,18 +448,25 @@ async def _search_yandex_cbir(
         cbir_id = str(params_up.get("cbirId") or "").strip()
         orig_url = str(params_up.get("originalImageUrl") or "").strip()
         if not cbir_id or not orig_url:
+            health.last_status = "upload_no_cbir_id"
             return {"status": "upload_no_cbir_id", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
 
         r_pg = await client.get(
             "https://yandex.com/images/search",
             params={"rpt": "imageview", "cbir_id": cbir_id, "url": orig_url},
         )
+        if r_pg.status_code == 429:
+            ra = _record_rate_limit("yandex_cbir", r_pg.headers.get("Retry-After"))
+            return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         if _is_captcha_response(str(r_pg.url), r_pg.text):
+            health.last_status = "captcha_gated"
             return {"status": "captcha_gated", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         if r_pg.status_code != 200:
+            health.last_status = f"http_{r_pg.status_code}"
             return {"status": f"http_{r_pg.status_code}", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
         parsed = parse_yandex_cbir_html(r_pg.text, allow_nsfw=allow_nsfw, max_results=max_results)
         if not parsed.get("schema_recognized"):
+            health.last_status = "schema_unrecognized"
             return {"status": "schema_unrecognized", **parsed}
         hits_n = len(parsed["images"]) + len(parsed["pages"])
         st_lbl = (
@@ -368,10 +474,17 @@ async def _search_yandex_cbir(
             if (hits_n or parsed["ocr_text"] or parsed["visual_tags"])
             else "no_matches"
         )
+        health.last_status = st_lbl
         return {"status": st_lbl, **parsed}
+    except (httpx.TimeoutException, asyncio.TimeoutError):
+        health.last_status = "timeout"
+        return {"status": "timeout", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
     except Exception as exc:
         log.debug("yandex_cbir failed: %s", exc)
+        health.last_status = f"error:{type(exc).__name__}"
         return {"status": f"error:{type(exc).__name__}", "images": [], "pages": [], "visual_tags": [], "ocr_text": ""}
+    finally:
+        health.in_flight = max(0, health.in_flight - 1)
 
 
 async def _search_tracemoe(
@@ -380,6 +493,11 @@ async def _search_tracemoe(
     *,
     allow_nsfw: bool = False,
 ) -> dict[str, Any]:
+    rem = _cooldown_remaining("tracemoe")
+    if rem > 0:
+        return {"status": "cooldown", "retry_after": round(rem, 1), "anime_matches": []}
+    health = get_engine_health("tracemoe")
+    health.in_flight += 1
     try:
         r = await client.post(
             "https://api.trace.moe/search",
@@ -387,8 +505,10 @@ async def _search_tracemoe(
             files={"image": ("query.jpg", jpg_bytes, "image/jpeg")},
         )
         if r.status_code == 429:
-            return {"status": "rate_limited", "anime_matches": []}
+            ra = _record_rate_limit("tracemoe", r.headers.get("Retry-After"))
+            return {"status": "rate_limited", "retry_after": ra, "anime_matches": []}
         if r.status_code != 200:
+            health.last_status = f"http_{r.status_code}"
             return {"status": f"http_{r.status_code}", "anime_matches": []}
         data = r.json()
         matches: list[dict[str, Any]] = []
@@ -406,6 +526,7 @@ async def _search_tracemoe(
             mm, ss = divmod(int(at_sec), 60)
             matches.append({
                 "backend": "tracemoe",
+                "match_kind": "frame_match",
                 "similarity": round(sim * 100.0, 1),
                 "title": title[:140],
                 "episode": ep,
@@ -413,13 +534,18 @@ async def _search_tracemoe(
                 "preview_url": _abs_url(item.get("image") or ""),
                 "anilist_id": ani.get("id") if isinstance(ani, dict) else item.get("anilist"),
             })
-        return {
-            "status": f"ok ({len(matches)} high-conf)" if matches else "no_high_conf_hits",
-            "anime_matches": matches,
-        }
+        st = f"ok ({len(matches)} high-conf)" if matches else "no_matches"
+        health.last_status = st
+        return {"status": st, "anime_matches": matches}
+    except (httpx.TimeoutException, asyncio.TimeoutError):
+        health.last_status = "timeout"
+        return {"status": "timeout", "anime_matches": []}
     except Exception as exc:
         log.debug("tracemoe failed: %s", exc)
+        health.last_status = f"error:{type(exc).__name__}"
         return {"status": f"error:{type(exc).__name__}", "anime_matches": []}
+    finally:
+        health.in_flight = max(0, health.in_flight - 1)
 
 
 def parse_iqdb_html(html_text: str, *, allow_nsfw: bool = False, max_results: int = 6) -> dict[str, Any]:
@@ -498,27 +624,39 @@ async def _search_iqdb(
     allow_nsfw: bool = False,
     max_results: int = 6,
 ) -> dict[str, Any]:
+    rem = _cooldown_remaining("iqdb")
+    if rem > 0:
+        return {"status": "cooldown", "retry_after": round(rem, 1), "images": [], "pages": []}
+    health = get_engine_health("iqdb")
+    health.in_flight += 1
     try:
         r = await client.post(
             "https://iqdb.org/",
             files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
         )
         if r.status_code == 429:
-            return {"status": "rate_limited", "images": [], "pages": []}
+            ra = _record_rate_limit("iqdb", r.headers.get("Retry-After"))
+            return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": []}
         if r.status_code != 200:
+            health.last_status = f"http_{r.status_code}"
             return {"status": f"http_{r.status_code}", "images": [], "pages": []}
         parsed = parse_iqdb_html(r.text, allow_nsfw=allow_nsfw, max_results=max_results)
         if not parsed.get("schema_recognized"):
+            health.last_status = "schema_unrecognized"
             return {"status": "schema_unrecognized", "images": [], "pages": []}
         pages = parsed["pages"]
-        return {
-            "status": f"ok ({len(pages)} pages)" if pages else "no_matches",
-            "images": parsed["images"],
-            "pages": pages,
-        }
+        st = f"ok ({len(pages)} pages)" if pages else "no_matches"
+        health.last_status = st
+        return {"status": st, "images": parsed["images"], "pages": pages}
+    except (httpx.TimeoutException, asyncio.TimeoutError):
+        health.last_status = "timeout"
+        return {"status": "timeout", "images": [], "pages": []}
     except Exception as exc:
         log.debug("iqdb failed: %s", exc)
+        health.last_status = f"error:{type(exc).__name__}"
         return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
+    finally:
+        health.in_flight = max(0, health.in_flight - 1)
 
 
 def parse_saucenao_html(html_text: str, *, allow_nsfw: bool = False, max_results: int = 6) -> dict[str, Any]:
@@ -588,30 +726,55 @@ async def _search_saucenao(
 ) -> dict[str, Any]:
     key = str(api_key or "").strip()
     if not key:
-        # Keyless fallback: SauceNAO public web form (strict >= 60% similarity, respects 429 cleanly)
-        try:
-            r_pub = await client.post(
-                "https://saucenao.com/search.php",
-                files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
-            )
-            if r_pub.status_code == 429:
-                return {"status": "rate_limited", "images": [], "pages": []}
-            if r_pub.status_code != 200:
-                return {"status": f"http_{r_pub.status_code}", "images": [], "pages": []}
-            if _is_captcha_response(str(r_pub.url), r_pub.text):
-                return {"status": "captcha_gated", "images": [], "pages": []}
-            parsed_sn = parse_saucenao_html(r_pub.text, allow_nsfw=allow_nsfw, max_results=max_results)
-            if not parsed_sn.get("schema_recognized"):
-                return {"status": "schema_unrecognized", "images": [], "pages": []}
-            pgs = parsed_sn["pages"]
-            return {
-                "status": f"ok_public ({len(pgs)} pages)" if pgs else "no_matches",
-                "images": parsed_sn["images"],
-                "pages": pgs,
-            }
-        except Exception as exc:
-            log.debug("saucenao public failed: %s", exc)
-            return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
+        # Keyless fallback: SauceNAO public web form — serialize concurrent calls + re-check cooldown inside lock!
+        engine_key = "saucenao_public"
+        rem = _cooldown_remaining(engine_key)
+        if rem > 0:
+            return {"status": "cooldown", "retry_after": round(rem, 1), "images": [], "pages": []}
+        async with _get_public_saucenao_lock():
+            rem2 = _cooldown_remaining(engine_key)
+            if rem2 > 0:
+                return {"status": "cooldown", "retry_after": round(rem2, 1), "images": [], "pages": []}
+            health = get_engine_health(engine_key)
+            health.in_flight += 1
+            try:
+                r_pub = await client.post(
+                    "https://saucenao.com/search.php",
+                    files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
+                )
+                if r_pub.status_code == 429:
+                    ra = _record_rate_limit(engine_key, r_pub.headers.get("Retry-After"))
+                    return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": []}
+                if r_pub.status_code != 200:
+                    health.last_status = f"http_{r_pub.status_code}"
+                    return {"status": f"http_{r_pub.status_code}", "images": [], "pages": []}
+                if _is_captcha_response(str(r_pub.url), r_pub.text):
+                    health.last_status = "captcha_gated"
+                    return {"status": "captcha_gated", "images": [], "pages": []}
+                parsed_sn = parse_saucenao_html(r_pub.text, allow_nsfw=allow_nsfw, max_results=max_results)
+                if not parsed_sn.get("schema_recognized"):
+                    health.last_status = "schema_unrecognized"
+                    return {"status": "schema_unrecognized", "images": [], "pages": []}
+                pgs = parsed_sn["pages"]
+                st = f"ok_public ({len(pgs)} pages)" if pgs else "no_matches"
+                health.last_status = st
+                return {"status": st, "images": parsed_sn["images"], "pages": pgs}
+            except (httpx.TimeoutException, asyncio.TimeoutError):
+                health.last_status = "timeout"
+                return {"status": "timeout", "images": [], "pages": []}
+            except Exception as exc:
+                log.debug("saucenao public failed: %s", exc)
+                health.last_status = f"error:{type(exc).__name__}"
+                return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
+            finally:
+                health.in_flight = max(0, health.in_flight - 1)
+
+    engine_key = "saucenao_api"
+    rem_api = _cooldown_remaining(engine_key)
+    if rem_api > 0:
+        return {"status": "cooldown", "retry_after": round(rem_api, 1), "images": [], "pages": []}
+    health = get_engine_health(engine_key)
+    health.in_flight += 1
     try:
         r = await client.post(
             "https://saucenao.com/search.php",
@@ -619,8 +782,10 @@ async def _search_saucenao(
             files={"file": ("query.jpg", jpg_bytes, "image/jpeg")},
         )
         if r.status_code == 429:
-            return {"status": "rate_limited", "images": [], "pages": []}
+            ra = _record_rate_limit(engine_key, r.headers.get("Retry-After"))
+            return {"status": "rate_limited", "retry_after": ra, "images": [], "pages": []}
         if r.status_code != 200:
+            health.last_status = f"http_{r.status_code}"
             return {"status": f"http_{r.status_code}", "images": [], "pages": []}
         data = r.json()
         pages: list[dict[str, Any]] = []
@@ -652,14 +817,18 @@ async def _search_saucenao(
                     "backend": "saucenao",
                     "match_kind": "art_source",
                 })
-        return {
-            "status": f"ok ({len(pages)} pages)" if pages else "no_hits",
-            "images": images,
-            "pages": pages,
-        }
+        st = f"ok ({len(pages)} pages)" if pages else "no_matches"
+        health.last_status = st
+        return {"status": st, "images": images, "pages": pages}
+    except (httpx.TimeoutException, asyncio.TimeoutError):
+        health.last_status = "timeout"
+        return {"status": "timeout", "images": [], "pages": []}
     except Exception as exc:
         log.debug("saucenao failed: %s", exc)
+        health.last_status = f"error:{type(exc).__name__}"
         return {"status": f"error:{type(exc).__name__}", "images": [], "pages": []}
+    finally:
+        health.in_flight = max(0, health.in_flight - 1)
 
 
 _REV_PROVIDER_ALIASES = {
@@ -757,15 +926,23 @@ async def reverse_search_image(
     visual_tags = list(y_res.get("visual_tags") or [])
     ocr_text = str(y_res.get("ocr_text") or "")
 
+    def _fmt_st(res_d: dict[str, Any], default: str = "unknown") -> str:
+        st_s = str(res_d.get("status") or default)
+        ra = res_d.get("retry_after")
+        if ra and st_s in ("cooldown", "rate_limited"):
+            return f"{st_s} ({ra}s)"
+        return st_s
+
     backend_status = {
-        "yandex_cbir": str(y_res.get("status") or "unknown"),
-        "tracemoe": str(t_res.get("status") or "unknown"),
-        "saucenao": str(s_res.get("status") or "not_configured"),
-        "iqdb": str(i_res.get("status") or "unknown"),
+        "yandex_cbir": _fmt_st(y_res),
+        "tracemoe": _fmt_st(t_res),
+        "saucenao": _fmt_st(s_res, "not_configured"),
+        "iqdb": _fmt_st(i_res),
     }
     by_provider = {
         "yandex_cbir": {
             "status": backend_status["yandex_cbir"],
+            **({"retry_after": y_res["retry_after"]} if y_res.get("retry_after") else {}),
             "images": y_imgs[:cap_img],
             "pages": y_pages[:cap_pg],
             "visual_tags": visual_tags[:10],
@@ -773,16 +950,19 @@ async def reverse_search_image(
         },
         "saucenao": {
             "status": backend_status["saucenao"],
+            **({"retry_after": s_res["retry_after"]} if s_res.get("retry_after") else {}),
             "images": s_imgs[:cap_img],
             "pages": s_pages[:cap_pg],
         },
         "iqdb": {
             "status": backend_status["iqdb"],
+            **({"retry_after": i_res["retry_after"]} if i_res.get("retry_after") else {}),
             "images": i_imgs[:cap_img],
             "pages": i_pages[:cap_pg],
         },
         "tracemoe": {
             "status": backend_status["tracemoe"],
+            **({"retry_after": t_res["retry_after"]} if t_res.get("retry_after") else {}),
             "anime_matches": anime_matches[:4],
         },
     }

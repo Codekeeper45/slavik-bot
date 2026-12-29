@@ -7,7 +7,10 @@ import re
 from typing import Any, Optional
 
 from ..pinterest import get_pinterest_client, parse_board_ref
-from ._shared import WEB_CRAWL_MAX_PAGES, set_call_ok, wrap_untrusted
+from ..web_documents import evidence
+from ._shared import (
+    MAX_TOOL_OUTPUT_CHARS, WEB_CRAWL_MAX_PAGES, WEB_EXTRACT_MAX_URLS, set_call_ok, set_call_raw_out, wrap_untrusted,
+)
 
 WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
     "browser", "browser_agent",
@@ -49,6 +52,28 @@ def _strip_web_boilerplate(raw_text: str, max_chars: int = 220) -> str:
     return (" ".join(clean_lines) if clean_lines else re.sub(r"\s+", " ", str(raw_text or "")).strip())[:max_chars]
 
 
+def _search_output(lines, documents):
+    label = "результаты веб-поиска"
+    body = "\n\n".join(lines)
+    if not documents:
+        return wrap_untrusted(label, body)
+    header = "Документы (read_top)\n"
+    full = wrap_untrusted(label, body + "\n\n" + header + json.dumps(documents, ensure_ascii=False))
+    if len(full) <= MAX_TOOL_OUTPUT_CHARS:
+        return full
+    set_call_raw_out(full)
+    # Preserve every document in the display preview. ToolOutcome.raw_out retains the full batch.
+    limit = MAX_TOOL_OUTPUT_CHARS // (4 * len(documents))
+    while limit:
+        preview = [doc if doc.get("error") else evidence(doc, limit) for doc in documents]
+        block = header + json.dumps(preview, ensure_ascii=False) + "\n\n"
+        room = MAX_TOOL_OUTPUT_CHARS - len(wrap_untrusted(label, block))
+        if room > 0:
+            return wrap_untrusted(label, block + body[:room - 1] + ("…" if len(body) >= room else ""))
+        limit //= 2
+    return wrap_untrusted(label, "Превышен размер метаданных документов. Полная запись сохранена.")
+
+
 async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> Optional[str]:
     """Handle Section 7 Web Research tools on behalf of `ToolExecutor`."""
     c = executor.ctx
@@ -85,12 +110,16 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         if q_single and q_single not in q_list:
             q_list.insert(0, q_single)
         if not q_list:
-            return "Укажи query или queries для веб-поиска."
+            return "Отсутствуют query и queries."
         if c.web_searches_in_turn >= 10:
-            return (
-                "СТОП — достигнут лимит веб-поисков за один ход (10). Подведи честный итог по всему собранному "
-                "из разных источников (отдельно отметь подтверждённые факты и слухи/инсайды)."
-            )
+            set_call_ok(False)
+            return "Достигнут лимит веб-поисков за ход (10)."
+        read_top = args.get("read_top", 0)
+        if "providers" in args and not isinstance(args["providers"], list):
+            return "unsupported_provider"
+        if "read_top" in args and (type(read_top) is not int or not 1 <= read_top <= WEB_EXTRACT_MAX_URLS):
+            set_call_ok(False)
+            return f"read_top — целое число от 1 до {WEB_EXTRACT_MAX_URLS}."
         c.web_searches_in_turn += 1
         q_list = q_list[:6]
         plat_arg = str(args.get("platform") or "").strip().lower()
@@ -136,6 +165,12 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 meta_bits.append(f"backend={data['backend']}")
             if data.get("requested_time_range"):
                 meta_bits.append(f"time_range={data['requested_time_range']} ({data.get('time_filter') or 'unknown'})")
+            if data.get("provider_status"):
+                meta_bits.extend(f"{p}={status}" for p, status in data["provider_status"].items())
+            if data.get("provider_errors"):
+                meta_bits.extend(data["provider_errors"])
+            if data.get("generated_url_count") or data.get("grounding_count"):
+                meta_bits.append(f"grounding_count={data['grounding_count']}, generated_url_count={data['generated_url_count']}")
             if data.get("search_queries"):
                 meta_bits.append("queries=" + ", ".join(str(x) for x in data["search_queries"][:3]))
             meta_s = f" [{'; '.join(meta_bits)}]" if meta_bits else ""
@@ -152,11 +187,17 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                     seen_urls_ws.add(u_r)
                 dt = f" | 📅 {r['published_date']}" if r.get("published_date") else ""
                 tags_r: list[str] = []
+                if r.get("discovery") == "grounding_chunk":
+                    tags_r.append("grounding_chunk")
                 if r.get("discovery") == "generated_text":
                     tags_r.append("url_from_generated_text")
                 elif r.get("snippet_kind") == "generative_summary" or r.get("content_kind") == "generative_summary":
                     tags_r.append("generative_summary")
                 provs_r = r.get("providers") or ([r["provider"]] if r.get("provider") else [])
+                if r.get("date_source"):
+                    tags_r.append("date_source=" + str(r["date_source"]))
+                if r.get("provider_ranks"):
+                    tags_r.append("ranks=" + ",".join(f"{p}:{rank}" for p, rank in r["provider_ranks"].items()))
                 if len(provs_r) > 1:
                     tags_r.append("sources=" + "+".join(str(p) for p in provs_r))
                 tag_s = f" [{' | '.join(tags_r)}]" if tags_r else ""
@@ -180,10 +221,15 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 lines.append("\nНайденные изображения:")
                 for idx_im, im in enumerate(data["images"], 1):
                     lines.append(f"  {idx_im}. {im['url']} | {im['title']} — {im['description']}")
+        documents = await executor._read_search_documents(datas, read_top) if read_top else []
+        if all(data.get("error") for data in datas):
+            set_call_ok(False)
         rem_ws = max(0, 10 - c.web_searches_in_turn)
         quota_note = f" [веб-поиски за ход: {c.web_searches_in_turn}/10, осталось: {rem_ws}]" if c.web_searches_in_turn >= 7 else ""
         if lines:
             ws_full = "\n\n".join(lines)
+            if documents:
+                ws_full += "\n\nДокументы (read_top)\n" + json.dumps(documents, ensure_ascii=False)
             fid_ws = 0
             try:
                 from ..search_notebook import record_search_finding
@@ -205,17 +251,18 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             except Exception:
                 fid_ws = 0
             f_ws_note = f" | тетрадь: F-{fid_ws}" if fid_ws else ""
-            tail_note = f"\n(Ссылки: [Название](URL); полный текст: web_extract/fetch_url; курсы: live_quote{f_ws_note})" + quota_note
-            lines.append(tail_note)
+            if f_ws_note or quota_note:
+                lines.append((f_ws_note + quota_note).lstrip(" |"))
         return (
-            wrap_untrusted("результаты веб-поиска", "\n\n".join(lines))
-            if lines
+            _search_output(lines, documents)
+            if lines or documents
             else f"Веб-поиск по «{', '.join(q_list)}»: 0 результатов.{quota_note}"
         )
 
     if name in ("web_image_search", "reverse_image_search"):
         if c.web_searches_in_turn >= 10:
-            return "СТОП — достигнут лимит веб-поисков за один ход (10). Используй уже найденные результаты."
+            set_call_ok(False)
+            return "Достигнут лимит веб-поисков за ход (10)."
         q_imgs: list[str] = []
         if isinstance(args.get("queries"), list):
             for qx in args.get("queries"):
@@ -235,7 +282,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         rev_providers = args.get("providers") if isinstance(args.get("providers"), list) else None
         has_reverse = bool(rev_mid > 0 or rev_vid > 0 or rev_fp or rev_url or rev_artifact)
         if not q_imgs and not has_reverse:
-            return "Укажи query/queries для текстового поиска картинок или artifact/source_msg_id/file_path/image_url для обратного поиска по изображению."
+            return "Нет запроса или изображения для поиска."
         c.web_searches_in_turn += 1
         q_imgs = q_imgs[:5]
         src_arg = str(args.get("source") or "all").strip().lower()
@@ -269,6 +316,10 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             img_kw["include_domains"] = args.get("include_domains")
         if args.get("exclude_domains"):
             img_kw["exclude_domains"] = args.get("exclude_domains")
+        if "image_providers" in args:
+            if not isinstance(args["image_providers"], list):
+                return "unsupported_provider"
+            img_kw["image_providers"] = args["image_providers"]
         if args.get("cursor"):
             img_kw["cursor"] = int(args.get("cursor") or 0)
 
@@ -311,6 +362,14 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             crop_s = f", crop={im_m['crop_px']} из {im_m.get('orig_size')}" if im_m.get("crop_px") else (
                 f", размер={im_m['orig_size']}" if im_m.get("orig_size") else ""
             )
+            if blk.get("op") == "ocr":
+                up_s = ", upscale=2x" if im_m.get("upscaled") else ""
+                lines.append(f"### {header_lbl} [OCR] ({blk.get('id') or 'region'}{crop_s}{up_s})")
+                if blk.get("ocr_text"):
+                    lines.append(f"OCR-текст: {blk['ocr_text']}")
+                else:
+                    lines.append("OCR-текст: (текст на фрагменте не обнаружен)")
+                return
             st_b = ", ".join(f"{k}={v}" for k, v in (blk.get("backend_status") or {}).items())
             lines.append(f"### {header_lbl} ({blk.get('source_label') or blk.get('id') or 'image'}{crop_s})")
             lines.append(f"Статус движков: {st_b}")
@@ -322,7 +381,8 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 lines.append("\n=== СОВПАДЕНИЯ КАДРА АНИМЕ (Trace.moe >= 85%) ===")
                 for am in blk["anime_matches"]:
                     ep_s = f" ep.{am['episode']}" if am.get("episode") is not None else ""
-                    lines.append(f"• {am['title']}{ep_s} @ {am['timestamp']} (sim={am['similarity']}%)")
+                    mk = f" [{am['match_kind']}]" if am.get("match_kind") else ""
+                    lines.append(f"• {am['title']}{ep_s} @ {am['timestamp']} (sim={am['similarity']}%){mk}")
             if blk.get("pages"):
                 lines.append("\n=== СТРАНИЦЫ С ЭТИМ ИЗОБРАЖЕНИЕМ ===")
                 for idx_p, pg in enumerate(blk["pages"][:8], 1):
@@ -333,9 +393,10 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 lines.append("\n=== ВИЗУАЛЬНО СОВПАДАЮЩИЕ / ПОХОЖИЕ КАРТИНКИ ===")
                 for idx_i, im in enumerate(blk["images"][:10], 1):
                     dims = f" ({im['width']}x{im['height']})" if im.get("width") and im.get("height") else ""
+                    mk = f" [{im['match_kind']}]" if im.get("match_kind") else ""
                     src_p = f"\n   Страница: {im['source_url']}" if im.get("source_url") and im.get("source_url") != im.get("url") else ""
                     lines.append(
-                        f"{idx_i}. {_url_status_tag(im['url'], dims)} URL: {im['url']}{src_p}\n"
+                        f"{idx_i}. {_url_status_tag(im['url'], dims)}{mk} URL: {im['url']}{src_p}\n"
                         f"   Название: {im.get('title') or '—'} | {im.get('description') or '—'}"
                     )
             if not blk.get("images") and not blk.get("pages") and not blk.get("anime_matches"):
@@ -395,12 +456,23 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                     pass
 
         img_datas = [({"error": str(d)} if isinstance(d, BaseException) else d) for d in raw_img_datas]
+        if img_datas and not has_reverse and all(data.get("error") for data in img_datas):
+            set_call_ok(False)
         for qi, data in zip(q_imgs, img_datas):
             if len(q_imgs) > 1 or has_reverse:
                 lines.append(f"\n### Запрос: «{qi}»")
             if data.get("error"):
                 lines.append(f"⚠️ {data['error']}")
                 continue
+            if len(data.get("page_queries") or []) > 1:
+                lines.append("Запросы страниц: " + ", ".join(data["page_queries"]))
+            if data.get("provider_statuses"):
+                lines.append("Статус: " + ", ".join(f"{p}={st}" for p, st in data["provider_statuses"].items()))
+            lines.extend(data.get("provider_errors") or [])
+            for name_img, filters in (data.get("applied_filters") or {}).items():
+                applied = ", ".join(f"{k}={v}" for k, v in filters.items() if v)
+                if applied:
+                    lines.append(f"{name_img}: {applied}")
             wiki_pages = data.get("canon_wiki_pages") or []
             soc_imgs = data.get("social_images") or []
             imgs = data.get("images") or []
@@ -423,7 +495,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                         f"   Подпись: {im.get('description') or '—'}"
                     )
             if wiki_pages:
-                lines.append("=== КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI ===")
+                lines.append("=== Режим «КАНОНИЧНЫЕ РЕФЕРЕНСЫ С FANDOM / WIKI» — кандидаты со страниц ===")
                 for wp in wiki_pages:
                     lines.append(f"• Страница: {wp.get('title') or 'Wiki'} ({wp.get('page_url') or ''})")
                     if wp.get("appearance_hint"):
@@ -441,9 +513,16 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 for i, im in enumerate(imgs, 1):
                     dims = f" ({im['width']}x{im['height']})" if im.get("width") and im.get("height") else ""
                     src_p = f"\n   Страница: {im['source_url']}" if im.get("source_url") and im.get("source_url") != im.get("url") else ""
+                    providers_img = "+".join(im.get("providers") or []) or im.get("provider")
+                    provenance = ", ".join(str(v) for v in (providers_img, im.get("detected_via")) if v)
                     lines.append(
-                        f"{i}. {_url_status_tag(im['url'], dims)} URL: {im['url']}{src_p}\n   Название: {im.get('title') or '—'}\n   Описание: {im.get('description') or '—'}"
+                        f"{i}. {_url_status_tag(im['url'], dims)} [{provenance}] URL: {im['url']}{src_p}\n   Название: {im.get('title') or '—'}\n   Описание: {im.get('description') or '—'}"
                     )
+                    if im.get("timestamp"):
+                        lines.append(f"   {im.get('date_source') or 'timestamp'}={im['timestamp']}")
+                    for variant in im.get("variants") or []:
+                        if variant["url"] != im["url"]:
+                            lines.append(f"   Вариант {variant['descriptor']}: {variant['url']}")
                 if data.get("next_cursor") is not None:
                     lines.append(f"[cursor={data.get('cursor', 0)}, next_cursor={data['next_cursor']}, total_candidates={data.get('total_candidates', len(imgs))}]")
             if pages_hits:
@@ -458,21 +537,11 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         lim_pin = int(args.get("max_results") or 6)
         data = await get_pinterest_client().search_pins(q_pin, max_results=lim_pin)
         pins = data.get("pins") or []
-        if not data.get("error") and not pins:
-            _stop_p = {"art", "character", "photo", "picture", "wallpaper", "aesthetic", "image", "арт", "картинка", "фото", "персонаж", "стиль"}
-            toks_p = [w for w in re.split(r"\s+", q_pin) if w and w.lower().strip(",.!?:;") not in _stop_p]
-            if len(toks_p) >= 3 and len(q_pin.split()) >= 4:
-                q_short = " ".join(toks_p[:3])
-                if q_short.lower() != q_pin.lower():
-                    data2 = await get_pinterest_client().search_pins(q_short, max_results=lim_pin)
-                    if not data2.get("error") and (data2.get("pins") or []):
-                        data = data2
-                        pins = data.get("pins") or []
         if data.get("error"):
             return data["error"]
         if not pins:
             return "По этому запросу в Pinterest ничего безопасного не нашлось."
-        lines = ["=== КАНДИДАТЫ ИЗ PINTEREST (status=candidate_uninspected — перед отправкой сверь глазами через web_inspect_image!) ==="]
+        lines = ["=== КАНДИДАТЫ ИЗ PINTEREST (status=candidate_uninspected) ==="]
         for i, p in enumerate(pins, 1):
             sz = f" ({p['width']}x{p['height']})" if p.get("width") and p.get("height") else ""
             lines.append(
@@ -630,9 +699,13 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         for p in (data.get("pages") or []):
             cut = " …(обрезано)" if p.get("truncated") else ""
             parts.append(f"═══ {p['url']} ═══\n{p.get('content') or p.get('error', '')}{cut}")
+            metadata = {k: p[k] for k in ("final_url", "published_at", "modified_at", "date_source", "author",
+                                           "tables", "images", "next_offset") if p.get(k)}
+            if metadata:
+                parts.append(json.dumps(metadata, ensure_ascii=False))
         for f_ in (data.get("failed") or []):
             parts.append(f"⚠️ Не удалось извлечь: {f_.get('url')} ({f_.get('error', '')})")
-        ok_pages = [p for p in (data.get("pages") or []) if (p.get("content") or "").strip()]
+        ok_pages = [p for p in (data.get("pages") or []) if (p.get("content") or "").strip() or p.get("images")]
         if not ok_pages:
             set_call_ok(False)
             detail = wrap_untrusted("ошибки чтения", "\n".join(parts))

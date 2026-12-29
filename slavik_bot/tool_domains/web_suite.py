@@ -1,288 +1,18 @@
 from __future__ import annotations
 
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from itertools import zip_longest
+from urllib.parse import unquote, urlsplit
 
 from ._shared import *  # noqa: F401,F403
-from ..free_web_search import _rrf_fuse_results, free_image_search_ex, free_web_extract, free_web_search
+from .. import web_documents, web_evidence
+from ..web_evidence import DomainScope, canonicalize_url, clean_domains
+from ..free_web_search import (
+    NoSearchResults, bing_image_search, commons_image_search, error_status, fetch_free_search_batches,
+    free_image_search_ex, free_web_extract, free_web_search,
+)
 from ..gemini_web import gemini_web_search, is_available as gemini_web_available
 from ..media_utils import album_photo_bytes, download_best_visual
 
-_ORIG_FREE_WEB_SEARCH = free_web_search
-_DIRECT_IMG_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|avif|bmp)(?:$|[?#])", re.IGNORECASE)
-_NOISY_HTML_IMG_RE = re.compile(
-    r"(?:favicon|apple-touch-icon|1x1|pixel\.gif|spacer\.gif|blank\.gif|doubleclick|googlesyndication|/ads/|badge\.svg|\.svg(?:$|[?#]))",
-    re.IGNORECASE,
-)
-
-
-def _best_srcset_url(srcset: str) -> str:
-    """Pick the highest-resolution candidate URL from an HTML srcset attribute."""
-    best_u = ""
-    best_score = -1.0
-    for part in (srcset or "").split(","):
-        toks = part.strip().split()
-        if not toks:
-            continue
-        cand_u = toks[0].strip()
-        if not cand_u or cand_u.startswith("data:"):
-            continue
-        score = 1.0
-        if len(toks) >= 2:
-            m = re.match(r"^(\d+(?:\.\d+)?)(w|x)$", toks[1].strip(), re.I)
-            if m:
-                val = float(m.group(1))
-                score = val if m.group(2).lower() == "w" else val * 1000.0
-        if score >= best_score:
-            best_score = score
-            best_u = cand_u
-    return best_u
-
-
-def extract_html_dates(raw_html: str) -> dict[str, Optional[str]]:
-    """Extract factual publication/modification dates and author from JSON-LD, meta tags, and <time datetime>."""
-    out: dict[str, Optional[str]] = {
-        "published_at": None,
-        "modified_at": None,
-        "date_source": None,
-        "author": None,
-    }
-    if not raw_html or "<" not in raw_html:
-        return out
-
-    class _DateParser(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__(convert_charrefs=True)
-            self._in_json_ld = False
-            self._json_buf: list[str] = []
-            self.jsonld_pub: str = ""
-            self.jsonld_mod: str = ""
-            self.jsonld_author: str = ""
-            self.meta_pub: str = ""
-            self.meta_mod: str = ""
-            self.meta_author: str = ""
-            self.time_pub: str = ""
-
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
-            t = tag.lower()
-            amap = {k.lower(): (v or "").strip() for k, v in attrs}
-            if t == "meta":
-                key = (amap.get("property") or amap.get("name") or amap.get("itemprop") or "").lower()
-                val = amap.get("content", "")
-                if not val:
-                    return
-                if key in ("article:published_time", "og:published_time", "datepublished", "pubdate", "publishdate", "dc.date.issued", "date", "parsely-pub-date"):
-                    if not self.meta_pub:
-                        self.meta_pub = val[:40]
-                elif key in ("article:modified_time", "og:updated_time", "datemodified", "last-modified"):
-                    if not self.meta_mod:
-                        self.meta_mod = val[:40]
-                elif key in ("author", "article:author", "dc.creator"):
-                    if not self.meta_author and not val.startswith("http"):
-                        self.meta_author = val[:100]
-            elif t == "time":
-                dt = amap.get("datetime", "")
-                if dt and not self.time_pub and re.search(r"\d{4}-\d{2}-\d{2}", dt):
-                    self.time_pub = dt[:40]
-            elif t == "script":
-                if "ld+json" in (amap.get("type") or "").lower():
-                    self._in_json_ld = True
-                    self._json_buf = []
-
-        def handle_data(self, data: str) -> None:
-            if self._in_json_ld and len(self._json_buf) < 64:
-                self._json_buf.append(data)
-
-        def handle_endtag(self, tag: str) -> None:
-            if tag.lower() == "script" and self._in_json_ld:
-                self._in_json_ld = False
-                blob = "".join(self._json_buf).strip()
-                self._json_buf = []
-                if not blob:
-                    return
-                try:
-                    parsed = json.loads(blob)
-                except Exception:
-                    return
-                stack = [parsed]
-                while stack:
-                    cur = stack.pop()
-                    if isinstance(cur, dict):
-                        for k_pub in ("datePublished", "uploadDate", "dateCreated"):
-                            v = cur.get(k_pub)
-                            if isinstance(v, str) and v.strip() and not self.jsonld_pub:
-                                self.jsonld_pub = v.strip()[:40]
-                        v_mod = cur.get("dateModified")
-                        if isinstance(v_mod, str) and v_mod.strip() and not self.jsonld_mod:
-                            self.jsonld_mod = v_mod.strip()[:40]
-                        if not self.jsonld_author and "author" in cur:
-                            au = cur["author"]
-                            if isinstance(au, str) and au.strip():
-                                self.jsonld_author = au.strip()[:100]
-                            elif isinstance(au, dict) and isinstance(au.get("name"), str) and au["name"].strip():
-                                self.jsonld_author = au["name"].strip()[:100]
-                            elif isinstance(au, list) and au:
-                                first_a = au[0]
-                                if isinstance(first_a, dict) and isinstance(first_a.get("name"), str):
-                                    self.jsonld_author = first_a["name"].strip()[:100]
-                                elif isinstance(first_a, str):
-                                    self.jsonld_author = first_a.strip()[:100]
-                        for v_sub in cur.values():
-                            if isinstance(v_sub, (dict, list)):
-                                stack.append(v_sub)
-                    elif isinstance(cur, list):
-                        stack.extend(cur[:20])
-
-    parser = _DateParser()
-    try:
-        parser.feed(raw_html[:220_000])
-        parser.close()
-    except Exception:
-        pass
-
-    if parser.jsonld_pub:
-        out["published_at"] = parser.jsonld_pub
-        out["date_source"] = "json_ld"
-    elif parser.meta_pub:
-        out["published_at"] = parser.meta_pub
-        out["date_source"] = "meta"
-    elif parser.time_pub:
-        out["published_at"] = parser.time_pub
-        out["date_source"] = "time_tag"
-
-    if parser.jsonld_mod:
-        out["modified_at"] = parser.jsonld_mod
-        if not out["date_source"]:
-            out["date_source"] = "json_ld_modified"
-    elif parser.meta_mod:
-        out["modified_at"] = parser.meta_mod
-        if not out["date_source"]:
-            out["date_source"] = "meta_modified"
-
-    out["author"] = parser.jsonld_author or parser.meta_author or None
-    return out
-
-
-def extract_html_page_images(
-    raw_html: str,
-    base_url: str,
-    *,
-    allow_nsfw: bool = False,
-    limit: int = 12,
-) -> list[dict[str, Any]]:
-    """Extract ordered candidate image URLs (og:image, picture/srcset, img/data-src, linked originals) from HTML."""
-    if not raw_html or "<" not in raw_html:
-        return []
-
-    class _ImgParser(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__(convert_charrefs=True)
-            self.items: list[dict[str, Any]] = []
-            self._a_href_stack: list[str] = []
-            self._in_picture = False
-            self._pic_sources: list[str] = []
-
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
-            t = tag.lower()
-            amap = {k.lower(): (v or "").strip() for k, v in attrs}
-            if t == "a":
-                href = amap.get("href", "")
-                self._a_href_stack.append(href)
-                if _DIRECT_IMG_EXT_RE.search(href):
-                    self.items.append(dict(raw_url=href, detected_via="a", alt="", title=amap.get("title", ""), w=0, h=0))
-            elif t == "picture":
-                self._in_picture = True
-                self._pic_sources = []
-            elif t == "source" and self._in_picture:
-                ss = _best_srcset_url(amap.get("srcset") or amap.get("data-srcset") or "")
-                if ss:
-                    self._pic_sources.append(ss)
-            elif t == "meta":
-                prop = (amap.get("property") or amap.get("name") or "").lower()
-                if prop in ("og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"):
-                    u = amap.get("content", "")
-                    if u:
-                        self.items.append({"raw_url": u, "alt": "", "title": prop, "detected_via": prop, "w": 0, "h": 0, "parent_href": ""})
-            elif t == "img":
-                raw_u = (
-                    _best_srcset_url(amap.get("srcset") or amap.get("data-srcset") or "")
-                    or amap.get("data-original")
-                    or amap.get("data-lazy-src")
-                    or amap.get("data-src")
-                    or (self._pic_sources[-1] if self._pic_sources else "")
-                    or amap.get("src")
-                )
-                if not raw_u:
-                    return
-                w = int(m.group(1)) if (m := re.match(r"^(\d+)", amap.get("width", ""))) else 0
-                h = int(m.group(1)) if (m := re.match(r"^(\d+)", amap.get("height", ""))) else 0
-                phref = self._a_href_stack[-1] if self._a_href_stack else ""
-                if phref and self.items and self.items[-1].get("detected_via") == "a" and self.items[-1]["raw_url"] == phref:
-                    self.items.pop()
-                self.items.append({
-                    "raw_url": raw_u,
-                    "alt": amap.get("alt", "")[:220],
-                    "title": amap.get("title", "")[:220],
-                    "detected_via": "picture" if self._in_picture else "img",
-                    "w": w,
-                    "h": h,
-                    "parent_href": phref,
-                })
-
-        def handle_endtag(self, tag: str) -> None:
-            t = tag.lower()
-            if t == "a" and self._a_href_stack:
-                self._a_href_stack.pop()
-            elif t == "picture":
-                self._in_picture = False
-                self._pic_sources = []
-
-    p = _ImgParser()
-    try:
-        p.feed(raw_html[:350_000])
-    except Exception:
-        pass
-
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for it in p.items:
-        # Prefer direct full-size image link if <img> is wrapped in <a href="...png/jpg">
-        cand_raw = it["raw_url"]
-        ph = it.get("parent_href") or ""
-        if ph and _DIRECT_IMG_EXT_RE.search(ph):
-            cand_raw = ph
-        if not cand_raw or cand_raw.startswith(("data:", "javascript:", "mailto:")):
-            continue
-        abs_u = urljoin(base_url, cand_raw)
-        if not abs_u.startswith(("http://", "https://")) or abs_u in seen:
-            continue
-        if _NOISY_HTML_IMG_RE.search(abs_u):
-            continue
-        # Skip tiny icons when explicit dimensions are tiny
-        if cand_raw == it["raw_url"] and ((it["w"] and it["w"] < 48) or (it["h"] and it["h"] < 48)):
-            continue
-        alt_t = " | ".join(x for x in (it["alt"], it["title"]) if x and x != it["detected_via"])[:260]
-        bad_i, _ = (
-            is_hard_banned_web_query_or_url(f"{abs_u} {alt_t}")
-            if allow_nsfw
-            else is_unsafe_web_query_or_url(f"{abs_u} {alt_t}")
-        )
-        if bad_i:
-            continue
-        seen.add(abs_u)
-        row: dict[str, Any] = {
-            "url": abs_u,
-            "alt": alt_t,
-            "detected_via": it["detected_via"],
-            "index": len(out) + 1,
-        }
-        if cand_raw == it["raw_url"] and it["w"] and it["h"]:
-            row["width"] = it["w"]
-            row["height"] = it["h"]
-        out.append(row)
-        if len(out) >= limit:
-            break
-    return out
 from ..social_media import (
     detect_social_platform,
     enrich_social_urls,
@@ -291,11 +21,31 @@ from ..social_media import (
     social_download_headers,
 )
 
+_ORIG_FREE_WEB_SEARCH = free_web_search
+_ORIG_BING_IMAGE_SEARCH = bing_image_search
+_ORIG_FREE_IMAGE_SEARCH_EX = free_image_search_ex
+_DIRECT_IMG_EXT_RE = web_documents.DIRECT_IMAGE
+_FREE_NAMES = ("parallel", "keenable", "exa", "ddgs")
+
+
+def _platform_domains(platform):
+    return ["t.me", "telegram.me"] if platform == "telegram" else resolve_platform_domains(platform)
+
+
+def extract_html_dates(raw_html: str) -> dict[str, Optional[str]]:
+    doc = web_documents.parse_html_document(raw_html)
+    return {name: doc[name] for name in ("published_at", "modified_at", "author", "date_source")}
+
+
+def extract_html_page_images(raw_html: str, base_url: str, *, allow_nsfw=False, limit=12):
+    doc = web_documents.parse_html_document(raw_html, base_url)
+    return web_documents.extract_media_candidates(doc, allow_nsfw=allow_nsfw, limit=limit)
 
 
 async def _call_safe_get(*a, **kw):
     import slavik_bot.tools as _tmod
     return await _tmod.safe_get(*a, **kw)
+
 
 class WebSuiteMixin:
     _recent_searches = {}
@@ -353,51 +103,150 @@ class WebSuiteMixin:
 
     @staticmethod
     def _clean_domains(domains: Any, *, limit: int = 12) -> list[str]:
-        if isinstance(domains, str):
-            domains = [x.strip() for x in domains.split(",")]
-        if not isinstance(domains, (list, tuple)):
-            return []
-        out: list[str] = []
-        for d in domains:
-            s = str(d or "").strip().lower()
-            s = re.sub(r"^https?://", "", s).split("/")[0].strip()
-            if s and "." in s and len(s) <= 120 and s not in out:
-                out.append(s)
-            if len(out) >= limit:
-                break
-        return out
+        return clean_domains(domains)[:limit]
 
-    async def _do_web_search(
-        self,
-        query: str,
-        topic: str = "general",
-        time_range: str = "",
-        max_results: int = 5,
-        search_depth: str = "basic",
-        include_images: bool = False,
-        include_domains: Optional[list[str]] = None,
-        exclude_domains: Optional[list[str]] = None,
-        include_raw_content: bool = False,
-        platform: str = "",
-    ) -> dict[str, Any]:
-        q = (query or "").strip()
-        if not q:
-            return {"error": "Пустой поисковый запрос"}
-        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-        if include_images:
-            bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
-            if bad:
-                return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
-        n_res = max(1, min(WEB_SEARCH_MAX_RESULTS, int(max_results or 5)))
-        plat_norm = str(platform or "").strip().lower()
-        plat_domains = resolve_platform_domains(plat_norm)
-        payload: dict[str, Any] = {
-            "query": q,
-            "topic": topic if topic in ("general", "news", "finance") else "general",
-            "search_depth": search_depth if search_depth in ("basic", "advanced") else "basic",
-            "max_results": n_res,
-            "include_answer": True,
-        }
+    async def _search_sources(self, payload, mode, providers, allow_nsfw, scope):
+        """Schedule allowed indexes once. Only the multi route consumes unfused batches."""
+        query = payload["query"]
+        n = payload["max_results"]
+        tr = payload.get("time_range", "")
+        fresh = payload["topic"] == "news" or tr in ("day", "week")
+        multi = mode == "multi"
+        explicit = providers is not None
+        names = providers or []
+        settings = getattr(self.ctx, "settings", None)
+        env = os.getenv("SLAVIK_WEB_BACKEND", "").strip().lower()
+        # A supplied transport or configured legacy backend remains usable for unscoped searches.
+        legacy = not explicit and (env == "tavily" or "_tavily_post" in vars(self))
+        cache_key = (getattr(self.ctx, "chat_id", 0), json.dumps([payload, mode, names, env, explicit, scope.platform, allow_nsfw], sort_keys=True))
+        statuses = {}
+        errors = []
+        if legacy:
+            try:
+                result = await self._tavily_post("search", payload, timeout=40.0)
+                return dict(result, backend="tavily", time_filter="native" if tr else "none")
+            except Exception as exc:
+                errors.append(f"tavily: {exc}")
+        wants_gemini = any(p in ("google", "gemini") for p in names) if explicit else env not in ("free", "tavily")
+        gemini = wants_gemini and gemini_web_available(settings)
+        if wants_gemini and explicit and not gemini:
+            statuses["gemini"] = "unavailable"
+            errors.append("gemini: unavailable")
+        free = [p for p in names if p in _FREE_NAMES] if explicit else list(_FREE_NAMES)
+        common = dict(topic=payload["topic"], time_range=tr, max_results=n, include_images=False,
+                      include_domains=payload.get("include_domains"), exclude_domains=payload.get("exclude_domains"),
+                      allow_nsfw=allow_nsfw, timeout=22.0)
+
+        async def google_search():
+            if not gemini:
+                return {}
+            try:
+                data = await gemini_web_search(query, settings=settings, **common)
+                rows = [r for r in data.get("results", []) if scope.allows(r.get("url"))]
+                if data.get("grounding_count") == 0:
+                    rows = [dict(r, discovery="generated_text", score=0, providers=[], provider_ranks={}) for r in rows]
+                grounded = [r for r in rows if r.get("discovery") == "grounding_chunk"]
+                statuses["gemini"] = "ok" if grounded else ("filtered" if data.get("results") and not rows else "empty")
+                return dict(data, results=rows, grounding_count=len(grounded))
+            except Exception as exc:
+                statuses["gemini"] = error_status(exc)
+                errors.append(f"gemini: {exc}")
+                return {}
+
+        async def indexes():
+            if not free:
+                return {}
+            try:
+                if multi:
+                    return await fetch_free_search_batches(query, mode=mode, providers=free, **common)
+                return await free_web_search(query, providers=free if explicit else None, **common)
+            except NoSearchResults as exc:
+                return exc.data
+            except Exception as exc:
+                statuses["free"] = error_status(exc)
+                errors.append(f"free: {exc}")
+                return {}
+
+        if multi or fresh:
+            g, f = await asyncio.gather(google_search(), indexes())
+        else:
+            g = await google_search()
+            f = {} if g.get("grounding_count") else await indexes()
+        statuses.update(f.get("provider_status") or {})
+        errors.extend(f.get("provider_errors") or [])
+        g_rows = g.get("results") or []
+        generated = [r for r in g_rows if r.get("discovery") == "generated_text"]
+        backend = f.get("backend") or "none"
+        tf = f.get("time_filter") or g.get("time_filter") or ("unsupported" if tr else "none")
+        if multi:
+            batches = list(f.get("batches") or [])
+            if g_rows:
+                batches.append((g.get("backend") or "gemini", g_rows))
+            batches = [(p, [r for r in rows if scope.allows(r.get("url"))]) for p, rows in batches]
+            results = web_evidence.rrf_fuse_batches(batches, limit=n)
+            actual = [p for p, rows in batches if any(r.get("discovery") != "generated_text" for r in rows)]
+            backend = "multi:" + "+".join(actual) if actual else g.get("backend", "none")
+        else:
+            # Fresh or fallback index results take precedence over prompt-only observations.
+            results = list(f.get("results") or [])
+            if not results:
+                backend = g.get("backend") or backend
+                tf = g.get("time_filter") or tf
+            seen = {canonicalize_url(r.get("url")) for r in results}
+            results.extend(r for r in g_rows if canonicalize_url(r["url"]) not in seen
+                           and (not f.get("results") or r.get("discovery") != "generated_text"))
+            results = results[:n]
+        if tr and g_rows:
+            if tf == "native" and any(r.get("discovery") == "grounding_chunk" for r in results):
+                tf = "partial_native"
+            elif not f.get("results") and not f.get("batches"):
+                tf = "prompt_only"
+        data = dict(results=results, answer=g.get("answer") or f.get("answer", ""),
+                    backend=backend, time_filter=tf, requested_time_range=tr,
+                    images=f.get("images", []), search_queries=g.get("search_queries") or f.get("search_queries", []),
+                    provider_status=statuses, provider_errors=errors, generated_urls=generated,
+                    provider_details=f.get("provider_details", []),
+                    grounding_count=g.get("grounding_count", 0), generated_url_count=len(generated),
+                    response_time=f.get("response_time") or g.get("response_time"))
+        if not results and errors and not data["answer"]:
+            if not explicit and not legacy and getattr(settings, "tavily_api_key", ""):
+                try:
+                    return dict(await self._tavily_post("search", payload, timeout=30.0), backend="tavily",
+                                time_filter="native" if tr else "none", provider_errors=errors)
+                except Exception as exc:
+                    errors.append(f"tavily: {exc}")
+            cached = self._recent_searches.get(cache_key)
+            if cached and time.time() - cached[0] <= 3600:
+                age = int(time.time() - cached[0])
+                return dict(cached[1], answer=f"Кэш, возраст {age} с. " + cached[1]["answer"], provider_errors=errors)
+            data["error"] = "; ".join(errors)
+        elif results:
+            if len(self._recent_searches) >= 64:
+                self._recent_searches.pop(next(iter(self._recent_searches)))
+            self._recent_searches[cache_key] = (time.time(), data)
+        return data
+
+    async def _read_search_documents(self, datasets, read_top):
+        urls = {}
+        # Consume rank 1 of each query before rank 2, with a single budget for the batch.
+        for group in zip_longest(*(data.get("results") or [] for data in datasets)):
+            for row in group:
+                if not row:
+                    continue
+                key = canonicalize_url(row.get("url"))
+                if key and row.get("discovery") != "generated_text":
+                    urls.setdefault(key, row["url"])
+
+        async def read(url):
+            try:
+                doc = await web_documents.fetch_document(url, ctx=self.ctx, getter=_call_safe_get)
+                return web_documents.evidence(doc, WEB_EXTRACT_MAX_CHARS)
+            except Exception as exc:
+                return {"url": url, "error": str(exc) or type(exc).__name__}
+
+        limit = max(0, min(int(read_top), WEB_EXTRACT_MAX_URLS))
+        return await asyncio.gather(*(read(u) for u in list(urls.values())[:limit]))
+
     async def _do_web_search(
         self,
         query: str,
@@ -412,6 +261,7 @@ class WebSuiteMixin:
         platform: str = "",
         mode: str = "fast",
         providers: Optional[list[str]] = None,
+        read_top: int = 0,
     ) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
@@ -423,14 +273,15 @@ class WebSuiteMixin:
                 return {"error": f"ОТКАЗ_ФИЛЬТРА: поиск картинок по этому запросу заблокирован ({reason})."}
         n_res = max(1, min(WEB_SEARCH_MAX_RESULTS, int(max_results or 5)))
         mode_norm = "multi" if str(mode or "").strip().lower() == "multi" else "fast"
-        explicit_provs: list[str] = []
-        if isinstance(providers, (list, tuple)):
-            for p in providers:
-                ps = str(p or "").strip().lower()
-                if ps and ps not in explicit_provs:
-                    explicit_provs.append(ps)
+        if providers is not None and not isinstance(providers, (list, tuple)):
+            return {"error": "unsupported_provider", "results": []}
+        names = list(dict.fromkeys(str(p).lower().strip() for p in providers or []))
+        unknown = [p for p in names if p not in (*_FREE_NAMES, "gemini", "google")]
+        if unknown or (providers is not None and not names):
+            return {"error": "unsupported_provider: " + ", ".join(unknown or ["[]"]),
+                    "provider_status": {p: "unsupported_provider" for p in unknown}, "results": []}
         plat_norm = str(platform or "").strip().lower()
-        plat_domains = resolve_platform_domains(plat_norm)
+        plat_domains = _platform_domains(plat_norm)
         payload: dict[str, Any] = {
             "query": q,
             "topic": topic if topic in ("general", "news", "finance") else "general",
@@ -438,11 +289,8 @@ class WebSuiteMixin:
             "max_results": n_res,
             "include_answer": True,
         }
-        inc_d = self._clean_domains(include_domains)
-        for pd in plat_domains:
-            if pd not in inc_d:
-                inc_d.append(pd)
-        exc_d = self._clean_domains(exclude_domains)
+        inc_d = clean_domains(include_domains) or plat_domains
+        exc_d = clean_domains(exclude_domains)
         if inc_d:
             payload["include_domains"] = inc_d
         if include_images:
@@ -458,203 +306,19 @@ class WebSuiteMixin:
             payload["include_raw_content"] = "markdown"
         if time_range in ("day", "week", "month", "year"):
             payload["time_range"] = time_range
-        import os
-        import time
-        import json
-        cache_payload = dict(payload, mode=mode_norm, providers=explicit_provs)
-        key = (getattr(self.ctx, "chat_id", 0), json.dumps(cache_payload, sort_keys=True))
-        tavily_mocked = (
-            type(self)._tavily_post is not WebSuiteMixin._tavily_post
-            or "_tavily_post" in getattr(self, "__dict__", {})
-        )
-        free_mocked = free_web_search is not _ORIG_FREE_WEB_SEARCH
-        env_backend = os.getenv("SLAVIK_WEB_BACKEND", "").strip().lower()
-        prefer_tavily = tavily_mocked or env_backend == "tavily"
-        want_gemini_explicit = (not explicit_provs) or ("gemini" in explicit_provs) or ("google" in explicit_provs)
-        free_prov_filter = [p for p in explicit_provs if p in ("parallel", "keenable", "exa", "ddgs")] or None
-        use_gemini_first = (
-            (not prefer_tavily)
-            and (not free_mocked)
-            and env_backend not in ("free", "tavily")
-            and want_gemini_explicit
-            and gemini_web_available(getattr(self.ctx, "settings", None))
-        )
-        data: Optional[dict[str, Any]] = None
-        gemini_answer_hint = ""
-        gemini_queries_hint: list[str] = []
-        last_err: Optional[Exception] = None
-        if prefer_tavily:
-            try:
-                data = await self._tavily_post("search", payload, timeout=40.0)
-            except Exception as exc:
-                last_err = exc
-                if tavily_mocked:
-                    cached = self._recent_searches.get(key)
-                    if not cached or time.time() - cached[0] > 3600:
-                        raise RuntimeError(
-                            f"{exc}. Независимые источники: web_extract и fetch_url по известному URL, live_quote для котировок."
-                        ) from exc
-                    data = dict(
-                        cached[1],
-                        answer=f"Кэш по этому запросу, возраст {int(time.time() - cached[0])} с. " + (cached[1].get("answer") or ""),
-                    )
-
-        # In `mode="multi"`, query Gemini grounding AND free multi-provider ring concurrently and fuse via RRF!
-        if data is None and mode_norm == "multi" and use_gemini_first and (not explicit_provs or free_prov_filter):
-            g_coro = gemini_web_search(
-                q,
-                settings=self.ctx.settings,
-                topic=payload["topic"],
-                time_range=str(payload.get("time_range") or ""),
-                max_results=n_res,
-                include_images=False,
-                include_domains=inc_d or None,
-                exclude_domains=exc_d or None,
-                allow_nsfw=allow_nsfw,
-                timeout=22.0,
-            )
-            f_coro = free_web_search(
-                q,
-                topic=payload["topic"],
-                time_range=str(payload.get("time_range") or ""),
-                max_results=n_res,
-                include_images=include_images,
-                include_domains=inc_d or None,
-                exclude_domains=exc_d or None,
-                allow_nsfw=allow_nsfw,
-                mode="multi",
-                providers=free_prov_filter,
-                timeout=22.0,
-            )
-            g_res, f_res = await asyncio.gather(g_coro, f_coro, return_exceptions=True)
-            batches: list[tuple[str, list[dict[str, Any]]]] = []
-            backends_ok: list[str] = []
-            prov_errs: list[str] = []
-            ans_m = ""
-            sq_m: list[str] = []
-            imgs_m: list[dict[str, Any]] = []
-            tf_parts: list[str] = []
-            if isinstance(g_res, dict):
-                ans_m = str(g_res.get("answer") or "").strip()
-                sq_m = list(g_res.get("search_queries") or [])
-                if g_res.get("results"):
-                    g_be = str(g_res.get("backend") or "gemini_google_search")
-                    batches.append((g_be, list(g_res["results"])))
-                    backends_ok.append(g_be)
-                if g_res.get("time_filter"):
-                    tf_parts.append(str(g_res["time_filter"]))
-            elif isinstance(g_res, BaseException):
-                prov_errs.append(f"gemini: {str(g_res)[:160]}")
-                last_err = g_res if isinstance(g_res, Exception) else None
-            if isinstance(f_res, dict):
-                imgs_m = list(f_res.get("images") or [])
-                prov_errs.extend(list(f_res.get("provider_errors") or []))
-                if f_res.get("results"):
-                    f_be = str(f_res.get("backend") or "free_multi")
-                    batches.append((f_be, list(f_res["results"])))
-                    backends_ok.append(f_be)
-                if f_res.get("time_filter"):
-                    tf_parts.append(str(f_res["time_filter"]))
-            elif isinstance(f_res, BaseException):
-                prov_errs.append(f"free_multi: {str(f_res)[:160]}")
-                last_err = f_res if isinstance(f_res, Exception) else None
-            if batches or ans_m or imgs_m:
-                fused = _rrf_fuse_results(batches, limit=n_res) if batches else []
-                req_tr_m = str(payload.get("time_range") or "")
-                tf_m = "none" if not req_tr_m else (
-                    "partial_native" if any("native" in x for x in tf_parts) else ("prompt_only" if "prompt_only" in tf_parts else "unsupported")
-                )
-                data = {
-                    "query": q,
-                    "answer": ans_m,
-                    "results": fused,
-                    "images": imgs_m,
-                    "backend": "multi:" + "+".join(backends_ok) if backends_ok else "none",
-                    "search_queries": sq_m,
-                    "requested_time_range": req_tr_m,
-                    "time_filter": tf_m,
-                    "mode": "multi",
-                    "provider_errors": prov_errs,
-                }
-
-        if data is None and use_gemini_first:
-            try:
-                g_data = await gemini_web_search(
-                    q,
-                    settings=self.ctx.settings,
-                    topic=payload["topic"],
-                    time_range=str(payload.get("time_range") or ""),
-                    max_results=n_res,
-                    include_images=include_images,
-                    include_domains=inc_d or None,
-                    exclude_domains=exc_d or None,
-                    allow_nsfw=allow_nsfw,
-                    timeout=24.0,
-                )
-                # Never stop on a text-only Gemini summary with 0 source URLs: keep answer as hint and fetch real URLs below!
-                if g_data.get("results"):
-                    data = g_data
-                else:
-                    gemini_answer_hint = str(g_data.get("answer") or "").strip()
-                    gemini_queries_hint = list(g_data.get("search_queries") or [])
-            except Exception as g_exc:
-                last_err = g_exc
-                log.debug("gemini_web_search fallback to free_web_search q=%r: %s", q[:80], g_exc)
-        if data is None:
-            try:
-                f_kwargs: dict[str, Any] = {
-                    "topic": payload["topic"],
-                    "time_range": str(payload.get("time_range") or ""),
-                    "max_results": n_res,
-                    "include_images": include_images,
-                    "include_domains": inc_d or None,
-                    "exclude_domains": exc_d or None,
-                    "allow_nsfw": allow_nsfw,
-                    "timeout": 22.0,
-                }
-                if mode_norm != "fast":
-                    f_kwargs["mode"] = mode_norm
-                if free_prov_filter:
-                    f_kwargs["providers"] = free_prov_filter
-                data = await free_web_search(q, **f_kwargs)
-                if gemini_answer_hint and not data.get("answer"):
-                    data = dict(data, answer=gemini_answer_hint)
-                if gemini_queries_hint and not data.get("search_queries"):
-                    data = dict(data, search_queries=gemini_queries_hint)
-            except Exception as exc:
-                last_err = exc
-                # Optional fallback to Tavily if key is configured and not in cooldown
-                if (not prefer_tavily) and (self.ctx.settings.tavily_api_key or "").strip():
-                    try:
-                        data = await self._tavily_post("search", payload, timeout=30.0)
-                    except Exception as t_exc:
-                        last_err = t_exc
-                if data is None and gemini_answer_hint:
-                    req_tr_fb = str(payload.get("time_range") or "")
-                    data = {
-                        "query": q,
-                        "answer": gemini_answer_hint,
-                        "results": [],
-                        "images": [],
-                        "backend": "gemini_google_search",
-                        "search_queries": gemini_queries_hint,
-                        "requested_time_range": req_tr_fb,
-                        "time_filter": ("prompt_only" if req_tr_fb else "none"),
-                    }
-        if data is None:
-            cached = self._recent_searches.get(key)
-            if not cached or time.time() - cached[0] > 3600:
-                raise RuntimeError(
-                    f"{last_err}. Независимые источники: web_extract, fetch_url и browser по известному URL, live_quote для котировок."
-                ) from last_err
-            data = dict(
-                cached[1],
-                answer=f"Кэш по этому запросу, возраст {int(time.time() - cached[0])} с. " + (cached[1].get("answer") or ""),
-            )
+        scope = DomainScope.build(q, include_domains, exc_d, plat_domains)
+        search = self._search_sources(payload, mode_norm, names if providers is not None else None, allow_nsfw, scope)
+        if include_images and (providers is None or "ddgs" in names):
+            data, media = await asyncio.gather(search, free_image_search_ex(
+                q, max_results=max(8, n_res), allow_nsfw=allow_nsfw,
+                include_domains=inc_d, exclude_domains=exc_d, time_range=time_range,
+            ))
+            data = dict(data, images=list(data.get("images") or []) + media["images"],
+                        provider_status={**data.get("provider_status", {}), "ddgs_images": media["status"]})
         else:
-            if len(self._recent_searches) >= 64:
-                self._recent_searches.pop(next(iter(self._recent_searches)))
-            self._recent_searches[key] = (time.time(), data)
+            data = await search
+        if data.get("error") and not data.get("images"):
+            return data
         images_clean: list[dict[str, Any]] = []
         if include_images:
             for item in (data.get("images") or []):
@@ -675,7 +339,7 @@ class WebSuiteMixin:
                         w_im, h_im = 0, 0
                 else:
                     continue
-                if not u.startswith(("http://", "https://")):
+                if not scope.allows(u, src_u):
                     continue
                 u_low = u.lower()
                 if any(bad_part in u_low for bad_part in _NON_IMAGE_PROXY_URL_PARTS):
@@ -695,14 +359,17 @@ class WebSuiteMixin:
                     im_row["height"] = h_im
                 images_clean.append(im_row)
 
-        backend_top = str(data.get("backend") or ("tavily" if prefer_tavily else "unknown"))
+        backend_top = str(data.get("backend") or "unknown")
         results_clean: list[dict[str, Any]] = []
         social_cand_urls: list[str] = []
         for idx_r, item in enumerate((data.get("results") or [])[:WEB_SEARCH_MAX_RESULTS], 1):
             u_item = str(item.get("url") or "")
+            if not scope.allows(u_item):
+                continue
             snip = (item.get("content") or item.get("snippet") or "")[:WEB_SEARCH_SNIPPET_CHARS]
             prov_i = str(item.get("provider") or backend_top)
-            provs_i = list(item.get("providers") or [prov_i])
+            generated = item.get("discovery") == "generated_text"
+            provs_i = [] if generated else list(item.get("providers") or [prov_i])
             snip_kind = str(item.get("snippet_kind") or item.get("content_kind") or ("search_snippet" if snip else "url_only"))
             pub_d = str(item.get("published_date") or "").strip()
             row: dict[str, Any] = {
@@ -710,6 +377,9 @@ class WebSuiteMixin:
                 "url": u_item,
                 "provider": prov_i,
                 "providers": provs_i,
+                "provider_ranks": {} if generated else item.get("provider_ranks", {prov_i: item.get("provider_rank") or idx_r}),
+                "observations": item.get("observations", []),
+                "snippet_provider": item.get("snippet_provider", prov_i),
                 "provider_rank": int(item.get("provider_rank") or idx_r),
                 "discovery": str(item.get("discovery") or "search_index"),
                 "snippet_kind": snip_kind,
@@ -717,19 +387,21 @@ class WebSuiteMixin:
                 "published_date": pub_d,
                 "published_at": item.get("published_at") or (pub_d or None),
                 "date_source": item.get("date_source") or ("provider_metadata" if pub_d else None),
-                "score": round(float(item.get("score") or 0.0), 4),
+                "score": 0.0 if generated else float(item.get("score") or 0.0),
                 "snippet": snip,
             }
+            if "chunk_index" in item:
+                row["chunk_index"] = item["chunk_index"]
             if include_raw_content and item.get("raw_content"):
                 row["raw_content"] = str(item.get("raw_content") or "")[:5000]
             results_clean.append(row)
-            if u_item and detect_social_platform(u_item) is not None:
+            if row["discovery"] != "generated_text" and detect_social_platform(u_item) is not None:
                 social_cand_urls.append(u_item)
 
-        # Auto-enrich discovered Instagram / X / TikTok post URLs via Raxel-ported extractors
+        # Auto-enrich discovered Instagram / X / TikTok / Telegram public URLs
         social_posts_out: list[dict[str, Any]] = []
         if social_cand_urls:
-            max_enr = 3 if plat_norm in ("x", "twitter", "instagram", "ig", "tiktok") else 2
+            max_enr = 3 if plat_norm in ("x", "twitter", "instagram", "ig", "tiktok", "telegram", "tg") else 2
             try:
                 enriched = await enrich_social_urls(social_cand_urls, max_urls=max_enr)
             except Exception:
@@ -743,7 +415,7 @@ class WebSuiteMixin:
                         if allow_nsfw
                         else is_unsafe_web_query_or_url(f"{iu} {sp.text[:160]}")
                     )
-                    if bad_si:
+                    if bad_si or not scope.allows(iu, sp.canonical_url):
                         continue
                     safe_sp_imgs.append(iu)
                     if include_images and iu not in seen_img_u:
@@ -767,8 +439,8 @@ class WebSuiteMixin:
                 })
 
         req_tr_out = str(data.get("requested_time_range") or payload.get("time_range") or "")
-        tf_out = str(data.get("time_filter") or ("native" if (req_tr_out and prefer_tavily) else ("none" if not req_tr_out else "unknown")))
-        return {
+        tf_out = str(data.get("time_filter") or ("none" if not req_tr_out else "unknown"))
+        output = {
             "query": q,
             "platform": plat_norm or "web",
             "mode": mode_norm,
@@ -776,13 +448,171 @@ class WebSuiteMixin:
             "search_queries": list(data.get("search_queries") or [])[:5],
             "requested_time_range": req_tr_out,
             "time_filter": tf_out,
-            "provider_errors": list(data.get("provider_errors") or [])[:4],
+            "provider_errors": list(data.get("provider_errors") or []),
+            "provider_status": data.get("provider_status", {}),
+            "provider_details": data.get("provider_details", []),
+            "grounding_count": data.get("grounding_count", 0),
+            "generated_url_count": data.get("generated_url_count", 0),
+            "generated_urls": data.get("generated_urls", []),
             "answer": data.get("answer") or "",
             "results": results_clean,
             "social_posts": social_posts_out,
             "images": images_clean[:12],
             "response_time": data.get("response_time"),
         }
+
+        if read_top:
+            output["documents"] = await self._read_search_documents([output], read_top)
+        return output
+
+    async def _page_media(self, page, allow_nsfw, prefer_canon):
+        url = page["url"]
+        media, errors = [], []
+        wiki = {}
+        known_wiki = self._parse_mediawiki_url(url)
+
+        async def read_wiki():
+            try:
+                result = await self._fetch_mediawiki_canon_images(
+                    url, max_images=8 if prefer_canon else 6, include_extract=True,
+                )
+                if result:
+                    wiki.update(result)
+            except Exception as exc:
+                errors.append(error_status(exc))
+
+        async def read_doc():
+            try:
+                doc = await web_documents.fetch_document(url, ctx=self.ctx, timeout=5.0, getter=_call_safe_get)
+                media.extend(web_documents.extract_media_candidates(doc, allow_nsfw=allow_nsfw))
+                if not known_wiki and doc.get("wiki_api"):
+                    await read_wiki()
+            except Exception as exc:
+                errors.append(error_status(exc))
+
+        # Keep whichever branch completed before the deadline, in document order.
+        try:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                tasks.create_task(read_doc())
+                if known_wiki:
+                    tasks.create_task(read_wiki())
+        except TimeoutError:
+            errors.append("timeout")
+        for image in [wiki.get("main_image"), *wiki.get("gallery_images", [])]:
+            if image and image.get("url"):
+                media.append(dict(image, source_url=url, detected_via="mediawiki", provider="pages"))
+        return media, wiki, errors
+
+    async def _image_pages(self, query, source, prefer_canon, scope, allow_nsfw, time_range):
+        options = dict(max_results=WEB_SEARCH_MAX_RESULTS, include_images=False, platform=source,
+                       time_range=time_range, include_domains=list(scope.include), exclude_domains=list(scope.exclude))
+        data = await self._do_web_search(query, **options)
+        rows = list(data.get("results") or [])
+        errors = list(data.get("provider_errors") or [])
+        if data.get("error"):
+            errors.append(data["error"])
+        # Explicit legacy Wiki mode can request an additional Wiki lookup on an empty search.
+        queries = [query]
+        if prefer_canon and not rows and not (scope.sites or scope.platform or scope.include or data.get("error")):
+            queries.append(f"{query} fandom wiki")
+            extra = await self._do_web_search(queries[-1], **options)
+            rows.extend(extra.get("results") or [])
+            errors.extend(extra.get("provider_errors") or [])
+        pages, images, wiki_pages = [], list(data.get("images") or []), []
+        seen = set()
+        for row in rows:
+            url = row.get("url", "")
+            key = canonicalize_url(url)
+            if key in seen or row.get("discovery") == "generated_text" or not scope.allows(url):
+                continue
+            seen.add(key)
+            if _DIRECT_IMG_EXT_RE.search(urlsplit(url).path):
+                images.append(dict(row, source_url=url, detected_via="direct_search_result",
+                                   description=row.get("snippet", "")))
+            else:
+                pages.append(row)
+        for post in data.get("social_posts") or []:
+            for url in post.get("image_urls", []):
+                images.append(dict(url=url, source_url=post["url"], post_url=post["url"],
+                                   author=post.get("author_handle") or post.get("author"),
+                                   description=post.get("text", "")[:200], detected_via="social_post"))
+        page_data = await asyncio.gather(*(self._page_media(page, allow_nsfw, prefer_canon) for page in pages[:3]))
+        for page, (media, wiki, failures) in zip(pages, page_data):
+            images.extend(media)
+            errors.extend(f"{page['url']}: {reason}" for reason in failures)
+            if wiki:
+                wiki_pages.append(wiki)
+        if images:
+            status = "ok"
+        elif errors:
+            status = "timeout" if all(e.endswith("timeout") for e in errors) else "provider_error"
+        else:
+            status = "filtered" if rows and not pages else "empty"
+        return dict(images=images, pages=pages, canon_wiki_pages=wiki_pages, status=status, errors=errors, queries=queries)
+
+    async def _image_snapshot(self, query, names, scope, source, prefer_canon, allow_nsfw, filters):
+        kwargs = dict(max_results=20, include_domains=list(scope.include or scope.platform),
+                      exclude_domains=list(scope.exclude))
+        branches = {
+            "pages": lambda: self._image_pages(query, source, prefer_canon, scope, allow_nsfw, filters["time_range"]),
+            "bing_images": lambda: bing_image_search(query, allow_nsfw=allow_nsfw, **kwargs),
+            "ddgs_images": lambda: free_image_search_ex(query, allow_nsfw=allow_nsfw, **kwargs, **filters),
+            "commons": lambda: commons_image_search(query, **kwargs),
+        }
+        batches = await asyncio.gather(*(branches[name]() for name in names), return_exceptions=True)
+        statuses, errors, groups = {}, [], []
+        pages, wiki_pages, queries = [], [], []
+        blocked = is_hard_banned_web_query_or_url if allow_nsfw else is_unsafe_web_query_or_url
+        for name, batch in zip(names, batches):
+            if isinstance(batch, asyncio.CancelledError):
+                raise batch
+            if isinstance(batch, BaseException):
+                statuses[name] = error_status(batch)
+                errors.append(f"{name}: {statuses[name]}")
+                continue
+            queries.extend(batch.get("queries") or [])
+            pages.extend(batch.get("pages") or [])
+            wiki_pages.extend(batch.get("canon_wiki_pages") or [])
+            errors.extend(f"{name}: {err}" for err in batch.get("errors") or [])
+            if batch.get("error"):
+                errors.append(f"{name}: {batch['error']}")
+            group = []
+            for item in batch.get("images") or []:
+                url, src = item.get("url", ""), item.get("source_url", "")
+                if not scope.allows(url, src) or any(p in url.lower() for p in _NON_IMAGE_PROXY_URL_PARTS):
+                    continue
+                title = item.get("title") or item.get("name") or ""
+                desc = item.get("description") or item.get("alt") or ""
+                if blocked(f"{url} {src} {title} {desc}")[0]:
+                    continue
+                candidate = dict(item, title=title, description=desc, provider=name)
+                if candidate.get("variants"):
+                    candidate["variants"] = [v for v in candidate["variants"] if scope.allows(v["url"], src)]
+                if candidate.get("thumbnail_url") and not scope.allows(candidate["thumbnail_url"], src):
+                    candidate.pop("thumbnail_url")
+                group.append(candidate)
+            groups.append(group)
+            statuses[name] = ("ok" if group else "filtered" if batch.get("images") else batch.get("status", "empty"))
+
+        # Round-robin between indexes, preserving each provider's order and duplicate observations.
+        unique = {}
+        for chunk in zip_longest(*groups):
+            for item in chunk:
+                if not item:
+                    continue
+                key = canonicalize_url(item["url"])
+                stored = unique.setdefault(key, dict(item, providers=[], observations=[]))
+                if item["provider"] not in stored["providers"]:
+                    stored["providers"].append(item["provider"])
+                stored["observations"].append({k: item[k] for k in ("provider", "source_url", "detected_via") if k in item})
+        images = list(unique.values())
+        status = "ok" if images else next((s for s in statuses.values() if s != "empty"), "empty")
+        return dict(query=query, source=source, pages=pages, images=images, canon_wiki_pages=wiki_pages,
+                    page_queries=queries,
+                    applied_filters={name: batch.get("applied_filters", {}) for name, batch in zip(names, batches)
+                                     if isinstance(batch, dict)},
+                    provider_status=status, provider_statuses=statuses, provider_errors=errors,
+                    provider_error="; ".join(errors), total_candidates=len(images))
 
     async def _do_web_image_search(
         self,
@@ -798,13 +628,14 @@ class WebSuiteMixin:
         include_domains: Optional[list[str]] = None,
         exclude_domains: Optional[list[str]] = None,
         cursor: int = 0,
+        image_providers: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
             return {"error": "Пустой запрос для поиска картинок."}
-        _q_no_ops = re.sub(r"(?:^|\s)site:\S+", " ", q, flags=re.IGNORECASE).strip()
+        _q_no_ops = web_evidence.without_sites(q)
         if not _q_no_ops:
-            return {"error": "В запросе указан только оператор site: без ключевых слов. Добавь имя персонажа/объекта."}
+            return {"error": "В запросе указан только оператор site: без ключевых слов."}
         allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         bad, reason = is_hard_banned_web_query_or_url(q) if allow_nsfw else is_unsafe_web_query_or_url(q)
         if bad:
@@ -816,351 +647,52 @@ class WebSuiteMixin:
                 )
             except Exception:
                 pass
-            return {"error": f"ОТКАЗ_ФИЛЬТРА: запрос заблокирован фильтром безопасности ({reason}). Откажи коротко в своём стиле."}
+            return {"error": f"ОТКАЗ_ФИЛЬТРА: запрос заблокирован фильтром безопасности ({reason})."}
         lim = max(1, min(12, int(max_results or 6)))
-        offset = max(0, min(20, int(cursor or 0)))
-        fetch_lim = min(20, max(lim + offset, lim))
-        q_low = q.lower()
-        src_norm = str(source or "all").strip().lower()
-        inc_d = self._clean_domains(include_domains) or None
-        exc_d = self._clean_domains(exclude_domains) or None
-        tr_norm = str(time_range or "").strip().lower()
-        if tr_norm not in ("day", "week", "month", "year"):
-            tr_norm = ""
-        reg_norm = str(region or "").strip()
-        size_norm = str(size or "").strip().lower()
-        itype_norm = str(image_type or "").strip().lower()
-
-        # Detect explicit social source either via `source` param or `site:x.com` / `site:instagram.com`
-        social_src = ""
-        if src_norm in ("x", "twitter", "instagram", "ig", "tiktok"):
-            social_src = "x" if src_norm in ("x", "twitter") else ("instagram" if src_norm in ("instagram", "ig") else "tiktok")
-        elif "site:instagram.com" in q_low:
-            social_src = "instagram"
-        elif "site:x.com" in q_low or "site:twitter.com" in q_low:
-            social_src = "x"
-        elif "site:tiktok.com" in q_low:
-            social_src = "tiktok"
-
-        if social_src:
-            q_clean_soc = re.sub(r"\bsite:\S+", " ", q, flags=re.I).strip() or _q_no_ops
-            soc_data = await self._do_web_search(
-                q_clean_soc,
-                topic="general",
-                time_range=tr_norm,
-                max_results=max(6, lim),
-                search_depth="advanced",
-                include_images=True,
-                include_domains=inc_d,
-                exclude_domains=exc_d,
-                platform=social_src,
-            )
-            if isinstance(soc_data, dict) and soc_data.get("error"):
-                return soc_data
-            post_urls = [
-                str(r.get("url") or "")
-                for r in (soc_data.get("results") or [])
-                if r.get("url") and detect_social_platform(str(r["url"])) is not None
-            ]
-            already_enr = {sp["url"]: sp for sp in (soc_data.get("social_posts") or []) if sp.get("url")}
-            extra_urls = [u for u in post_urls if u not in already_enr][:4]
-            if extra_urls:
-                try:
-                    extra_sp = await enrich_social_urls(extra_urls, max_urls=4)
-                    for sp in extra_sp:
-                        already_enr[sp.canonical_url] = {
-                            "platform": sp.platform,
-                            "url": sp.canonical_url,
-                            "author": sp.author,
-                            "author_handle": sp.author_handle,
-                            "text": (sp.text or "")[:240],
-                            "image_urls": sp.image_urls[:6],
-                        }
-                except Exception:
-                    pass
-            social_imgs: list[dict[str, str]] = []
-            seen_su: set[str] = set()
-            for sp in already_enr.values():
-                who = f"@{sp.get('author_handle') or sp.get('author') or social_src}"
-                cap_s = str(sp.get("text") or "")[:200]
-                for iu in (sp.get("image_urls") or []):
-                    if not iu or iu in seen_su:
-                        continue
-                    bad_si, _ = (
-                        is_hard_banned_web_query_or_url(f"{iu} {cap_s}")
-                        if allow_nsfw
-                        else is_unsafe_web_query_or_url(f"{iu} {cap_s}")
-                    )
-                    if bad_si:
-                        continue
-                    seen_su.add(iu)
-                    social_imgs.append({
-                        "url": iu,
-                        "platform": str(sp.get("platform") or social_src),
-                        "post_url": str(sp.get("url") or ""),
-                        "author": who,
-                        "title": f"[{social_src.upper()}] {who}",
-                        "description": cap_s,
-                    })
-                    if len(social_imgs) >= lim:
-                        break
-                if len(social_imgs) >= lim:
-                    break
-            fallback_imgs = [im for im in (soc_data.get("images") or []) if im.get("url") not in seen_su][:lim]
-            return {
-                "query": q,
-                "source": social_src,
-                "social_images": social_imgs,
-                "images": fallback_imgs,
-                "post_links": post_urls[:6],
-            }
-
-        want_wiki = bool(prefer_canon)
-        ws_mocked = (
-            type(self)._do_web_search is not WebSuiteMixin._do_web_search
-            or "_do_web_search" in getattr(self, "__dict__", {})
-        )
-        ws_extra: dict[str, Any] = {}
-        if tr_norm:
-            ws_extra["time_range"] = tr_norm
-        if inc_d:
-            ws_extra["include_domains"] = inc_d
-        if exc_d:
-            ws_extra["exclude_domains"] = exc_d
-
-        use_direct_img_idx = (not ws_mocked) and bool(reg_norm or size_norm or itype_norm or offset > 0 or inc_d or exc_d)
-        img_idx_coro = (
-            free_image_search_ex(
-                q,
-                max_results=max(12, fetch_lim),
-                allow_nsfw=allow_nsfw,
-                time_range=tr_norm,
-                region=reg_norm,
-                size=size_norm,
-                image_type=itype_norm,
-                include_domains=inc_d,
-                exclude_domains=exc_d,
-                timeout=18.0,
-            )
-            if use_direct_img_idx
-            else None
-        )
-
-        coros_ws: list[Any] = [
-            self._do_web_search(
-                q,
-                topic="general",
-                max_results=lim,
-                search_depth="basic",
-                include_images=(not use_direct_img_idx),
-                **ws_extra,
-            )
-        ]
-        if want_wiki and not any(k in q_low for k in ("fandom", "wiki", "вики")):
-            wiki_kw = {"mode": "multi"} if not ws_mocked else {}
-            coros_ws.append(
-                self._do_web_search(f"{q} fandom wiki", topic="general", max_results=6, search_depth="basic", include_images=False, **wiki_kw)
-            )
-        if img_idx_coro is not None:
-            coros_ws.append(img_idx_coro)
-
-        gathered = list(await asyncio.gather(*coros_ws, return_exceptions=True))
-        data = gathered[0] if not isinstance(gathered[0], BaseException) else {"error": str(gathered[0])}
-        wiki_data: Any = {}
-        img_idx_res: Optional[dict[str, Any]] = None
-        next_i = 1
-        if want_wiki and not any(k in q_low for k in ("fandom", "wiki", "вики")):
-            wiki_data = gathered[next_i] if not isinstance(gathered[next_i], BaseException) else {}
-            next_i += 1
-        if img_idx_coro is not None and next_i < len(gathered):
-            img_idx_res = gathered[next_i] if isinstance(gathered[next_i], dict) else {"images": [], "status": "provider_error", "error": str(gathered[next_i])}
-
-        if (
-            isinstance(data, dict)
-            and data.get("error")
-            and not (isinstance(wiki_data, dict) and wiki_data.get("results"))
-            and not (isinstance(img_idx_res, dict) and img_idx_res.get("images"))
+        offset = max(0, int(cursor or 0))
+        source = str(source or "all").strip().lower()
+        if image_providers is not None:
+            default_img_provs = image_providers
+        elif (
+            "_do_web_search" in vars(self)
+            and bing_image_search is _ORIG_BING_IMAGE_SEARCH
+            and free_image_search_ex is _ORIG_FREE_IMAGE_SEARCH_EX
         ):
-            return data
-
-        wiki_urls: list[tuple[str, str]] = []
-        seen_wu: set[str] = set()
-        wiki_bases_seen: list[str] = []
-        for src_d in (wiki_data, data):
-            if not isinstance(src_d, dict):
-                continue
-            for res_it in (src_d.get("results") or []):
-                ru = str((res_it or {}).get("url") or "").strip()
-                parsed_w = self._parse_mediawiki_url(ru) if ru else None
-                if parsed_w:
-                    if parsed_w[0] not in wiki_bases_seen:
-                        wiki_bases_seen.append(parsed_w[0])
-                    if ru not in seen_wu and len(wiki_urls) < 4:
-                        seen_wu.add(ru)
-                        wiki_urls.append((ru, str((res_it or {}).get("snippet") or (res_it or {}).get("content") or "")[:320]))
-
-        # Universal MediaWiki in-site search (supports Latin, Cyrillic, and CJK scripts)
-        if wiki_bases_seen and (want_wiki or any(k in q_low for k in ("fandom", "wiki", "вики", "фандом"))):
-            from urllib.parse import quote, urlencode
-            _mw_stop = {
-                "site", "inurl", "intitle", "http", "https", "www", "com", "org", "net",
-                "fandom", "wiki", "вики", "фандом", "канон", "canon",
-            }
-            q_clean_mw = re.sub(r"\b(?:site|inurl|intitle):\S+", " ", q, flags=re.I)
-            q_clean_mw = re.sub(r"https?://\S+", " ", q_clean_mw, flags=re.I)
-            char_toks = [
-                w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,}", q_clean_mw)
-                if w.lower() not in _mw_stop
-            ]
-            sr_phrase = " ".join(char_toks[:4]).strip()
-            if sr_phrase:
-                base0 = next((b for b in wiki_bases_seen if "wikipedia.org" not in b), wiki_bases_seen[0])
-                already_has_exact = any(
-                    all(
-                        (tk.lower() in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower()
-                         or ru_to_lat(tk.lower()) in (self._parse_mediawiki_url(wu) or ("", ""))[1].lower())
-                        for tk in char_toks[:2]
-                    )
-                    for wu, _ in wiki_urls
-                )
-                if not already_has_exact:
-                    try:
-                        search_attempts = [sr_phrase]
-                        if len(char_toks) >= 2:
-                            search_attempts.append(char_toks[-1])
-                            if char_toks[0] != char_toks[-1]:
-                                search_attempts.append(char_toks[0])
-                        for sr_q in search_attempts:
-                            sr_url = f"{base0}/api.php?" + urlencode({
-                                "action": "query", "list": "search", "srsearch": sr_q, "srlimit": 2, "format": "json"
-                            })
-                            rs = await _call_safe_get(sr_url, max_bytes=400_000, timeout=8.0)
-                            if rs.status_code != 200:
-                                continue
-                            sj = json.loads(rs.text())
-                            hits_sr = (((sj.get("query") or {}).get("search") or []) if isinstance(sj, dict) else [])
-                            added_any = False
-                            for sh in hits_sr[:1]:
-                                stitle = str((sh or {}).get("title") or "").strip()
-                                if stitle:
-                                    page_base = base0[:-2] if base0.endswith("/w") else base0
-                                    char_url = f"{page_base}/wiki/{quote(stitle.replace(' ', '_'), safe='/:()')}"
-                                    snip_sr = html_to_text(str((sh or {}).get("snippet") or ""), limit=320)
-                                    if char_url not in seen_wu and self._parse_mediawiki_url(char_url):
-                                        seen_wu.add(char_url)
-                                        wiki_urls.append((char_url, snip_sr))
-                                        added_any = True
-                            if added_any:
-                                break
-                    except Exception:
-                        pass
-
-        canon_wiki_pages: list[dict[str, Any]] = []
-        if wiki_urls:
-            mw_res = await asyncio.gather(
-                *(self._fetch_mediawiki_canon_images(wu, max_images=6, include_extract=True) for wu, _ in wiki_urls[:4]),
-                return_exceptions=True,
-            )
-            for (wu, snip), mr in zip(wiki_urls[:4], mw_res):
-                if isinstance(mr, dict) and (mr.get("main_image") or mr.get("gallery_images")):
-                    if not mr.get("appearance_hint") and snip:
-                        mr["appearance_hint"] = snip
-                    canon_wiki_pages.append(mr)
-
-        raw_imgs: list[dict[str, Any]] = []
-        seen_im_u: set[str] = set()
-        img_sources: list[dict[str, Any]] = []
-        if isinstance(img_idx_res, dict):
-            img_sources.extend(img_idx_res.get("images") or [])
-        if isinstance(data, dict):
-            img_sources.extend(data.get("images") or [])
-        for im in img_sources:
-            if not isinstance(im, dict):
-                continue
-            iu = str(im.get("url") or "").strip()
-            if not iu.startswith(("http://", "https://")) or iu in seen_im_u:
-                continue
-            u_low = iu.lower()
-            if any(bad_part in u_low for bad_part in _NON_IMAGE_PROXY_URL_PARTS):
-                continue
-            hay = f"{iu} {im.get('title', '')} {im.get('description', '')} {im.get('source_url', '')}"
-            bad_i, _ = is_hard_banned_web_query_or_url(hay) if allow_nsfw else is_unsafe_web_query_or_url(hay)
-            if bad_i:
-                continue
-            seen_im_u.add(iu)
-            raw_imgs.append(im)
-
-        direct_files: list[dict[str, Any]] = []
-        matched_pages: list[dict[str, Any]] = []
-        seen_pg_u: set[str] = set()
-        for src_d in (data, wiki_data):
-            if not isinstance(src_d, dict):
-                continue
-            for res_it in (src_d.get("results") or []):
-                if not isinstance(res_it, dict):
-                    continue
-                ru = str(res_it.get("url") or "").strip()
-                if not ru.startswith(("http://", "https://")):
-                    continue
-                rtitle = str(res_it.get("title") or "").strip()[:140]
-                rsnip = str(res_it.get("snippet") or res_it.get("content") or "").strip()[:240]
-                bad_r, _ = (
-                    is_hard_banned_web_query_or_url(f"{ru} {rtitle} {rsnip}")
-                    if allow_nsfw
-                    else is_unsafe_web_query_or_url(f"{ru} {rtitle} {rsnip}")
-                )
-                if bad_r:
-                    continue
-                if _DIRECT_IMG_EXT_RE.search(urlsplit(ru).path or ""):
-                    if ru not in seen_im_u:
-                        seen_im_u.add(ru)
-                        df_item = {
-                            "url": ru,
-                            "title": rtitle,
-                            "description": rsnip,
-                            "source_url": ru,
-                            "detected_via": "direct_search_result",
-                        }
-                        direct_files.append(df_item)
-                        raw_imgs.insert(0, df_item)
-                elif ru not in seen_pg_u and len(matched_pages) < 8:
-                    seen_pg_u.add(ru)
-                    matched_pages.append({"url": ru, "title": rtitle, "snippet": rsnip})
-
-        total_cands = len(raw_imgs)
-        page_imgs_slice = raw_imgs[offset : offset + lim]
-        next_cursor = (offset + lim) if (offset + lim) < total_cands else None
-        prov_status = (
-            str(img_idx_res.get("status") or "ok")
-            if isinstance(img_idx_res, dict)
-            else ("ok" if raw_imgs else "empty")
-        )
-        out_res: dict[str, Any] = {
-            "query": q,
-            "images": page_imgs_slice,
-            "direct_files": direct_files[:lim],
-            "pages": matched_pages,
-            "cursor": offset,
-            "next_cursor": next_cursor,
-            "total_candidates": total_cands,
-            "provider_status": prov_status,
-        }
-        if isinstance(img_idx_res, dict) and img_idx_res.get("error"):
-            out_res["provider_error"] = str(img_idx_res["error"])
-        if not out_res["images"] and not canon_wiki_pages and matched_pages:
-            emit_event(
-                "web_image_empty_with_web_hits",
-                chat_id=self.ctx.chat_id,
-                user_id=self.ctx.sender_id,
-                msg_id=self.ctx.msg_id,
-                turn_id=self.ctx.turn_id,
-                ok=True,
-                echo_info=False,
-                data={"query": q[:120], "pages_count": len(matched_pages), "top_page": matched_pages[0]["url"][:180]},
-            )
-        if canon_wiki_pages:
-            out_res["canon_wiki_pages"] = canon_wiki_pages
-        return out_res
+            default_img_provs = ("pages",)
+        else:
+            default_img_provs = ("pages", "bing_images", "ddgs_images")
+        names = tuple(dict.fromkeys(str(p).strip().lower() for p in default_img_provs))
+        unknown = [p for p in names if p not in ("pages", "bing_images", "ddgs_images", "commons")]
+        if not names or unknown:
+            return {"error": "unsupported_provider: " + ", ".join(unknown or ["[]"]),
+                    "provider_status": "unsupported_provider", "images": []}
+        scope = DomainScope.build(q, include_domains, exclude_domains, _platform_domains(source))
+        filters = dict(time_range=time_range, region=region, size=size, image_type=image_type)
+        key = (q, names, scope, source, prefer_canon, allow_nsfw, tuple(filters.values()))
+        ctx = self.ctx
+        if not hasattr(ctx, "_turn_image_search_snapshots"):
+            ctx._turn_image_search_snapshots = {}
+        if not hasattr(ctx, "_turn_image_search_locks"):
+            ctx._turn_image_search_locks = {}
+        snapshots = ctx._turn_image_search_snapshots
+        async with ctx._turn_image_search_locks.setdefault(key, asyncio.Lock()):
+            if key not in snapshots:
+                snapshots[key] = await self._image_snapshot(q, names, scope, source, prefer_canon, allow_nsfw, filters)
+        snapshot = snapshots[key]
+        page = snapshot["images"][offset:offset + lim]
+        urls = {item["url"] for item in page}
+        wiki_pages = []
+        for wiki in snapshot["canon_wiki_pages"]:
+            main = wiki.get("main_image")
+            gallery = [im for im in wiki.get("gallery_images", []) if im.get("url") in urls]
+            if main and main.get("url") not in urls:
+                main = None
+            if main or gallery:
+                wiki_pages.append(dict(wiki, main_image=main, gallery_images=gallery))
+        return dict(snapshot, images=page, cursor=offset, canon_wiki_pages=wiki_pages,
+                    direct_files=[i for i in page if i.get("detected_via") == "direct_search_result"],
+                    social_images=[i for i in page if i.get("detected_via") == "social_post"],
+                    next_cursor=offset + lim if offset + lim < snapshot["total_candidates"] else None)
 
     async def _fetch_and_verify_web_image(
         self, url: str, *, context_hint: str = ""
@@ -1209,75 +741,9 @@ class WebSuiteMixin:
         direct_url = str(getattr(r, "url", "") or u)
         mime, ext = self._sniff_img_bytes(raw)
         if not mime and (r.content_type or "").startswith("text/html"):
-            # Resolve embedded direct image/GIF URL via O(N) HTMLParser off the event loop (ReDoS-safe!).
-            def _extract_html_media_urls(html_s: str) -> list[str]:
-                from html.parser import HTMLParser
-
-                found: list[str] = []
-
-                class _MetaParser(HTMLParser):
-                    def __init__(self) -> None:
-                        super().__init__(convert_charrefs=True)
-                        self._in_json_ld = False
-                        self._json_buf: list[str] = []
-
-                    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
-                        t = tag.lower()
-                        if t == "meta":
-                            ad = {k.lower(): (v or "") for k, v in attrs}
-                            key = (ad.get("property") or ad.get("name") or "").strip().lower()
-                            if key in ("og:image", "og:image:secure_url", "twitter:image"):
-                                cu = ad.get("content", "").strip()
-                                if cu.startswith(("http://", "https://")) and cu not in found:
-                                    found.append(cu)
-                        elif t == "script":
-                            ad = {k.lower(): (v or "") for k, v in attrs}
-                            if "ld+json" in (ad.get("type") or "").lower():
-                                self._in_json_ld = True
-                                self._json_buf = []
-
-                    def handle_data(self, data: str) -> None:
-                        if self._in_json_ld and len(self._json_buf) < 64:
-                            self._json_buf.append(data)
-
-                    def handle_endtag(self, tag: str) -> None:
-                        if tag.lower() == "script" and self._in_json_ld:
-                            self._in_json_ld = False
-                            blob = "".join(self._json_buf)
-                            self._json_buf = []
-                            try:
-                                parsed = json.loads(blob)
-                            except Exception:
-                                return
-                            stack = [parsed]
-                            while stack:
-                                cur = stack.pop()
-                                if isinstance(cur, dict):
-                                    for k_u in ("contentUrl", "url"):
-                                        v_u = cur.get(k_u)
-                                        if (
-                                            isinstance(v_u, str)
-                                            and v_u.startswith(("http://", "https://"))
-                                            and re.search(r"\.(?:gif|webp|png|jpe?g)(?:\?|$)", v_u, re.I)
-                                            and v_u not in found
-                                        ):
-                                            found.append(v_u)
-                                    for v_sub in cur.values():
-                                        if isinstance(v_sub, (dict, list)):
-                                            stack.append(v_sub)
-                                elif isinstance(cur, list):
-                                    stack.extend(cur[:20])
-
-                parser = _MetaParser()
-                try:
-                    parser.feed(html_s)
-                    parser.close()
-                except Exception:
-                    pass
-                found.sort(key=lambda x: (0 if re.search(r"\.gif(?:\?|$)", x, re.I) else 1))
-                return found
-
-            cand_urls = await asyncio.to_thread(_extract_html_media_urls, r.text()[:120_000])
+            doc = await asyncio.to_thread(web_documents.parse_html_document, r.text()[:120_000], direct_url)
+            cand_urls = [im["url"] for im in web_documents.extract_media_candidates(doc, allow_nsfw=allow_nsfw)]
+            cand_urls.sort(key=lambda u: not re.search(r"\.gif(?:[?#]|$)", u, re.I))
             for cand_u in cand_urls[:3]:
                 bad_c, _ = (
                     is_hard_banned_web_query_or_url(f"{cand_u} {context_hint}")
@@ -1458,23 +924,52 @@ class WebSuiteMixin:
         lim = max(1, min(12, int(max_results or 8)))
         prov_list = [str(p).strip().lower() for p in (providers or []) if str(p).strip()] or None
 
-        # Multi-region batch reverse search (`regions=[{"id":"full"}, {"id":"panel","crop":[...]}]`)
+        # Multi-region batch reverse search & OCR (`regions=[{"id":"full","op":"search"}, {"id":"text","crop":[...],"op":"ocr"}]`)
         clean_regions: list[dict[str, Any]] = []
         if isinstance(regions, list) and regions:
             for idx_r, reg in enumerate(regions[:4], 1):
                 if isinstance(reg, dict):
                     rid = str(reg.get("id") or f"region_{idx_r}").strip()[:40]
                     rcrop = reg.get("crop")
-                    clean_regions.append({"id": rid, "crop": rcrop})
+                    rop = str(reg.get("op") or "search").strip().lower()
+                    if rop not in ("search", "ocr"):
+                        rop = "search"
+                    clean_regions.append({"id": rid, "crop": rcrop, "op": rop})
         if clean_regions:
             async def _run_region(reg_spec: dict[str, Any]) -> dict[str, Any]:
                 rid = reg_spec["id"]
+                rop = reg_spec["op"]
                 try:
-                    r_bytes, _rmime, r_meta = await asyncio.to_thread(
-                        apply_image_crop, raw, reg_spec.get("crop"), upscale_small=False
+                    r_bytes, rmime, r_meta = await asyncio.to_thread(
+                        apply_image_crop, raw, reg_spec.get("crop"), upscale_small=(rop == "ocr")
                     )
                 except Exception as ce:
-                    return {"id": rid, "ok": False, "error": f"Ошибка crop: {ce}"}
+                    return {"id": rid, "op": rop, "ok": False, "error": f"Ошибка crop: {ce}"}
+                if rop == "ocr":
+                    ocr_txt = ""
+                    if getattr(self.ctx, "llm", None) is not None and hasattr(self.ctx.llm, "ocr_image"):
+                        ocr_txt = str(
+                            await self.ctx.llm.ocr_image(
+                                r_bytes,
+                                mime_type=rmime or "image/png",
+                                allow_nsfw=allow_nsfw,
+                            )
+                            or ""
+                        ).strip()
+                    else:
+                        return {"id": rid, "op": "ocr", "ok": False, "image_meta": r_meta, "error": "OCR недоступен."}
+                    return {
+                        "id": rid,
+                        "op": "ocr",
+                        "ok": bool(ocr_txt),
+                        "ocr_text": ocr_txt,
+                        "image_meta": r_meta,
+                        "backend_status": {"ocr": "ok" if ocr_txt else "no_text"},
+                        "images": [],
+                        "pages": [],
+                        "anime_matches": [],
+                        "visual_tags": [],
+                    }
                 r_kwargs: dict[str, Any] = {
                     "allow_nsfw": allow_nsfw,
                     "max_results": lim,
@@ -1483,7 +978,7 @@ class WebSuiteMixin:
                 if prov_list:
                     r_kwargs["providers"] = prov_list
                 res_r = await reverse_search_image(r_bytes, **r_kwargs)
-                return {"id": rid, "image_meta": r_meta, **res_r}
+                return {"id": rid, "op": "search", "image_meta": r_meta, **res_r}
 
             reg_outs = list(await asyncio.gather(*(_run_region(r) for r in clean_regions), return_exceptions=True))
             norm_regions: list[dict[str, Any]] = []
@@ -1915,14 +1410,9 @@ class WebSuiteMixin:
             "saved": saved_info,
         }
 
-    # Token-bounded demotion regex for generic wiki UI chrome (NEVER hard-deletes "Unicorn", "Jack_Sparrow", "Meredith"!)
+    # Legacy attribute only. File names no longer influence ranking.
     _WIKI_DEMOTE_IMG_RE = re.compile(
         r"(?<![a-zа-яё0-9])(?:пиктограмм\w*|pictogram|icon|logo|wordmark|badge|arrow|stub|flag|commons|edit|pencil|button|placeholder|avatar_default|discord|youtube|telegram|vk|twitter)(?![a-zа-яё0-9])",
-        re.I,
-    )
-    # Strictly universal character/infobox portrait hints (zero single-fandom/community hardcodes!)
-    _WIKI_BOOST_IMG_RE = re.compile(
-        r"(?<![a-zа-яё0-9])(?:portrait|infobox|render|full|canon|канон|sprite|stand|main|character|profile|model|artwork|official)(?![a-zа-яё0-9])",
         re.I,
     )
     _WIKI_SKIP_NS_PREFIXES = (
@@ -1978,6 +1468,10 @@ class WebSuiteMixin:
         from urllib.parse import urlencode
 
         parsed = self._parse_mediawiki_url(url)
+        doc = web_documents.cached_document(self.ctx, url)
+        if doc and doc.get("wiki_api") and "/wiki/" in urlsplit(url).path:
+            title = unquote(urlsplit(url).path.split("/wiki/", 1)[1])
+            parsed = (doc["wiki_api"].removesuffix("/api.php"), title)
         if not parsed:
             return {}
         api_base, page = parsed
@@ -2041,13 +1535,6 @@ class WebSuiteMixin:
                 if low_ft.endswith((".svg", ".ogg", ".mp3", ".mp4", ".webm", ".pdf")):
                     continue
                 cand_files.append(ft)
-            # Sort: portrait/canon-named files first, neutral next, likely UI chrome demoted last (NEVER silently deleted!)
-            cand_files.sort(
-                key=lambda s: (
-                    2 if self._WIKI_DEMOTE_IMG_RE.search(s) else (0 if self._WIKI_BOOST_IMG_RE.search(s) else 1),
-                    len(s),
-                )
-            )
             cand_files = cand_files[:20]
 
             if cand_files:
@@ -2085,12 +1572,6 @@ class WebSuiteMixin:
                         seen_urls.add(iu)
                         fname = str(fpg.get("title") or "").split(":", 1)[-1][:80]
                         g_items.append({"name": fname, "url": iu, "width": iw, "height": ih})
-                    g_items.sort(
-                        key=lambda x: (
-                            2 if self._WIKI_DEMOTE_IMG_RE.search(x["name"]) else (0 if self._WIKI_BOOST_IMG_RE.search(x["name"]) else 1),
-                            -(int(x["width"]) * int(x["height"])),
-                        )
-                    )
                     out["gallery_images"] = g_items[: max(1, int(max_images))]
             return out if (out["main_image"] or out["gallery_images"]) else {}
         except SSRFError:
@@ -2136,7 +1617,7 @@ class WebSuiteMixin:
                 log.debug("Social fetch_url bypass skipped for %s: %s", u[:80], se)
 
         # 1. Fandom / Wiki.gg / Wikipedia MediaWiki API smart bypass + direct canon image URLs
-        mw_url = self._build_fandom_api_url(u)
+        mw_url = None if web_documents.cached_document(self.ctx, u) else self._build_fandom_api_url(u)
         if mw_url:
             try:
                 rm, wiki_imgs = await asyncio.gather(
@@ -2168,7 +1649,7 @@ class WebSuiteMixin:
                                 img_lines.append("Изображения на странице: " + ", ".join(imgs))
                         if body_full or img_lines:
                             hdr = f"[Wiki API: {title}]\n" if title else "[Wiki API]\n"
-                            tail = ("\n\nКАНОНИЧНЫЕ ИЗОБРАЖЕНИЯ СО СТРАНИЦЫ (прямые URL для web_inspect_image / generate_art(ref_urls)):\n" + "\n".join(img_lines)) if img_lines else ""
+                            tail = ("\n\nИЗОБРАЖЕНИЯ MEDIAWIKI (название поля инфобокса не подтверждает канон):\n" + "\n".join(img_lines)) if img_lines else ""
                             total_budget = cap_override if cap_override > 0 else 6500
                             body_budget = max(1200, total_budget - len(hdr) - len(tail) - 48)
                             sliced = body_full[off : off + body_budget]
@@ -2180,30 +1661,26 @@ class WebSuiteMixin:
                 log.debug("Fandom MediaWiki bypass skipped for %s: %s", u[:80], e)
 
         # 2. Direct SSRF-guarded HTTP GET
-        need_fallback = False
-        fallback_reason = ""
+        failure = None
+        txt_slice = ""
         try:
-            r = await _call_safe_get(u, max_bytes=2_000_000, timeout=18.0)
+            doc = await web_documents.fetch_document(u, ctx=self.ctx, getter=_call_safe_get)
         except SSRFError as e:
             raise ValueError(f"URL заблокирован (разрешены только публичные http/https адреса): {e}") from None
-
-        if r.status_code in (401, 403, 429, 503):
-            need_fallback = True
-            fallback_reason = f"HTTP {r.status_code}"
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (401, 403, 429, 503):
+                raise
+            failure = exc
+            fallback_reason = f"HTTP {exc.response.status_code}"
         else:
-            r.raise_for_status()
-            ct = r.content_type
-            if ct and not (ct.startswith("text/") or "json" in ct or "xml" in ct or "javascript" in ct):
-                return f"[{ct}, {len(r.content)} байт — не текстовая страница]"
-            raw = r.text()
-            final_url = str(getattr(r, "url", "") or u)
-            is_html_doc = not ("json" in ct or ct == "text/plain")
-            page_imgs: list[dict[str, Any]] = []
-            date_meta: dict[str, Optional[str]] = {}
-            if is_html_doc:
-                allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-                page_imgs = extract_html_page_images(raw, final_url, allow_nsfw=allow_nsfw, limit=12)
-                date_meta = extract_html_dates(raw)
+            ct = doc["content_type"]
+            if doc.get("content_kind") == "binary":
+                return f"[{ct}, {doc['size_bytes']} байт — не текстовая страница]"
+            final_url = doc["final_url"]
+            date_meta = doc
+            page_imgs = web_documents.extract_media_candidates(
+                doc, allow_nsfw=bool(self.ctx.chat.get("allow_nsfw", 0)), limit=12,
+            )
             img_tail = ""
             if page_imgs:
                 ilines = []
@@ -2212,7 +1689,7 @@ class WebSuiteMixin:
                     alt_s = f" | {pi['alt']}" if pi.get("alt") else ""
                     ilines.append(f"{pi['index']}. [{pi['detected_via']}{dims}] {pi['url']}{alt_s}")
                 img_tail = "\n\n=== ИЗОБРАЖЕНИЯ НА СТРАНИЦЕ (прямые URL для web_inspect_image / send_web_image) ===\n" + "\n".join(ilines)
-            full_txt = raw.strip() if not is_html_doc else html_to_text(raw, limit=60000)
+            full_txt = doc["text"]
             total_budget = cap_override if cap_override > 0 else 6200
             body_cap = max(1400, total_budget - len(img_tail))
             txt_slice = full_txt[off : off + body_cap]
@@ -2221,7 +1698,7 @@ class WebSuiteMixin:
                 "just a moment" in low_t
                 or "checking your browser" in low_t
                 or "enable javascript and cookies" in low_t
-                or ("text/html" in (ct or "") and len(full_txt.strip()) < 100 and not page_imgs)
+                or ("text/html" in (ct or "") and not full_txt.strip() and not page_imgs)
             )
             if not is_cf_gate:
                 meta_bits: list[str] = []
@@ -2240,18 +1717,18 @@ class WebSuiteMixin:
                 if page_imgs:
                     meta_bits.append(f"images={len(page_imgs)}")
                 meta_hdr = (f"[Метаданные: {' | '.join(meta_bits)}]\n" if meta_bits else "")
-                trunc_note = " …[обрезано]" if (r.truncated or (off + len(txt_slice) < len(full_txt))) else ""
+                trunc_note = " …[обрезано]" if (doc["truncated"] or (off + len(txt_slice) < len(full_txt))) else ""
                 out_fetch = meta_hdr + txt_slice + trunc_note + img_tail
                 if len(_fetch_memo) < 16:
                     _fetch_memo[memo_key] = out_fetch
                 return out_fetch
-            need_fallback = True
             fallback_reason = "Cloudflare/JS-заглушка"
 
         # 3. Auto-fallback to free keyless Extract ring on 403/429/Cloudflare/empty SPA
-        if need_fallback and _allow_tavily_fallback:
+        if _allow_tavily_fallback:
             try:
-                ext_res = await self._do_web_extract([u])
+                await assert_public_url(u)
+                ext_res = await free_web_extract([u], max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0)
                 pages = ext_res.get("pages") or []
                 if pages and pages[0].get("content"):
                     log.info("fetch_url auto-fallback to free extract succeeded (%s) for %s", fallback_reason, u[:80])
@@ -2261,8 +1738,8 @@ class WebSuiteMixin:
             except Exception as fe:
                 log.debug("fetch_url free extract fallback failed for %s: %s", u[:80], fe)
 
-        if r.status_code >= 400:
-            r.raise_for_status()
+        if failure:
+            raise failure
         return txt_slice
 
     async def _do_web_extract(
@@ -2275,115 +1752,53 @@ class WebSuiteMixin:
     ) -> dict[str, Any]:
         if isinstance(urls, str):
             urls = [urls]
-        clean_urls: list[str] = []
-        for u in [str(x).strip() for x in (urls or []) if x][:WEB_EXTRACT_MAX_URLS]:
-            try:
-                await assert_public_url(u)
-                clean_urls.append(u)
-            except SSRFError:
+        clean_urls = list(dict.fromkeys(str(x).strip() for x in urls or [] if x))[:WEB_EXTRACT_MAX_URLS]
+        pages = []
+        remaining_urls = []
+        failed_fb = []
+
+        async def extract_one(u):
+            # Preserve platform-specific APIs for posts and MediaWiki. Ordinary pages share a single GET.
+            doc = web_documents.cached_document(self.ctx, u)
+            if doc is None:
+                body = await self._do_fetch_url(u, _allow_tavily_fallback=False, max_chars=WEB_EXTRACT_MAX_CHARS)
+                doc = web_documents.cached_document(self.ctx, u)
+                if doc is None:
+                    return {"url": u, "content": body, "title": ""}
+            pg = web_documents.evidence(doc, WEB_EXTRACT_MAX_CHARS)
+            pg["content"] = pg.pop("text")
+            if include_images:
+                candidates = web_documents.extract_media_candidates(
+                    doc, allow_nsfw=bool(self.ctx.chat.get("allow_nsfw", 0)), limit=12,
+                )
+                pg["images"] = [item["url"] for item in candidates]
+            return pg
+
+        results = await asyncio.gather(*(extract_one(u) for u in clean_urls), return_exceptions=True)
+        for u, page in zip(clean_urls, results):
+            if isinstance(page, dict) and (page.get("content") or page.get("images")):
+                pages.append(page)
                 continue
-        if not clean_urls:
-            return {"error": "Нет допустимых публичных URL"}
-        # First extract any Instagram / X / TikTok post URLs via Raxel-ported social extractors
-        social_pages: list[dict[str, Any]] = []
-        non_social_urls: list[str] = []
-        for u in clean_urls:
-            if detect_social_platform(u) is not None:
-                try:
-                    sp = await extract_social_post(u)
-                    if sp and sp.ok:
-                        body_sp = sp.format_text(max_text_chars=WEB_EXTRACT_MAX_CHARS)
-                        social_pages.append({
-                            "url": sp.canonical_url,
-                            "title": f"[{sp.platform.upper()}] @{sp.author_handle or sp.author}",
-                            "content": body_sp[:WEB_EXTRACT_MAX_CHARS],
-                            "truncated": len(body_sp) > WEB_EXTRACT_MAX_CHARS,
-                        })
-                        continue
-                except Exception as se:
-                    log.debug("Social web_extract bypass failed for %s: %s", u[:80], se)
-            non_social_urls.append(u)
-        if not non_social_urls:
-            return {"pages": social_pages, "failed": []}
-        pages = list(social_pages)
-        remaining_urls = list(non_social_urls)
-        failed_map: dict[str, str] = {}
+            try:
+                if isinstance(page, SSRFError):
+                    raise page
+                await assert_public_url(u)
+                remaining_urls.append(u)
+            except Exception as exc:
+                failed_fb.append({"url": u, "error": str(exc)})
+        if not remaining_urls:
+            return {"pages": pages, "failed": failed_fb} if pages or failed_fb else {"error": "Нет допустимых публичных URL"}
         try:
-            free_res = await free_web_extract(remaining_urls, max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0)
-            got_urls: set[str] = set()
-            for p in (free_res.get("pages") or []):
-                body_p = str(p.get("content") or "").strip()
-                pu = str(p.get("url") or "").strip()
-                if body_p:
-                    pages.append({
-                        "url": pu,
-                        "title": str(p.get("title") or ""),
-                        "content": body_p[:WEB_EXTRACT_MAX_CHARS],
-                        "truncated": bool(p.get("truncated")) or len(body_p) > WEB_EXTRACT_MAX_CHARS,
-                    })
-                    if pu:
-                        got_urls.add(pu)
-            for f_ in (free_res.get("failed") or []):
-                fu = str(f_.get("url") or "").strip()
-                if fu and fu not in got_urls:
-                    failed_map[fu] = str(f_.get("error") or "failed")
-            remaining_urls = [u for u in non_social_urls if u not in got_urls]
-        except Exception as e:
-            log.debug("Free web_extract fallback to HTTP: %s", e)
-
-        # Direct HTTP + MediaWiki fallback concurrently for ALL remaining URLs (not truncated at [:3])
-        failed_fb: list[dict[str, str]] = []
-        if remaining_urls:
-            async def _fetch_fallback_one(u_rem: str) -> tuple[str, Optional[str], Optional[str]]:
-                try:
-                    body_h = await self._do_fetch_url(u_rem, _allow_tavily_fallback=False)
-                    if (body_h or "").strip():
-                        return u_rem, body_h, None
-                    return u_rem, None, failed_map.get(u_rem, "empty content")
-                except Exception as exc_h:
-                    return u_rem, None, str(exc_h) or failed_map.get(u_rem, "failed")
-
-            fb_results = await asyncio.gather(*(_fetch_fallback_one(u) for u in remaining_urls[:WEB_EXTRACT_MAX_URLS]))
-            for u_rem, body_h, err_h in fb_results:
-                if body_h is not None:
-                    pages.append({
-                        "url": u_rem,
-                        "title": "",
-                        "content": body_h[:WEB_EXTRACT_MAX_CHARS],
-                        "truncated": len(body_h) > WEB_EXTRACT_MAX_CHARS,
-                        "provider": "direct_http",
-                    })
-                    failed_map.pop(u_rem, None)
-                else:
-                    failed_fb.append({"url": u_rem, "error": err_h or "failed"})
-        if include_images and pages:
-            allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-
-            async def _enrich_page_media(pg: dict[str, Any]) -> None:
-                pu = str(pg.get("url") or "").strip()
-                if not pu or pg.get("images") or "ИЗОБРАЖЕНИЯ НА СТРАНИЦЕ" in str(pg.get("content") or ""):
-                    return
-                try:
-                    r_img = await _call_safe_get(pu, max_bytes=1_500_000, timeout=10.0)
-                    if r_img.is_success and "html" in (r_img.content_type or "text/html"):
-                        raw_h = r_img.text()
-                        pimgs = extract_html_page_images(raw_h, getattr(r_img, "url", "") or pu, allow_nsfw=allow_nsfw, limit=12)
-                        dmeta = extract_html_dates(raw_h)
-                        if dmeta.get("published_at") and not pg.get("published_at"):
-                            pg["published_at"] = dmeta["published_at"]
-                            pg["date_source"] = dmeta.get("date_source")
-                        if pimgs:
-                            pg["images"] = [pi["url"] for pi in pimgs]
-                            ilines = [f"{pi['index']}. {pi['url']}" + (f" | {pi['alt']}" if pi.get("alt") else "") for pi in pimgs]
-                            tail = ("\n\nИЗОБРАЖЕНИЯ СО СТРАНИЦЫ:\n" + "\n".join(ilines))[: WEB_EXTRACT_MAX_CHARS // 2]
-                            body = str(pg.get("content") or "")
-                            room = WEB_EXTRACT_MAX_CHARS - len(tail)
-                            pg["truncated"] = pg.get("truncated") or len(body) > room
-                            pg["content"] = body[:room] + tail
-                except Exception:
-                    pass
-
-            await asyncio.gather(*(_enrich_page_media(pg) for pg in pages[:WEB_EXTRACT_MAX_URLS]), return_exceptions=True)
+            fallback = await free_web_extract(remaining_urls, max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0)
+        except Exception as exc:
+            fallback = {"failed": [{"url": u, "error": str(exc)} for u in remaining_urls]}
+        errors = {f.get("url"): f.get("error") for f in fallback.get("failed", [])}
+        for page in fallback.get("pages", []):
+            url = page.get("requested_url") or page.get("url")
+            if url in remaining_urls and page.get("content"):
+                pages.append(page)
+                remaining_urls.remove(url)
+        failed_fb.extend({"url": u, "error": errors.get(u) or "empty"} for u in remaining_urls)
         return {"pages": pages, "failed": failed_fb}
 
     async def _do_web_crawl(

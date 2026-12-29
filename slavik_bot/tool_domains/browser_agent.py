@@ -66,7 +66,7 @@ _SUB_TOOL_SCHEMA = [{
             "type": "object", "required": ["action"],
             "properties": {
                 **{key: spec for key, spec in browser.TOOL_SCHEMA["function"]["parameters"]["properties"].items()
-                   if key not in {"send", "caption", "as_file", "artifact"}},
+                   if key not in {"send", "caption", "as_file"}},
                 "action": {"type": "string", "enum": list(_SUB_ACTIONS)},
             },
         },
@@ -84,7 +84,9 @@ def _browse_json(result, budget=7000):
         return full
     preview = {"truncated": "обрезано", "original_chars": len(full)}
     for key in ("tab", "status", "manifest_id", "saved", "failed", "total", "next_offset", "revision",
-                "steps_completed", "can_scroll", "artifact", "url", "title", "error"):
+                "steps_completed", "can_scroll", "artifact", "url", "title", "error",
+                "frames_total", "frames_scanned", "frames_pending", "frames_failed",
+                "partial", "elapsed_ms", "timings_ms"):
         if key in result:
             value = result[key]
             preview[key] = value[:400] if isinstance(value, str) else value
@@ -105,9 +107,10 @@ def _browse_json(result, budget=7000):
             for row in value:
                 if isinstance(row, dict):
                     entry = {k: (v[:100] if isinstance(v, str) else v) for k, v in row.items()
-                             if k in {"artifact", "error", "media_ref", "resource_ref", "element_ref", "index",
-                                      "kind", "tag", "name", "natural", "width", "height", "mime", "has_body",
-                                      "capture_kind", "url", "text", "visible", "occluded", "enabled"}}
+                             if k in {"artifact", "error", "media_ref", "resource_ref", "element_ref", "frame_ref",
+                                      "index", "mark", "kind", "tag", "name", "natural", "width", "height", "mime",
+                                      "has_body", "capture_kind", "url", "text", "visible", "occluded", "enabled",
+                                      "center", "rect"}}
                     if row.get("variants"):
                         entry["variants"] = [v["ref"] for v in row["variants"]]
                 else:

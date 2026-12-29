@@ -5,8 +5,10 @@ import asyncio
 import base64
 import hmac
 import json
+import mimetypes
 import os
 import re
+import time
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -42,15 +44,16 @@ _REF_CACHE: OrderedDict[tuple[str, str], dict[str, dict[str, str]]] = OrderedDic
 TOOL_SCHEMA = schema(
     "browser",
     "Живой браузер (Camofox) для JS-сайтов, форм, кнопок, загрузки файлов и скриншотов. Для простого поиска быстрее web_search; для многошаговых задач — browser_agent. "
-    "open(url)→tab; read(offset) читает текст; find(query) даёт center=[x,y]; links(query,limit) чистые ссылки; snapshot даёт ref [e12]. "
+    "open(url,view=snapshot|read|media|none)→tab; read(offset) читает текст; find(query) даёт center=[x,y]; links(query,limit) чистые ссылки; snapshot даёт ref [e12]. "
     "click(ref|query|x,y); type(ref,text,clear,submit); batch(steps≤8); wait_text; scroll_to(position|y); hover(x,y); select(value|label); play(events). "
     "vision(question,crop=[x,y,w,h],annotate) смотрит экран/зум; screenshot(full_page,crop,annotate,send); media/downloads/download(url|index|download_id,send,as_file,workspace); "
-    "media(order,include_tiny)→media_ref,variants[].ref; resources→resource_ref; locate→element_ref,overlays; interact(element_ref,operation,text|value); "
+    "media(order,include_tiny,frame_ref)→media_ref,variants[].ref; resources→resource_ref; locate→element_ref,overlays; interact(element_ref,operation,text|value); "
     "scroll_collect(container_ref,scroll_steps=1..12); download(media_ref+variant|resource_ref|element_ref,method); "
     "download_many(items≤20,workspace)→manifest_id, повторное чтение по manifest_id. "
-    "upload_file(message_id|file_path|media_id,crop,query|selector|x,y) грузит файл в форму; send(artifact); tabs/close. Только публичные сайты, без паролей.",
+    "upload_file(message_id|file_path|media_id|artifact,crop,query|selector|x,y) грузит файл в форму; send(artifact); tabs/close. Только публичные сайты, без паролей.",
     {
         "action": {"type": "string", "enum": list(ACTIONS)},
+        "view": {"type": "string", "enum": ["snapshot", "read", "media", "none"]},
         "tab": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"},
         "text": {"type": "string", "maxLength": 2000}, "query": {"type": "string", "maxLength": 300},
         "key": {"type": "string"}, "value": {"type": "string"}, "label": {"type": "string"},
@@ -426,17 +429,24 @@ async def _run(api, user, ctx, args, executor=None):
         await assert_public_url(url)
         if urlsplit(url).port not in (None, 80, 443):
             raise ValueError("Браузер поддерживает порты 80 и 443")
+    open_timings: dict[str, int] = {}
+    open_title = ""
     if open_url:
+        t_open = time.monotonic()
         new = await _request(api, user, "POST", "/tabs", sessionKey=user, url=url)
+        open_timings["create_tab_ms"] = int(round((time.monotonic() - t_open) * 1000))
         tab = new["tabId"]
         source = new.get("url", url)
+        open_title = str(new.get("title") or "")[:200]
         # Passive wait once if page is still in an automatic JS loader ("Just a moment..." / "Please wait...")
-        init_title = str(new.get("title") or "").strip().lower()
+        init_title = open_title.strip().lower()
         if any(k in init_title for k in ("just a moment", "checking your browser", "please wait", "attention required")):
+            t_wait = time.monotonic()
             try:
                 await _request(api, user, "POST", f"/tabs/{tab}/wait", timeout=4500)
             except Exception:
                 pass
+            open_timings["wait_ms"] = int(round((time.monotonic() - t_wait) * 1000))
     else:
         tabs = (await _request(api, user, "GET", "/tabs")).get("tabs", [])
         own = {t["tabId"]: t for t in tabs}
@@ -622,17 +632,23 @@ async def _run(api, user, ctx, args, executor=None):
     if action == "downloads":
         return {"tab": tab, "downloads": await _downloads(api, user, path)}
     if action == "upload_file":
-        if executor is None:
-            raise ValueError("Контекст исполнителя недоступен для upload_file")
         up_mid = int(args.get("message_id") or 0)
         up_vid = int(args.get("media_id") or 0)
         up_fp = str(args.get("file_path") or "").strip()
-        if not (up_mid > 0 or up_vid > 0 or up_fp):
-            raise ValueError("Для upload_file укажи message_id, media_id или file_path")
+        up_art = str(args.get("artifact") or "").strip()
+        if not (up_mid > 0 or up_vid > 0 or up_fp or up_art):
+            raise ValueError("Для upload_file укажи message_id, media_id, file_path или artifact")
+        if not up_art and executor is None:
+            raise ValueError("Контекст исполнителя недоступен для upload_file")
         raw_up: bytes = b""
         up_name = "upload.png"
         up_mime = "application/octet-stream"
-        if up_vid > 0 and getattr(ctx, "db", None) is not None:
+        if up_art:
+            up_name, raw_up = await browser_files.read_artifact(ctx, up_art)
+            from ..media_gate import sniff_media_kind
+            _, sniffed_m = sniff_media_kind(raw_up)
+            up_mime = sniffed_m or mimetypes.guess_type(up_name)[0] or "application/octet-stream"
+        elif up_vid > 0 and getattr(ctx, "db", None) is not None:
             it_v = await ctx.db.get_media_item_for_chat(up_vid, ctx.chat_id)
             if not it_v or not Path(str(it_v.get("file_path") or "")).is_file():
                 raise ValueError(f"В сейфе чата не найден media_id={up_vid}")
@@ -708,7 +724,7 @@ async def _run(api, user, ctx, args, executor=None):
     if action == "download":
         return {"tab": tab, **await _tab_download(api, user, path, command, executor, args)}
     if action == "media":
-        fields = {k: args[k] for k in ("order", "index", "media_ref") if k in args}
+        fields = {k: args[k] for k in ("order", "index", "media_ref", "frame_ref") if k in args}
         if args.get("include_tiny") is True:
             fields["includeTiny"] = True
         return {"tab": tab, **await command("media", offset=offset, **fields)}
@@ -810,19 +826,52 @@ async def _run(api, user, ctx, args, executor=None):
         return screen
     if action not in ("open", "snapshot"):
         outcome = await _exec_interactive(action, args)
+    view_mode = args.get("view") if action == "open" else None
+    if view_mode is not None and view_mode not in ("snapshot", "read", "media", "none"):
+        raise ValueError("view должен быть snapshot, read, media или none")
+    if action == "open" and view_mode == "none":
+        return {"tab": tab, "url": source, "title": open_title, "timings_ms": open_timings}
+    if action == "open" and view_mode == "read":
+        t_view = time.monotonic()
+        rd = await command("read", offset=offset, limit=int(args.get("limit") or 7500))
+        open_timings["read_ms"] = int(round((time.monotonic() - t_view) * 1000))
+        url_rd = str(rd.get("url") or source)
+        if url_rd and not check_url_static(url_rd)[0]:
+            raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
+        return {
+            "tab": tab, "url": url_rd, "title": rd.get("title", ""),
+            "text": rd.get("text", ""), "total_chars": rd.get("totalChars", 0),
+            "has_more": bool(rd.get("hasMore")), "next_offset": rd.get("nextOffset"),
+            "scroll": [rd.get("scrollY", 0), rd.get("scrollHeight", 0), rd.get("innerHeight", 0)],
+            "links_count": rd.get("linksCount", 0), "images_count": rd.get("imagesCount", 0),
+            "timings_ms": open_timings,
+        }
     try:
-        if args.get("visual") is True:
-            return {"tab": tab, **await command("media", offset=offset)}
+        if view_mode == "media" or args.get("visual") is True:
+            t_scan = time.monotonic()
+            m_kw = {"frame_ref": args["frame_ref"]} if args.get("frame_ref") else {}
+            m_res = await command("media", offset=offset, **m_kw)
+            if action == "open":
+                open_timings["scan_ms"] = int(round((time.monotonic() - t_scan) * 1000))
+                return {"tab": tab, **m_res, "timings_ms": open_timings}
+            return {"tab": tab, **m_res}
+        t_snap = time.monotonic()
         async with asyncio.timeout(12 if action != "snapshot" else 25):
             result = await _snapshot(api, user, tab, offset if action == "snapshot" else 0)
+        if action == "open":
+            open_timings["snapshot_ms"] = int(round((time.monotonic() - t_snap) * 1000))
+            result["timings_ms"] = open_timings
         if action == "wait":
             result["ready"] = outcome.get("ready")
         return result
     except TimeoutError:
         try:
-            return await _dom_fallback()
+            fb = await _dom_fallback()
+            if action == "open":
+                fb["timings_ms"] = open_timings
+            return fb
         except Exception:
-            return {"tab": tab, "snapshot_timeout": True, "next": "Используй read, find, vision или media. Не повторяй действие."}
+            return {"tab": tab, "snapshot_timeout": True, **({"timings_ms": open_timings} if action == "open" else {}), "next": "Доступны read, find, vision, media."}
     except (ValueError, httpx.HTTPError):
         if action == "snapshot":
             raise

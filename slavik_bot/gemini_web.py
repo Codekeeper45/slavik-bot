@@ -23,6 +23,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .web_evidence import DomainScope, extract_site_constraints, canonicalize_url
+
 log = logging.getLogger("slavik.gemini_web")
 
 # Strict <= flash-lite ceiling on free GOOGLE_GENAI_API_KEYS (v37.20): preserve free quota for core lite/decision/embedding paths.
@@ -31,7 +33,6 @@ VIDEO_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _MD_LINK_RE = re.compile(r"\[([^\[\]\n]{1,120})\]\((https?://[^\s\)\"<>]+)\)")
-_SITE_TOKEN_RE = re.compile(r"(?:^|\s)site:([A-Za-z0-9._-]+(?:/[^\s]*)?)", re.I)
 _REDIRECT_HOST = "vertexaisearch.cloud.google.com"
 
 # Short per-endpoint cooldowns on 429/5xx so failing endpoints don't add latency
@@ -60,77 +61,32 @@ def is_available(settings: Any) -> bool:
     return settings is not None and bool(_direct_keys(settings))
 
 
-def _extract_site_domains(query: str) -> tuple[list[str], list[str]]:
-    """Extract (domains, path_prefixes) from `site:host[/path]` operators inside query."""
-    domains: list[str] = []
-    prefixes: list[str] = []
-    for m in _SITE_TOKEN_RE.finditer(query or ""):
-        token = m.group(1).strip().rstrip(".,;:")
-        if "/" in token:
-            host, rest = token.split("/", 1)
-            host = host.lower().removeprefix("www.")
-            if host and host not in domains:
-                domains.append(host)
-            p = "/" + rest.lstrip("/")
-            if p != "/" and p not in prefixes:
-                prefixes.append(p.lower())
-        else:
-            host = token.lower().removeprefix("www.")
-            if host and host not in domains:
-                domains.append(host)
-    return domains, prefixes
-
-
-def _host_matches(url: str, domains: list[str]) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
-    except Exception:
-        return False
-    if not host:
-        return False
-    for d in domains:
-        dl = d.lower().strip().lstrip(".").removeprefix("www.")
-        if host == dl or host.endswith("." + dl):
-            return True
-    return False
-
-
-def _path_matches(url: str, prefixes: list[str]) -> bool:
-    if not prefixes:
-        return True
-    try:
-        path = (urlparse(url).path or "").lower()
-    except Exception:
-        return False
-    return any(path.startswith(p) for p in prefixes)
-
-
 def _clean_url(url: str) -> str:
     return (url or "").strip().rstrip(".,;:!?)>]»\"'")
 
 
 async def _resolve_grounding_redirect(client: httpx.AsyncClient, uri: str) -> str:
-    u = _clean_url(uri)
+    u = uri.strip()
     if not u.startswith(("http://", "https://")):
         return ""
     try:
         host = (urlparse(u).hostname or "").lower()
     except Exception:
         return ""
-    if _REDIRECT_HOST not in host:
+    if host != _REDIRECT_HOST:
         return u
     try:
         resp = await client.head(u, follow_redirects=False, timeout=3.5)
         loc = str(resp.headers.get("location") or "").strip()
         if loc.startswith(("http://", "https://")):
-            return _clean_url(loc)
+            return loc
     except Exception:
         pass
     try:
         async with client.stream("GET", u, follow_redirects=False, timeout=3.5) as resp:
             loc = str(resp.headers.get("location") or "").strip()
             if loc.startswith(("http://", "https://")):
-                return _clean_url(loc)
+                return loc
     except Exception:
         pass
     return ""
@@ -251,12 +207,13 @@ async def gemini_web_search(
     """Search the live Google index via Gemini `google_search` grounding and resolve verified URLs."""
     q_raw = (query or "").strip()
     if not q_raw:
-        return {"query": "", "answer": "", "results": [], "images": [], "backend": "none"}
+        return {"query": "", "answer": "", "results": [], "images": [], "backend": "none", "grounding_count": 0, "generated_url_count": 0}
 
     t0 = time.monotonic()
     n_res = max(1, min(12, int(max_results or 5)))
 
-    site_doms, site_prefixes = _extract_site_domains(q_raw)
+    scope = DomainScope.build(q_raw, include_domains, exclude_domains)
+    _, site_doms, site_prefixes = extract_site_constraints(q_raw)
     eff_inc: list[str] = []
     for d in [*(include_domains or []), *site_doms]:
         dc = str(d or "").strip().lower().removeprefix("www.")
@@ -270,7 +227,8 @@ async def gemini_web_search(
         from .free_web_search import free_image_search
 
         img_task = asyncio.create_task(
-            free_image_search(q_raw, max_results=max(8, n_res), allow_nsfw=allow_nsfw, time_range=time_range, timeout=min(timeout, 16.0))
+            free_image_search(q_raw, max_results=max(8, n_res), allow_nsfw=allow_nsfw, time_range=time_range,
+                              include_domains=include_domains, exclude_domains=exclude_domains, timeout=min(timeout, 16.0))
         )
 
     constraints: list[str] = []
@@ -322,7 +280,8 @@ async def gemini_web_search(
         answer_txt = _extract_parts_text(data)
         c0 = (data.get("candidates") or [{}])[0]
         gm = c0.get("groundingMetadata") or {}
-        raw_chunks = [ch for ch in (gm.get("groundingChunks") or []) if isinstance(ch, dict) and isinstance(ch.get("web"), dict)]
+        raw_chunks = [(i, ch["web"]) for i, ch in enumerate(gm.get("groundingChunks") or [])
+                      if isinstance(ch, dict) and isinstance(ch.get("web"), dict)]
         supports = [s for s in (gm.get("groundingSupports") or []) if isinstance(s, dict)]
 
         # Map grounding chunk index -> supporting text excerpts from the grounded answer
@@ -338,21 +297,21 @@ async def gemini_web_search(
         # Resolve grounding redirect URLs concurrently so Slavik gets clean canonical URLs
         resolve_cap = min(len(raw_chunks), n_res + 4)
         resolved_urls = await asyncio.gather(
-            *(_resolve_grounding_redirect(cl, str((ch.get("web") or {}).get("uri") or "")) for ch in raw_chunks[:resolve_cap]),
+            *(_resolve_grounding_redirect(cl, str(web.get("uri") or "")) for _, web in raw_chunks[:resolve_cap]),
             return_exceptions=True,
         )
 
         rows: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
         provider_id = f"gemini_google_search:{used_mdl}"
-        for idx_c, (ch, res_u) in enumerate(zip(raw_chunks[:resolve_cap], resolved_urls)):
+        for (idx_c, web), res_u in zip(raw_chunks[:resolve_cap], resolved_urls):
             if isinstance(res_u, BaseException) or not res_u:
                 continue
             u_clean = str(res_u)
-            if u_clean in seen_urls:
+            if not scope.allows(u_clean) or canonicalize_url(u_clean) in seen_urls:
                 continue
-            seen_urls.add(u_clean)
-            title = str((ch.get("web") or {}).get("title") or "").strip()
+            seen_urls.add(canonicalize_url(u_clean))
+            title = str(web.get("title") or "").strip()
             if not title:
                 title = (urlparse(u_clean).hostname or "").removeprefix("www.") or u_clean[:80]
             snips = chunk_snippets.get(idx_c) or []
@@ -364,7 +323,9 @@ async def gemini_web_search(
                 "url": u_clean,
                 "provider": provider_id,
                 "providers": [provider_id],
-                "provider_rank": len(rows) + 1,
+                "provider_rank": idx_c + 1,
+                "provider_ranks": {provider_id: idx_c + 1},
+                "chunk_index": idx_c,
                 "discovery": "grounding_chunk",
                 "published_date": "",
                 "published_at": None,
@@ -377,37 +338,28 @@ async def gemini_web_search(
 
         # Add any URLs cited in the generated answer text, explicitly tagged as generated_text
         for lbl, u_txt in _extract_urls_from_text(answer_txt):
-            if u_txt in seen_urls:
+            if not scope.allows(u_txt) or canonicalize_url(u_txt) in seen_urls:
                 continue
-            seen_urls.add(u_txt)
+            seen_urls.add(canonicalize_url(u_txt))
             rows.append({
                 "title": lbl[:160],
                 "url": u_txt,
                 "provider": provider_id,
-                "providers": [provider_id],
+                "providers": [],
+                "provider_ranks": {},
                 "provider_rank": len(rows) + 1,
                 "discovery": "generated_text",
                 "published_date": "",
                 "published_at": None,
                 "date_source": None,
-                "score": 0.72,
+                "score": 0.0,
                 "content": "",
                 "content_kind": "url_only",
                 "snippet_kind": "url_only",
             })
 
-        # Apply strict domain & path-prefix filters
-        filtered: list[dict[str, Any]] = []
-        for r in rows:
-            u = r["url"]
-            if eff_exc and _host_matches(u, eff_exc):
-                continue
-            if eff_inc and not _host_matches(u, eff_inc):
-                continue
-            if site_prefixes and not _path_matches(u, site_prefixes):
-                continue
-            filtered.append(r)
-
+        filtered = rows[:n_res]
+        grounding_count = sum(r["discovery"] == "grounding_chunk" for r in filtered)
         images: list[dict[str, Any]] = []
         if img_task is not None:
             try:
@@ -419,7 +371,9 @@ async def gemini_web_search(
         return {
             "query": q_raw,
             "answer": answer_txt[:2200],
-            "results": filtered[:n_res],
+            "results": filtered,
+            "grounding_count": grounding_count,
+            "generated_url_count": len(filtered) - grounding_count,
             "images": images,
             "backend": provider_id,
             "search_queries": list(gm.get("webSearchQueries") or [])[:5],
