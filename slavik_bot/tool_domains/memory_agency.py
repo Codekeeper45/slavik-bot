@@ -22,6 +22,7 @@ MEMORY_TOOL_NAMES: frozenset[str] = frozenset({
     "remember",
     "memory_change",
     "forget_me",
+    "dossier",
 })
 
 
@@ -940,6 +941,184 @@ async def handle_memory_tool(
             return json.dumps({"ok": False, "error": "stale_ref", "detail": str(vce), "current": vce.current_item}, ensure_ascii=False)
         except Exception as exc:
             return f"Ошибка memory_change: {exc}"
+
+    if name == "dossier":
+        if c.memory_engine is None:
+            return json.dumps({"ok": False, "error": "MemoryEngine не инициализирован"}, ensure_ascii=False)
+        from ..memory_engine.dossiers import (
+            get_dossier_360,
+            list_chat_dossiers,
+            make_entity_key,
+            remove_dossier_field,
+            upsert_dossier_fields,
+            upsert_relation,
+        )
+
+        act = str(args.get("action") or "read").strip().lower()
+        extra_cids = list(getattr(c, "shared_group_ids", None) or ()) if getattr(c, "is_dm", False) else []
+
+        async def _resolve_endpoint(raw_target: str, kind_hint: str = "") -> tuple[str, int, str, str, str]:
+            """Resolve target string to (entity_key, user_id, entity_kind, display_name, username)."""
+            t_str = str(raw_target or "").strip()
+            kh = str(kind_hint or "").strip().lower()
+            if not t_str:
+                return f"u:{int(c.sender_id)}", int(c.sender_id), "person", str(c.sender_name or ""), ""
+            if re.fullmatch(r"(?:u:\d+|(?:oc|canon|bot):[a-zа-яё0-9_]+)", t_str.lower()):
+                ek_r = t_str.lower()
+                if ek_r.startswith("u:"):
+                    return ek_r, int(ek_r.split(":", 1)[1]), "person", "", ""
+                return ek_r, 0, ek_r.split(":", 1)[0], t_str.split(":", 1)[1], ""
+            if kh in ("oc", "canon", "bot"):
+                return make_entity_key(kh, name_or_slug=t_str), 0, kh, t_str[:64], ""
+            # Try resolving as a chat member first (for person or unspecified kind)
+            try:
+                t_uid, t_name, t_uname = await executor._resolve_user(t_str)
+                if t_uid and int(t_uid) > 0:
+                    return f"u:{int(t_uid)}", int(t_uid), "person", str(t_name or t_str)[:64], str(t_uname or "")[:64]
+            except Exception:
+                pass
+            # Fallback: existing OC/canon/bot dossier match
+            existing_d = await get_dossier_360(
+                c.memory_engine, c.chat_id, query=t_str, extra_chat_ids=extra_cids, include_slavik_private=False
+            )
+            if existing_d:
+                return (
+                    str(existing_d["entity_key"]),
+                    int(existing_d.get("user_id") or 0),
+                    str(existing_d.get("entity_kind") or "oc"),
+                    str(existing_d.get("display_name") or t_str)[:64],
+                    str(existing_d.get("username") or "")[:64],
+                )
+            fallback_kind = kh if kh in ("oc", "canon", "bot") else ("bot" if any(b in t_str.lower() for b in ("астра", "нявка", "гемини", "дипсик", "квен", "кодекс", "gpt", "бот")) else "oc")
+            return make_entity_key(fallback_kind, name_or_slug=t_str), 0, fallback_kind, t_str[:64], ""
+
+        if act == "list":
+            res_l = await list_chat_dossiers(
+                c.memory_engine,
+                c.chat_id,
+                entity_kind=str(args.get("entity_kind") or ""),
+                include_relations=bool(args.get("include_relations", True)),
+                extra_chat_ids=extra_cids,
+                limit=40,
+            )
+            return json.dumps(res_l, ensure_ascii=False)
+
+        if act == "read":
+            target_s = str(args.get("target") or "").strip()
+            kh = str(args.get("entity_kind") or "").strip().lower()
+            pub_v = bool(args.get("public_view", False))
+            if not target_s:
+                res_d = await get_dossier_360(
+                    c.memory_engine,
+                    c.chat_id,
+                    user_id=int(c.sender_id),
+                    extra_chat_ids=extra_cids,
+                    include_slavik_private=(not pub_v),
+                )
+            else:
+                ek, uid_r, _ekind, _dn, _un = await _resolve_endpoint(target_s, kh)
+                res_d = await get_dossier_360(
+                    c.memory_engine,
+                    c.chat_id,
+                    entity_key=ek,
+                    user_id=uid_r,
+                    query=target_s,
+                    extra_chat_ids=extra_cids,
+                    include_slavik_private=(not pub_v),
+                )
+            if not res_d:
+                return json.dumps({"ok": False, "found": False, "target": target_s or str(c.sender_id)}, ensure_ascii=False)
+            return json.dumps({"ok": True, "found": True, "dossier": res_d}, ensure_ascii=False)
+
+        if act == "update":
+            target_s = str(args.get("target") or "").strip()
+            kh = str(args.get("entity_kind") or "").strip().lower()
+            ek, uid_r, ekind, dn_r, un_r = await _resolve_endpoint(target_s, kh)
+            if kh == "person" and uid_r <= 0:
+                cands_u = list(getattr(executor, "_last_resolve_candidates", None) or [])[:5]
+                return json.dumps(
+                    {"ok": False, "error": "target_user_not_found", "target": target_s, "candidates": cands_u},
+                    ensure_ascii=False,
+                )
+            own_uid = 0
+            owner_s = str(args.get("owner_user") or "").strip()
+            if owner_s:
+                try:
+                    ou, _, _ = await executor._resolve_user(owner_s)
+                    own_uid = int(ou or 0)
+                except Exception:
+                    own_uid = 0
+            elif ekind == "oc" and not target_s:
+                own_uid = int(c.sender_id)
+            sec_arg = str(args.get("section") or "identity").strip().lower()
+            fields_arg = args.get("fields") if isinstance(args.get("fields"), dict) else None
+            secs_arg = args.get("sections") if isinstance(args.get("sections"), dict) else None
+            if not fields_arg and not secs_arg:
+                return json.dumps({"ok": False, "error": "нужен непустой fields={...} или sections={...}"}, ensure_ascii=False)
+            res_u = await upsert_dossier_fields(
+                c.memory_engine,
+                chat_id=int(c.chat_id),
+                entity_kind=ekind,
+                entity_key=ek,
+                user_id=uid_r,
+                owner_user_id=own_uid,
+                display_name=dn_r,
+                raw_display_name=(str(c.sender_name or "") if (uid_r == int(c.sender_id)) else dn_r),
+                username=un_r,
+                visual_entity_slug=str(args.get("visual_entity_slug") or ""),
+                section=sec_arg,
+                fields=fields_arg,
+                sections_patch=secs_arg,
+                stance=str(args.get("stance") or "peer_report"),
+                actor_uid=int(c.sender_id),
+                is_admin=bool(c.is_owner),
+                source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),
+            )
+            if res_u.get("ok") and res_u.get("entity_key"):
+                record_call_effect("written_refs", [f"D-{res_u['entity_key']}"])
+            return json.dumps(res_u, ensure_ascii=False)
+
+        if act == "remove_field":
+            target_s = str(args.get("target") or "").strip()
+            ek, _uid_r, _ekind, _dn, _un = await _resolve_endpoint(target_s, str(args.get("entity_kind") or ""))
+            res_rm = await remove_dossier_field(
+                c.memory_engine,
+                chat_id=int(c.chat_id),
+                entity_key=ek,
+                section=str(args.get("section") or ""),
+                field_name=str(args.get("field_name") or ""),
+                actor_uid=int(c.sender_id),
+                is_admin=bool(c.is_owner),
+            )
+            return json.dumps(res_rm, ensure_ascii=False)
+
+        if act == "link":
+            src_s = str(args.get("src") or "").strip()
+            dst_s = str(args.get("dst") or "").strip()
+            if not src_s or not dst_s:
+                return json.dumps({"ok": False, "error": "для link нужны src и dst"}, ensure_ascii=False)
+            sk, _suid, _skind, slbl, _ = await _resolve_endpoint(src_s)
+            dk, _duid, _dkind, dlbl, _ = await _resolve_endpoint(dst_s)
+            res_lk = await upsert_relation(
+                c.memory_engine,
+                chat_id=int(c.chat_id),
+                src_key=sk,
+                dst_key=dk,
+                src_label=slbl or src_s,
+                dst_label=dlbl or dst_s,
+                rel_type=str(args.get("rel_type") or "relation"),
+                status=str(args.get("status") or "active"),
+                ship_name=str(args.get("ship_name") or ""),
+                note=str(args.get("note") or ""),
+                actor_uid=int(c.sender_id),
+                is_admin=bool(c.is_owner),
+                source_msg_id=int(args.get("source_msg_id") or c.msg_id or 0),
+            )
+            if res_lk.get("ok") and res_lk.get("id"):
+                record_call_effect("written_refs", [f"REL-{res_lk['id']}"])
+            return json.dumps(res_lk, ensure_ascii=False)
+
+        return json.dumps({"ok": False, "error": f"неизвестный action={act}"}, ensure_ascii=False)
 
     if name == "forget_me":
         if c.memory_engine is None:

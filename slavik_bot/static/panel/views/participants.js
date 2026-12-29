@@ -265,6 +265,229 @@ function renderPersonCard(host, cid, data, reloadSelf, reloadList) {
     ),
   );
 
+  // Structured Dossier, Boundaries, Owned OCs & Relations (v37.28)
+  const dos = data.dossier || {};
+  const dSecs = dos.sections || {};
+  const dIdent = dSecs.identity || {};
+  const dApp = dSecs.appearance || {};
+  const dChar = dSecs.character || {};
+  const dIntr = dSecs.interests || {};
+  const dBound = dSecs.boundaries || {};
+  const dLore = dSecs.lore || {};
+  const dRels = dos.relations || [];
+  const dOcs = dos.owned_ocs || [];
+
+  const dosPronInp = el("input", { class: "inp", placeholder: "she/it, он/его...", value: dIdent.pronouns || "" });
+  const dosAgeInp = el("input", { class: "inp", placeholder: "возраст / пометка...", value: dIdent.age_note || "" });
+  const dosRoleInp = el("input", { class: "inp", placeholder: "роль в чате...", value: dIdent.role || "" });
+  const dosAppInp = el("input", { class: "inp", placeholder: "внешность / образ для артов...", value: dApp.summary || "" });
+  const dosVibeInp = el("input", { class: "inp", placeholder: "характер, вайб, стиль юмора...", value: dChar.vibe || "" });
+  const dosHobInp = el("input", {
+    class: "inp",
+    placeholder: "интересы / хобби через запятую...",
+    value: Array.isArray(dIntr.hobbies) ? dIntr.hobbies.join(", ") : (dIntr.hobbies || ""),
+  });
+  const dosLoreInp = el("input", { class: "inp", placeholder: "знаковый лор / мемы...", value: dLore.highlights || "" });
+  const dosMinorChk = el("input", { type: "checkbox" });
+  dosMinorChk.checked = Boolean(dBound.minor_flag);
+  const dosNoShipChk = el("input", { type: "checkbox" });
+  dosNoShipChk.checked = Boolean(dBound.no_shipping);
+  const dosNoNsfwChk = el("input", { type: "checkbox" });
+  dosNoNsfwChk.checked = Boolean(dBound.no_nsfw);
+  const dosRulesInp = el("input", {
+    class: "inp",
+    placeholder: "доп. границы/табу (через запятую)...",
+    value: Array.isArray(dBound.rules) ? dBound.rules.join(", ") : (dBound.rules || ""),
+  });
+
+  const saveDosBtn = el("button", { class: "btn primary sm", text: "Сохранить анкету" });
+  saveDosBtn.addEventListener("click", async () => {
+    try {
+      const splitList = (s) => String(s || "").split(",").map((x) => x.trim()).filter(Boolean);
+      const sections = {
+        identity: {
+          pronouns: dosPronInp.value.trim() || null,
+          age_note: dosAgeInp.value.trim() || null,
+          role: dosRoleInp.value.trim() || null,
+        },
+        appearance: { summary: dosAppInp.value.trim() || null },
+        character: { vibe: dosVibeInp.value.trim() || null },
+        interests: { hobbies: splitList(dosHobInp.value) },
+        lore: { highlights: dosLoreInp.value.trim() || null },
+        boundaries: {
+          minor_flag: dosMinorChk.checked ? true : null,
+          no_shipping: dosNoShipChk.checked ? true : null,
+          no_nsfw: dosNoNsfwChk.checked ? true : null,
+          rules: splitList(dosRulesInp.value),
+        },
+      };
+      await apiFetch(`/api/v2/chats/${cid}/dossiers/${encodeURIComponent(`u:${uid}`)}`, {
+        method: "PATCH",
+        body: {
+          entity_kind: "person",
+          user_id: uid,
+          display_name: dnInp.value.trim() || port.display_name || `user_${uid}`,
+          username: unInp.value.trim().replace(/^@/, "") || port.username || "",
+          sections,
+          merge_lists: false,
+        },
+      });
+      toast("Анкета сохранена", "ok");
+      reloadSelf();
+    } catch (e) {
+      toast(e.message, "danger");
+    }
+  });
+
+  // Relations & Ships list + quick add
+  const relDstInp = el("input", { class: "inp", placeholder: "Второй участник (u:123 или oc:name)..." });
+  const relNameInp = el("input", { class: "inp", placeholder: "Название шипа/связи (Риялок)..." });
+  const relTypeSel = el(
+    "select",
+    { class: "sel" },
+    ...["ship", "friend", "rival", "owner_of", "family", "meme_pair"].map((t) => el("option", { value: t, text: t })),
+  );
+  const relStatusSel = el(
+    "select",
+    { class: "sel" },
+    ...["canon", "mutual", "joke", "one_sided", "vetoed_by_target", "rejected", "past"].map((s) => el("option", { value: s, text: s })),
+  );
+  const relAddBtn = el("button", { class: "btn sm", text: "Добавить связь" });
+  relAddBtn.addEventListener("click", async () => {
+    const dstRaw = relDstInp.value.trim();
+    if (!dstRaw) return toast("Укажи второго участника или персонажа", "warn");
+    const dstKey = /^(?:u:\d+|(?:oc|canon|bot):)/i.test(dstRaw) ? dstRaw.toLowerCase() : `oc:${dstRaw.toLowerCase().replace(/[^a-zа-яё0-9_]+/gi, "_")}`;
+    try {
+      await apiFetch(`/api/v2/chats/${cid}/relations`, {
+        method: "POST",
+        body: {
+          src_key: `u:${uid}`,
+          dst_key: dstKey,
+          src_label: port.display_name || `user_${uid}`,
+          dst_label: dstRaw,
+          rel_type: relTypeSel.value,
+          status: relStatusSel.value,
+          ship_name: relNameInp.value.trim(),
+        },
+      });
+      toast("Связь добавлена", "ok");
+      reloadSelf();
+    } catch (e) {
+      toast(e.message, "danger");
+    }
+  });
+
+  const relCardsList = el("div", { class: "item-list" });
+  if (!dRels.length) {
+    relCardsList.appendChild(el("div", { class: "muted", text: "Явных связей и шипов пока нет." }));
+  } else {
+    for (const r of dRels) {
+      const stCls = r.status === "vetoed_by_target" || r.status === "rejected" ? "danger" : (r.status === "canon" || r.status === "mutual" ? "ok" : "accent");
+      relCardsList.appendChild(
+        el("div", { class: "item-row row", style: "justify-content:space-between; align-items:center" },
+          el("div", { class: "row", style: "gap:6px; flex-wrap:wrap" },
+            el("strong", { text: `${r.src_label} × ${r.dst_label}` }),
+            r.ship_name ? el("span", { class: "badge", text: `«${r.ship_name}»` }) : null,
+            el("span", { class: `badge ${stCls}`, text: `${r.rel_type}:${r.status}` }),
+            r.note ? el("span", { class: "muted", text: r.note }) : null,
+          ),
+          el("button", {
+            type: "button",
+            class: "btn danger sm",
+            text: "✕",
+            onclick: async () => {
+              try {
+                await apiFetch(`/api/v2/chats/${cid}/relations/${r.id}`, { method: "DELETE" });
+                toast("Связь удалена");
+                reloadSelf();
+              } catch (e) {
+                toast(e.message, "danger");
+              }
+            },
+          }),
+        ),
+      );
+    }
+  }
+
+  // Owned OCs quick creator
+  const ocNameInp = el("input", { class: "inp", placeholder: "Имя ОСа / персонажа..." });
+  const ocAppInp = el("input", { class: "inp", placeholder: "Краткий образ / характер ОСа..." });
+  const ocAddBtn = el("button", { class: "btn sm", text: "Добавить ОСа" });
+  ocAddBtn.addEventListener("click", async () => {
+    const nm = ocNameInp.value.trim();
+    if (!nm) return toast("Введи имя ОСа", "warn");
+    const slug = nm.toLowerCase().replace(/[^a-zа-яё0-9_]+/gi, "_").replace(/^_+|_+$/g, "") || "oc";
+    try {
+      await apiFetch(`/api/v2/chats/${cid}/dossiers/${encodeURIComponent(`oc:${slug}`)}`, {
+        method: "PATCH",
+        body: {
+          entity_kind: "oc",
+          owner_user_id: uid,
+          display_name: nm,
+          sections: {
+            identity: { role: "OC" },
+            appearance: { summary: ocAppInp.value.trim() || null },
+          },
+        },
+      });
+      toast(`ОС «${nm}» добавлен`, "ok");
+      reloadSelf();
+    } catch (e) {
+      toast(e.message, "danger");
+    }
+  });
+
+  host.appendChild(
+    el("div", { class: "card col", style: "gap:10px" },
+      el("div", { class: "card-head" },
+        el("h3", { class: "card-title", text: "Анкета, границы, ОСы и связи" }),
+        saveDosBtn,
+      ),
+      el("div", { class: "grid-3" },
+        el("div", {}, el("label", { class: "lbl", text: "Местоимения" }), dosPronInp),
+        el("div", {}, el("label", { class: "lbl", text: "Возраст / группа" }), dosAgeInp),
+        el("div", {}, el("label", { class: "lbl", text: "Роль в чате" }), dosRoleInp),
+      ),
+      el("div", { class: "grid-2" },
+        el("div", {}, el("label", { class: "lbl", text: "Образ / внешность (для артов)" }), dosAppInp),
+        el("div", {}, el("label", { class: "lbl", text: "Характер и стиль" }), dosVibeInp),
+      ),
+      el("div", { class: "grid-2" },
+        el("div", {}, el("label", { class: "lbl", text: "Интересы / хобби" }), dosHobInp),
+        el("div", {}, el("label", { class: "lbl", text: "Лор и мемы" }), dosLoreInp),
+      ),
+      el("div", { class: "row", style: "gap:14px; flex-wrap:wrap; align-items:center" },
+        el("label", { class: "row", style: "gap:6px; cursor:pointer" }, dosMinorChk, el("span", { text: "⛔ Несовершеннолетний" })),
+        el("label", { class: "row", style: "gap:6px; cursor:pointer" }, dosNoShipChk, el("span", { text: "⛔ Не шипперить" })),
+        el("label", { class: "row", style: "gap:6px; cursor:pointer" }, dosNoNsfwChk, el("span", { text: "⛔ Без 18+" })),
+        el("div", { style: "flex:1; min-width:200px" }, dosRulesInp),
+      ),
+      el("div", { class: "col", style: "gap:6px; margin-top:4px" },
+        el("label", { class: "lbl", text: `Связи и шипы (${dRels.length})` }),
+        el("div", { class: "row", style: "gap:6px; flex-wrap:wrap" },
+          el("div", { style: "flex:1; min-width:150px" }, relDstInp),
+          el("div", { style: "width:140px" }, relNameInp),
+          el("div", { style: "width:110px" }, relTypeSel),
+          el("div", { style: "width:140px" }, relStatusSel),
+          relAddBtn,
+        ),
+        relCardsList,
+      ),
+      el("div", { class: "col", style: "gap:6px; margin-top:4px" },
+        el("label", { class: "lbl", text: `Персонажи / ОСы участника (${dOcs.length})` }),
+        dOcs.length
+          ? el("div", { class: "row", style: "gap:6px; flex-wrap:wrap" }, ...dOcs.map((o) => el("span", { class: "badge ok", text: `${o.display_name}${o.summary ? ` — ${o.summary.slice(0, 48)}` : ""}` })))
+          : el("div", { class: "muted", text: "ОСов пока не привязано." }),
+        el("div", { class: "row", style: "gap:6px" },
+          el("div", { style: "width:180px" }, ocNameInp),
+          el("div", { style: "flex:1" }, ocAppInp),
+          ocAddBtn,
+        ),
+      ),
+    ),
+  );
+
   // Relationship Events Timeline (v10.6 shared history)
   const evKindSel = el(
     "select",

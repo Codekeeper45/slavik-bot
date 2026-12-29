@@ -163,6 +163,11 @@ async def forget_user(
                 await engine.conn.execute("DELETE FROM chat_people_directory WHERE chat_id = ? AND user_id = ?", (cid, uid))
             except Exception:
                 pass
+        try:
+            from .dossiers import erase_user_dossiers
+            await erase_user_dossiers(engine, cid, uid, all_chats=all_chats)
+        except Exception:
+            pass
         if alias_terms:
             cur_re = await engine.conn.execute(
                 "SELECT id, summary FROM relationship_events" if all_chats else "SELECT id, summary FROM relationship_events WHERE chat_id = ?",

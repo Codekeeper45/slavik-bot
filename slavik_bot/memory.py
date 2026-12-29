@@ -84,7 +84,8 @@ _SYS_PORTRAIT_UPDATE = (
     '  "dynamic_note": "текущая динамика между нами или последний заметный момент (60-150 симв)",\n'
     '  "respect": целое от -10 до 10,\n'
     '  "trust": целое от -10 до 10,\n'
-    '  "friction": целое от 0 до 10\n'
+    '  "friction": целое от 0 до 10,\n'
+    '  "dossier": {"identity": {"pronouns": "...", "age_note": "...", "role": "..."}, "character": {"vibe": "...", "speech_style": "..."}, "interests": {"hobbies": ["..."], "pets": ["..."]}, "boundaries": {"no_shipping": true}} // опционально: ТОЛЬКО явно сказанные самим участником факты (если нового нет — {})\n'
     "}"
 )
 _SYS_REFLECT_EPISODE = (
@@ -1666,6 +1667,28 @@ class MemoryManager:
             )
             if not up_res.get("ok") or up_res.get("rejected"):
                 return False
+        # v37.28: Sync zero-token Telegram nick signals & optional sparse dossier fields (never overwrites self/admin/veto!)
+        try:
+            from .memory_engine.dossiers import sync_person_nick_signals, upsert_dossier_fields
+            await sync_person_nick_signals(self.memory_engine, storage_chat_id, user_id, display_name, username)
+            dos_patch = obj.get("dossier")
+            if isinstance(dos_patch, dict) and dos_patch:
+                await upsert_dossier_fields(
+                    self.memory_engine,
+                    chat_id=storage_chat_id,
+                    entity_kind="person",
+                    user_id=user_id,
+                    display_name=who_name,
+                    raw_display_name=display_name,
+                    username=username,
+                    sections_patch=dos_patch,
+                    stance="inferred",
+                    authority_tier=1,
+                    actor_uid=0,
+                    is_admin=False,
+                )
+        except Exception as _dos_e:
+            log.debug("portrait dossier sync skipped: %s", _dos_e)
         emit_event(
             "memory_extract_user",
             chat_id=chat_id,

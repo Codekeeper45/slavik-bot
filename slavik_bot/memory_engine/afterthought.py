@@ -53,6 +53,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
 9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
 10. В `used_in_reply` (ОБЯЗАТЕЛЬНО проверь каждый эпизод, где есть строки `Показано для #reply_id M-memory_id`!): укажи КАЖДОЕ показанное воспоминание `M-memory_id`, чей факт, кличка, хобби, прошлый эпизод, черта человека или локальный мем реально отразился в доставленной реплике Славика `#reply_id` (даже если Славик перефразировал его или мягко обыграл в шутке). `reply_id` и `memory_id` — целые числа (например `M-456` → `456`), `quote` — точная дословная подстрока длиной от 6 символов прямо из текста `Доставлено #reply_id`. Не игнорируй это поле! Возвращай `[]` ТОЛЬКО если ни одна деталь показанных воспоминаний вообще не отразилась в ответе.
 11. В `self_reflections` — максимум 1 живая запись о самом Славике (`category`: `taste|view|pet_peeve|habit`, `topic`, `statement`, `msg_id`), ТОЛЬКО если в этом разговоре у Славика реально оформился вкус, личная позиция, привязанность или то, что его зацепило (НЕ бытовые мелочи вроде часового пояса или «подтвердил, что помнит»!). Иначе `[]`.
+12. В `dossier_updates` (опционально, до 3 шт.) — ТОЛЬКО явные анкетные факты/границы, прямо названные в диалоге (`user_id`, `section`: `identity|appearance|character|interests|boundaries|lore`, `fields`: `{...}`, `stance`: `self_confirmed|peer_report|vetoed_by_target`, `msg_id`). В `relation_updates` (опционально, до 3 шт.) — явные шипы/связи и вето (`src_uid`, `dst_uid` или `dst_label`, `rel_type`: `ship|friend|rival|owner_of`, `status`: `canon|mutual|joke|vetoed_by_target`, `ship_name`, `note`, `msg_id`).
 
 Верни СТРОГО валидный JSON:
 {
@@ -75,7 +76,9 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
   "used_in_reply": [{"reply_id": 123, "memory_id": 456, "quote": "дословный фрагмент ответа с уникальной деталью памяти"}],
   "self_reflections": [
     {"category": "taste", "topic": "короткая тема", "statement": "живое мнение, вкус или личная зацепка Славика от 1-го лица", "msg_id": 30345, "salience": 7}
-  ]
+  ],
+  "dossier_updates": [],
+  "relation_updates": []
 }"""
 
 
@@ -122,6 +125,8 @@ def verify_afterthought_output(
         "visual_memories": [],
         "lessons": [],
         "self_reflections": [],
+        "dossier_updates": [],
+        "relation_updates": [],
     }
 
     def _clean_refs(raw_refs: Any) -> list[str]:
@@ -265,6 +270,58 @@ def verify_afterthought_output(
             "statement": st,
             "msg_id": mid,
             "salience": max(6, min(9, _to_int(sr.get("salience")) or 7)),
+        })
+        kept += 1
+
+    from .dossiers import DOSSIER_SECTIONS, FIELD_STANCES, RELATION_STATUSES, RELATION_TYPES
+    for du in (data.get("dossier_updates") or [])[:3]:
+        if not isinstance(du, dict):
+            dropped += 1
+            continue
+        uid_d = _to_int(du.get("user_id"))
+        mid_d = _to_int(du.get("msg_id"))
+        sec_d = str(du.get("section") or "").strip().lower()
+        flds = du.get("fields")
+        stance_d = str(du.get("stance") or "peer_report").strip().lower()
+        if stance_d not in FIELD_STANCES:
+            stance_d = "peer_report"
+        if uid_d <= 0 or uid_d not in valid_user_ids or sec_d not in DOSSIER_SECTIONS or not isinstance(flds, dict) or not flds or (mid_d > 0 and mid_d not in valid_msg_ids):
+            dropped += 1
+            continue
+        out["dossier_updates"].append({
+            "user_id": uid_d,
+            "section": sec_d,
+            "fields": flds,
+            "stance": stance_d,
+            "msg_id": mid_d,
+        })
+        kept += 1
+
+    for ru in (data.get("relation_updates") or [])[:3]:
+        if not isinstance(ru, dict):
+            dropped += 1
+            continue
+        src_u = _to_int(ru.get("src_uid"))
+        dst_u = _to_int(ru.get("dst_uid"))
+        dst_l = re.sub(r"\s+", " ", str(ru.get("dst_label") or "")).strip()[:64]
+        mid_r = _to_int(ru.get("msg_id"))
+        rt_r = str(ru.get("rel_type") or "relation").strip().lower()
+        st_r = str(ru.get("status") or "active").strip().lower()
+        if rt_r not in RELATION_TYPES or st_r not in RELATION_STATUSES:
+            dropped += 1
+            continue
+        if src_u <= 0 or src_u not in valid_user_ids or (dst_u <= 0 and not dst_l) or (dst_u > 0 and dst_u not in valid_user_ids) or (mid_r > 0 and mid_r not in valid_msg_ids):
+            dropped += 1
+            continue
+        out["relation_updates"].append({
+            "src_uid": src_u,
+            "dst_uid": dst_u,
+            "dst_label": dst_l,
+            "rel_type": rt_r,
+            "status": st_r,
+            "ship_name": re.sub(r"\s+", " ", str(ru.get("ship_name") or "")).strip()[:64],
+            "note": re.sub(r"\s+", " ", str(ru.get("note") or "")).strip()[:200],
+            "msg_id": mid_r,
         })
         kept += 1
 
@@ -602,7 +659,7 @@ async def run_chat_afterthought(
         chat_id=cid,
     )
 
-    applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "resolved_open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0}
+    applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "resolved_open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0, "dossiers": 0, "relations": 0}
     raw_res_loops = parsed.get("resolve_open_loops")
     if isinstance(raw_res_loops, list) and valid_open_loop_ids:
         for rl_raw in raw_res_loops[:8]:
@@ -752,6 +809,46 @@ async def run_chat_afterthought(
                 await db.set_setting(last_sr_key, str(int(time.time())))
         except Exception:
             pass
+
+    if verified.get("dossier_updates") or verified.get("relation_updates"):
+        from .dossiers import make_entity_key, upsert_dossier_fields, upsert_relation
+        for du in verified.get("dossier_updates") or ():
+            try:
+                r_du = await upsert_dossier_fields(
+                    memory_engine,
+                    chat_id=cid,
+                    entity_kind="person",
+                    user_id=du["user_id"],
+                    section=du["section"],
+                    fields=du["fields"],
+                    stance=du["stance"],
+                    actor_uid=(du["user_id"] if du["stance"] in ("self_confirmed", "vetoed_by_target") else 0),
+                    source_msg_id=du["msg_id"],
+                )
+                if r_du.get("ok") and r_du.get("updated_fields"):
+                    applied["dossiers"] += 1
+            except Exception:
+                pass
+        for ru in verified.get("relation_updates") or ():
+            try:
+                dk = f"u:{ru['dst_uid']}" if ru["dst_uid"] > 0 else make_entity_key("oc", name_or_slug=ru["dst_label"])
+                r_ru = await upsert_relation(
+                    memory_engine,
+                    chat_id=cid,
+                    src_key=f"u:{ru['src_uid']}",
+                    dst_key=dk,
+                    dst_label=ru["dst_label"],
+                    rel_type=ru["rel_type"],
+                    status=ru["status"],
+                    ship_name=ru["ship_name"],
+                    note=ru["note"],
+                    actor_uid=(ru["src_uid"] if ru["status"] == "vetoed_by_target" else 0),
+                    source_msg_id=ru["msg_id"],
+                )
+                if r_ru.get("ok"):
+                    applied["relations"] += 1
+            except Exception:
+                pass
 
     await db.set_setting(cursor_key, str(max_fb_id))
     in_tok = int((res or {}).get("prompt_tokens") or 0)

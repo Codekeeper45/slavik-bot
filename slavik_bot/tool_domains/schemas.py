@@ -687,6 +687,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "dossier",
+            "description": "КОГДА: анкеты людей/ОСов/персонажей/ботов + границы и шипы. read (public_view=true для показа юзеру), list, update (section+fields/sections), remove_field, link (src, dst, rel_type, status, ship_name, note).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "list", "update", "remove_field", "link"]},
+                    "target": {"type": "string"},
+                    "entity_kind": {"type": "string", "enum": ["person", "oc", "canon", "bot"]},
+                    "owner_user": {"type": "string"},
+                    "visual_entity_slug": {"type": "string"},
+                    "section": {"type": "string", "enum": ["identity", "appearance", "character", "interests", "boundaries", "lore", "custom"]},
+                    "fields": {"type": "object"},
+                    "sections": {"type": "object"},
+                    "field_name": {"type": "string"},
+                    "stance": {"type": "string", "enum": ["self_confirmed", "mutual", "peer_report", "inferred", "vetoed_by_target"]},
+                    "public_view": {"type": "boolean"},
+                    "include_relations": {"type": "boolean"},
+                    "src": {"type": "string"},
+                    "dst": {"type": "string"},
+                    "rel_type": {"type": "string", "enum": ["ship", "friend", "rival", "owner_of", "family", "ally", "meme_pair", "teammate", "relation"]},
+                    "status": {"type": "string", "enum": ["canon", "mutual", "joke", "one_sided", "rejected", "vetoed_by_target", "past", "active"]},
+                    "ship_name": {"type": "string"},
+                    "note": {"type": "string"},
+                    "source_msg_id": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "reminders",
             "description": "КОГДА: напоминания UTC+5 и события (member_join/rejoin/leave).",
             "parameters": {
@@ -983,7 +1015,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "intent/world/creative/theory (Helium: смысл, логика, медиа, ход) | style (GLM: дерзость, панч) | muse. Зови сам при нужде.",
+            "description": "Советники: Helium (theory: смелые догадки/подборки/вайб по facts; world: мир/медиа/фандомы; creative/intent) | GLM (style: панч) | muse. Неси собранные facts к Helium.",
             "parameters": {
                 "type": "object",
                 "properties": {

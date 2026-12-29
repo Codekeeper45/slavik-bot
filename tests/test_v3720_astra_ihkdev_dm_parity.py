@@ -599,9 +599,9 @@ def test_b3_opencode_401_cooldown_and_memory_s2_attribution():
 
 @pytest.mark.asyncio
 async def test_dm_full_parity_owner_15_groups_and_non_owner_strict_isolation(tmp_path):
-    # 1. Static TOOL_SCHEMAS unchanged (55 tools, < 30850 chars) & augment_tools_for_dm works cleanly
-    assert len(TOOL_SCHEMAS) == 55
-    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 30_850
+    # 1. Static TOOL_SCHEMAS contract (56 tools incl. dossier, < 32500 chars) & augment_tools_for_dm works cleanly
+    assert len(TOOL_SCHEMAS) == 56
+    assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 32_500
     dm_tools = augment_tools_for_dm(TOOL_SCHEMAS)
     by_name = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in dm_tools}
     assert "chat_id" in by_name["chat_search"] and "chat_ids" in by_name["chat_search"]

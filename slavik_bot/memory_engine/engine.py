@@ -3414,9 +3414,55 @@ class MemoryEngine:
         dyn_sections: list[str] = []
         if portraits_out:
             from ..persona import format_relationship_vector
+            from .dossiers import format_dossier_compact_segments
             p_lines = []
             used_p = 0
             cap_p = max(250, int(pol.get("l3_portrait_char_budget", 2200)))
+            # Pre-load compact dossier + relation headers for active speakers (single fast ro_conn pass!)
+            _p_uids = [int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0]
+            _dossiers_by_uid: dict[int, dict[str, Any]] = {}
+            _rels_by_key: dict[str, list[dict[str, Any]]] = {}
+            if _p_uids:
+                try:
+                    _u_keys = [f"u:{u}" for u in _p_uids]
+                    _ph_u = ",".join("?" for _ in _u_keys)
+                    cur_ds = await self.ro_conn.execute(
+                        f"SELECT * FROM entity_dossiers WHERE scope_chat_id = ? AND entity_key IN ({_ph_u})",
+                        (cid, *_u_keys),
+                    )
+                    for dr in await cur_ds.fetchall():
+                        dd = dict(dr)
+                        _dossiers_by_uid[int(dd.get("user_id") or 0)] = dd
+                    # Also pull federated dossiers from peer chats if missing locally (e.g. DM!)
+                    _missing_keys = [k for k in _u_keys if int(k.split(":", 1)[1]) not in _dossiers_by_uid]
+                    if _missing_keys and peer_ids:
+                        _ph_m = ",".join("?" for _ in _missing_keys)
+                        _ph_p = ",".join("?" for _ in peer_ids)
+                        cur_df = await self.ro_conn.execute(
+                            f"""SELECT * FROM entity_dossiers
+                                WHERE scope_chat_id IN ({_ph_p}) AND share_scope = 'federated' AND entity_key IN ({_ph_m})
+                                ORDER BY updated_at DESC""",
+                            (*peer_ids, *_missing_keys),
+                        )
+                        for dr in await cur_df.fetchall():
+                            dd = dict(dr)
+                            duid = int(dd.get("user_id") or 0)
+                            if duid not in _dossiers_by_uid:
+                                _dossiers_by_uid[duid] = dd
+                    cur_rl = await self.ro_conn.execute(
+                        f"""SELECT src_key, dst_key, src_label, dst_label, rel_type, status, ship_name, note
+                            FROM entity_relations
+                            WHERE scope_chat_id = ? AND (src_key IN ({_ph_u}) OR dst_key IN ({_ph_u}))
+                            ORDER BY CASE status WHEN 'vetoed_by_target' THEN 0 WHEN 'canon' THEN 1 WHEN 'mutual' THEN 2 ELSE 3 END, updated_at DESC
+                            LIMIT 40""",
+                        (cid, *_u_keys, *_u_keys),
+                    )
+                    for rr in await cur_rl.fetchall():
+                        rd = dict(rr)
+                        _rels_by_key.setdefault(str(rd["src_key"]).lower(), []).append(rd)
+                        _rels_by_key.setdefault(str(rd["dst_key"]).lower(), []).append(rd)
+                except Exception:
+                    pass
             for p_idx, p in enumerate(portraits_out):
                 uid_p = int(p["user_id"])
                 is_own = bool(owner_id and uid_p == int(owner_id))
@@ -3433,6 +3479,17 @@ class MemoryEngine:
                 rel_part = f" [{rel}]" if rel else ""
                 p_ref_tag = f" [P-{p['id']} v{int(p.get('version_num') or 1)}]" if p.get("statement") else ""
                 segs: list[str] = []
+                # Inject compact dossier header (⛔ boundaries ALWAYS first!)
+                _dos_row = _dossiers_by_uid.get(uid_p)
+                _dos_rels = _rels_by_key.get(f"u:{uid_p}", ())
+                if _dos_row or _dos_rels:
+                    segs.extend(
+                        format_dossier_compact_segments(
+                            _dos_row or {"entity_key": f"u:{uid_p}", "sections": {}},
+                            _dos_rels,
+                            is_primary=is_primary,
+                        )
+                    )
                 _stmt_clean = str(p.get("statement") or "").strip()
                 _dn_clean = str(p.get("dynamic_note") or "").strip()
                 if _stmt_clean:

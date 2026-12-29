@@ -56,6 +56,30 @@ class RelEventCreateReq(BaseModel):
     salience: int = 6
 
 
+class DossierPatchReq(BaseModel):
+    entity_kind: str = "person"
+    user_id: int = 0
+    owner_user_id: int = 0
+    display_name: str = ""
+    username: str = ""
+    visual_entity_slug: str = ""
+    sections: dict[str, dict[str, Any]] = {}
+    share_scope: str = ""
+    merge_lists: bool = False
+
+
+class RelationUpsertReq(BaseModel):
+    src_key: str
+    dst_key: str
+    src_label: str = ""
+    dst_label: str = ""
+    rel_type: str = "ship"
+    status: str = "canon"
+    ship_name: str = ""
+    note: str = ""
+    source_msg_id: int = 0
+
+
 def _get_engine(pctx: PanelContext) -> MemoryEngine:
     eng = pctx.memory_engine or getattr(pctx.bot, "memory_engine", None)
     if eng is None:
@@ -212,12 +236,15 @@ def build_router(pctx: PanelContext) -> APIRouter:
             is_owner=(uid == owner_id_i),
         )
         g_ep, c_ep = await eng.get_memory_epoch(cid, uid)
+        from ...memory_engine.dossiers import get_dossier_360
+        dossier_360 = await get_dossier_360(eng, cid, user_id=uid, include_slavik_private=False)
         return {
             "chat_id": cid,
             "user_id": uid,
             "epochs": {"global": g_ep, "chat": c_ep},
             "aliases": aliases,
             "portrait": portrait,
+            "dossier": dossier_360,
             "relationship_stage": st_code,
             "relationship_stage_label": st_lbl,
             "relationship_events": rel_events,
@@ -345,5 +372,63 @@ def build_router(pctx: PanelContext) -> APIRouter:
         eng = _get_engine(pctx)
         rcpt = await eng.forget_user(chat_id=int(chat_id), user_id=int(user_id), all_chats=bool(req.all_chats))
         return {"ok": True, "receipt": rcpt}
+
+    @router.get("/chats/{chat_id}/dossiers")
+    async def list_dossiers_ep(chat_id: int, entity_kind: str = "", limit: int = 60) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        from ...memory_engine.dossiers import list_chat_dossiers
+        return await list_chat_dossiers(eng, int(chat_id), entity_kind=entity_kind, include_relations=True, limit=limit)
+
+    @router.patch("/chats/{chat_id}/dossiers/{entity_key:path}")
+    async def patch_dossier_ep(chat_id: int, entity_key: str, req: DossierPatchReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        from ...memory_engine.dossiers import upsert_dossier_fields
+        return await upsert_dossier_fields(
+            eng,
+            chat_id=int(chat_id),
+            entity_kind=req.entity_kind,
+            entity_key=entity_key,
+            user_id=int(req.user_id or 0),
+            owner_user_id=int(req.owner_user_id or 0),
+            display_name=req.display_name,
+            username=req.username,
+            visual_entity_slug=req.visual_entity_slug,
+            sections_patch=req.sections,
+            stance="admin",
+            authority_tier=int(AuthorityTier.ADMIN_POLICY),
+            actor_uid=int(pctx.settings.owner_id or 0),
+            is_admin=True,
+            share_scope=req.share_scope,
+            merge_lists=bool(req.merge_lists),
+        )
+
+    @router.post("/chats/{chat_id}/relations")
+    async def upsert_relation_ep(chat_id: int, req: RelationUpsertReq) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        from ...memory_engine.dossiers import upsert_relation
+        res = await upsert_relation(
+            eng,
+            chat_id=int(chat_id),
+            src_key=req.src_key,
+            dst_key=req.dst_key,
+            src_label=req.src_label,
+            dst_label=req.dst_label,
+            rel_type=req.rel_type,
+            status=req.status,
+            ship_name=req.ship_name,
+            note=req.note,
+            actor_uid=int(pctx.settings.owner_id or 0),
+            is_admin=True,
+            source_msg_id=int(req.source_msg_id or 0),
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("detail") or res.get("error") or "failed")
+        return res
+
+    @router.delete("/chats/{chat_id}/relations/{rel_id}")
+    async def delete_relation_ep(chat_id: int, rel_id: int) -> dict[str, Any]:
+        eng = _get_engine(pctx)
+        from ...memory_engine.dossiers import delete_relation
+        return await delete_relation(eng, chat_id=int(chat_id), rel_id=int(rel_id))
 
     return router

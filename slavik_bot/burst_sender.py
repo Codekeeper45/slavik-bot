@@ -122,8 +122,9 @@ def split_into_burst(
     if not raw:
         return []
     raw_len_cap = 1100 if is_dm else 900
-    # Never split if it contains fenced code blocks or long structured reports
-    if not burst_enabled or "```" in raw or len(raw) > raw_len_cap:
+    # Never split if it contains fenced code blocks, explicit [expand]/<blockquote> folds, or long structured reports
+    raw_low = raw.lower()
+    if not burst_enabled or "```" in raw or "[expand]" in raw_low or "<blockquote" in raw_low or len(raw) > raw_len_cap:
         # Clean stray burst separators (||) outside fenced and inline code spans
         segs = re.split(r"(```.*?```|`[^`\n]+`)", raw, flags=re.S)
         raw = "".join(
@@ -408,20 +409,22 @@ def _wrap_expandable_html(rendered: str, *, min_chars: int = 520, min_lines: int
     lines = rendered.splitlines()
     lead = ""
     body_lines = lines
-    # Keep a crisp 1-line intro outside the collapsed block so the chat immediately sees the topic
+    # Keep a crisp intro paragraph (1-2 lines before a blank line, or 1st line) outside the collapsed block
     first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
     if first_idx is not None and first_idx + 1 < len(lines):
-        first_line = lines[first_idx]
-        first_plain = strip_html_tags(first_line).strip()
+        blank_idx = next((i for i in range(first_idx + 1, min(len(lines), first_idx + 4)) if not lines[i].strip()), None)
+        cand_end = blank_idx if blank_idx is not None else (first_idx + 1)
+        cand_lead = "\n".join(lines[first_idx:cand_end]).strip()
+        cand_plain = strip_html_tags(cand_lead).strip()
         if (
-            10 <= len(first_plain) <= 220
-            and "<pre" not in first_line.lower()
-            and "<blockquote" not in first_line.lower()
+            10 <= len(cand_plain) <= 240
+            and "<pre" not in cand_lead.lower()
+            and "<blockquote" not in cand_lead.lower()
         ):
-            rest = "\n".join(lines[first_idx + 1 :]).strip()
-            if len(strip_html_tags(rest)) >= 220:
-                lead = first_line.strip()
-                body_lines = lines[first_idx + 1 :]
+            rest = "\n".join(lines[cand_end:]).strip()
+            if len(strip_html_tags(rest)) >= 200:
+                lead = cand_lead
+                body_lines = lines[cand_end:]
 
     body_html = _flatten_inner_bq("\n".join(body_lines).strip())
     if not body_html:
@@ -621,61 +624,66 @@ def render_telegram_html(
             return m.group(0)
         work = _BARE_MSG_ID_RE.sub(_stash_bare_mid, work)
 
+    def _render_md_block(block_txt: str, *, allow_nested_bq: bool) -> str:
+        b_out: list[str] = []
+        bq_buf: list[str] = []
+
+        def _flush_bq_buf() -> None:
+            if bq_buf:
+                inner_q = "\n".join(_format_inline_md(_html.escape(x, quote=False)) for x in bq_buf)
+                if allow_nested_bq:
+                    b_out.append(f"<blockquote>{inner_q}</blockquote>")
+                else:
+                    b_out.append(f"<i>«{inner_q}»</i>")
+                bq_buf.clear()
+
+        for ln in block_txt.splitlines():
+            mq_i = re.match(r"^\s*>\s?(.*)$", ln)
+            if mq_i and (mq_i.group(1).strip() or bq_buf):
+                bq_buf.append(mq_i.group(1).strip())
+                continue
+            _flush_bq_buf()
+
+            if _MD_HR_RE.match(ln):
+                b_out.append("———")
+                continue
+
+            mh_i = _MD_HEADING_RE.match(ln)
+            if mh_i:
+                h_txt = _format_inline_md(_html.escape(mh_i.group(1).strip(), quote=False))
+                h_txt = h_txt.replace("<b>", "").replace("</b>", "")
+                b_out.append(f"<b>{h_txt}</b>")
+                continue
+
+            mb_i = _MD_BULLET_RE.match(ln)
+            if mb_i:
+                ind_i = mb_i.group(1)
+                it_txt = _format_inline_md(_html.escape(mb_i.group(2).strip(), quote=False))
+                b_out.append(f"{ind_i}• {it_txt}")
+                continue
+
+            b_out.append(_format_inline_md(_html.escape(ln, quote=False)))
+
+        _flush_bq_buf()
+        return "\n".join(b_out)
+
     # 5. Preserve explicit <blockquote>...</blockquote> and [expand]...[/expand] AFTER links/code are stashed
-    # so links & code inside blockquotes remain 100% clickable!
+    # so links, bullets, headings & code inside blockquotes render cleanly without nested <blockquote>!
     def _stash_bq(m: re.Match) -> str:
         exp = " expandable" if "expandable" in m.group(0)[:30].lower() else ""
-        inner_esc = _format_inline_md(_html.escape(m.group(1).strip(), quote=False))
-        return _stash(f"<blockquote{exp}>{inner_esc}</blockquote>")
+        inner_html = _render_md_block(m.group(1).strip(), allow_nested_bq=False)
+        return _stash(f"<blockquote{exp}>{inner_html}</blockquote>")
 
     work = re.sub(r"<blockquote(?:\s+expandable)?\s*>(.*?)</blockquote>", _stash_bq, work, flags=re.S | re.I)
     work = re.sub(
         r"\[expand\](.*?)\[/expand\]",
-        lambda m: _stash(f"<blockquote expandable>{_format_inline_md(_html.escape(m.group(1).strip(), quote=False))}</blockquote>"),
+        lambda m: _stash(f"<blockquote expandable>{_render_md_block(m.group(1).strip(), allow_nested_bq=False)}</blockquote>"),
         work,
         flags=re.S | re.I,
     )
 
-    # 6. Line-by-line processing: blockquotes (> ...), headings (### ...), bullets (* / - ...), hr (---)
-    out_lines: list[str] = []
-    q_buf: list[str] = []
-
-    def _flush_q() -> None:
-        if q_buf:
-            inner = "\n".join(_format_inline_md(_html.escape(x, quote=False)) for x in q_buf)
-            out_lines.append(f"<blockquote>{inner}</blockquote>")
-            q_buf.clear()
-
-    for line in work.splitlines():
-        mq = re.match(r"^\s*>\s?(.*)$", line)
-        if mq and (mq.group(1).strip() or q_buf):
-            q_buf.append(mq.group(1).strip())
-            continue
-        _flush_q()
-
-        if _MD_HR_RE.match(line):
-            out_lines.append("———")
-            continue
-
-        mh = _MD_HEADING_RE.match(line)
-        if mh:
-            heading_txt = _format_inline_md(_html.escape(mh.group(1).strip(), quote=False))
-            # Strip any inner <b>/</b> so we NEVER emit nested <b><b>...</b></b>!
-            heading_txt = heading_txt.replace("<b>", "").replace("</b>", "")
-            out_lines.append(f"<b>{heading_txt}</b>")
-            continue
-
-        mb = _MD_BULLET_RE.match(line)
-        if mb:
-            indent = mb.group(1)
-            item_txt = _format_inline_md(_html.escape(mb.group(2).strip(), quote=False))
-            out_lines.append(f"{indent}• {item_txt}")
-            continue
-
-        out_lines.append(_format_inline_md(_html.escape(line, quote=False)))
-
-    _flush_q()
-    rendered = "\n".join(out_lines)
+    # 6. Line-by-line processing for outer body: blockquotes (> ...), headings (### ...), bullets (* / - ...), hr (---)
+    rendered = _render_md_block(work, allow_nested_bq=True)
 
     # 7. Restore stashed HTML blocks (in reverse order in case nested — e.g. <a> inside <blockquote>)
     for key, val in reversed(placeholders):

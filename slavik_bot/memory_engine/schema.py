@@ -485,4 +485,52 @@ CREATE TABLE IF NOT EXISTS sent_media_log (
     PRIMARY KEY (chat_id, msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sent_media_ts ON sent_media_log(created_at DESC);
+
+-- v37.28 Structured Dossiers for people, OCs, fandom canons, and bots (sparse JSON sections + epistemic provenance)
+CREATE TABLE IF NOT EXISTS entity_dossiers (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_chat_id      INTEGER NOT NULL,
+    entity_kind        TEXT NOT NULL DEFAULT 'person', -- person | oc | canon | bot
+    entity_key         TEXT NOT NULL,                  -- u:<uid> | oc:<slug> | canon:<slug> | bot:<slug>
+    user_id            INTEGER NOT NULL DEFAULT 0,     -- TG user_id for person; 0 for OC/canon/bot
+    owner_user_id      INTEGER NOT NULL DEFAULT 0,     -- owner TG user_id for OCs
+    display_name       TEXT NOT NULL DEFAULT '',
+    raw_display_name   TEXT NOT NULL DEFAULT '',       -- preserves raw TG nick with [pronouns] and #tags
+    username           TEXT NOT NULL DEFAULT '',
+    visual_entity_slug TEXT NOT NULL DEFAULT '',       -- optional link to visual_entities for art generation
+    share_scope        TEXT NOT NULL DEFAULT 'federated', -- federated | local
+    sections_json      TEXT NOT NULL DEFAULT '{}',
+    field_meta_json    TEXT NOT NULL DEFAULT '{}',
+    authority_tier     INTEGER NOT NULL DEFAULT 1,
+    created_at         REAL NOT NULL,
+    updated_at         REAL NOT NULL,
+    UNIQUE(scope_chat_id, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_dossiers_chat_kind ON entity_dossiers(scope_chat_id, entity_kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossiers_user      ON entity_dossiers(user_id, scope_chat_id);
+CREATE INDEX IF NOT EXISTS idx_dossiers_owner     ON entity_dossiers(owner_user_id, scope_chat_id);
+
+-- v37.28 Explicit relations & ships with consent/veto immunity
+CREATE TABLE IF NOT EXISTS entity_relations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_chat_id   INTEGER NOT NULL,
+    src_key         TEXT NOT NULL,
+    dst_key         TEXT NOT NULL,
+    src_label       TEXT NOT NULL DEFAULT '',
+    dst_label       TEXT NOT NULL DEFAULT '',
+    rel_type        TEXT NOT NULL DEFAULT 'relation', -- ship | friend | rival | owner_of | family | ally | meme_pair | teammate | relation
+    status          TEXT NOT NULL DEFAULT 'active',   -- canon | mutual | joke | one_sided | rejected | vetoed_by_target | past | active
+    ship_name       TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    asserted_by_uid INTEGER NOT NULL DEFAULT 0,
+    vetoed_by_uid   INTEGER NOT NULL DEFAULT 0,
+    source_msg_id   INTEGER NOT NULL DEFAULT 0,
+    share_scope     TEXT NOT NULL DEFAULT 'federated',
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    UNIQUE(scope_chat_id, src_key, dst_key, rel_type)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_chat_type ON entity_relations(scope_chat_id, rel_type, status);
+CREATE INDEX IF NOT EXISTS idx_relations_src       ON entity_relations(scope_chat_id, src_key);
+CREATE INDEX IF NOT EXISTS idx_relations_dst       ON entity_relations(scope_chat_id, dst_key);
 """

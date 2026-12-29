@@ -42,7 +42,7 @@ def response(url, body, mime="text/html"):
 
 def test_schema_contract():
     raw = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
-    assert len(TOOL_SCHEMAS) == 55 and len(raw) < 30_850 and "anyOf" not in raw
+    assert len(TOOL_SCHEMAS) == 56 and len(raw) < 32_500 and "anyOf" not in raw
     tools = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOL_SCHEMAS}
     assert tools["web_search"]["read_top"] == {"type": "integer", "minimum": 1, "maximum": 5}
     assert "telegram" in tools["web_search"]["platform"]["enum"]

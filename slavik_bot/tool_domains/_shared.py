@@ -287,7 +287,44 @@ def _msg_file_size(msg) -> int:
 
 
 
-async def can_modify_own(c, me, m, recent_own_context=None) -> bool:
+async def _sender_mentioned_in_msg(c, m) -> bool:
+    """True if the requesting non-owner participant is explicitly mentioned in Slavik's message text."""
+    txt = str(getattr(m, "raw_text", None) or getattr(m, "text", None) or "").lower()
+    if not txt.strip():
+        return False
+    terms: list[str] = []
+    un = str(getattr(c, "sender_username", "") or "").strip().lstrip("@").lower()
+    if len(un) >= 3:
+        terms.append(un)
+    sn = str(getattr(c, "sender_name", "") or "").strip()
+    if sn:
+        from ..memory_engine.dossiers import extract_nick_signals
+        sig = extract_nick_signals(sn)
+        for al in sig.get("aliases") or ():
+            if len(al) >= 3:
+                terms.append(al.lower())
+        if len(sn) >= 3:
+            terms.append(sn.lower())
+    if getattr(c, "memory_engine", None) is not None and int(getattr(c, "sender_id", 0) or 0) > 0:
+        try:
+            cur = await c.memory_engine.ro_conn.execute(
+                "SELECT alias_norm, display FROM entity_aliases WHERE chat_id = ? AND user_id = ? LIMIT 10",
+                (int(c.chat_id), int(c.sender_id)),
+            )
+            for row in await cur.fetchall():
+                for v in (row["alias_norm"], row["display"]):
+                    sv = str(v or "").strip().lower()
+                    if len(sv) >= 3:
+                        terms.append(sv)
+        except Exception:
+            pass
+    for term in dict.fromkeys(terms):
+        if re.search(rf"(?<![a-zа-яё0-9_]){re.escape(term)}(?![a-zа-яё0-9_])", txt):
+            return True
+    return False
+
+
+async def can_modify_own(c, me, m, recent_own_context=None, *, allow_mentioned: bool = False) -> bool:
     from ..tools import ToolExecutor
     now = time.time()
 
@@ -315,7 +352,7 @@ async def can_modify_own(c, me, m, recent_own_context=None) -> bool:
     topic = int(getattr(c, "thread_id", 0) or 0)
     if ToolExecutor._msg_topic_id(m) != topic:
         return False
-    # Non-owners can ONLY modify fresh (<15 min) Slavik messages replying to them (or burst continuations right after!)
+    # Non-owners can ONLY modify fresh (<15 min) Slavik messages replying to them (or, for edit only, mentioning them!)
     m_dt = getattr(m, "date", None)
     if m_dt is not None:
         m_ts = m_dt.timestamp()
@@ -326,6 +363,8 @@ async def can_modify_own(c, me, m, recent_own_context=None) -> bool:
     if getattr(c, "is_dm", False):
         return True
     if await _parent_belongs_to_sender(m):
+        return True
+    if allow_mentioned and await _sender_mentioned_in_msg(c, m):
         return True
     # Allow modifying burst continuation bubbles (reply_to=None) sent within 15s right after a reply to this user!
     if not real_reply_to_msg_id(m) and recent_own_context is None:
@@ -358,7 +397,8 @@ async def edit_own_message(c: Any, msg_id: int, text: str) -> dict[str, Any]:
     if not me:
         raise RuntimeError("Не удалось определить свой аккаунт")
     m = await c.client.get_messages(c.chat_id, ids=mid)
-    if not await can_modify_own(c, me, m):
+    # Editing (never full deletion!) is also permitted when the requesting participant is explicitly mentioned in the fresh message!
+    if not await can_modify_own(c, me, m, allow_mentioned=True):
         raise PermissionError("Нет права на правку этого сообщения в текущей теме")
     edit_html, edit_pm = render_telegram_html(new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)))
     await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)

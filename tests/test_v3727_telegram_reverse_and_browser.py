@@ -495,9 +495,9 @@ async def test_browser_open_view_media_frame_ref_and_upload_artifact(tmp_path: P
 
 
 def test_schema_budgets_and_browser_agent_parity():
-    assert len(TOOL_SCHEMAS) == 55
+    assert len(TOOL_SCHEMAS) == 56
     ser = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
-    assert len(ser) < 30_850
+    assert len(ser) < 32_500
     assert "anyOf" not in ser
     assert "anyOf" not in json.dumps(browser.TOOL_SCHEMA)
     assert "anyOf" not in json.dumps(browser_agent._SUB_TOOL_SCHEMA)

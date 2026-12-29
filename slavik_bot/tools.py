@@ -1839,6 +1839,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             "read_skill", "inspect_attachment", "chat_sql", "live_quote", "style_consult", "toster_archive", "shared_group_messages",
         ):
             return True
+        if name == "dossier":
+            return act in ("read", "list")
         if name == "telegram_poll":
             return act == "list"
         if name == "browser_agent":

@@ -5239,6 +5239,20 @@ class SlavikUserbot:
         from .emotion_engine import Appraisal, TurnAffect
         from .style_coach import post_tool_echo_v35
 
+        # v37.28: Zero-token Telegram display-name signal capture (`[she/it]`, `#tags`, clean short aliases)
+        if sender_id > 0 and sender_name and any(ch in sender_name for ch in ("[", "#", "(")):
+            _nick_cache = getattr(self, "_nick_sig_seen", None)
+            if _nick_cache is None:
+                _nick_cache = set()
+                self._nick_sig_seen = _nick_cache
+            _nkey = (int(chat_id), int(sender_id), str(sender_name)[:120])
+            if _nkey not in _nick_cache:
+                if len(_nick_cache) > 600:
+                    _nick_cache.clear()
+                _nick_cache.add(_nkey)
+                from .memory_engine.dossiers import sync_person_nick_signals
+                self._spawn_bg(sync_person_nick_signals(self.memory_engine, chat_id, sender_id, sender_name, sender_username))
+
         mode = getattr(self.db, "v35_mode", "off")
         self_core = self_core_for(self.db)
         automatic = mode != "off" and persona.get("id") == "slavik"

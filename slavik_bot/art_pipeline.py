@@ -3652,6 +3652,22 @@ class ArtPipeline:
                 f"{lr.get('title', '')}: {str(lr.get('content') or '')[:320]}"
                 for lr in pre_lore if str(lr.get("content") or "").strip()
             ]
+            # v37.28: Pull appearance/character/boundary hints for mentioned participants & OCs from structured dossiers!
+            try:
+                _mem_eng = getattr(self, "memory_engine", None) or getattr(self.db, "memory_engine", None)
+                if _mem_eng is None and self.db is not None:
+                    from .memory_engine import MemoryEngine
+                    _mem_eng = MemoryEngine(self.db)
+                if _mem_eng is not None:
+                    from .memory_engine.dossiers import get_art_dossier_hints
+                    _d_names = list(dict.fromkeys(list(participant_names or ()) + expected_people_all))
+                    _d_uids = [int(job.user_id)] if (include_sender_avatar and int(job.user_id or 0) > 0) else []
+                    _d_hints, _ = await get_art_dossier_hints(_mem_eng, job.chat_id, names=_d_names, user_ids=_d_uids)
+                    for _dh in _d_hints:
+                        if _dh not in pre_lore_ctx:
+                            pre_lore_ctx.append(_dh[:360])
+            except Exception:
+                pass
             order_ctx = await self.order_context(job.chat_id, job.ask, thread_id=int(thread_id or 0))
             if expected_people_all:
                 order_ctx = f"Аватары загружены: {job_avatar_people}. Без аватара: {unresolved_people}.\n" + order_ctx

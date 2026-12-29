@@ -202,7 +202,8 @@ class ToolDispatchMixin:
                 )
                 mode_sc = str(args.get("mode") or "style").strip().lower()
                 sc_on = str(await c.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
-                if mode_sc not in ("world", "intent") and not sc_on:
+                # All 4 Gemini 4 Helium advisor modes (`world`, `intent`, `theory`, `creative`) stay ALWAYS available!
+                if mode_sc not in ("world", "intent", "theory", "creative") and not sc_on:
                     return "ОТКАЗ: StyleCoach отключён в глобальных настройках Embro — формулируй сам."
                 facts_sc = str(args.get("facts") or "").strip()
                 draft_sc = str(args.get("draft") or "").strip()
@@ -223,7 +224,7 @@ class ToolDispatchMixin:
                         return "Совет Muse не получен."
                     return wrap_untrusted("Идея Muse, факты не проверены", idea)
                 card = getattr(c, "affect_card", "")
-                if mode_sc in ("creative", "world", "intent"):
+                if mode_sc in ("creative", "world", "intent", "theory"):
                     adv_atts: list[dict[str, Any]] = []
                     if has_media_arg:
                         adv_atts, att_err = await self._load_advisor_attachments(
@@ -248,8 +249,18 @@ class ToolDispatchMixin:
                         or DEFAULT_STYLE_COACH_MODEL
                     )
                     recent_adv = await c.db.get_recent_messages(
-                        c.chat_id, limit=12, thread_id=(int(c.thread_id) if c.thread_id else None)
+                        c.chat_id, limit=(20 if mode_sc == "theory" else 12), thread_id=(int(c.thread_id) if c.thread_id else None)
                     )
+                    dossier_digest = ""
+                    if c.memory_engine is not None:
+                        try:
+                            from ..memory_engine.dossiers import format_chat_dossiers_digest
+                            extra_cids_sc = list(getattr(c, "shared_group_ids", None) or ()) if getattr(c, "is_dm", False) else []
+                            dossier_digest = await format_chat_dossiers_digest(
+                                c.memory_engine, c.chat_id, extra_chat_ids=extra_cids_sc, max_chars=1800
+                            )
+                        except Exception:
+                            dossier_digest = ""
                     res_adv = await generate_multimodal_advisor_advice(
                         c.llm,
                         mode=mode_sc,
@@ -265,9 +276,10 @@ class ToolDispatchMixin:
                         fallback_model=adv_fb,
                         allow_nsfw=bool(c.chat.get("allow_nsfw", 0)),
                         owner_id=int(c.settings.owner_id or 0),
-                        timeout=(24.0 if adv_atts else 16.0),
+                        timeout=(26.0 if (adv_atts or mode_sc == "theory") else 16.0),
                         trigger_text=str(getattr(c, "trigger_text", "") or ""),
                         sender_name=str(getattr(c, "sender_name", "") or ""),
+                        extra_context=dossier_digest,
                     )
                     if not res_adv.get("ok") or not res_adv.get("idea"):
                         set_call_ok(False)
@@ -275,25 +287,17 @@ class ToolDispatchMixin:
                             "world": "Энциклопедический совет не получен",
                             "intent": "Разбор намерения не получен",
                             "creative": "Творческий совет не получен",
+                            "theory": "Совет по гипотезам не получен",
                         }[mode_sc]
                         return f"{err_label} ({res_adv.get('error') or 'unavailable'})."
                     used_m = str(res_adv.get("model") or adv_mdl)
                     wrap_lbl = {
-                        "world": f"Советник по миру ({used_m}), при сомнении сверь факты сам",
-                        "intent": f"Разбор намерения и подтекста ({used_m}), решение твоё",
-                        "creative": f"Творческий совет ({used_m}), факты не проверены",
+                        "world": f"Советник по миру ({used_m})",
+                        "intent": f"Разбор намерения и подтекста ({used_m})",
+                        "creative": f"Творческий совет ({used_m})",
+                        "theory": f"Гипотезы и смелые версии ({used_m})",
                     }[mode_sc]
                     return wrap_untrusted(wrap_lbl, str(res_adv["idea"]))
-                if args.get("mode") == "theory":
-                    from .hypotheses import consult_theories
-                    adv_primary = (
-                        str(await c.db.get_setting("creative_consult_model", DEFAULT_CREATIVE_ADVISOR_MODEL) or "").strip()
-                        or DEFAULT_CREATIVE_ADVISOR_MODEL
-                    )
-                    return await consult_theories(
-                        c.llm, (adv_primary, "custom/deepseek-v4.1-flash-1017", "gpt-6-luna"),
-                        goal=goal_sc, facts=facts_sc, draft=draft_sc,
-                    )
                 mdl_sc = (
                     str(await c.db.get_setting("style_consult_model", DEFAULT_STYLE_CONSULT_MODEL) or "").strip()
                     or str(c.chat.get("style_coach_model_override") or "").strip()
@@ -2315,7 +2319,7 @@ class ToolDispatchMixin:
                 from ..search_notebook import research_command
                 return await research_command(c, name, args)
 
-            if name in ("recall", "memory_open", "remember", "memory_change", "forget_me"):
+            if name in ("recall", "memory_open", "remember", "memory_change", "forget_me", "dossier"):
                 from .memory_agency import handle_memory_tool
                 _m_out = await handle_memory_tool(self, name, args, wrap_untrusted=wrap_untrusted)
                 if _m_out is not None:
