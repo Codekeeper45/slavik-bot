@@ -1466,9 +1466,9 @@ def _build_advisor_candidate_chain(
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (
-            ("custom/deepseek-v4.1-flash-1017", "custom/kimi-k3.1-pro", "gpt-6-luna", "custom/qwen4-max")
-            if mode == "intent"
-            else ("custom/qwen4-max", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1017", "gpt-6-luna")
+            ("custom/deepseek-v4.1-flash-1017", "custom/deepseek-v4.1-flash-1214", "gpt-6-luna", "custom/kimi-k3.1-pro", "custom/qwen4-max")
+            if mode in ("intent", "theory")
+            else ("custom/deepseek-v4.1-flash-1017", "custom/qwen4-max", "custom/kimi-k3.1-pro", "gpt-6-luna")
         )
         for cand in text_cands:
             _add(cand)

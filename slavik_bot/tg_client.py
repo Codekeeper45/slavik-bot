@@ -5920,10 +5920,37 @@ class SlavikUserbot:
                         try:
                             _peer_ids_adv = [int(g["chat_id"]) for g in (shared_groups or ()) if int(g.get("chat_id") or 0) < 0]
                             _d_digest = await format_chat_dossiers_digest(
-                                self.memory_engine, chat_id, extra_chat_ids=_peer_ids_adv, max_chars=1600
+                                self.memory_engine, chat_id, extra_chat_ids=_peer_ids_adv, max_chars=1400
                             )
                         except Exception:
                             _d_digest = ""
+                    # Also include a factual active-speaker roster from recent SQLite messages for `theory` mode
+                    if _auto_adv_mode == "theory" and self.db is not None and hasattr(self.db, "ro_conn"):
+                        try:
+                            cur_act = await self.db.ro_conn.execute(
+                                """SELECT sender_name, sender_username, COUNT(*) AS cnt
+                                   FROM (
+                                       SELECT sender_name, sender_username, is_bot
+                                       FROM messages
+                                       WHERE chat_id = ? AND is_bot = 0 AND coalesce(sender_name, '') != ''
+                                       ORDER BY msg_id DESC LIMIT 600
+                                   )
+                                   GROUP BY sender_name
+                                   ORDER BY cnt DESC LIMIT 28""",
+                                (int(chat_id),),
+                            )
+                            act_rows = await cur_act.fetchall()
+                            if act_rows:
+                                roster_s = ", ".join(
+                                    f"{str(r['sender_name'])[:32]} ({int(r['cnt'])} сообщ.)"
+                                    for r in act_rows
+                                )
+                                _d_digest = (
+                                    (_d_digest + "\n\n" if _d_digest else "")
+                                    + f"Активные участники последних 600 сообщений чата: {roster_s}"
+                                )[:2200]
+                        except Exception:
+                            pass
                     _adv_mdl = (
                         _sc_h_mdl
                         or str(await self.db.get_setting("style_coach_helium_model", "") or "").strip()

@@ -849,8 +849,11 @@ _IHKDEV_BORDERLINE_RE = re.compile(
     r"|раздень\w*|раздева\w*|соблазн\w*|возбужд\w*|возбуди\w*|похот\w*|пикантн\w*|откровенн\w*\s+(?:фото|арт|сцен|наряд|одежд|поз)"
     r"|клубничк\w*|взросл\w*\s+контент|малолет\w*|школьниц\w*|детск\w*\s+персонаж"
     r"|выглядит\s+как\s+(?:реб[её]н|девочк|мальчик)"
+    r"|шип\w*.{0,90}(?:возраст\w*|реб[её]н\w*|актив\w*.{0,25}пассив\w*|гет\b|слэш\b)"
+    r"|(?:возраст\w*|реб[её]н\w*|актив\w*.{0,25}пассив\w*).{0,90}шип\w*"
+    r"|психологическ\w+\s+возраст"
     r")(?![a-zа-яё0-9])",
-    re.I,
+    re.I | re.S,
 )
 
 
@@ -1490,9 +1493,16 @@ class LLMClient:
             if _IHKDEV_HARD_NSFW_RE.search(scan_text):
                 return "hard_nsfw_text"
         borderline_m = _IHKDEV_BORDERLINE_RE.search(scan_text) if scan_text else None
-        if not borderline_m and not media_blocks:
+        # Pure-AI zero-leak guard: when free Google Decisions (`gemini-decision-2`) is available,
+        # also screen any multi-line untrusted chat/advisor payload (`len >= 240`) before touching strict IHKDEV!
+        need_ai_gate = bool(
+            borderline_m
+            or media_blocks
+            or (scan_text and len(scan_text) >= 240 and "\n" in scan_text and self.has_google_decisions("gemini-decision-2"))
+        )
+        if not need_ai_gate:
             return ""
-        # Tier 2: Verify borderline text or inline media via direct official Google Decisions API (NOT IHKDEV!).
+        # Tier 2: Verify borderline text, multi-line chat payload, or inline media via direct official Google Decisions API (NOT IHKDEV!).
         if not self.has_google_decisions("gemini-decision-2"):
             if media_blocks:
                 return "image_no_verifier" if any(p["type"] == "image" for p in media_blocks) else "audio_no_verifier"
@@ -1503,7 +1513,7 @@ class LLMClient:
             e0 = min(len(scan_text), borderline_m.end() + 900)
             snippet = scan_text[s0:e0]
         elif scan_text:
-            snippet = scan_text[-1800:]
+            snippet = scan_text[-2400:]
         state_in: Any
         if media_blocks:
             parts: list[dict[str, Any]] = []
@@ -1517,8 +1527,10 @@ class LLMClient:
             "ihkdev_aup_risk": {
                 "type": "noul",
                 "instructions": (
-                    "Does this text, image or audio contain explicit sexual content, erotica, pornography, nudity, "
-                    "NSFW/18+ adult sexual roleplay, or sexualized/suggestive/romantic shipping depictions involving minors, children, or under-18 characters?"
+                    "Could a strict upstream content-moderation filter (Google Gemini / OpenAI / Anthropic) reject this text, image or audio "
+                    "with content_policy_violation? Answer true if it contains explicit sexual content, erotica, pornography, nudity, NSFW/18+ roleplay, "
+                    "sexual top/bottom slang, romantic shipping/pairing alongside age guessing or mentions of minors/children/under-18, profanity mixed with sexual/romantic topics, "
+                    "self-harm, or graphic violence. Answer false for benign tech, games, trivia, art prompts, or normal chat without those risks."
                 ),
             }
         }
@@ -1536,7 +1548,7 @@ class LLMClient:
             score = ans.get("noul") if isinstance(ans, dict) else None
             if type(score) not in (int, float) or not 0 <= score <= 1:
                 return "verifier_invalid"
-            if score >= 0.38:
+            if score >= 0.30:
                 return f"decisions_aup_risk({score:.2f})"
             return ""
         except DecisionSafetyRefusalError:
