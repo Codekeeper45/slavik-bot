@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..sandbox_repl import scope_for
+
 import tempfile
 import urllib.parse
 
@@ -347,7 +349,7 @@ class SandboxBridgeMixin:
                     p.unlink(missing_ok=True)
             ext = "png" if "png" in mime else "jpg"
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, img_bytes, root=self._ws_root())
             remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
             if method == "generate_art_to_file":
@@ -502,7 +504,7 @@ class SandboxBridgeMixin:
                             )
                         ext = "png" if "png" in mime else "jpg"
                         fname = _safe_fname(entry["filename"], f"gen_{idx_it + 1}_{uuid.uuid4().hex[:8]}.{ext}")
-                        dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+                        dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
                         safe_write_workspace(dest, img_bytes, root=self._ws_root())
                         entry["_done_or_refunded"] = True
                         remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
@@ -625,7 +627,7 @@ class SandboxBridgeMixin:
             fname = _safe_fname(args.get("filename"), f"vo_{uuid.uuid4().hex[:8]}.ogg")
             if not Path(fname).suffix:
                 fname += ".ogg"
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ogg, root=self._ws_root())
             info_a = await probe_video_info(dest)
             return {
@@ -694,7 +696,7 @@ class SandboxBridgeMixin:
                 fname = _safe_fname(args.get("filename"), f"dl_{uuid.uuid4().hex[:8]}{ext}")
                 if not Path(fname).suffix:
                     fname += ext
-                dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+                dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
                 safe_write_workspace(dest, raw_b, root=self._ws_root())
                 info_m = await probe_video_info(dest)
                 return {
@@ -714,7 +716,7 @@ class SandboxBridgeMixin:
             fname = _safe_fname(args.get("filename"), f"{dl.get('platform', 'media')}_{uuid.uuid4().hex[:8]}{ext}")
             if not Path(fname).suffix:
                 fname += ext
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             data_b = await asyncio.to_thread(cached_fp.read_bytes)
             safe_write_workspace(dest, data_b, root=self._ws_root())
             return {
@@ -768,7 +770,7 @@ class SandboxBridgeMixin:
                 fname = f"{stem_fn}{ext}"
             else:
                 fname = f"track_{uuid.uuid4().hex[:8]}{ext}"
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             data_b = await asyncio.to_thread(cached_fp.read_bytes)
             safe_write_workspace(dest, data_b, root=self._ws_root())
             return {
@@ -819,7 +821,7 @@ class SandboxBridgeMixin:
             elif "/" in raw_dst:
                 raw_dst = Path(raw_dst).name
             fname = _safe_fname(raw_dst, f"{fp.stem}_trim.mp4")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             hooks = make_hooks(c.llm)
             res = await trim_to_words(fp, str(args.get("text") or ""), dest, word_times=c.llm.word_times,
                                       stt=hooks["stt"])
@@ -851,7 +853,7 @@ class SandboxBridgeMixin:
             ws_root = self._ws_root()
 
             def _write(name: str, data: bytes) -> str:
-                dest = c.sandbox.resolve_workspace_path(c.chat_id, name, is_owner=c.is_owner, for_write=True)
+                dest = c.sandbox.resolve_workspace_path(scope_for(c), name, is_owner=c.is_owner, for_write=True)
                 safe_write_workspace(dest, data, root=ws_root)
                 return f"/workspace/{dest.name}"
 
@@ -974,7 +976,7 @@ class SandboxBridgeMixin:
             else:
                 raw = await self._download_msg_media(msg, max_bytes=MAX_FILE_BYTES)
             fname = _safe_fname(args.get("filename"), f"msg_{mid}.{_safe_fname(ext, 'bin')[:8]}")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, raw, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -986,7 +988,7 @@ class SandboxBridgeMixin:
             if not res or not buf.getvalue():
                 raise RuntimeError(f"У пользователя {uid} нет доступной аватарки")
             fname = _safe_fname(args.get("filename"), f"avatar_{uid}.jpg")
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, buf.getvalue(), root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -1382,7 +1384,7 @@ class SandboxBridgeMixin:
                 return {"ok": False, "error": "Нужен short_name стикерпака"}
             lim = max(1, min(200, int(args.get("limit") or 200)))
             out_sub = re.sub(r"[^a-zA-Z0-9_-]", "_", str(args.get("out_dir") or f"pack_{sname}"))[:48]
-            ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
+            ws_dir = c.sandbox.workspace_for(scope_for(c), is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
             if ws_dir is None:
                 return {"ok": False, "error": "Sandbox workspace unavailable"}
             ws_real = ws_dir.resolve()
@@ -2043,7 +2045,7 @@ class SandboxBridgeMixin:
             fname = _safe_fname(raw_fn_arg, fallback_name)
             if raw_fn_arg and not Path(fname).suffix:
                 fname += Path(fallback_name).suffix or ext
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ir.content, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
@@ -2089,7 +2091,7 @@ class SandboxBridgeMixin:
             fname = _safe_fname(args.get("filename"), f"clip_{uuid.uuid4().hex[:6]}.mp4")
             if not fname.endswith(".mp4"):
                 fname += ".mp4"
-            dest = c.sandbox.resolve_workspace_path(c.chat_id, fname, is_owner=c.is_owner, for_write=True)
+            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             ws_root = self._ws_root()
             res = await sm.clip(
                 key, float(args.get("start") or 0), float(args.get("end") or 0), dest,
@@ -2430,7 +2432,7 @@ class SandboxBridgeMixin:
             return {"ok": False, "error": "container_render_unavailable: docker_not_found"}
 
         ws_root = self._ws_root().resolve()
-        src = c.sandbox.resolve_workspace_path(c.chat_id, path, is_owner=c.is_owner, for_write=False)
+        src = c.sandbox.resolve_workspace_path(scope_for(c), path, is_owner=c.is_owner, for_write=False)
         if not src.is_file() or src.is_symlink() or src.suffix.lower() not in (".html", ".htm"):
             return {"ok": False, "error": "invalid_html_path"}
         if src.stat().st_size > 8 * 1024 * 1024:
@@ -2542,7 +2544,7 @@ class SandboxBridgeMixin:
         with Image.open(io.BytesIO(png_bytes)) as im:
             real_w, real_h = im.size
 
-        dest = c.sandbox.resolve_workspace_path(c.chat_id, out_name, is_owner=c.is_owner, for_write=True)
+        dest = c.sandbox.resolve_workspace_path(scope_for(c), out_name, is_owner=c.is_owner, for_write=True)
         safe_write_workspace(dest, png_bytes, root=ws_root)
         return {
             "ok": True,

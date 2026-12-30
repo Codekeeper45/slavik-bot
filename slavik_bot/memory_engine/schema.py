@@ -9,7 +9,47 @@ LEGACY_MEMORY_TABLES: tuple[str, ...] = (
     "experience_journal",
 )
 
-SOURCE_DDL = """-- L0 source state tracking (detects edits, expiration, and erasures cleanly)
+SOURCE_DDL = """-- Durable monotonic pair-epochs per (chat_id, user_id) for erasure fencing (chat_id=0 => global)
+CREATE TABLE IF NOT EXISTS memory_epochs (
+    chat_id    INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    epoch      INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS project_runs (
+    project_id TEXT PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    requester_id INTEGER NOT NULL,
+    trigger_msg_id INTEGER NOT NULL DEFAULT 0,
+    root_op_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    requested_revision INTEGER NOT NULL DEFAULT 1,
+    applied_revision INTEGER NOT NULL DEFAULT 0,
+    checkpoint_revision INTEGER NOT NULL DEFAULT 0,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_generation INTEGER NOT NULL DEFAULT 0,
+    lease_until REAL NOT NULL DEFAULT 0.0,
+    heartbeat_at REAL NOT NULL DEFAULT 0.0,
+    active_step_id TEXT NOT NULL DEFAULT '',
+    active_attempt INTEGER NOT NULL DEFAULT 0,
+    cancel_requested_at REAL,
+    last_consumed_note_seq INTEGER NOT NULL DEFAULT 0,
+    spec_json TEXT NOT NULL DEFAULT '{}',
+    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+    notes_json TEXT NOT NULL DEFAULT '[]',
+    artifacts_json TEXT NOT NULL DEFAULT '{}',
+    delivery_json TEXT NOT NULL DEFAULT '{}',
+    privacy_scope_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_runs_runnable ON project_runs(state, lease_until);
+CREATE INDEX IF NOT EXISTS idx_project_runs_chat ON project_runs(chat_id, updated_at DESC);
+
+-- L0 source state tracking (detects edits, expiration, and erasures cleanly)
 CREATE TABLE IF NOT EXISTS memory_source_state (
     chat_id         INTEGER NOT NULL,
     msg_id          INTEGER NOT NULL,
@@ -79,15 +119,6 @@ async def source_revision(conn, cid, mid, now, availability="available"):
 
 
 MEMORY3_DDL = SOURCE_DDL + """
--- Durable monotonic pair-epochs per (chat_id, user_id) for erasure fencing (chat_id=0 => global)
-CREATE TABLE IF NOT EXISTS memory_epochs (
-    chat_id    INTEGER NOT NULL,
-    user_id    INTEGER NOT NULL,
-    epoch      INTEGER NOT NULL DEFAULT 1,
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (chat_id, user_id)
-);
-
 -- Unified versioned canonical memory items (L1 atomic, L2 situation, L3 portrait/culture, experience)
 CREATE TABLE IF NOT EXISTS memory_items (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,

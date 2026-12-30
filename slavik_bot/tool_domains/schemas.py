@@ -1141,3 +1141,24 @@ MANAGE_OPERATIONAL_SKILL = {
         }},
     },
 }
+
+# Dynamic schema for a live direct turn. background_task remains a dispatch alias.
+from ..turn_context import schema as _schema
+
+PROJECT_CONTROL = _schema(
+    "project_control",
+    "Фоновые поручения. start — задача и ожидаемые результаты. list/status — состояние и active_step_id. "
+    "note — уточнение после шага либо прерывание указанного expected_step_id. pause/resume — пауза на границе операции и продолжение.",
+    {
+        "action": {"type": "string", "enum": ["start", "list", "status", "note", "pause", "resume", "cancel"]},
+        "kind": {"type": "string", "enum": ["project", "art", "browser", "analysis"]},
+        "job_id": {"type": "string"}, "art_job_id": {"type": "string"},
+        "task": {"type": "string"}, "note": {"type": "string"},
+        "expected_step_id": {"type": "string"},
+        "runtime_state_required": {"type": "boolean", "description": "Нужны переменные IPython между шагами."},
+        "delivery_timing": {"type": "string", "enum": ["after_current_step", "interrupt_current_step"]},
+        "focus": {"type": "string", "enum": ["auto", "archive", "video", "music", "sandbox", "research"]},
+        "deliverables": {"type": "array", "items": {"type": "string"}},
+        "limit": {"type": "integer"}, "since": {"type": "string"}, "until": {"type": "string"},
+        "url": {"type": "string"},
+    }, ["action"])

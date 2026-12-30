@@ -233,6 +233,7 @@ async def command(c, args):
         "status",
         "results",
         "resume",
+        "pause",
         "cancel",
         "sql",
         "amend",
@@ -410,6 +411,13 @@ async def command(c, args):
             if not cur.rowcount:
                 raise ValueError("Состояние изменилось, проверь status")
         return await command(c, dict(action="status", job_id=jid))
+    if action == "pause":
+        if not args.get("job_id") or not await write(db,
+            """UPDATE analysis_jobs SET error=stage,stage='paused',updated=?
+               WHERE id=? AND stage IN ('collect','map','reduce','deliver') AND updated=?""",
+            time.time(), jid, job["updated"]):
+            raise ValueError("Этот переход недоступен для текущего состояния")
+        return await command(c, {"action": "status", "job_id": jid})
     if action in ("cancel", "resume"):
         if not args.get("job_id"):
             raise ValueError("Укажи job_id")
@@ -417,7 +425,7 @@ async def command(c, args):
             async with db._write_lock:
                 cur = await db.conn.execute(
                     """UPDATE analysis_jobs SET stage='cancelled', updated=? WHERE id=?
-                    AND stage IN ('collect','map','reduce','deliver','blocked')""",
+                    AND stage IN ('collect','map','reduce','deliver','blocked','paused')""",
                     (time.time(), jid),
                 )
                 ok = cur.rowcount
@@ -429,9 +437,9 @@ async def command(c, args):
             ok = await write(
                 db,
                 """UPDATE analysis_jobs SET wake=0,attempts=0,error='',
-                stage=CASE WHEN stage='blocked' THEN error ELSE stage END
+                stage=CASE WHEN stage IN ('blocked','paused') THEN error ELSE stage END
                 WHERE id=? AND ((stage IN ('collect','map','reduce','deliver') AND wake>0)
-                OR (stage='blocked' AND error IN ('collect','map','reduce','deliver','verify')))""",
+                OR (stage IN ('blocked','paused') AND error IN ('collect','map','reduce','deliver','verify')))""",
                 jid,
             )
         if not ok:

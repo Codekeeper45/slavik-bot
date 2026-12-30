@@ -39,6 +39,7 @@ _DIFF_TABLES: tuple[tuple[str, str], ...] = (
     ("entity_aliases", "id"),
     ("media_vault", "id"),
     ("agenda", "id"),
+    ("project_runs", "project_id"),
     ("visual_entities", "id"),
     ("skill_drafts", "id"),
     ("stickers", "doc_id"),

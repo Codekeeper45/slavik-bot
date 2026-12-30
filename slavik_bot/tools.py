@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .sandbox_repl import scope_for
+
 from .tool_domains._shared import *  # noqa: F401,F403
 from .tool_domains._shared import (
     _NON_IMAGE_PROXY_URL_PARTS as _NON_IMAGE_PROXY_URL_PARTS,
@@ -115,6 +117,10 @@ class ToolContext:
     jobs_enabled: bool = False
     managed_own_work: bool = False
     non_control_work_in_turn: bool = False
+    sandbox_scope: Any = None
+    project_runtime: Any = None
+    project_subjects: tuple = ()
+    project_origins: tuple = ()
     bg_tasks_enabled: bool = False
     bg_tasks: Any = None
     ops: Any = None
@@ -492,7 +498,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         return ToolExecutor(sub_ctx)
 
     def _ws_root(self) -> Path:
-        return self.ctx.sandbox.workspace_for(self.ctx.chat_id, is_owner=self.ctx.is_owner)
+        return self.ctx.sandbox.workspace_for(scope_for(self.ctx), is_owner=self.ctx.is_owner)
 
     def _consume_rpc_budget(self, kind: str, *, non_owner_max: int, owner_max: int = 40) -> None:
         """Per-turn cap on expensive or flood-sensitive RPCs (H4 cost control + M5 anti-ban)."""
@@ -573,7 +579,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
     def _read_ws_file(self, sandbox_path: str, max_bytes: int = MAX_FILE_BYTES) -> tuple[Path, bytes]:
         fp, allowed_root = self.ctx.sandbox.resolve_workspace_read(
-            self.ctx.chat_id, str(sandbox_path or ""), is_owner=self.ctx.is_owner
+            scope_for(self.ctx), str(sandbox_path or ""), is_owner=self.ctx.is_owner
         )
         if not fp.exists() and not fp.is_symlink():
             raise ValueError(f"Файл не найден в песочнице: {sandbox_path}")
@@ -2034,8 +2040,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return act == "list"
         if name == "browser_agent":
             return act == "status"
-        if name == "background_task":
-            return act == "status"
+        if name in ("background_task", "project_control"):
+            return act in ("list", "status")
         if name == "voice_settings":
             return act == "search"
         if name == "media_vault":
@@ -2093,7 +2099,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key = f"{name}:{args!r}"
         side_effect_free = self.is_read_only_call(name, args)
         _act_l = str(args.get("action") or "").strip().lower()
-        is_repeatable_interactive = (name in ("browser_agent", "background_task") and _act_l == "status") or (name == "toster_archive" and _act_l == "scan") or name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
+        is_repeatable_interactive = (name in ("browser_agent", "background_task", "project_control") and _act_l in ("status", "list")) or (name == "toster_archive" and _act_l == "scan") or name in ("browser", "click_bot_button", "analysis_job", "delivery_target") or (name == "chat_game" and _act_l == "dice")
         if name == "click_bot_button" and not side_effect_free:
             if int(getattr(self.ctx, "bot_button_clicks_in_turn", 0) or 0) >= 8:
                 lim_m = "Лимит нажатий кнопок за один ход исчерпан (8/8)."

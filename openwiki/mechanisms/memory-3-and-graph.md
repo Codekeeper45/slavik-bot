@@ -13,7 +13,7 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-30T13:33:27.808Z
+    at: 2026-12-30T14:48:55.888Z
 sources:
   - id: openwiki-source-c4418c33efdff77b9b82a62d
     resource: repo://slavik_bot/connections.py
@@ -47,13 +47,17 @@ sources:
     resource: repo://slavik_bot/operation_registry.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
+  - id: openwiki-source-55f3fec8b3de84c3e8f9802c
+    resource: repo://slavik_bot/project_store.py
   - id: openwiki-source-9f18f5d7b03eda47b7a18054
     resource: repo://slavik_bot/search_notebook.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
   - id: openwiki-source-542c033c61e265f6faa761ac
     resource: repo://tests/test_universal_investigation.py
-generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
+  - id: openwiki-source-b585ceaaa495a00cfb569ca2
+    resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
+generated: { by: "codex", at: "2026-12-30T14:48:55.888Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -181,7 +185,7 @@ flowchart TB
 | Контур | Модуль / файлы | Что делает и как защищён |
 | :--- | :--- | :--- |
 | **1. Единая автобиография (`family='self'`)** | `memory_engine/evolution.py#L1-L740`, `memory_engine/dream.py#L786-L815`, `tool_domains/memory_agency.py` | Все добровольные сдвиги взглядов, вкусов, привычек, зацепок и заметок о сообществе (`view`, `habit`, `community_note`, `lesson`, `taste`, `pet_peeve`, `curiosity`) хранятся напрямую в `memory_items(family='self', slot_key='self:<topic>')` со стабильным головным ID (`E-<id> == M-<id>`), реальными `superseded`-версиями истории, `memory_evidence` и индексом `memory_fts_v3`. `dream.py` больше не дублирует `self_note_*` в таблицу `lore`, а на старте `migrate_self_evolution_to_memory_items()` и `migrate_self_notes_to_evolution()` идемпотентно сводят наследие в единый источник истины. |
-| **2. «Послевкусие» (`afterthought.py`) и idle-циклы (`proactive_scheduler.py`)** | `memory_engine/afterthought.py`, `proactive_scheduler.py#L95-L124`, `art_lessons.py` | В idle-окнах (`_active_turns_count == 0`) планировщик запускает только явно включённые Embro контуры: ночной разбор артов (`nightly_art_review`, гейт `art_lessons_enabled=1`) и пакетное осмысление откликов «Послевкусие» (`run_chat_afterthought`, гейт по чату `afterthought_enabled=1`, модель `afterthought_model` или `aux_model`, не более 1 чата за тик). Авто-эволюция самопамяти во Сне отдельно управляется флагом `self_growth_enabled` (`evolution.py#L242`). |
+| **2. «Послевкусие» и фоновые циклы** | `memory_engine/afterthought.py`, `proactive_scheduler.py` | В свободное время планировщик проверяет включение чата и `afterthought_enabled` для разбора реакций. У ежедневного сна свой флаг `dream_enabled`. |
 | **3. Парные эпизоды отношений (`relationship_events`)** | `memory_engine/relationships.py#L1-L400`, `memory_engine/schema.py#L158-L180` | Расширена колонками `turn_id`, `bot_msg_ids_json`, `refs_json`, `author` (`slavik`/`slavik_afterthought`/`dream`/`code`/`extractor`/`legacy`) и `status` (`accepted`/`candidate`/`archived`). Замороженные до-v13 записи помечены `author='legacy'` и уступают место новым авторским эпизодам. Из `get_relationship_brief()` убраны механические директивы `_REL_STAGE_POSTURE` («подача:...») — только честные наблюдения (`[наблюдение]` / `[впечатление]`) и пометка давности `(давно, пересматриваемо)`. |
 | **4. Добровольная визуальная и стикерная память (`v13`)** | `memory_engine/visual_memory.py#L1-L383`, `tool_domains/memory_agency.py`, `sticker_gif_engine.py`, `db.py#L2517-L2558` | Физические медиа остаются у технических владельцев (`stickers`, `saved_gifs`, `media_vault`, `art_generations`), а личный смысл Славика связывается через узкую таблицу `memory_media_links` (`remember(..., refs=['sticker:id', 'vault:id', 'art:mid', 'msg:mid'])`, `memory_change(..., refs=...)`, `recall(lane='visual')`, `memory_open`). **Приватный инвариант:** любые `msg:`/`vault:`/`art:` ссылки автоматически принуждают `scope_chat_id=chat_id` и `share_scope='local'`. **Retention-pin:** `db.rotate_chat_auto_gallery()` никогда не удаляет `auto_photo`/`auto_sticker`, на которые ссылается активная запись `memory_media_links`. **Любимые стикеры:** `list_favorite_sticker_doc_ids()` даёт органический буст (`+0.55`) в `search_stickers_hybrid()` строго в своём чате/глобале. **Долговечная связь доставок:** `sent_media_log` сохраняет `(chat_id, msg_id) -> media_source:media_key` на диск для всех стикеров, GIF, сейфа и артов, чтобы поздние реакции после рестарта точно обновляли `likes_count` и эпизоды. |
 | **5. Ночной «Сон» (`dream.py`) и ассоциации (`associations.py`)** | `memory_engine/dream.py`, `memory_engine/associations.py` | Ночной сон (`dream_enabled=1`) верифицирует `experiential_shifts`, `discoveries` и `self_notes` напрямую в `memory_items(family='self')`. В `AssociationEngine` сканирование `relationship_events` переведено в режим **pair-first** (сначала до 15 принятых эпизодов именно с текущим `sender_id`, затем общие по чату) с 3-уровневым учётом использования (`cited` / `likely_used` / `lexical_only`) без ложного кулдауна на 1 общее слово. |
@@ -201,6 +205,12 @@ flowchart TB
 2. После освобождения блокировки реестр отменяет связанные задачи. Удаление файлов и очистка векторов проходят отдельно. Затем движок перепубликует снимки затронутых чатов.
 
 Проверки в `tests/test_v390_wave1_sources_receipts_privacy.py` используют файловую SQLite, локальный вектор и имитацию ответа модели. [Схема источников и квитанций](../reference/database-and-state.md) описывает ключи связи с сообщением.
+
+### Стирание данных проекта в 4A
+
+При создании [проекта](./tools-sandbox-and-skills.md) хранилище фиксирует заказчика, известных субъектов и авторов исходных сообщений. Заметка добавляет автора и ссылку на версию сообщения. Перед отправкой проверяются обе эпохи каждого субъекта из сохранённой карты. Охват этой проверки определяется зарегистрированными идентификаторами.
+
+Если стираемый участник входит в карту или сам заказал работу, `forget_user` отзывает аренду и удаляет [строку проекта и связанные квитанции](../reference/database-and-state.md) в транзакции стирания. После фиксации реестр отменяет задачу, менеджер закрывает сессию, затем удаляется каталог проекта. Интерактивные файлы чата остаются на месте. Сбой удаления каталога учитывается в `file_cleanup_errors`.
 
 ### Фоновая жизнь (`slavik_bot/living_engine.py`)
 - **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 свежие новости через бесплатный поиск без ключей (`free_web_search()` в `living_engine.py#L62-L95`), подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние файлы `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать неформальный фон дня и темы. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.

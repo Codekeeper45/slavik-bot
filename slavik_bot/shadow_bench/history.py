@@ -217,6 +217,10 @@ def rewind_sources(conn: sqlite3.Connection, cid: int, mid: int, ts: float | Non
                     ) else scope
                     clauses.append(f"({source}=? AND {col}>=?)")
                     params.extend((cid, mid))
+        if table == "project_runs" and "privacy_scope_json" in cols:
+            clauses.append("""EXISTS (SELECT 1 FROM json_each(privacy_scope_json,'$.origins')
+                WHERE json_extract(value,'$[0]')=? AND json_extract(value,'$[1]')>=?)""")
+            params.extend((cid, mid))
         if "field_meta_json" in cols:
             clauses.append(f"""({scope}=? AND EXISTS (SELECT 1 FROM json_tree(
                 CASE WHEN json_valid(field_meta_json) THEN field_meta_json ELSE '{{}}' END)

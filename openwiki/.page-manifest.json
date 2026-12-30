@@ -30,18 +30,18 @@
       "completedRunId": "19cadd15-70cf-4f03-946a-daea4e60fbef"
     },
     "/openwiki/mechanisms/memory-3-and-graph.md": {
-      "pageVersion": "sha256:f4c30c0041e28f524ae624d578254a221d7eccf8dbf391c346a30f7e73a14583",
+      "pageVersion": "sha256:8042e90130247057d2e36a7d6e6d59da35420b1cd6544ce29a126bcc699f549b",
       "completedBy": "codex",
-      "completedRunId": "c82cdb58-0925-4314-9a21-d7134bfdcdbd",
-      "gitHead": "88fcb29ba485573637c410c749f895ff2399212c",
-      "sourceFingerprint": "sha256:25a97a23bb8220672076d7067f59244f5c0f0ad305a6e1e9cc3b5d2f114265a0"
+      "completedRunId": "91b59201-f3df-4415-944d-825a03467b5d",
+      "gitHead": "0e8d11e245f4509dd3d85bf7572b2be0b4853958",
+      "sourceFingerprint": "sha256:7e2b1885236d15f4c2d6e928d1a4d6c210367f7ff73bd939bea10606e96d7396"
     },
     "/openwiki/mechanisms/observability-exams-and-ai-reviewer.md": {
+      "gitHead": "88fcb29ba485573637c410c749f895ff2399212c",
+      "sourceFingerprint": "sha256:25a97a23bb8220672076d7067f59244f5c0f0ad305a6e1e9cc3b5d2f114265a0",
       "pageVersion": "sha256:f7947eb3602c45a95f4b8eab65e4535211ff770ee66d37438ffb7725d78f3a5b",
       "completedBy": "codex",
-      "completedRunId": "c82cdb58-0925-4314-9a21-d7134bfdcdbd",
-      "gitHead": "88fcb29ba485573637c410c749f895ff2399212c",
-      "sourceFingerprint": "sha256:25a97a23bb8220672076d7067f59244f5c0f0ad305a6e1e9cc3b5d2f114265a0"
+      "completedRunId": "c82cdb58-0925-4314-9a21-d7134bfdcdbd"
     },
     "/openwiki/mechanisms/quotas-and-antiabuse.md": {
       "gitHead": "4d268eb585615f7da46095fc53539347bcd4d3f9",
@@ -51,18 +51,18 @@
       "completedRunId": "19cadd15-70cf-4f03-946a-daea4e60fbef"
     },
     "/openwiki/mechanisms/telegram-turn-lifecycle.md": {
+      "gitHead": "88fcb29ba485573637c410c749f895ff2399212c",
+      "sourceFingerprint": "sha256:25a97a23bb8220672076d7067f59244f5c0f0ad305a6e1e9cc3b5d2f114265a0",
       "pageVersion": "sha256:d4e265c9d252643840440e135703ff4459f8cc68edbf2a0f989b2693cec9fc3c",
       "completedBy": "codex",
-      "completedRunId": "c82cdb58-0925-4314-9a21-d7134bfdcdbd",
-      "gitHead": "88fcb29ba485573637c410c749f895ff2399212c",
-      "sourceFingerprint": "sha256:25a97a23bb8220672076d7067f59244f5c0f0ad305a6e1e9cc3b5d2f114265a0"
+      "completedRunId": "c82cdb58-0925-4314-9a21-d7134bfdcdbd"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
-      "gitHead": "4d268eb585615f7da46095fc53539347bcd4d3f9",
-      "sourceFingerprint": "sha256:9447ae8a2404047b9f3baffb83076c174e76e3367a5541043061dbea549dc4db",
-      "pageVersion": "sha256:9508bf1afe4aa7a6aeea3369b7d5e1069523e2898b56dc7f0b534d5dab2112f9",
+      "pageVersion": "sha256:00367e2e1c944a53aff806aef5395a5a3c90b1ee096a8da1716139d980da4418",
       "completedBy": "codex",
-      "completedRunId": "19cadd15-70cf-4f03-946a-daea4e60fbef"
+      "completedRunId": "91b59201-f3df-4415-944d-825a03467b5d",
+      "gitHead": "0e8d11e245f4509dd3d85bf7572b2be0b4853958",
+      "sourceFingerprint": "sha256:7e2b1885236d15f4c2d6e928d1a4d6c210367f7ff73bd939bea10606e96d7396"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
       "gitHead": "4d268eb585615f7da46095fc53539347bcd4d3f9",
@@ -93,11 +93,11 @@
       "completedRunId": "19cadd15-70cf-4f03-946a-daea4e60fbef"
     },
     "/openwiki/reference/database-and-state.md": {
-      "pageVersion": "sha256:821fc546edb70940a5957a5e55222230f60d689a30ac9362ed56a0844ffcbaf7",
+      "pageVersion": "sha256:e35007cd9d1d3eaf33afc01c5ba1eb54ce9dab54e666073a05e46b86fe683608",
       "completedBy": "codex",
-      "completedRunId": "c82cdb58-0925-4314-9a21-d7134bfdcdbd",
-      "gitHead": "88fcb29ba485573637c410c749f895ff2399212c",
-      "sourceFingerprint": "sha256:25a97a23bb8220672076d7067f59244f5c0f0ad305a6e1e9cc3b5d2f114265a0"
+      "completedRunId": "91b59201-f3df-4415-944d-825a03467b5d",
+      "gitHead": "0e8d11e245f4509dd3d85bf7572b2be0b4853958",
+      "sourceFingerprint": "sha256:7e2b1885236d15f4c2d6e928d1a4d6c210367f7ff73bd939bea10606e96d7396"
     },
     "/openwiki/reference/web-panel-and-api.md": {
       "gitHead": "4d268eb585615f7da46095fc53539347bcd4d3f9",

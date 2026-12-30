@@ -24,6 +24,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import flight
+from .project_runtime import OperationController, ProjectRuntime, ProjectSender, Replan
+from .project_store import ProjectStore
+from .resource_governor import MAX_ACTIVE_PROJECTS, ResourceGovernor
 from .telemetry import current_turn_id, emit_event, telemetry_scope
 from .turn_context import schema
 
@@ -32,7 +35,7 @@ log = logging.getLogger("slavik.bg_tasks")
 MAX_BG_WALL_SEC = 1200.0
 MAX_BG_STEPS = 40
 MAX_BG_TASKS_PER_CHAT = 3
-MAX_BG_TASKS_GLOBAL = 8
+MAX_BG_TASKS_GLOBAL = MAX_ACTIVE_PROJECTS
 MAX_BG_CONTEXT_CHARS = 260_000
 BG_COMPACT_KEEP_TAIL = 14
 MAX_FINALIZE_STEPS = 4
@@ -297,6 +300,7 @@ async def _exec_deliver_browser_artifact(executor: Any, args: dict[str, Any]) ->
         return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}, ensure_ascii=False)
 
 _FORBIDDEN_WORKER_TOOLS = frozenset({
+    "project_control",
     "background_task",
     "analysis_job",
     "delivery_target",
@@ -427,6 +431,7 @@ async def _finalize_scoped(
         and not failed_art_jobs
         and not pending_art_jobs
         and not deliv_list
+        and not timed_out and not worker_telemetry_note
     ) or bot is None or getattr(bot, "llm", None) is None:
         return raw
 
@@ -928,10 +933,14 @@ class BackgroundTaskJob:
     notes: list[dict[str, Any]] = field(default_factory=list)
     child_art_job_ids: list[str] = field(default_factory=list)
     art_delivery: dict[str, str] = field(default_factory=dict)
+    runtime_state_required: bool = False
+    child_update: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    runtime: Optional[ProjectRuntime] = field(default=None, repr=False)
     _asyncio_task: Optional[asyncio.Task] = field(default=None, repr=False)
 
     def update_art(self, art: Any) -> None:
         self.art_delivery[art.job_id] = _art_state(art)
+        self.child_update.set()
         for mid in getattr(art, "receipt_ids", ()):
             if mid not in self.sent_msg_ids:
                 self.sent_msg_ids.append(mid)
@@ -965,6 +974,7 @@ class BackgroundTaskJob:
             "deliverables": list(self.deliverables),
             "steps_used": self.steps_used,
             "current_tool": self.current_tool,
+            "active_step_id": self.runtime.fence.active_step_id if self.runtime and self.runtime.fence else "",
             "age_sec": age,
             "delivered": self.delivered,
             "unread_notes": unread,
@@ -984,6 +994,93 @@ class BackgroundTaskManager:
         self._jobs: dict[str, BackgroundTaskJob] = {}
         self._chat_jobs: dict[int, list[str]] = {}
 
+        self.controller = OperationController(self)
+        self.governor = getattr(getattr(bot, "sandbox", None), "governor", None) or ResourceGovernor()
+        self.store = None
+        if getattr(bot, "db", None) is not None:
+            self.bind(bot.db)
+
+    def bind(self, db):
+        self.store = ProjectStore(db)
+        db.project_manager = self
+
+    async def erase_project(self, pid):
+        job = self._jobs.pop(pid, None)
+        if getattr(self.bot, "sandbox", None) and not job:
+            await self.bot.sandbox.reset_project(pid)
+        if job:
+            job.status = "cancelled"
+            task = job._asyncio_task
+            if task and task is not asyncio.current_task() and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if job.runtime and job.runtime.sandbox:
+                await job.runtime.sandbox.reset_project(pid)
+            self._chat_jobs[job.chat_id] = [x for x in self._chat_jobs[job.chat_id] if x != pid]
+
+    async def shutdown(self):
+        tasks = [job._asyncio_task for job in self._jobs.values()
+                 if job._asyncio_task and not job._asyncio_task.done()]
+        self.cancel_all()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def recover(self):
+        for row in await self.store.recover():
+            if self.active_jobs_count() >= MAX_BG_TASKS_GLOBAL:
+                break
+            if self.active_jobs_count(row["chat_id"]) < MAX_BG_TASKS_PER_CHAT:
+                await self.restore(row)
+
+    async def recovery_loop(self):
+        while True:
+            try:
+                await self.recover()
+            except Exception:
+                log.exception("Project recovery failed")
+            await asyncio.sleep(15)
+
+    async def restore(self, row):
+        from .tools import ToolContext
+        from .turn_context import Target
+        from .tool_domains import browser, browser_agent, toster_archive
+        from .tool_domains.schemas import TOOL_SCHEMAS, REVERSE_IMAGE_SEARCH, MANAGE_OPERATIONAL_SKILL
+        from . import music_studio
+
+        bot, pid = self.bot, row["project_id"]
+        spec = json.loads(row["spec_json"])
+        cid, uid = row["chat_id"], row["requester_id"]
+        chat = await bot.db.get_chat(cid)
+        if not chat or not spec.get("task"):
+            await self.store.pause(pid)
+            return
+        msg = await bot.db.get_message_by_id(cid, row["trigger_msg_id"]) or {}
+        ctx = ToolContext(
+            **{name: getattr(bot, name, None) for name in (
+                "client", "db", "llm", "memory", "quotas", "sender", "art", "fish", "sandbox",
+                "settings", "media_gate", "vec_mem", "memory_engine", "ref_engine", "games", "skills_forge",
+                "sticker_pack", "stream_moments", "music", "browser_agent", "ops")},
+            chat=chat, chat_id=cid, msg_id=row["trigger_msg_id"], sender_id=uid,
+            sender_name=msg.get("sender_name") or str(uid), sender_username=msg.get("sender_username") or "",
+            is_dm=spec["is_dm"], thread_id=spec["source_topic"], reply_to_id=spec["reply_to_id"],
+            trigger_text=msg.get("text") or "", turn_id=row["root_op_id"],
+            target=Target(row["thread_id"], spec["reply"]), browser_enabled=browser.available())
+        allowed = bool(chat.get("allow_sandbox", 1)) and (ctx.is_owner or not chat.get("sandbox_owner_only"))
+        ctx.bg_turn_tools = [t for t in TOOL_SCHEMAS if allowed or
+                             t["function"]["name"] not in ("python_repl", "video_director")]
+        if ctx.memory_engine:
+            ctx.bg_turn_tools.append(MANAGE_OPERATIONAL_SKILL)
+        if ctx.browser_enabled:
+            ctx.bg_turn_tools.extend([browser.TOOL_SCHEMA, browser_agent.TOOL_SCHEMA, REVERSE_IMAGE_SEARCH])
+        if toster_archive.offered(ctx.settings, cid, extra_chats=await bot.db.get_setting("toster_archive_chats", "")):
+            ctx.bg_turn_tools.append(toster_archive.TOOL_SCHEMA)
+        if music_studio.offered(ctx.settings, chat):
+            ctx.bg_turn_tools.append(music_studio.TOOL_SCHEMA)
+        result = self.spawn(ctx, task=spec["task"], focus=spec["focus"], deliverables=spec["deliverables"],
+                            restored_id=pid, runtime_state_required=spec.get("runtime_state_required", False))
+        if result.get("ok"):
+            await self._jobs[pid].runtime.ready.wait()
+
     def _prune_old(self) -> None:
         now = time.time()
         dead = [
@@ -998,11 +1095,11 @@ class BackgroundTaskManager:
 
     def active_jobs_count(self, chat_id: Optional[int] = None) -> int:
         if chat_id is None:
-            return sum(1 for j in self._jobs.values() if j.status in ("running", "delivering"))
+            return sum(1 for j in self._jobs.values() if j.status in ("running", "delivering", "waiting_art"))
         return sum(
             1
             for jid in self._chat_jobs.get(int(chat_id), [])
-            if (j := self._jobs.get(jid)) and j.status in ("running", "delivering")
+            if (j := self._jobs.get(jid)) and j.status in ("running", "delivering", "waiting_art")
         )
 
     def list_jobs(self, chat_id: int, *, include_recent_sec: float = 900.0) -> list[dict[str, Any]]:
@@ -1160,7 +1257,7 @@ class BackgroundTaskManager:
     def cancel_all(self) -> int:
         cancelled = 0
         for j in list(self._jobs.values()):
-            if j.status in ("running", "delivering"):
+            if j.status in ("running", "delivering", "waiting_art"):
                 j.status = "cancelled"
                 j.finished_at = time.time()
                 if j._asyncio_task and not j._asyncio_task.done():
@@ -1217,6 +1314,11 @@ class BackgroundTaskManager:
             max_turn_wall_sec=MAX_BG_WALL_SEC,
             shared_groups=list(getattr(src, "shared_groups", None) or ()),
         )
+        if job.runtime:
+            cloned.sandbox_scope = job.runtime.scope
+            cloned.project_runtime = job.runtime
+            cloned.sender = ProjectSender(job.runtime, src.sender) if src.sender else None
+            cloned.sent_msg_ids_in_turn.extend(job.sent_msg_ids)
         cloned.verified_msg_ids.update(getattr(src, "verified_msg_ids", set()) or set())
         if int(src.msg_id or 0) > 0:
             cloned.verified_msg_ids.add(int(src.msg_id))
@@ -1255,6 +1357,8 @@ class BackgroundTaskManager:
         task: str,
         focus: str = "auto",
         deliverables: Optional[list[str]] = None,
+        restored_id: str = "",
+        runtime_state_required: bool = False,
     ) -> dict[str, Any]:
         self._prune_old()
         clean_task = (task or "").strip()
@@ -1272,7 +1376,7 @@ class BackgroundTaskManager:
                 existing
                 and existing.status in ("running", "delivering")
                 and existing.sender_id == sid
-                and _norm_task_key(existing.task) == norm_new
+                and (existing.job_id == restored_id if restored_id else _norm_task_key(existing.task) == norm_new)
             ):
                 return {
                     "ok": True,
@@ -1302,9 +1406,10 @@ class BackgroundTaskManager:
             eff_focus = "auto"
 
         clean_deliv = [str(d).strip()[:160] for d in (deliverables or []) if str(d or "").strip()][:12]
-        jid = "bg_" + uuid.uuid4().hex[:8]
+        jid = restored_id or "bg_" + uuid.uuid4().hex
         job = BackgroundTaskJob(
             job_id=jid,
+            runtime_state_required=runtime_state_required,
             chat_id=cid,
             delivery_topic=int(ctx.delivery_topic or 0),
             delivery_reply=int(ctx.delivery_reply or ctx.msg_id or 0),
@@ -1318,7 +1423,12 @@ class BackgroundTaskManager:
             origin_turn_id=str(getattr(ctx, "turn_id", "") or current_turn_id() or ""),
         )
         self._jobs[jid] = job
-        self._chat_jobs.setdefault(cid, []).append(jid)
+        if jid not in self._chat_jobs.setdefault(cid, []):
+            self._chat_jobs[cid].append(jid)
+        if ctx.db is not None and hasattr(ctx.db, "_write_lock"):
+            if not self.store:
+                self.bind(ctx.db)
+            job.runtime = ProjectRuntime(self, ctx, job, self.store)
 
         worker_tools = self._worker_tools(ctx)
         recent_snap = str(getattr(ctx, "bg_recent_snapshot", "") or "").strip()
@@ -1351,36 +1461,67 @@ class BackgroundTaskManager:
                     data={"job_id": jid, "focus": job.focus, "task": job.task[:200]},
                     echo_info=False,
                 )
+                runtime = job.runtime
                 try:
-                    await self._run_worker(
-                        ctx,
-                        job,
-                        worker_tools,
-                        recent_snap,
-                        turn_findings=turn_findings,
-                        reply_anchors=reply_anchors,
-                        advisor_task=handed_advisor_task,
-                        advisor_mode=handed_advisor_mode,
-                    )
+                    if runtime:
+                        await runtime.open(bool(restored_id))
+                    while True:
+                        try:
+                            await self._run_worker(ctx, job, worker_tools, recent_snap,
+                                turn_findings=turn_findings, reply_anchors=reply_anchors,
+                                advisor_task=handed_advisor_task, advisor_mode=handed_advisor_mode)
+                        except Replan:
+                            job.status = "running"
+                            continue
+                        except Exception as exc:
+                            if job.status == "uncertain":
+                                break
+                            log.exception("Background task %s crashed", jid)
+                            job.status = "error"
+                            job.error = f"{type(exc).__name__}: {str(exc)[:180]}"
+                            try:
+                                await self._deliver_failure_notice(ctx, job)
+                            except Replan:
+                                job.status = "running"
+                                continue
+                        if not runtime:
+                            break
+                        if job.status == "cancelled":
+                            await self.store.request_cancel(jid)
+                            break
+                        if job.status == "waiting_art":
+                            if not await self.store.transition(runtime.fence, "waiting_child"):
+                                break
+                            runtime.touch("waiting_child", "waiting_child")
+                            while job.status == "waiting_art" and not any(not n["read"] for n in job.notes):
+                                job.child_update.clear()
+                                await job.child_update.wait()
+                            if not await self.store.transition(runtime.fence, "running"):
+                                break
+                        state = "completed" if job.status == "done" else "failed"
+                        if await self.store.finish(runtime.fence, state):
+                            break
+                        row = await self.store.get(jid)
+                        if not row or row["state"] not in ("running", "delivering") or row["lease_owner"] != runtime.owner:
+                            break
+                        if row["requested_revision"] <= row["applied_revision"]:
+                            break
+                        job.status = "running"
                 except asyncio.CancelledError:
-                    if job.status != "cancelled":
+                    if job.status not in ("paused", "uncertain"):
                         job.status = "cancelled"
                     job.finished_at = time.time()
                     raise
-                except Exception as exc:
-                    log.exception("Background task %s crashed", jid)
-                    job.status = "error"
-                    job.error = f"{type(exc).__name__}: {str(exc)[:180]}"
-                    job.finished_at = time.time()
-                    await self._deliver_failure_notice(ctx, job)
                 finally:
+                    if runtime:
+                        await runtime.close()
                     if handed_advisor_task is not None and not handed_advisor_task.done():
                         handed_advisor_task.cancel()
                         try:
                             await handed_advisor_task
                         except BaseException:
                             pass
-                    if job.sent_msg_ids and job.origin_turn_id:
+                    if not runtime and job.sent_msg_ids and job.origin_turn_id:
                         try:
                             await _save_worker_receipts(ctx.db, job)
                         except Exception:
@@ -1391,7 +1532,8 @@ class BackgroundTaskManager:
                     if _ops is not None:
                         _ops.update(
                             jid,
-                            status=("done" if job.status == "done" else ("cancelled" if job.status == "cancelled" else "failed")),
+                            status={"done": "completed", "waiting_art": "waiting_child",
+                                    "error": "failed", "timeout": "failed"}.get(job.status, job.status),
                             delivered_msg_ids=list(job.sent_msg_ids or ()),
                             error=job.error[:180],
                         )
@@ -1424,6 +1566,8 @@ class BackgroundTaskManager:
                 started_at=job.created_at,
             )
         job._asyncio_task = asyncio.create_task(_runner(), name=f"bg_task_{jid}")
+        if job.runtime:
+            job._asyncio_task.add_done_callback(lambda _: job.runtime.ready.set())
         if _ops is not None:
             _ops.bind_task(jid, job._asyncio_task)
         return {
@@ -1456,7 +1600,7 @@ class BackgroundTaskManager:
         return mdl, effort
 
     async def _check_chat_allowed(self, ctx: Any, job: BackgroundTaskJob) -> Optional[dict[str, Any]]:
-        if job.status == "cancelled":
+        if job.status in ("paused", "cancelled", "uncertain"):
             return None
         bot = self.bot
         if bot is not None and hasattr(bot, "_is_write_blocked") and bot._is_write_blocked(job.chat_id):
@@ -1468,8 +1612,11 @@ class BackgroundTaskManager:
                 fresh = await db.get_chat(job.chat_id)
                 if fresh:
                     chat = dict(fresh)
+                elif job.runtime:
+                    return None
             except Exception:
-                pass
+                if job.runtime:
+                    return None
         is_owner = bool(ctx.is_owner)
         if chat and not chat.get("enabled", 1) and not (ctx.is_dm and is_owner):
             return None
@@ -1478,7 +1625,8 @@ class BackgroundTaskManager:
                 if await db.is_user_ignored(job.sender_id, job.sender_username):
                     return None
             except Exception:
-                pass
+                if job.runtime:
+                    return None
         return chat
 
     async def _run_worker(
@@ -1541,6 +1689,9 @@ class BackgroundTaskManager:
                 pass
         executor = ToolExecutor(bg_ctx)
         ws_before = _snapshot_workspace(executor)
+        if job.runtime:
+            for artifact in job.runtime.facts.get("artifact_refs", ()):
+                ws_before.pop(artifact["name"], None)
         model, effort = await self._resolve_model_and_effort(bg_ctx, chat)
 
         sys_prompt = _build_worker_system_prompt(
@@ -1642,6 +1793,11 @@ class BackgroundTaskManager:
         worker_defaults = render(await project(bg_ctx, "background_worker"))
         if worker_defaults:
             user_parts.append(worker_defaults)
+        runtime = job.runtime
+        if runtime and (runtime.facts["completed_steps"] or runtime.facts["resume_mode"] == "replan"):
+            user_parts.append("Состояние проекта: " + json.dumps(runtime.facts, ensure_ascii=False))
+            for note in job.notes:
+                note["read"] = False
         if recent_snap:
             user_parts.append(f"Контекст последних сообщений чата (для понимания ссылок и #msg_id):\n{recent_snap[:6000]}")
         messages: list[dict[str, Any]] = [
@@ -1697,7 +1853,11 @@ class BackgroundTaskManager:
                 timed_out = True
                 break
 
+            revision = job.version
             new_note_msg = _drain_unread_notes()
+            if runtime:
+                await runtime.apply_revision(revision)
+                runtime.touch("thinking")
             if new_note_msg:
                 messages.append({"role": "user", "content": new_note_msg})
 
@@ -1854,32 +2014,36 @@ class BackgroundTaskManager:
                     return f"Ошибка инструмента {fn}: {type(exc).__name__}: {str(exc)[:180]}"
 
             # Execute consecutive read-only calls in parallel, mutating calls sequentially
-            results: list[str] = [""] * len(prepared)
+            results: list[Optional[str]] = [None] * len(prepared)
             idx = 0
             while idx < len(prepared):
                 if job.status == "cancelled":
                     return
+                j = idx + 1
                 if prepared[idx]["read_only"]:
-                    j = idx
                     while j < len(prepared) and prepared[j]["read_only"]:
                         j += 1
-                    batch = prepared[idx:j]
-                    if len(batch) >= 2:
-                        batch_res = await asyncio.gather(*(_exec_one(it, use_sem=True) for it in batch))
-                        for k, val in enumerate(batch_res):
-                            results[idx + k] = val
-                    else:
-                        results[idx] = await _exec_one(batch[0], use_sem=False)
-                    idx = j
-                else:
+                batch = prepared[idx:j]
+                try:
                     if any(not n["read"] for n in job.notes):
-                        results[idx] = "Действие не запускалось. Поступило уточнение."
+                        raise Replan()
+                    if runtime:
+                        pending = [item["tc"]["id"] for item in prepared[j:]]
+                        await runtime.group(batch, _exec_one, results, idx, pending, bg_ctx)
                     else:
-                        results[idx] = await _exec_one(prepared[idx], use_sem=False)
+                        results[idx:j] = await asyncio.gather(*(
+                            _exec_one(item, use_sem=len(batch) > 1) for item in batch))
                         for aid in bg_ctx.spawned_art_job_ids:
                             if aid not in job.child_art_job_ids:
                                 job.child_art_job_ids.append(aid)
-                    idx += 1
+                except Replan:
+                    for k in range(idx, len(results)):
+                        results[k] = '{"status":"not_started","reason":"new_revision"}'
+                    break
+                idx = j
+            if runtime:
+                runtime.facts["pending_calls"] = []
+                await runtime.apply_revision(revision)
 
             for idx_out, (item, out_str) in enumerate(zip(prepared, results)):
                 msg_idx = len(messages)
@@ -1908,6 +2072,10 @@ class BackgroundTaskManager:
             return
 
         job.status = "delivering"
+        if runtime:
+            if not await self.store.transition(runtime.fence, "delivering"):
+                raise asyncio.CancelledError()
+            runtime.touch("finalizing", "delivering")
         # Seal any album queued during background execution
         if bg_ctx.turn_album is not None:
             try:
@@ -1916,6 +2084,9 @@ class BackgroundTaskManager:
                 log.debug("bg_task %s album seal failed: %s", job.job_id, exc)
 
         unsent_ws = _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))
+        if runtime:
+            runtime.facts["artifact_refs"] = unsent_ws
+            await runtime.apply_revision(runtime.facts["applied_revision"])
         _wt_note_parts: list[str] = []
         if job.tools_run:
             _wt_note_parts.append("Вызовы инструментов: " + ", ".join(job.tools_run[-18:]))
@@ -1933,7 +2104,7 @@ class BackgroundTaskManager:
         )
         if job.status != "cancelled":
             job.finish_delivery()
-            if timed_out and not job.delivered and job.status == "done":
+            if timed_out and job.status == "done":
                 job.status = "timeout"
         job.finished_at = time.time()
 
@@ -1951,6 +2122,7 @@ class BackgroundTaskManager:
     ) -> None:
         chat = await self._check_chat_allowed(bg_ctx, job)
         if chat is None:
+            job.status = "cancelled"
             return
 
         txt = (final_text or "").strip()
@@ -1974,11 +2146,15 @@ class BackgroundTaskManager:
                     continue
                 job.update_art(aj)
                 if job.art_delivery[cid] == "pending":
-                    def completed(art):
+                    async def completed(art):
+                        if getattr(art, "receipt_ids", None) and job.runtime:
+                            await self.store.child_receipts(job.runtime.fence, art.receipt_ids)
                         job.update_art(art)
-                        if job.origin_turn_id and getattr(art, "receipt_ids", None):
-                            return _save_worker_receipts(bg_ctx.db, job)
+                        if not job.runtime and job.origin_turn_id and getattr(art, "receipt_ids", None):
+                            await _save_worker_receipts(bg_ctx.db, job)
                     aj.delivery_callback = completed
+                elif job.runtime and getattr(aj, "receipt_ids", None):
+                    await self.store.child_receipts(job.runtime.fence, aj.receipt_ids)
                 st = str(getattr(aj, "status", "") or "").lower()
                 info = {
                     "job_id": str(aj.job_id),
@@ -2014,16 +2190,14 @@ class BackgroundTaskManager:
             and not job.deliverables
             and not ws_files
             and not failed_arts
-            and not timed_out
+            and not timed_out and not job.error
         ):
             job.delivered = True
             job.sent_msg_ids = list(dict.fromkeys(job.sent_msg_ids + list(bg_ctx.sent_msg_ids_in_turn)))
             return
 
         if not txt and not ws_files and not running_arts and not failed_arts and not job.deliverables:
-            if timed_out:
-                txt = "По задаче упёрся в лимит времени и не успел довести до конца — если нужно, разбей на шаг поменьше или перезапусти."
-            else:
+            if not timed_out and not job.error:
                 return
 
         # Hand the completed work result + exact 4-state delivery inventory to Slavik's own finishing turn
@@ -2064,6 +2238,13 @@ class BackgroundTaskManager:
                     txt = ""
                 log.debug("bg_task %s finalize_completed_work fallback: %s", job.job_id, exc)
 
+        if job.runtime:
+            row = await self.store.get(job.job_id)
+            if not row or row["state"] in ("cancelled", "paused", "uncertain"):
+                raise asyncio.CancelledError()
+            if row["requested_revision"] > row["applied_revision"]:
+                await self.store.transition(job.runtime.fence, "running")
+                raise Replan()
         extra_sent_ids = list(delivery_state.get("sent_msg_ids") or [])
         media_delivered_now = bool(delivery_state.get("sent_media"))
         if not txt:
@@ -2078,6 +2259,8 @@ class BackgroundTaskManager:
             return
 
         try:
+            if job.runtime:
+                job.runtime.final_text = True
             receipts = await bg_ctx.sender.send_burst(
                 bg_ctx.client,
                 job.chat_id,
@@ -2092,6 +2275,8 @@ class BackgroundTaskManager:
                 valid_msg_ids=set(bg_ctx.verified_msg_ids) if bg_ctx.verified_msg_ids else None,
                 return_receipts=True,
             )
+        except Replan:
+            raise
         except Exception as exc:
             if callable(getattr(bg_ctx, "on_write_forbidden", None)):
                 try:
@@ -2101,6 +2286,9 @@ class BackgroundTaskManager:
                 except Exception:
                     pass
             raise
+        finally:
+            if job.runtime:
+                job.runtime.final_text = False
         sent_ids: list[int] = []
         for rc in receipts or []:
             mid = int(rc.get("msg_id") or 0) if isinstance(rc, dict) else int(rc or 0)
@@ -2125,36 +2313,30 @@ class BackgroundTaskManager:
         )
 
     async def _deliver_failure_notice(self, src_ctx: Any, job: BackgroundTaskJob) -> None:
-        if job.status == "cancelled" or job.delivered:
+        if job.status in ("cancelled", "uncertain") or job.delivered:
             return
         chat = await self._check_chat_allowed(src_ctx, job)
         if chat is None or src_ctx.sender is None or src_ctx.client is None:
             return
-        msg = "По задаче в фоне случился сбой, не дотянул до конца — можешь пнуть ещё раз или уточнить."
+        ctx = self._clone_context(src_ctx, job, chat)
         try:
-            receipts = await src_ctx.sender.send_burst(
-                src_ctx.client,
-                job.chat_id,
-                msg,
-                reply_to=job.delivery_reply or None,
-                thread_id=job.delivery_topic,
-                burst_enabled=False,
-                max_burst=1,
-                auto_collapse=False,
-                allow_tg_links=bool(chat.get("allow_tg_links", 1)),
-                return_receipts=True,
-            )
-            for rc in receipts or []:
-                mid = int(rc.get("msg_id") or 0) if isinstance(rc, dict) else int(rc or 0)
-                if mid > 0 and self.bot is not None and hasattr(self.bot, "_save_bot_message"):
-                    await self.bot._save_bot_message(
-                        job.chat_id, mid, msg, job.delivery_reply or None, thread_id=job.delivery_topic
-                    )
-        except Exception as exc:
-            log.debug("bg_task %s failure notice skipped: %s", job.job_id, exc)
+            await self._deliver_result(ctx, job, "", timed_out=job.status == "timeout",
+                worker_telemetry_note=json.dumps(dict(status=job.status, error_type=job.error.partition(":")[0],
+                    steps=job.steps_used, tools=job.tools_run, sent_msg_ids=job.sent_msg_ids), ensure_ascii=False))
+        except Replan:
+            raise
+        except Exception:
+            log.exception("Failure finalization for %s", job.job_id)
 
 
 async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
+    mgr = getattr(ctx, "bg_tasks", None)
+    controller = mgr.controller if mgr else OperationController(None)
+    result = await controller.execute(ctx, args)
+    return json.dumps(result, ensure_ascii=False)
+
+
+async def _legacy_tool(ctx: Any, args: dict[str, Any]) -> str:
     """Tool entrypoint for `background_task`."""
     mgr: Optional[BackgroundTaskManager] = getattr(ctx, "bg_tasks", None)
     act = str(args.get("action") or "status").strip().lower()
@@ -2207,7 +2389,8 @@ async def execute_tool(ctx: Any, args: dict[str, Any]) -> str:
         task = str(args.get("task") or "").strip()
         focus = str(args.get("focus") or "auto").strip().lower()
         deliverables = args.get("deliverables") if isinstance(args.get("deliverables"), list) else None
-        res = mgr.spawn(ctx, task=task, focus=focus, deliverables=deliverables)
+        res = mgr.spawn(ctx, task=task, focus=focus, deliverables=deliverables,
+                        runtime_state_required=args.get("runtime_state_required") is True)
         if res.get("ok"):
             ctx.non_control_work_in_turn = True
         return json.dumps(res, ensure_ascii=False)

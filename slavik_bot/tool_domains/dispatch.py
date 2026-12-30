@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..sandbox_repl import scope_for
+
 import functools
 
 from ._shared import *  # noqa: F401,F403
@@ -146,7 +148,7 @@ class ToolDispatchMixin:
                     if args.get("action") in ("start", "resume") and parsed["stage"] in ("collect","map","reduce","deliver"):
                         record_call_effect("status", "queued")
                 return wrap_untrusted("analysis_job", report)
-            if name == "background_task":
+            if name in ("background_task", "project_control"):
                 from ..background_tasks import execute_tool as exec_bg_task
                 raw_bg = await exec_bg_task(c, args)
                 try:
@@ -657,7 +659,8 @@ class ToolDispatchMixin:
                 record_call_effect("applied_parameters", {"preferences": [
                     pref for pref, p in zip(preferences, sdk) if p.skill_id]})
                 res = await c.sandbox.execute(
-                    chat_id=c.chat_id,
+                    chat_id=scope_for(c),
+                    **(c.project_runtime.sandbox_options() if getattr(c, "project_runtime", None) else {}),
                     code=code,
                     context={
                         "preferences": preferences,
@@ -1312,7 +1315,7 @@ class ToolDispatchMixin:
                                 )
                         need_deep_pixel_scan = bool(on_img_txt or exp_packs or mk_f == "sticker")
                         if need_deep_pixel_scan:
-                            ws_dir = c.sandbox.workspace_for(c.chat_id, is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
+                            ws_dir = c.sandbox.workspace_for(scope_for(c), is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
                             from ..llm import resolve_vision_model
                             v_mdl = await resolve_vision_model(c.db, c.chat, c.settings)
                             deep_res = await c.ref_engine.deep_visual_search(

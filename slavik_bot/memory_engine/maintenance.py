@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import sqlite3
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -23,7 +24,7 @@ log = logging.getLogger("slavik.memory3")
 
 
 async def _erase_optional_rows(conn, cid, uid):
-    for table in ("operational_skills", "project_runs"):
+    for table in ("operational_skills",):
         columns = {r[1] for r in await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()}
         scope = next((c for c in ("scope_chat_id", "chat_id", "source_chat_id") if c in columns), None)
         subjects = [c for c in ("subject_user_id", "owner_user_id", "user_id", "requester_id",
@@ -94,6 +95,16 @@ async def forget_user(
                WHERE speaker_user_id=? AND (?=0 OR chat_id=?)""", (now, uid, cid, cid),
         )
         await engine.db.flight.erase_locked(cid, user_id=uid, pending_originals=originals)
+        # Revoke the lease and purge personal payloads in the same transaction.
+        projects = await (await engine.conn.execute(
+            """UPDATE project_runs SET state='cancelled',cancel_requested_at=?,lease_until=0
+               WHERE (?=0 OR chat_id=?) AND (requester_id=? OR EXISTS (
+                   SELECT 1 FROM json_each(privacy_scope_json,'$.subjects') WHERE key=?))
+               RETURNING project_id""", (now, cid, cid, uid, str(uid)))).fetchall()
+        project_ids = [r[0] for r in projects]
+        for pid in project_ids:
+            await engine.conn.execute("DELETE FROM delivery_receipts WHERE operation_id=?", (pid,))
+            await engine.conn.execute("DELETE FROM project_runs WHERE project_id=?", (pid,))
         await _erase_optional_rows(engine.conn, cid, uid)
 
         # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
@@ -381,6 +392,8 @@ async def forget_user(
                 except Exception:
                     pass
         operations = registry.subject_operations(cid, uid) if registry else []
+        if registry:
+            operations = list(dict.fromkeys([*operations, *project_ids]))
         await engine.conn.commit()
         if window := getattr(engine, "outcome_window", None):
             window.forget(cid, uid)
@@ -403,6 +416,19 @@ async def forget_user(
     receipt["file_cleanup_errors"] = await asyncio.to_thread(
         _remove_private_files, engine.db.path.parent, paths, originals
     ) if paths or originals else 0
+    from ..project_store import safe_id
+    receipt["erased_projects"] = len(project_ids)
+    for pid in project_ids:
+        manager = getattr(engine.db, "project_manager", None)
+        if manager:
+            await manager.erase_project(pid)
+        try:
+            path = engine.db.path.parent / "sandbox" / "projects" / safe_id(pid)
+            await asyncio.to_thread(shutil.rmtree, path)
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError):
+            receipt["file_cleanup_errors"] += 1
     if affected_ids:
         await engine._delete_vec_items(affected_ids)
     if hasattr(engine.db, "_delete_vec_by_query"):

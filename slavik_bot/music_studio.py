@@ -784,7 +784,8 @@ class MusicStudio:
             if copy_ws_gt and has_file and c.sandbox is not None:
                 try:
                     raw_b = await asyncio.to_thread(fp.read_bytes)
-                    dest_gt = c.sandbox.resolve_workspace_path(c.chat_id, copy_ws_gt, is_owner=c.is_owner, for_write=True)
+                    from .sandbox_repl import scope_for
+                    dest_gt = c.sandbox.resolve_workspace_path(scope_for(c), copy_ws_gt, is_owner=c.is_owner, for_write=True)
                     dest_gt.parent.mkdir(parents=True, exist_ok=True)
                     await asyncio.to_thread(dest_gt.write_bytes, raw_b)
                     ws_copied = f"/workspace/{dest_gt.name}"

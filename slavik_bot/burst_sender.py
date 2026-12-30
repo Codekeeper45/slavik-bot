@@ -926,6 +926,10 @@ class AntiBanSender:
     async def _send_with_flood_guard(self, coro_factory, *, chat_id: int = 0):
         for attempt in range(2):
             try:
+                from .project_runtime import sending_project
+                runtime = sending_project.get()
+                if runtime:
+                    return await runtime.send(coro_factory)
                 return await coro_factory()
             except FloodWaitError as e:
                 secs = int(e.seconds)

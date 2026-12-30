@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "Инструменты, браузер-субагент, видео-режиссёр, Docker-песочница и навыки"
-description: "Уровень 3: 54 базовых инструмента + динамические Camofox browser и автономный DeepSeek browser_agent (sync/background), бесплатный веб-поиск без ключей (Exa/Parallel/Keenable/DDGS), видео-режиссёр GPT 6.2 Sol, Kimo MCP, StreamMoments и SandboxWarmPool."
+description: "Уровень 3: 56 базовых инструментов + динамические Camofox browser и автономный DeepSeek browser_agent (sync/background), бесплатный веб-поиск без ключей (Exa/Parallel/Keenable/DDGS), видео-режиссёр GPT 6.2 Sol, Kimo MCP, StreamMoments и SandboxWarmPool."
 tags:
   - tools
   - tool-domains
@@ -19,12 +19,16 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-30T14:48:55.888Z
 sources:
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-f15d02602bb91f630e852bf9
     resource: repo://slavik_bot/archive_clips.py
+  - id: openwiki-source-db86aa7217494ed65a80064f
+    resource: repo://slavik_bot/background_tasks.py
+  - id: openwiki-source-741bfac34f4a47f4116717f8
+    resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
     resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-b74b16f15cd5db7aad79119a
@@ -39,10 +43,12 @@ sources:
     resource: repo://slavik_bot/netguard.py
   - id: openwiki-source-211a201b34278c8abcbd25f0
     resource: repo://slavik_bot/pinterest.py
-  - id: openwiki-source-4ad56e07784d2492a9d306df
-    resource: repo://slavik_bot/sandbox_audio_mashup.py
-  - id: openwiki-source-842df21d65f0cb917a36cc49
-    resource: repo://slavik_bot/sandbox_project.py
+  - id: openwiki-source-486eeefc357d351819967521
+    resource: repo://slavik_bot/project_runtime.py
+  - id: openwiki-source-55f3fec8b3de84c3e8f9802c
+    resource: repo://slavik_bot/project_store.py
+  - id: openwiki-source-2c2b3ad0227fec16537f913f
+    resource: repo://slavik_bot/resource_governor.py
   - id: openwiki-source-8372b41612c87ae7b7b48d22
     resource: repo://slavik_bot/sandbox_repl.py
   - id: openwiki-source-fd23a0d85dfac9153b640bcc
@@ -67,8 +73,6 @@ sources:
     resource: repo://slavik_bot/tool_domains/archive_mashup.py
   - id: openwiki-source-a15d7d8782d58b9fed38dba0
     resource: repo://slavik_bot/tool_domains/archive_pending.py
-  - id: openwiki-source-fa3ca4fafceac0daf184c75a
-    resource: repo://slavik_bot/tool_domains/archive_scan.py
   - id: openwiki-source-5fa9b8c44980ea511d4da98f
     resource: repo://slavik_bot/tool_domains/browser_agent.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
@@ -93,20 +97,16 @@ sources:
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
     resource: repo://slavik_bot/video_meme.py
-  - id: openwiki-source-5f615f9b95ab5bcce7ec2c86
-    resource: repo://slavik_bot/video_studio.py
-  - id: openwiki-source-d13c129048288b0b1d570c33
-    resource: repo://slavik_bot/web_panel.py
   - id: openwiki-source-b0a58ea0de3a85502a963947
     resource: repo://slavik_bot/word_splice.py
   - id: openwiki-source-542c033c61e265f6faa761ac
     resource: repo://tests/test_universal_investigation.py
-  - id: openwiki-source-e06f20449499f205205ba5c4
-    resource: repo://tests/test_v314_recall.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+  - id: openwiki-source-b585ceaaa495a00cfb569ca2
+    resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
+generated: { by: "codex", at: "2026-12-30T14:48:55.888Z" }
 ---
 
-# Агентные инструменты (54), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
+# Агентные инструменты (56), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
 
 Консультация style_consult получает поведенческую карточку из текущего контекста инструмента. Аргументы публичного вызова для этого расширять не требуется.
 
@@ -116,6 +116,33 @@ generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 
 ---
+
+## Проекты v39.0, волна 4A
+
+В прямом ходе Telegram добавляет одну схему `project_control`. Старое имя `background_task` доступно через тот же диспетчер. `OperationController` направляет действие в менеджер проекта, анализа, браузера или арта по полю `kind`. Реестр показывает этап, активный шаг и счётчики без промежуточных публикаций в чат. Арт и браузер проверяют паузу на границах операций. У анализа сохраняется собственная таблица.
+
+```mermaid
+flowchart TD
+    A["project_control"] --> B["ProjectStore, ревизия и аренда"]
+    B --> C["ManagedStep и ProjectMailbox"]
+    C --> D["Результат шага"]
+    C --> E["Прерывание текущей попытки"]
+    E --> F["Откат файлов и освобождение ресурсов"]
+    F --> G["История с ответом на каждый вызов"]
+    D --> G
+    G --> H["Финализация без блокировки чата"]
+    H --> I["Проверка перед отправкой"]
+    I -->|Новая ревизия| C
+    I -->|Отправка| J["Квитанции Telegram или неопределённый исход"]
+```
+
+Уточнение хранится в [записи проекта](../reference/database-and-state.md). Для `interrupt_current_step` должен совпасть `expected_step_id`. Если завершение и уведомление совпали, сохраняется результат. В противном случае прерывание начинается с отмены задачи. При задержке предусмотрены три секунды до TERM и ещё пять до принудительного снятия контейнера. Незавершённые и пропущенные вызовы получают отдельные результаты по своим ID.
+
+У интерактивной сессии сохраняются ключ чата и роли, путь `sandbox/chat_…` и доступ к прогретому пулу. Проект использует отдельный `SandboxScope`, процесс и блокировки. Под `sandbox/projects/<project_id>/` находятся `workspace`, `staging` и `artifacts`. В Docker монтируется рабочая папка проекта. Перед шагом REPL создаётся копия для отката в `staging/<step_id>`. При прерывании исходное содержимое восстанавливается. Это требует дополнительного места на диске.
+
+`ResourceGovernor` учитывает запущенные контейнеры в лимите двух мест. Из `MemAvailable` он дополнительно вычитает ещё не материализованные резервы. После допуска должно оставаться хотя бы 1,8 ГиБ. Для тяжёлого рендера есть одно место. Ожидание удалённого API или дочерней задачи обходится без резерва процессора и рендера. При дефиците ресурсов разрешена выгрузка свободной проектной сессии с сохранением файлов, если не требуются переменные IPython.
+
+Доставка проверяет [эпохи приватности](./memory-3-and-graph.md), аренду и наличие непрочитанных правок. Восстановление опирается на факты шага и файлы. Тесты 4A используют файловую SQLite и заменяют внешние вызовы Docker, модели и Telegram локальными ответами.
 
 ## Продолжение работы в v28
 
@@ -154,7 +181,7 @@ Terra выбирает действия и окончательный ответ
 | Модуль | Строк | Ответственность |
 |---|---:|---|
 | `slavik_bot/tools.py` | 1 886 | Фасад `ToolExecutor`, `ToolContext` (вкл. `browser_agent`), `_do_chat_members`, `_do_react`, `_do_be_quieter`, реэкспорты |
-| `tool_domains/schemas.py` | ~1 050 | Байт-стабильные OpenAI-схемы всех **54 базовых инструментов** (`30 995` симв. < лимита `31 100`; `browser` и `browser_agent` добавляются динамически) |
+| `tool_domains/schemas.py` | ~1 160 | Общий каталог из 56 схем. `browser`, `browser_agent` и `project_control` добавляются динамически. |
 | `slavik_bot/video_director.py` | ~520 | Выделенный субагент-режиссёр видеомонтажа **`video_director`** на базе **`gpt-6.2-sol`** (`video_director_effort="medium"`, до 18 раундов, `420s` внутренний / `600s` внешний бюджет): авто-инъекция `skills/video_studio.md` + 20 верифицированных голосов ТостерСкрипт, проверка таблички говорящего (`inspect_video` + `mark_bad_archive_clip`), быстрые ~15с правки через `load_mashup_clips()`, запрет дисклеймеров и точный трекинг доставки |
 | `tool_domains/video_inspect.py` | ~140 | `VideoInspectMixin`: `_do_inspect_video()` — просмотр видео/кружков/GIF/URL/`/workspace` через `llm.video_describe()` (`openrouter/meta/muse-ember-1.1:free` + параллельный STT с таймкодами `[MM:SS]`) |
 | `tool_domains/browser.py` + `browser_agent.py` + `browser_files.py` | ~1 460 | Изолированный Camofox `browser` v2 (`read`/`find`/`links`/`batch`/`crop`/`play`), автономный DeepSeek субагент `browser_agent` (sync + background + автозакрытие вкладок) и actor-scoped пул файлов `browser_files` (до 25 МБ, TTL 30 мин) |
@@ -190,7 +217,7 @@ Terra выбирает действия и окончательный ответ
 
 ```mermaid
 flowchart LR
-    SLAVIK["Основной Славик (gpt-6.1-terra)"] -->|"video_director(brief, mode, deliver)"| DIR["Субагент-режиссёр video_director (gpt-6.2-sol, effort=medium, до 18 раундов / 540s)"]
+    SLAVIK["Основной Славик (gpt-6.1-terra)"] -->|"video_director(brief, mode, deliver)"| DIR["Субагент-режиссёр video_director (gpt-6.2-sol, effort=medium, до 18 раундов / 480s)"]
     DIR --> PREP["Подготовка в /workspace: inspect_video + download_media + search_music/download_audio + detect_beats"]
     PREP --> EDIT1["Бит-эдиты: make_edit_clip + build_beat_edit (30fps VFX под дроп)"]
     PREP --> EDIT2["Плавный мешап: toster_archive(action='words') + build_sentence_mashup (word_gap, phrase_pause, acrossfade, audio_glue)"]

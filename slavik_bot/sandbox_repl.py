@@ -17,7 +17,10 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional
+
+from .project_store import safe_id
+from .resource_governor import ResourceGovernor
 
 log = logging.getLogger("slavik.sandbox")
 
@@ -38,6 +41,25 @@ MAX_FILE_BYTES = 100 * 1024 * 1024  # RLIMIT_FSIZE inside the container
 PROTOCOL_LINE_LIMIT = 8 * 1024 * 1024
 
 
+@dataclass(frozen=True, slots=True)
+class SandboxScope:
+    chat_id: int
+    principal_id: int = 0
+    owner_scope: bool = False
+    mode: Literal["interactive", "project"] = "interactive"
+    project_id: str = ""
+
+    def __post_init__(self):
+        if self.mode == "project":
+            safe_id(self.project_id)
+        elif self.mode != "interactive" or self.project_id:
+            raise ValueError("Invalid sandbox scope")
+
+
+def scope_for(ctx):
+    return getattr(ctx, "sandbox_scope", None) or ctx.chat_id
+
+
 @dataclass
 class ReplSession:
     chat_id: int
@@ -56,6 +78,9 @@ class ReplSession:
     stderr_seq: int = 0
     stderr_task: Optional[asyncio.Task] = None
     dead: bool = False
+    attempt: int = 0
+    active_attempt: int = 0
+    stopping: bool = False
 
     @property
     def alive(self) -> bool:
@@ -76,8 +101,9 @@ class SandboxManager:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.worker_script = Path(worker_script).resolve()
         self.container_prefix = str(container_prefix or CONTAINER_PREFIX)
-        self._sessions: dict[tuple[int, bool], ReplSession] = {}
-        self._spawn_locks: dict[tuple[int, bool], asyncio.Lock] = {}
+        self.governor = ResourceGovernor()
+        self._sessions: dict[tuple[int, bool] | SandboxScope, ReplSession] = {}
+        self._spawn_locks: dict[tuple[int, bool] | SandboxScope, asyncio.Lock] = {}
         self._spawn_sem = asyncio.Semaphore(max(1, int(max_concurrent_spawns or 2)))
         self._reaper_task: Optional[asyncio.Task] = None
         # Warm standby container pool (v9.6 Speed Engine): pre-booted, pre-imported containers
@@ -97,13 +123,36 @@ class SandboxManager:
         self._last_boot_ms: int = 0
 
     @staticmethod
-    def _skey(chat_id: int, is_owner: bool = False) -> tuple[int, bool]:
+    def _skey(chat_id: int | SandboxScope, is_owner: bool = False):
+        if isinstance(chat_id, SandboxScope):
+            if chat_id.mode == "project":
+                return chat_id
+            return (chat_id.chat_id, chat_id.owner_scope)
         return (int(chat_id), bool(is_owner))
 
-    def workspace_for(self, chat_id: int, is_owner: bool = False) -> Path:
-        safe = re.sub(r"[^0-9-]", "", str(chat_id)) or "0"
-        suffix = "_owner" if is_owner else ""
-        d = self.root_dir / f"chat_{safe}{suffix}"
+    def project_root(self, scope: SandboxScope):
+        if scope.mode != "project":
+            raise ValueError("Expected project scope")
+        root = self.root_dir / "projects" / safe_id(scope.project_id)
+        for d in (root.parent, root, root / "workspace", root / "staging", root / "artifacts"):
+            if d.is_symlink():
+                raise ValueError("Symlink in project root")
+            d.mkdir(exist_ok=True)
+        return root
+
+    def staging_for(self, scope, step_id):
+        path = self.project_root(scope) / "staging" / safe_id(step_id)
+        path.mkdir(exist_ok=True)
+        return path
+
+    def workspace_for(self, chat_id: int | SandboxScope, is_owner: bool = False) -> Path:
+        key = self._skey(chat_id, is_owner)
+        if isinstance(key, SandboxScope):
+            d = self.project_root(key) / "workspace"
+        else:
+            cid, owner = key
+            suffix = "_owner" if owner else ""
+            d = self.root_dir / f"chat_{cid}{suffix}"
         d.mkdir(parents=True, exist_ok=True)
         # Ensure container uid 10001 can read/write its isolated workspace
         try:
@@ -112,9 +161,14 @@ class SandboxManager:
             pass
         return d
 
-    def resolve_workspace_read(self, chat_id: int, sandbox_path: str, is_owner: bool = False) -> tuple[Path, Path]:
+    def resolve_workspace_read(self, chat_id: int | SandboxScope, sandbox_path: str, is_owner: bool = False) -> tuple[Path, Path]:
         """Safely resolve a read path inside workspace, returning (resolved_path, allowed_root).
         Allows owner read-only access to '/chat_workspace/...' and owner fallback to chat's shared workspace."""
+        key = self._skey(chat_id, is_owner)
+        if isinstance(key, SandboxScope):
+            is_owner = False
+        else:
+            chat_id, is_owner = key
         ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
         raw = (sandbox_path or "").strip()
         if "\x00" in raw:
@@ -144,13 +198,18 @@ class SandboxManager:
         return candidate, ws
 
     def resolve_workspace_path(
-        self, chat_id: int, sandbox_path: str, is_owner: bool = False, *, for_write: bool = False
+        self, chat_id: int | SandboxScope, sandbox_path: str, is_owner: bool = False, *, for_write: bool = False
     ) -> Path:
         """Safely map '/workspace/foo.png' or 'foo.png' inside workspace.
         When for_write=True, ALWAYS stays inside the caller's own writable workspace (never falls back to /chat_workspace)."""
         if not for_write:
             fp, _ = self.resolve_workspace_read(chat_id, sandbox_path, is_owner=is_owner)
             return fp
+        key = self._skey(chat_id, is_owner)
+        if isinstance(key, SandboxScope):
+            is_owner = False
+        else:
+            chat_id, is_owner = key
         ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
         raw = (sandbox_path or "").strip()
         if "\x00" in raw:
@@ -171,11 +230,12 @@ class SandboxManager:
     def list_sessions(self) -> list[dict[str, Any]]:
         now = time.time()
         out = []
-        for (cid, owner_flag), s in self._sessions.items():
+        for key, s in self._sessions.items():
             out.append(
                 {
-                    "chat_id": cid,
-                    "is_owner": owner_flag,
+                    "chat_id": s.chat_id,
+                    "is_owner": s.is_owner,
+                    "project_id": getattr(key, "project_id", ""),
                     "container": s.container_name,
                     "alive": s.alive,
                     "busy": s.lock.locked(),
@@ -237,11 +297,17 @@ class SandboxManager:
         chat_ws_ro: Optional[Path] = None,
         chat_id: int = 0,
         is_owner: bool = False,
+        scope: SandboxScope | None = None,
+        attempt: int = 0,
     ) -> ReplSession:
+        labels = []
+        if scope:
+            labels = ["--label", "slavik.scope_mode=project", "--label",
+                      f"slavik.project_id={scope.project_id}", "--label", f"slavik.attempt={attempt}"]
         cmd = [
             "docker", "run",
             "--rm", "-i",
-            "--name", cname,
+            "--name", cname, *labels,
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
@@ -285,6 +351,7 @@ class SandboxManager:
                 limit=PROTOCOL_LINE_LIMIT,
             )
             sess = ReplSession(chat_id=chat_id, container_name=cname, workspace_dir=ws, proc=proc, is_owner=bool(is_owner))
+            sess.attempt = attempt
             sess.stderr_task = asyncio.create_task(self._drain_stderr(sess))
             try:
                 assert proc.stdout is not None
@@ -321,7 +388,13 @@ class SandboxManager:
             pass
         cname = f"{self.container_prefix}warm-{tag}"
         try:
-            sess = await self._spawn_container_proc(cname=cname, ws=warm_ws, chat_ws_ro=None, chat_id=0, is_owner=False)
+            async with self.governor.reserve("interactive_repl", wait=False, evict=False) as token:
+                if token is None:
+                    warm_ws.rmdir()
+                    return None
+                sess = await self._spawn_container_proc(cname=cname, ws=warm_ws)
+                await self.governor.materialize(token, cname, busy=lambda: not any(
+                    s is sess for s, _ in self._warm_pool), unload=lambda: self._kill_session_proc(sess))
             log.info("Pre-warmed standby sandbox container %s", cname)
             return (sess, None)
         except Exception as e:
@@ -387,6 +460,7 @@ class SandboxManager:
             while self._warm_pool:
                 sess, _ = self._warm_pool.pop(0)
                 if not sess.alive:
+                    self.governor.drop_resident(sess.container_name)
                     shutil.rmtree(sess.workspace_dir, ignore_errors=True)
                     continue
                 target_ws = self.workspace_for(chat_id, is_owner=is_owner)
@@ -397,6 +471,9 @@ class SandboxManager:
                     await self._kill_session_proc(sess)
                     shutil.rmtree(sess.workspace_dir, ignore_errors=True)
                     continue
+                resident = self.governor.residents.get(sess.container_name)
+                if resident:
+                    resident.unload = None
                 sess.chat_id = int(chat_id)
                 sess.is_owner = bool(is_owner)
                 sess.workspace_dir = target_ws
@@ -507,7 +584,7 @@ class SandboxManager:
         txt = "\n".join(lines)
         return txt[-limit_chars:]
 
-    async def _get_or_spawn(self, chat_id: int, *, is_owner: bool = False) -> tuple[ReplSession, int]:
+    async def _get_or_spawn(self, chat_id, *, is_owner=False, attempt=0, runtime_state_required=False, on_wait=None) -> tuple[ReplSession, int]:
         skey = self._skey(chat_id, is_owner)
         lock = self._spawn_locks.setdefault(skey, asyncio.Lock())  # per principal: spawns don't block others
         async with lock:
@@ -518,7 +595,9 @@ class SandboxManager:
                 await self.reset_session(chat_id, wipe_files=False, is_owner=is_owner)
 
             t_boot = time.monotonic()
-            warm_sess = await self._claim_warm_session(chat_id, is_owner)
+            scope = skey if isinstance(skey, SandboxScope) else None
+            cid = scope.chat_id if scope else skey[0]
+            warm_sess = None if scope else await self._claim_warm_session(cid, is_owner)
             if warm_sess is not None:
                 boot_ms = int((time.monotonic() - t_boot) * 1000)
                 self._last_boot_ms = boot_ms
@@ -531,11 +610,18 @@ class SandboxManager:
             self._warm_misses += 1
             ws = self.workspace_for(chat_id, is_owner=is_owner)
             role_tag = "own" if is_owner else "usr"
-            cname = f"{self.container_prefix}{abs(int(chat_id))}-{role_tag}-{uuid.uuid4().hex[:6]}"
-            chat_ws_ro = self.workspace_for(chat_id, is_owner=False) if is_owner else None
-            sess = await self._spawn_container_proc(
-                cname=cname, ws=ws, chat_ws_ro=chat_ws_ro, chat_id=chat_id, is_owner=is_owner
-            )
+            cname = f"{self.container_prefix}{abs(cid)}-{role_tag}-{uuid.uuid4().hex[:6]}"
+            chat_ws_ro = self.workspace_for(cid, is_owner=False) if is_owner and not scope else None
+            profile = "project_repl" if scope else "interactive_repl"
+            async with self.governor.reserve(profile, on_wait=on_wait) as token:
+                sess = await self._spawn_container_proc(
+                    cname=cname, ws=ws, chat_ws_ro=chat_ws_ro, chat_id=cid, is_owner=is_owner,
+                    scope=scope, attempt=attempt)
+                async def unload():
+                    await self.reset_session(scope, wipe_files=False, only=sess)
+                await self.governor.materialize(
+                    token, cname, unload=unload if scope else None, busy=sess.lock.locked,
+                    runtime_state_required=runtime_state_required)
             boot_ms = int((time.monotonic() - t_boot) * 1000)
             self._last_boot_ms = boot_ms
             self._boot_ms_samples.append(boot_ms)
@@ -554,19 +640,27 @@ class SandboxManager:
     async def execute(
         self,
         *,
-        chat_id: int,
+        chat_id: int | SandboxScope,
         code: str,
         context: dict[str, Any],
         rpc_handler: Callable[[str, dict[str, Any]], Awaitable[Any]],
         timeout_sec: float = DEFAULT_EXEC_TIMEOUT_SEC,
         is_owner: bool = False,
+        attempt: int = 0,
+        runtime_state_required: bool = False,
+        on_wait=None,
+        on_admitted=None,
     ) -> dict[str, Any]:
+        if isinstance(chat_id, SandboxScope):
+            is_owner = chat_id.owner_scope
         skey = self._skey(chat_id, is_owner)
         t_acq0 = time.monotonic()
         boot_ms = 0
         # Acquire the CURRENT session's lock; if it was replaced/killed meanwhile, retry on the new one
         for _ in range(3):
-            sess, boot_ms = await self._get_or_spawn(chat_id, is_owner=is_owner)
+            options = dict(attempt=attempt, runtime_state_required=runtime_state_required,
+                           on_wait=on_wait) if isinstance(skey, SandboxScope) else {}
+            sess, boot_ms = await self._get_or_spawn(chat_id, is_owner=is_owner, **options)
             await sess.lock.acquire()
             if sess.alive and self._sessions.get(skey) is sess:
                 break
@@ -574,13 +668,20 @@ class SandboxManager:
         else:
             return {"ok": False, "stdout": "", "stderr": "Песочница не смогла стартовать", "repr": "", "files": [], "vars": []}
 
+        sess.active_attempt = attempt
+        resident = self.governor.residents.get(sess.container_name)
+        if resident:
+            resident.runtime_state_required = runtime_state_required
         acquire_ms = int((time.monotonic() - t_acq0) * 1000)
         warm_reused = (boot_ms == 0)
         exec_ctx = dict(context or {})
         exec_ctx["is_owner"] = bool(is_owner)
         t_exec0 = time.monotonic()
         try:
-            res = await self._execute_locked(sess, chat_id, code, exec_ctx, rpc_handler, timeout_sec)
+            if on_admitted:
+                await on_admitted()
+            async with self.governor.use_resident(sess.container_name):
+                res = await self._execute_locked(sess, chat_id, code, exec_ctx, rpc_handler, timeout_sec)
             execution_ms = int((time.monotonic() - t_exec0) * 1000)
             if isinstance(res, dict):
                 rsrc = res.get("resources")
@@ -594,11 +695,12 @@ class SandboxManager:
             return res
         finally:
             sess.lock.release()
+            self.governor.changed.set()
 
     async def _execute_locked(
         self,
         sess: ReplSession,
-        chat_id: int,
+        chat_id: int | SandboxScope,
         code: str,
         context: dict[str, Any],
         rpc_handler: Callable[[str, dict[str, Any]], Awaitable[Any]],
@@ -863,6 +965,20 @@ class SandboxManager:
                         msg["sub_rpc_ledger"] = sub_rpc_ledger
                     return msg
         except asyncio.CancelledError:
+            if isinstance(chat_id, SandboxScope) and chat_id.mode == "project":
+                # Closing stdin asks an idle worker to exit. An executing worker may
+                # still need a labelled TERM or forced removal by the step handle.
+                if sess.proc.stdin:
+                    sess.proc.stdin.close()
+                if asyncio.current_task().cancelling():
+                    try:
+                        await asyncio.wait_for(sess.proc.wait(), 3)
+                    except TimeoutError:
+                        await self.stop_attempt(chat_id, sess.active_attempt)
+                        try:
+                            await asyncio.wait_for(sess.proc.wait(), 5)
+                        except TimeoutError:
+                            await self.stop_attempt(chat_id, sess.active_attempt, force=True)
             log.warning("Sandbox execution cancelled chat=%s (owner=%s) -> resetting container", chat_id, sess.is_owner)
             await self.reset_session(chat_id, wipe_files=False, only=sess, is_owner=sess.is_owner)
             raise
@@ -1110,8 +1226,33 @@ class SandboxManager:
             await asyncio.wait_for(sess.proc.wait(), timeout=5.0)
         except Exception:
             pass
+        self.governor.drop_resident(sess.container_name)
         if sess.stderr_task and not sess.stderr_task.done():
             sess.stderr_task.cancel()
+
+    async def stop_attempt(self, scope, attempt, *, force=False):
+        # A persistent session retains its Docker creation label across REPL calls.
+        sess = self._sessions.get(scope)
+        if not sess or sess.active_attempt != attempt or (sess.stopping and not force):
+            return
+        sess.stopping = True
+        rc, ids = await self._docker("ps", "-q", "--filter", "label=slavik.scope_mode=project",
+                                     "--filter", f"label=slavik.project_id={scope.project_id}",
+                                     "--filter", f"label=slavik.attempt={sess.attempt}",
+                                     "--filter", f"name=^{sess.container_name}$")
+        if not rc and ids.strip():
+            if force:
+                await self._docker("rm", "-f", *ids.split())
+            else:
+                await self._docker("kill", "--signal=TERM", *ids.split())
+        if force:
+            await self.reset_session(scope, only=sess)
+
+    async def reset_project(self, project_id):
+        for key in list(self._spawn_locks):
+            if isinstance(key, SandboxScope) and key.project_id == project_id:
+                await self.reset_session(key)
+                self._spawn_locks.pop(key, None)
 
     async def reset_session(
         self,
@@ -1120,6 +1261,8 @@ class SandboxManager:
         only: Optional[ReplSession] = None,
         is_owner: Optional[bool] = None,
     ) -> None:
+        if isinstance(chat_id, SandboxScope):
+            is_owner = chat_id.owner_scope
         roles = [bool(is_owner)] if is_owner is not None else [False, True]
         for role in roles:
             skey = self._skey(chat_id, role)
@@ -1167,13 +1310,16 @@ class SandboxManager:
             s = self._sessions.get(skey)
             if not s or s.lock.locked():
                 continue  # never kill a session that is executing right now
+            resident = self.governor.residents.get(s.container_name)
+            if s.alive and resident and resident.runtime_state_required:
+                continue
             if not s.alive or (now - s.last_used_at) > IDLE_TTL_SEC:
-                cid, role = skey
+                cid, role = (skey, s.is_owner) if isinstance(skey, SandboxScope) else skey
                 await self.reset_session(cid, wipe_files=False, only=s, is_owner=role)
                 reaped += 1
         self.prune_stale_chart_scripts()
         try:
-            active_cids = {cid for (cid, _role), s in self._sessions.items() if s.lock.locked()}
+            active_cids = {s.chat_id for s in self._sessions.values() if s.lock.locked()}
             await asyncio.to_thread(self.lifecycle.sweep, active_chat_ids=active_cids)
         except Exception as e:
             log.debug("Media lifecycle sweep error: %s", e)
@@ -1186,7 +1332,7 @@ class SandboxManager:
 
     async def run_media_lifecycle_sweep(self) -> dict[str, Any]:
         """Run a non-destructive 4-tier media cleanup pass protecting currently executing chats."""
-        active_cids = {cid for (cid, _role), s in self._sessions.items() if s.lock.locked()}
+        active_cids = {s.chat_id for s in self._sessions.values() if s.lock.locked()}
         return await asyncio.to_thread(self.lifecycle.sweep, active_chat_ids=active_cids)
 
     async def stop_all(self) -> None:
@@ -1200,7 +1346,8 @@ class SandboxManager:
                 await self._kill_session_proc(wsess)
                 shutil.rmtree(wdir, ignore_errors=True)
             self._warm_pool.clear()
-        for cid, role in list(self._sessions.keys()):
+        for key in list(self._sessions):
+            cid, role = (key, key.owner_scope) if isinstance(key, SandboxScope) else key
             await self.reset_session(cid, wipe_files=False, is_owner=role)
         try:
             from .kimo_mcp import get_kimo_manager

@@ -800,6 +800,7 @@ class ArtJob:
     ask: dict[str, Any] = field(default_factory=dict)
     origin_turn_id: str = ""
     delivery_callback: Any = field(default=None, repr=False)
+    pause_gate: Optional[asyncio.Event] = field(default=None, repr=False)
     receipt_ids: list[int] = field(default_factory=list)
     avatars: Optional[dict] = None
     qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
@@ -822,7 +823,7 @@ class ArtJob:
             "user_id": self.user_id,
             "user_name": self.user_name,
             "raw_request": self.raw_request[:140],
-            "status": self.status,
+            "status": "paused" if self.pause_gate and not self.finished_at else self.status,
             "model": self.model,
             "avatars": self.avatars,
             "refs_count": self.refs_count,
@@ -4016,6 +4017,8 @@ class ArtPipeline:
             job.model = img_model
             eff_aspect_ratio = "1:1" if as_sticker else str(aspect_ratio or plan.get("aspect_ratio") or ("auto" if edit_mode else "1:1")).strip()
 
+            if job.pause_gate:
+                await job.pause_gate.wait()
             if job.pending_clarifications:
                 _pre_clars = list(job.pending_clarifications)
                 prompt = f"{prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars)
@@ -4354,6 +4357,8 @@ class ArtPipeline:
                         job.status = "running"
                     slavik_words = call.say
 
+            if job.pause_gate:
+                await job.pause_gate.wait()
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
             # v38.5 (#9497 fix): ALWAYS re-run Visual QA on the newly clarified revision when qa_on=True
             # so a late revision never ships unchecked!
@@ -4407,6 +4412,8 @@ class ArtPipeline:
                     log.warning("Art job %s caption strip failed: %s", job.job_id, cap_err)
                     slavik_words = "\n\n".join(filter(None, [caption, slavik_words]))
                     job.qa_verdict = f"{job.qa_verdict} Подпись ушла текстом под артом: {cap_err}".strip()
+            if job.pause_gate:
+                await job.pause_gate.wait()
             if job.status == "cancelled":
                 raise asyncio.CancelledError
             job.touch("delivering")

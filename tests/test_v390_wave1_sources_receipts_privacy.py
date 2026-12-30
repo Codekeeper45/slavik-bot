@@ -318,9 +318,12 @@ async def test_forget_targeted_two_phases(db):
     await save_receipts(db.conn, CID, "t2", [201], [], requester_id=99)
     await save_receipts(db.conn, CID, "t3", [202], [], source_msg_id=99)
     await save_receipts(db.conn, -56, "t4", [199], [], requester_id=99)
-    for name in ("operational_skills", "project_runs"):
-        await db.conn.execute(f"CREATE TABLE {name}(scope_chat_id INTEGER,subject_user_id INTEGER)")
-        await db.conn.executemany(f"INSERT INTO {name} VALUES(?,?)", [(CID, 99), (CID, 77), (-56, 99)])
+    await db.conn.executemany(
+        "INSERT INTO project_runs(project_id,chat_id,requester_id,state,created_at,updated_at) VALUES(?,?,?,'queued',1,1)",
+        [("erase", CID, 99), ("keep", CID, 77), ("peer", -56, 99)],
+    )
+    await db.conn.execute("CREATE TABLE operational_skills(scope_chat_id INTEGER,subject_user_id INTEGER)")
+    await db.conn.executemany("INSERT INTO operational_skills VALUES(?,?)", [(CID, 99), (CID, 77), (-56, 99)])
     await db.conn.commit()
     cleanup = []
 
@@ -364,8 +367,8 @@ async def test_time_travel(db, replay):
             VALUES(-55,'u:77','u:88',3,100,200);
         INSERT INTO delivery_receipts(chat_id,msg_id,ts) VALUES(-55,2,200),(-55,3,200);
         INSERT INTO memory_source_state(chat_id,msg_id,updated_at) VALUES(-55,4,200);
-        CREATE TABLE project_runs(chat_id INTEGER,updated_at REAL);
-        INSERT INTO project_runs VALUES(-55,301);
+        INSERT INTO project_runs(project_id,chat_id,requester_id,state,created_at,updated_at)
+            VALUES('future',-55,77,'queued',100,301);
     """)
     await db.conn.commit()
     branch = create_shadow_branch(db.path)

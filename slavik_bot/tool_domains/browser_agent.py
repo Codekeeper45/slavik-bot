@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -166,13 +167,16 @@ class BrowserAgentJob:
     delivered: bool = False
     source_topic: int = 0
     screenshot: str = ""
+    pause_gate: Optional[asyncio.Event] = field(default=None, repr=False)
+    notes: list[str] = field(default_factory=list)
+    reservation: Any = field(default=None, repr=False)
     _asyncio_task: Optional[asyncio.Task] = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         age = int(max(0.0, (self.finished_at or time.time()) - self.created_at))
         return {
             "job_id": self.job_id,
-            "status": self.status,
+            "status": "paused" if self.pause_gate and not self.finished_at else self.status,
             "task": self.task[:180],
             "url": self.url[:180],
             "steps_used": self.steps_used,
@@ -286,6 +290,8 @@ async def run_browser_subagent(
         try:
             api, key = await _open_browser_api()
             close_api = True
+            if job and job.reservation:
+                await ctx.sandbox.governor.materialize(job.reservation, job.reservation)
             user_scope = _user_override or browser._scope(ctx, key)
         except Exception as e:
             return {"ok": False, "status": "error", "error": str(e)[:200], "elapsed_s": round(time.monotonic() - t0, 1)}
@@ -400,6 +406,11 @@ async def run_browser_subagent(
         ]
 
         for step in range(cap_steps):
+            if job and job.pause_gate:
+                await job.pause_gate.wait()
+            if job and job.notes:
+                messages.extend({"role": "user", "content": text} for text in job.notes)
+                job.notes.clear()
             rem = deadline - time.monotonic()
             if rem <= 4.0:
                 status = "timeout"
@@ -426,6 +437,10 @@ async def run_browser_subagent(
                 ),
                 timeout=min(28.0, max(8.0, rem + 2.0)),
             )
+            if job and job.pause_gate:
+                await job.pause_gate.wait()
+            if job and job.notes and not is_last:
+                continue
             used_model = str(res.get("model") or mdl)
             tcalls = res.get("tool_calls") or []
             if not tcalls or is_last:
@@ -624,16 +639,16 @@ class BrowserAgentManager:
                 msg_id=job.reply_to_msg_id,
             ):
                 try:
-                    res = await run_browser_subagent(
-                        ctx,
-                        executor,
-                        task=job.task,
-                        url=job.url,
-                        max_steps=min(MAX_BG_STEPS, int(max_steps or MAX_BG_STEPS)),
-                        wall_sec=BG_WALL_SEC,
-                        want_screenshot=job.want_screenshot,
-                        job=job,
-                    )
+                    governor = getattr(getattr(ctx, "sandbox", None), "governor", None)
+                    async with governor.browser_session() if governor else nullcontext() as token:
+                        job.reservation = token
+                        res = await run_browser_subagent(
+                            ctx, executor, task=job.task, url=job.url,
+                            max_steps=min(MAX_BG_STEPS, int(max_steps or MAX_BG_STEPS)),
+                            wall_sec=BG_WALL_SEC, want_screenshot=job.want_screenshot, job=job,
+                        )
+                    if job.pause_gate:
+                        await job.pause_gate.wait()
                     job.status = str(res.get("status") or ("done" if res.get("ok") else "error"))
                     job.summary = str(res.get("summary") or "")
                     job.urls = list(res.get("urls") or [])

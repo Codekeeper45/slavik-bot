@@ -12,8 +12,10 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-30T13:33:27.808Z
+    at: 2026-12-30T14:48:55.888Z
 sources:
+  - id: openwiki-source-db86aa7217494ed65a80064f
+    resource: repo://slavik_bot/background_tasks.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-1064d04439b23cf047f17fd5
@@ -28,9 +30,17 @@ sources:
     resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-95400467329b6672a78443a9
     resource: repo://slavik_bot/memory_engine/visual_memory.py
+  - id: openwiki-source-55f3fec8b3de84c3e8f9802c
+    resource: repo://slavik_bot/project_store.py
+  - id: openwiki-source-c67887ae62397db95336ddd0
+    resource: repo://slavik_bot/shadow_bench/branch.py
+  - id: openwiki-source-bd25647f2375598e5337e0a6
+    resource: repo://slavik_bot/shadow_bench/history.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
+  - id: openwiki-source-b585ceaaa495a00cfb569ca2
+    resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
+generated: { by: "codex", at: "2026-12-30T14:48:55.888Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -161,6 +171,28 @@ erDiagram
 | `sent_media_log` | Это связь отправленного сообщения с визуальным объектом. Адресное стирание учитывает автора, сообщение и источник доставки. |
 
 [Живой вход](../mechanisms/telegram-turn-lifecycle.md) передаёт квитанцию серии в оперативную память. [Каскад приватности](../mechanisms/memory-3-and-graph.md) разделяет запись барьера и внешнюю очистку. [Исторический стенд](../mechanisms/observability-exams-and-ai-reviewer.md) пересчитывает часы в копии базы.
+
+### Проекты v39.0, волна 4A
+
+Общая миграция создаёт `project_runs` и индексы по состоянию со сроком аренды и по чату с временем обновления. В строке проекта хранятся заказчик, тема, исходное сообщение, ревизии, аренда, попытка шага и JSON с заданием, заметками, контрольной точкой, артефактами, доставкой и областью приватности.
+
+`ProjectStore` сериализует запись через `_write_lock` и `BEGIN IMMEDIATE`. Захват аренды увеличивает поколение. Запись шага проверяет ID проекта, владельца, поколение, текущий шаг, номер попытки, срок и состояние. Продление обновляет только времена. Пара сообщения и ревизии отличает повтор заметки от правки.
+
+```mermaid
+flowchart TD
+  A[Контрольная точка] --> B{Все заметки учтены?}
+  B -->|Нет| C[Перепланирование]
+  C --> A
+  B -->|Да| D[prepared]
+  D -->|Повторная проверка перед отправкой| E[sending]
+  E -->|Есть ID Telegram| F[confirmed и delivery_receipts]
+  E -->|Исход неизвестен при истечении аренды| G[uncertain]
+  E -->|Подтверждённая ошибка| H[failed]
+```
+
+После сбоя `recover` обрабатывает истёкшие аренды. Отправка в `uncertain` исключена из автоматического повтора. Подтверждённый финальный текст завершает проект без дочерних задач при совпадении ревизий. Контрольная точка хранит факты восстановления. Полномочия заново определяет [исполнитель](../mechanisms/tools-sandbox-and-skills.md).
+
+[Стирание данных](../mechanisms/memory-3-and-graph.md) учитывает заказчика и субъектов в `privacy_scope_json`. При откате истории на стенде Shadow учитываются исходное сообщение, ссылки `origins` и временная граница.
 
 ## Синхронизация истории (`history_sync.py`) и приватные бэкапы (`export_chat_context`)
 

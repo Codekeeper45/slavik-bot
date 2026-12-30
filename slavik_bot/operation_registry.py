@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 ACTIVE_OP_STATUSES = frozenset({
-    "queued",
+    "queued", "waiting_child", "waiting_resource", "paused",
     "running",
     "qa_repair",
     "clarification_edit",
@@ -24,7 +24,7 @@ ACTIVE_OP_STATUSES = frozenset({
 })
 
 TERMINAL_OP_STATUSES = frozenset({
-    "done",
+    "done", "completed", "uncertain",
     "failed",
     "cancelled",
 })
@@ -75,6 +75,8 @@ class OperationRecord:
             "delivered_revision": int(self.delivered_revision),
             "delivered_msg_ids": list(self.delivered_msg_ids[:8]),
             "error": self.error[:180],
+            **{key: self.meta[key] for key in ("stage", "active_step_id", "done_artifacts", "total")
+               if key in self.meta},
         }
 
 
@@ -94,7 +96,8 @@ class OperationRegistry:
         def finished(done):
             if self._tasks.get(op_id) is done:
                 self._tasks.pop(op_id)
-                if done.cancelled():
+                rec = self.get(op_id)
+                if done.cancelled() and rec and rec.status not in ("paused", "uncertain"):
                     self.update(op_id, status="cancelled")
 
         task.add_done_callback(finished)
@@ -287,6 +290,9 @@ class OperationRegistry:
         lines = ["### ФАКТ СРЕДЫ: АКТИВНЫЕ И НЕДАВНИЕ ОПЕРАЦИИ В ЭТОМ ЧАТЕ"]
         for r in active[:6]:
             rev_s = f" | rev={r['rendered_revision']}/{r['requested_revision']}" if r["kind"] == "art" else ""
+            if "active_step_id" in r:
+                rev_s += (f" | stage={r.get('stage','')} active_step_id={r['active_step_id']}"
+                          f" done_artifacts={r.get('done_artifacts',0)}/{r.get('total',0)}")
             lines.append(
                 f"• [{r['kind']}] #{r['op_id']} (trigger=#{r['trigger_msg_id']}, {r['user_name'] or 'uid:' + str(r['user_id'])}): "
                 f"status={r['status']} | elapsed={r['elapsed_sec']}s | hb={r['heartbeat_age_sec']}s{rev_s} | «{r['summary']}»"

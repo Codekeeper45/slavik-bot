@@ -360,6 +360,7 @@ class SlavikUserbot:
         )
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
+        self.bg_tasks.governor = self.sandbox.governor
         self.living = LivingEngine(
             db, llm, settings.db_path.parent, settings.default_aux_model,
             tavily_api_key=settings.tavily_api_key,
@@ -1054,6 +1055,9 @@ class SlavikUserbot:
             await self.sandbox.cleanup_orphans()
         except Exception as e:
             log.debug("Sandbox orphan cleanup skipped: %s", e)
+        await self.sandbox.governor.reconcile(self.sandbox)
+        if not getattr(self, "_historical_shadow", False) and not getattr(self, "_project_recovery", None):
+            self._project_recovery = asyncio.create_task(self.bg_tasks.recovery_loop(), name="project_recovery")
         self.sandbox.start_reaper()
         # v9.6 Speed Engine: pre-warm 1 standby Docker container (with numpy/matplotlib/PIL pre-imported)
         try:
@@ -1165,9 +1169,13 @@ class SlavikUserbot:
                 await asyncio.wait_for(self.vec_mem.flush_pending_embeds(), timeout=6.0)
             except Exception:
                 pass
+        if getattr(self, "_project_recovery", None):
+            self._project_recovery.cancel()
+            await asyncio.gather(self._project_recovery, return_exceptions=True)
+            self._project_recovery = None
         if hasattr(self, "bg_tasks") and self.bg_tasks is not None:
             try:
-                self.bg_tasks.cancel_all()
+                await self.bg_tasks.shutdown()
             except Exception:
                 pass
         all_tasks = (
@@ -6841,6 +6849,11 @@ class SlavikUserbot:
         if bg_live and getattr(self, "bg_tasks", None) is not None:
             tctx.bg_tasks_enabled = True
             tctx.bg_tasks = self.bg_tasks
+            tctx.project_origins = tuple((chat_id, mid, 0) for mid in dict.fromkeys(
+                [msg_id, reply_to_id, *voice_sources, *series_ids]) if mid)
+            tctx.project_subjects = tuple({m.get("subject_user_id") for m in
+                getattr(s1_res, "facts_situations", ()) if m.get("subject_user_id")
+                and not m.get("is_federated") and f"M-{m['id']}" in s1_res.shown_refs})
             _snap_lines: list[str] = []
             if reply_block:
                 _snap_lines.append(f"Ответ на сообщение:\n{reply_block[:800]}")
@@ -6940,7 +6953,8 @@ class SlavikUserbot:
             extras = ([DELIVERY] if not is_dm else []) + [JOB]
             if bg_live and tctx.bg_tasks is not None:
                 tctx.bg_turn_tools = list(turn_tools)
-                extras.append(BG_TASK_SCHEMA)
+                from .tool_domains.schemas import PROJECT_CONTROL
+                extras.append(PROJECT_CONTROL)
             turn_tools = list(turn_tools) + [t for t in extras if t["function"]["name"] not in _hidden_tools]
         if getattr(self, "_historical_shadow", False) and getattr(self, "_exam_cancel", False) and live_direct:
             import copy
@@ -7571,7 +7585,7 @@ class SlavikUserbot:
                         and str((item.get("parsed_args") or {}).get("action") or "").strip().lower() == "scan"
                     )
                     is_dup_call = (
-                        fn not in ("browser", "browser_agent", "background_task", "analysis_job")
+                        fn not in ("browser", "browser_agent", "background_task", "project_control", "analysis_job")
                         and not _is_archive_scan_poll
                         and tsig in seen_tool_sigs
                     )
@@ -8330,7 +8344,7 @@ class SlavikUserbot:
         if (getattr(message_charge, "msg_window_id", 0) and getattr(tctx, "managed_own_work", False)
                 and not getattr(tctx, "non_control_work_in_turn", False)
                 and not chat.get("strict_hard_limits") and bool(tool_names)
-                and set(tool_names) <= {"background_task", "delete_my_message"} and not tctx.art_jobs_spawned_in_turn):
+                and set(tool_names) <= {"background_task", "project_control", "delete_my_message"} and not tctx.art_jobs_spawned_in_turn):
             try:
                 await self.db.refund_control_message(message_charge.charged_day, chat_id, sender_id, message_charge.msg_window_id)
             except Exception:
