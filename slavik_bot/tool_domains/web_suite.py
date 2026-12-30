@@ -1458,9 +1458,8 @@ class WebSuiteMixin:
             dest.write_bytes(raw)
             vdesc = ""
             try:
-                vis_mdl = self.ctx.chat.get("vision_model_override") or await self.ctx.db.get_setting(
-                    "aux_model", self.ctx.settings.default_aux_model
-                )
+                from ..llm import resolve_vision_model
+                vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
                 vdesc = await self.ctx.llm.vision_describe(
                     raw, mime_type=mime,
                     prompt="Кратко (1-2 предложения на русском) опиши, что изображено на картинке/меме.",

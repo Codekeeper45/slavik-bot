@@ -696,6 +696,7 @@ async def _finalize_scoped(
     user_content = (
         ("\n\n".join(ctx_parts) + "\n\n" if ctx_parts else "")
         + f"### ЗАВЕРШАЮЩИЙ ХОД СЛАВИКА ({work_label})\n"
+        + (f"Активная модель этого хода: {mdl}\n" if mdl else "")
         + f"Кто просил: {sender_name or 'участник'}"
         + (f" (ответ на #{reply_to_id})" if reply_to_id else "")
         + "\n"
@@ -1749,6 +1750,7 @@ class BackgroundTaskManager:
                 eff_anchors = []
 
         user_parts = [
+            f"Активная модель этого прогона: {model}",
             "Доступные инструменты этого чата: " + ", ".join(t["function"]["name"] for t in worker_tools),
             f"Автор запроса: {job.sender_name}" + (f" (@{job.sender_username})" if job.sender_username else ""),
             f"Сообщение #{job.msg_id}" + (f" (ответ на #{bg_ctx.reply_to_id})" if bg_ctx.reply_to_id else ""),

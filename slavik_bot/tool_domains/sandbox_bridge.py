@@ -235,7 +235,8 @@ class SandboxBridgeMixin:
                 mime_o = {".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}.get(ext_o, "image/jpeg")
             if not raw_b:
                 return ""
-            vis_fb = c.chat.get("vision_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
+            from ..llm import resolve_vision_model
+            vis_fb = await resolve_vision_model(c.db, c.chat, c.settings)
             return await c.llm.ocr_image(
                 raw_b,
                 mime_type=mime_o or "image/jpeg",
@@ -1319,9 +1320,8 @@ class SandboxBridgeMixin:
             if not browser_file and img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
                 async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = bytes(data), _mime: str = img_mime, _bname: str = bio.name) -> None:
                     try:
-                        vis_mdl = c.chat.get("vision_model_override") or await c.db.get_setting(
-                            "aux_model", c.settings.default_aux_model
-                        )
+                        from ..llm import resolve_vision_model
+                        vis_mdl = await resolve_vision_model(c.db, c.chat, c.settings)
                         vis_s = (
                             await asyncio.wait_for(
                                 c.llm.vision_describe(

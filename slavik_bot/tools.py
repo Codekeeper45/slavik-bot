@@ -1839,10 +1839,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
         # Live Telegram sticker search when explicitly requested OR when no strong local hit was found
         if (live_search or (not match and not pack.strip()) or (match and not pack.strip() and top_score < 0.45 and (query.strip() or emoji.strip()))) and (query.strip() or emoji.strip()) and c.client is not None and c.llm is not None:
-            vis_mdl = c.chat.get("vision_model_override") or (
-                await c.db.get_setting("aux_model", c.settings.default_aux_model)
-                if c.db is not None else c.settings.default_aux_model
-            )
+            from .llm import resolve_vision_model
+            vis_mdl = await resolve_vision_model(c.db, c.chat, c.settings)
             try:
                 live_st = await search_live_telegram_sticker(
                     c.client,
