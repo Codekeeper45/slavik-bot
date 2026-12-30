@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .sandbox_repl import scope_for
+from .project_artifacts import OutputTarget, TelegramTarget, ProjectTarget, target_for, stage_bytes, delivery_artifacts
 
 from .tool_domains._shared import *  # noqa: F401,F403
 from .tool_domains._shared import (
@@ -144,6 +145,9 @@ class ToolContext:
     dm_sent_targets_in_turn: set[int] = field(default_factory=set)
     origin_is_dm: Optional[bool] = None
     skill_routes: tuple = ()
+    output_target: Optional[OutputTarget] = None
+    artifact_registry: Any = None
+    staged_videos: list[dict] = field(default_factory=list)
 
     @property
     def effective_origin_is_dm(self) -> bool:
@@ -168,10 +172,14 @@ class ToolContext:
 
     @property
     def delivery_topic(self):
+        if isinstance(self.output_target, TelegramTarget):
+            return self.output_target.thread_id
         return self.target.topic if self.target else self.thread_id
 
     @property
     def delivery_reply(self):
+        if isinstance(self.output_target, TelegramTarget):
+            return self.output_target.reply_to
         return self.target.reply if self.target else self.msg_id
 
     @property
@@ -186,6 +194,28 @@ class ToolContext:
         if self.trigger_kind in ("context_ai", "spontaneous", "proactive") and int(self.settings.owner_id or 0) > 0:
             return int(self.settings.owner_id)
         return int(self.sender_id)
+
+
+class VoiceRenderService:
+    def __init__(self, ctx, target: OutputTarget):
+        self.ctx, self.target = ctx, target
+
+    async def render(self, text, **params):
+        meta = {}
+        try:
+            data = await self.ctx.llm.synthesize_voice_ogg(text, **params, meta_out=meta)
+        except TypeError as exc:
+            if "meta_out" not in str(exc):
+                raise
+            data = await self.ctx.llm.synthesize_voice_ogg(text, **params)
+        return data, meta
+
+    async def save(self, data, provider, voice_id, filename=""):
+        if not data or not isinstance(self.target, ProjectTarget):
+            raise ValueError("No project voice output")
+        result = await stage_bytes(self.ctx, data, "voice", ".ogg", mime="audio/ogg",
+                                   filename=filename, provider=provider, voice_id=voice_id)
+        return dict(result, size_bytes=len(data), voice=voice_id, duration=result.get("duration_sec"))
 
 
 class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSocialMixin, SandboxBridgeMixin, ToolDispatchMixin):
@@ -583,7 +613,11 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         )
         if not fp.exists() and not fp.is_symlink():
             raise ValueError(f"Файл не найден в песочнице: {sandbox_path}")
-        return fp, safe_read_workspace(fp, root=allowed_root, max_bytes=max_bytes)
+        data = safe_read_workspace(fp, root=allowed_root, max_bytes=max_bytes)
+        selected = delivery_artifacts.get()
+        if selected and hashlib.sha256(data).hexdigest() not in {r["sha256"] for r in selected}:
+            raise ValueError("Project file changed before delivery")
+        return fp, data
 
     async def _download_msg_media(self, msg, max_bytes: int = MAX_FILE_BYTES, thumb: bool = False) -> bytes:
         from .media_cache import download_media_cached
@@ -1463,38 +1497,17 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         # and run long (>500 chars) or multi-speaker TTS asynchronously so dialogue is never blocked for 30-50s!
         _ops_reg = getattr(c, "ops", None) or getattr(getattr(c, "art", None), "ops", None)
         _tts_op_id = f"tts-{int(c.msg_id or 0)}-{int(time.time() * 1000) % 100000}"
+        service = VoiceRenderService(c, target_for(c))
+        in_project = isinstance(service.target, ProjectTarget)
         _is_long_async_tts = bool(
-            _ops_reg is not None
+            not in_project and not c.project_runtime and _ops_reg is not None
             and c.client is not None
             and (len(txt) > 500 or bool(speakers))
         )
 
         async def _synthesize_now() -> tuple[Optional[bytes], dict[str, str]]:
-            _meta: dict[str, str] = {}
-            try:
-                _b = await c.llm.synthesize_voice_ogg(
-                    txt,
-                    provider=prov,
-                    voice=voice,
-                    style=eff_style,
-                    scene=scene,
-                    pace=pace,
-                    accent=accent,
-                    speakers=speakers,
-                    meta_out=_meta,
-                )
-            except TypeError:
-                _b = await c.llm.synthesize_voice_ogg(
-                    txt,
-                    provider=prov,
-                    voice=voice,
-                    style=eff_style,
-                    scene=scene,
-                    pace=pace,
-                    accent=accent,
-                    speakers=speakers,
-                )
-            return _b, _meta
+            return await service.render(txt, provider=prov, voice=voice, style=eff_style,
+                                        scene=scene, pace=pace, accent=accent, speakers=speakers)
 
         if _is_long_async_tts:
             self._consume_media_send()
@@ -1584,7 +1597,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 stage="synthesizing",
             )
         try:
-            if c.client is not None and hasattr(c.client, "action"):
+            if not in_project and c.client is not None and hasattr(c.client, "action"):
                 async with c.client.action(c.chat_id, "record-audio"):
                     ogg, tts_meta = await _synthesize_now()
             else:
@@ -1604,6 +1617,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         if not ogg or (conflict and explicit_v):
             raise ValueError(f"Синтез не отправлен. Запрошен {voice}, получен {actual_voice}, байт {len(ogg or b'')}. "
                              "Без voice_id ответит доступный запасной голос.")
+        if in_project:
+            result = await service.save(ogg, tts_meta.get("provider") or prov, actual_voice)
+            record_call_effect("artifact_id", result["artifact_id"])
+            return json.dumps(result, ensure_ascii=False)
         self._consume_media_send()
         bio = io.BytesIO(ogg)
         bio.name = "slavik_voice.ogg"

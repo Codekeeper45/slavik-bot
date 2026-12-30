@@ -18,6 +18,8 @@ Implements 100% of Google Lyria 4's documented capabilities over OpenRouter SSE:
 from __future__ import annotations
 
 import asyncio
+
+from .project_artifacts import ProjectTarget, registry_for, staged, stage_bytes
 import base64
 import copy
 import io
@@ -408,6 +410,14 @@ def _rehydrate_messages_for_api(saved_messages: list[dict[str, Any]]) -> list[di
     return out
 
 
+def _track_visible(ctx, track):
+    path = Path(track.get("audio_path") or "")
+    projects = Path(ctx.settings.db_path).parent / "sandbox" / "projects"
+    target = getattr(ctx, "output_target", None)
+    return not path.is_relative_to(projects) or (
+        isinstance(target, ProjectTarget) and path.parent == target.artifacts_dir)
+
+
 class MusicStudio:
     """OpenRouter Google Lyria 4 studio engine attached to Slavik's runtime."""
 
@@ -587,13 +597,14 @@ class MusicStudio:
         ref_label = ""
 
         if ref_track_id and int(ref_track_id) > 0:
-            tr = await c.db.get_music_track(c.chat_id, track_id=int(ref_track_id))
+            tr = await self._resolve_target_track(c, raw_tid=ref_track_id)
             if not tr:
                 raise ValueError(f"Трек #{ref_track_id} не найден в этом чате.")
             fp = Path(str(tr.get("audio_path") or ""))
             if not fp.is_file():
                 raise ValueError(f"Аудиофайл трека #{ref_track_id} отсутствует на диске.")
-            raw_bytes = fp.read_bytes()
+            from .tool_domains._shared import safe_read_workspace
+            raw_bytes = safe_read_workspace(fp, root=fp.parent)
             src_ext = fp.suffix.lstrip(".") or "mp3"
             ref_label = f"трек #{tr['id']} «{tr.get('title') or ''}»"
         elif ref_media_id and int(ref_media_id) > 0:
@@ -722,9 +733,11 @@ class MusicStudio:
             set_call_ok(False)
             return f"Неизвестный action='{action}'. Доступны: {', '.join(sorted(VALID_ACTIONS))}."
 
+        target = getattr(c, "output_target", None)
+        project = isinstance(target, ProjectTarget)
         # ---- Read-only inspection: list_tracks / get_track ----
         if action == "list_tracks":
-            rows = await c.db.list_recent_music_tracks(c.chat_id, limit=12)
+            rows = [r for r in await c.db.list_recent_music_tracks(c.chat_id, limit=12) if _track_visible(c, r)]
             if not rows:
                 return "В этом чате пока нет сгенерированных треков Lyria 4."
             lines = ["Треки Lyria 4 в этом чате:"]
@@ -748,6 +761,14 @@ class MusicStudio:
             has_file = bool(fp and fp.is_file())
             sent_ids: list[int] = []
             ws_copied = ""
+            if project and has_file:
+                from .tool_domains._shared import safe_read_workspace
+                data = await asyncio.to_thread(safe_read_workspace, fp, root=fp.parent)
+                result = await stage_bytes(c, data, "music", fp.suffix, filename=f"track_{tr['id']}{fp.suffix}",
+                                           mime=tr["mime_type"], track_id=tr["id"], title=tr["title"],
+                                           duration_sec=tr["duration_sec"])
+                return json.dumps(dict(result, sent_ids=[], sent_to_chat=False, has_audio_file=True,
+                                       workspace_path=result["path"]), ensure_ascii=False)
             # Honor explicit send_to_chat=True on get_track (#7426 fix!)
             if args.get("send_to_chat") is True and has_file and c.client is not None and c.sender is not None:
                 try:
@@ -969,7 +990,12 @@ class MusicStudio:
 
         slug = _safe_filename_slug(title, "slavik_track")
         uid_hex = uuid.uuid4().hex[:8]
-        raw_path = self.tracks_dir / f"lyria_{int(c.chat_id)}_{int(time.time())}_{uid_hex}.{det_ext}"
+        output_dir = self.tracks_dir
+        if project:
+            # Conversion operates outside the writable mounts.
+            output_dir = target.artifacts_dir.parent / "music"
+            output_dir.mkdir(exist_ok=True)
+        raw_path = output_dir / f"lyria_{int(c.chat_id)}_{int(time.time())}_{uid_hex}.{det_ext}"
         raw_path.write_bytes(audio_bytes)
 
         final_path = raw_path
@@ -990,7 +1016,17 @@ class MusicStudio:
 
         # Optional workspace export so python_repl / video_director can use the song directly
         ws_exported = ""
-        if copy_to_ws:
+        if project:
+            registry = registry_for(c)
+            filename = final_path.name
+            ref = await registry.run(registry.write_artifact, filename, final_path.read_bytes(),
+                                     producer="music", mime=final_mime, title=title, duration_sec=dur_sec,
+                                     source_refs=[parent_track_id] if parent_track_id else [])
+            raw_path.unlink(missing_ok=True)
+            final_path.unlink(missing_ok=True)
+            final_path = target.artifacts_dir / filename
+            ws_exported = ref["container_path"]
+        elif copy_to_ws:
             try:
                 ws_dir = Path(c.settings.db_path).parent / "sandboxes" / f"chat_{int(c.chat_id)}"
                 ws_dir.mkdir(parents=True, exist_ok=True)
@@ -1003,7 +1039,7 @@ class MusicStudio:
 
         # Deliver to Telegram unless send_to_chat=False
         sent_msg_id = 0
-        if send_to_chat and c.client is not None and c.sender is not None:
+        if not project and send_to_chat and c.client is not None and c.sender is not None:
             executor._consume_media_send()
             send_attrs: Optional[list[Any]] = None
             if as_voice and final_path.suffix.lower() == ".ogg":
@@ -1076,6 +1112,8 @@ class MusicStudio:
             messages=full_chain,
             cost_usd=float(gen["cost_usd"]),
         )
+        if project:
+            ref.update(track_id=track_id)
         await c.db.log_audit(
             "music_gen_ok",
             chat_id=c.chat_id,
@@ -1127,6 +1165,7 @@ class MusicStudio:
                 "remaining_music_today": (int(q_dec.remaining_music) if q_dec is not None else None),
                 "ref_summary": ref_summary,
                 "workspace_path": ws_exported,
+                **(staged(ref) if project else {}),
                 "song_plan_and_lyrics": song_plan[:2600],
             },
             ensure_ascii=False,
@@ -1138,18 +1177,18 @@ class MusicStudio:
         if edit_msg_id and int(edit_msg_id) > 0:
             tr = await c.db.get_music_track(c.chat_id, msg_id=int(edit_msg_id))
             if tr:
-                return tr
+                return tr if _track_visible(c, tr) else None
         s_tid = str(raw_tid or "").strip().lower()
         if s_tid.isdigit() and int(s_tid) > 0:
             tr = await c.db.get_music_track(c.chat_id, track_id=int(s_tid))
             if tr:
-                return tr
+                return tr if _track_visible(c, tr) else None
         if not s_tid and int(c.reply_to_id or 0) > 0:
             tr = await c.db.get_music_track(c.chat_id, msg_id=int(c.reply_to_id))
             if tr:
-                return tr
-        rows = await c.db.list_recent_music_tracks(c.chat_id, limit=1)
-        return rows[-1] if rows else None
+                return tr if _track_visible(c, tr) else None
+        rows = await c.db.list_recent_music_tracks(c.chat_id, limit=30)
+        return next((r for r in reversed(rows) if _track_visible(c, r)), None)
 
 
 def format_recent_music_tracks_block(tracks: list[dict[str, Any]]) -> str:

@@ -218,7 +218,8 @@ class ProjectStore:
                                                                  attempt=fence.active_attempt))
             facts.setdefault("pending_calls", [])
             return await self._cas(conn, fence, """checkpoint_json=?,checkpoint_revision=checkpoint_revision+1,
-                active_step_id=''""", (checkpoint_json(facts),))
+                artifacts_json=?,active_step_id=''""",
+                (checkpoint_json(facts), encode({"refs": facts.get("artifact_refs", [])})))
 
     async def request_cancel(self, project_id):
         async with self.write() as conn:
@@ -266,7 +267,7 @@ class ProjectStore:
                                 delivery_revision=row["applied_revision"], target_thread=row["thread_id"])
             return True
 
-    async def delivery_intent(self, fence, intent_id, state, msg_ids=()):
+    async def delivery_intent(self, fence, intent_id, state, msg_ids=(), *, artifacts=()):
         allowed = {"prepared": (None, "failed"), "sending": ("prepared",),
                    "confirmed": ("sending",), "failed": ("sending",), "uncertain": ("sending",)}
         async with self.write() as conn:
@@ -293,6 +294,17 @@ class ProjectStore:
             updated = await self._cas(conn, fence, "delivery_json=?,state=?",
                                       (encode(delivery), "uncertain" if state == "uncertain" else row["state"]))
             if updated and state == "confirmed":
+                if artifacts:
+                    hashes = {a["sha256"] for a in artifacts}
+                    facts = json.loads(row["checkpoint_json"])
+                    refs = facts.get("artifact_refs", [])
+                    for ref in refs:
+                        if ref["sha256"] in hashes:
+                            ref.update(delivered=True, delivered_intent_id=intent_id,
+                                       delivered_msg_ids=list(msg_ids))
+                    await conn.execute("""UPDATE project_runs SET checkpoint_json=?,artifacts_json=?,
+                        checkpoint_revision=checkpoint_revision+1 WHERE project_id=?""",
+                        (checkpoint_json(facts), encode({"refs": refs}), fence.project_id))
                 await save_receipts(conn, row["chat_id"], row["root_op_id"] or fence.project_id, msg_ids, [],
                                     requester_id=row["requester_id"], operation_id=fence.project_id,
                                     source_msg_id=row["trigger_msg_id"], delivery_kind="background_task",

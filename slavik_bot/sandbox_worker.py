@@ -679,7 +679,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         ext = p.suffix.lower()
         if ext not in (".svg", ".mp4", ".mov", ".mkv", ".webm"):
             return {}
-        if not p.is_relative_to(WORKSPACE.resolve()) or not p.is_file():
+        if not (p.is_relative_to(WORKSPACE.resolve()) or p.is_relative_to("/artifacts")) or not p.is_file():
             raise ValueError("Проверь путь к файлу в рабочей папке")
 
         def run(*cmd):

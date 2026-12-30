@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from ..sandbox_repl import scope_for
+from ..project_artifacts import ProjectTarget, target_for
+from ..art_pipeline import ArtRenderService
 
 import functools
 
@@ -913,8 +915,11 @@ class ToolDispatchMixin:
                         unresolved_names.append(pn)
                 # The same call repeated word for word while the order is still being drawn is a slip, not a second picture
                 # (several pictures planned in one turn are fine).
+                target = target_for(c)
+                project_art = isinstance(target, ProjectTarget)
                 if c.art_jobs_spawned_in_turn == 0 and hasattr(c.art, "running_twin"):
                     twin = c.art.running_twin(
+                        **({"project_id": target.project_id} if project_art else {}),
                         chat_id=c.chat_id, user_id=c.sender_id, raw_request=prompt, participant_names=resolved_names,
                         ref_msg_ids=ref_msg_ids_clean, ref_media_ids=media_ids, ref_urls=ref_urls,
                     )
@@ -947,7 +952,7 @@ class ToolDispatchMixin:
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
                 as_sticker_req = bool(args.get("as_sticker", False))
                 album_slot = -1
-                if not as_sticker_req:
+                if not as_sticker_req and not project_art:
                     if c.turn_album is None:
                         from ..album_batch import TurnAlbum
                         c.turn_album = TurnAlbum(
@@ -955,7 +960,8 @@ class ToolDispatchMixin:
                             thread_id=int(c.delivery_topic or 0), allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
                         )
                     album_slot = c.turn_album.reserve("art", prompt[:80])
-                job = c.art.spawn_background_art(
+                renderer = ArtRenderService(c, target)
+                job = renderer.spawn(
                     album=c.turn_album if album_slot >= 0 else None,
                     album_slot=album_slot,
                     client=c.client,
@@ -992,6 +998,8 @@ class ToolDispatchMixin:
                 c.art_jobs_spawned_in_turn += 1
                 if getattr(job, "job_id", "") and job.job_id not in c.spawned_art_job_ids:
                     c.spawned_art_job_ids.append(str(job.job_id))
+                if project_art:
+                    return await renderer.project_result(c, job)
                 refs_note = (
                     f" | Рефы запрошены (загрузка в фоне, фактические avatars в background_task status): [{', '.join(refs_planned)}]"
                     if refs_planned
@@ -1082,7 +1090,8 @@ class ToolDispatchMixin:
                     from ..quotas import format_quota_denial_reason
                     return f"ОТКАЗ_ПО_ЛИМИТУ: {format_quota_denial_reason(q)}"
                 cnt = 6 if int(args.get("count") or 4) >= 5 else 4
-                job = c.art.spawn_sticker_pack_sheet(
+                renderer = ArtRenderService(c, target_for(c))
+                job = renderer.spawn(sheet=True,
                     client=c.client,
                     chat=c.chat,
                     chat_id=c.chat_id,
@@ -1109,6 +1118,8 @@ class ToolDispatchMixin:
                 c.art_jobs_spawned_in_turn += 1
                 if getattr(job, "job_id", "") and job.job_id not in c.spawned_art_job_ids:
                     c.spawned_art_job_ids.append(str(job.job_id))
+                if isinstance(renderer.target, ProjectTarget):
+                    return await renderer.project_result(c, job)
                 return (
                     f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу."

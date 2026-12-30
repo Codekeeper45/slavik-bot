@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..media_gate import sniff_media_kind
 from ..netguard import safe_get
+from ..project_artifacts import ProjectTarget, registry_for, stage_bytes
 from ._shared import MAX_FILE_BYTES, _safe_fname, safe_read_workspace, safe_write_workspace
 
 TTL = 1800
@@ -74,6 +75,13 @@ async def public_file(url):
 _lock = asyncio.Lock()
 
 
+def _root(ctx):
+    target = getattr(ctx, "output_target", None)
+    if isinstance(target, ProjectTarget):
+        return target.artifacts_dir.parent / "browser_files"
+    return ctx.settings.db_path.parent / "browser_files"
+
+
 async def read_artifact(ctx, artifact):
     """Resolve the same sender, topic and chat scope used by browser.run."""
     from . import browser
@@ -84,14 +92,14 @@ async def read_artifact(ctx, artifact):
         raise ValueError("Браузер не настроен")
     scope = browser._scope(ctx, key).removeprefix("sl-")
     async with _lock:
-        return await asyncio.to_thread(_read, ctx.settings.db_path.parent / "browser_files", scope, artifact)
+        return await asyncio.to_thread(_read, _root(ctx), scope, artifact)
 
 
 async def read_manifest(ctx, user, manifest_id):
     if not str(manifest_id).endswith("_manifest.json"):
         raise ValueError("Неверный manifest_id")
     async with _lock:
-        _, data = await asyncio.to_thread(_read, ctx.settings.db_path.parent / "browser_files",
+        _, data = await asyncio.to_thread(_read, _root(ctx),
                                          user.removeprefix("sl-"), manifest_id)
     return {**json.loads(data), "manifest_id": manifest_id}
 
@@ -108,9 +116,10 @@ def _export(ws, artifact, data, enforce_quota):
 async def save_manifest(executor, user, rows, workspace):
     """Reconcile evictions before publishing the ordered snapshot."""
     ctx = executor.ctx
-    root = ctx.settings.db_path.parent / "browser_files"
+    root = _root(ctx)
     scope = user.removeprefix("sl-")
-    ws = executor._ws_root() if workspace and any(row.get("path") for row in rows) else None
+    project = isinstance(getattr(ctx, "output_target", None), ProjectTarget)
+    ws = executor._ws_root() if not project and workspace and any(row.get("path") for row in rows) else None
     async with _lock:
         def save():
             # Writing the manifest can itself evict an older file. Recompute on eviction.
@@ -132,18 +141,27 @@ async def save_manifest(executor, user, rows, workspace):
                         changed = True
                         if not row.get("path"):
                             row["error"] = "Файл вытеснен из пула"
-                    if row.get("path") and not (ws / Path(row["path"]).name).is_file():
+                    if not project and row.get("path") and not (ws / Path(row["path"]).name).is_file():
                         row.pop("path")
                         row["error"] = "Квота /workspace"
                         changed = True
                 if not changed:
                     return {**payload, "manifest_id": manifest_id}
+        if project:
+            registry = registry_for(ctx)
+            payload = await registry.run(save)
+            if workspace:
+                manifest = payload["manifest_id"]
+                _, data = _read(root, scope, manifest)
+                result = await stage_bytes(ctx, data, "browser", ".json", filename=manifest)
+                payload.update(manifest_path=result["path"])
+            return payload
         return await asyncio.to_thread(save)
 
 
 async def deliver(executor, user, args, name=None, raw=None):
     ctx = executor.ctx
-    root = ctx.settings.db_path.parent / "browser_files"
+    root = _root(ctx)
     scope = user.removeprefix("sl-")
     async with _lock:
         if raw is None:
@@ -153,7 +171,10 @@ async def deliver(executor, user, args, name=None, raw=None):
             _, mime = sniff_media_kind(raw)
             suffix = _EXT.get(mime) or mimetypes.guess_extension(mime) or Path(name).suffix
             name = _safe_fname(Path(name).stem[:60] + suffix[:14], "file.bin")
-            artifact = await asyncio.to_thread(_store, root, scope, name, raw)
+            if isinstance(getattr(ctx, "output_target", None), ProjectTarget):
+                artifact = await registry_for(ctx).run(_store, root, scope, name, raw)
+            else:
+                artifact = await asyncio.to_thread(_store, root, scope, name, raw)
     kind, mime = sniff_media_kind(raw)
     result = dict(artifact=artifact, filename=name, bytes=len(raw), mime=mime or mimetypes.guess_type(name)[0],
                   sha256=hashlib.sha256(raw).hexdigest(), sent=False)
@@ -163,6 +184,10 @@ async def deliver(executor, user, args, name=None, raw=None):
         dimensions = unpack(">II", raw[16:24])
     if dimensions or kind == "image":
         result["width"], result["height"] = dimensions or (None, None)
+    if isinstance(getattr(ctx, "output_target", None), ProjectTarget):
+        result.update(await stage_bytes(ctx, raw, "browser", Path(name).suffix, filename=artifact,
+                                        mime=result["mime"], source_refs=[artifact]))
+        return result
     if args.get("workspace") is True:
         if not bool(ctx.chat.get("allow_sandbox", 1)) or (bool(ctx.chat.get("sandbox_owner_only", 0)) and not getattr(ctx, "is_owner", False)):
             raise PermissionError("Экспорт в /workspace (песочница) в этом чате запрещён настройками.")

@@ -8,6 +8,8 @@ wake-up delivery back to the originating chat/topic.
 from __future__ import annotations
 
 import asyncio
+
+from ..project_artifacts import ProjectTarget, registry_for
 import json
 import logging
 import re
@@ -170,6 +172,7 @@ class BrowserAgentJob:
     pause_gate: Optional[asyncio.Event] = field(default=None, repr=False)
     notes: list[str] = field(default_factory=list)
     reservation: Any = field(default=None, repr=False)
+    project_id: str = ""
     _asyncio_task: Optional[asyncio.Task] = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -602,6 +605,9 @@ class BrowserAgentManager:
         origin = current_turn_id()
         reply_anchor = int(getattr(ctx, "delivery_reply", ctx.msg_id) or 0)
         topic_anchor = int(getattr(ctx, "delivery_topic", ctx.thread_id) or 0)
+        project = isinstance(getattr(ctx, "output_target", None), ProjectTarget)
+        if project:
+            registry_for(ctx)
         # A later delivery_target change must not move an already queued screenshot.
         if executor is not None:
             from copy import copy
@@ -613,6 +619,7 @@ class BrowserAgentManager:
             executor = copy(executor)
             executor.ctx = ctx
         job = BrowserAgentJob(
+            project_id=ctx.output_target.project_id if project else "",
             job_id=jid,
             chat_id=int(ctx.chat_id),
             thread_id=topic_anchor,
@@ -666,7 +673,7 @@ class BrowserAgentManager:
                     job.summary = f"Сбой фоновой проверки: {job.error}"
                 finally:
                     job.finished_at = time.time()
-                if job.status != "cancelled":
+                if not project and job.status != "cancelled":
                     status = job.status
                     job.status = "preparing"
                     try:
@@ -679,6 +686,10 @@ class BrowserAgentManager:
 
         emit_event("browser_job_started", data={"job_id": jid}, echo_info=False)
         job._asyncio_task = asyncio.create_task(_runner())
+        if project:
+            if ctx.project_runtime:
+                ctx.project_runtime.track_child(job, job._asyncio_task)
+            return dict(ok=True, job_id=jid, status="running", mode="background", project_id=ctx.output_target.project_id)
         job._asyncio_task.add_done_callback(lambda _: emit_event(
             "browser_job_finished", data={"job_id": jid, "delivered": job.delivered}, echo_info=False))
         return {

@@ -98,13 +98,21 @@ async def forget_user(
         # Revoke the lease and purge personal payloads in the same transaction.
         projects = await (await engine.conn.execute(
             """UPDATE project_runs SET state='cancelled',cancel_requested_at=?,lease_until=0
-               WHERE (?=0 OR chat_id=?) AND (requester_id=? OR EXISTS (
-                   SELECT 1 FROM json_each(privacy_scope_json,'$.subjects') WHERE key=?))
-               RETURNING project_id""", (now, cid, cid, uid, str(uid)))).fetchall()
+               WHERE ((?=0 OR chat_id=?) AND (requester_id=? OR EXISTS (
+                   SELECT 1 FROM json_each(privacy_scope_json,'$.subjects') WHERE key=?)
+                   OR EXISTS (SELECT 1 FROM json_each(notes_json) n
+                              WHERE json_extract(n.value,'$.author_id')=?)))
+               OR EXISTS (SELECT 1 FROM json_each(privacy_scope_json,'$.origins') o
+                   JOIN memory_source_state src ON src.chat_id=json_extract(o.value,'$[0]')
+                       AND src.msg_id=json_extract(o.value,'$[1]')
+                   WHERE src.speaker_user_id=? AND (?=0 OR src.chat_id=?))
+               RETURNING project_id""", (now, cid, cid, uid, str(uid), uid, uid, cid, cid))).fetchall()
         project_ids = [r[0] for r in projects]
         for pid in project_ids:
             await engine.conn.execute("DELETE FROM delivery_receipts WHERE operation_id=?", (pid,))
             await engine.conn.execute("DELETE FROM project_runs WHERE project_id=?", (pid,))
+            prefix = str(engine.db.path.parent / "sandbox" / "projects" / pid / "artifacts") + "/"
+            await engine.conn.execute("DELETE FROM music_tracks WHERE instr(audio_path,?)=1", (prefix,))
         await _erase_optional_rows(engine.conn, cid, uid)
 
         # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
@@ -396,7 +404,7 @@ async def forget_user(
             operations = list(dict.fromkeys([*operations, *project_ids]))
         await engine.conn.commit()
         if window := getattr(engine, "outcome_window", None):
-            window.forget(cid, uid)
+            window.forget(cid, uid, project_ids=project_ids)
         engine._fence_rev += 1
         engine._eligible_cache.clear()
         engine._null_cache.clear()
@@ -423,7 +431,11 @@ async def forget_user(
         if manager:
             await manager.erase_project(pid)
         try:
-            path = engine.db.path.parent / "sandbox" / "projects" / safe_id(pid)
+            sandbox = getattr(getattr(manager, "bot", None), "sandbox", None)
+            root = getattr(sandbox, "root_dir", engine.db.path.parent / "sandbox")
+            path = root / "projects" / safe_id(pid)
+            if path.parent.is_symlink():
+                raise ValueError("Invalid projects directory")
             await asyncio.to_thread(shutil.rmtree, path)
         except FileNotFoundError:
             pass

@@ -149,9 +149,9 @@ class OutcomeWindow:
                 if not keys:
                     del index[k]
 
-    def forget(self, cid, uid):
+    def forget(self, cid, uid, *, project_ids=()):
         for key, d in list(self.by_delivery.items()):
-            if (not cid or d.chat_id == cid) and d.requester_id == uid:
+            if d.operation_id in project_ids or ((not cid or d.chat_id == cid) and d.requester_id == uid):
                 self._remove(key)
         for key, events in list(self.pending_events.items()):
             if not cid or key[0] == cid:

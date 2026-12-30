@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from ..sandbox_repl import scope_for
+from ..project_artifacts import ProjectTarget, registry_for, staged, target_for
+from ..art_pipeline import ArtRenderService
 
 import tempfile
 import urllib.parse
@@ -36,6 +38,22 @@ class SandboxBridgeMixin:
             update = await c.updates.poll(c)
             if update:
                 raise RuntimeError("Отправка отложена. Уточнение автора — " + update)
+        project_output = isinstance(getattr(c, "output_target", None), ProjectTarget)
+        if project_output and method in ("send_photo", "send_video", "send_file", "send_album", "send_sticker_file"):
+            if method == "send_sticker_file" and not c.chat.get("allow_stickers", 1):
+                raise PermissionError("Стикеры отключены")
+            if args.get("voice_note") and not c.chat.get("allow_voice", 1):
+                raise PermissionError("Голосовые отключены")
+            paths = args.get("paths") if method == "send_album" else [args.get("path")]
+            if not isinstance(paths, list) or (method == "send_album" and not 2 <= len(paths) <= 10):
+                raise ValueError("Expected 2–10 album paths")
+            registry = registry_for(c)
+            producer = "video" if method == "send_video" or getattr(c, "_in_video_director", False) else "python_repl"
+            results = [staged(await registry.run(registry.register_file, str(path or ""), producer=producer))
+                       for path in paths]
+            if producer == "video":
+                c.staged_videos.extend(r for r in results if r["kind"] == "video")
+            return results[0] if len(results) == 1 else dict(results[0], artifacts=results)
         if method == "web_search":
             self._consume_rpc_budget("web", non_owner_max=10)
             return await self._do_web_search(
@@ -331,7 +349,7 @@ class SandboxBridgeMixin:
                                     ("ref_media_ids", ref_media_ids), ("ref_urls", ref_urls)):
                     if len(loaded) != len(args.get(key) or []):
                         raise ValueError(f"Список {key} неполон, позиции референсов не изменены")
-                img_bytes, mime = await c.art.generate_sync(
+                img_bytes, mime = await ArtRenderService(c, target_for(c)).render(
                     report=art_report, client=c.client, chat=c.chat, user_id=c.sender_id, user_name=c.sender_name,
                     raw_request=prompt, extra_ref_paths=ref_paths, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
                     ref_urls=ref_urls, ref_notes=str(args.get("ref_notes") or ""), edit_mode=bool(args.get("edit_mode", False)),
@@ -347,6 +365,11 @@ class SandboxBridgeMixin:
             finally:
                 for p in tmp_refs:
                     p.unlink(missing_ok=True)
+            if project_output:
+                result = await ArtRenderService(c, c.output_target).save(
+                    img_bytes, mime, filename=_safe_fname(args.get("filename"), ""))
+                result.update(size_bytes=len(img_bytes), **art_report)
+                return result if method == "generate_art_to_file" else result["path"]
             ext = "png" if "png" in mime else "jpg"
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
             dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
@@ -486,7 +509,7 @@ class SandboxBridgeMixin:
                     art_report: dict[str, Any] = {}
                     try:
                         async with sem:
-                            img_bytes, mime = await c.art.generate_sync(
+                            img_bytes, mime = await ArtRenderService(c, target_for(c)).render(
                                 report=art_report,
                                 client=c.client,
                                 chat=c.chat,
@@ -502,6 +525,11 @@ class SandboxBridgeMixin:
                                 use_prompt_master=entry["use_prompt_master"],
                                 aspect_ratio=entry["aspect_ratio"],
                             )
+                        if project_output:
+                            result = await ArtRenderService(c, c.output_target).save(
+                                img_bytes, mime, filename=_safe_fname(entry["filename"], ""))
+                            entry["_done_or_refunded"] = True
+                            return dict(result, index=idx_it, size_bytes=len(img_bytes), **art_report)
                         ext = "png" if "png" in mime else "jpg"
                         fname = _safe_fname(entry["filename"], f"gen_{idx_it + 1}_{uuid.uuid4().hex[:8]}.{ext}")
                         dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
@@ -613,8 +641,9 @@ class SandboxBridgeMixin:
                 prov, voice = "gemini", resolve_gemini_voice(raw_v, default="Puck")["name"]
             else:
                 prov, voice = global_prov or "edge", raw_v or DEFAULT_FISH_VOICE_ID
-            tts_meta: dict[str, str] = {}
-            ogg = await c.llm.synthesize_voice_ogg(
+            from ..tools import VoiceRenderService
+            service = VoiceRenderService(c, target_for(c))
+            ogg, tts_meta = await service.render(
                 txt,
                 provider=prov,
                 voice=voice,
@@ -622,11 +651,12 @@ class SandboxBridgeMixin:
                 scene=str(args.get("scene") or ""),
                 pace=str(args.get("pace") or ""),
                 accent=str(args.get("accent") or ""),
-                meta_out=tts_meta,
             )
             fname = _safe_fname(args.get("filename"), f"vo_{uuid.uuid4().hex[:8]}.ogg")
             if not Path(fname).suffix:
                 fname += ".ogg"
+            if project_output:
+                return await service.save(ogg, tts_meta.get("provider") or prov, tts_meta.get("voice") or voice, fname)
             dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ogg, root=self._ws_root())
             info_a = await probe_video_info(dest)
@@ -1448,6 +1478,8 @@ class SandboxBridgeMixin:
                 accent=str(args.get("accent") or ""),
                 speakers=args.get("speakers") if isinstance(args.get("speakers"), list) else None,
             )
+            if project_output:
+                return json.loads(out_sv)
             ok_sv = str(out_sv or "").startswith("Голосовое отправлено")
             return {"ok": ok_sv, "result": out_sv}
 
@@ -1473,7 +1505,7 @@ class SandboxBridgeMixin:
             self._consume_media_send()
             pack_doc = None
             pack_url = ""
-            if c.sticker_pack is not None and not c.chat.get("allow_nsfw", 0):
+            if not c.project_runtime and c.sticker_pack is not None and not c.chat.get("allow_nsfw", 0):
                 try:
                     pres = await c.sticker_pack.add_sticker(
                         c.client, data, emoji="😎", description=f"Стикер из python_repl ({fp.name})", convert_die_cut=False

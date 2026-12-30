@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from .project_store import safe_id
+from .project_artifacts import project_path
 from .resource_governor import ResourceGovernor
 
 log = logging.getLogger("slavik.sandbox")
@@ -57,7 +58,8 @@ class SandboxScope:
 
 
 def scope_for(ctx):
-    return getattr(ctx, "sandbox_scope", None) or ctx.chat_id
+    return (getattr(getattr(ctx, "output_target", None), "scope", None)
+            or getattr(ctx, "sandbox_scope", None) or ctx.chat_id)
 
 
 @dataclass
@@ -166,7 +168,8 @@ class SandboxManager:
         Allows owner read-only access to '/chat_workspace/...' and owner fallback to chat's shared workspace."""
         key = self._skey(chat_id, is_owner)
         if isinstance(key, SandboxScope):
-            is_owner = False
+            root = self.project_root(key)
+            return project_path(root / "workspace", root / "artifacts", sandbox_path)
         else:
             chat_id, is_owner = key
         ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
@@ -207,7 +210,8 @@ class SandboxManager:
             return fp
         key = self._skey(chat_id, is_owner)
         if isinstance(key, SandboxScope):
-            is_owner = False
+            root = self.project_root(key)
+            return project_path(root / "workspace", root / "artifacts", sandbox_path)[0]
         else:
             chat_id, is_owner = key
         ws = self.workspace_for(chat_id, is_owner=is_owner).resolve()
@@ -302,6 +306,8 @@ class SandboxManager:
     ) -> ReplSession:
         labels = []
         if scope:
+            artifacts = self.project_root(scope) / "artifacts"
+            artifacts.chmod(0o777)
             labels = ["--label", "slavik.scope_mode=project", "--label",
                       f"slavik.project_id={scope.project_id}", "--label", f"slavik.attempt={attempt}"]
         cmd = [
@@ -324,6 +330,7 @@ class SandboxManager:
             "-e", "LC_ALL=C.UTF-8",
             "--tmpfs", f"/tmp:rw,noexec,nosuid,size={SANDBOX_TMPFS_MB}m",
             "-v", f"{ws}:/workspace:rw",
+            *(["-v", f"{artifacts}:/artifacts:rw"] if scope else []),
             *(["-v", f"{chat_ws_ro}:/chat_workspace:ro"] if chat_ws_ro is not None else []),
             "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
             "-v", f"{self.worker_script.parent / 'sandbox_project.py'}:/app/sandbox_project.py:ro",

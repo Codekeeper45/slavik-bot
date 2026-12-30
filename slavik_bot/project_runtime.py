@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from .sandbox_repl import SandboxScope
+from .project_artifacts import ArtifactRegistry, ProjectTarget, delivery_artifacts
 
 sending_project = ContextVar("sending_project", default=None)
 
@@ -78,8 +79,9 @@ class ManagedStep:
 
 class ProjectSender:
     """Scope the sender only for this project call, including retries after pacing."""
-    def __init__(self, runtime, sender):
+    def __init__(self, runtime, sender, *, assembly=False):
         self.runtime, self.sender = runtime, sender
+        self.assembly = assembly
 
     def __getattr__(self, name):
         method = getattr(self.sender, name)
@@ -88,6 +90,8 @@ class ProjectSender:
 
         async def invoke(*args, **kwargs):
             from .burst_sender import AntiBanSender
+            if self.assembly:
+                raise PermissionError("Project assembly has no Telegram delivery target")
             if name == "run_action_safe" and not kwargs.get("remember_own", True):
                 return await method(*args, **kwargs)
             if not isinstance(self.sender, AntiBanSender):
@@ -103,20 +107,21 @@ class ProjectSender:
 def _snapshot_step(stage):
     # The persistent IPython mount cannot be swapped while it is running.
     # A private rollback copy is never mounted in the container or offered for delivery.
-    workspace = stage.parent.parent / "workspace"
-    shutil.copytree(workspace, stage / "copying", symlinks=True)
-    (stage / "copying").rename(stage / "before")
+    for mount, backup in (("workspace", "before"), ("artifacts", "before_artifacts")):
+        shutil.copytree(stage.parent.parent / mount, stage / "copying", symlinks=True)
+        (stage / "copying").rename(stage / backup)
 
 
 def _clean_stage(stage, committed):
     if not stage.exists():
         return
-    previous = stage / "before"
-    if not committed and previous.exists():
-        workspace = stage.parent.parent / "workspace"
-        if workspace.exists():
-            shutil.rmtree(workspace)
-        previous.rename(workspace)
+    for mount, backup in (("workspace", "before"), ("artifacts", "before_artifacts")):
+        previous = stage / backup
+        if not committed and previous.exists():
+            folder = stage.parent.parent / mount
+            if folder.exists():
+                shutil.rmtree(folder)
+            previous.rename(folder)
     shutil.rmtree(stage)
 
 
@@ -132,7 +137,7 @@ async def _disk_call(fn, *args):
 class ProjectRuntime:
     def __init__(self, manager, ctx, job, store):
         self.manager, self.job, self.store = manager, job, store
-        self.sandbox = ctx.sandbox
+        self.sandbox = ctx.sandbox or getattr(manager.bot, "sandbox", None)
         self.scope = SandboxScope(job.chat_id, job.sender_id, bool(ctx.is_owner), "project", job.job_id)
         self.ops = getattr(manager.bot, "ops", None)
         self.mailbox = ProjectMailbox()
@@ -144,6 +149,54 @@ class ProjectRuntime:
         self.heartbeat_task = None
         self.context = ctx
         self.final_text = False
+        self.registry = None
+        self.children = {}
+        self.child_ids = set()
+
+    def track_child(self, job, task):
+        self.children[job.job_id] = (job, task)
+        self.child_ids.add(job.job_id)
+        task.add_done_callback(lambda _: self.job.child_update.set())
+
+    async def cancel_children(self):
+        tasks = [task for _, task in self.children.values() if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.children.clear()
+
+    async def collect_children(self):
+        if not self.children:
+            return []
+        try:
+            if not await self.store.transition(self.fence, "waiting_child"):
+                raise asyncio.CancelledError()
+            self.touch("waiting_child", "waiting_child")
+            await asyncio.gather(*(task for _, task in self.children.values()), return_exceptions=True)
+            reports = []
+            for child, task in self.children.values():
+                error = child.error
+                if task.cancelled():
+                    error = "cancelled"
+                elif task.exception():
+                    error = str(task.exception())
+                report = dict(job_id=child.job_id, status=child.status, error=error, ok=not error)
+                if getattr(child, "artifact", None):
+                    report.update(child.artifact)
+                if hasattr(child, "summary"):
+                    report.update(summary=child.summary, artifacts=child.artifacts)
+                reports.append(report)
+            await self.admitted()
+            return reports
+        finally:
+            await self.cancel_children()
+
+    async def inventory(self):
+        if not self.registry:
+            return []
+        self.facts["artifact_refs"] = await self.registry.run(self.registry.scan)
+        return self.registry.overview()
 
     def touch(self, stage, status="running"):
         if self.ops:
@@ -203,6 +256,16 @@ class ProjectRuntime:
             done = {step["step_id"] for step in self.facts.get("completed_steps", ()) if step["status"] == "finished"}
             for stage in (self.sandbox.project_root(self.scope) / "staging").iterdir():
                 await _disk_call(_clean_stage, stage, stage.name in done)
+        if not self.sandbox:
+            from .sandbox_repl import SandboxManager
+            from pathlib import Path
+            self.sandbox = SandboxManager(self.store.db.path.parent, Path(__file__).with_name("sandbox_worker.py"))
+        if self.sandbox:
+            root = self.sandbox.project_root(self.scope)
+            target = ProjectTarget(j.job_id, root / "workspace", root / "artifacts",
+                                   root_op_id=j.origin_turn_id, scope=self.scope)
+            self.registry = ArtifactRegistry(target, self.facts.get("artifact_refs", ()))
+            await self.inventory()
         self.facts.setdefault("children", [])
         self.facts.setdefault("completed_steps", [])
         self.facts.setdefault("workspace_revision", 0)
@@ -220,6 +283,7 @@ class ProjectRuntime:
         self.ready.set()
 
     async def close(self):
+        await self.cancel_children()
         self.ready.set()
         if self.heartbeat_task:
             self.heartbeat_task.cancel()
@@ -262,11 +326,15 @@ class ProjectRuntime:
                        item if type(item) is int else _extract_sent_msg_id(item))
                 if mid and mid > 0:
                     ids.append(mid)
-            if not await self.store.delivery_intent(fence, intent, "confirmed" if ids else "uncertain", ids):
+            refs = delivery_artifacts.get()
+            if not await self.store.delivery_intent(fence, intent, "confirmed" if ids else "uncertain", ids,
+                                                    artifacts=refs):
                 raise asyncio.CancelledError()
             if not ids:
                 self.job.status = "uncertain"
                 raise asyncio.CancelledError()
+            for ref in refs:
+                ref.update(delivered=True, delivered_intent_id=intent, delivered_msg_ids=ids)
             self.job.sent_msg_ids = list(dict.fromkeys(self.job.sent_msg_ids + ids))
             self.facts["delivery_intents"].append(intent)
             from .memory_engine.outcome_window import notify_receipts
@@ -282,10 +350,12 @@ class ProjectRuntime:
         if not fence:
             raise Replan()
         self.fence = fence
+        if self.registry:
+            ctx.output_target = self.registry.target = replace(self.registry.target, step_id=step_id)
         self.touch(items[0]["fn"])
         sandbox = self.sandbox
         stage = sandbox.staging_for(self.scope, step_id) if sandbox else None
-        repl = any(i["fn"] == "python_repl" for i in items)
+        repl = any(i["fn"] in ("python_repl", "video_director") for i in items)
         profile = {"video_director": "media_render_ffmpeg", "browser": "browser_session",
                    "browser_agent": "browser_session"}.get(items[0]["fn"], "remote_api_wait")
         if items[0]["fn"] == "browser_agent" and items[0]["parsed_args"].get("mode") == "background":
@@ -305,7 +375,15 @@ class ProjectRuntime:
             self.touch(items[0]["fn"])
             if stage and repl:
                 await _disk_call(_snapshot_step, stage)
-            await asyncio.gather(*(one(i, item) for i, item in enumerate(items)))
+            try:
+                await asyncio.gather(*(one(i, item) for i, item in enumerate(items)))
+                reports = await self.collect_children()
+                if reports:
+                    results[start] = json.dumps(reports[0] if len(reports) == 1 else reports, ensure_ascii=False)
+                if self.registry:
+                    await self.inventory()
+            finally:
+                await self.cancel_children()
             return True
 
         async def stop(force=False):
@@ -318,9 +396,6 @@ class ProjectRuntime:
             for i in range(start, start+len(items)):
                 if results[i] is None:
                     results[i] = json.dumps({"status": "interrupted", "step_id": step_id})
-            for aid in ctx.spawned_art_job_ids:
-                if aid not in self.job.child_art_job_ids:
-                    self.job.child_art_job_ids.append(aid)
             summary = dict(calls=[dict(id=cid, tool=item["fn"], preview=results[start+i][:300],
                                        truncated=len(results[start+i]) > 300)
                                   for i, (cid, item) in enumerate(zip(ids, items))],
@@ -342,6 +417,8 @@ class ProjectRuntime:
                         if not committed and repl:
                             await sandbox.reset_session(self.scope)
                         await _disk_call(_clean_stage, stage, committed)
+                        if not committed and self.registry:
+                            self.registry = ArtifactRegistry(self.registry.target, self.facts.get("artifact_refs", ()))
             finally:
                 if token is not None:
                     await governor.release(token)

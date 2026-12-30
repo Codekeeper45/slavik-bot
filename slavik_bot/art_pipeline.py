@@ -29,6 +29,7 @@ from telethon.tl.types import (
 )
 
 from .burst_sender import AntiBanSender
+from .project_artifacts import OutputTarget, ProjectTarget, registry_for, staged
 from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
@@ -800,6 +801,9 @@ class ArtJob:
     ask: dict[str, Any] = field(default_factory=dict)
     origin_turn_id: str = ""
     delivery_callback: Any = field(default=None, repr=False)
+    project_id: str = ""
+    artifact: Optional[dict] = None
+    render_task: Optional[asyncio.Task] = field(default=None, repr=False)
     pause_gate: Optional[asyncio.Event] = field(default=None, repr=False)
     receipt_ids: list[int] = field(default_factory=list)
     avatars: Optional[dict] = None
@@ -1088,6 +1092,39 @@ def _build_muse_repair_prompt(
         "Illustration matching the exact composition, framing, art style, lighting, color palette, background, "
         f"and unaffected characters of the reference image. Clearly show: {fix_visual.rstrip('.')}.{extra_note}"
     )
+
+
+class ArtRenderService:
+    """Share the existing director and synchronous sandbox renderer across output targets."""
+    def __init__(self, ctx, target: OutputTarget):
+        self.pipeline = ctx.art
+        self.target = target
+        self.registry = registry_for(ctx) if isinstance(target, ProjectTarget) else None
+
+    def spawn(self, *, sheet=False, **kwargs):
+        if self.registry:
+            kwargs["render_service"] = self
+        spawn = self.pipeline.spawn_sticker_pack_sheet if sheet else self.pipeline.spawn_background_art
+        return spawn(**kwargs)
+
+    async def project_result(self, ctx, job):
+        from .harness import record_call_effect
+        record_call_effect("art_job", job.job_id)
+        if ctx.project_runtime:
+            ctx.project_runtime.track_child(job, job.render_task)
+            return json.dumps(dict(job_id=job.job_id, status="waiting_child"))
+        await job.render_task
+        return json.dumps(job.artifact or dict(ok=False, error=job.error), ensure_ascii=False)
+
+    async def render(self, **kwargs):
+        return await self.pipeline.generate_sync(**kwargs)
+
+    async def save(self, data, mime, *, filename="", **metadata):
+        suffix = {"image/webp": ".webp", "image/jpeg": ".jpg"}.get(mime, ".png")
+        name = filename or f"art_{uuid.uuid4().hex}{suffix}"
+        ref = await self.registry.run(self.registry.write_artifact, name, data, producer="art",
+                                      mime=mime, **metadata)
+        return staged(ref)
 
 
 class ArtPipeline:
@@ -2990,14 +3027,14 @@ class ArtPipeline:
                 out.append(d)
         return out
 
-    def running_twin(self, *, chat_id: int, user_id: int, raw_request: str, **refs: Any) -> Optional[ArtJob]:
+    def running_twin(self, *, chat_id: int, user_id: int, raw_request: str, project_id="", **refs: Any) -> Optional[ArtJob]:
         """The very same order (text and references) of this person that is still being drawn: a repeated call."""
         def _norm(t: Any) -> str:
             return re.sub(r"\s+", " ", str(t or "")).strip().lower()
 
         for job, spec in self._task_specs.values():
             if (
-                spec.get("kind") == "art"
+                spec.get("kind") == "art" and job.project_id == project_id
                 and int(spec.get("chat_id") or 0) == int(chat_id)
                 and int(spec.get("user_id") or 0) == int(user_id)
                 and _norm(spec.get("raw_request")) == _norm(raw_request)
@@ -3226,8 +3263,10 @@ class ArtPipeline:
         ask: Optional[dict[str, Any]] = None,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         allowed_ref_chat_ids: Optional[list[int]] = None,
+        render_service: Optional[ArtRenderService] = None,
     ) -> ArtJob:
         job = ArtJob(
+            project_id=render_service.target.project_id if render_service else "",
             job_id=uuid.uuid4().hex[:8],
             chat_id=chat_id,
             user_id=user_id,
@@ -3255,6 +3294,7 @@ class ArtPipeline:
 
         task = asyncio.create_task(
             self._observed_job(self._run_job,
+                render_service=render_service,
                 job=job,
                 client=client,
                 chat=chat,
@@ -3280,6 +3320,8 @@ class ArtPipeline:
                 allowed_ref_chat_ids=list(allowed_ref_chat_ids or []),
             )
         )
+        if render_service:
+            job.render_task = task
         self._tasks.add(task)
         if getattr(self, "ops", None) is not None:
             self.ops.bind_task(job.job_id, task)
@@ -3374,8 +3416,8 @@ class ArtPipeline:
                             await pending
                     except Exception:
                         log.exception("Art delivery callback failed for %s", job.job_id)
-                record("art."+job.status,job=job.job_id,ok=job.delivered)
-                emit_event("art_job_finished",data=dict(job_id=job.job_id),ok=job.delivered)
+                record("art."+job.status,job=job.job_id,ok=bool(job.artifact or job.delivered))
+                emit_event("art_job_finished",data=dict(job_id=job.job_id),ok=bool(job.artifact or job.delivered))
 
     async def _run_job(
         self,
@@ -3404,6 +3446,7 @@ class ArtPipeline:
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         effective_allow_nsfw: Optional[bool] = None,
+        render_service: Optional[ArtRenderService] = None,
     ) -> None:
         from . import art_evidence, flight
         flight.record("art.started",dict(request=job.raw_request,ask=job.ask,refs=ref_msg_ids),
@@ -4416,6 +4459,18 @@ class ArtPipeline:
                 await job.pause_gate.wait()
             if job.status == "cancelled":
                 raise asyncio.CancelledError
+            if render_service:
+                if as_sticker and chat.get("allow_stickers", 1):
+                    img_bytes = await asyncio.to_thread(convert_image_to_sticker_webp, img_bytes, outline=True)
+                    mime = "image/webp"
+                job.artifact = await render_service.save(img_bytes, mime, job_id=job.job_id,
+                                                         source_refs=ref_sources if job.refs_count else [])
+                job.touch("done")
+                job.finished_at = time.time()
+                if getattr(self, "ops", None) is not None:
+                    self.ops.update(job.job_id, status="done", stage="staged_in_project")
+                flight.record("art.staged", job=job.job_id, artifact=job.artifact["sha256"], ok=True)
+                return
             job.touch("delivering")
             if getattr(self, "ops", None) is not None:
                 self.ops.update(job.job_id, status="delivering")
@@ -4733,6 +4788,8 @@ class ArtPipeline:
                 "art_job_error", chat_id=job.chat_id, user_id=job.user_id,
                 model=job.model, summary=job.raw_request[:120], error=str(e),
             )
+            if render_service:
+                return
             try:
                 err_txt_u = f"Картинка не сгенерировалась ({_user_facing_error(e)})." + (" Лимит за неё вернул." if job.refunded else "")
                 err_ids = await self.sender.send_burst(
@@ -4779,11 +4836,13 @@ class ArtPipeline:
         thread_id: int = 0,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         allowed_ref_chat_ids: Optional[list[int]] = None,
+        render_service: Optional[ArtRenderService] = None,
     ) -> ArtJob:
         """Generate a consistent 2x2 (4) or 3x2 (6) sticker sheet in 1 single generation, slice into individual
         512x512 die-cut RGBA WebP stickers, upload ALL to Slavik's pack (or a brand-new themed pack), and post preview + link."""
         n = 6 if int(count or 4) >= 5 else 4
         job = ArtJob(
+            project_id=render_service.target.project_id if render_service else "",
             job_id=uuid.uuid4().hex[:8],
             chat_id=chat_id,
             user_id=user_id,
@@ -4807,6 +4866,7 @@ class ArtPipeline:
             )
         task = asyncio.create_task(
             self._observed_job(self._run_sticker_sheet_job,
+                render_service=render_service,
                 job=job,
                 client=client,
                 chat=chat,
@@ -4825,6 +4885,8 @@ class ArtPipeline:
                 allowed_ref_chat_ids=list(allowed_ref_chat_ids or []),
             )
         )
+        if render_service:
+            job.render_task = task
         self._tasks.add(task)
         if getattr(self, "ops", None) is not None:
             self.ops.bind_task(job.job_id, task)
@@ -4874,7 +4936,7 @@ class ArtPipeline:
         for t, (job, spec) in items:
             if t.done():
                 continue
-            if job.delivered or job.status in ("delivering", "done", "failed", "cancelled"):
+            if job.project_id or job.delivered or job.status in ("delivering", "done", "failed", "cancelled"):
                 continue
             specs.append(dict(spec))
         return specs[:20]
@@ -4924,7 +4986,7 @@ class ArtPipeline:
             # Write-ahead persist BEFORE cancelling so even a slow/stuck cancellation never loses pending jobs!
             persisted_specs: list[dict[str, Any]] = []
             for job, spec in pending_entries:
-                if not job.delivered and job.status != "delivering":
+                if not job.project_id and not job.delivered and job.status != "delivering":
                     job.status = "interrupted"
                     job.finished_at = time.time()
                     persisted_specs.append(spec)
@@ -5092,6 +5154,7 @@ class ArtPipeline:
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         effective_allow_nsfw: Optional[bool] = None,
+        render_service: Optional[ArtRenderService] = None,
     ) -> None:
         job.status = "running"
         t0 = time.monotonic()
@@ -5309,6 +5372,15 @@ class ArtPipeline:
             job.qa_verdict = qa_verdict_sh
 
             sliced_webps = await asyncio.to_thread(slice_sticker_sheet, sheet_bytes, cols=cols, rows=rows)
+            if render_service:
+                results = [await render_service.save(wb, "image/webp", job_id=job.job_id)
+                           for wb in sliced_webps]
+                job.artifact = dict(ok=True, staged_in_project=True, artifacts=results)
+                job.touch("done")
+                job.finished_at = time.time()
+                if self.ops:
+                    self.ops.update(job.job_id, status="done", stage="staged_in_project")
+                return
             pack_items = [
                 (wb, slot_spec[i][0], f"{raw_request[:110]} ({slot_spec[i][1][:40]})")
                 for i, wb in enumerate(sliced_webps)
@@ -5521,6 +5593,8 @@ class ArtPipeline:
             await _refund_job_quota(job)
             log.warning("Sticker sheet job %s failed: %s", job.job_id, e)
             await self.db.log_audit("sticker_set_error", chat_id=job.chat_id, user_id=job.user_id, model=job.model, summary=raw_request[:120], error=str(e))
+            if render_service:
+                return
             try:
                 await self.sender.send_burst(
                     client, job.chat_id, f"Не вышло собрать сет стикеров, сорян ({_user_facing_error(e)})",

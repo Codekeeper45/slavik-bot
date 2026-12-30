@@ -18,6 +18,7 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+from .project_artifacts import ProjectTarget, registry_for
 import re
 import json
 import logging
@@ -47,7 +48,8 @@ _t0 = {t0!r}
 _min_dur = float(globals().get('_fb_min_dur', 1.2))
 _SKIP_PREF = ('tmp_', '.', 'aw_', 'raw_', 'clip_', 'part_', 'seg_', 'cut_', 'trim_', 'clean_', 'test_', 'preview_', 'word_')
 _SKIP_SUF = ('_clean.mp4', '_trim.mp4', '_part.mp4', '_cut.mp4', '_raw.mp4')
-_fs = [f for f in _g.glob('/workspace/*') if _os.path.isfile(f) and _os.path.getmtime(f) >= _t0
+_inputs = _g.glob('/workspace/*') + list(globals().get('_project_inputs', ()))
+_fs = [f for f in _inputs if _os.path.isfile(f) and (_os.path.getmtime(f) >= _t0 or f.startswith('/artifacts/'))
        and not _os.path.basename(f).lower().startswith(_SKIP_PREF)
        and not _os.path.basename(f).lower().endswith(_SKIP_SUF)]
 def _whole(f):
@@ -96,7 +98,7 @@ elif _img and _aud:
         _out = _r.get('path') or '/workspace/director_fallback.mp4'
 if _out:
     _sr = send_video(_out) or {{}}
-    print('FALLBACK_SENT' if _sr.get('ok') else 'FALLBACK_SEND_FAILED', _out, _sr)
+    print('FALLBACK_STAGED' if _sr.get('staged_in_project') else 'FALLBACK_SENT' if _sr.get('ok') else 'FALLBACK_SEND_FAILED', _out, _sr)
 elif _cands:
     print('FALLBACK_REFUSED_STUMP', [(c[3], round(c[1], 2), c[0]) for c in _cands])
 else:
@@ -351,6 +353,15 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         f"Режим: {mode} | Доставка send_video: {'ДА (после обязательного QA!)' if deliver else 'НЕТ (только сохранить в /workspace)'}",
         f"Отправитель запроса: {ctx.sender_name} (msg_id={ctx.msg_id})",
     ]
+    project = isinstance(getattr(ctx, "output_target", None), ProjectTarget)
+    staged_before = len(ctx.staged_videos) if project else 0
+    if project:
+        user_parts[0] = f"Режим {mode}. В проекте send_video регистрирует файл локально, без отправки в чат."
+        user_parts.append("Материалы проекта " + json.dumps(registry_for(ctx).overview(), ensure_ascii=False))
+
+    def has_video():
+        return project and len(ctx.staged_videos) > staged_before
+
     if src_mids:
         user_parts.append(f"Исходные сообщения чата (source_msg_ids): {src_mids}")
     if src_urls:
@@ -459,13 +470,13 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     try:
       for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
         rem = deadline - time.monotonic()
-        if deliver and _delivered_now() and rem <= 30.0:
+        if deliver and (_delivered_now() or has_video()) and rem <= 30.0:
             break
         if rem <= 12.0:
             log.warning("video_director reached wall budget (%ds) on round %d", int(DIRECTOR_WALL_BUDGET_SEC), r_idx)
             stop_reason = f"кончилось время ({int(time.monotonic() - t0)} с, раунд {r_idx})"
             break
-        if rem <= DIRECTOR_RENDER_NUDGE_SEC and not nudged_render and not _delivered_now() and r_idx > 1:
+        if rem <= DIRECTOR_RENDER_NUDGE_SEC and not nudged_render and not _delivered_now() and not has_video() and r_idx > 1:
             nudged_render = True
             messages.append({
                 "role": "user",
@@ -500,7 +511,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         sub_rt += int(res.get("reasoning_tokens") or 0)
 
         if not tcs:
-            delivered_now = _delivered_now()
+            delivered_now = _delivered_now() or has_video()
             # Enforce one mandatory QA/delivery nudge if the Director built media in REPL but skipped QA/send_video
             if did_repl and not nudged_qa and (not qa_checked_after_repl or (deliver and not delivered_now)):
                 nudged_qa = True
@@ -613,13 +624,14 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     fallback_note = ""
     is_edit_task = bool(base_mashup_dur >= 2.5 or (_has_mashup_edit_intent and is_mashup))
     fb_min_dur = max(2.8, min(5.0, base_mashup_dur * 0.55)) if is_edit_task else 1.2
-    if deliver and not delivered_now and did_repl:
+    if deliver and not delivered_now and did_repl and not has_video():
+        inputs = [r["path"] for r in registry_for(ctx).overview()] if project else []
         # always a result: send what was rendered, or cut the prepared pictures + track to the beat
         try:
             fb = await asyncio.wait_for(
                 executor.execute(
                     "python_repl",
-                    {"code": f"_fb_min_dur = {round(fb_min_dur, 2)!r}\n" + _FALLBACK_CODE.format(t0=wall_t0 - 5.0)},
+                    {"code": f"_project_inputs = {inputs!r}\n_fb_min_dur = {round(fb_min_dur, 2)!r}\n" + _FALLBACK_CODE.format(t0=wall_t0 - 5.0)},
                 ),
                 timeout=max(30.0, t0 + DIRECTOR_WALL_BUDGET_SEC + 40.0 - time.monotonic()),
             )
@@ -644,7 +656,13 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     else:
         execution_status = "completed"
 
-    if delivered_now:
+    if project:
+        registry = registry_for(ctx)
+        await registry.run(registry.scan, producer="video")
+        videos = [r for r in registry.refs if r["step_id"] == ctx.output_target.step_id and r["kind"] == "video"]
+        effective_ok = bool(videos)
+        delivery_status = "staged_in_project" if effective_ok else "not_delivered"
+    elif delivered_now:
         delivery_status = "delivered"
         effective_ok = True
     elif not deliver:
@@ -685,6 +703,9 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     status_tag = "ВИДЕО УЖЕ ОТПРАВЛЕНО В ЧАТ (НЕ дублируй отправку — просто ответь живо от лица Славика!)" if delivered_now else (
         "ВИДЕО НЕ ОТПРАВЛЕНО (см. путь/причину в отчёте режиссёра ниже)"
     )
+    if project:
+        status_tag = json.dumps(dict(staged_in_project=bool(videos), sent=False,
+                                     paths=[r["container_path"] for r in videos]), ensure_ascii=False)
     sent_files_now = list(getattr(ctx, "sent_files_log_in_turn", None) or [])[sent_files_before:]
     factual_bits: list[str] = []
     if sent_files_now:

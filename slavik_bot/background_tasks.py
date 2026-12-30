@@ -26,6 +26,7 @@ from typing import Any, Optional
 from . import flight
 from .project_runtime import OperationController, ProjectRuntime, ProjectSender, Replan
 from .project_store import ProjectStore
+from .project_artifacts import TelegramTarget, delivery_artifacts
 from .resource_governor import MAX_ACTIVE_PROJECTS, ResourceGovernor
 from .telemetry import current_turn_id, emit_event, telemetry_scope
 from .turn_context import schema
@@ -127,8 +128,8 @@ async def _continue_if_truncated(
 
 _DELIVER_WORKSPACE_SCHEMA = schema(
     "deliver_workspace_media",
-    "Отправить в чат готовый файл/медиа из `/workspace`, созданный фоновой работой (фото, GIF, видео, кружок, аудио, голосовое, стикер, PDF/документ или альбом из 2–10 фото/видео). "
-    "Используй только для файлов из блока «ГОТОВЫЕ ФАЙЛЫ В /workspace», которые ещё НЕ отправлены.",
+    "Отправить в чат готовый файл/медиа из `/workspace` или проектного `/artifacts`, созданный фоновой работой (фото, GIF, видео, кружок, аудио, голосовое, стикер, PDF/документ или альбом из 2–10 фото/видео). "
+    "Пути берутся из инвентаря файлов, включая вложенные каталоги.",
     {
         "kind": {"type": "string", "enum": ["photo", "video", "gif", "file", "voice", "sticker", "album"]},
         "path": {"type": "string", "maxLength": 300},
@@ -224,6 +225,28 @@ def _diff_unsent_workspace_files(
 
 
 async def _exec_deliver_workspace_media(executor: Any, args: dict[str, Any]) -> str:
+    runtime = getattr(getattr(executor, "ctx", None), "project_runtime", None)
+    if not runtime or not runtime.registry:
+        return await _deliver_media(executor, args)
+    album = str(args.get("kind", "")).strip().lower() == "album"
+    paths = args.get("paths") if album else [args.get("path")]
+    if not isinstance(paths, list) or (album and not 2 <= len(paths) <= 10):
+        raise ValueError("Expected 2–10 album paths")
+    refs = []
+    for path in paths:
+        ref = await runtime.registry.run(runtime.registry.register_file, str(path or ""))
+        if ref["delivered"] or ref in refs:
+            return json.dumps(dict(ok=False, error="duplicate", artifact_id=ref["artifact_id"],
+                                   sent_msg_ids=ref["delivered_msg_ids"]))
+        refs.append(ref)
+    token = delivery_artifacts.set(tuple(refs))
+    try:
+        return await _deliver_media(executor, args)
+    finally:
+        delivery_artifacts.reset(token)
+
+
+async def _deliver_media(executor, args):
     kind = str(args.get("kind") or "file").strip().lower()
     cap = str(args.get("caption") or "").strip()[:1000]
     if kind == "album":
@@ -236,7 +259,7 @@ async def _exec_deliver_workspace_media(executor: Any, args: dict[str, Any]) -> 
     path = str(args.get("path") or "").strip()
     if not path:
         return json.dumps({"ok": False, "error": "Укажи path файла в /workspace."}, ensure_ascii=False)
-    if not path.startswith("/workspace/"):
+    if not path.startswith(("/workspace/", "/artifacts/")):
         path = "/workspace/" + path.lstrip("/")
 
     if kind == "photo":
@@ -611,10 +634,10 @@ async def _finalize_scoped(
         ]
         media_inventory.append("СБОИ ДОЧЕРНИХ ГЕНЕРАЦИЙ:\n" + "\n".join(fa_lines))
     if ws_files:
-        ws_lines = [f"- {f['path']} ({f['bytes']} Б)" for f in ws_files[:16]]
+        ws_lines = [f"- {f['path']} ({f['bytes']} Б) {f.get('producer', '')} {f.get('kind', '')}"
+                    for f in ws_files]
         media_inventory.append(
-            "ГОТОВЫЕ ФАЙЛЫ В /workspace (ещё НЕ отправлены — отправь нужные через `deliver_workspace_media` "
-            "как photo/video/gif/file/voice/sticker/album со своей подписью!):\n" + "\n".join(ws_lines)
+            "ГОТОВЫЕ ФАЙЛЫ В /workspace и /artifacts (исходники и результаты, ещё не отправлены)\n" + "\n".join(ws_lines)
         )
     if deliv_list:
         media_inventory.append(
@@ -1010,12 +1033,25 @@ class BackgroundTaskManager:
             await self.bot.sandbox.reset_project(pid)
         if job:
             job.status = "cancelled"
+            if job.runtime and job.runtime.registry:
+                job.runtime.registry.revoked = True
             task = job._asyncio_task
             if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             if job.runtime and job.runtime.sandbox:
                 await job.runtime.sandbox.reset_project(pid)
+            if job.runtime:
+                if job.runtime.ops:
+                    await job.runtime.ops.erase_operations(list(job.runtime.child_ids))
+                art = getattr(job.runtime.context, "art", None)
+                if getattr(art, "jobs", None):
+                    art.jobs[:] = [a for a in art.jobs if getattr(a, "project_id", "") != pid]
+                browser = getattr(job.runtime.context, "browser_agent", None)
+                if getattr(browser, "jobs", None):
+                    for key, child in list(browser.jobs.items()):
+                        if child.project_id == pid:
+                            browser.jobs.pop(key)
             self._chat_jobs[job.chat_id] = [x for x in self._chat_jobs[job.chat_id] if x != pid]
 
     async def shutdown(self):
@@ -1315,9 +1351,12 @@ class BackgroundTaskManager:
             shared_groups=list(getattr(src, "shared_groups", None) or ()),
         )
         if job.runtime:
+            cloned.sandbox = job.runtime.sandbox
             cloned.sandbox_scope = job.runtime.scope
             cloned.project_runtime = job.runtime
-            cloned.sender = ProjectSender(job.runtime, src.sender) if src.sender else None
+            if job.runtime.registry:
+                cloned.output_target = job.runtime.registry.target
+            cloned.sender = ProjectSender(job.runtime, src.sender, assembly=True) if src.sender else None
             cloned.sent_msg_ids_in_turn.extend(job.sent_msg_ids)
         cloned.verified_msg_ids.update(getattr(src, "verified_msg_ids", set()) or set())
         if int(src.msg_id or 0) > 0:
@@ -1688,10 +1727,7 @@ class BackgroundTaskManager:
             except Exception:
                 pass
         executor = ToolExecutor(bg_ctx)
-        ws_before = _snapshot_workspace(executor)
-        if job.runtime:
-            for artifact in job.runtime.facts.get("artifact_refs", ()):
-                ws_before.pop(artifact["name"], None)
+        ws_before = {} if job.runtime else _snapshot_workspace(executor)
         model, effort = await self._resolve_model_and_effort(bg_ctx, chat)
 
         sys_prompt = _build_worker_system_prompt(
@@ -1794,6 +1830,10 @@ class BackgroundTaskManager:
         if worker_defaults:
             user_parts.append(worker_defaults)
         runtime = job.runtime
+        if runtime and runtime.registry:
+            user_parts.append("Сборка проекта. Студии и файловые send_* сохраняют материалы локально. "
+                              "Python читает и пишет /artifacts и /workspace. Доставка в Telegram доступна "
+                              "на завершающем ходе. В инвентаре могут быть и исходники, и готовые результаты.")
         if runtime and (runtime.facts["completed_steps"] or runtime.facts["resume_mode"] == "replan"):
             user_parts.append("Состояние проекта: " + json.dumps(runtime.facts, ensure_ascii=False))
             for note in job.notes:
@@ -1893,7 +1933,8 @@ class BackgroundTaskManager:
                 and (step >= MAX_BG_STEPS - 4 or elapsed >= MAX_BG_WALL_SEC - 180.0)
             ):
                 budget_notice_sent = True
-                cur_ws = [f["name"] for f in _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))]
+                cur_ws = ([f["path"] for f in await runtime.inventory()] if runtime else
+                          [f["name"] for f in _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))])
                 facts = {
                     "elapsed_sec": int(elapsed),
                     "remaining_sec": max(0, int(MAX_BG_WALL_SEC - elapsed)),
@@ -2060,6 +2101,8 @@ class BackgroundTaskManager:
                         out_str
                         + f"\n[бюджет воркера: шаг {step + 1}/{MAX_BG_STEPS}, прошло {_w_elapsed}с/{int(MAX_BG_WALL_SEC)}с, ошибок инструментов: {len(worker_tool_errors)}]"
                     )
+                    if runtime and runtime.registry:
+                        eff_out_str += "\nФайлы проекта " + json.dumps(runtime.registry.overview(), ensure_ascii=False)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": item["tc"].get("id", ""),
@@ -2083,9 +2126,9 @@ class BackgroundTaskManager:
             except Exception as exc:
                 log.debug("bg_task %s album seal failed: %s", job.job_id, exc)
 
-        unsent_ws = _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn))
+        unsent_ws = (await runtime.inventory() if runtime else
+                     _diff_unsent_workspace_files(executor, ws_before, set(bg_ctx.sent_file_hashes_in_turn)))
         if runtime:
-            runtime.facts["artifact_refs"] = unsent_ws
             await runtime.apply_revision(runtime.facts["applied_revision"])
         _wt_note_parts: list[str] = []
         if job.tools_run:
@@ -2125,6 +2168,9 @@ class BackgroundTaskManager:
             job.status = "cancelled"
             return
 
+        if job.runtime:
+            bg_ctx.output_target = TelegramTarget(job.chat_id, job.delivery_topic, job.delivery_reply or None)
+            bg_ctx.sender = ProjectSender(job.runtime, job.runtime.context.sender) if job.runtime.context.sender else None
         txt = (final_text or "").strip()
         if re.fullmatch(r"\W*SILENT\W*", txt, re.I):
             txt = ""
