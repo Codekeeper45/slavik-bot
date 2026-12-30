@@ -16,7 +16,7 @@ from slavik_bot.art_pipeline import ArtPipeline
 from slavik_bot.commands import COMMAND_REGISTRY, looks_like_commands_question, render_commands_for_agent
 from slavik_bot.config import Settings
 from slavik_bot.db import Database
-from slavik_bot.memory import MemoryManager, _is_wrong_actor_art_qa_lesson
+from slavik_bot.memory import MemoryManager
 from slavik_bot.memory_engine import AuthorityTier, MemoryEngine
 from slavik_bot.memory_engine.engine import _similar_experience_statement
 from slavik_bot.prompt_assembler import assemble_chat_messages
@@ -278,8 +278,9 @@ def test_r25_6_ref_bytes_dedup_and_shared_cache(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_r25_7_wrong_actor_guard_and_semantic_dedup(tmp_path):
-    assert _is_wrong_actor_art_qa_lesson("Перед отправкой арта пересчитывай пальцы и лишние руки на картинке")
-    assert not _is_wrong_actor_art_qa_lesson("Всегда проверяй реальные команды через реестр вместо поиска по чату")
+    from slavik_bot.memory_engine.operational_skills import STUDIOS
+    assert STUDIOS["generate_art"] == "art_prompt_master"
+    assert "python_repl" not in STUDIOS
 
     assert _similar_experience_statement(
         "Перед поиском старых сообщений проверяй календарные даты и часовой пояс",

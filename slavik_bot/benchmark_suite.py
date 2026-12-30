@@ -524,7 +524,8 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
     # 17. Tool Schema <-> Read-Only Registry & Host read_skill Fast-Path
     t0 = time.monotonic()
     try:
-        from .tool_domains.schemas import TOOL_SCHEMAS
+        from .tool_domains.schemas import TOOL_SCHEMAS, MANAGE_OPERATIONAL_SKILL
+        from .tool_domains.memory_agency import MEMORY_TOOL_NAMES
         from .tool_domains.primitives import exec_read_skill
 
         tool_names = [t["function"]["name"] for t in TOOL_SCHEMAS]
@@ -532,8 +533,12 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         sk_out = exec_read_skill(name="chat_leader_race_gif", include_api_help=["chat_sql"])
         sk_ms = (time.monotonic() - t_sk) * 1000.0
         ok17 = (
-            len(tool_names) == 55
-            and len(set(tool_names)) == 55
+            len(tool_names) == len(set(tool_names)) == 56
+            and MANAGE_OPERATIONAL_SKILL["function"]["name"] == "manage_operational_skill"
+            and "manage_operational_skill" not in tool_names
+            and "manage_operational_skill" in MEMORY_TOOL_NAMES
+            and ToolExecutor.is_read_only_call("manage_operational_skill", {"action":"list"})
+            and not ToolExecutor.is_read_only_call("manage_operational_skill", {"action":"revoke"})
             and {"video_director", "chat_ant_search", "web_search"} <= set(tool_names)
             and "style_consult" in tool_names
             and "chat_info" in tool_names
@@ -545,12 +550,12 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
         )
         cases.append(_case_result(
             "v96_50_tools_and_host_read_skill", "tools_efficiency",
-            "Арсенал 55/55 инструментов и мгновенный хостовый read_skill (<250мс без Docker)",
+            "56 базовых инструментов, управление рабочими форматами и мгновенный хостовый read_skill (<250мс без Docker)",
             passed=ok17, score=100.0 if ok17 else 0.0, t0=t0,
             detail=f"tools={len(tool_names)}, read_skill={sk_ms:.1f}ms",
         ))
     except Exception as e:
-        cases.append(_case_result("v96_50_tools_and_host_read_skill", "tools_efficiency", "Арсенал 55 инструментов", passed=False, score=0.0, t0=t0, error=str(e)))
+        cases.append(_case_result("v96_50_tools_and_host_read_skill", "tools_efficiency", "Каталог инструментов", passed=False, score=0.0, t0=t0, error=str(e)))
 
     # 18. v9.6 chat_sql Red-Team Isolation & Read-Only Authorizer
     t0 = time.monotonic()
@@ -608,7 +613,11 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
                     statement="Тестовый сервер работает на ARM64 Kubik", associative_cues=["kubik", "arm64"],
                     authority_tier=int(AuthorityTier.PEER_ASSERTION), provenance="peer_report",
                 )
-                has_ro = db_wal._ro_conn is not None and eng_wal._own_ro_conn is not None
+                await eng_wal.skills.ensure_schema()
+                reader = eng_wal.ro_conn
+                has_ro = (reader is not db_wal.conn and reader in db_wal._ro_pool
+                          and (await (await reader.execute("PRAGMA query_only")).fetchone())[0] == 1
+                          and (await (await reader.execute("PRAGMA journal_mode")).fetchone())[0] == "wal")
                 async def _writer() -> None:
                     for wi in range(1, 25):
                         await db_wal.save_message(-100801, wi, 7, "Embro", "Embir1", None, f"msg {wi}")
@@ -617,6 +626,7 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
                     for _ in range(10):
                         tr0 = time.monotonic()
                         await eng_wal.recall_system1(chat_id=-100801, query="как там сервер Kubik?", sender_id=7)
+                        await eng_wal.skill_resolver.resolve(-100801, 7)
                         lat_rec.append((time.monotonic() - tr0) * 1000.0)
                 await _asyncio.gather(_writer(), _reader())
                 lat_rec.sort()

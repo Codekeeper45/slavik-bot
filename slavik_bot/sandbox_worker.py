@@ -2402,6 +2402,7 @@ def main() -> None:
         shell.push(
             {
                 **protected_sdk,
+                "context": {"preferences": ctx.get("preferences", [])},
                 "CHAT_ID": ctx.get("chat_id"),
                 "CHAT_TITLE": ctx.get("chat_title", ""),
                 "SENDER_ID": ctx.get("sender_id"),

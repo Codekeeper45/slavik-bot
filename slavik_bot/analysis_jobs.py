@@ -1020,6 +1020,8 @@ async def verify(bot, job, spec):
             operation_id=str(job["id"]), source_msg_id=job["trigger"], delivery_kind="analysis",
         )
         await bot.db.conn.commit()
+        from .memory_engine.outcome_window import notify_receipts
+        await notify_receipts(bot.db, job["chat_id"], ids)
     flight.record("analysis.delivery", evidence, job=job["id"], ok=ok)
     await checkpoint(bot.db, job, "done" if ok else "check_address")
 

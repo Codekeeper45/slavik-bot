@@ -283,6 +283,7 @@ class EligibleBundle:
     by_subject: dict[int, list[int]]
     local_loops: list[int]
     stories_by_user: Mapping[int, tuple[int, ...]]
+    skill_routes: tuple[dict[str, Any], ...] = ()
 
     def __iter__(self):
         return iter((self.items, self.by_subject, self.local_loops))
@@ -458,6 +459,11 @@ class MemoryEngine:
         self._portrait_nudge_lock = asyncio.Lock()
         self._lesson_writer = None
         self._schema_ready = False
+        from .operational_skills import SkillStore, SkillResolver
+        self._skills_ready = False
+        self._skill_revision = 0
+        self.skills = SkillStore(self)
+        self.skill_resolver = SkillResolver(self)
 
     def _schedule_vec_index(
         self,
@@ -799,7 +805,7 @@ class MemoryEngine:
                             local_open_loops.append(nid)
                     index = _story_index(res_map, ecid) if changed_story else entry.stories_by_user
                     self._eligible_cache[ck] = EligibleBundle(
-                        old_sig + 1, entry.fence_revision, res_map, by_subject, sorted(local_open_loops), index)
+                        old_sig + 1, entry.fence_revision, res_map, by_subject, sorted(local_open_loops), index, entry.skill_routes)
                     continue
             # Never serve a stale note or a closed story while rebuilding a federated bundle.
             self._eligible_cache.pop(ck, None)
@@ -946,6 +952,7 @@ class MemoryEngine:
             await self.conn.commit()
         self._fed_peers_cache.clear()
         self._policy_cache.clear()
+        self.skills.invalidate_sources()
         return await self.get_effective_policy(int(scope_chat_id))
 
     async def reset_policy(self, scope_chat_id: int) -> dict[str, Any]:
@@ -957,6 +964,7 @@ class MemoryEngine:
             await self.conn.commit()
         self._fed_peers_cache.clear()
         self._policy_cache.clear()
+        self.skills.invalidate_sources()
         return await self.get_effective_policy(sc)
 
     # ==========================================================================
@@ -1121,6 +1129,14 @@ class MemoryEngine:
         """Single-authority write with Eq. 4 authority/slot protection & atomic supersession."""
         await self.ensure_schema()
         now = time.time()
+        if str(slot_key or "").strip().startswith("operational:"):
+            raise ValueError("reserved skill slot")
+        if kind == "operational_skill":
+            # Legacy free-text imports have no typed execution contract or authority.
+            # Keep them unavailable to recall and ineligible for execution.
+            if family != "experience":
+                raise ValueError("skill family")
+            await self.skills.ensure_schema()
         eff_authored = float(authored_at if authored_at is not None else now)
         eff_valid_from = float(valid_from if valid_from is not None else eff_authored)
         cid = int(chat_id)
@@ -1273,7 +1289,7 @@ class MemoryEngine:
                     series_id = f"{family}:{cid}:{sub_uid}:{slot_key}"
                     ver_num = 1
             else:
-                if kind not in STORY_KINDS and family in ("atomic", "situation", "culture", "experience"):
+                if kind != "operational_skill" and kind not in STORY_KINDS and family in ("atomic", "situation", "culture", "experience"):
                     cur_dup = await self.conn.execute(
                         """SELECT id, series_id, version_num, salience, authority_tier, pinned, statement, associative_cues
                            FROM memory_items
@@ -1333,6 +1349,8 @@ class MemoryEngine:
                 series_id = f"{family}:{cid}:{uuid.uuid4().hex[:10]}"
                 ver_num = 1
 
+            if kind == "operational_skill":
+                status_new = "quarantined"
             _, _, _, conf_val = beta_evidence_score(a_tier, 1, 0)
 
             # If replacing incumbent actively, supersede incumbent FIRST so partial unique slot index stays clean!
@@ -1445,6 +1463,11 @@ class MemoryEngine:
                     ),
                 )
 
+            if kind == "operational_skill":
+                await self.conn.execute("""INSERT INTO operational_skills(item_version_id,capability,
+                    task_family,schema_version,source_content_rev,mutation_key,created_at)
+                    SELECT ?, '', '', 0, content_rev, ?, ? FROM memory_evidence WHERE item_version_id=? LIMIT 1""",
+                    (new_id, f"legacy:{new_id}", now, new_id))
             # Bidirectional derivations + zero-LLM explicit_reference edges (only within same/global chat scope!)
             for pid in parent_version_ids:
                 pid_i = int(pid)
@@ -1813,6 +1836,8 @@ class MemoryEngine:
         """Archive all active memory items matching `(chat_id, slot_key)` (e.g. completed/cancelled `agenda_{id}`)."""
         await self.ensure_schema()
         sk = str(slot_key or "").strip()
+        if sk.startswith("operational:"):
+            raise PermissionError("reserved skill slot")
         if not sk:
             return 0
         cid = int(chat_id)
@@ -1904,7 +1929,7 @@ class MemoryEngine:
                         cur = await self.conn.execute(
                             """SELECT subject_user_id, share_scope, statement, version_num FROM memory_items
                                WHERE id=? AND scope_chat_id=? AND family='experience' AND status='active'
-                               AND superseded_by_id IS NULL AND pinned=0 AND authority_tier < ?""",
+                               AND kind!='operational_skill' AND superseded_by_id IS NULL AND pinned=0 AND authority_tier < ?""",
                             (pid, chat_id, int(AuthorityTier.ADMIN_POLICY)),
                         )
                         row = await cur.fetchone()
@@ -1989,6 +2014,8 @@ class MemoryEngine:
             row = await cur.fetchone()
             if not row:
                 raise KeyError(f"Memory item #{item_id} not found")
+            if row["kind"] == "operational_skill":
+                raise PermissionError("reserved skill mutation")
             if str(row["status"]) in ("erased", "quarantined"):
                 raise KeyError(f"Memory item #{item_id} unavailable")
             cid = int(row["scope_chat_id"])
@@ -2120,6 +2147,8 @@ class MemoryEngine:
                         mrow = await cur_m.fetchone()
                         if not mrow or str(mrow["status"]) not in ("active", "cooling"):
                             continue
+                        if mrow["kind"] == "operational_skill":
+                            raise PermissionError("reserved skill mutation")
                         if int(mrow["scope_chat_id"]) != cid:
                             raise PermissionError(f"Cross-chat merge blocked: item #{mid} belongs to chat {mrow['scope_chat_id']}")
                         if eff_tier < int(mrow["authority_tier"]) and eff_tier < int(AuthorityTier.ADMIN_POLICY):
@@ -2920,6 +2949,7 @@ class MemoryEngine:
         def revision():
             return sum(self._corpus_revs.get(c, 0) * (idx + 1) for idx, c in enumerate(scopes))
 
+        skill_revision = self._skill_revision
         rev_sig_before, fence_rev_before = revision(), self._fence_rev
         ckey = (cid, peers_t)
         cached_el = self._eligible_cache.get(ckey)
@@ -3010,14 +3040,15 @@ class MemoryEngine:
             if int(row["scope_chat_id"]) == cid and row["kind"] == "open_loop" and row["status"] == "active":
                 local_open_loops.append(iid)
 
+        routes = await self.skills.routes(cid) if self._skills_ready else ()
         if self._fence_rev != fence_rev_before:
             return EligibleBundle(rev_sig_before, fence_rev_before, {}, {}, [], {})
-        if revision() != rev_sig_before:
+        if revision() != rev_sig_before or skill_revision != self._skill_revision:
             return await self._load_eligible_bundle(cid, peer_chat_ids=peers_t)
         if len(self._eligible_cache) >= 32 and ckey not in self._eligible_cache:
             self._eligible_cache.pop(next(iter(self._eligible_cache)), None)
         bundle = EligibleBundle(rev_sig_before, fence_rev_before, res_map, by_subject,
-                                local_open_loops, _story_index(res_map, cid))
+                                local_open_loops, _story_index(res_map, cid), routes)
         self._eligible_cache[ckey] = bundle
         return bundle
 
@@ -4477,11 +4508,19 @@ class MemoryEngine:
             out["related"] = [dict(r) for r in await c_ed.fetchall()]
         return out
 
+    async def citation_eligible(self, item_version_id):
+        cur = await self.conn.execute("""SELECT 1 FROM memory_items WHERE id=? AND kind!='operational_skill'
+            AND NOT (family='experience' AND kind IN ('lesson','correction','mistake','insight'))""",
+            (item_version_id,))
+        return bool(await cur.fetchone())
+
     async def record_verified_use(self, *, turn_id: str, item_version_id: int, use_kind: str = "delivered_reference") -> bool:
         """Credit verified use ONCE per (turn_id, item_version_id, use_kind) — refreshes Eq. 3 use clock ONLY."""
         await self.ensure_schema()
         now = time.time()
         async with self.db._write_lock:
+            if not await self.citation_eligible(item_version_id):
+                return False
             if use_kind == "used_in_reply":
                 seen = await self.conn.execute(
                     "SELECT 1 FROM memory_verified_uses WHERE turn_id=? AND item_version_id=?",

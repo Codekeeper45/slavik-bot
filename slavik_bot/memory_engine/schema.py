@@ -47,6 +47,8 @@ CREATE INDEX IF NOT EXISTS idx_people_dir_chat
 async def ensure_source_schema(conn):
     """Shared by early Telegram ingress and the standalone memory bootstrap."""
     await conn.executescript(SOURCE_DDL)
+    if not any(r[1] == "outcome_rev" for r in await (await conn.execute("PRAGMA table_info(memory_source_state)")).fetchall()):
+        await conn.execute("ALTER TABLE memory_source_state ADD COLUMN outcome_rev INTEGER NOT NULL DEFAULT 0")
     cols = {row[1] for row in await (await conn.execute("PRAGMA table_info(chat_people_directory)")).fetchall()}
     for name in ("last_msg_id", "last_msg_ts", "msg_seq", "portrait_cursor"):
         if name not in cols:
@@ -608,3 +610,25 @@ async def save_story_state(conn, row, mid, now):
     await conn.execute(
         "INSERT INTO continuity_history(chat_id,item_id,msg_id,changed_at,previous) VALUES(?,?,?,?,?)",
         (row["scope_chat_id"], row["id"], mid, now, json.dumps({k: row[k] for k in fields})))
+
+# Installed by SkillStore on startup or first use, independently of the core memory migration.
+OPERATIONAL_DDL = """
+CREATE TABLE IF NOT EXISTS operational_skills (
+    item_version_id     INTEGER PRIMARY KEY,
+    capability          TEXT NOT NULL,
+    task_family         TEXT NOT NULL,
+    routing_json        TEXT NOT NULL DEFAULT '{}',
+    execution_json      TEXT NOT NULL DEFAULT '{}',
+    schema_version      INTEGER NOT NULL DEFAULT 1,
+    source_turn_id      TEXT NOT NULL DEFAULT '',
+    source_operation_id TEXT NOT NULL DEFAULT '',
+    source_content_rev  INTEGER NOT NULL DEFAULT 1,
+    mutation_key        TEXT NOT NULL UNIQUE,
+    created_at          REAL NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS purge_skill AFTER DELETE ON memory_items
+BEGIN DELETE FROM operational_skills WHERE item_version_id=OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS erase_skill AFTER UPDATE OF status ON memory_items
+WHEN NEW.status='erased'
+BEGIN DELETE FROM operational_skills WHERE item_version_id=NEW.id; END;
+"""

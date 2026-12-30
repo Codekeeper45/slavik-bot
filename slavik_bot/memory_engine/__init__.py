@@ -26,7 +26,10 @@ from .associations import AssociationEngine, AssociationResult, extract_focus_te
 from .dream import run_chat_dream, verify_dream_output
 from .engine import ContinuityView, EligibleBundle, MemoryEngine, System1Result, VersionConflictError, compute_relationship_stage
 
+from .operational_skills import SkillStore, SkillResolver, SkillProjection
+
 __all__ = [
+    "SkillStore", "SkillResolver", "SkillProjection",
     "AssociationEngine",
     "AssociationResult",
     "AuthorityTier",

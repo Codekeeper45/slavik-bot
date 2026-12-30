@@ -52,7 +52,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
    В resolve_open_loops у завершённых дел есть id, expected_version и evidence_msg_ids из эпизода.
    used_episode_ids — совместные эпизоды, фактически использованные по смыслу в доставленном ответе.
 8. В `visual_memories` сохраняй картинку/арт/стикер ТОЛЬКО если он реально зацепил Славика или стал локальной шуткой с человеком (НЕ технические скриншоты командной строки!).
-9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
+9. Рабочий формат автора относится только к operational_skills. Остальные наблюдения относятся к эпизодам.
 10. В `used_in_reply` (ОБЯЗАТЕЛЬНО проверь каждый эпизод, где есть строки `Показано для #reply_id M-memory_id`!): укажи КАЖДОЕ показанное воспоминание `M-memory_id`, чей факт, кличка, хобби, прошлый эпизод, черта человека или локальный мем реально отразился в доставленной реплике Славика `#reply_id` (даже если Славик перефразировал его или мягко обыграл в шутке). `reply_id` и `memory_id` — целые числа (например `M-456` → `456`), `quote` — точная дословная подстрока длиной от 6 символов прямо из текста `Доставлено #reply_id`. Не игнорируй это поле! Возвращай `[]` ТОЛЬКО если ни одна деталь показанных воспоминаний вообще не отразилась в ответе.
 11. В `self_reflections` — максимум 1 живая запись о самом Славике (`category`: `taste|view|pet_peeve|habit`, `topic`, `statement`, `msg_id`), ТОЛЬКО если в этом разговоре у Славика реально оформился вкус, личная позиция, привязанность или то, что его зацепило (НЕ бытовые мелочи вроде часового пояса или «подтвердил, что помнит»!). Иначе `[]`.
 12. В `dossier_updates` (опционально, до 3 шт.) — ТОЛЬКО явные анкетные факты, личные/рабочие предпочтения заказчика (`preferences`: например `{"delivery_format": "...", "translation_format": "...", "work_style": "...", "check_rules": "...", "slavik_look": "...", "art_style": "...", "interaction_style": "..."}`) или границы, прямо названные в диалоге (`user_id`, `section`: `identity|appearance|character|interests|preferences|boundaries|lore`, `fields`: `{...}`, `stance`: `self_confirmed|peer_report|vetoed_by_target`, `msg_id`). В `relation_updates` (опционально, до 3 шт.) — явные шипы/связи и вето (`src_uid`, `dst_uid` или `dst_label`, `rel_type`: `ship|friend|rival|owner_of`, `status`: `canon|mutual|joke|vetoed_by_target`, `ship_name`, `note`, `msg_id`).
@@ -73,9 +73,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
   "visual_memories": [
     {"user_id": 123, "statement": "почему эта картинка/арт/стикер запомнились Славику", "refs": ["msg:30265", "art:30341"], "cues": ["театр", "фурина"], "salience": 7}
   ],
-  "lessons": [
-    {"statement": "короткий практический вывод от 1-го лица", "target_scope": "user|chat", "user_id": 123, "msg_id": 30345, "salience": 7}
-  ],
+  "operational_skills": [{"msg_id":30345,"capability":"...","task_family":"...","routing":{},"execution":{}}],
   "used_in_reply": [{"reply_id": 123, "memory_id": 456, "quote": "дословный фрагмент ответа с уникальной деталью памяти"}],
   "self_reflections": [
     {"category": "taste", "topic": "короткая тема", "statement": "живое мнение, вкус или личная зацепка Славика от 1-го лица", "msg_id": 30345, "salience": 7}
@@ -632,6 +630,9 @@ async def run_chat_afterthought(
                 _msg_author_by_id[int(_mid_k)] = _sid_m
             if _mrow.get("ts"):
                 _msg_ts_by_id[int(_mid_k)] = float(_mrow["ts"])
+    from .outcome_window import SPEC, claimed, save_observation
+    owned = await claimed(memory_engine, cid, valid_msg_ids)
+    user_payload += "\n" + SPEC + f"\nУже разобраны для рабочих форматов, только для сюжетов и отношений: {sorted(owned)}"
     _epochs_before = await memory_engine.capture_subject_epochs(cid, sorted(registry.people))
     _snapshot_ts = time.time()
 
@@ -765,26 +766,20 @@ async def run_chat_afterthought(
         except Exception:
             pass
 
-    for ls in verified["lessons"]:
+    for skill in parsed.get("operational_skills") or ():
+        if not isinstance(skill, dict):
+            continue
+        mid = _to_int(skill.get("msg_id"))
+        uid = _msg_author_by_id.get(mid)
+        if mid in owned or mid not in source_ids or uid not in _epochs_before or msgs_map[mid].get("is_bot"):
+            continue
         try:
-            ls_uid = int(ls.get("user_id") or 0) if str(ls.get("target_scope") or "") == "user" else 0
-            r_ls = await memory_engine.upsert_memory_item(
-                chat_id=cid,
-                family="experience",
-                kind="lesson",
-                subject_user_id=ls_uid,
-                statement=ls["statement"],
-                provenance="self_asserted",
-                authority_tier=int(AuthorityTier.PEER_ASSERTION),
-                salience=ls["salience"],
-                source_msg_id=ls["msg_id"],
-                source_event_key=f"afterthought:lesson:{cid}:{ls_uid}:{ls['msg_id']}",
-                share_scope="local",
-            )
-            if r_ls.get("ok") and not r_ls.get("deduped"):
+            saved = await save_observation(memory_engine, cid, uid, mid, skill, _epochs_before,
+                                           rev=msgs_map[mid].get("content_rev"))
+            if saved and not saved.get("deduped"):
                 applied["lessons"] += 1
-        except Exception:
-            pass
+        except (PermissionError, ValueError, TypeError) as exc:
+            log.debug("Invalid afterthought skill: %s", exc)
 
     for sr in verified.get("self_reflections") or ():
         try:
@@ -813,6 +808,8 @@ async def run_chat_afterthought(
     if verified.get("dossier_updates"):
         from .dossiers import upsert_dossier_fields
         for du in verified.get("dossier_updates") or ():
+            if du.get("section") == "preferences" and du.get("msg_id") in owned:
+                continue
             try:
                 _src_ts_d = float(_msg_ts_by_id.get(int(du["msg_id"]), _snapshot_ts))
                 r_du = await upsert_dossier_fields(
@@ -916,7 +913,7 @@ async def _credit_replies(engine, parsed, evidence):
         turn_id = ev[0]
         # Verify strictly against the actually delivered message text (ev[1]); only fall back if ev[1] is absent.
         delivered_text = ev[1] if len(ev) > 1 and ev[1] else (ev[2] if len(ev) > 2 else "")
-        if delivered_text and quote in _norm(delivered_text):
+        if delivered_text and quote in _norm(delivered_text) and await engine.citation_eligible(key[1]):
             credited += int(await engine.record_verified_use(
                 turn_id=turn_id, item_version_id=key[1], use_kind="used_in_reply"))
     return credited

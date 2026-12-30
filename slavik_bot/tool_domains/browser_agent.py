@@ -384,6 +384,8 @@ async def run_browser_subagent(
             except Exception as oe:
                 init_note = f"\nПопытка открыть стартовый URL {clean_url} не удалась ({str(oe)[:180]}). Попробуй другой шаг."
 
+        from ..memory_engine.operational_skills import project, render
+        browser_defaults = render(await project(ctx, "browser_agent"))
         want_sc_hint = "\nВ конце обязательно сделай скриншот итоговой страницы (`screenshot`)." if want_screenshot else ""
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _SUB_SYSTEM_PROMPT},
@@ -391,6 +393,7 @@ async def run_browser_subagent(
                 "role": "user",
                 "content": f"ЗАДАЧА: {clean_task}"
                 + (f"\nСТАРТОВЫЙ URL: {clean_url}" if clean_url else "")
+                + ("\n" + browser_defaults if browser_defaults else "")
                 + want_sc_hint
                 + init_note,
             },
@@ -819,6 +822,8 @@ class BrowserAgentManager:
                                            operation_id=job.job_id, source_msg_id=job.reply_to_msg_id,
                                            delivery_kind="browser")
                 await db.conn.commit()
+                from ..memory_engine.outcome_window import notify_receipts
+                await notify_receipts(db, job.chat_id, ids)
         except Exception:
             log.exception("Browser receipt failed job=%s", job.job_id)
 

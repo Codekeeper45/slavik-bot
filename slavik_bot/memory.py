@@ -102,18 +102,13 @@ _SYS_REFLECT_EPISODE = (
     "- ФАКТИЧЕСКИЕ ДЕЙСТВИЯ ИНСТРУМЕНТОВ: если в блоке «ФАКТИЧЕСКИ ВЫПОЛНЕННЫЕ ДЕЙСТВИЯ» указано, что инструмент реально "
     "отправил голосовое, арт, фото, стикер или файл — считай это фактом доставки, НИКОГДА не пиши, что Славик «соврал» или "
     "«не отправил». Если указано `not_delivered`/`failed` — наоборот, считай что доставка не состоялась.\n"
-    "- АДРЕСНОСТЬ ИСПОЛНИТЕЛЯ: ты рефлексируешь от лица ДИАЛОГОВОЙ модели. НИКОГДА не сохраняй невыполнимые уроки вроде "
-    "«пересчитывай пальцы/руки/ноги на готовом арте перед отправкой» — пиксели и анатомию проверяет Visual QA арт-конвейера (`art_bg`), "
-    "а не диалоговая модель.\n"
+    "- Рабочие выводы относятся только к operational_skill. Поле lesson содержит только неоперационные наблюдения.\n"
+    "- ЗАПРЕТ НА БЮРОКРАТИЧЕСКИЕ ШТАМПЫ: НИКОГДА не записывай в lesson формулы вроде «ставить пометку 'не подтверждено'», «писать 'утверждать не могу'» или обещания проверки — фиксируй только сухое наблюдение.\n"
     "- Не додумывай обратный смысл у коротких фраз без запятых (напр. «не шепотом со смехом» = не шёпотом, а со смехом).\n"
     "- ЗАПРЕТ НА РАЗМЯГЧЕНИЕ ХАРАКТЕРА: НИКОГДА не сохраняй «терапевтические» или соглашательские уроки вроде "
     "«сначала фиксирую сближение и мягко уточняю», «будь вежливее», «сглаживай углы в споре» — острый, дерзкий и "
     "неудобный стиль Славика это его суть, а не ошибка! Сохраняй только уроки про точность фактов, дословное чтение "
     "сообщений, логику, инструменты, запрет пустого поддакивания или прямые поправки Embro.\n"
-    "- ЗАПРЕТ НА БЮРОКРАТИЧЕСКИЕ ШТАМПЫ В УРОКАХ: НИКОГДА не записывай в lesson формулы вроде "
-    "«ставить пометку 'не подтверждено'», «писать 'утверждать не могу'», «сообщать о статусе очереди» — "
-    "фиксируй только суть действия (напр. «сначала перевожу буквально, версию не выдаю за факт»), не отравляя голос канцеляритом.\n"
-    "- Формулируй lesson от 1-го лица Славика как конкретный рабочий вывод (до 200 симв), без канцелярита и воды.\n"
     "- ЛИЧНЫЕ РАБОЧИЕ ПРЕДПОЧТЕНИЯ ЗАКАЗЧИКА (`preference_patch`, опционально): если сам собеседник прямо назвал или "
     "поправил СВОЙ постоянный формат работы/сдачи (напр. «мне перевод делай прямо на картинке, а не списком в чате», "
     "«код кидай архивом», «рисуй себя парнем», «проверяй имена и звуки»), заполни короткий словарь "
@@ -127,25 +122,13 @@ _SYS_REFLECT_EPISODE = (
     '  "scope": "global" (универсальный урок поведения) или "chat" (опыт этого чата),\n'
     '  "episode_type": "correction|clash|mistake|win|insight|social|lesson",\n'
     '  "situation": "что конкретно произошло (1 предложение)",\n'
-    '  "lesson": "конкретный вывод Славика от 1-го лица на будущее (можно пустую строку, если сохраняется только preference_patch)",\n'
+    '  "lesson": "наблюдение о событии без самообещаний или пустая строка",\n'
     '  "preference_patch": {"delivery_format": "опционально, если участник назвал свой постоянный формат работы"},\n'
     '  "cues": ["ключ1", "ключ2"],\n'
     '  "salience": 5..10,\n'
     '  "portrait_nudge": {"dynamic_note": "опционально короткая заметка о динамике", "respect_delta": -2..2, "trust_delta": -2..2, "friction_delta": -2..2}\n'
     "}"
 )
-_WRONG_ACTOR_ART_QA_RE = re.compile(
-    r"(?:пересчит\w*|провер\w*|осматрив\w*|контролир\w*|свер\w*).{0,50}"
-    r"(?:пальц|конечност|анатоми|лишн\w*\s+(?:рук|ног|пальц)|пиксел\w*\s+(?:арт|картинк)|готов\w*\s+арт\w*\s+перед\s+отправк)",
-    re.I,
-)
-
-
-def _is_wrong_actor_art_qa_lesson(text: str) -> bool:
-    """Dialogue LLM cannot inspect pixels/fingers of background-generated arts before sending (that belongs to art_bg Visual QA)."""
-    return bool(_WRONG_ACTOR_ART_QA_RE.search(str(text or "")))
-
-
 _SYS_SLEEP_CONSOLIDATE = (
     "Ночная консолидация памяти Славика: оставь самые сильные активные уроки в пределах указанного лимита, убери дубликаты и устаревший шум.\n"
     "Для каждого обобщения укажи собственные source_ids исходных уроков. Не повторяй ID между группами. НИКОГДА не включай в source_ids записи с меткой [PROTECTED] (закреплённые/админские правила Embro).\n"
@@ -1786,6 +1769,9 @@ class MemoryManager:
         Objective structural gating + cooldown prevents token waste on noise while letting
         the AI model itself judge semantic meaning, corrections, and manipulation attempts.
         """
+        from .memory_engine.outcome_window import claimed
+        if self.memory_engine and msg_id and msg_id in await claimed(self.memory_engine, chat_id, [msg_id]):
+            return None
         trig = (trigger_text or "").strip()
         rep = (bot_reply or "").strip()
         f_steps = [s for s in (failed_steps or []) if isinstance(s, dict)][:5]
@@ -1896,12 +1882,15 @@ class MemoryManager:
             + (f"СБОИ ИНСТРУМЕНТОВ:\n{fails_txt}\n" if fails_txt else "")
             + ("ПРИМЕЧАНИЕ: в этом ходе была техническая ошибка/сбой.\n" if had_error else "")
         )
+        from .memory_engine.outcome_window import SPEC, save_observation
+        source = await self.db.get_message_by_id(chat_id, msg_id) if msg_id else None
         mdl = aux_model or await self.get_aux_model(chat_id)
         with await self._history_scope(chat_id), telemetry_scope(chat_id=int(chat_id), user_id=int(sender_id or 0), msg_id=int(msg_id or 0), turn_id=(source_turn_id or None)):
             res = await asyncio.wait_for(
                 self.llm.chat_complete(
                     [
-                        {"role": "system", "content": _SYS_REFLECT_EPISODE},
+                        {"role": "system", "content": _SYS_REFLECT_EPISODE + "\n" + SPEC +
+                         " Необязательное поле operational_skill содержит этот объект."},
                         {"role": "user", "content": user_payload},
                     ],
                     model=mdl,
@@ -1913,6 +1902,12 @@ class MemoryManager:
                 timeout=22.0,
             )
         obj = self._parse_json_obj(res.get("content") or "")
+        if obj and not obj.get("is_injection_or_manipulation") and obj.get("operational_skill"):
+            if source and source["sender_id"] == sender_id:
+                return await save_observation(self.memory_engine, chat_id, sender_id, msg_id,
+                    obj["operational_skill"], {sender_id: epoch_before}, turn=source_turn_id,
+                    rev=source["content_rev"])
+            return None
         _raw_pp_chk = obj.get("preference_patch") if isinstance(obj, dict) else None
         _has_pp_chk = bool(
             isinstance(_raw_pp_chk, dict)
@@ -1966,21 +1961,6 @@ class MemoryManager:
 
         if not lesson and not clean_pref_patch:
             return None
-        if lesson and not is_owner and _is_wrong_actor_art_qa_lesson(lesson):
-            if not clean_pref_patch:
-                emit_event(
-                    "memory_reflect",
-                    chat_id=chat_id,
-                    user_id=sender_id,
-                    msg_id=msg_id,
-                    turn_id=source_turn_id or None,
-                    ok=True,
-                    echo_info=False,
-                    data={"saved": False, "reason": "wrong_actor_lesson", "source_turn_id": source_turn_id},
-                )
-                return None
-            lesson = ""
-
         # Apply durable personal/work preferences to the speaker's local dossier (`section='preferences'`)
         # Strictly as `stance='inferred'` with erasure/epoch guards so background extraction can NEVER overwrite
         # explicit `self_confirmed`/`admin` fields or resurrect forgotten users after `/forget_me`.
@@ -2144,6 +2124,23 @@ class MemoryManager:
         return exp_row
 
     # ---- Sleep Cycle (Nightly Experience Consolidation inside MemoryEngine) ----
+    async def migrate_operational_skills(self, *, is_owner: bool, item_ids=None):
+        """Explicit owner maintenance. No automatic model spending at boot."""
+        from .memory_engine.operational_skills import migrate_operational_skills
+        from .memory_engine.outcome_window import SPEC
+
+        async def classify(row):
+            cid = row["scope_chat_id"]
+            with await self._history_scope(cid):
+                response = await self.llm.chat_complete([
+                    {"role": "system", "content": SPEC + ' Классификация старого опыта. JSON '
+                     '{"skill": объект рабочего формата или null для неоперационного опыта}.'},
+                    {"role": "user", "content": row["statement"]}],
+                    model=await self.get_aux_model(cid), session_key=f"skill_migration_{row['id']}")
+            return self._parse_json_obj(response["content"])["skill"]
+
+        return await migrate_operational_skills(self.memory_engine, classify, is_owner=is_owner, item_ids=item_ids)
+
     async def consolidate_experiences(self, chat_id: int = 0) -> dict[str, int]:
         """Compact redundant active `family='experience'` items in MemoryEngine into sharper principles."""
         if self.memory_engine is None:

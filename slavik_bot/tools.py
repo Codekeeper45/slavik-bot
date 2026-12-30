@@ -137,6 +137,7 @@ class ToolContext:
     shared_groups: list[dict[str, Any]] = field(default_factory=list)
     dm_sent_targets_in_turn: set[int] = field(default_factory=set)
     origin_is_dm: Optional[bool] = None
+    skill_routes: tuple = ()
 
     @property
     def effective_origin_is_dm(self) -> bool:
@@ -1353,6 +1354,18 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             raise ValueError("Пустой произносимый текст для голосового")
         p_voice = str((c.persona or {}).get("voice_id") or "").strip()
         p_prov = str((c.persona or {}).get("tts_provider") or "").strip()
+        from .memory_engine.operational_skills import project
+        voice_formats = await project(c, "caller_llm", capability="send_voice")
+        defaults = {}
+        for fmt in voice_formats:
+            if fmt.skill_id:
+                for field_name, value in fmt.fields.items():
+                    if isinstance(value, str):
+                        defaults.setdefault(field_name, value)
+        style = style or defaults.get("style", "")
+        scene = scene or defaults.get("scene", "")
+        pace = pace or defaults.get("pace", "")
+        accent = accent or defaults.get("accent", "")
         explicit_v = (voice_id or "").strip()
         # A 1-speaker list is a single voice, not a multi-speaker dialogue — unwrap cleanly so display/meta keeps the real voice name.
         if speakers and isinstance(speakers, list) and len(speakers) == 1 and isinstance(speakers[0], dict):
@@ -1371,6 +1384,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         elif c.last_voice_id_in_turn:
             # Inherit the voice chosen earlier in THIS same turn (e.g. 2nd voice in "запиши пару голосовых женским голосом")
             explicit_v = c.last_voice_id_in_turn
+        if not speakers:
+            explicit_v = explicit_v or defaults.get("voice_id", "")
         chat_v = (c.chat.get("voice_override") or "").strip()
         # Preserve chat's saved style if user didn't pass explicit style
         saved_style = ""
@@ -1435,6 +1450,9 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             prov = global_prov or "edge"
             voice = raw_voice or DEFAULT_FISH_VOICE_ID
 
+        record_call_effect("skill_version_ids", [p.skill_id for p in voice_formats if p.skill_id])
+        record_call_effect("applied_parameters", dict(voice_id=voice, provider=prov, style=eff_style,
+                                                      scene=scene, pace=pace, accent=accent))
         # v38.5 (P1.4): Track TTS in OperationRegistry, start Telegram `record-audio` action BEFORE HTTP synthesis,
         # and run long (>500 chars) or multi-speaker TTS asynchronously so dialogue is never blocked for 30-50s!
         _ops_reg = getattr(c, "ops", None) or getattr(getattr(c, "art", None), "ops", None)
@@ -1521,6 +1539,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                             target_thread=c.delivery_topic,
                         )
                         await c.db.conn.commit()
+                        from .memory_engine.outcome_window import notify_receipts
+                        await notify_receipts(c.db, c.chat_id, [bg_sid])
                     _ops_reg.update(
                         _tts_op_id, status="done", stage="delivered",
                         delivered_revision=1, delivered_msg_id=int(bg_sid or 0),
@@ -1587,6 +1607,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         eff_prov = tts_meta.get("provider") or prov
         eff_model = tts_meta.get("model") or (c.settings.fish_audio_model if eff_prov == "fish" else eff_prov)
         eff_voice_id = tts_meta.get("voice") or voice
+        record_call_effect("applied_parameters", dict(voice_id=eff_voice_id, provider=eff_prov,
+            style=eff_style, scene=scene, pace=pace, accent=accent))
         eff_voice_disp = voice_display if (eff_prov == prov and eff_voice_id == voice) else eff_voice_id
         fb_tag = " [fallback]" if tts_meta.get("fallback") == "1" else ""
         style_tag = f" | стиль: {eff_style[:50]}" if eff_style else ""
@@ -1991,6 +2013,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return True
         if name == "toster_archive" and act == "mashup":
             return False      # renders and sends a video: never cached, never run as a parallel read
+        if name == "manage_operational_skill":
+            return act == "list"
         if name == "generate_music":
             return act in ("list_tracks", "get_track")
         if name in (
@@ -2111,6 +2135,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             raw_out = (scratch.raw_out or out)[:250000]
             inner_ok = bool(scratch.ok)
             effects = dict(scratch.side_effects)
+            routes = [p for p in getattr(self.ctx, "skill_routes", ()) if p.capability == name and p.skill_id]
+            if routes and inner_ok:
+                effects.setdefault("skill_version_ids", [p.skill_id for p in routes])
+                effects.setdefault("applied_parameters", {"routes": [dict(p.fields) for p in routes]})
             if not side_effect_free:
                 sent = sorted(set(self.ctx.sent_msg_ids_in_turn) - sent_before)
                 if sent:
@@ -2147,7 +2175,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(raw_k, None)
                     self.ctx.tool_cache.pop(f"__raw__:{raw_k}", None)
-                elif name in ("dossier", "memory_change", "remember_user", "remember_lore", "forget_me", "shift_state") and k_old.startswith(f"{name}:") and k_old != key:
+                elif name in ("dossier", "manage_operational_skill", "memory_change", "remember_user", "remember_lore", "forget_me", "shift_state") and k_old.startswith(f"{name}:") and k_old != key:
                     # State-dependent mutations (e.g. dossier update -> remove_field -> same update) must invalidate prior cached mutations!
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(f"__raw__:{k_old}", None)
@@ -2157,7 +2185,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
-        elif (name != "browser" and not side_effect_free and not out.startswith("СТОП —")
+        elif (name not in ("browser", "manage_operational_skill") and not side_effect_free and not out.startswith("СТОП —")
               and effects.get("status") not in ("partial", "uncertain") and not effects.get("receipt_ids")):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
         outcome = ToolOutcome(

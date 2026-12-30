@@ -94,15 +94,6 @@ async def run_idle_sleep_scheduler(bot: Any) -> None:
                 except Exception as se:
                     log.warning("Idle daily sleep cycle failed scope=%s: %s", _sc, se)
             # Idle-only quality & learning loops (strictly gated on Embro's switches in DB):
-            # 1) Nightly art review -> live art_lessons (only when art_lessons_enabled=1, once/day)
-            if bot._active_turns_count == 0:
-                try:
-                    from .art_lessons import nightly_art_review
-                    al_res = await nightly_art_review(bot.db, bot.llm)
-                    if al_res.get("ok") and not al_res.get("skipped") and int(al_res.get("added") or 0) > 0:
-                        log.info("Nightly art review completed: arts=%s added=%s", al_res.get("arts"), al_res.get("added"))
-                except Exception as ale:
-                    log.debug("Nightly art review skipped: %s", ale)
             # 1b (v35.9): Idle-only Background Sticker Pack Harvester (at most 1 pack per idle tick, <=3/day)
             if bot._active_turns_count == 0 and bot.client and bot.authorized:
                 try:

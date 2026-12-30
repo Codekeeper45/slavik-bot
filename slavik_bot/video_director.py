@@ -412,6 +412,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     except Exception:
         pass
 
+    from .memory_engine.operational_skills import project, render
+    director_defaults = render(await project(ctx, "video_director"))
+    if director_defaults:
+        user_parts.append(director_defaults)
     user_parts.append(f"\nТЗ:\n{brief}")
 
     messages: list[dict[str, Any]] = [

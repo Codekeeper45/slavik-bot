@@ -30,6 +30,37 @@ class RecallPreviewReq(BaseModel):
 def build_router(pctx: PanelContext) -> APIRouter:
     router = APIRouter(tags=["recall"])
 
+    def skill_engine():
+        engine = pctx.memory_engine or getattr(pctx.bot, "memory_engine", None)
+        if engine is None:
+            from ...memory_engine import MemoryEngine
+            engine = pctx.memory_engine = MemoryEngine(pctx.db)
+        return engine
+
+    @router.get("/recall/skills")
+    async def list_skills(chat_id: int, user_id: int = 0):
+        store = skill_engine().skills
+        await store.ensure_schema()
+        return {"skills": [
+            {"id": r["id"], "version": r["version_num"], "scope_chat_id": r["scope_chat_id"],
+             "subject_user_id": r["subject_user_id"], "capability": r["capability"],
+             "task_family": r["task_family"], "routing": json.loads(r["routing_json"]),
+             "execution": json.loads(r["execution_json"])}
+            for r in await store.routes(chat_id)
+            if r["subject_user_id"] in (0, user_id)
+        ]}
+
+    @router.delete("/recall/skills/{skill_id}")
+    async def revoke_skill(skill_id: int, chat_id: int):
+        owner = int(pctx.settings.owner_id or 0)
+        if not owner:
+            raise HTTPException(403, "Владелец не настроен")
+        try:
+            return await skill_engine().skills.revoke(skill_id, chat_id=chat_id, actor_uid=owner,
+                is_owner=True, mutation_key=f"panel:revoke:{skill_id}")
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @router.post("/recall/preview")
     async def recall_preview(req: RecallPreviewReq) -> dict[str, Any]:
         """Dry-run recall & prompt assembly with ZERO DB writes or side-effects."""

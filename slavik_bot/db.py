@@ -2082,6 +2082,8 @@ class Database:
                                 ),
                             )
                 await self.conn.commit()
+                if updated and (store := getattr(self, "skill_store", None)):
+                    store.invalidate_sources()
                 return updated
 
     async def _delete_vec_by_query_locked(self, where_sql: str, params: list[Any]) -> int:
@@ -2129,6 +2131,8 @@ class Database:
                         [int(chat_id), *chunk],
                     )
                 await self.conn.commit()
+                if store := getattr(self, "skill_store", None):
+                    store.invalidate_sources()
         return deleted
 
     async def get_recent_bot_messages(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
@@ -5241,6 +5245,8 @@ class Database:
                 delivery_revision=delivery_revision,
             )
             await self.conn.commit()
+            from .memory_engine.outcome_window import notify_receipts
+            await notify_receipts(self, chat_id, sent_msg_ids)
             return int(cur.lastrowid or 0)
 
     @staticmethod

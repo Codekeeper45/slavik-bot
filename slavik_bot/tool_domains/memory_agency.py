@@ -21,6 +21,7 @@ MEMORY_TOOL_NAMES: frozenset[str] = frozenset({
     "memory_open",
     "remember",
     "memory_change",
+    "manage_operational_skill",
     "forget_me",
     "dossier",
 })
@@ -35,6 +36,8 @@ async def handle_memory_tool(
 ) -> Optional[str]:
     """Execute one of the 5 Memory 3.0 agency tools; return None if `name` is not handled here."""
     c = executor.ctx
+    if name == "manage_operational_skill":
+        return json.dumps(await manage_operational_skill(c, args), ensure_ascii=False)
     if name == "recall":
         if c.memory_engine is None:
             return json.dumps({"ok": False, "error": "MemoryEngine не инициализирован"}, ensure_ascii=False)
@@ -1166,3 +1169,51 @@ async def handle_memory_tool(
         )
 
     return None
+
+
+async def manage_operational_skill(c, args):
+    """Identity and authority come exclusively from the live context."""
+    import hashlib
+    from ..memory_engine.operational_skills import encode
+
+    engine = c.memory_engine
+    if engine is None:
+        return {"ok": False, "error": "Память недоступна"}
+    await engine.skills.ensure_schema()
+    action = args.get("action")
+    if action == "list":
+        rows = await engine.skills.routes(c.chat_id)
+        return {"ok": True, "skills": [
+            dict(skill_id=r["id"], version=r["version_num"], capability=r["capability"],
+                 task_family=r["task_family"], routing=json.loads(r["routing_json"]),
+                 execution=json.loads(r["execution_json"]), subject_user_id=r["subject_user_id"],
+                 scope_chat_id=r["scope_chat_id"])
+            for r in rows if r["subject_user_id"] in (0, c.sender_id)
+        ]}
+    if not c.msg_id or c.trigger_kind in ("context_ai", "spontaneous", "proactive"):
+        return {"ok": False, "error": "Нет прямого запроса"}
+    allowed = ("scope", "subject_user_id", "skill_id", "capability", "task_family", "routing", "execution")
+    values = {k: args[k] for k in allowed if k in args}
+    authorized = False
+    if not c.is_owner and (values.get("scope") == "chat" or action in ("revoke", "supersede")):
+        if action == "upsert" or any(r["id"] == values.get("skill_id") and r["scope_chat_id"] and not r["subject_user_id"]
+                                     for r in await engine.skills.routes(c.chat_id)):
+            try:
+                perms = await c.client.get_permissions(c.chat_id, c.sender_id)
+                authorized = bool(perms.is_admin or perms.is_creator)
+            except Exception:
+                return {"ok": False, "error": "Права администратора не подтверждены"}
+    message = await c.db.get_message_by_id(c.chat_id, c.msg_id)
+    if not message:
+        return {"ok": False, "error": "Нет источника"}
+    rev = message["content_rev"]
+    key = hashlib.sha256(encode([c.chat_id, c.sender_id, c.msg_id, rev, action, values]).encode()).hexdigest()
+    try:
+        result = await engine.skills.mutate(action, chat_id=c.chat_id, actor_uid=c.sender_id, is_owner=c.is_owner,
+            chat_authorized=authorized, mutation_key="tool:" + key, source_msg_id=c.msg_id, source_content_rev=rev,
+            source_turn_id=c.turn_id, **values)
+    except (PermissionError, ValueError, TypeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    record_call_effect("skill_version_ids", [result["id"]])
+    record_call_effect("applied_parameters", {"action": action, "version": result["version"]})
+    return result

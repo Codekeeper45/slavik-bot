@@ -104,6 +104,38 @@ export async function renderWorkbench(root, state) {
   );
 
   root.appendChild(formCard);
+  const skillList = el("div", { class: "col" });
+  const skills = el("section", { class: "card" },
+    el("h2", { class: "card-title", text: "Рабочие форматы" }), skillList);
+  async function loadSkills() {
+    const uid = Number(senderInp.value || 0);
+    try {
+      const data = await apiFetch(`/api/v2/recall/skills?chat_id=${cid}&user_id=${uid}`, { abortKey: "wbSkills" });
+      skillList.replaceChildren();
+      for (const item of data.skills) {
+        const btn = el("button", { class: "btn", text: "Отозвать" });
+        const scope = !item.scope_chat_id ? "Глобальный" : !item.subject_user_id ? "Чат" :
+          `Участник ${item.subject_user_id} · чат ${item.scope_chat_id}`;
+        btn.addEventListener("click", async () => {
+          if (!confirm(`Отозвать формат «${item.task_family}»? ${scope}`)) return;
+          try {
+            await apiFetch(`/api/v2/recall/skills/${item.id}?chat_id=${item.scope_chat_id}`, { method: "DELETE" });
+            await loadSkills();
+          } catch (e) { toast(e.message, "danger"); }
+        });
+        skillList.appendChild(el("div", { class: "row" },
+          el("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" },
+            el("strong", { text: `${item.task_family} · ${item.capability}` }),
+            el("div", { class: "muted", text: `${scope} · v${item.version}` }),
+            el("div", { text: Object.entries(item.execution).map(([k,v]) =>
+              `${k} — ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ") })), btn));
+      }
+      if (!data.skills.length) skillList.textContent = "Сохранённых форматов нет";
+    } catch (e) { if (e.name !== "AbortError") toast(e.message, "danger"); }
+  }
+  senderInp.addEventListener("change", loadSkills);
+  root.appendChild(skills);
+  void loadSkills();
   root.appendChild(resultHost);
 
   // --- Recent Turn Traces Card ---

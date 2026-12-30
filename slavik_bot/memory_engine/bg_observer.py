@@ -410,6 +410,8 @@ async def run_passive_chat_observer(
         rx_tag = f" (♥{rx_n})" if rx_n >= 2 else ""
         lines.append(f"#{mid} [uid={uid}] {sn}: {body}{rx_tag}")
 
+    from .outcome_window import claimed
+    owned = await claimed(memory_engine, cid, valid_msg_ids)
     existing_block = "\n".join(f"- {s[:140]}" for s in existing_stmts[:15]) or "(пока пусто)"
     chat_title = str((chat or {}).get("title") or cid)[:60]
     prompt = (
@@ -418,6 +420,7 @@ async def run_passive_chat_observer(
         "(новые факты о людях/никах/интересах, новые локальные мемы/лор/события чата, или ключевую новость из пересланного поста).\n"
         "НЕ записывай пустой флуд, разовые шутки без смысла, домыслы или то, что уже есть в памяти.\n"
         "Если ничего нового и стоящего нет — верни пустые массивы и пустой pulse_update!\n\n"
+        f"Рабочие форматы обработаны отдельно. Только сюжеты и отношения для сообщений {sorted(owned)}.\n"
         f"УЖЕ В ПАМЯТИ ЧАТА (не дублируй):\n{existing_block}\n\n"
         f"НОВЫЕ СООБЩЕНИЯ:\n" + "\n".join(lines) + "\n\n"
         "Верни ТОЛЬКО валидный JSON без markdown:\n"

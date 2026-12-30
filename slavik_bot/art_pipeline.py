@@ -2191,6 +2191,7 @@ class ArtPipeline:
         allow_nsfw: bool,
         order_text: str,
         no_refs: bool = False,
+        requester_id: int = 0,
         requester_preferences: Optional[dict[str, Any]] = None,
         requester_name: str = "",
     ) -> tuple[str, list[str], list[str]]:
@@ -2249,13 +2250,17 @@ class ArtPipeline:
                     recent.append(f"{str(plan.get('idea') or '')[:140]} → {str(plan['style'])[:120]}")
         except Exception:
             pass
-        lessons: list[str] = []
-        try:
-            from .art_lessons import lessons_for_order
-            lessons = await lessons_for_order(self.db, self.llm, chat_id=int(chat_id), nsfw=allow_nsfw, order_text=order_text)
-        except Exception as e:
-            log.debug("art lessons skipped: %s", e)
-        return "\n".join(canon_parts), recent[:4], lessons
+        defaults = await self._art_defaults(chat_id, requester_id, True)
+        return "\n".join(canon_parts), recent[:4], [defaults] if defaults else []
+
+    async def _art_defaults(self, chat_id, uid, master):
+        from .memory_engine.operational_skills import render
+        engine = getattr(self, "memory_engine", None) or getattr(self.db, "memory_engine", None)
+        if not engine or not hasattr(engine, "skill_resolver"):
+            return ""
+        return render(await engine.skill_resolver.resolve(
+            chat_id, uid, "art_prompt_master" if master else "caller_llm",
+            use_prompt_master=master, capability="generate_art"))
 
     async def run_prompt_master(
         self,
@@ -2281,10 +2286,8 @@ class ArtPipeline:
     ) -> dict[str, Any]:
         """The art director: turns Slavik's order into one English prompt for the image model, plus a ref plan.
 
-        v15.2: it reads the person's own words and the talk before the order (`order_context`), not only Slavik's
-        retelling; it knows Slavik's taste and look (`art_canon`), the manner of this chat's last pictures and, when
-        Embro has switched them on, lessons from how people took earlier pictures. It returns `intent` (what the
-        person wants), `style`, and a `checklist` of verifiable requirements for the visual self-check.
+        The original order, dossier and operational defaults accompany the recent visual context.
+        The result includes intent, style and a checklist for visual review.
         When the references are already loaded it sees their pixels (not only short descriptions)."""
         style_prefix = await self.db.get_setting("art_style_prefix", "")
         # Dedicated Art Director model: per-chat supervisor_model_override -> global art_director_model -> vision_model.
@@ -2460,11 +2463,7 @@ class ArtPipeline:
             "ПОСЛЕДНИЕ АРТЫ ЭТОГО ЧАТА (идея → манера):\n" + "\n".join(f"- {x[:220]}" for x in (recent_styles or [])[:4]) + "\n"
             if recent_styles else ""
         )
-        lessons_block = (
-            "ОПЫТ ПРОШЛЫХ АРТОВ (как люди приняли похожие заказы; это принципы, а не шаблоны):\n"
-            + "\n".join(f"- {x[:420]}" for x in (lessons or [])[:4]) + "\n"
-            if lessons else ""
-        )
+        lessons_block = "ОПЫТ ПРОШЛЫХ АРТОВ\n" + "\n".join(lessons) + "\n" if any(lessons or ()) else ""
         ideas_clean = str(creative_ideas or "").strip()[:1400]
         ideas_src_lbl = f" ({creative_source})" if str(creative_source or "").strip() else ""
         ideas_block = (
@@ -3864,16 +3863,17 @@ class ArtPipeline:
                     allow_nsfw=allow_nsfw,
                     order_text=f"{(job.ask or {}).get('text') or ''}\n{job.raw_request}",
                     no_refs=bool(no_refs),
+                    requester_id=job.user_id,
                     requester_preferences=req_prefs,
                     requester_name=str(req_art_prefs_bundle.get("display_name") or job.user_name or ""),
                 )
                 if concepts_task is not None:
-                    (art_canon, recent_styles, art_lessons_now), creative_ideas = await asyncio.gather(
+                    (art_canon, recent_styles, art_defaults), creative_ideas = await asyncio.gather(
                         context, concepts_task
                     )
                     concepts_task = None
                 else:
-                    art_canon, recent_styles, art_lessons_now = await context
+                    art_canon, recent_styles, art_defaults = await context
                     creative_ideas = ""
                 plan = await self.run_prompt_master(
                     job.full_order, chat, job.user_name, [r["title"] for r in lore_rows],
@@ -3881,12 +3881,13 @@ class ArtPipeline:
                     dossier_context=dossier_ctx_list,
                     ref_context=pre_ref_context, ref_notes=ref_notes_clean, edit_mode=edit_mode,
                     ref_images=ref_images, ref_image_labels=ref_labels,
-                    order_context=order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_lessons_now,
+                    order_context=order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_defaults,
                     creative_ideas=creative_ideas, creative_source=str(creative_meta.get("label") or ""),
                 )
             else:
                 style_prefix = await self.db.get_setting("art_style_prefix", "")
-                p_txt = direct_prompt or job.raw_request
+                defaults = await self._art_defaults(job.chat_id, job.user_id, False)
+                p_txt = "\n".join(filter(None, (defaults, direct_prompt or job.raw_request)))
                 plan = {"prompt": f"{style_prefix}\n{p_txt}".strip() if style_prefix else p_txt}
 
             # Pure-AI ref slot drop (P1-14): if Prompt Master decided a conflicting ref (e.g. default female Slavik avatar)
@@ -5713,11 +5714,13 @@ class ArtPipeline:
                 ref_context=ref_ctx, ref_notes=ref_notes_clean, edit_mode=edit_mode,
                 ref_images=ref_images, ref_image_labels=ref_labels,
                 order_context=_sync_prefs_note,
+                lessons=[await self._art_defaults(chat_id, user_id, True)],
                 dossier_context=_sync_dossier_ctx,
             )
         else:
             style_prefix = await self.db.get_setting("art_style_prefix", "")
-            plan = {"prompt": f"{style_prefix} {raw_request}".strip(), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
+            defaults = await self._art_defaults(chat_id, user_id, False)
+            plan = {"prompt": "\n".join(filter(None, (style_prefix, defaults, raw_request))), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
         cropped_slots_sync: list[int] = []
         if not edit_mode and plan.get("crops"):
             for i, (raw_c, _) in enumerate(ref_images):

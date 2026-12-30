@@ -1638,6 +1638,10 @@ class BackgroundTaskManager:
                     )
             except Exception:
                 pass
+        from .memory_engine.operational_skills import project, render
+        worker_defaults = render(await project(bg_ctx, "background_worker"))
+        if worker_defaults:
+            user_parts.append(worker_defaults)
         if recent_snap:
             user_parts.append(f"Контекст последних сообщений чата (для понимания ссылок и #msg_id):\n{recent_snap[:6000]}")
         messages: list[dict[str, Any]] = [
@@ -2220,6 +2224,8 @@ async def _save_worker_receipts(db, job):
                 delivery_kind="background_task", target_thread=job.delivery_topic,
             )
             await db.conn.commit()
+            from .memory_engine.outcome_window import notify_receipts
+            await notify_receipts(db, job.chat_id, job.sent_msg_ids)
         except BaseException:
             await db.conn.rollback()
             raise

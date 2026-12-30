@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS delivery_receipts(
  delivery_revision INTEGER NOT NULL DEFAULT 1,
  PRIMARY KEY(chat_id,msg_id));
 CREATE INDEX IF NOT EXISTS receipts_turn ON delivery_receipts(turn_id);
+CREATE INDEX IF NOT EXISTS receipts_time ON delivery_receipts(ts);
 CREATE TABLE IF NOT EXISTS review_coverage(trace_id INTEGER PRIMARY KEY,review_id INTEGER);
 CREATE TABLE IF NOT EXISTS scene_evaluations(
  id INTEGER PRIMARY KEY, turn_id TEXT, ts REAL, scores TEXT, evidence TEXT, confidence TEXT, alternative TEXT);
@@ -742,7 +743,13 @@ async def save_receipts(con, cid, tid, ids, steps, *, requester_id=0, operation_
         if int(mid or 0) <= 0:
             continue
         check = {}
+        kind, operation = delivery_kind, operation_id
         for step in steps:
+            if mid in (step.get("sent_ids") or ()) and step.get("tool") in (
+                "python_repl", "send_voice", "video_director", "generate_music", "generate_art"
+            ) and not operation_id:
+                kind = step["tool"]
+                operation = step.get("operation_id") or f"{tid}:{kind}:{mid}"
             proof = step.get("receipt") or (step if step.get("tool") == "delivery_receipt" else {})
             if isinstance(proof, dict) and mid in (proof.get("sent_ids") or []):
                 check = proof
@@ -770,9 +777,9 @@ async def save_receipts(con, cid, tid, ids, steps, *, requester_id=0, operation_
                """ + _RECEIPT_UPSERT,
             dict(cid=cid, mid=mid, tid=tid or "", checked=bool(check), actual=topic, thread=thread_id,
                  target=check.get("expected_topic", target_thread), verified=check.get("ok", verified),
-                 ts=time.time(), requester=int(requester_id or 0), operation=operation_id or "",
+                 ts=time.time(), requester=int(requester_id or 0), operation=operation or "",
                  source_chat=source_chat_id or (cid if source_msg_id else 0), source_msg=source_msg_id or 0,
-                 kind=delivery_kind or "", group_id=delivery_group_id or "", revision=delivery_revision or 1),
+                 kind=kind or "", group_id=delivery_group_id or "", revision=delivery_revision or 1),
         )
         await con.execute(
             """UPDATE chat_feedback SET turn_id=? WHERE turn_id='' AND chat_id=? AND bot_msg_id=?""",

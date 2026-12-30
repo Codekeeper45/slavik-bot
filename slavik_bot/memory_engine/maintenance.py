@@ -382,6 +382,8 @@ async def forget_user(
                     pass
         operations = registry.subject_operations(cid, uid) if registry else []
         await engine.conn.commit()
+        if window := getattr(engine, "outcome_window", None):
+            window.forget(cid, uid)
         engine._fence_rev += 1
         engine._eligible_cache.clear()
         engine._null_cache.clear()
@@ -505,7 +507,7 @@ async def deduplicate_active_items(engine: Any, chat_id: Optional[int], *, near_
                 """SELECT id, scope_chat_id, family, kind, subject_user_id, statement, pinned, authority_tier, salience, verified_use_count
                    FROM memory_items
                    WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
-                     AND family IN ('atomic', 'situation', 'experience', 'culture')
+                     AND kind!='operational_skill' AND family IN ('atomic', 'situation', 'experience', 'culture')
                    ORDER BY pinned DESC, authority_tier DESC, salience DESC, verified_use_count DESC, id DESC""",
                 (int(chat_id),),
             )
@@ -514,7 +516,7 @@ async def deduplicate_active_items(engine: Any, chat_id: Optional[int], *, near_
                 """SELECT id, scope_chat_id, family, kind, subject_user_id, statement, pinned, authority_tier, salience, verified_use_count
                    FROM memory_items
                    WHERE status IN ('active', 'cooling') AND superseded_by_id IS NULL
-                     AND family IN ('atomic', 'situation', 'experience', 'culture')
+                     AND kind!='operational_skill' AND family IN ('atomic', 'situation', 'experience', 'culture')
                    ORDER BY scope_chat_id ASC, pinned DESC, authority_tier DESC, salience DESC, verified_use_count DESC, id DESC"""
             )
         rows = [dict(r) for r in await cur.fetchall()]

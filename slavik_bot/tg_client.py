@@ -324,6 +324,8 @@ class SlavikUserbot:
         self.loop_tracker = OpenLoopCallbackTracker()
         self.ref_engine = RefEngine(db, llm, self.memory_engine)
         self.memory = MemoryManager(db, llm, vec_mem=self.vec_mem, memory_engine=self.memory_engine)
+        from .memory_engine.outcome_window import OutcomeWindow
+        self.outcome_window = OutcomeWindow(self.memory_engine, self.memory)
         self.quotas = QuotaManager(db, settings.owner_id)
         self.sender = AntiBanSender(
             max_msgs_per_min=settings.global_max_msgs_per_min,
@@ -982,6 +984,7 @@ class SlavikUserbot:
             pass
         try:
             await self.memory_engine.ensure_schema()
+            await self.outcome_window.restore()
             self.memory_engine._prefer_bg_cold_dense = True
             self._spawn_bg(self.memory_engine.warm_active_chats(limit=8))
         except Exception as e:
@@ -1141,6 +1144,8 @@ class SlavikUserbot:
 
     async def stop(self) -> None:
         self._draining = True
+        if window := getattr(self, "outcome_window", None):
+            await window.close()
         pending = set(getattr(self, "_turn_tasks", ())) - {asyncio.current_task()}
         if pending:
             _, late = await asyncio.wait(pending, timeout=18)
@@ -1640,6 +1645,9 @@ class SlavikUserbot:
                             except Exception:
                                 pass
                     row_e = await self.db.get_message_by_id(cid_e, mid_e)
+                    if row_e and not row_e.get("is_bot") and old_txt != new_txt:
+                        await self.outcome_window.observe(cid_e, mid_e, row_e["sender_id"],
+                            row_e.get("thread_id") or 0, row_e["text"], row_e["content_rev"], edited=True)
                     if row_e and (new_txt.strip() or (row_e.get("media_desc") or "").strip()):
                         self._spawn_bg(
                             self.vec_mem.index_single_message(
@@ -1933,6 +1941,7 @@ class SlavikUserbot:
             thread_id=self._extract_thread_id(event.message) if hasattr(self, "_extract_thread_id") else 0,
         )
         self._remember_ingress(receipt)
+        await self.outcome_window.ingress(receipt, text, real_reply_to_msg_id(event.message))
         emit_event("owner_via_account", chat_id=chat_id, msg_id=mid, echo_info=False, data={"preview": text[:120]})
 
     async def _resolve_write_block_until(self, chat_id: int, fallback_sec: float = 900.0) -> float:
@@ -4311,6 +4320,8 @@ class SlavikUserbot:
             buttons_json=_msg_btns_json,
         )
         self._remember_ingress(receipt)
+        if not is_scoped_game_dm and (window := getattr(self, "outcome_window", None)):
+            await window.ingress(receipt, stored_text, reply_to_id)
         if stored_text and hasattr(self, "associations") and not is_scoped_game_dm:
             try:
                 self.associations.observe_message(chat_id, stored_text, sender_name=sender_name)
@@ -6632,6 +6643,8 @@ class SlavikUserbot:
             _queue_wait_ms = max(0, _wall_since_trig - max(0, pre_turn_db_only_ms))
         if _queue_wait_ms > 600_000:
             _queue_wait_ms = 0
+        from .memory_engine.operational_skills import render as render_routes
+        skill_routes = await self.memory_engine.skill_resolver.resolve(chat_id, sender_id)
         assembled = assemble_chat_messages(
             static_sys=static_sys,
             dyn_ctx=dyn_ctx,
@@ -6652,6 +6665,7 @@ class SlavikUserbot:
             trigger_reason=trigger_reason,
             style_coach_block=style_coach_block, affect_anchor=affect.anchor,
             continuity_block=s1_res.render_continuity() if s1_res else "",
+            skill_routes=render_routes(skill_routes),
             forwarded=forwarded,
             queue_wait_ms=_queue_wait_ms,
         )
@@ -6763,6 +6777,7 @@ class SlavikUserbot:
         )
 
         tctx = ToolContext(
+            skill_routes=skill_routes,
             affect_card=affect.coach,
             affect_pins=tuple(appraisal.pins) if appraisal else (),
             appraisal_stop=bool(affect.stop),
@@ -6885,6 +6900,9 @@ class SlavikUserbot:
             if not _hidden_tools
             else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
         )
+        if tctx.memory_engine is not None:
+            from .tool_domains.schemas import MANAGE_OPERATIONAL_SKILL
+            turn_tools = [*turn_tools, MANAGE_OPERATIONAL_SKILL]
         from .tool_domains import browser, browser_agent
         if (not str(trigger_reason or "").startswith("shadow_bench:")
                 and not getattr(self, "_historical_shadow", False) and browser.available()):
@@ -7585,6 +7603,7 @@ class SlavikUserbot:
                         "dup": is_dup_call,
                         "parallel_batch": item.get("parallel_batch", 1),
                         "sent_ids": item.get("sent_ids", []),
+                        "operation_id": item["tc"].get("id", ""),
                         "default_destination": item.get("destination"),
                         "out_len": len(out_s),
                         "round_pt": int(res.get("prompt_tokens") or 0),
@@ -8274,6 +8293,8 @@ class SlavikUserbot:
             if verified_ids:
                 for vid, ukind in list(sorted(verified_ids.items()))[:12]:
                     try:
+                        if not await self.memory_engine.citation_eligible(vid):
+                            continue
                         await self.memory_engine.record_verified_use(
                             turn_id=turn_id, item_version_id=vid, use_kind=ukind
                         )

@@ -146,10 +146,13 @@ async def test_visual_check_sees_the_persons_words_and_the_intent(tmp_path):
             intent="Клод-тян на обложке в ретро-аниме манере клипа",
         )
         assert ok is True
-        txt = llm.calls[0]["messages"][0]["content"][0]["text"]
+        system, request = llm.calls[0]["messages"]
+        assert system["role"] == "system" and request["role"] == "user"
+        txt = request["content"][0]["text"]
         assert "Что хотел человек" in txt and "в ретро аниме стиле из клипа" in txt
         assert "Суть заказа: Клод-тян на обложке" in txt
-        assert "правы слова человека" in txt and "стиль, который человек прямо назвал, — требование" in txt
+        assert "правы слова человека" in system["content"]
+        assert "стиль, который человек прямо назвал, — требование" in system["content"]
     finally:
         await db.close()
 

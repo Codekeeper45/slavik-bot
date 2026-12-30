@@ -650,10 +650,17 @@ class ToolDispatchMixin:
                 c.last_repl_code = code[:24000]
                 c.repl_code_history.append(code[:8000])
                 _sent_before = len(c.sent_files_log_in_turn)
+                from ..memory_engine.operational_skills import project
+                sdk = await project(c, "sandbox_sdk")
+                preferences = [{"task_family": p.task_family, **dict(p.fields)} for p in sdk]
+                record_call_effect("skill_version_ids", [p.skill_id for p in sdk if p.skill_id])
+                record_call_effect("applied_parameters", {"preferences": [
+                    pref for pref, p in zip(preferences, sdk) if p.skill_id]})
                 res = await c.sandbox.execute(
                     chat_id=c.chat_id,
                     code=code,
                     context={
+                        "preferences": preferences,
                         "chat_id": c.chat_id,
                         "chat_title": c.chat.get("title") or str(c.chat_id),
                         "sender_id": c.sender_id,
@@ -2408,7 +2415,7 @@ class ToolDispatchMixin:
                 from ..search_notebook import research_command
                 return await research_command(c, name, args)
 
-            if name in ("recall", "memory_open", "remember", "memory_change", "forget_me", "dossier"):
+            if name in ("recall", "memory_open", "remember", "memory_change", "manage_operational_skill", "forget_me", "dossier"):
                 from .memory_agency import handle_memory_tool
                 _m_out = await handle_memory_tool(self, name, args, wrap_untrusted=wrap_untrusted)
                 if _m_out is not None:

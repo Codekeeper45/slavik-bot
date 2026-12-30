@@ -130,6 +130,20 @@ def clean_seed(conn: sqlite3.Connection, start):
     conn.commit()
 
 
+def rewind_skills(conn, cid, mid, ts):
+    """Remove future versions first, then reopen the previous active slot (including before revoke)."""
+    if not any(r[1] == "item_version_id" for r in conn.execute("PRAGMA table_info(operational_skills)")):
+        return
+    conn.execute("""DELETE FROM memory_items WHERE kind='operational_skill' AND
+        (recorded_at>=? OR id IN (SELECT item_version_id FROM operational_skills WHERE created_at>=?)
+         OR id IN (SELECT item_version_id FROM memory_evidence WHERE chat_id=? AND msg_id>=?))""",
+        (ts,ts,cid,mid))
+    conn.execute("""UPDATE memory_items SET status='active', valid_to=NULL,modified_at=recorded_at,
+        superseded_by_id=NULL WHERE kind='operational_skill' AND status='superseded'
+        AND superseded_by_id IS NOT NULL AND superseded_by_id NOT IN (SELECT id FROM memory_items)""")
+    conn.execute("DELETE FROM operational_skills WHERE item_version_id NOT IN (SELECT id FROM memory_items)")
+
+
 def rewind_continuity(conn, cid, mid, ts, *, all_chats=False):
     """Undo writes newest first, before cut_history tests modified_at or reads evidence."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='continuity_history'").fetchone():
@@ -191,7 +205,7 @@ def rewind_sources(conn: sqlite3.Connection, cid: int, mid: int, ts: float | Non
     for table in ("emotion_state", "entity_dossiers", "entity_relations", "delivery_receipts",
                   "memory_source_state", "operational_skills", "project_runs", "memory_snapshots"):
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-        if not cols:
+        if not cols or (table == "operational_skills" and "item_version_id" in cols):
             continue
         scope = next((c for c in ("scope_chat_id", "chat_id", "source_chat_id") if c in cols), None)
         clauses, params = [], []
@@ -247,6 +261,7 @@ def cut_history(conn: sqlite3.Connection, case):
     conn.execute(
         "DELETE FROM messages WHERE ts>=? OR (chat_id=? AND msg_id>=?)", (ts, cid, mid)
     )
+    rewind_skills(conn, cid, mid, ts)
     rewind_continuity(conn, cid, mid, ts, all_chats=True)
     conn.execute(
         """UPDATE messages SET text=(SELECT e.old_text FROM message_edits e WHERE

@@ -87,6 +87,7 @@ _SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("react", frozenset({"mutate", "send"}), check_turn_updates=True),
     CapabilitySpec("click_bot_button", frozenset({"mutate", "send"}), check_turn_updates=True),
     CapabilitySpec("save_media", frozenset({"mutate"}), parallel_safe=False),
+    CapabilitySpec("manage_operational_skill", frozenset({"mutate"}), transports=frozenset({"llm"})),
     CapabilitySpec("save_memory", frozenset({"mutate"}), parallel_safe=False),
     CapabilitySpec("remember_user", frozenset({"mutate"}), parallel_safe=False),
     CapabilitySpec("propose_skill", frozenset({"mutate"}), parallel_safe=False),
