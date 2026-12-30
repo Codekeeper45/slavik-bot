@@ -13,7 +13,7 @@ tags:
   - associations
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-30T13:33:27.808Z
 sources:
   - id: openwiki-source-c4418c33efdff77b9b82a62d
     resource: repo://slavik_bot/connections.py
@@ -21,8 +21,8 @@ sources:
     resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
-  - id: openwiki-source-0b68bf9afe47fbec950a92df
-    resource: repo://slavik_bot/llm.py
+  - id: openwiki-source-d7f4de37015be62d8e76a0fe
+    resource: repo://slavik_bot/memory_engine/afterthought.py
   - id: openwiki-source-0da3b63a23357c5368cdd9cd
     resource: repo://slavik_bot/memory_engine/associations.py
   - id: openwiki-source-c8a5b1630779cbcb84e54774
@@ -43,17 +43,17 @@ sources:
     resource: repo://slavik_bot/memory_engine/visual_memory.py
   - id: openwiki-source-3c63c6b5722604aabe07fb0d
     resource: repo://slavik_bot/memory.py
+  - id: openwiki-source-10ab8a01eed4c504734ffa36
+    resource: repo://slavik_bot/operation_registry.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-9f18f5d7b03eda47b7a18054
     resource: repo://slavik_bot/search_notebook.py
   - id: openwiki-source-33045b1ba319867c6ee57610
     resource: repo://slavik_bot/vector_memory.py
-  - id: openwiki-source-b13cb14ebe3585068d04ba8d
-    resource: repo://slavik_bot/visual_identity.py
   - id: openwiki-source-542c033c61e265f6faa761ac
     resource: repo://tests/test_universal_investigation.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
 ---
 
 # Память 3.0, ассоциативный граф и гибридный поиск
@@ -75,7 +75,9 @@ generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 
 ```mermaid
 flowchart TB
-    MSG["Входящие сообщения и реакции Telegram (L0)"] --> DB[("messages + memory_source_state")]
+    MSG["Входящие сообщения и реакции Telegram (L0)"] --> DB[("messages")]
+    DB -->|"свидетельство, правка или стирание"| SRC[("memory_source_state")]
+    DB -->|"живая вставка автора"| CLOCK[("chat_people_directory")]
     MSG --> MM["MemoryManager (memory.py — LLM-экстрактор и cadence)"]
     MSG --> LIV["LivingEngine (living_engine.py — повестка дня и реакции)"]
     MSG --> VEC["HybridVectorMemory (vector_memory.py — gemini-embedding-2 + FTS5)"]
@@ -95,7 +97,7 @@ flowchart TB
     ME --> ITEMS
     ME --> EDGES
     ME --> FTS
-    ME --> SNAP
+    ME -->|"общие записи без operational_skill"| SNAP
     ME --> DENSE
     ME -.->|"фоновая синк-задача"| VEC
 
@@ -189,11 +191,16 @@ flowchart TB
 
 ## GDPR / Приватность (`forget_user`) и фоновая жизнь (`LivingEngine`)
 
-### Каскад `MemoryEngine.forget_user()` (`memory_engine/engine.py#L3456-L3660`)
-1. Атомарно инкрементирует монотонные эпохи `(global_epoch, chat_epoch)` в `memory_epochs` и записывает нестираемый барьер в `memory_erasure_fences` (защищает от возврата данных при бэкфилле или гонке с уже запущенным LLM-экстрактором).
-2. Собирает алиасы и имена пользователя **до** их удаления, чтобы найти даже несвязанные (`subject_user_id=0`) упоминания в общих записях.
-3. Затирает PII в личных записях, портретах и сниппетах `memory_evidence` (`status='erased'`), переводит общие L2/L3-записи с участием пользователя в `quarantined`, чистит `memory_fts_v3`, рёбра, **`relationship_events`** и `vec_index`.
-4. Немедленно сбрасывает кэш dense-матрицы и перепубликует `memory_snapshots`.
+### Видимость опыта и стирание в v39.0
+
+Снимок мира включает только записи без персонального субъекта. Общий список уроков исключает персональный опыт. В поиске System 1, векторном дополнении и `memory_open` опыт с конкретным субъектом доступен только этому участнику. Записи `operational_skill` исключены из этих путей, включая соседей графа и историю версий. Проверка применяется к выборке текущего участника, общий кэш остаётся пригодным для следующего автора.
+
+`_load_eligible_bundle` сравнивает ревизии корпуса и барьера до и после чтения. При смене барьера результат отбрасывается. После подтверждённого использования записи `record_verified_use` инвалидирует выборку. «Послевкусие» сверяет обе эпохи каждого участника после ответа модели. Рост локальной эпохи обнаруживается даже при большей глобальной.
+
+1. Под блокировкой записи `forget_user` увеличивает эпоху, удаляет или помещает в карантин связанные записи, записывает барьер и фиксирует изменения. Кэши сбрасываются до освобождения блокировки. Квитанции и арты связываются с автором по его сообщениям и атрибуции доставки. У общих работ с участием автора можно убрать его атрибуцию с сохранением работы.
+2. После освобождения блокировки реестр отменяет связанные задачи. Удаление файлов и очистка векторов проходят отдельно. Затем движок перепубликует снимки затронутых чатов.
+
+Проверки в `tests/test_v390_wave1_sources_receipts_privacy.py` используют файловую SQLite, локальный вектор и имитацию ответа модели. [Схема источников и квитанций](../reference/database-and-state.md) описывает ключи связи с сообщением.
 
 ### Фоновая жизнь (`slavik_bot/living_engine.py`)
 - **Дневная повестка (`get_or_generate_daily_life`):** раз в день (по `UTC+5`) подтягивает 2–3 свежие новости через бесплатный поиск без ключей (`free_web_search()` в `living_engine.py#L62-L95`), подмешивает послевкусие вчерашнего ночного сна (`last_dream_self_day` → `yesterday_echo`), проверяет последние файлы `data/daily_life/*.json` (анти-повтор тем) и просит `aux_model` собрать неформальный фон дня и темы. Неблокирующий `get_cached_daily_life()` безопасен для горячего пути и `/api/status`.

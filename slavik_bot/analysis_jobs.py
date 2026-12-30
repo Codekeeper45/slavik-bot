@@ -1015,7 +1015,10 @@ async def verify(bot, job, spec):
         actual=[dict(id=m.id, topic=topic_of(m)) for m in messages if m],
     )
     async with bot.db._write_lock:
-        await flight.save_receipts(bot.db.conn, job["chat_id"], current_turn_id(), ids, [evidence])
+        await flight.save_receipts(
+            bot.db.conn, job["chat_id"], current_turn_id(), ids, [evidence], requester_id=job["actor"],
+            operation_id=str(job["id"]), source_msg_id=job["trigger"], delivery_kind="analysis",
+        )
         await bot.db.conn.commit()
     flight.record("analysis.delivery", evidence, job=job["id"], ok=ok)
     await checkpoint(bot.db, job, "done" if ok else "check_address")

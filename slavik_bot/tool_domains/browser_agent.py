@@ -815,7 +815,9 @@ class BrowserAgentManager:
             flight.record("browser.delivery", evidence, job=job.job_id, ok=evidence["ok"])
             async with db._write_lock:
                 await flight.save_receipts(db.conn, job.chat_id, current_turn_id(), ids,
-                                           [{"receipt": evidence}])
+                                           [{"receipt": evidence}], requester_id=job.sender_id,
+                                           operation_id=job.job_id, source_msg_id=job.reply_to_msg_id,
+                                           delivery_kind="browser")
                 await db.conn.commit()
         except Exception:
             log.exception("Browser receipt failed job=%s", job.job_id)

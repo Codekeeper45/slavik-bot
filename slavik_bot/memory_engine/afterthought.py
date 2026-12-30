@@ -660,18 +660,7 @@ async def run_chat_afterthought(
                 _msg_author_by_id[int(_mid_k)] = _sid_m
             if _mrow.get("ts"):
                 _msg_ts_by_id[int(_mid_k)] = float(_mrow["ts"])
-    _epochs_before: dict[int, int] = {}
-    if valid_user_ids and getattr(memory_engine, "ro_conn", None) is not None:
-        try:
-            for _eu in sorted(valid_user_ids):
-                _cur_ep = await memory_engine.ro_conn.execute(
-                    "SELECT COALESCE(MAX(epoch), 0) AS ep FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
-                    (cid, int(_eu)),
-                )
-                _rep = await _cur_ep.fetchone()
-                _epochs_before[int(_eu)] = int(_rep["ep"] or 0) if _rep else 0
-        except Exception:
-            _epochs_before = {}
+    _epochs_before = await memory_engine.capture_subject_epochs(cid, sorted(valid_user_ids))
     _snapshot_ts = time.time()
 
     t0 = time.monotonic()
@@ -693,6 +682,8 @@ async def run_chat_afterthought(
             timeout=45.0,
         )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if not await memory_engine.epochs_unchanged(cid, _epochs_before):
+        return {"ok": True, "skipped": "epochs_changed", "chat_id": cid}
     raw = str((res or {}).get("content") or "")
     parsed = _parse_json_obj(raw)
     if not parsed:

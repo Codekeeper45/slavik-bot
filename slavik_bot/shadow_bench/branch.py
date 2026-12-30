@@ -147,6 +147,7 @@ class ShadowBranch:
         chat_id: int,
         context_mode: str = "at_tip",
         origin_msg_id: int = 0,
+        origin_ts: Optional[float] = None,
         setup_messages: Optional[list[dict[str, Any]]] = None,
         chat_overrides: Optional[dict[str, Any]] = None,
         seed_memory: Optional[list[dict[str, Any]]] = None,
@@ -174,7 +175,6 @@ class ShadowBranch:
         trimmed_msgs = 0
         trimmed_mem = 0
         seeded_msg_ids: list[int] = []
-        origin_ts: Optional[float] = None
         try:
             # Ensure target chat exists in the shadow DB (for synthetic/offline tests or brand-new chats)
             row_c = conn.execute("SELECT chat_id, title FROM chats WHERE chat_id=?", (int(chat_id),)).fetchone()
@@ -215,13 +215,15 @@ class ShadowBranch:
                     "SELECT ts FROM messages WHERE chat_id=? AND msg_id=?",
                     (int(chat_id), int(origin_msg_id)),
                 ).fetchone()
-                if om and om["ts"]:
+                if origin_ts is None and om and om["ts"]:
                     origin_ts = float(om["ts"])
                 cur = conn.execute(
-                    "DELETE FROM messages WHERE chat_id=? AND msg_id >= ?",
-                    (int(chat_id), int(origin_msg_id)),
+                    "DELETE FROM messages WHERE chat_id=? AND (msg_id >= ? OR ts >= ?)",
+                    (int(chat_id), int(origin_msg_id), origin_ts),
                 )
                 trimmed_msgs = cur.rowcount or 0
+                from .history import rewind_sources
+                rewind_sources(conn, int(chat_id), int(origin_msg_id), origin_ts)
                 if origin_ts:
                     for tbl, chat_col, ts_col in (
                         ("memory_items", "scope_chat_id", "authored_at"),

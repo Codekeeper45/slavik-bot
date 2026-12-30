@@ -12,19 +12,25 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-30T13:33:27.808Z
 sources:
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-1064d04439b23cf047f17fd5
+    resource: repo://slavik_bot/emotion_engine.py
+  - id: openwiki-source-83494e55345253327c7f048d
+    resource: repo://slavik_bot/flight.py
   - id: openwiki-source-b69d73c61ccdd8e4b4d07f38
     resource: repo://slavik_bot/history_sync.py
+  - id: openwiki-source-6737f2fd205ac68413a78e92
+    resource: repo://slavik_bot/memory_engine/engine.py
   - id: openwiki-source-5663e8e12a27a81f1d3e77c6
     resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-95400467329b6672a78443a9
     resource: repo://slavik_bot/memory_engine/visual_memory.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -53,6 +59,9 @@ generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 ```mermaid
 erDiagram
     CHATS ||--o{ MESSAGES : "хранит историю"
+    CHATS ||--o{ CHAT_PEOPLE_DIRECTORY : "часы авторов"
+    CHATS ||--o{ MEMORY_SOURCE_STATE : "состояния источников"
+    CHATS ||--o{ DELIVERY_RECEIPTS : "квитанции отправок"
     CHATS ||--o| CHAT_SUMMARIES : "сжатое саммари"
     CHATS ||--o{ SUBSCRIPTIONS : "тарифы участников"
     CHATS ||--o{ USAGE_DAILY : "суточные счётчики"
@@ -137,12 +146,21 @@ erDiagram
 
 ---
 
-## Автоматические миграции (`MIGRATIONS` в `db.py#L648-L750`, `#L810-L925`)
+## Автоматические миграции
 
-Вместо внешнего Alembic используется лёгкий идемпотентный механизм при каждом запуске `Database.connect()`:
-1. `executescript(SCHEMA_SQL)` создаёт отсутствующие таблицы и индексы (`CREATE TABLE IF NOT EXISTS`).
-2. `_apply_migrations()` проходит по списку из **79 кортежей** `(table, column, ddl)` (включая `("chats", "dream_enabled", "INTEGER NOT NULL DEFAULT 0")` и `("chats", "afterthought_enabled", "INTEGER NOT NULL DEFAULT 0")`), проверяет `PRAGMA table_info(table)` и для недостающих колонок выполняет `ALTER TABLE <table> ADD COLUMN <col> <ddl>`, затем досоздаёт составные индексы и бэкфиллит `media_vault.source_kind = 'generated'`. Отдельно `MemoryEngine.ensure_schema()` идемпотентно добавляет колонки `portrait_details.stage` и v13-колонки `relationship_events` (`turn_id`, `bot_msg_ids_json`, `refs_json`, `author`, `status`), после чего создаёт индекс `idx_rel_events_chat_user_status`, а на старте бота `migrate_self_evolution_to_memory_items()` и `migrate_self_notes_to_evolution()` идемпотентно сводят автобиографию в `memory_items(family='self')`.
-3. `_sync_vec_fts_rowids()` внутри `SAVEPOINT fts_sync` гарантирует 1-в-1 соответствие `vec_fts.rowid == vec_index.id` (и перестраивает FTS5 при расхождении счётчиков).
+При открытии базы `Database.connect()` создаёт недостающие таблицы и индексы. `_apply_migrations()` сверяет `MIGRATIONS` с `PRAGMA table_info`. Для справочника участников используется общий `ensure_source_schema`, доступный до первого запуска `MemoryEngine`. Свои дополнительные столбцы `delivery_receipts` проверяет `flight.bootstrap`. Повторное открытие существующей базы проверяет `test_legacy_upgrade_twice`.
+
+### Источники и квитанции v39.0
+
+| Объект | Правило записи |
+| --- | --- |
+| `messages` | Первая ревизия равна 1. Изменение текста или подписи увеличивает `content_rev`, более ранняя правка отсеивается по `edit_ts`. Сохранение описания медиа не увеличивает ревизию. Одиночная запись и пакет истории используют общий UPSERT с защитой правок и стёртых источников. |
+| `chat_people_directory` | У живого автора в чате растут `last_msg_id`, `last_msg_ts` и `msg_seq` при новом ID и неубывающем времени. `portrait_cursor` хранится отдельно. Догрузка и обновление имени не продвигают часы. |
+| `memory_source_state` | Состояние создаётся при записи свидетельства, правке или стирании. `memory_evidence.content_rev` отражает ревизию найденного сообщения. |
+| `delivery_receipts` | Ключом служит пара чата и ID отправки. Повторный UPSERT обогащает квитанцию сведениями о теме, подтверждении, заказчике, операции, источнике, виде, группе и ревизии. Пустая запись не сбрасывает подтверждение. |
+| `sent_media_log` | Это связь отправленного сообщения с визуальным объектом. Адресное стирание учитывает автора, сообщение и источник доставки. |
+
+[Живой вход](../mechanisms/telegram-turn-lifecycle.md) передаёт квитанцию серии в оперативную память. [Каскад приватности](../mechanisms/memory-3-and-graph.md) разделяет запись барьера и внешнюю очистку. [Исторический стенд](../mechanisms/observability-exams-and-ai-reviewer.md) пересчитывает часы в копии базы.
 
 ## Синхронизация истории (`history_sync.py`) и приватные бэкапы (`export_chat_context`)
 
@@ -212,7 +230,7 @@ erDiagram
 - 100% runtime-методов записи `Database` и `StreamMoments` сериализуются через `self._write_lock`, а `export_chat_context()` создаёт приватные `.json.gz` бэкапы (`0600`) вне event loop через `asyncio.to_thread()`.
 
 ### Наблюдения и техдолг
-- `slavik_bot/db.py` насчитывает **`5 966` строк**, объединяя DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры, бэкапы и аналитику телеметрии.
+- `slavik_bot/db.py` объединяет DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры, бэкапы и аналитику телеметрии.
 
 ### Рекомендации
 - При добавлении нового поля в таблицу `chats` всегда проверять 4 точки синхронизации: `SCHEMA_SQL`, `MIGRATIONS`, `Database.update_chat().allowed` и `ChatUpdateReq` в `web_panel.py`.

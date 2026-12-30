@@ -478,7 +478,11 @@ async def click_message_button(
             if getattr(ctx, "db", None) is not None:
                 try:
                     if hasattr(ctx.db, "update_message_text"):
-                        await ctx.db.update_message_text(chat_id, mid, new_txt, buttons_json=new_bjson)
+                        stamp = getattr(m_after, "edit_date", None)
+                        await ctx.db.update_message_text(
+                            chat_id, mid, new_txt, buttons_json=new_bjson,
+                            edit_ts=stamp.timestamp() if stamp else None,
+                        )
                 except Exception:
                     pass
             if new_txt.strip() != old_txt.strip():

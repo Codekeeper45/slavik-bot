@@ -383,7 +383,7 @@ async def _is_blocked_by_erasure_or_epoch(
     chat_id: int,
     user_ids: Sequence[int],
     *,
-    expected_epochs: Optional[dict[int, int]] = None,
+    expected_epochs: Optional[dict[int, tuple[int, int]]] = None,
     source_ts: float = 0.0,
 ) -> bool:
     """Check memory_epochs and memory_erasure_fences under write lock so background writes never resurrect forgotten users."""
@@ -395,33 +395,13 @@ async def _is_blocked_by_erasure_or_epoch(
         for u in uids:
             if u not in expected_epochs:
                 continue
-            exp_val = expected_epochs[u]
-            try:
-                if isinstance(exp_val, (tuple, list)) and len(exp_val) >= 2:
-                    exp_g, exp_c = int(exp_val[0] or 0), int(exp_val[1] or 0)
-                    cur = await conn.execute(
-                        "SELECT chat_id, epoch FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
-                        (cid, u),
-                    )
-                    cur_g, cur_c = 0, 0
-                    for er in await cur.fetchall():
-                        if int(er["chat_id"] or 0) == 0:
-                            cur_g = int(er["epoch"] or 0)
-                        else:
-                            cur_c = int(er["epoch"] or 0)
-                    if cur_g > exp_g or cur_c > exp_c:
-                        return True
-                else:
-                    cur = await conn.execute(
-                        "SELECT COALESCE(MAX(epoch), 0) AS ep FROM memory_epochs WHERE (chat_id = ? OR chat_id = 0) AND user_id = ?",
-                        (cid, u),
-                    )
-                    r = await cur.fetchone()
-                    cur_ep = int(r["ep"] or 0) if r else 0
-                    if cur_ep > int(exp_val):
-                        return True
-            except Exception:
-                pass
+            cur = await conn.execute(
+                "SELECT chat_id, epoch FROM memory_epochs WHERE chat_id IN (0, ?) AND user_id = ?",
+                (cid, u),
+            )
+            pair = dict(await cur.fetchall())
+            if (pair.get(0, 0), pair.get(cid, 0) if cid else 0) != expected_epochs[u]:
+                return True
     if source_ts and source_ts > 0:
         for u in uids:
             try:
@@ -459,7 +439,7 @@ async def upsert_dossier_fields(
     source_msg_id: int = 0,
     share_scope: str = "",
     merge_lists: bool = True,
-    expected_epochs: Optional[dict[int, int]] = None,
+    expected_epochs: Optional[dict[int, tuple[int, int]]] = None,
     source_ts: float = 0.0,
     expected_updated_at: Optional[float] = None,
 ) -> dict[str, Any]:
@@ -823,7 +803,7 @@ async def upsert_relation(
     is_admin: bool = False,
     source_msg_id: int = 0,
     share_scope: str = "",
-    expected_epochs: Optional[dict[int, int]] = None,
+    expected_epochs: Optional[dict[int, tuple[int, int]]] = None,
     source_ts: float = 0.0,
 ) -> dict[str, Any]:
     """Upsert a typed relation or ship with strict multi-endpoint target-veto immunity against trolling."""

@@ -3281,6 +3281,8 @@ class ArtPipeline:
             )
         )
         self._tasks.add(task)
+        if getattr(self, "ops", None) is not None:
+            self.ops.bind_task(job.job_id, task)
         self._task_specs[task] = (
             job,
             {
@@ -4588,6 +4590,7 @@ class ArtPipeline:
                         steps=[{
                             "step": 1,
                             "tool": "art_delivered",
+                            "receipt": receipt,
                             "args": f"msg=#{sent_id} refs=[{refs_str[:220]}]",
                             "out": f"самопроверка: {job.qa_verdict or 'off'} | запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:1600]}",
                             "ms": int((time.monotonic() - t0) * 1000),
@@ -4599,6 +4602,9 @@ class ArtPipeline:
                         completion_tokens=0,
                         total_ms=int((time.monotonic() - t0) * 1000),
                         turn_id="art-"+job.job_id,sent_msg_ids=[int(sent_id)],
+                        operation_id=job.job_id, delivery_kind="art", delivery_group_id=job.job_id,
+                        source_msg_id=int((job.ask or {}).get("msg_id") or reply_to_msg_id or 0),
+                        delivery_revision=job.delivered_revision or 1,
                         trigger_kind="art_bg",
                         bot_version=get_bot_version(),
                     )
@@ -4812,6 +4818,8 @@ class ArtPipeline:
             )
         )
         self._tasks.add(task)
+        if getattr(self, "ops", None) is not None:
+            self.ops.bind_task(job.job_id, task)
         self._task_specs[task] = (
             job,
             {
@@ -5469,6 +5477,9 @@ class ArtPipeline:
                     completion_tokens=0,
                     total_ms=int((time.monotonic() - t0) * 1000),
                     trigger_kind="art_bg", turn_id="art-"+job.job_id, sent_msg_ids=sent_ids,
+                    operation_id=job.job_id, delivery_kind="sticker_set", delivery_group_id=job.job_id,
+                    source_msg_id=int((job.ask or {}).get("msg_id") or reply_to_msg_id or 0),
+                    delivery_revision=job.delivered_revision or 1,
                     bot_version=get_bot_version(),
                 )
             except Exception as tr_err:

@@ -102,10 +102,14 @@ async def test_1_non_owner_scope_isolation():
             })
             glob_p = await me.get_user_portrait(0, s.owner_id)
             assert glob_p["dynamic_note"] == "Глобальная заметка", f"Global owner portrait corrupted: {glob_p}"
-            glob_exps = await me.list_active_lessons(chat_id=0, include_global=False, limit=10)
-            assert len(glob_exps) == 0, f"Non-owner wrote global experience: {glob_exps}"
+            # The public lesson list deliberately omits personal experience. Check storage directly.
+            cur = await db.conn.execute(
+                "SELECT scope_chat_id,subject_user_id FROM memory_items WHERE family='experience' AND statement=?",
+                ("Вредоносная заметка от чужака",),
+            )
+            assert [tuple(row) for row in await cur.fetchall()] == [(-100555, s.owner_id)]
             loc_exps = await me.list_active_lessons(chat_id=-100555, include_global=False, limit=10)
-            assert any("Вредоносная заметка" in x["statement"] for x in loc_exps), f"Expected chat-scoped write: {loc_exps}"
+            assert not any("Вредоносная заметка" in x["statement"] for x in loc_exps)
 
             # 1b. Non-owner episode reflection with had_error=True MUST stay chat-scoped (NOT global!)
             ep = await mem.maybe_reflect_episode(

@@ -5,6 +5,7 @@ Extracted from `engine.py` to keep `MemoryEngine` well under monolith budgets wh
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -21,6 +22,36 @@ from ..telemetry import emit_event
 log = logging.getLogger("slavik.memory3")
 
 
+async def _erase_optional_rows(conn, cid, uid):
+    for table in ("operational_skills", "project_runs"):
+        columns = {r[1] for r in await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()}
+        scope = next((c for c in ("scope_chat_id", "chat_id", "source_chat_id") if c in columns), None)
+        subjects = [c for c in ("subject_user_id", "owner_user_id", "user_id", "requester_id",
+                                "sender_id", "created_by", "owner_id") if c in columns]
+        if not subjects or (cid and not scope):
+            continue
+        where = " OR ".join(f"{col}=?" for col in subjects)
+        params = [uid] * len(subjects)
+        if cid:
+            where = f"({where}) AND {scope}=?"
+            params.append(cid)
+        await conn.execute(f"DELETE FROM {table} WHERE {where}", params)
+
+
+def _remove_private_files(root, paths, originals):
+    errors = 0
+    prefixes = {f"{chat}_{mid}" for chat, mid in originals}
+    if prefixes:
+        paths.update(path for path in (root / "art_originals").glob("*.*")
+                     if path.name.split(".", 1)[0] in prefixes)
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            errors += 1
+    return errors
+
+
 async def forget_user(
     engine: Any,
     *,
@@ -32,20 +63,38 @@ async def forget_user(
 ) -> dict[str, Any]:
     """Full Unified Memory `forget_me` cascade (100% self-contained, zero legacy dependencies)."""
     await engine.ensure_schema()
-    now = time.time()
     uid = int(user_id)
+    if uid <= 0 or (not all_chats and not chat_id):
+        raise ValueError("forget_user requires a positive user_id and an explicit scope")
     cid = 0 if all_chats else int(chat_id)
     affected_ids: list[int] = []
     user_msg_ids_by_chat: dict[int, list[int]] = {}
     user_vault_ids: list[int] = []
 
+    paths: set[Path] = set()
+    originals: set[tuple[int, int]] = set()
+    registry = getattr(engine.db, "operation_registry", None)
     async with engine.db._write_lock:
+        now = time.time()
         g_ep, c_ep = await engine._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
 
         # Purge derived analysis too. A summary cannot be safely split back into individual authors.
         from ..analysis_jobs import erase_user_locked
         await erase_user_locked(engine.conn, cid, uid, now)
-        await engine.db.flight.erase_locked(cid)
+        await engine.conn.execute(
+            """INSERT INTO memory_source_state(chat_id,msg_id,content_rev,speaker_user_id,thread_id,availability,updated_at)
+               SELECT chat_id,msg_id,content_rev,sender_id,thread_id,'erased',? FROM messages
+               WHERE sender_id=? AND (?=0 OR chat_id=?)
+               ON CONFLICT(chat_id,msg_id) DO UPDATE SET availability='erased',content_hash='',
+                  speaker_user_id=excluded.speaker_user_id,content_rev=excluded.content_rev,updated_at=excluded.updated_at""",
+            (now, uid, cid, cid),
+        )
+        await engine.conn.execute(
+            """UPDATE memory_source_state SET availability='erased',content_hash='',updated_at=?
+               WHERE speaker_user_id=? AND (?=0 OR chat_id=?)""", (now, uid, cid, cid),
+        )
+        await engine.db.flight.erase_locked(cid, user_id=uid, pending_originals=originals)
+        await _erase_optional_rows(engine.conn, cid, uid)
 
         # Collect known user aliases/usernames BEFORE deleting aliases so we can quarantine unlinked text mentions too!
         alias_terms: set[str] = set()
@@ -78,8 +127,12 @@ async def forget_user(
             f"""SELECT DISTINCT m.id, m.scope_chat_id, m.family, m.subject_user_id
                 FROM memory_items m
                 LEFT JOIN memory_item_people p ON p.item_version_id = m.id
-                WHERE (m.subject_user_id = ? OR p.user_id = ?) {scope_sql}""",
-            (uid, *params),
+                WHERE (m.subject_user_id = ? OR p.user_id = ? OR m.id IN (
+                    SELECT e.item_version_id FROM memory_evidence e
+                    JOIN memory_source_state s USING(chat_id,msg_id)
+                    WHERE s.speaker_user_id=? AND s.availability='erased'
+                )) {scope_sql}""",
+            (uid, uid, *params),
         )
         affected = [dict(r) for r in await cur_aff.fetchall()]
         affected_id_set = {int(r["id"]) for r in affected}
@@ -152,20 +205,10 @@ async def forget_user(
         for pair in list(getattr(engine.db, "scene_personas", ())):
             if pair[1] == uid and (all_chats or pair[0] == cid):
                 del engine.db.scene_personas[pair]
-        if all_chats:
-            await engine.conn.execute("DELETE FROM entity_aliases WHERE user_id = ?", (uid,))
-            await engine.conn.execute("DELETE FROM relationship_events WHERE user_id = ?", (uid,))
-            try:
-                await engine.conn.execute("DELETE FROM chat_people_directory WHERE user_id = ?", (uid,))
-            except Exception:
-                pass
-        else:
-            await engine.conn.execute("DELETE FROM entity_aliases WHERE chat_id = ? AND user_id = ?", (cid, uid))
-            await engine.conn.execute("DELETE FROM relationship_events WHERE chat_id = ? AND user_id = ?", (cid, uid))
-            try:
-                await engine.conn.execute("DELETE FROM chat_people_directory WHERE chat_id = ? AND user_id = ?", (cid, uid))
-            except Exception:
-                pass
+        for table in ("entity_aliases", "relationship_events", "chat_people_directory"):
+            await engine.conn.execute(
+                f"DELETE FROM {table} WHERE user_id=? AND (?=0 OR chat_id=?)", (uid, cid, cid)
+            )
         from .dossiers import erase_user_dossiers
         erased_dossiers = await erase_user_dossiers(engine, cid, uid, all_chats=all_chats)
         if alias_terms:
@@ -180,124 +223,124 @@ async def forget_user(
             for rid_e in del_re_ids:
                 await engine.conn.execute("DELETE FROM relationship_events WHERE id = ?", (rid_e,))
 
-        try:
-            if all_chats:
-                cur_um = await engine.conn.execute("SELECT chat_id, msg_id FROM messages WHERE sender_id = ?", (uid,))
-                cur_uv = await engine.conn.execute("SELECT id, file_path FROM media_vault WHERE added_by = ?", (uid,))
-                await engine.conn.execute("DELETE FROM media_vault WHERE added_by = ?", (uid,))
-                await engine.conn.execute("DELETE FROM turn_traces WHERE user_id = ?", (uid,))
-                await engine.conn.execute("DELETE FROM agenda_items WHERE created_by = ?", (uid,))
-                for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id"), ("model_usage_log", "user_id")):
-                    try:
-                        await engine.conn.execute(f"DELETE FROM {tbl_p} WHERE {col_p} = ?", (uid,))
-                    except Exception:
-                        pass
-            else:
-                cur_um = await engine.conn.execute("SELECT chat_id, msg_id FROM messages WHERE chat_id = ? AND sender_id = ?", (cid, uid))
-                cur_uv = await engine.conn.execute("SELECT id, file_path FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
-                await engine.conn.execute("DELETE FROM media_vault WHERE chat_id = ? AND added_by = ?", (cid, uid))
-                await engine.conn.execute("DELETE FROM turn_traces WHERE chat_id = ? AND user_id = ?", (cid, uid))
-                await engine.conn.execute("DELETE FROM agenda_items WHERE chat_id = ? AND created_by = ?", (cid, uid))
-                for tbl_p, col_p in (("decision_log", "user_id"), ("chat_feedback", "actor_user_id"), ("model_usage_log", "user_id")):
-                    try:
-                        await engine.conn.execute(f"DELETE FROM {tbl_p} WHERE chat_id = ? AND {col_p} = ?", (cid, uid))
-                    except Exception:
-                        pass
-            for mr in await cur_um.fetchall():
-                user_msg_ids_by_chat.setdefault(int(mr["chat_id"]), []).append(int(mr["msg_id"]))
-            for vr in await cur_uv.fetchall():
-                user_vault_ids.append(int(vr["id"]))
-                fp = str(vr["file_path"] or "").strip()
-                if fp:
-                    try:
-                        Path(fp).unlink(missing_ok=True)
-                    except Exception:
-                        pass
-            for mc_id, mids in user_msg_ids_by_chat.items():
-                if mids:
-                    sc_tok = scope_token_fn(mc_id)
-                    for i in range(0, len(mids), 400):
-                        chunk = [str(x) for x in mids[i : i + 400]]
-                        ph_m = ",".join("?" for _ in chunk)
-                        await engine.conn.execute(
-                            f"DELETE FROM media_ocr_fts WHERE scope = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
-                            (sc_tok, *chunk),
-                        )
-                        await engine.conn.execute(
-                            f"DELETE FROM media_ocr_index WHERE chat_id = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
-                            (mc_id, *chunk),
-                        )
-                        msg_mkeys = [f"msg:{mc_id}:{x}" for x in chunk]
-                        try:
-                            await engine.conn.execute(
-                                f"DELETE FROM memory_media_links WHERE media_source = 'chat_msg' AND media_key IN ({ph_m})",
-                                msg_mkeys,
-                            )
-                        except Exception:
-                            pass
-            if user_vault_ids:
-                for i in range(0, len(user_vault_ids), 400):
-                    chunk = [str(x) for x in user_vault_ids[i : i + 400]]
-                    ph_v = ",".join("?" for _ in chunk)
-                    await engine.conn.execute(f"DELETE FROM media_ocr_fts WHERE source_kind = 'vault' AND source_ref IN ({ph_v})", chunk)
-                    await engine.conn.execute(f"DELETE FROM media_ocr_index WHERE source_kind = 'vault' AND source_ref IN ({ph_v})", chunk)
-                    v_mkeys = [f"vault:{x}" for x in chunk]
-                    try:
-                        await engine.conn.execute(
-                            f"DELETE FROM memory_media_links WHERE media_source = 'vault' AND media_key IN ({ph_v})",
-                            v_mkeys,
-                        )
-                        await engine.conn.execute(
-                            f"DELETE FROM sent_media_log WHERE media_source = 'vault' AND media_key IN ({ph_v})",
-                            v_mkeys,
-                        )
-                    except Exception:
-                        pass
-            # Multi-participant generated arts: preserve the group art file, scrub only the erased user's attribution
-            if alias_terms:
-                try:
-                    cur_ag = await engine.conn.execute(
-                        "SELECT chat_id, msg_id, participants_json, ref_notes FROM art_generations"
-                        if all_chats
-                        else "SELECT chat_id, msg_id, participants_json, ref_notes FROM art_generations WHERE chat_id = ?",
-                        () if all_chats else (cid,),
+        cur_um = await engine.conn.execute(
+            "SELECT chat_id, msg_id FROM messages WHERE sender_id=? AND (?=0 OR chat_id=?)", (uid, cid, cid)
+        )
+        cur_uv = await engine.conn.execute(
+            "DELETE FROM media_vault WHERE added_by=? AND (?=0 OR chat_id=?) RETURNING id,file_path",
+            (uid, cid, cid),
+        )
+        for table, col in (("turn_traces", "user_id"), ("agenda_items", "created_by"),
+                           ("decision_log", "user_id"), ("chat_feedback", "actor_user_id"),
+                           ("model_usage_log", "user_id")):
+            await engine.conn.execute(
+                f"DELETE FROM {table} WHERE {col}=? AND (?=0 OR chat_id=?)", (uid, cid, cid),
+            )
+        for mr in await cur_um.fetchall():
+            user_msg_ids_by_chat.setdefault(int(mr["chat_id"]), []).append(int(mr["msg_id"]))
+        for vr in await cur_uv.fetchall():
+            user_vault_ids.append(int(vr["id"]))
+            fp = str(vr["file_path"] or "").strip()
+            if fp:
+                paths.add(Path(fp))
+        for mc_id, mids in user_msg_ids_by_chat.items():
+            if mids:
+                sc_tok = scope_token_fn(mc_id)
+                for i in range(0, len(mids), 400):
+                    chunk = [str(x) for x in mids[i : i + 400]]
+                    ph_m = ",".join("?" for _ in chunk)
+                    await engine.conn.execute(
+                        f"DELETE FROM media_ocr_fts WHERE scope = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
+                        (sc_tok, *chunk),
                     )
-                    for ag in await cur_ag.fetchall():
-                        ag_cid = int(ag["chat_id"])
-                        ag_mid = int(ag["msg_id"])
-                        raw_p = str(ag["participants_json"] or "[]")
-                        raw_rn = str(ag["ref_notes"] or "")
-                        changed_ag = False
-                        try:
-                            plist = json.loads(raw_p)
-                            if isinstance(plist, list):
-                                new_pl = [
-                                    p for p in plist
-                                    if not any(
-                                        re.search(rf"(?<!\w){re.escape(at)}(?!\w)", norm_alias_fn(str(p or "")))
-                                        for at in alias_terms
-                                    )
-                                ]
-                                if len(new_pl) != len(plist):
-                                    raw_p = json.dumps(new_pl, ensure_ascii=False)
-                                    changed_ag = True
-                        except Exception:
-                            pass
-                        if raw_rn and any(
-                            re.search(rf"(?<!\w){re.escape(at)}(?!\w)", norm_alias_fn(raw_rn))
-                            for at in alias_terms
-                        ):
-                            raw_rn = "[участник скрыт по запросу приватности]"
-                            changed_ag = True
-                        if changed_ag:
-                            await engine.conn.execute(
-                                "UPDATE art_generations SET participants_json = ?, ref_notes = ? WHERE chat_id = ? AND msg_id = ?",
-                                (raw_p, raw_rn, ag_cid, ag_mid),
-                            )
+                    await engine.conn.execute(
+                        f"DELETE FROM media_ocr_index WHERE chat_id = ? AND source_kind = 'msg' AND source_ref IN ({ph_m})",
+                        (mc_id, *chunk),
+                    )
+                    msg_mkeys = [f"msg:{mc_id}:{x}" for x in chunk]
+                    try:
+                        await engine.conn.execute(
+                            f"DELETE FROM memory_media_links WHERE media_source = 'chat_msg' AND media_key IN ({ph_m})",
+                            msg_mkeys,
+                        )
+                    except Exception:
+                        pass
+        if user_vault_ids:
+            for i in range(0, len(user_vault_ids), 400):
+                chunk = [str(x) for x in user_vault_ids[i : i + 400]]
+                ph_v = ",".join("?" for _ in chunk)
+                await engine.conn.execute(f"DELETE FROM media_ocr_fts WHERE source_kind = 'vault' AND source_ref IN ({ph_v})", chunk)
+                await engine.conn.execute(f"DELETE FROM media_ocr_index WHERE source_kind = 'vault' AND source_ref IN ({ph_v})", chunk)
+                v_mkeys = [f"vault:{x}" for x in chunk]
+                try:
+                    await engine.conn.execute(
+                        f"DELETE FROM memory_media_links WHERE media_source = 'vault' AND media_key IN ({ph_v})",
+                        v_mkeys,
+                    )
+                    await engine.conn.execute(
+                        f"DELETE FROM sent_media_log WHERE media_source = 'vault' AND media_key IN ({ph_v})",
+                        v_mkeys,
+                    )
                 except Exception:
                     pass
-        except Exception as e_aux:
-            log.debug("forget_user auxiliary cleanup note: %s", e_aux)
+        await engine.conn.execute(
+            "DELETE FROM message_edits WHERE sender_id=? AND (?=0 OR chat_id=?)", (uid, cid, cid)
+        )
+        await engine.conn.execute(
+            "DELETE FROM messages WHERE sender_id=? AND (?=0 OR chat_id=?)", (uid, cid, cid)
+        )
+        # Multi-participant generated arts: preserve the group art file, scrub only the erased user's attribution
+        cur_ag = await engine.conn.execute(
+            "SELECT chat_id, msg_id, participants_json, ref_notes, refs_json FROM art_generations"
+            if all_chats
+            else "SELECT chat_id, msg_id, participants_json, ref_notes, refs_json FROM art_generations WHERE chat_id = ?",
+            () if all_chats else (cid,),
+        )
+        for ag in await cur_ag.fetchall():
+            ag_cid = int(ag["chat_id"])
+            ag_mid = int(ag["msg_id"])
+            raw_p = str(ag["participants_json"] or "[]")
+            raw_rn = str(ag["ref_notes"] or "")
+            changed_ag = False
+            raw_refs = ag["refs_json"]
+            try:
+                refs = json.loads(raw_refs)
+            except (TypeError, ValueError):
+                refs = []
+            if isinstance(refs, list):
+                kept = [ref for ref in refs if not (
+                    isinstance(ref, dict) and str(ref.get("user_id")) == str(uid)
+                )]
+                if len(kept) != len(refs):
+                    raw_refs = json.dumps(kept, ensure_ascii=False)
+                    changed_ag = True
+            try:
+                plist = json.loads(raw_p)
+                if isinstance(plist, list):
+                    new_pl = [
+                        p for p in plist
+                        if str(p.get("user_id") if isinstance(p, dict) else p) != str(uid)
+                        and not any(
+                            re.search(rf"(?<!\w){re.escape(at)}(?!\w)", norm_alias_fn(str(p or "")))
+                            for at in alias_terms
+                        )
+                    ]
+                    if len(new_pl) != len(plist):
+                        raw_p = json.dumps(new_pl, ensure_ascii=False)
+                        changed_ag = True
+            except Exception:
+                pass
+            if raw_rn and any(
+                re.search(rf"(?<!\w){re.escape(at)}(?!\w)", norm_alias_fn(raw_rn))
+                for at in alias_terms
+            ):
+                raw_rn = "[участник скрыт по запросу приватности]"
+                changed_ag = True
+            if changed_ag:
+                await engine.conn.execute(
+                    "UPDATE art_generations SET participants_json = ?, ref_notes = ?, refs_json = ? WHERE chat_id = ? AND msg_id = ?",
+                    (raw_p, raw_rn, raw_refs, ag_cid, ag_mid),
+                )
 
         receipt = {
             "user_id": uid,
@@ -337,8 +380,27 @@ async def forget_user(
                     )
                 except Exception:
                     pass
+        operations = registry.subject_operations(cid, uid) if registry else []
         await engine.conn.commit()
+        engine._fence_rev += 1
+        engine._eligible_cache.clear()
+        engine._null_cache.clear()
+        engine._snapshot_cache.clear()
+        engine._vec_sem_cache.clear()
+        engine.invalidate_alias_cache(None if all_chats else cid)
+        recent = getattr(engine.db, "recent_ingress", {})
+        for key in list(recent):
+            if key[2] == uid and (all_chats or key[0] == cid):
+                recent.pop(key, None)
+        for tc in inv_chats:
+            engine._bump_corpus_rev(tc)
+            engine.local_dense.invalidate_chat(tc)
 
+    # No cancellation callbacks, file I/O, or vector locks inside the writer transaction.
+    receipt["cancelled_operations"] = await registry.erase_operations(operations) if operations else 0
+    receipt["file_cleanup_errors"] = await asyncio.to_thread(
+        _remove_private_files, engine.db.path.parent, paths, originals
+    ) if paths or originals else 0
     if affected_ids:
         await engine._delete_vec_items(affected_ids)
     if hasattr(engine.db, "_delete_vec_by_query"):
@@ -363,11 +425,7 @@ async def forget_user(
                     )
         except Exception as e_vdel:
             log.debug("forget_user vec_index msg/vault purge note: %s", e_vdel)
-    engine._fence_rev += 1
-    engine._eligible_cache.clear()
-    engine._null_cache.clear()
     for tc in inv_chats:
-        engine._bump_corpus_rev(tc)
         await engine.publish_world_snapshot(tc, force=True)
     emit_event(
         "memory_forget",

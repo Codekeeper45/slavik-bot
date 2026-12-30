@@ -10,6 +10,7 @@ Constitutional invariants:
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -82,8 +83,37 @@ class OperationRegistry:
 
     def __init__(self, *, max_records: int = 300, recent_terminal_ttl_sec: float = 900.0):
         self._records: dict[str, OperationRecord] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
         self._max_records = max(50, int(max_records))
         self._recent_terminal_ttl = max(60.0, float(recent_terminal_ttl_sec))
+
+    def bind_task(self, op_id: str, task: asyncio.Task) -> None:
+        """Bind the actual worker, never the calling dialogue task."""
+        self._tasks[op_id] = task
+
+        def finished(done):
+            if self._tasks.get(op_id) is done:
+                self._tasks.pop(op_id)
+                if done.cancelled():
+                    self.update(op_id, status="cancelled")
+
+        task.add_done_callback(finished)
+
+    def subject_operations(self, chat_id: int, user_id: int) -> list[str]:
+        return [key for key, rec in self._records.items()
+                if rec.user_id == user_id and (not chat_id or rec.chat_id == chat_id)]
+
+    async def erase_operations(self, ids: list[str]) -> int:
+        pending = []
+        for key in ids:
+            task = self._tasks.get(key)
+            if task is not None and task is not asyncio.current_task() and not task.done():
+                task.cancel()
+                pending.append(task)
+            self._records.pop(key, None)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        return sum(task.cancelled() for task in pending)
 
     def register(
         self,

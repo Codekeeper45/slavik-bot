@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
-title: "Наблюдаемость, 6-фазный Waterfall, Экзамен 21/21, Shadow Bench и ИИ-Оценщик"
-description: "Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v12.0 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, биллинг pricing.py (вкл. gpt-6.2-sol и stealth/tinsel-alpha), KV-кэш по моделям, 21/21 детерминированный Экзамен, 252-кейсовый каталог Shadow Bench (вкл. toster_archive_exam и mashup_exam), scripts/mashup_bench.py и ИИ-Экзаменатор."
+title: "Наблюдаемость, 6-фазный Waterfall, Экзамен (21 проверка), Shadow Bench и ИИ-Оценщик"
+description: "Уровень 3: система наблюдаемости и бенчмарков Slavik Bot v12.0 — 6-фазный Waterfall хода, SLA-тиры p50/p90/p95, биллинг pricing.py (вкл. gpt-6.2-sol и stealth/tinsel-alpha), KV-кэш по моделям, (21 проверка) детерминированный Экзамен, 252-кейсовый каталог Shadow Bench (вкл. toster_archive_exam и mashup_exam), scripts/mashup_bench.py и ИИ-Экзаменатор."
 tags:
   - telemetry
   - observability
@@ -14,7 +14,7 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-30T13:33:27.808Z
 sources:
   - id: openwiki-source-927eaccff3bc027aa54a7618
     resource: repo://scripts/replay_history.py
@@ -22,8 +22,6 @@ sources:
     resource: repo://scripts/run_ablation_exam.py
   - id: openwiki-source-d0259806d7934bf10ae6ea3e
     resource: repo://scripts/run_omni_polygon.py
-  - id: openwiki-source-2f38195307cd9aaac1f44bd6
-    resource: repo://scripts/run_slavik_exam.py
   - id: openwiki-source-29f926cdff542b89004d8a23
     resource: repo://scripts/voice_exam.py
   - id: openwiki-source-483f588e5f424fc9865733e2
@@ -50,6 +48,8 @@ sources:
     resource: repo://slavik_bot/scenes.py
   - id: openwiki-source-c67887ae62397db95336ddd0
     resource: repo://slavik_bot/shadow_bench/branch.py
+  - id: openwiki-source-bd25647f2375598e5337e0a6
+    resource: repo://slavik_bot/shadow_bench/history.py
   - id: openwiki-source-6254541335def5bd58c6051b
     resource: repo://slavik_bot/shadow_bench/perception.py
   - id: openwiki-source-aeb163aedc3d672259fcb117
@@ -58,10 +58,12 @@ sources:
     resource: repo://slavik_bot/telemetry_analytics.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+  - id: openwiki-source-39ceae106b8ff1e1fb227118
+    resource: repo://tests/test_v390_wave1_sources_receipts_privacy.py
+generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
 ---
 
-# Наблюдаемость, 6-фазный Waterfall, Экзамен 21/21, Shadow Bench и ИИ-Оценщик
+# Наблюдаемость, 6-фазный Waterfall, Экзамен (21 проверка), Shadow Bench и ИИ-Оценщик
 
 В пресете v35_24 восемь постановочных диалогов по три входа проходят через три ветки. Слепое сравнение открывается в voice.html. Для разбора маршрутов и доставки служит отдельный audit.json. Режим --dry-run подменяет ответы моделей и проверяет механизм прогона. Зачёт качества голоса остаётся за Embro.
 
@@ -134,7 +136,7 @@ flowchart TB
     MAIN["main.py maintenance_loop (старт + каждый час)"] --> SNAP["take_benchmark_snapshot() → benchmark_snapshots"]
     BENCH --> SNAP
     EXAM["«Экзамен Славика» (benchmark_suite.py: 20 det + 6 live)"] --> EVALDB[("eval_runs + eval_cases")]
-    SB["Shadow Bench v12.0 (252 кейса: A/B/C/D/F + Tier G Gauntlet + toster_archive + mashup_exam + artifact_qa)"] --> EVALDB
+    SB["Shadow Bench v12.0 (258 кейсов: A/B/C/D/F + Tier G Gauntlet + toster_archive + mashup_exam + artifact_qa)"] --> EVALDB
 
     TRACES --> WM{"Watermark: ≥25 ходов или ≥6 аномалий?"}
     WM -->|"да"| PACK["build_review_pack()"]
@@ -178,14 +180,14 @@ flowchart TB
 ### 5-столповая эволюция (`slavik_bot/evolution_scoring.py:1-406`)
 Отслеживает эволюцию по пяти честным столпам (`0..100`):
 1. **ИИ-Экзаменатор (`/30`)** — из `ai_reviews.overall_score`;
-2. **Полигон и Тесты (`/25`)** — `10` от детерминированного Экзамена 21/21 + `15` от `shadow_bench`/`polygon`/`live` (с пропорциональным масштабированием покрытия для прогонов <10 кейсов);
+2. **Полигон и Тесты (`/25`)** — `10` от детерминированного Экзамена (21 проверка) + `15` от `shadow_bench`/`polygon`/`live` (с пропорциональным масштабированием покрытия для прогонов <10 кейсов);
 3. **Память / Поиск (`/15`)** — живой `memory_graph`;
 4. **Архитектура (`/15`)** — динамический скан `inspect_codebase_architecture()` (в `v12.0`: **`11.6/15`**, `71` тестовый файл, `45` модульных файлов);
 5. **Надёжность / Опс (`/15`)** — живые `0.65 * core_llm + 0.35 * tools_grounding`.
 
 ---
 
-## Слой 4: «Экзамен Славика» (21/21) и Shadow Bench (252 кейса)
+## Слой 4: «Экзамен Славика» (21 проверка) и Shadow Bench (258 кейсов)
 
 ### Детерминированный Экзамен (`benchmark_suite.py#L76-L860` + `scripts/run_slavik_exam.py`)
 Выполняет **21** нуль-токеновых проверок (плюс 6 опциональных `--live`) в изолированной временной SQLite:
@@ -194,8 +196,24 @@ flowchart TB
 3. `v96_concurrent_wal_ro_recall_sla` — lock-free `recall_system1` через RO WAL-пул под конкурентной записью (`<80мс`);
 4. `v96_batch_sheet_adaptive_effort_and_artifact_qa` — сборка контакт-листа Vision, `choose_adaptive_reasoning_effort` и детекция пустых/битых артефактов в `artifact_qa.py`.
 
-### Shadow Branch Benchmark Engine v12.0 (`slavik_bot/shadow_bench/*`, **252 кейса** + `scripts/mashup_bench.py`)
-1. **Каталог из 252 кейсов (`benchmarks/cases/*.json`):**
+### Откат к сообщению в v39.0
+
+`prepare_case_db(context_mode="at_msg_id")` работает с копией. Граница задаётся идентификатором входного сообщения и, когда известно, его временем. Само сообщение в предысторию не входит. В режиме исторического воспроизведения `cut_history` применяет временную границу ко всем чатам.
+
+Оба пути вызывают `rewind_sources`. Из копии исчезают более поздние эмоции, досье, связи, квитанции, состояния источников и снимки мира. Проверяется происхождение полей досье в `field_meta_json`. Наличие таблиц навыков и запусков проектов проверяется по схеме. Для каждого автора оставшиеся сообщения без признака бота дают максимальные ID, время и число записей. Позиция обработки портрета сбрасывается в ноль. Эта реконструкция ограничена сохранившейся историей, которая может включать догрузки.
+
+```mermaid
+flowchart LR
+    A[Копия SQLite] --> B[Отсечение сообщений]
+    B --> C[Удаление последующих состояний]
+    C --> D[Пересчёт часов авторов]
+    D --> E[Воспроизведение хода]
+```
+
+[Схема часов и квитанций](../reference/database-and-state.md) описывает отличие реконструкции от живого входа. Тесты `test_time_travel` проверяют оба пути и сохранность исходной базы.
+
+### Shadow Branch Benchmark Engine v12.0 (`slavik_bot/shadow_bench/*`, **258 кейсов** + `scripts/mashup_bench.py`)
+1. **Каталог из 258 кейсов (`benchmarks/cases/*.json`):**
    - `16` `tier_a_regressions.json` + `62` `review_regressions_2026_12.json` (живые регрессии), `58` `field_trials_golden.json`, `10` `tier_b_transfer.json`, `28` `tier_c_frontier.json`, `43` `implicit_tools.json`, `16` `omni_gauntlet_v2.json` (`--suite gauntlet`), `14` `toster_archive_exam.json` (архив стримов Тостера) и `5` `mashup_exam.json` (конвейер архивных мешапов + отдельный прогон `scripts/mashup_bench.py` с конфигурацией `benchmarks/mashup_pipeline.json`).
 2. **Изоляция и пересылка артефактов:**
    - `shadow_bench/branch.py` использует CoW-клонирование `cp --reflink=auto` (с fallback на `shutil.copy2`) и schema-safe автосоздание чата;

@@ -13,14 +13,8 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-30T13:33:27.808Z
 sources:
-  - id: openwiki-source-924637702f9d88f8b246c052
-    resource: repo://deploy/browser/actions.mjs
-  - id: openwiki-source-c19ca4d5b23b9fbd21e2f965
-    resource: repo://deploy/browser/install.sh
-  - id: openwiki-source-5298c1842009cc3c8aa14e21
-    resource: repo://deploy/browser/start.sh
   - id: openwiki-source-f8b29e48a94c1298bd0aa689
     resource: repo://scripts/restart_guard.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
@@ -33,14 +27,12 @@ sources:
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
-  - id: openwiki-source-1064d04439b23cf047f17fd5
-    resource: repo://slavik_bot/emotion_engine.py
+  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
+    resource: repo://slavik_bot/db.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
     resource: repo://slavik_bot/forum_delivery.py
-  - id: openwiki-source-0b68bf9afe47fbec950a92df
-    resource: repo://slavik_bot/llm.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
@@ -49,8 +41,6 @@ sources:
     resource: repo://slavik_bot/memory.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
-  - id: openwiki-source-bce097d3435748dcfa62518b
-    resource: repo://slavik_bot/pricing.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
@@ -89,7 +79,7 @@ sources:
     resource: repo://tests/test_forum_delivery.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -100,6 +90,14 @@ generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
 
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
+
+## Живые сообщения и подтверждения доставки в v39.0
+
+Для живого сообщения автора `_handle_incoming` передаёт время Telegram в `ingest_live_message`. Квитанция содержит предыдущий ID и время автора в чате, разрыв в секундах и счётчик сообщений. При отсутствии предыдущей записи разрыв неизвестен. Дубликат или сообщение, пришедшее вне порядка, не увеличивает счётчик.
+
+Серия хранится отдельно по чату, теме и автору. `ingress_series_facts` собирает последовательность до указанной реплики с учётом `SERIES_WINDOW_SEC`. Пауза перед серией относится к первому сохранённому сообщению этой серии, даже когда Славика позвали только в третьем. Объём наблюдения ограничен кольцевым буфером. Признак `truncated` отмечает потерю начала на границе буфера.
+
+Результат отправки получает запись в [журнале квитанций](../reference/database-and-state.md). Фоновые арт, синтез речи и делегированная задача указывают ID операции и исходной реплики. Регистрация операции и подтверждение адреса доставки происходят раздельно. Привязка реального задания к `OperationRegistry` позволяет [отменить работу при стирании](./memory-3-and-graph.md).
 
 ## Проверка источников в v32.2
 
@@ -198,6 +196,7 @@ sequenceDiagram
     autonumber
     participant TG as Telegram MTProto (Telethon)
     participant BOT as SlavikUserbot (tg_client.py)
+    participant DB as SQLite
     participant Q as QuotaManager (quotas.py)
     participant MEM as MemoryEngine (RO WAL System 1)
     participant ASM as PromptAssembler
@@ -206,7 +205,10 @@ sequenceDiagram
     participant SEND as AntiBanSender (HTML + tg://user?id=)
     participant OBS as 6-Phase Waterfall + Diagnostics
 
-    TG->>BOT: Входящее сообщение / альбом / удаление
+    TG->>BOT: Новое сообщение автора
+    BOT->>DB: ingest_live_message
+    DB-->>BOT: IngressReceipt
+    BOT->>BOT: Сохранение квитанции серии
     BOT->>BOT: Игнор-лист (ЛС, группы, команды, реплаи) → SQLite + ContextEnrichment → _classify_trigger()
     BOT->>Q: _user_inflight + check_and_consume('msg')
     BOT->>BOT: _chat_lock(chat_id) + telemetry_scope(turn_id) [pre_turn_db_ms]
@@ -263,7 +265,7 @@ sequenceDiagram
    - Классификация: `direct` (ЛС, временный игровой пропуск `game_dm` для участников активных групповых игр при `dm.enabled = 0`, активные догадки/безумие/Растяпа в чат-играх через `classify_group_game_trigger`, реплай, `@mention`, алиас), `spontaneous` (случайный шанс с отсевом коротких 1–2-словных междометий `< 14` симв. и `< 3` слов) или `context_ai` (Decision-1). До вызова LLM `try_send_fast_game_reply()` обрабатывает механические игровые вводы (`+`/`-` в лобби, текстовые голоса, `/мояроль`, `/шепот`, лаконичные ночные выборы), а `sync_poll_vote_to_games()` синхронизирует открытые Telegram-опросы в реальном времени.
 2. **Квоты, скрытый `StyleCoach` и `PromptAssembler` (`prompt_assembler.py#L80-L410`):**
    - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы. В `v11.0` (`prompt_assembler.py#L145-L165`) при реплае через ≥2 промежуточных сообщения параллельной беседы автоматически встраивается сниппет цели `[ответ на #rid от Автор: «...»]`, чтобы основная модель не путала ветки.
-   - При включённом советнике Terra видит `style_consult` в обоих режимах. В `full` доступен и автоматический совет GLM перед ответом. В `consult_only` модель сама запрашивает каждый совет. Если выключить `style_coach_enabled`, инструмент исчезнет из списка. Проверяй список в `model.input` у Terra и факт вызова отдельно.
+   - Доступ к режимам интеллектуального совета `style_consult` сохраняется при отключении голосового StyleCoach.
 3. **Агентный цикл, Runtime Harness и протокол вклинивания `v11.2–v11.9` (`tg_client.py#L1409-L1480`, `#L4270-L4565`, `harness.py`):**
    - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 900.0`** (поднято в `v11.7` под тяжёлые видеомонтажи), `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), внешний таймаут `600.0` для `video_director`, `420.0` для `python_repl` и `150.0` для остальных инструментов.
    - `TurnLedger`, `BeforeToolRegistry`, неразрушающее сжатие `res#N` и grounding retry (`_detect_ungrounded_claim`).

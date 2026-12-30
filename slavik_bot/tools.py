@@ -1513,6 +1513,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                         bg_sid, "voice",
                         f"Голосовое ({eff_p_bg}/{eff_m_bg}, voice_id={eff_v_bg}): {txt[:400]}",
                     )
+                    from .flight import save_receipts
+                    async with c.db._write_lock:
+                        await save_receipts(
+                            c.db.conn, c.chat_id, c.turn_id, [bg_sid], [], requester_id=c.sender_id,
+                            operation_id=_tts_op_id, source_msg_id=c.msg_id, delivery_kind="tts",
+                            target_thread=c.delivery_topic,
+                        )
+                        await c.db.conn.commit()
                     _ops_reg.update(
                         _tts_op_id, status="done", stage="delivered",
                         delivered_revision=1, delivered_msg_id=int(bg_sid or 0),
@@ -1522,6 +1530,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     _ops_reg.update(_tts_op_id, status="failed", stage="error", note=str(_bg_e)[:140])
 
             _bg_t = asyncio.create_task(_bg_tts_job())
+            _ops_reg.bind_task(_tts_op_id, _bg_t)
             _bg_set = getattr(c, "live_bg_tasks", None)
             if isinstance(_bg_set, set):
                 _bg_set.add(_bg_t)

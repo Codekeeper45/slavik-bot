@@ -327,9 +327,14 @@ async def test_3_archive_slot_erasure_fences_word_boundary_aliases_and_defrag_is
                 chat_id=0, family="experience", kind="lesson", subject_user_id=303,
                 statement="Глобальный урок про Юзер 303", salience=9,
             )
+            await eng.upsert_memory_item(
+                chat_id=0, family="experience", kind="lesson", mentioned_user_ids=[303],
+                statement="Общий урок встречи", salience=9,
+            )
             await eng.refresh_global_snapshots()
             s2_before = await eng.recall_system1(chat_id=c2, query="привет")
-            assert "Юзер 303" in s2_before.stable_world_block
+            assert "Юзер 303" not in s2_before.stable_world_block
+            assert "Общий урок встречи" in s2_before.stable_world_block
 
             await eng.forget_user(chat_id=c1, user_id=303, all_chats=True)
             rel_open = await eng.memory_open(chat_id=c1, ref=str(f_keep["id"]), view="related")
@@ -338,6 +343,7 @@ async def test_3_archive_slot_erasure_fences_word_boundary_aliases_and_defrag_is
                 f"Erased/fenced user leaked in memory_open(related): {rel_open}"
             )
             s2_after = await eng.recall_system1(chat_id=c2, query="привет")
+            assert "Общий урок встречи" not in s2_after.stable_world_block
             assert "Юзер 303" not in s2_after.stable_world_block, (
                 f"Forgotten user lingered in ChatTwo cached snapshot: {s2_after.stable_world_block!r}"
             )

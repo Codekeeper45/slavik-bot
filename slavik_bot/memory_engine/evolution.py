@@ -187,6 +187,7 @@ async def _insert_self_evidence(
     now: float,
 ) -> None:
     try:
+        from .schema import source_revision
         m_mid = re.search(r"#(\d+)", str(evidence_ref or ""))
         msg_id = int(m_mid.group(1)) if m_mid else 0
         ev_key = f"self:{origin}:{evidence_ref or uuid.uuid4().hex[:10]}:{int(now * 1000)}"[:160]
@@ -194,8 +195,9 @@ async def _insert_self_evidence(
             """INSERT OR IGNORE INTO memory_evidence
                (item_version_id, chat_id, msg_id, content_rev, speaker_user_id, polarity,
                 authority_tier, source_event_key, snippet, created_at)
-               VALUES (?, ?, ?, 1, 0, 1, ?, ?, ?, ?)""",
-            (int(item_id), int(scope_chat_id), msg_id, int(authority_tier), ev_key, str(evidence_ref or origin)[:180], now),
+               VALUES (?, ?, ?, ?, 0, 1, ?, ?, ?, ?)""",
+            (int(item_id), int(scope_chat_id), msg_id, await source_revision(conn, scope_chat_id, msg_id, now),
+             int(authority_tier), ev_key, str(evidence_ref or origin)[:180], now),
         )
     except Exception:
         pass

@@ -5,9 +5,44 @@ import logging
 import json
 import re
 import time
+from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
 import aiosqlite
+
+
+@dataclass(frozen=True, slots=True)
+class IngressReceipt:
+    chat_id: int
+    thread_id: int
+    sender_id: int
+    msg_id: int
+    inserted: bool
+    message_ts: float
+    previous_msg_id: int
+    previous_msg_ts: float
+    gap_sec: float | None
+    msg_seq: int
+    portrait_cursor: int
+    content_rev: int
+
+
+_MESSAGE_UPSERT = """
+INSERT INTO messages
+(chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id, buttons_json)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM memory_source_state WHERE chat_id=?1 AND msg_id=?2 AND availability='erased')
+ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+    sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
+    reply_to_msg_id = COALESCE(messages.reply_to_msg_id, excluded.reply_to_msg_id),
+    text = CASE WHEN messages.content_rev = 1 AND messages.edit_ts = 0 AND excluded.text != ''
+                THEN excluded.text ELSE messages.text END,
+    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
+    media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END,
+    buttons_json = CASE WHEN excluded.buttons_json != '' THEN excluded.buttons_json ELSE messages.buttons_json END
+"""
 
 
 def _norm_text(s: str) -> str:
@@ -150,6 +185,8 @@ CREATE TABLE IF NOT EXISTS messages (
     media_desc TEXT NOT NULL DEFAULT '',
     is_bot INTEGER NOT NULL DEFAULT 0,
     ts REAL NOT NULL,
+    content_rev INTEGER NOT NULL DEFAULT 1,
+    edit_ts REAL NOT NULL DEFAULT 0.0,
     UNIQUE(chat_id, msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts DESC);
@@ -773,6 +810,8 @@ CREATE INDEX IF NOT EXISTS idx_group_calls_chat_ts ON chat_group_calls(chat_id, 
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
+    ("messages", "content_rev", "INTEGER NOT NULL DEFAULT 1"),
+    ("messages", "edit_ts", "REAL NOT NULL DEFAULT 0.0"),
     ("model_usage_log", "operation", "TEXT NOT NULL DEFAULT ''"),
     ("model_usage_log", "error_kind", "TEXT NOT NULL DEFAULT ''"),
     ("model_usage_log", "http_status", "INTEGER"),
@@ -1208,6 +1247,8 @@ class Database:
             pass
 
     async def _apply_migrations(self) -> None:
+        from .memory_engine.schema import ensure_source_schema
+        await ensure_source_schema(self.conn)
         cols_cache: dict[str, set[str]] = {}
         for table, col, ddl in MIGRATIONS:
             if table not in cols_cache:
@@ -1477,64 +1518,140 @@ class Database:
         prune: bool = True,
         buttons_json: str = "",
     ) -> None:
-        now = ts or time.time()
+        async with self._write_lock:
+            pruned = await self._save_message_locked(
+                chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id,
+                text, media_type, media_desc, is_bot, ts, max_keep, thread_id, prune, buttons_json,
+            )
+            if commit:
+                await self.conn.commit()
+        if pruned:
+            async with self._vec_lock, self._write_lock:
+                await self._prune_message_vectors_locked(chat_id, pruned)
+                await self.conn.commit()
+
+    async def ingest_live_message(
+        self,
+        chat_id: int,
+        msg_id: int,
+        sender_id: int,
+        sender_name: str,
+        sender_username: str,
+        reply_to_msg_id: Optional[int],
+        text: str,
+        media_type: str = "",
+        media_desc: str = "",
+        is_bot: bool = False,
+        ts: Optional[float] = None,
+        max_keep: int = 4000,
+        thread_id: int = 0,
+        prune: bool = True,
+        buttons_json: str = "",
+    ) -> IngressReceipt:
+        """Live ingress only. History and edits never advance the per-author clock."""
+        ts = time.time() if ts is None else float(ts)
+        # Only the pruning cadence needs the vector lock. Always acquire it before the writer.
+        vector_guard = self._vec_lock if prune and msg_id % 100 == 0 else nullcontext()
+        async with vector_guard, self._write_lock:
+            existing = await (await self.conn.execute(
+                """SELECT content_rev,ts FROM messages WHERE chat_id=? AND msg_id=?
+                   UNION ALL SELECT content_rev,? FROM memory_source_state
+                   WHERE chat_id=? AND msg_id=? AND availability='erased' LIMIT 1""",
+                (chat_id, msg_id, ts, chat_id, msg_id),
+            )).fetchone()
+            pruned = await self._save_message_locked(
+                chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id,
+                text, media_type, media_desc, is_bot, ts, max_keep, thread_id, prune, buttons_json,
+            )
+            prev_mid = seq = cursor = 0
+            prev_ts = 0.0
+            gap = None
+            if sender_id > 0 and not is_bot:
+                row = await (await self.conn.execute(
+                    """SELECT last_msg_id,last_msg_ts,msg_seq,portrait_cursor
+                       FROM chat_people_directory WHERE chat_id=? AND user_id=?""", (chat_id, sender_id)
+                )).fetchone()
+                if row:
+                    prev_mid, prev_ts, seq, cursor = row
+                if existing is None and msg_id > prev_mid and ts >= prev_ts:
+                    gap = ts - prev_ts if prev_mid else None
+                    seq += 1
+                    await self.conn.execute(
+                        """INSERT INTO chat_people_directory(chat_id,user_id,last_msg_id,last_msg_ts,msg_seq)
+                           VALUES(?,?,?,?,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                           last_msg_id=excluded.last_msg_id,last_msg_ts=excluded.last_msg_ts,msg_seq=excluded.msg_seq""",
+                        (chat_id, sender_id, msg_id, ts, seq),
+                    )
+            if pruned:
+                await self._prune_message_vectors_locked(chat_id, pruned)
+            await self.conn.commit()
+            receipt = IngressReceipt(
+                chat_id, int(thread_id or 0), sender_id, msg_id, existing is None,
+                existing["ts"] if existing else ts, prev_mid, prev_ts, gap, seq, cursor,
+                existing["content_rev"] if existing else 1,
+            )
+        return receipt
+
+    async def _save_message_locked(
+        self,
+        chat_id: int,
+        msg_id: int,
+        sender_id: int,
+        sender_name: str,
+        sender_username: str,
+        reply_to_msg_id: Optional[int],
+        text: str,
+        media_type: str = "",
+        media_desc: str = "",
+        is_bot: bool = False,
+        ts: Optional[float] = None,
+        max_keep: int = 4000,
+        thread_id: int = 0,
+        prune: bool = True,
+        buttons_json: str = "",
+    ) -> list[int]:
+        now = time.time() if ts is None else float(ts)
         # Upsert that PRESERVES the original timestamp / reply link / description of an already stored
         # message (re-saving a message to attach a media description must not move it to the end of the
         # history or drop who it replied to).
         pruned_mids: list[int] = []
-        async with self._write_lock:
-            await self.conn.execute(
+        await self.conn.execute(
+            _MESSAGE_UPSERT,
+            (
+                chat_id, msg_id, sender_id, sender_name or "", sender_username or "",
+                reply_to_msg_id, text or "", media_type or "", media_desc or "",
+                1 if is_bot else 0, now, int(thread_id or 0), buttons_json or "",
+            ),
+        )
+        if prune and msg_id % 100 == 0:
+            pcur = await self.conn.execute(
                 """
-                INSERT INTO messages
-                (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id, buttons_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
-                    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-                    sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
-                    reply_to_msg_id = COALESCE(messages.reply_to_msg_id, excluded.reply_to_msg_id),
-                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
-                    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
-                    media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END,
-                    buttons_json = CASE WHEN excluded.buttons_json != '' THEN excluded.buttons_json ELSE messages.buttons_json END
+                SELECT msg_id FROM messages WHERE chat_id = ? AND id NOT IN (
+                    SELECT id FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?
+                )
                 """,
-                (
-                    chat_id, msg_id, sender_id, sender_name or "", sender_username or "",
-                    reply_to_msg_id, text or "", media_type or "", media_desc or "",
-                    1 if is_bot else 0, now, int(thread_id or 0), buttons_json or "",
-                ),
+                (chat_id, chat_id, max_keep),
             )
-            if prune and msg_id % 100 == 0:
-                pcur = await self.conn.execute(
+            pruned_mids = [int(r["msg_id"]) for r in await pcur.fetchall()]
+            if pruned_mids:
+                await self.conn.execute(
                     """
-                    SELECT msg_id FROM messages WHERE chat_id = ? AND id NOT IN (
+                    DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
                         SELECT id FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?
                     )
                     """,
                     (chat_id, chat_id, max_keep),
                 )
-                pruned_mids = [int(r["msg_id"]) for r in await pcur.fetchall()]
-                if pruned_mids:
-                    await self.conn.execute(
-                        """
-                        DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
-                            SELECT id FROM messages WHERE chat_id = ? ORDER BY ts DESC LIMIT ?
-                        )
-                        """,
-                        (chat_id, chat_id, max_keep),
-                    )
-            if commit:
-                await self.conn.commit()
-        if pruned_mids:
-            async with self._vec_lock:
-                async with self._write_lock:
-                    for i in range(0, len(pruned_mids), 400):
-                        chunk = pruned_mids[i : i + 400]
-                        ph = ",".join("?" for _ in chunk)
-                        await self._delete_vec_by_query_locked(
-                            f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph})",
-                            [int(chat_id), *chunk],
-                        )
-                    await self.conn.commit()
+        return pruned_mids
+
+    async def _prune_message_vectors_locked(self, chat_id: int, pruned_mids: list[int]) -> None:
+        for i in range(0, len(pruned_mids), 400):
+            chunk = pruned_mids[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            await self._delete_vec_by_query_locked(
+                f"chat_id = ? AND kind = 'msg' AND ref_id IN ({ph})",
+                [int(chat_id), *chunk],
+            )
 
     async def save_messages_batch(
         self,
@@ -1544,23 +1661,9 @@ class Database:
         if not rows:
             return 0
         async with self._write_lock:
-            await self.conn.executemany(
-                """
-                INSERT INTO messages
-                (chat_id, msg_id, sender_id, sender_name, sender_username, reply_to_msg_id, text, media_type, media_desc, is_bot, ts, thread_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
-                    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-                    sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE messages.sender_username END,
-                    reply_to_msg_id = COALESCE(messages.reply_to_msg_id, excluded.reply_to_msg_id),
-                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE messages.text END,
-                    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
-                    media_desc = CASE WHEN excluded.media_desc != '' THEN excluded.media_desc ELSE messages.media_desc END
-                """,
-                rows,
-            )
+            cur = await self.conn.executemany(_MESSAGE_UPSERT, ((*row, "") for row in rows))
             await self.conn.commit()
-        return len(rows)
+        return cur.rowcount
 
     async def get_recent_messages(
         self, chat_id: int, limit: int = 80, thread_id: Optional[int] = None
@@ -1928,23 +2031,25 @@ class Database:
             return (cur.rowcount or 0) > 0
 
     async def update_message_text(
-        self, chat_id: int, msg_id: int, text: str, *, buttons_json: Optional[str] = None
+        self, chat_id: int, msg_id: int, text: str, *, buttons_json: Optional[str] = None, edit_ts: float | None = None
     ) -> bool:
         """Apply a Telegram edit to the stored copy and invalidate/sync its hybrid search index."""
         new_text = text or ""
         async with self._vec_lock:
             async with self._write_lock:
-                if buttons_json is not None:
-                    cur = await self.conn.execute(
-                        "UPDATE messages SET text = ?, buttons_json = ? WHERE chat_id = ? AND msg_id = ?",
-                        (new_text, buttons_json or "", chat_id, msg_id),
-                    )
-                else:
-                    cur = await self.conn.execute(
-                        "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?", (new_text, chat_id, msg_id)
-                    )
-                updated = (cur.rowcount or 0) > 0
+                from .memory_engine.schema import source_revision
+                stamp = time.time() if edit_ts is None else float(edit_ts)
+                cur = await self.conn.execute(
+                    """UPDATE messages SET text=?, buttons_json=COALESCE(?,buttons_json),
+                           content_rev=content_rev+(text<>?), edit_ts=?
+                       WHERE chat_id=? AND msg_id=? AND edit_ts<=?
+                         AND (text<>? OR buttons_json<>COALESCE(?,buttons_json) OR edit_ts<?)
+                       RETURNING content_rev""",
+                    (new_text, buttons_json, new_text, stamp, chat_id, msg_id, stamp, new_text, buttons_json, stamp),
+                )
+                updated = await cur.fetchone() is not None
                 if updated:
+                    await source_revision(self.conn, chat_id, msg_id, stamp, "edited")
                     vcur = await self.conn.execute(
                         "SELECT id, author FROM vec_index WHERE chat_id = ? AND kind = 'msg' AND ref_id = ?",
                         (int(chat_id), int(msg_id)),
@@ -2007,6 +2112,9 @@ class Database:
         deleted = 0
         async with self._vec_lock:
             async with self._write_lock:
+                from .memory_engine.schema import source_revision
+                for mid in ids:
+                    await source_revision(self.conn, chat_id, mid, time.time(), "erased")
                 await self.flight.erase_locked(chat_id, ids)
                 for i in range(0, len(ids), 400):
                     chunk = ids[i : i + 400]
@@ -2091,6 +2199,12 @@ class Database:
     async def clear_chat_context(self, chat_id: int) -> None:
         async with self._vec_lock:
             async with self._write_lock:
+                await self.conn.execute(
+                    """INSERT INTO memory_source_state(chat_id,msg_id,content_rev,speaker_user_id,thread_id,availability,updated_at)
+                       SELECT chat_id,msg_id,content_rev,sender_id,thread_id,'erased',? FROM messages WHERE chat_id=?
+                       ON CONFLICT(chat_id,msg_id) DO UPDATE SET availability='erased',updated_at=excluded.updated_at""",
+                    (time.time(), chat_id),
+                )
                 await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
                 await self.conn.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
                 await self.conn.execute("DELETE FROM emotion_state WHERE chat_id=?", (chat_id,))
@@ -5041,12 +5155,18 @@ class Database:
         anomaly_score: int = 0,
         efficiency: Optional[dict[str, Any]] = None,
         phases: Optional[dict[str, Any]] = None,
+        operation_id: str = "",
+        delivery_kind: str = "dialogue",
+        delivery_revision: int = 1,
+        delivery_group_id: str = "",
+        source_msg_id: int = 0,
     ) -> int:
         from .flight import record, clean, save_receipts
         from .telemetry import current_turn_id
         import uuid
         turn_id = turn_id or uuid.uuid4().hex[:16]
         reasoning_preview = ""
+        delivery_steps = steps
         if chat_id > 0:
             trigger_text = final_text = ""
             # Preserve strictly non-PII diagnostic counters for DM observability (0 text/quotes/ids!)
@@ -5114,7 +5234,12 @@ class Database:
                     json.dumps(phases or {}, ensure_ascii=False, default=str, separators=(",", ":")),
                 ),
             )
-            await save_receipts(self.conn,chat_id,turn_id,sent_msg_ids,steps)
+            await save_receipts(
+                self.conn, chat_id, turn_id, sent_msg_ids, delivery_steps, requester_id=user_id,
+                operation_id=operation_id, source_msg_id=source_msg_id or trigger_msg_id,
+                delivery_kind=delivery_kind, delivery_group_id=delivery_group_id,
+                delivery_revision=delivery_revision,
+            )
             await self.conn.commit()
             return int(cur.lastrowid or 0)
 

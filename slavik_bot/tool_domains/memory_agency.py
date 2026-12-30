@@ -565,14 +565,14 @@ async def handle_memory_tool(
                     return res_e
                 # 11.12: remember gave id 12434, Slavik opened «E-12434»: the record lives under #12434
                 res_m = await c.memory_engine.memory_open(
-                    chat_id=c.chat_id, ref=r_clean, view=view_s, extra_peer_chat_ids=_open_peer_ids
+                    chat_id=c.chat_id, ref=r_clean, view=view_s, extra_peer_chat_ids=_open_peer_ids, user_id=c.sender_id
                 )
                 if res_m.get("ok"):
                     res_m["note"] = f"{r_clean} нет среди записей опыта; открыта запись памяти #{res_m.get('id')}"
                     return res_m
                 return res_e
             return await c.memory_engine.memory_open(
-                chat_id=c.chat_id, ref=r_clean, view=view_s, extra_peer_chat_ids=_open_peer_ids
+                chat_id=c.chat_id, ref=r_clean, view=view_s, extra_peer_chat_ids=_open_peer_ids, user_id=c.sender_id
             )
 
         if len(refs_in) >= 2:

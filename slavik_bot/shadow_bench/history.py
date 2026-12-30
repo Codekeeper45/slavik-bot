@@ -130,6 +130,54 @@ def clean_seed(conn: sqlite3.Connection, start):
     conn.commit()
 
 
+def rewind_sources(conn: sqlite3.Connection, cid: int, mid: int, ts: float | None, *, all_chats=False):
+    """Run after cutting messages. Older shadow seeds can lack any of these tables."""
+    for table in ("emotion_state", "entity_dossiers", "entity_relations", "delivery_receipts",
+                  "memory_source_state", "operational_skills", "project_runs", "memory_snapshots"):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if not cols:
+            continue
+        scope = next((c for c in ("scope_chat_id", "chat_id", "source_chat_id") if c in cols), None)
+        clauses, params = [], []
+        if scope:
+            for col in ("last_msg_id", "msg_id", "source_msg_id", "trigger_msg_id", "origin_msg_id"):
+                if col in cols:
+                    source = "COALESCE(NULLIF(source_chat_id,0),chat_id)" if (
+                        col == "source_msg_id" and {"source_chat_id", "chat_id"} <= cols
+                    ) else scope
+                    clauses.append(f"({source}=? AND {col}>=?)")
+                    params.extend((cid, mid))
+        if "field_meta_json" in cols:
+            clauses.append(f"""({scope}=? AND EXISTS (SELECT 1 FROM json_tree(
+                CASE WHEN json_valid(field_meta_json) THEN field_meta_json ELSE '{{}}' END)
+                WHERE key='msg_id' AND CAST(value AS INTEGER)>=?))""")
+            params.extend((cid, mid))
+        if ts:
+            for col in ("last_ts", "updated_at", "created_at", "ts", "started_at", "finished_at", "published_at"):
+                if col in cols:
+                    if not all_chats and scope:
+                        clauses.append(f"({scope}=? AND {col}>=?)")
+                        params.extend((cid, ts))
+                    else:
+                        clauses.append(f"{col}>=?")
+                        params.append(ts)
+        if not clauses:
+            clauses = [f"{scope}=?" if scope and not all_chats else "1"]
+            params = [cid] if scope and not all_chats else []
+        conn.execute(f"DELETE FROM {table} WHERE " + " OR ".join(clauses), params)
+
+    fields = {r[1] for r in conn.execute("PRAGMA table_info(chat_people_directory)")}
+    if {"last_msg_id", "last_msg_ts", "msg_seq", "portrait_cursor"} <= fields:
+        # A portrait observation cannot be proved from message count alone.
+        conn.execute("""UPDATE chat_people_directory SET last_msg_id=0,last_msg_ts=0,msg_seq=0,portrait_cursor=0
+                        WHERE ? OR chat_id=?""", (all_chats, cid))
+        conn.execute("""INSERT INTO chat_people_directory(chat_id,user_id,last_msg_id,last_msg_ts,msg_seq)
+                        SELECT chat_id,sender_id,max(msg_id),max(ts),count(*) FROM messages
+                        WHERE (? OR chat_id=?) AND sender_id>0 AND is_bot=0 GROUP BY chat_id,sender_id
+                        ON CONFLICT(chat_id,user_id) DO UPDATE SET last_msg_id=excluded.last_msg_id,
+                            last_msg_ts=excluded.last_msg_ts,msg_seq=excluded.msg_seq""", (all_chats, cid))
+
+
 def cut_history(conn: sqlite3.Connection, case):
     """Run on an expendable private copy. Trim every chat, including search surfaces."""
     cid, mid, ts = (case[k] for k in ("chat_id", "origin_msg_id", "origin_ts"))
@@ -158,7 +206,7 @@ def cut_history(conn: sqlite3.Connection, case):
         "ts": "usage_window chat_feedback message_reactions chat_group_calls owner_manual_msgs",
         "edited_at": "message_edits",
         "valid_from": "entity_aliases",
-        "updated_at": "chat_summaries lore game_sessions game_scores memory_source_state visual_entities "
+        "updated_at": "chat_summaries lore game_sessions game_scores visual_entities "
         "media_ocr_index chat_pins user_context_profiles chat_member_roles chat_polls "
         "chat_people_directory self_evolution skill_drafts",
         "created_at": "stickers media_vault memory_evidence memory_derivations memory_edges memory_verified_uses "
@@ -166,7 +214,8 @@ def cut_history(conn: sqlite3.Connection, case):
         "memory_media_links sent_media_log",
     }.items():
         for table in tables.split():
-            conn.execute(f"DELETE FROM {table} WHERE {column}>=?", (ts,))
+            if any(r[1] == column for r in conn.execute(f"PRAGMA table_info({table})")):
+                conn.execute(f"DELETE FROM {table} WHERE {column}>=?", (ts,))
     conn.execute(
         """DELETE FROM memory_items WHERE authored_at>=? OR recorded_at>=? OR modified_at>=?
         OR id IN (SELECT item_version_id FROM memory_evidence WHERE chat_id=? AND msg_id>=?)""",
@@ -192,6 +241,7 @@ def cut_history(conn: sqlite3.Connection, case):
     conn.execute(
         "DELETE FROM media_ocr_fts WHERE (source_kind,source_ref) NOT IN (SELECT source_kind,source_ref FROM media_ocr_index)"
     )
+    rewind_sources(conn, cid, mid, ts, all_chats=True)
     # A topic id is known only through messages visible at this point. Do not invent titles.
     topics = {
         r[0]

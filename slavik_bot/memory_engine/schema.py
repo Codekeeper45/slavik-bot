@@ -9,17 +9,7 @@ LEGACY_MEMORY_TABLES: tuple[str, ...] = (
     "experience_journal",
 )
 
-MEMORY3_DDL = """
--- Durable monotonic pair-epochs per (chat_id, user_id) for erasure fencing (chat_id=0 => global)
-CREATE TABLE IF NOT EXISTS memory_epochs (
-    chat_id    INTEGER NOT NULL,
-    user_id    INTEGER NOT NULL,
-    epoch      INTEGER NOT NULL DEFAULT 1,
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (chat_id, user_id)
-);
-
--- L0 source state tracking (detects edits, expiration, and erasures cleanly)
+SOURCE_DDL = """-- L0 source state tracking (detects edits, expiration, and erasures cleanly)
 CREATE TABLE IF NOT EXISTS memory_source_state (
     chat_id         INTEGER NOT NULL,
     msg_id          INTEGER NOT NULL,
@@ -30,6 +20,70 @@ CREATE TABLE IF NOT EXISTS memory_source_state (
     availability    TEXT NOT NULL DEFAULT 'available', -- available | edited | expired | erased
     updated_at      REAL NOT NULL,
     PRIMARY KEY (chat_id, msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_people_directory (
+    chat_id      INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    username     TEXT NOT NULL DEFAULT '',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    prev_names   TEXT NOT NULL DEFAULT '[]',
+    last_seen_ts REAL NOT NULL DEFAULT 0.0,
+    msg_count    INTEGER NOT NULL DEFAULT 0,
+    updated_at   REAL NOT NULL DEFAULT 0.0,
+    last_msg_id INTEGER NOT NULL DEFAULT 0,
+    last_msg_ts REAL NOT NULL DEFAULT 0.0,
+    msg_seq INTEGER NOT NULL DEFAULT 0,
+    portrait_cursor INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_people_dir_chat
+    ON chat_people_directory(chat_id, last_seen_ts DESC);
+
+"""
+
+
+async def ensure_source_schema(conn):
+    """Shared by early Telegram ingress and the standalone memory bootstrap."""
+    await conn.executescript(SOURCE_DDL)
+    cols = {row[1] for row in await (await conn.execute("PRAGMA table_info(chat_people_directory)")).fetchall()}
+    for name in ("last_msg_id", "last_msg_ts", "msg_seq", "portrait_cursor"):
+        if name not in cols:
+            spec = "REAL NOT NULL DEFAULT 0.0" if name == "last_msg_ts" else "INTEGER NOT NULL DEFAULT 0"
+            await conn.execute(f"ALTER TABLE chat_people_directory ADD COLUMN {name} {spec}")
+
+
+async def source_revision(conn, cid, mid, now, availability="available"):
+    """Materialize only referenced sources. An erased source cannot be revived by stale evidence."""
+    if not mid:
+        return 1
+    cur = await conn.execute(
+        """INSERT INTO memory_source_state
+           (chat_id,msg_id,content_rev,speaker_user_id,thread_id,availability,updated_at)
+           SELECT ?,?,COALESCE(m.content_rev,1),COALESCE(m.sender_id,0),COALESCE(m.thread_id,0),?,?
+           FROM (SELECT 1) LEFT JOIN messages m ON m.chat_id=? AND m.msg_id=? WHERE 1
+           ON CONFLICT(chat_id,msg_id) DO UPDATE SET
+             content_rev=max(content_rev,excluded.content_rev),
+             speaker_user_id=COALESCE(NULLIF(excluded.speaker_user_id,0),speaker_user_id),
+             thread_id=COALESCE(NULLIF(excluded.thread_id,0),thread_id),
+             availability=CASE WHEN availability='erased' OR excluded.availability='available'
+                               THEN availability ELSE excluded.availability END,
+             updated_at=excluded.updated_at
+           RETURNING content_rev""",
+        (cid, mid, availability, now, cid, mid),
+    )
+    return int((await cur.fetchone())[0])
+
+
+MEMORY3_DDL = SOURCE_DDL + """
+-- Durable monotonic pair-epochs per (chat_id, user_id) for erasure fencing (chat_id=0 => global)
+CREATE TABLE IF NOT EXISTS memory_epochs (
+    chat_id    INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    epoch      INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
 );
 
 -- Unified versioned canonical memory items (L1 atomic, L2 situation, L3 portrait/culture, experience)
@@ -408,21 +462,6 @@ CREATE TABLE IF NOT EXISTS chat_window_state (
 );
 
 -- Search 2.0: Lightweight per-chat people directory (names, usernames, nicknames/aliases — ~50KB, zero full-chat dump!)
-CREATE TABLE IF NOT EXISTS chat_people_directory (
-    chat_id      INTEGER NOT NULL,
-    user_id      INTEGER NOT NULL,
-    display_name TEXT NOT NULL DEFAULT '',
-    username     TEXT NOT NULL DEFAULT '',
-    aliases_json TEXT NOT NULL DEFAULT '[]',
-    prev_names   TEXT NOT NULL DEFAULT '[]',
-    last_seen_ts REAL NOT NULL DEFAULT 0.0,
-    msg_count    INTEGER NOT NULL DEFAULT 0,
-    updated_at   REAL NOT NULL DEFAULT 0.0,
-    PRIMARY KEY (chat_id, user_id)
-);
-CREATE INDEX IF NOT EXISTS idx_people_dir_chat
-    ON chat_people_directory(chat_id, last_seen_ts DESC);
-
 -- Search Working Memory sliding window (persists recent search/investigation findings across turns & feeds Dream)
 CREATE TABLE IF NOT EXISTS search_findings (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,

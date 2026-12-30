@@ -1424,6 +1424,8 @@ class BackgroundTaskManager:
                 started_at=job.created_at,
             )
         job._asyncio_task = asyncio.create_task(_runner(), name=f"bg_task_{jid}")
+        if _ops is not None:
+            _ops.bind_task(jid, job._asyncio_task)
         return {
             "ok": True,
             "job_id": jid,
@@ -2212,7 +2214,11 @@ async def _save_worker_receipts(db, job):
     from .flight import save_receipts
     async with db._write_lock:
         try:
-            await save_receipts(db.conn, job.chat_id, job.origin_turn_id, job.sent_msg_ids, [])
+            await save_receipts(
+                db.conn, job.chat_id, job.origin_turn_id, job.sent_msg_ids, [],
+                requester_id=job.sender_id, operation_id=job.job_id, source_msg_id=job.msg_id,
+                delivery_kind="background_task", target_thread=job.delivery_topic,
+            )
             await db.conn.commit()
         except BaseException:
             await db.conn.rollback()

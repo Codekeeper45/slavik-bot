@@ -13,9 +13,9 @@ import time
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from PIL import Image, ImageOps
 from telethon import events, utils as tl_utils
@@ -77,7 +77,7 @@ from .context_enrichment import (
     is_meaningful_edit,
     real_reply_to_msg_id,
 )
-from .db import Database
+from .db import Database, IngressReceipt
 from .media_utils import download_best_visual, unwrap_story_media
 from .diagnostics import DiagnosticsMonitor
 from .pricing import estimate_usage_cost, evaluate_turn_anomalies, normalize_tool_signature
@@ -343,6 +343,9 @@ class SlavikUserbot:
         from .operation_registry import OperationRegistry
 
         self.ops = OperationRegistry()
+        self.db.operation_registry = self.ops
+        self._recent_ingress: OrderedDict[tuple[int, int, int], deque[IngressReceipt]] = OrderedDict()
+        self.db.recent_ingress = self._recent_ingress
         self.stream_moments = StreamMoments(settings, db, llm)
         self.music = MusicStudio(settings, db, llm)
         self.browser_agent = BrowserAgentManager(self)
@@ -529,6 +532,34 @@ class SlavikUserbot:
     # queued for those messages do not run. No waiting is added anywhere.
     SERIES_MAX_MSGS = 6
     SERIES_WINDOW_SEC = 600.0
+
+    def _remember_ingress(self, receipt: IngressReceipt) -> None:
+        if not receipt.inserted or not receipt.msg_seq or (
+            receipt.previous_msg_id and receipt.gap_sec is None
+        ):
+            return
+        key = (receipt.chat_id, receipt.thread_id, receipt.sender_id)
+        ring = self._recent_ingress.setdefault(key, deque(maxlen=64))
+        ring.append(receipt)
+        self._recent_ingress.move_to_end(key)
+        while len(self._recent_ingress) > 1024:
+            self._recent_ingress.popitem(last=False)
+
+    def ingress_series_facts(self, chat_id: int, thread_id: int, sender_id: int, msg_id: int = 0) -> dict[str, Any]:
+        """Only observed messages through the trigger, including non-triggering ones."""
+        ring = self._recent_ingress.get((chat_id, thread_id, sender_id), ())
+        rows = sorted((r for r in ring if not msg_id or r.msg_id <= msg_id), key=lambda r: r.msg_seq)
+        if not rows or (msg_id and rows[-1].msg_id != msg_id):
+            return {}
+        start = len(rows) - 1
+        while start and rows[start].message_ts - rows[start - 1].message_ts <= self.SERIES_WINDOW_SEC:
+            start -= 1
+        first = rows[start]
+        truncated = start == 0 and len(rows) == getattr(ring, "maxlen", None) and (
+            first.gap_sec is not None and first.gap_sec <= self.SERIES_WINDOW_SEC
+        )
+        return {"msg_ids": [r.msg_id for r in rows[start:]], "msg_seq": rows[-1].msg_seq,
+                "gap_before_series_sec": None if truncated else first.gap_sec, "truncated": truncated}
 
     def _series_map(self) -> dict[tuple[int, int], dict[str, Any]]:
         return self.__dict__.setdefault("_series_cover", {})
@@ -1586,6 +1617,15 @@ class SlavikUserbot:
                     new_txt = extract_text_with_entity_urls(event.message)
                     row_before = await self.db.get_message_by_id(cid_e, mid_e)
                     old_txt = str((row_before or {}).get("text") or "")
+                    from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
+                    stamp = getattr(event.message, "edit_date", None)
+                    updated = await self.db.update_message_text(
+                        cid_e, mid_e, new_txt,
+                        buttons_json=serialize_buttons_json(extract_buttons_from_message(event.message)),
+                        edit_ts=stamp.timestamp() if stamp else None,
+                    )
+                    if not updated:
+                        return
                     if row_before and not row_before.get("is_bot") and is_meaningful_edit(old_txt, new_txt):
                         if hasattr(self.db, "record_message_edit"):
                             try:
@@ -1599,9 +1639,6 @@ class SlavikUserbot:
                                 )
                             except Exception:
                                 pass
-                    from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
-                    new_btns_e = serialize_buttons_json(extract_buttons_from_message(event.message))
-                    await self.db.update_message_text(cid_e, mid_e, new_txt, buttons_json=new_btns_e)
                     row_e = await self.db.get_message_by_id(cid_e, mid_e)
                     if row_e and (new_txt.strip() or (row_e.get("media_desc") or "").strip()):
                         self._spawn_bg(
@@ -1689,7 +1726,7 @@ class SlavikUserbot:
                 if fname and fname.lower() not in (f"{perf} - {title}".lower(), title.lower()):
                     meta_parts.append(f"[файл: {fname}]")
                 return "аудио", " ".join(meta_parts).strip()
-            doc_sz = int(getattr(doc, "size", 0) or 0)
+            doc_sz = int(getattr(media.document, "size", 0) or 0)
             sz_bit = (f" ({doc_sz / 1024.0:.1f} КБ)" if doc_sz >= 1024 else f" ({doc_sz} Б)") if doc_sz > 0 else ""
             if mime.startswith("image/"):
                 return "картинка-файл", (f"файл: {fname}{sz_bit}" if fname else "")
@@ -1886,7 +1923,7 @@ class SlavikUserbot:
         await self.db.mark_owner_manual(chat_id, mid, ts=event.message.date.timestamp() if event.message.date else None)
         text = extract_text_with_entity_urls(event.message)
         mlabel, mdesc = self._media_label(event.message) if event.media else ("", "")
-        await self.db.save_message(
+        receipt = await self.db.ingest_live_message(
             chat_id=chat_id, msg_id=mid, sender_id=int(self.settings.owner_id or 0),
             sender_name=self.OWNER_VIA_ACCOUNT_NAME, sender_username="",
             reply_to_msg_id=real_reply_to_msg_id(event.message),
@@ -1895,6 +1932,7 @@ class SlavikUserbot:
             max_keep=self.settings.max_stored_msgs_per_chat,
             thread_id=self._extract_thread_id(event.message) if hasattr(self, "_extract_thread_id") else 0,
         )
+        self._remember_ingress(receipt)
         emit_event("owner_via_account", chat_id=chat_id, msg_id=mid, echo_info=False, data={"preview": text[:120]})
 
     async def _resolve_write_block_until(self, chat_id: int, fallback_sec: float = 900.0) -> float:
@@ -4256,7 +4294,8 @@ class SlavikUserbot:
             m_cheap = f"{m_cheap} {_ce_hint}".strip() if m_cheap else _ce_hint
         from .bot_buttons import extract_buttons_from_message, serialize_buttons_json
         _msg_btns_json = serialize_buttons_json(extract_buttons_from_message(event.message))
-        await self.db.save_message(
+        receipt = await self.db.ingest_live_message(
+            ts=event.message.date.timestamp() if event.message.date else None,
             chat_id=chat_id,
             msg_id=event.id,
             sender_id=sender_id,
@@ -4271,6 +4310,7 @@ class SlavikUserbot:
             thread_id=thread_id,
             buttons_json=_msg_btns_json,
         )
+        self._remember_ingress(receipt)
         if stored_text and hasattr(self, "associations") and not is_scoped_game_dm:
             try:
                 self.associations.observe_message(chat_id, stored_text, sender_name=sender_name)

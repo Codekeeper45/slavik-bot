@@ -520,6 +520,7 @@ async def run_single_shadow_case(
         chat_id=chat_id,
         context_mode=context_mode,
         origin_msg_id=origin_msg_id,
+        origin_ts=float(case["origin_ts"]) if case.get("origin_ts") and context_mode == "at_msg_id" else None,
         setup_messages=case.get("setup_messages"),
         chat_overrides=case.get("chat_overrides"),
         seed_memory=case.get("seed_memory"),

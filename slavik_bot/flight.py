@@ -43,7 +43,15 @@ CREATE TABLE IF NOT EXISTS context_snapshots(
 CREATE INDEX IF NOT EXISTS snapshot_hash ON context_snapshots(hash);
 CREATE TABLE IF NOT EXISTS delivery_receipts(
  chat_id INTEGER, msg_id INTEGER, turn_id TEXT, thread_id INTEGER, target_thread INTEGER,
- verified INTEGER, ts REAL, PRIMARY KEY(chat_id,msg_id));
+ verified INTEGER, ts REAL,
+ requester_id INTEGER NOT NULL DEFAULT 0,
+ operation_id TEXT NOT NULL DEFAULT '',
+ source_chat_id INTEGER NOT NULL DEFAULT 0,
+ source_msg_id INTEGER NOT NULL DEFAULT 0,
+ delivery_kind TEXT NOT NULL DEFAULT '',
+ delivery_group_id TEXT NOT NULL DEFAULT '',
+ delivery_revision INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(chat_id,msg_id));
 CREATE INDEX IF NOT EXISTS receipts_turn ON delivery_receipts(turn_id);
 CREATE TABLE IF NOT EXISTS review_coverage(trace_id INTEGER PRIMARY KEY,review_id INTEGER);
 CREATE TABLE IF NOT EXISTS scene_evaluations(
@@ -206,9 +214,41 @@ async def chat_post(post, *args, **kwargs):
         )
 
 
+_RECEIPT_COLUMNS = {
+    "requester_id": "INTEGER NOT NULL DEFAULT 0",
+    "operation_id": "TEXT NOT NULL DEFAULT ''",
+    "source_chat_id": "INTEGER NOT NULL DEFAULT 0",
+    "source_msg_id": "INTEGER NOT NULL DEFAULT 0",
+    "delivery_kind": "TEXT NOT NULL DEFAULT ''",
+    "delivery_group_id": "TEXT NOT NULL DEFAULT ''",
+    "delivery_revision": "INTEGER NOT NULL DEFAULT 1",
+}
+
+_RECEIPT_UPSERT = """
+ON CONFLICT(chat_id,msg_id) DO UPDATE SET
+    turn_id=COALESCE(NULLIF(turn_id,''),excluded.turn_id),
+    thread_id=CASE WHEN verified=1 AND COALESCE(thread_id,0)<>0 THEN thread_id
+                   ELSE COALESCE(NULLIF(excluded.thread_id,0),thread_id,excluded.thread_id) END,
+    target_thread=COALESCE(NULLIF(target_thread,0),excluded.target_thread,target_thread),
+    verified=CASE WHEN verified=1 THEN 1 ELSE COALESCE(excluded.verified,verified) END,
+    requester_id=COALESCE(NULLIF(requester_id,0),excluded.requester_id),
+    operation_id=COALESCE(NULLIF(operation_id,''),excluded.operation_id),
+    source_chat_id=COALESCE(NULLIF(source_chat_id,0),excluded.source_chat_id),
+    source_msg_id=COALESCE(NULLIF(source_msg_id,0),excluded.source_msg_id),
+    delivery_kind=CASE WHEN delivery_kind='dialogue' AND excluded.delivery_kind<>''
+                       THEN excluded.delivery_kind ELSE COALESCE(NULLIF(delivery_kind,''),excluded.delivery_kind) END,
+    delivery_group_id=COALESCE(NULLIF(delivery_group_id,''),excluded.delivery_group_id),
+    delivery_revision=max(delivery_revision,excluded.delivery_revision)
+"""
+
+
 async def bootstrap(db):
     con = db.conn
     await con.executescript(SCHEMA)
+    receipt_cols = {r[1] for r in await (await con.execute("PRAGMA table_info(delivery_receipts)")).fetchall()}
+    for name, spec in _RECEIPT_COLUMNS.items():
+        if name not in receipt_cols:
+            await con.execute(f"ALTER TABLE delivery_receipts ADD COLUMN {name} {spec}")
     # Safe migration for existing DBs created before v38.5 (incomplete_reason separation)
     cols = {r[1] for r in await (await con.execute("PRAGMA table_info(task_runs)")).fetchall()}
     if "incomplete_reason" not in cols:
@@ -225,22 +265,24 @@ async def bootstrap(db):
         await con.commit()
     if not await (await con.execute("SELECT 1 FROM recorder_stats WHERE key='migrated'")).fetchone():
         # Use exact integer ids only. Do not infer delivery from text or nearby timestamps.
-        await con.executescript("""
+        await con.executescript(f"""
         BEGIN;
         UPDATE turn_traces SET turn_id='legacy-'||id WHERE turn_id='';
         INSERT OR IGNORE INTO review_coverage SELECT t.id, r.id FROM turn_traces t JOIN ai_reviews r
           ON (r.chat_id=0 OR t.chat_id=r.chat_id) AND t.id BETWEEN r.from_trace_id AND r.to_trace_id;
-        INSERT OR IGNORE INTO delivery_receipts
-        SELECT t.chat_id,j.value,t.turn_id,m.thread_id,NULL,NULL,t.ts
+        INSERT INTO delivery_receipts
+          (chat_id,msg_id,turn_id,thread_id,target_thread,verified,ts,requester_id,source_chat_id,source_msg_id)
+        SELECT t.chat_id,j.value,t.turn_id,m.thread_id,NULL,NULL,t.ts,t.user_id,t.chat_id,t.trigger_msg_id
           FROM turn_traces t JOIN json_each(CASE WHEN json_valid(t.sent_msg_ids_json) THEN t.sent_msg_ids_json ELSE '[]' END) j
           LEFT JOIN messages m ON m.chat_id=t.chat_id AND m.msg_id=j.value
-          WHERE t.turn_id!='' AND j.type='integer' AND j.value>0 ORDER BY t.id;
-        INSERT OR IGNORE INTO delivery_receipts
-        SELECT a.chat_id,a.msg_id,min(t.turn_id),m.thread_id,NULL,NULL,a.created_at
+          WHERE t.turn_id!='' AND j.type='integer' AND j.value>0 ORDER BY t.id {_RECEIPT_UPSERT};
+        INSERT INTO delivery_receipts
+          (chat_id,msg_id,turn_id,thread_id,target_thread,verified,ts,requester_id,source_chat_id,source_msg_id)
+        SELECT a.chat_id,a.msg_id,min(t.turn_id),m.thread_id,NULL,NULL,a.created_at,t.user_id,t.chat_id,t.trigger_msg_id
         FROM art_generations a JOIN messages m USING(chat_id,msg_id)
         JOIN turn_traces t ON t.chat_id=m.chat_id AND t.trigger_msg_id=m.reply_to_msg_id
         WHERE t.trigger_kind!='art_bg' AND instr(t.steps_json,a.job_id)>0 AND a.job_id!=''
-        GROUP BY a.chat_id,a.msg_id HAVING count(*)=1;
+        GROUP BY a.chat_id,a.msg_id HAVING count(*)=1 {_RECEIPT_UPSERT};
         UPDATE chat_feedback SET
           thread_id=coalesce(nullif(thread_id,0),json_extract(meta_json,'$.thread_id'),0),
           followup_msg_id=coalesce(nullif(followup_msg_id,0),json_extract(meta_json,'$.reply_msg_id'),
@@ -500,13 +542,16 @@ class Recorder:
                 hit,
             )
 
-    async def _erase_art_generations(self, cid, mids=None):
+    async def _erase_art_generations(self, cid, mids=None, *, pending_originals=None):
         """Cascade-erase derived art_generations, sent_media_log and local art_originals for deleted messages/chats."""
         con = self.db.conn
         now = time.time()
         art_dir = self.db.path.parent / "art_originals"
 
         def _unlink_originals(target_cid: int, target_mids: set[int]) -> None:
+            if pending_originals is not None:
+                pending_originals.update((target_cid, mid) for mid in target_mids)
+                return
             if not art_dir.is_dir():
                 return
             for m in target_mids:
@@ -530,7 +575,23 @@ class Recorder:
                 (int(cid),),
             )
             del_mids: set[int] = set()
-            ref_pat = re.compile(rf"(?<!\d)(?:#|\"msg_id\"\s*:\s*)(?:{'|'.join(str(m) for m in sorted(gone))})(?!\d)")
+            def uses_deleted_ref(raw):
+                try:
+                    refs = json.loads(raw or "[]")
+                except (TypeError, ValueError):
+                    return False
+                for ref in refs if isinstance(refs, list) else ():
+                    if isinstance(ref, dict):
+                        source_chat = ref.get("source_chat_id") or ref.get("chat_id") or cid
+                        if str(source_chat) != str(cid):
+                            continue
+                        mid = str(ref.get("msg_id") or ref.get("source_msg_id") or 0)
+                        if mid.isdecimal() and int(mid) in gone:
+                            return True
+                    elif isinstance(ref, str) and any(int(m) in gone for m in re.findall(r"#(\d+)", ref)):
+                        return True
+                return False
+
             for row_mid, src_mid, plan_raw, refs_raw in await cur.fetchall():
                 rm = int(row_mid or 0)
                 sm = int(src_mid or 0)
@@ -542,7 +603,7 @@ class Recorder:
                             ask_mid = int(pd.get("ask_msg_id") or 0)
                     except Exception:
                         pass
-                if rm in gone or sm in gone or ask_mid in gone or (refs_raw and ref_pat.search(refs_raw)):
+                if rm in gone or sm in gone or ask_mid in gone or uses_deleted_ref(refs_raw):
                     del_mids.add(rm)
             all_scrub = gone | del_mids
             if del_mids:
@@ -553,13 +614,15 @@ class Recorder:
                     await con.execute(f"DELETE FROM art_generations WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
             if all_scrub:
                 sc_list = sorted(all_scrub)
-                try:
-                    for i in range(0, len(sc_list), 400):
-                        ch = sc_list[i : i + 400]
-                        ph = ",".join("?" for _ in ch)
+                has_visual_log = await (await con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sent_media_log'"
+                )).fetchone()
+                for i in range(0, len(sc_list), 400):
+                    ch = sc_list[i : i + 400]
+                    ph = ",".join("?" for _ in ch)
+                    await con.execute(f"DELETE FROM delivery_receipts WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
+                    if has_visual_log:
                         await con.execute(f"DELETE FROM sent_media_log WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
-                except sqlite3.OperationalError:
-                    pass
                 _unlink_originals(int(cid), all_scrub)
         else:
             await con.execute(
@@ -583,7 +646,7 @@ class Recorder:
                     pass
                 _unlink_originals(int(cid), all_mids)
 
-    async def erase_locked(self, cid, mids=None):
+    async def erase_locked(self, cid, mids=None, *, user_id=0, pending_originals=None):
         from .telemetry import get_telemetry
         self.epoch += 1
         self.dropped += len(self.queue)
@@ -600,7 +663,27 @@ class Recorder:
             )
         else:
             await con.execute("DELETE FROM research_steps WHERE chat_id=? OR ?=0", (cid, cid))
-            await self._erase_art_generations(cid, None)
+            if user_id:
+                # Unlike shared prompt traces, delivery attribution has an exact owner.
+                cur = await con.execute(
+                    """SELECT chat_id,msg_id FROM messages WHERE sender_id=? AND (?=0 OR chat_id=?)
+                       UNION SELECT chat_id,msg_id FROM memory_source_state
+                         WHERE speaker_user_id=? AND (?=0 OR chat_id=?)
+                       UNION SELECT d.chat_id,d.msg_id FROM delivery_receipts d
+                       LEFT JOIN turn_traces t ON t.turn_id=d.turn_id AND t.chat_id=d.chat_id
+                       WHERE (?=0 OR d.chat_id=?) AND (d.requester_id=? OR (d.requester_id=0 AND t.user_id=?)
+                         OR EXISTS (SELECT 1 FROM memory_source_state s
+                            WHERE s.chat_id=COALESCE(NULLIF(d.source_chat_id,0),d.chat_id)
+                              AND s.msg_id=d.source_msg_id AND s.speaker_user_id=?))""",
+                    (user_id,cid,cid,user_id,cid,cid,cid,cid,user_id,user_id,user_id),
+                )
+                targets = {}
+                for chat, mid in await cur.fetchall():
+                    targets.setdefault(chat, []).append(mid)
+                for chat, ids in targets.items():
+                    await self._erase_art_generations(chat, ids, pending_originals=pending_originals)
+            else:
+                await self._erase_art_generations(cid, None)
             # Memory may be embedded in another participant's prompt in this chat.
             await con.execute(
                 "UPDATE task_runs SET incomplete=1, incomplete_reason='erased' WHERE chat_id=? OR ?=0",
@@ -617,7 +700,14 @@ class Recorder:
         tel = get_telemetry()
         if tel is not None:
             tel.scrub_chat_msgs(int(cid), mids)
-        await self.prune_locked()
+        if user_id:
+            # Retention is independent of erasure. Never expire unrelated receipts here.
+            await con.execute("""DELETE FROM context_snapshots WHERE span_id IN
+                (SELECT span_id FROM trace_spans JOIN task_runs USING(turn_id) WHERE incomplete=1)""")
+            await con.execute("DELETE FROM trace_blobs WHERE NOT EXISTS (SELECT 1 FROM context_snapshots c WHERE c.hash=trace_blobs.hash)")
+            await con.execute("DELETE FROM trace_sources WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1)")
+        else:
+            await self.prune_locked()
 
 
 async def is_origin_erased_locked(con, chat_id: int, msg_ids: list[int] | tuple[int, ...] = (), *, created_at: float = 0.0) -> bool:
@@ -645,9 +735,11 @@ async def is_origin_erased_locked(con, chat_id: int, msg_ids: list[int] | tuple[
     return (await cur2.fetchone()) is not None
 
 
-async def save_receipts(con, cid, tid, ids, steps):
+async def save_receipts(con, cid, tid, ids, steps, *, requester_id=0, operation_id="",
+                        source_chat_id=0, source_msg_id=0, delivery_kind="", delivery_group_id="",
+                        delivery_revision=1, thread_id=None, target_thread=None, verified=None):
     for mid in ids or ():
-        if int(mid) <= 0:
+        if int(mid or 0) <= 0:
             continue
         check = {}
         for step in steps:
@@ -666,11 +758,23 @@ async def save_receipts(con, cid, tid, ids, steps):
             )
         # A failed readback must not masquerade as the intended destination.
         await con.execute(
-            """INSERT OR IGNORE INTO delivery_receipts VALUES(?,?,?,
-            CASE WHEN ? THEN ? ELSE (SELECT thread_id FROM messages WHERE chat_id=? AND msg_id=?) END,?,?,?)""",
-            (cid, mid, tid, bool(check), topic, cid, mid, check.get("expected_topic"), check.get("ok"), time.time()),
+            """INSERT INTO delivery_receipts
+               (chat_id,msg_id,turn_id,thread_id,target_thread,verified,ts,requester_id,operation_id,
+                source_chat_id,source_msg_id,delivery_kind,delivery_group_id,delivery_revision)
+               SELECT :cid,:mid,:tid,CASE WHEN :checked THEN :actual ELSE COALESCE(:thread,
+                      (SELECT thread_id FROM messages WHERE chat_id=:cid AND msg_id=:mid)) END,
+                      :target,:verified,:ts,:requester,:operation,:source_chat,:source_msg,:kind,:group_id,:revision
+               WHERE NOT EXISTS (SELECT 1 FROM erased_msg_origins WHERE chat_id=:cid AND msg_id=:mid)
+                 AND NOT EXISTS (SELECT 1 FROM erased_msg_origins
+                                 WHERE chat_id=:source_chat AND msg_id=:source_msg AND msg_id>0)
+               """ + _RECEIPT_UPSERT,
+            dict(cid=cid, mid=mid, tid=tid or "", checked=bool(check), actual=topic, thread=thread_id,
+                 target=check.get("expected_topic", target_thread), verified=check.get("ok", verified),
+                 ts=time.time(), requester=int(requester_id or 0), operation=operation_id or "",
+                 source_chat=source_chat_id or (cid if source_msg_id else 0), source_msg=source_msg_id or 0,
+                 kind=delivery_kind or "", group_id=delivery_group_id or "", revision=delivery_revision or 1),
         )
         await con.execute(
             """UPDATE chat_feedback SET turn_id=? WHERE turn_id='' AND chat_id=? AND bot_msg_id=?""",
-            (tid, cid, mid),
+            (tid or "", cid, mid),
         )
