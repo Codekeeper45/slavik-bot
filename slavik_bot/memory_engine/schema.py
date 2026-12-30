@@ -113,6 +113,8 @@ CREATE TABLE IF NOT EXISTS memory_items (
     recorded_at         REAL NOT NULL,                -- transaction time
     modified_at         REAL NOT NULL,
     last_confirmed_at   REAL NOT NULL,
+    story_state         TEXT NOT NULL DEFAULT 'unknown',
+    last_activity_at    REAL NOT NULL DEFAULT 0.0,
     last_verified_use_at REAL NOT NULL,
     verified_use_count  INTEGER NOT NULL DEFAULT 0,
     version_num         INTEGER NOT NULL DEFAULT 1,
@@ -131,6 +133,21 @@ CREATE INDEX IF NOT EXISTS idx_mem_items_series
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_items_active_slot
     ON memory_items(scope_chat_id, subject_user_id, slot_key)
     WHERE status = 'active' AND slot_key != '';
+
+-- Before-images for destructive edits in historical Shadow copies. No story text duplicated.
+CREATE TABLE IF NOT EXISTS continuity_history (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL DEFAULT 0,
+    event_id INTEGER NOT NULL DEFAULT 0,
+    msg_id INTEGER NOT NULL,
+    changed_at REAL NOT NULL,
+    previous TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_continuity_event ON continuity_history(event_id);
+CREATE INDEX IF NOT EXISTS idx_continuity_item ON continuity_history(item_id);
+CREATE TRIGGER IF NOT EXISTS purge_story_history AFTER DELETE ON memory_items
+BEGIN DELETE FROM continuity_history WHERE item_id=OLD.id; END;
 
 -- Bidirectional evidence ledger (L0 msg <-> memory_item version)
 CREATE TABLE IF NOT EXISTS memory_evidence (
@@ -221,6 +238,10 @@ CREATE TABLE IF NOT EXISTS relationship_events (
     slavik_action    TEXT NOT NULL DEFAULT '',
     human_reaction   TEXT NOT NULL DEFAULT '',
     unresolved_note  TEXT NOT NULL DEFAULT '',
+    note_revision    INTEGER NOT NULL DEFAULT 1,
+    resolved_at      REAL NOT NULL DEFAULT 0.0,
+    resolved_by_msg_id INTEGER NOT NULL DEFAULT 0,
+    used_at          REAL NOT NULL DEFAULT 0.0,
     reaction_msg_id  INTEGER NOT NULL DEFAULT 0,
     evidence_kind    TEXT NOT NULL DEFAULT 'observation', -- observation | impression
     turn_id          TEXT NOT NULL DEFAULT '',
@@ -231,6 +252,8 @@ CREATE TABLE IF NOT EXISTS relationship_events (
     last_recalled_at REAL NOT NULL DEFAULT 0.0,
     recall_count     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TRIGGER IF NOT EXISTS purge_episode_history AFTER DELETE ON relationship_events
+BEGIN DELETE FROM continuity_history WHERE event_id=OLD.id; END;
 CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user
     ON relationship_events(chat_id, user_id, created_at DESC);
 -- Note: idx_rel_events_chat_user_status is created in MemoryEngine.ensure_schema() AFTER ALTER TABLE migration!
@@ -559,6 +582,7 @@ CREATE TABLE IF NOT EXISTS entity_relations (
     dst_label       TEXT NOT NULL DEFAULT '',
     rel_type        TEXT NOT NULL DEFAULT 'relation', -- ship | friend | rival | owner_of | family | ally | meme_pair | teammate | relation
     status          TEXT NOT NULL DEFAULT 'active',   -- canon | mutual | joke | one_sided | rejected | vetoed_by_target | past | active
+    epistemic_stance TEXT NOT NULL DEFAULT 'peer_report',
     ship_name       TEXT NOT NULL DEFAULT '',
     note            TEXT NOT NULL DEFAULT '',
     asserted_by_uid INTEGER NOT NULL DEFAULT 0,
@@ -574,3 +598,13 @@ CREATE INDEX IF NOT EXISTS idx_relations_chat_type ON entity_relations(scope_cha
 CREATE INDEX IF NOT EXISTS idx_relations_src       ON entity_relations(scope_chat_id, src_key);
 CREATE INDEX IF NOT EXISTS idx_relations_dst       ON entity_relations(scope_chat_id, dst_key);
 """
+
+async def save_story_state(conn, row, mid, now):
+    if row["kind"] not in ("open_loop", "storyline"):
+        return
+    import json
+    fields = ("status", "story_state", "valid_to", "modified_at", "superseded_by_id",
+              "version_num", "last_activity_at", "last_confirmed_at", "salience")
+    await conn.execute(
+        "INSERT INTO continuity_history(chat_id,item_id,msg_id,changed_at,previous) VALUES(?,?,?,?,?)",
+        (row["scope_chat_id"], row["id"], mid, now, json.dumps({k: row[k] for k in fields})))

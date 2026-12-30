@@ -617,7 +617,6 @@ class MemoryManager:
         self._last_reflect_ts: dict[int, float] = {}
         # Lightweight per-(chat, user) message cadence counters (zero per-message SQLite write overhead!)
         self._fact_msg_counts: dict[tuple[int, int], int] = {}
-        self._portrait_msg_counts: dict[tuple[int, int], int] = {}
         self._last_portrait_ts: dict[tuple[int, int], float] = {}
         # How many messages of one person trigger a refresh of his facts / portrait (the 7-8 December pace;
         # v13.1 had made both 2.5x rarer). The cooldown only stops rewriting one portrait every few minutes in a fast chat.
@@ -625,13 +624,11 @@ class MemoryManager:
         self._portrait_cadence: int = 14
         self._portrait_cooldown_sec: float = 1800.0
 
-    def bump_user_cadence(self, chat_id: int, user_id: int) -> tuple[int, int]:
+    def bump_user_cadence(self, chat_id: int, user_id: int) -> int:
         key = (int(chat_id), int(user_id))
         f_cnt = self._fact_msg_counts.get(key, 0) + 1
-        p_cnt = self._portrait_msg_counts.get(key, 0) + 1
         self._fact_msg_counts[key] = f_cnt
-        self._portrait_msg_counts[key] = p_cnt
-        return f_cnt, p_cnt
+        return f_cnt
 
     @staticmethod
     def _sanitize_palace_items(raw_items: Any) -> list[dict[str, Any]]:
@@ -891,7 +888,7 @@ class MemoryManager:
         active_sits_txt = ""
         active_sit_ids: set[int] = set()
         active_loops_txt = ""
-        active_loop_ids: set[int] = set()
+        active_loop_versions: dict[int, int] = {}
         if self.memory_engine is not None:
             try:
                 await self.memory_engine.ensure_schema()
@@ -909,7 +906,7 @@ class MemoryManager:
                     active_sit_ids = {int(r["id"]) for r in s_rows}
                     active_sits_txt = "\n".join(f"- id={r['id']}: {str(r['title'] or '')[:70]} — {str(r['statement'] or '')[:100]}" for r in s_rows)
                 cur_al = await self.memory_engine.conn.execute(
-                    """SELECT id, statement
+                    """SELECT id, version_num, statement
                        FROM memory_items
                        WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active' AND superseded_by_id IS NULL
                        ORDER BY id DESC LIMIT 8""",
@@ -917,7 +914,7 @@ class MemoryManager:
                 )
                 l_rows = await cur_al.fetchall()
                 if l_rows:
-                    active_loop_ids = {int(r["id"]) for r in l_rows}
+                    active_loop_versions = {int(r["id"]): int(r["version_num"]) for r in l_rows}
                     active_loops_txt = "\n".join(f"- id={r['id']}: {str(r['statement'] or '')[:120]}" for r in l_rows)
             except Exception:
                 pass
@@ -961,10 +958,11 @@ class MemoryManager:
                 if self.memory_engine is not None:
                     from .memory_engine.equations import AuthorityTier
                     for rl_id in resolved_loop_ids:
-                        if rl_id in active_loop_ids:
+                        if rl_id in active_loop_versions:
                             try:
                                 await self.memory_engine.change_item(
                                     item_id=rl_id,
+                                    expected_version=active_loop_versions[rl_id],
                                     op="resolve_loop",
                                     actor_user_id=0,
                                     authority_tier=int(AuthorityTier.PEER_ASSERTION),
@@ -1433,14 +1431,9 @@ class MemoryManager:
             )
             if ok:
                 self._last_portrait_ts[pkey] = time.time()
-            # Only reset message counter when an update actually ran (or was forced) — never when rejected by cooldown!
-            if ok or force:
-                self._portrait_msg_counts[pkey] = 0
             return ok
         except Exception as e:
             log.warning("portrait update user=%s chat=%s failed: %s", user_id, chat_id, e)
-            if force or self._portrait_msg_counts.get(pkey, 0) >= self._portrait_cadence:
-                self._portrait_msg_counts[pkey] = 0
             return False
         finally:
             self._portrait_inflight.discard(pkey)
@@ -1486,6 +1479,12 @@ class MemoryManager:
         t0 = time.monotonic()
         from .memory_engine.equations import AuthorityTier
         epoch_before = await self.memory_engine.get_memory_epoch(storage_chat_id, user_id)
+        cursor = await (await self.db.conn.execute(
+            "SELECT msg_seq,portrait_cursor FROM chat_people_directory WHERE chat_id=? AND user_id=?",
+            (storage_chat_id, user_id))).fetchone()
+        observed_through_seq, previous_cursor = cursor or (0, 0)
+        if not force and observed_through_seq - previous_cursor < self._portrait_cadence:
+            return False
         cutoff_ts = await self.memory_engine.get_erasure_cutoff(storage_chat_id, user_id)
         cur_p = await self.memory_engine.get_user_portrait(storage_chat_id, user_id)
         # Never waste LLM calls or create shadow rows against an admin-authored T4 portrait
@@ -1493,9 +1492,6 @@ class MemoryManager:
             return False
         if not force and cur_p and cur_p.get("portrait"):
             pkey_u = (storage_chat_id, int(user_id))
-            if self._portrait_msg_counts.get(pkey_u, 0) < self._portrait_cadence:
-                return False
-            # 2-hour cooldown against rapid portrait churn in noisy chats (unless user had fresh direct dialog)
             last_upd = max(float(self._last_portrait_ts.get(pkey_u) or 0.0), float(cur_p.get("updated_at") or 0.0))
             if last_upd > 0.0 and (time.time() - last_upd) < self._portrait_cooldown_sec:
                 return False
@@ -1697,8 +1693,15 @@ class MemoryManager:
                 friction=new_f,
                 authored_at=max_msg_ts,
             )
-            if not up_res.get("ok") or up_res.get("rejected"):
+            if not up_res.get("ok") or up_res.get("rejected") or up_res.get("status") == "shadow":
                 return False
+            async with self.db._write_lock:
+                if not await self.memory_engine.epochs_unchanged(storage_chat_id, {user_id: epoch_before}):
+                    return False
+                await self.db.conn.execute("""UPDATE chat_people_directory
+                    SET portrait_cursor=MAX(portrait_cursor,?) WHERE chat_id=? AND user_id=?""",
+                    (observed_through_seq, storage_chat_id, user_id))
+                await self.db.conn.commit()
         # v37.28 / v38.5: Sync zero-token Telegram nick signals & optional sparse dossier fields (strictly inferred auth=0, never writes boundaries or overwrites self/admin/veto!)
         try:
             from .memory_engine.dossiers import sync_person_nick_signals, upsert_dossier_fields

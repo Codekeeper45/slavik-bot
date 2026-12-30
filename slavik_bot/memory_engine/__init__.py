@@ -13,6 +13,7 @@ from .equations import (
     bounded_max_path_beam,
     compute_chat_overlap,
     compute_heat,
+    compute_story_continuity_score,
     conformal_p_value,
     decayed_edge_weight,
     effective_half_life,
@@ -23,7 +24,7 @@ from .equations import (
 )
 from .associations import AssociationEngine, AssociationResult, extract_focus_terms
 from .dream import run_chat_dream, verify_dream_output
-from .engine import MemoryEngine, System1Result, VersionConflictError, compute_relationship_stage
+from .engine import ContinuityView, EligibleBundle, MemoryEngine, System1Result, VersionConflictError, compute_relationship_stage
 
 __all__ = [
     "AssociationEngine",
@@ -34,6 +35,9 @@ __all__ = [
     "EDGE_WEIGHTS",
     "HALF_LIFE_DEFAULTS",
     "MemoryEngine",
+    "ContinuityView",
+    "EligibleBundle",
+    "compute_story_continuity_score",
     "OverlapMetrics",
     "REL_EVENT_HALF_LIFE_DAYS",
     "System1Result",

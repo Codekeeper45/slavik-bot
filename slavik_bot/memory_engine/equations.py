@@ -309,19 +309,23 @@ def score_relationship_event(
     age_days: float,
     query_relevance: float = 0.0,
     last_recalled_age_hours: Optional[float] = None,
+    used_age_hours: Optional[float] = None,
     recall_count: int = 0,
     has_unresolved: bool = False,
 ) -> float:
     """Memory 3.1 contextual + habituation scoring for relationship episodes:
         Score = eff_salience * 2^(-age_days / H_kind) * (1 + 1.8 * rel) * refractory_factor
     - Situational gags (`inside_joke`, `moment`) cool fast (H=4d) and take a refractory fatigue
-      penalty (*0.20) when recently auto-surfaced and NOT mentioned in the current query.
+      penalty (*0.20) when recently used in a delivered reply and NOT mentioned in the current query.
     - When the user explicitly brings up the topic (`query_relevance > 0`), habituation lifts
       immediately so Slavik never forgets on-topic lore!
     - Unresolved promises/open threads retain elevated priority until closed.
     """
     k = str(kind or "moment").strip().lower()
     h = REL_EVENT_HALF_LIFE_DAYS.get(k, 10.0)
+    # A shared joke with confirmed uses retains value beyond the short repeat cooldown.
+    if used_age_hours is not None and k in ("inside_joke", "moment"):
+        h = min(21.0, h * (1.0 + math.log2(1 + max(0, recall_count))))
     if has_unresolved:
         h = max(h, 21.0)
     sal = max(1.0, min(10.0, float(salience or 5)))
@@ -333,7 +337,9 @@ def score_relationship_event(
     time_decay = 2.0 ** (-dt / h)
     ctx_boost = 1.0 + 1.8 * rel
 
-    # Habituation / refractory fatigue ONLY when auto-surfacing off-topic (`rel == 0`)
+    # Legacy callers may pass an explicit use age. Never infer use from prompt display.
+    if used_age_hours is not None:
+        last_recalled_age_hours = used_age_hours
     refractory = 1.0
     if rel <= 0.0 and not has_unresolved and k in ("inside_joke", "moment"):
         if last_recalled_age_hours is not None and last_recalled_age_hours >= 0.0:
@@ -341,7 +347,7 @@ def score_relationship_event(
                 # 0.20 right after surfacing, smoothly recovering toward 1.0 over 24h
                 refractory = 0.20 + 0.80 * (last_recalled_age_hours / 24.0)
         rc = max(0, int(recall_count or 0))
-        if rc >= 3:
+        if rc >= 3 and last_recalled_age_hours is not None:
             # Decay historical recall fatigue over 72h half-life so old rested gags don't carry permanent scars
             age_h = max(0.0, float(last_recalled_age_hours or 0.0)) if last_recalled_age_hours is not None else 0.0
             eff_rc = float(rc) * (2.0 ** (-age_h / 72.0))
@@ -351,12 +357,16 @@ def score_relationship_event(
     return round(sal * time_decay * ctx_boost * refractory, 6)
 
 
-def effective_half_life(kind: str, verified_uses: int) -> float:
+def effective_half_life(kind: str, verified_uses: int, salience: int = 5) -> float:
     """Eq. 3 capped half-life in UTC days:
         H = min(H_max, H_0 * [1 + log2(1 + u)])
     Guarantees anti-immortality even if verified_uses -> infinity.
     """
     h0, hmax = HALF_LIFE_DEFAULTS.get(str(kind or "situation"), (2.0, 14.0))
+    if kind in ("open_loop", "storyline"):
+        h0 = 7.0 if salience >= 9 else {7: 3.0, 8: 5.0}.get(salience, 1.5)
+        if kind == "storyline":
+            h0 = max(5.0, h0)
     u = max(0, int(verified_uses))
     return min(hmax, h0 * (1.0 + math.log2(1.0 + float(u))))
 
@@ -368,15 +378,30 @@ def compute_heat(
     last_use_days: float,
     verified_uses: int,
     kind: str = "situation",
+    salience: int = 5,
 ) -> float:
     """Eq. 3 bi-temporal heat:
         heat(t) = 0.75 * 2^(-(t - t_e)/H) + 0.25 * 2^(-(t - t_u)/H)
     Only real-world observations advance last_obs_days; only independently verified uses advance (u, last_use_days).
     """
-    h = effective_half_life(kind, verified_uses)
+    h = effective_half_life(kind, verified_uses, salience)
     dt_e = max(0.0, float(now_days) - float(last_obs_days))
     dt_u = max(0.0, float(now_days) - float(last_use_days))
     return 0.75 * (2.0 ** (-dt_e / h)) + 0.25 * (2.0 ** (-dt_u / h))
+
+
+def importance_weight(salience: int) -> float:
+    """Quadratic weight gives a half-warm 9 more weight than a fresh 5."""
+    return (salience / 10.0) ** 2
+
+
+def compute_story_continuity_score(*, now_ts: float, last_activity_at: float, salience: int,
+                                   kind: str = "open_loop", last_verified_use_at: float = 0.0,
+                                   verified_uses: int = 0) -> float:
+    heat = compute_heat(now_days=now_ts / 86400, last_obs_days=last_activity_at / 86400,
+                        last_use_days=(last_verified_use_at or last_activity_at) / 86400,
+                        verified_uses=verified_uses, kind=kind, salience=salience)
+    return heat * importance_weight(salience)
 
 
 def next_situation_stage(current_stage: str, heat: float) -> str:

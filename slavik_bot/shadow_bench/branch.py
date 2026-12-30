@@ -222,7 +222,8 @@ class ShadowBranch:
                     (int(chat_id), int(origin_msg_id), origin_ts),
                 )
                 trimmed_msgs = cur.rowcount or 0
-                from .history import rewind_sources
+                from .history import rewind_sources, rewind_continuity
+                rewind_continuity(conn, int(chat_id), int(origin_msg_id), origin_ts)
                 rewind_sources(conn, int(chat_id), int(origin_msg_id), origin_ts)
                 if origin_ts:
                     for tbl, chat_col, ts_col in (

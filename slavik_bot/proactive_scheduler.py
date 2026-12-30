@@ -920,6 +920,8 @@ async def deliver_due_agenda_item(
 
     await bot.db.mark_agenda_status(iid, "sending")
     try:
+        source_event = (await bot.memory_engine.get_relationship_event(cid, src_ev_id)
+                        if src_ev_id and hasattr(bot.memory_engine, "get_relationship_event") else None)
         txt, sent_via_tools = await bot._run_proactive_agenda_turn(chat, item, is_explicit=is_explicit)
         explicit_silent = bool(re.fullmatch(r"\s*\[?\s*SILENT\s*\]?\s*\.?\s*", txt or "", flags=re.I))
         if explicit_silent:
@@ -953,7 +955,10 @@ async def deliver_due_agenda_item(
         # Close linked promise / open_loop ONLY on confirmed delivery or deliberate [SILENT] opt-out!
         if confirmed_sent or deliberate_silent:
             if src_ev_id > 0 and getattr(bot, "memory_engine", None) is not None and hasattr(bot.memory_engine, "resolve_relationship_unresolved_note"):
-                await bot.memory_engine.resolve_relationship_unresolved_note(chat_id=cid, event_id=src_ev_id)
+                if source_event and source_event.get("unresolved_note"):
+                    await bot.memory_engine.resolve_relationship_unresolved_note(
+                        chat_id=cid, event_id=src_ev_id, expected_note_revision=source_event["note_revision"],
+                        resolved_by_msg_id=sent_ids[-1] if sent_ids else 0)
             if src_lp_id > 0 and getattr(bot, "memory_engine", None) is not None:
                 await bot.memory_engine.cool_down_item(
                     chat_id=cid,

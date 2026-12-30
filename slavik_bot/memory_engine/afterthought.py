@@ -22,6 +22,7 @@ from ..pricing import estimate_usage_cost
 from ..prompt_assembler import _safe_display_name
 from ..telemetry import emit_event
 from .equations import AuthorityTier
+from .continuity import BATCH_FORMAT, apply_batch, load_registry, verify_relations, save_relations
 from .visual_memory import link_memory_media, parse_media_ref, refs_require_local_scope
 
 log = logging.getLogger("slavik.afterthought")
@@ -48,7 +49,8 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
    - `refs`: список визуальных/сообщенческих ссылок из эпизода (например `["msg:30265", "art:30341"]`), если реально участвовали.
 6. В `impressions` обновляй `dynamic_note` (короткое пересматриваемое впечатление о человеке до 180 симв., БЕЗ канцелярита «Пока присматриваюсь: …») ТОЛЬКО если реально появилось новое живое понимание этого человека.
 7. В `open_loops` фиксируй только реальные незакрытые дела/просьбы/волнующие истории конкретного человека (`user_id > 0`), которых ещё нет в списке ОТКРЫТЫХ ХВОСТОВ ниже.
-   В `resolve_open_loops` перечисли числовые ID из списка ОТКРЫТЫХ ХВОСТОВ, которые в этих эпизодах уже выполнены, доставлены или сняты (чтобы закрытые задачи не висели в памяти!).
+   В resolve_open_loops у завершённых дел есть id, expected_version и evidence_msg_ids из эпизода.
+   used_episode_ids — совместные эпизоды, фактически использованные по смыслу в доставленном ответе.
 8. В `visual_memories` сохраняй картинку/арт/стикер ТОЛЬКО если он реально зацепил Славика или стал локальной шуткой с человеком (НЕ технические скриншоты командной строки!).
 9. В `lessons` — максимум 1 практический рабочий урок Славика (например, реальная ошибка охвата или инструмента), иначе `[]`.
 10. В `used_in_reply` (ОБЯЗАТЕЛЬНО проверь каждый эпизод, где есть строки `Показано для #reply_id M-memory_id`!): укажи КАЖДОЕ показанное воспоминание `M-memory_id`, чей факт, кличка, хобби, прошлый эпизод, черта человека или локальный мем реально отразился в доставленной реплике Славика `#reply_id` (даже если Славик перефразировал его или мягко обыграл в шутке). `reply_id` и `memory_id` — целые числа (например `M-456` → `456`), `quote` — точная дословная подстрока длиной от 6 символов прямо из текста `Доставлено #reply_id`. Не игнорируй это поле! Возвращай `[]` ТОЛЬКО если ни одна деталь показанных воспоминаний вообще не отразилась в ответе.
@@ -66,7 +68,8 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
   "open_loops": [
     {"user_id": 123, "statement": "что осталось незакрытым", "msg_id": 30340, "salience": 7}
   ],
-  "resolve_open_loops": [32841],
+  "resolve_open_loops": [{"id":32841,"expected_version":1,"evidence_msg_ids":[30343]}],
+  "used_episode_ids": [{"event_id":12,"bot_msg_id":30341}],
   "visual_memories": [
     {"user_id": 123, "statement": "почему эта картинка/арт/стикер запомнились Славику", "refs": ["msg:30265", "art:30341"], "cues": ["театр", "фурина"], "salience": 7}
   ],
@@ -115,8 +118,10 @@ def verify_afterthought_output(
     valid_media_refs: set[str],
     chat_id: int,
     msg_author_by_id: Optional[dict[int, int]] = None,
+    known_user_ids: Optional[set[int]] = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """Deterministically verify every citation, user_id, and media ref before writing to MemoryEngine."""
+    known = valid_user_ids | (known_user_ids or set())
     kept = 0
     dropped = 0
     out: dict[str, list[dict[str, Any]]] = {
@@ -209,6 +214,8 @@ def verify_afterthought_output(
             continue
         out["open_loops"].append({
             "user_id": uid,
+            "participant_user_ids": [i for i in lp.get("participant_user_ids", []) if type(i) is int and i in known]
+                if isinstance(lp.get("participant_user_ids"), list) else [],
             "statement": st,
             "msg_id": mid,
             "salience": max(5, min(9, _to_int(lp.get("salience")) or 7)),
@@ -285,7 +292,7 @@ def verify_afterthought_output(
         })
         kept += 1
 
-    from .dossiers import DOSSIER_SECTIONS, FIELD_STANCES, RELATION_STATUSES, RELATION_TYPES
+    from .dossiers import DOSSIER_SECTIONS, FIELD_STANCES
     _llm_allowed_stances = {s for s in FIELD_STANCES if s != "admin"}
     _msg_authors = msg_author_by_id or {}
     for du in (data.get("dossier_updates") or [])[:3]:
@@ -316,39 +323,10 @@ def verify_afterthought_output(
         })
         kept += 1
 
-    for ru in (data.get("relation_updates") or [])[:3]:
-        if not isinstance(ru, dict):
-            dropped += 1
-            continue
-        src_u = _to_int(ru.get("src_uid"))
-        dst_u = _to_int(ru.get("dst_uid"))
-        dst_l = re.sub(r"\s+", " ", str(ru.get("dst_label") or "")).strip()[:64]
-        mid_r = _to_int(ru.get("msg_id"))
-        rt_r = str(ru.get("rel_type") or "relation").strip().lower()
-        st_r = str(ru.get("status") or "active").strip().lower()
-        if rt_r not in RELATION_TYPES or st_r not in RELATION_STATUSES:
-            dropped += 1
-            continue
-        if src_u <= 0 or src_u not in valid_user_ids or (dst_u <= 0 and not dst_l) or (dst_u > 0 and dst_u not in valid_user_ids) or mid_r <= 0 or mid_r not in valid_msg_ids:
-            dropped += 1
-            continue
-        real_rel_author = int(_msg_authors.get(mid_r) or 0)
-        if st_r == "vetoed_by_target" and real_rel_author not in (src_u, dst_u):
-            dropped += 1
-            continue
-        out["relation_updates"].append({
-            "src_uid": src_u,
-            "dst_uid": dst_u,
-            "dst_label": dst_l,
-            "rel_type": rt_r,
-            "status": st_r,
-            "actor_uid": real_rel_author,
-            "ship_name": re.sub(r"\s+", " ", str(ru.get("ship_name") or "")).strip()[:64],
-            "note": re.sub(r"\s+", " ", str(ru.get("note") or "")).strip()[:200],
-            "msg_id": mid_r,
-        })
-        kept += 1
-
+    relations, refused = verify_relations(data, known, valid_msg_ids, _msg_authors)
+    out["relation_updates"] = relations
+    kept += len(relations)
+    dropped += refused
     return out, {"kept": kept, "dropped": dropped}
 
 
@@ -524,6 +502,8 @@ async def run_chat_afterthought(
 
     ep_blocks: list[str] = []
     evidence = {}
+    delivered = set()
+    presented = set()
     traces_matched = 0
     for gkey, items in list(groups.items())[:8]:
         first = items[0]
@@ -535,10 +515,16 @@ async def run_chat_afterthought(
         sm = media_by_mid.get(bmid)
 
         lines_g = [f"--- Эпизод ({gkey}) ---"]
+        if (bm and bm.get("is_bot") and bm.get("text")
+                and (not tr or not tr.get("sent_msg_ids") or bmid in tr["sent_msg_ids"])):
+            delivered.add(bmid)
+            presented.add(bmid)
+            lines_g.append(f"Доставлено #{bmid}: {bm['text'][:500]}")
         if tr:
             traces_matched += 1
             t_uid = int(tr.get("user_id") or 0)
             t_mid = int(tr.get("trigger_msg_id") or 0)
+            presented.add(t_mid)
             lines_g.append(
                 f"Запрос (#{t_mid}, uid={t_uid}): «{str(tr.get('trigger_text') or '')[:180]}»"
             )
@@ -551,7 +537,6 @@ async def run_chat_afterthought(
                         f"SELECT id, statement FROM memory_items WHERE (scope_chat_id=? OR scope_chat_id=0) AND id IN ({marks}) "
                         "AND status IN ('active','cooling') AND superseded_by_id IS NULL", (cid, *ids))
                     reply = bm["text"][:500]
-                    lines_g.append(f"Доставлено #{bmid}: {reply}")
                     for iid, statement in await rows.fetchall():
                         evidence[bmid, iid] = (tr["turn_id"], reply)
                         lines_g.append(f"Показано для #{bmid} M-{iid}: {statement[:120]}")
@@ -560,6 +545,8 @@ async def run_chat_afterthought(
         elif bm:
             prto = int(bm.get("reply_to_msg_id") or 0)
             pm = msgs_map.get(prto) if prto > 0 else None
+            if pm:
+                presented.add(prto)
             if pm:
                 lines_g.append(
                     f"Запрос (#{prto}, uid={int(pm.get('sender_id') or 0)}): «{str(pm.get('text') or pm.get('media_desc') or '')[:180]}»"
@@ -598,6 +585,7 @@ async def run_chat_afterthought(
             elif fk == "silent_opt_out":
                 lines_g.append(f"  • Славик промолчал ([SILENT]) после реплики uid={auid} ({aname}): «{txt_i}»")
             else:
+                presented.add(rmid)
                 rmid_s = f" #{rmid}" if rmid > 0 else ""
                 lines_g.append(f"  • uid={auid} ({aname}) ответил{rmid_s}: «{txt_i}»")
         ep_blocks.append("\n".join(lines_g))
@@ -618,28 +606,12 @@ async def run_chat_afterthought(
         except Exception:
             pass
 
-    active_loop_lines: list[str] = []
-    valid_open_loop_ids: set[int] = set()
-    try:
-        cur_ol = await memory_engine.ro_conn.execute(
-            """SELECT id, statement FROM memory_items
-               WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active' AND superseded_by_id IS NULL
-               ORDER BY id DESC LIMIT 8""",
-            (cid,),
-        )
-        for olr in await cur_ol.fetchall():
-            oid = int(olr["id"] or 0)
-            if oid > 0:
-                valid_open_loop_ids.add(oid)
-                active_loop_lines.append(f"• id={oid}: {str(olr['statement'] or '')[:140]}")
-    except Exception:
-        pass
-
+    registry = await load_registry(memory_engine, cid, valid_user_ids, include_episodes=True)
     chat_title = str((chat or {}).get("title") or cid)
     user_payload = (
         f"Чат: {chat_title} (id={cid})\n"
         + ("ТЕКУЩИЕ ВПЕЧАТЛЕНИЯ ОБ УЧАСТНИКАХ:\n" + "\n".join(p_cards) + "\n\n" if p_cards else "")
-        + ("ТЕКУЩИЕ ОТКРЫТЫЕ ХВОСТЫ (закрывай выполненные через resolve_open_loops, не плоди дубли):\n" + "\n".join(active_loop_lines) + "\n\n" if active_loop_lines else "")
+        + BATCH_FORMAT + "\nРеестр участников и открытых сюжетов, общие эпизоды\n" + registry.render() + "\n"
         + "=== ВХОДНЫЕ ЭПИЗОДЫ И ИСХОДЫ ===\n"
         + "\n\n".join(ep_blocks)
     )
@@ -660,7 +632,7 @@ async def run_chat_afterthought(
                 _msg_author_by_id[int(_mid_k)] = _sid_m
             if _mrow.get("ts"):
                 _msg_ts_by_id[int(_mid_k)] = float(_mrow["ts"])
-    _epochs_before = await memory_engine.capture_subject_epochs(cid, sorted(valid_user_ids))
+    _epochs_before = await memory_engine.capture_subject_epochs(cid, sorted(registry.people))
     _snapshot_ts = time.time()
 
     t0 = time.monotonic()
@@ -690,6 +662,7 @@ async def run_chat_afterthought(
         emit_event("afterthought_run", chat_id=cid, ok=False, ms=elapsed_ms, data={"error": "json_parse_failed", "model": model})
         return {"ok": False, "error": "json_parse_failed", "chat_id": cid, "model": model}
 
+    source_ids = valid_msg_ids & msgs_map.keys() & presented
     verified, vstats = verify_afterthought_output(
         parsed,
         valid_msg_ids=valid_msg_ids,
@@ -697,27 +670,12 @@ async def run_chat_afterthought(
         valid_media_refs=valid_media_refs,
         chat_id=cid,
         msg_author_by_id=_msg_author_by_id,
+        known_user_ids=set(registry.people),
     )
 
     applied = {"episodes": 0, "impressions": 0, "open_loops": 0, "resolved_open_loops": 0, "visual_memories": 0, "lessons": 0, "self_reflections": 0, "dossiers": 0, "relations": 0}
-    raw_res_loops = parsed.get("resolve_open_loops")
-    if isinstance(raw_res_loops, list) and valid_open_loop_ids:
-        for rl_raw in raw_res_loops[:8]:
-            rl_id = _to_int(rl_raw)
-            if rl_id > 0 and rl_id in valid_open_loop_ids:
-                try:
-                    m_res = await memory_engine.change_item(
-                        item_id=rl_id,
-                        op="resolve_loop",
-                        actor_user_id=0,
-                        authority_tier=int(AuthorityTier.PEER_ASSERTION),
-                        reason="afterthought: задача выполнена/снята в диалоге",
-                        expected_chat_id=cid,
-                    )
-                    if m_res.get("ok"):
-                        applied["resolved_open_loops"] += 1
-                except Exception:
-                    pass
+    applied.update(await apply_batch(memory_engine, cid, parsed, registry, source_ids,
+                                     _epochs_before, delivered))
     raw_uir = parsed.get("used_in_reply")
     applied["used_in_reply_raw"] = len(raw_uir) if isinstance(raw_uir, list) else 0
     applied["used_in_reply"] = await _credit_replies(memory_engine, parsed, evidence)
@@ -764,7 +722,8 @@ async def run_chat_afterthought(
                 family="atomic",
                 kind="open_loop",
                 subject_user_id=lp["user_id"],
-                speaker_user_id=lp["user_id"],
+                speaker_user_id=_msg_author_by_id.get(lp["msg_id"], 0),
+                participant_user_ids=lp["participant_user_ids"],
                 statement=lp["statement"],
                 provenance="inferred",
                 authority_tier=int(AuthorityTier.PEER_ASSERTION),
@@ -851,8 +810,8 @@ async def run_chat_afterthought(
         except Exception:
             pass
 
-    if verified.get("dossier_updates") or verified.get("relation_updates"):
-        from .dossiers import make_entity_key, upsert_dossier_fields, upsert_relation
+    if verified.get("dossier_updates"):
+        from .dossiers import upsert_dossier_fields
         for du in verified.get("dossier_updates") or ():
             try:
                 _src_ts_d = float(_msg_ts_by_id.get(int(du["msg_id"]), _snapshot_ts))
@@ -873,29 +832,8 @@ async def run_chat_afterthought(
                     applied["dossiers"] += 1
             except Exception:
                 pass
-        for ru in verified.get("relation_updates") or ():
-            try:
-                _src_ts_r = float(_msg_ts_by_id.get(int(ru["msg_id"]), _snapshot_ts))
-                dk = f"u:{ru['dst_uid']}" if ru["dst_uid"] > 0 else make_entity_key("oc", name_or_slug=ru["dst_label"])
-                r_ru = await upsert_relation(
-                    memory_engine,
-                    chat_id=cid,
-                    src_key=f"u:{ru['src_uid']}",
-                    dst_key=dk,
-                    dst_label=ru["dst_label"],
-                    rel_type=ru["rel_type"],
-                    status=ru["status"],
-                    ship_name=ru["ship_name"],
-                    note=ru["note"],
-                    actor_uid=int(ru.get("actor_uid") or 0),
-                    source_msg_id=ru["msg_id"],
-                    expected_epochs=_epochs_before,
-                    source_ts=_src_ts_r,
-                )
-                if r_ru.get("ok"):
-                    applied["relations"] += 1
-            except Exception:
-                pass
+    applied["relations"] = await save_relations(
+        memory_engine, cid, verified["relation_updates"], {i: _msg_ts_by_id[i] for i in source_ids if i in _msg_ts_by_id}, _epochs_before)
 
     await db.set_setting(cursor_key, str(max_fb_id))
     in_tok = int((res or {}).get("prompt_tokens") or 0)

@@ -112,6 +112,7 @@ def assemble_chat_messages(
     trigger_reason: str = "",
     style_coach_block: str = "",
     affect_anchor: str = "",
+    continuity_block: str = "",
     forwarded: bool = False,
     queue_wait_ms: int = 0,
     joined_authors: Optional[list[str]] = None,
@@ -312,6 +313,8 @@ def assemble_chat_messages(
             )
     if dyn_ctx and dyn_ctx.strip():
         volatile_parts.append(dyn_ctx.strip())
+    if continuity_block:
+        volatile_parts.append(continuity_block)
     if reply_block and reply_block.strip():
         volatile_parts.append(reply_block.strip())
     if skill_block and skill_block.strip():

@@ -73,7 +73,7 @@ def test_memory31_relationship_habituation_and_on_topic_lift():
         "unresolved_note": "",
         "salience": 7,
         "created_at": now - 3600.0,
-        "last_recalled_at": now - 600.0,  # surfaced 10 min ago -> fatigued!
+        "used_at": now - 600.0,  # delivered 10 min ago -> fatigued
         "recall_count": 3,
     }
     help_ep = {

@@ -4387,10 +4387,10 @@ class SlavikUserbot:
                 )
             )
         if sender_id > 0 and not is_scoped_game_dm:
-            msg_cnt, p_cnt = self.memory.bump_user_cadence(chat_id, sender_id)
+            msg_cnt = self.memory.bump_user_cadence(chat_id, sender_id)
             if msg_cnt == 1 or msg_cnt >= 15:
                 self._spawn_bg(self.memory.maybe_update_user_facts(chat_id, sender_id, sender_name, sender_username))
-            if p_cnt == 1 or p_cnt >= 14:
+            if receipt.inserted and receipt.msg_seq - receipt.portrait_cursor >= self.memory._portrait_cadence:
                 self._spawn_bg(
                     self.memory.maybe_update_person_portrait(
                         chat_id, sender_id, sender_name, sender_username, owner_id=self.settings.owner_id
@@ -5653,6 +5653,7 @@ class SlavikUserbot:
                 chat_id=chat_id,
                 query=recall_query,
                 semantic_query=_sem_focus_q,
+                ingress_facts=self.ingress_series_facts(chat_id, thread_id, sender_id, msg_id),
                 sender_id=sender_id,
                 thread_id=thread_id,
                 focused_user_ids=focused_uids,
@@ -6650,6 +6651,7 @@ class SlavikUserbot:
             trigger_kind=trigger_kind,
             trigger_reason=trigger_reason,
             style_coach_block=style_coach_block, affect_anchor=affect.anchor,
+            continuity_block=s1_res.render_continuity() if s1_res else "",
             forwarded=forwarded,
             queue_wait_ms=_queue_wait_ms,
         )

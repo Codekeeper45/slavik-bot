@@ -15,7 +15,7 @@ from slavik_bot.style_coach import (
 
 
 @pytest.mark.asyncio
-async def test_open_loop_semantic_dedup_and_resolve(tmp_path):
+async def test_open_loop_model_merge_and_resolve(tmp_path):
     db = Database(tmp_path / "ol_dedup.db")
     await db.connect()
     mem = MemoryEngine(db)
@@ -34,15 +34,20 @@ async def test_open_loop_semantic_dedup_and_resolve(tmp_path):
         )
         assert r1["ok"] and not r1.get("deduped")
 
-        # Paraphrased duplicate from S2 (even with subject_user_id=0) must dedup instead of spawning 4 copies!
+        # v39: only an evidence-backed model decision can merge a paraphrase.
         r2 = await mem.upsert_memory_item(
             chat_id=cid, family="atomic", kind="open_loop",
             subject_user_id=0, speaker_user_id=uid,
             statement="Собрать PDF, Word и PPTX с кодом калькулятора и скриншотами интерфейса",
             authority_tier=int(AuthorityTier.INFERRED_OR_JOKE), share_scope="local",
         )
-        assert r2["ok"] and r2.get("deduped") is True
-        assert r2["id"] == r1["id"]
+        assert r2["ok"] and r2["id"] != r1["id"]
+        await db.save_message(cid, 12, uid, "Embro", "", None, "Да, речь об одном заказе")
+        merged = await mem.apply_story_mutation(
+            chat_id=cid, action="merge", target_ids=[r1["id"], r2["id"]],
+            expected_versions=[1, 1], evidence_msg_ids=[12], statement="Оформить калькулятор в PDF, Word и PPTX",
+        )
+        assert merged["merged_ids"] == [r2["id"]]
 
         # Unrelated open_loop is still inserted separately
         r3 = await mem.upsert_memory_item(
@@ -56,12 +61,12 @@ async def test_open_loop_semantic_dedup_and_resolve(tmp_path):
 
         # S2 parser extracts resolve_open_loops cleanly
         parsed_ids = MemoryManager._parse_resolved_open_loops(
-            '```json\n{"summary": "Ок", "palace": [], "resolve_open_loops": [' + str(r1["id"]) + ']}\n```'
+            '```json\n{"summary": "Ок", "palace": [], "resolve_open_loops": [' + str(merged["id"]) + ']}\n```'
         )
-        assert parsed_ids == [r1["id"]]
+        assert parsed_ids == [merged["id"]]
 
         res = await mem.change_item(
-            item_id=r1["id"], op="resolve_loop", actor_user_id=0,
+            item_id=merged["id"], op="resolve_loop", actor_user_id=0,
             authority_tier=int(AuthorityTier.PEER_ASSERTION), reason="done", expected_chat_id=cid,
         )
         assert res["ok"] is True

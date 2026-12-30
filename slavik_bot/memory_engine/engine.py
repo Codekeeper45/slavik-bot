@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import aiosqlite
 
@@ -33,6 +33,7 @@ from .equations import (
     bounded_max_path_beam,
     compute_chat_overlap,
     compute_heat,
+    compute_story_continuity_score,
     conformal_p_value,
     decayed_edge_weight,
     next_situation_stage,
@@ -44,7 +45,7 @@ from .local_dense import LocalStaticDenseIndex
 from . import maintenance as _maint
 from . import relationships as _rel
 from .relationships import compute_relationship_stage
-from .schema import LEGACY_MEMORY_TABLES, MEMORY3_DDL, ensure_source_schema, source_revision
+from .schema import LEGACY_MEMORY_TABLES, MEMORY3_DDL, ensure_source_schema, source_revision, save_story_state
 from ..telemetry import emit_event
 
 log = logging.getLogger("slavik.memory3")
@@ -271,6 +272,89 @@ class VersionConflictError(RuntimeError):
         self.current_item = current_item or {}
 
 
+STORY_KINDS = ("open_loop", "storyline")
+
+
+@dataclass(frozen=True, slots=True)
+class EligibleBundle:
+    revision: int
+    fence_revision: int
+    items: dict[int, dict[str, Any]]
+    by_subject: dict[int, list[int]]
+    local_loops: list[int]
+    stories_by_user: Mapping[int, tuple[int, ...]]
+
+    def __iter__(self):
+        return iter((self.items, self.by_subject, self.local_loops))
+
+    def __getitem__(self, index):
+        return (self.items, self.by_subject, self.local_loops)[index]
+
+
+def _story_index(items, cid):
+    by_user = {}
+    for iid, row in items.items():
+        if (row["scope_chat_id"] != cid or row["kind"] not in STORY_KINDS
+                or row["status"] != "active" or row["story_state"] != "open"):
+            continue
+        for uid in {row["subject_user_id"], *row.get("_participants", ())}:
+            if uid > 0:
+                by_user.setdefault(uid, set()).add(iid)
+    # A participant sees the derived version when both ends are eligible for them.
+    result = {}
+    for uid, ids in by_user.items():
+        parents = {pid for iid in ids for pid in items[iid].get("_parents", ())}
+        result[uid] = tuple(sorted(ids - parents))
+    return result
+
+
+async def _load_story_links(conn, items):
+    ids = [i for i, row in items.items() if row["kind"] in STORY_KINDS]
+    if not ids:
+        return
+    links = await conn.execute("""WITH stories AS (SELECT value FROM json_each(?))
+        SELECT item_version_id, user_id, '_participants' FROM memory_item_people
+        WHERE item_version_id IN stories AND role IN ('subject','participant')
+        UNION ALL SELECT derived_version_id,parent_version_id,'_parents' FROM memory_derivations
+        WHERE derived_version_id IN stories ORDER BY 1,2""", (json.dumps(ids),))
+    for iid, key, field_name in await links.fetchall():
+        items[iid].setdefault(field_name, []).append(key)
+
+
+@dataclass
+class ContinuityView:
+    ingress_facts: dict[str, Any] = field(default_factory=dict)
+    stories: list[dict[str, Any]] = field(default_factory=list)
+    dynamic_note: str = ""
+    episodes: list[dict[str, Any]] = field(default_factory=list)
+
+
+def build_continuity_view(bundle, sender_id, *, now_ts, ingress_facts=None, portrait=None, episodes=()):
+    facts = ingress_facts or {}
+    numeric = {k: facts[k] for k in ("msg_seq", "gap_before_series_sec", "truncated")
+               if isinstance(facts.get(k), (int, float))}
+    if isinstance(facts.get("msg_ids"), (list, tuple)):
+        numeric["msg_ids"] = [i for i in facts["msg_ids"] if type(i) is int]
+    ranked = []
+    for iid in bundle.stories_by_user.get(sender_id, ()):
+        row = bundle.items[iid]
+        score = compute_story_continuity_score(
+            now_ts=now_ts, kind=row["kind"], salience=row["salience"],
+            last_activity_at=row["last_activity_at"], last_verified_use_at=row["last_verified_use_at"],
+            verified_uses=row["verified_use_count"])
+        ranked.append((score, row["last_activity_at"], iid))
+    stories = []
+    for score, _, iid in sorted(ranked, reverse=True)[:3]:
+        row = bundle.items[iid]
+        ref = ("O-" if row["kind"] == "open_loop" else "S-") + str(iid)
+        stories.append(dict(id=iid, ref=ref, version_num=row["version_num"], statement=row["statement"],
+                            story_state=row["story_state"], last_activity_at=row["last_activity_at"],
+                            kind=row["kind"], continuity_score=score))
+    p = portrait or {}
+    note = "" if p.get("is_federated") else str(p.get("dynamic_note") or "")
+    return ContinuityView(numeric, stories, note, list(episodes[:2]))
+
+
 @dataclass
 class System1Result:
     chat_id: int
@@ -286,6 +370,28 @@ class System1Result:
     rendered_dynamic_block: str = ""
     shown_refs: list[str] = field(default_factory=list)
     trace: dict[str, Any] = field(default_factory=dict)
+    continuity: Optional[ContinuityView] = None
+
+    def render_continuity(self) -> str:
+        view = self.continuity
+        if not view:
+            return ""
+        seen = {x["id"] for x in self.open_loops + self.facts_situations}
+        lines = []
+        if view.ingress_facts:
+            lines.append("Серия сообщений " + json.dumps(view.ingress_facts))
+        for row in view.stories:
+            if row["id"] not in seen:
+                lines.append(f"[{row['ref']}] v{row['version_num']} open "
+                             f"last_activity_at={row['last_activity_at']} {row['statement']}")
+        if view.dynamic_note:
+            lines.append("Динамика в этом чате — " + view.dynamic_note)
+        for ep in view.episodes:
+            parts = [str(ep[k]) for k in ("summary", "slavik_action", "human_reaction") if ep.get(k)]
+            if ep.get("unresolved_note"):
+                parts.append("незакрыто — " + ep["unresolved_note"])
+            lines.append(f"[E-{ep['id']}] " + " | ".join(parts))
+        return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -303,6 +409,7 @@ class System1Result:
             "facts_situations": self.facts_situations,
             "portraits": self.portraits,
             "open_loops": self.open_loops,
+            "continuity": vars(self.continuity) if self.continuity else None,
             "graph_pointers": self.graph_pointers,
             "trace": self.trace,
         }
@@ -343,7 +450,7 @@ class MemoryEngine:
         self._eligible_refresh_inflight: set[tuple[int, tuple[int, ...]]] = set()
         self._eligible_cache: dict[
             tuple[int, tuple[int, ...]],
-            tuple[int, int, dict[int, dict[str, Any]], dict[int, list[int]], list[int]],
+            EligibleBundle,
         ] = {}
         self._fence_rev: int = 0
         self._prefer_bg_cold_dense: bool = False
@@ -523,11 +630,22 @@ class MemoryEngine:
                 """DELETE FROM memory_snapshots WHERE NOT json_valid(included_ids) OR EXISTS (
                    SELECT 1 FROM json_each(CASE WHEN json_valid(included_ids) THEN included_ids ELSE '[]' END) j
                    JOIN memory_items m ON m.id=j.value
-                   WHERE COALESCE(m.subject_user_id,0)<>0 OR m.kind='operational_skill')"""
+                   WHERE COALESCE(m.subject_user_id,0)<>0 OR m.kind IN ('operational_skill','open_loop')
+                      OR (m.kind='storyline' AND EXISTS (SELECT 1 FROM memory_item_people p
+                          WHERE p.item_version_id=m.id AND p.role IN ('subject','participant'))))"""
             )
             # Safe idempotent migration for pre-federation memory_items tables
             cur_cols = await self.conn.execute("PRAGMA table_info(memory_items)")
             cols = {str(r["name"]) for r in await cur_cols.fetchall()}
+            if "story_state" not in cols:
+                await self.conn.execute("ALTER TABLE memory_items ADD COLUMN story_state TEXT NOT NULL DEFAULT 'unknown'")
+            if "last_activity_at" not in cols:
+                await self.conn.execute("ALTER TABLE memory_items ADD COLUMN last_activity_at REAL NOT NULL DEFAULT 0.0")
+            await self.conn.execute("""UPDATE memory_items SET story_state='open'
+                WHERE kind IN ('open_loop','storyline') AND story_state='unknown'
+                AND status='active' AND superseded_by_id IS NULL""")
+            await self.conn.execute("""UPDATE memory_items SET last_activity_at=COALESCE(NULLIF(last_confirmed_at,0),authored_at)
+                WHERE kind IN ('open_loop','storyline') AND last_activity_at=0""")
             if "origin_chat_id" not in cols:
                 await self.conn.execute(
                     "ALTER TABLE memory_items ADD COLUMN origin_chat_id INTEGER NOT NULL DEFAULT 0"
@@ -564,11 +682,18 @@ class MemoryEngine:
                 ("refs_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("author", "TEXT NOT NULL DEFAULT 'legacy'"),
                 ("status", "TEXT NOT NULL DEFAULT 'accepted'"),
+                ("note_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("resolved_by_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("resolved_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("used_at", "REAL NOT NULL DEFAULT 0.0"),
                 ("last_recalled_at", "REAL NOT NULL DEFAULT 0.0"),
                 ("recall_count", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if _col not in re_cols:
                     await self.conn.execute(f"ALTER TABLE relationship_events ADD COLUMN {_col} {_ddl}")
+            if "used_at" not in re_cols:
+                # Historical counts measured prompt displays, not delivered uses.
+                await self.conn.execute("UPDATE relationship_events SET recall_count=0")
             await self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rel_events_chat_user_status ON relationship_events(chat_id, user_id, status, created_at DESC)"
             )
@@ -581,6 +706,8 @@ class MemoryEngine:
             # v38.0 idempotent migration: multi-endpoint veto tracking on entity_relations
             cur_erl_cols = await self.conn.execute("PRAGMA table_info(entity_relations)")
             erl_cols = {str(r["name"]) for r in await cur_erl_cols.fetchall()}
+            if "epistemic_stance" not in erl_cols:
+                await self.conn.execute("ALTER TABLE entity_relations ADD COLUMN epistemic_stance TEXT NOT NULL DEFAULT 'peer_report'")
             if "vetoed_by_uids_json" not in erl_cols:
                 await self.conn.execute(
                     "ALTER TABLE entity_relations ADD COLUMN vetoed_by_uids_json TEXT NOT NULL DEFAULT '[]'"
@@ -598,6 +725,7 @@ class MemoryEngine:
         chat_id: int,
         *,
         inc_sup_id: Optional[int] = None,
+        removed_ids: Sequence[int] = (),
         inc_new_row: Optional[dict[str, Any]] = None,
     ) -> int:
         cid = int(chat_id)
@@ -609,7 +737,7 @@ class MemoryEngine:
             self._snapshot_cache.clear()
         else:
             self._snapshot_cache.pop(cid, None)
-        has_inc = (inc_sup_id is not None) or (inc_new_row is not None)
+        has_inc = bool(removed_ids) or (inc_sup_id is not None) or (inc_new_row is not None)
         # Keep resident dense matrix for stale-while-revalidate on large chats (>=60 items);
         # patch local `_eligible_cache` entries incrementally in O(1) on single upserts so hot
         # System 1 recall stays <15ms even on 1,400+ item corpora without a 60-180ms SQLite rescan!
@@ -618,19 +746,25 @@ class MemoryEngine:
             if entry is None:
                 continue
             ecid, epeers = ck
-            if has_inc and ecid == cid and entry[1] == self._fence_rev:
+            if has_inc and ecid == cid and entry.fence_revision == self._fence_rev:
                 old_sig = old_rev + sum(self._corpus_revs.get(p, 0) * (idx + 2) for idx, p in enumerate(epeers))
-                if entry[0] == old_sig:
-                    res_map = dict(entry[2])
-                    by_subject = dict(entry[3])
-                    local_open_loops = list(entry[4])
+                if entry.revision == old_sig:
+                    res_map = dict(entry.items)
+                    by_subject = dict(entry.by_subject)
+                    local_open_loops = list(entry.local_loops)
+                    changed_story = bool(inc_new_row and inc_new_row["kind"] in STORY_KINDS)
+                    retired = [*removed_ids]
                     if inc_sup_id is not None:
-                        sid = int(inc_sup_id)
+                        retired.append(inc_sup_id)
+                    for sid in retired:
                         old_row = res_map.pop(sid, None)
                         if old_row is not None:
+                            changed_story |= old_row["kind"] in STORY_KINDS
                             ouid = int(old_row.get("subject_user_id") or 0)
                             if ouid > 0 and ouid in by_subject:
                                 by_subject[ouid] = [x for x in by_subject[ouid] if x != sid]
+                                if not by_subject[ouid]:
+                                    del by_subject[ouid]
                             if sid in local_open_loops:
                                 local_open_loops = [x for x in local_open_loops if x != sid]
                     if (
@@ -655,7 +789,7 @@ class MemoryEngine:
                             cur_list = list(by_subject.get(nuid) or ())
                             if nid not in cur_list:
                                 cur_list.append(nid)
-                            by_subject[nuid] = cur_list
+                            by_subject[nuid] = sorted(cur_list)
                         if (
                             int(inc_new_row.get("scope_chat_id") or 0) == ecid
                             and inc_new_row.get("kind") == "open_loop"
@@ -663,12 +797,14 @@ class MemoryEngine:
                             and nid not in local_open_loops
                         ):
                             local_open_loops.append(nid)
-                    self._eligible_cache[ck] = (old_sig + 1, entry[1], res_map, by_subject, local_open_loops)
+                    index = _story_index(res_map, ecid) if changed_story else entry.stories_by_user
+                    self._eligible_cache[ck] = EligibleBundle(
+                        old_sig + 1, entry.fence_revision, res_map, by_subject, sorted(local_open_loops), index)
                     continue
-            if self._prefer_bg_cold_dense and len(entry[2]) >= 400:
+            # Never serve a stale note or a closed story while rebuilding a federated bundle.
+            self._eligible_cache.pop(ck, None)
+            if self._prefer_bg_cold_dense and len(entry.items) >= 400:
                 self._schedule_bg_eligible_refresh(ecid, epeers)
-            else:
-                self._eligible_cache.pop(ck, None)
         return rev
 
     def _schedule_bg_eligible_refresh(self, cid: int, peers_t: tuple[int, ...]) -> None:
@@ -866,6 +1002,89 @@ class MemoryEngine:
             ),
         )
 
+    async def _cache_row(self, cid, iid):
+        if not any(k[0] == cid for k in self._eligible_cache):
+            return None
+        row = await (await self.conn.execute("""SELECT m.* FROM memory_items m
+            WHERE m.id=? AND NOT EXISTS (SELECT 1 FROM memory_item_people p JOIN memory_erasure_fences f
+              ON p.user_id=f.user_id AND f.chat_id IN (0,m.scope_chat_id)
+              WHERE p.item_version_id=m.id AND m.authored_at<=f.cutoff_ts)""", (iid,))).fetchone()
+        if not row:
+            return None
+        row = dict(row)
+        await _load_story_links(self.conn, {iid: row})
+        return row
+
+    async def _story_sources(self, cid, mids, epochs):
+        if epochs is not None and not await self.epochs_unchanged(cid, epochs):
+            raise PermissionError("epochs_changed")
+        rows = await (await self.conn.execute("""SELECT m.msg_id,m.sender_id,m.ts,m.content_rev FROM messages m
+            LEFT JOIN memory_source_state s ON s.chat_id=m.chat_id AND s.msg_id=m.msg_id
+            WHERE m.chat_id=? AND m.msg_id IN (SELECT value FROM json_each(?))
+            AND COALESCE(s.availability,'available') NOT IN ('expired','erased')
+            AND NOT EXISTS (SELECT 1 FROM memory_erasure_fences f WHERE f.chat_id IN (0,m.chat_id)
+                            AND f.user_id=m.sender_id AND f.cutoff_ts>=m.ts)""",
+            (cid, json.dumps(list(mids))))).fetchall()
+        if len(rows) != len(mids):
+            raise ValueError("unavailable story evidence")
+        return {row["msg_id"]: row for row in rows}
+
+    async def _add_story_evidence(self, iid, cid, sources, participants, tier, now):
+        await self.conn.executemany(
+            "INSERT OR IGNORE INTO memory_item_people VALUES(?,?,'participant')",
+            [(iid, uid) for uid in set(participants) if uid > 0])
+        for mid, source in sources.items():
+            rev = await source_revision(self.conn, cid, mid, now)
+            await self.conn.execute("""INSERT OR IGNORE INTO memory_evidence(
+                item_version_id,chat_id,msg_id,content_rev,speaker_user_id,authority_tier,source_event_key,created_at)
+                SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM memory_evidence
+                    WHERE item_version_id=? AND msg_id=? AND content_rev=?)""",
+                (iid, cid, mid, rev, source["sender_id"], tier, f"story:{mid}:{rev}", now, iid, mid, rev))
+            if source["sender_id"] > 0:
+                await self.conn.execute("INSERT OR IGNORE INTO memory_item_people VALUES(?,?,'speaker')",
+                                        (iid, source["sender_id"]))
+
+    async def apply_story_mutation(
+        self, *, chat_id: int, action: str, target_ids: Sequence[int] = (),
+        expected_versions: Mapping[int, int] | Sequence[int] = (), evidence_msg_ids: Sequence[int] = (),
+        statement: str = "", participant_user_ids: Sequence[int] = (), salience: Optional[int] = None,
+        kind: str = "open_loop", subject_user_id: int = 0, expected_epochs=None,
+    ) -> dict[str, Any]:
+        """Model-selected operation. All parent versions and evidence are checked under the write lock."""
+        ids = tuple(int(i) for i in target_ids)
+        mids = tuple(dict.fromkeys(int(m) for m in evidence_msg_ids))
+        people = tuple(int(u) for u in participant_user_ids)
+        if not mids or min(mids) <= 0 or kind not in STORY_KINDS or len(ids) != len(set(ids)):
+            raise ValueError("invalid story or evidence")
+        if action not in ("create", "update", "merge", "resolve", "supersede"):
+            raise ValueError("invalid story operation")
+        if not isinstance(statement, str) or (salience is not None and type(salience) is not int):
+            raise ValueError("invalid story fields")
+        if action != "resolve" and not statement.strip():
+            raise ValueError("missing statement")
+        if action == "create":
+            if ids or expected_versions:
+                raise ValueError("create has no target")
+            return await self.upsert_memory_item(
+                chat_id=chat_id, family="situation" if kind == "storyline" else "atomic",
+                kind=kind, subject_user_id=subject_user_id, participant_user_ids=people,
+                statement=statement, salience=salience or 5, share_scope="local",
+                source_msg_id=mids[0], _story_mids=mids, _epochs=expected_epochs)
+        if (action == "merge" and len(ids) < 2) or (action != "merge" and len(ids) != 1):
+            raise ValueError("wrong number of story targets")
+        versions = ({int(i): int(v) for i, v in expected_versions.items()} if isinstance(expected_versions, Mapping)
+                    else dict(zip(ids, map(int, expected_versions), strict=True)))
+        if set(versions) != set(ids):
+            raise ValueError("missing expected version")
+        result = await self.change_item(
+            item_id=ids[0], merge_ids=ids[1:], expected_version=versions[ids[0]], expected_chat_id=chat_id,
+            op={"resolve": "resolve_loop", "update": "supersede"}.get(action, action),
+            statement=statement, source_msg_id=mids[0], authority_tier=int(AuthorityTier.PEER_ASSERTION),
+            _story_versions=versions, _story_mids=mids, _epochs=expected_epochs,
+            _participants=people, _salience=salience)
+        result.setdefault("id", result.get("new_id"))
+        return result
+
     async def upsert_memory_item(
         self,
         *,
@@ -876,6 +1095,9 @@ class MemoryEngine:
         subject_user_id: int = 0,
         speaker_user_id: int = 0,
         mentioned_user_ids: Sequence[int] = (),
+        participant_user_ids: Sequence[int] = (),
+        _story_mids: Sequence[int] = (),
+        _epochs=None,
         slot_key: str = "",
         associative_cues: Sequence[str] = (),
         provenance: str = "inferred",
@@ -921,8 +1143,12 @@ class MemoryEngine:
         if batching and (family != "experience" or slot_key or kind not in ("insight", "correction")):
             raise ValueError("Invalid lesson batch")
         async with (nullcontext() if batching else self.db._write_lock):
+            sources = await self._story_sources(cid, _story_mids, _epochs) if _story_mids else {}
+            if sources:
+                eff_authored = eff_valid_from = max(x["ts"] for x in sources.values())
+                spk_uid = sources[source_msg_id]["sender_id"]
             # Privacy fence check INSIDE write transaction: refuse writing pre-cutoff data for erased users!
-            check_uids = {u for u in [sub_uid, spk_uid, *(int(x) for x in mentioned_user_ids)] if u > 0}
+            check_uids = {u for u in [sub_uid, spk_uid, *(int(x) for x in (*mentioned_user_ids, *participant_user_ids))] if u > 0}
             for u in check_uids:
                 cur_f = await self.conn.execute(
                     "SELECT MAX(cutoff_ts) AS mx FROM memory_erasure_fences WHERE user_id = ? AND chat_id IN (0, ?)",
@@ -954,6 +1180,46 @@ class MemoryEngine:
                 ex_lg = await cur_lg.fetchone()
                 if ex_lg:
                     return {"ok": True, "id": int(ex_lg["id"]), "version_num": int(ex_lg["version_num"]), "deduped": True}
+
+            if kind in STORY_KINDS:
+                # A replay is not a new observation. The model owns all non-exact merges.
+                dup = await (await self.conn.execute("""SELECT m.*, EXISTS(
+                    SELECT 1 FROM memory_evidence e WHERE e.item_version_id=m.id AND e.source_event_key=?
+                ) AS replay FROM memory_items m WHERE scope_chat_id=? AND kind=? AND subject_user_id=?
+                AND slot_key=? AND ((statement=? AND status='active' AND superseded_by_id IS NULL)
+                   OR replay) ORDER BY replay DESC,id DESC LIMIT 1""",
+                    (ev_key, cid, kind, sub_uid, slot_key, statement.strip()[:1200]))).fetchone()
+                if dup:
+                    iid = dup["id"]
+                    if expected_version is not None and dup["version_num"] != expected_version:
+                        raise VersionConflictError("stale story")
+                    if not dup["replay"] and source_msg_id:
+                        rev = await source_revision(self.conn, cid, source_msg_id, now)
+                        await save_story_state(self.conn, dup, source_msg_id, now)
+                        await self.conn.execute("""INSERT OR IGNORE INTO memory_evidence(
+                            item_version_id,chat_id,msg_id,content_rev,speaker_user_id,authority_tier,source_event_key,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)""", (iid,cid,source_msg_id,rev,spk_uid,a_tier,ev_key,now))
+                        await self._add_story_evidence(iid, cid, sources, participant_user_ids, a_tier, now)
+                        if spk_uid > 0:
+                            await self.conn.execute("INSERT OR IGNORE INTO memory_item_people VALUES(?,?,'speaker')",
+                                                    (iid, spk_uid))
+                        await self.conn.execute("""UPDATE memory_items SET last_activity_at=max(last_activity_at,?),
+                            last_confirmed_at=max(last_confirmed_at,?), modified_at=?,version_num=version_num+1,
+                            salience=max(salience,?) WHERE id=?""",
+                            (eff_authored, eff_authored, now, min(10,int(salience)), iid))
+                        updated = await self._cache_row(cid, iid)
+                        await self.conn.commit()
+                        self._bump_corpus_rev(cid, inc_sup_id=iid, inc_new_row=updated)
+                    elif not dup["replay"] and min(10, int(salience)) > int(dup["salience"] or 0):
+                        await self.conn.execute(
+                            "UPDATE memory_items SET salience = max(salience, ?), modified_at = ? WHERE id = ?",
+                            (min(10, int(salience)), now, iid),
+                        )
+                        updated = await self._cache_row(cid, iid)
+                        await self.conn.commit()
+                        self._bump_corpus_rev(cid, inc_sup_id=iid, inc_new_row=updated)
+                    return dict(ok=True, id=iid, series_id=dup["series_id"], status=dup["status"], deduped=True,
+                                version_num=dup["version_num"] + int(bool(not dup["replay"] and source_msg_id)))
 
             # Slot conflict & Eq. 4 authority resolution (atomic inside write lock!)
             incumbent = None
@@ -1007,74 +1273,7 @@ class MemoryEngine:
                     series_id = f"{family}:{cid}:{sub_uid}:{slot_key}"
                     ver_num = 1
             else:
-                # Exact + semantic-token duplicate guard for open_loops (prevents 4x copies of the same task!)
-                if kind == "open_loop" or family == "open_loop":
-                    norm_new = _norm_alias(statement)
-                    if norm_new:
-                        def _ol_stems(txt_s: str) -> set[str]:
-                            return {w[:6] for w in _TOKEN_RE.findall(_norm_alias(txt_s)) if len(w) >= 4}
-
-                        new_stems = _ol_stems(statement)
-                        cur_ol = await self.conn.execute(
-                            """SELECT id, series_id, version_num, salience, authored_at, statement, subject_user_id
-                               FROM memory_items
-                               WHERE scope_chat_id = ? AND family = ? AND kind = ?
-                                 AND status = 'active' AND superseded_by_id IS NULL""",
-                            (cid, family, kind),
-                        )
-                        for row_ol in await cur_ol.fetchall():
-                            ol_uid = int(row_ol["subject_user_id"] or 0)
-                            # Match same subject user, or when either side is chat-wide (0)
-                            if sub_uid > 0 and ol_uid > 0 and ol_uid != sub_uid:
-                                continue
-                            is_dup = _same_statement(row_ol["statement"], statement)
-                            if not is_dup and len(new_stems) >= 2:
-                                old_stems = _ol_stems(row_ol["statement"])
-                                if len(old_stems) >= 2:
-                                    inter = len(new_stems & old_stems)
-                                    min_sz = min(len(new_stems), len(old_stems))
-                                    union_sz = len(new_stems | old_stems)
-                                    if inter >= 2 and (
-                                        (inter / max(1, min_sz)) >= 0.55
-                                        or (inter / max(1, union_sz)) >= 0.45
-                                    ):
-                                        is_dup = True
-                            if is_dup:
-                                new_sal = max(int(row_ol["salience"] or 5), max(1, min(10, int(salience))))
-                                await self.conn.execute(
-                                    "UPDATE memory_items SET salience = ?, last_confirmed_at = ?, modified_at = ? WHERE id = ?",
-                                    (new_sal, now, now, int(row_ol["id"])),
-                                )
-                                await self.conn.commit()
-                                self._bump_corpus_rev(cid)
-                                emit_event(
-                                    "memory_write",
-                                    chat_id=cid,
-                                    user_id=sub_uid,
-                                    msg_id=int(source_msg_id or 0),
-                                    ok=True,
-                                    echo_info=False,
-                                    data={
-                                        "action": "dedup_refreshed",
-                                        "item_id": int(row_ol["id"]),
-                                        "series_id": str(row_ol["series_id"]),
-                                        "family": family,
-                                        "kind": kind,
-                                        "salience": new_sal,
-                                        "statement": statement.strip()[:240],
-                                    },
-                                )
-                                return {
-                                    "ok": True,
-                                    "id": int(row_ol["id"]),
-                                    "series_id": str(row_ol["series_id"]),
-                                    "version_num": int(row_ol["version_num"]),
-                                    "status": "active",
-                                    "authority_tier": a_tier,
-                                    "superseded_id": None,
-                                    "deduped": True,
-                                }
-                elif family in ("atomic", "situation", "culture", "experience"):
+                if kind not in STORY_KINDS and family in ("atomic", "situation", "culture", "experience"):
                     cur_dup = await self.conn.execute(
                         """SELECT id, series_id, version_num, salience, authority_tier, pinned, statement, associative_cues
                            FROM memory_items
@@ -1138,8 +1337,9 @@ class MemoryEngine:
 
             # If replacing incumbent actively, supersede incumbent FIRST so partial unique slot index stays clean!
             if incumbent is not None and status_new == "active":
+                await save_story_state(self.conn, incumbent, source_msg_id, now)
                 await self.conn.execute(
-                    "UPDATE memory_items SET status = 'superseded', valid_to = ?, modified_at = ? WHERE id = ?",
+                    "UPDATE memory_items SET status = 'superseded', story_state=CASE WHEN kind IN ('open_loop','storyline') THEN 'superseded' ELSE story_state END, valid_to = ?, modified_at = ? WHERE id = ?",
                     (eff_valid_from, now, int(incumbent["id"])),
                 )
                 await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (int(incumbent["id"]),))
@@ -1189,6 +1389,14 @@ class MemoryEngine:
                      spk_uid, a_tier, ev_key, (snippet or statement)[:240], now),
             )
 
+            if kind in STORY_KINDS:
+                await self.conn.execute("""UPDATE memory_items SET story_state='open',
+                    last_activity_at=authored_at,last_confirmed_at=authored_at WHERE id=?""", (new_id,))
+                await self._add_story_evidence(new_id, cid, sources, participant_user_ids, a_tier, now)
+                if incumbent is not None and status_new == "active":
+                    await self.conn.execute("""INSERT OR IGNORE INTO memory_item_people
+                        SELECT ?,user_id,role FROM memory_item_people WHERE item_version_id=? AND role='participant'""",
+                        (new_id, incumbent["id"]))
             # Record multi-speaker people roles for full forget_me safety
             if sub_uid > 0:
                 await self.conn.execute(
@@ -1274,12 +1482,7 @@ class MemoryEngine:
             if batching:
                 # The batch owns commit, cache invalidation and post-commit vector writes.
                 return {"ok": True, "id": new_id, "status": status_new}
-            inc_new_row: Optional[dict[str, Any]] = None
-            if any(k[0] == cid for k in self._eligible_cache):
-                c_new = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (new_id,))
-                r_new = await c_new.fetchone()
-                if r_new is not None:
-                    inc_new_row = dict(r_new)
+            inc_new_row = await self._cache_row(cid, new_id)
             await self.conn.commit()
             sup_id_tx = int(incumbent["id"]) if (incumbent is not None and status_new == "active") else None
             new_rev = self._bump_corpus_rev(cid, inc_sup_id=sup_id_tx, inc_new_row=inc_new_row)
@@ -1407,7 +1610,7 @@ class MemoryEngine:
             authored_at=authored_at,
             source_msg_id=source_msg_id,
             portrait_meta=p_meta,
-            share_scope="federated",
+            share_scope="federated" if portrait.strip() else "local",
         )
         if res.get("ok") and not res.get("rejected"):
             now = time.time()
@@ -1764,6 +1967,11 @@ class MemoryEngine:
         expected_chat_id: Optional[int] = None,
         merge_ids: Optional[Sequence[int]] = None,
         _inferred: bool = False,
+        _story_versions: Optional[dict[int, int]] = None,
+        _story_mids: Sequence[int] = (),
+        _participants: Sequence[int] = (),
+        _salience: Optional[int] = None,
+        _epochs=None,
     ) -> dict[str, Any]:
         """Exact-version mutation (`pin`, `unpin`, `supersede`, `archive`, `resolve_loop`, `merge`)
         with 409 Conflict & scope/authority guards."""
@@ -1830,6 +2038,29 @@ class MemoryEngine:
                     f"stale_ref: expected version {expected_version}, got {row['version_num']}",
                     current_item=dict(row),
                 )
+            sources = {}
+            if _story_versions:
+                sources = await self._story_sources(cid, _story_mids, _epochs)
+                actor_user_id = sources[source_msg_id]["sender_id"]
+                for target, version in _story_versions.items():
+                    match = await (await self.conn.execute("""SELECT 1 FROM memory_items
+                        WHERE id=? AND scope_chat_id=? AND version_num=? AND status='active'
+                        AND kind IN ('open_loop','storyline') AND story_state='open'
+                        AND pinned=0 AND superseded_by_id IS NULL AND authority_tier<=?""",
+                        (target, cid, version, eff_tier))).fetchone()
+                    if not match:
+                        raise VersionConflictError("stale or protected story")
+                for uid in _participants:
+                    if await (await self.conn.execute("""SELECT 1 FROM memory_erasure_fences
+                        WHERE user_id=? AND chat_id IN (0,?) AND cutoff_ts>=?""",
+                        (uid, cid, row["authored_at"]))).fetchone():
+                        raise PermissionError("erasure_fence")
+            activity = max((x["ts"] for x in sources.values()), default=now)
+            if not sources and source_msg_id and row["kind"] in STORY_KINDS:
+                message = await (await self.conn.execute("SELECT ts FROM messages WHERE chat_id=? AND msg_id=?",
+                                                         (cid,source_msg_id))).fetchone()
+                if message:
+                    activity = message["ts"]
             if op_l in ("pin", "unpin"):
                 new_pin = 1 if op_l == "pin" else 0
                 new_ver = int(row["version_num"]) + 1
@@ -1837,11 +2068,13 @@ class MemoryEngine:
                     "UPDATE memory_items SET pinned = ?, version_num = ?, modified_at = ? WHERE id = ?",
                     (new_pin, new_ver, now, int(item_id)),
                 )
+                updated = await self._cache_row(cid, item_id)
                 await self.conn.commit()
-                self._bump_corpus_rev(cid)
+                self._bump_corpus_rev(cid, inc_sup_id=item_id, inc_new_row=updated)
                 ret_val = {"ok": True, "id": int(item_id), "pinned": bool(new_pin), "version_num": new_ver}
             elif op_l in ("archive", "resolve_loop"):
                 new_ver = int(row["version_num"]) + 1
+                await save_story_state(self.conn, row, source_msg_id, now)
                 if op_l == "resolve_loop" and source_msg_id:
                     await self.conn.execute(
                         """INSERT OR IGNORE INTO memory_evidence(
@@ -1854,6 +2087,10 @@ class MemoryEngine:
                     "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), version_num = ?, modified_at = ? WHERE id = ?",
                     (now, new_ver, now, int(item_id)),
                 )
+                if op_l == "resolve_loop" and row["kind"] in STORY_KINDS:
+                    await self.conn.execute("""UPDATE memory_items SET story_state='resolved',
+                        last_activity_at=max(last_activity_at,?) WHERE id=?""", (activity, item_id))
+                    await self._add_story_evidence(item_id, cid, sources, (), eff_tier, now)
                 await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (int(item_id),))
                 if row["family"] == "situation":
                     await self.conn.execute(
@@ -1861,7 +2098,7 @@ class MemoryEngine:
                         (int(item_id),),
                     )
                 await self.conn.commit()
-                self._bump_corpus_rev(cid)
+                self._bump_corpus_rev(cid, inc_sup_id=item_id)
                 vec_del_ids.append(int(item_id))
                 ret_val = {
                     "ok": True,
@@ -1877,7 +2114,8 @@ class MemoryEngine:
                 valid_merge_ids: list[int] = []
                 if op_l == "merge":
                     raw_mids = [int(x) for x in (merge_ids or ()) if int(x) > 0 and int(x) != int(item_id)]
-                    for mid in list(dict.fromkeys(raw_mids))[:12]:
+                    targets = list(dict.fromkeys(raw_mids))
+                    for mid in (targets if _story_versions else targets[:12]):
                         cur_m = await self.conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,))
                         mrow = await cur_m.fetchone()
                         if not mrow or str(mrow["status"]) not in ("active", "cooling"):
@@ -1888,6 +2126,10 @@ class MemoryEngine:
                             raise PermissionError(f"Authority tier {eff_tier} cannot merge item #{mid} (tier {mrow['authority_tier']})")
                         valid_merge_ids.append(mid)
 
+                await save_story_state(self.conn, row, source_msg_id, now)
+                for mid in valid_merge_ids:
+                    parent = await (await self.conn.execute("SELECT * FROM memory_items WHERE id=?", (mid,))).fetchone()
+                    await save_story_state(self.conn, parent, source_msg_id, now)
                 # Mark old version superseded & insert exact replacement preserving authored_at unless newer
                 new_ver = int(row["version_num"]) + 1
                 cues_str = (
@@ -1896,7 +2138,7 @@ class MemoryEngine:
                     else str(row["associative_cues"] or "")
                 )
                 await self.conn.execute(
-                    "UPDATE memory_items SET status = 'superseded', valid_to = ?, modified_at = ? WHERE id = ?",
+                    "UPDATE memory_items SET status = 'superseded', story_state=CASE WHEN kind IN ('open_loop','storyline') THEN 'superseded' ELSE story_state END, valid_to = ?, modified_at = ? WHERE id = ?",
                     (now, now, int(item_id)),
                 )
                 await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (int(item_id),))
@@ -1922,9 +2164,19 @@ class MemoryEngine:
                 )
                 new_id = int(cur_n.lastrowid or 0)
                 await self.conn.execute("UPDATE memory_items SET superseded_by_id = ? WHERE id = ?", (new_id, int(item_id)))
+                if row["kind"] in STORY_KINDS:
+                    await self.conn.execute("""UPDATE memory_items SET story_state='open',
+                        last_activity_at=max(?,?), last_confirmed_at=max(?,?), salience=? WHERE id=?""",
+                        (activity if source_msg_id else row["last_activity_at"], row["last_activity_at"],
+                         activity if source_msg_id else row["last_confirmed_at"], row["last_confirmed_at"],
+                         max(1,min(10,int(_salience or row["salience"]))),new_id))
+                    await self._add_story_evidence(new_id, cid, {k:v for k,v in sources.items() if k != source_msg_id},
+                                                   _participants, eff_tier, now)
+                    await self.conn.executemany("""INSERT OR IGNORE INTO memory_derivations
+                        VALUES(?,?,'derived_from',?)""", [(i,new_id,now) for i in (item_id,*valid_merge_ids)])
                 for mid in valid_merge_ids:
                     await self.conn.execute(
-                        "UPDATE memory_items SET status = 'archived', valid_to = COALESCE(valid_to, ?), superseded_by_id = ?, modified_at = ? WHERE id = ?",
+                        "UPDATE memory_items SET status = 'archived', story_state=CASE WHEN kind IN ('open_loop','storyline') THEN 'superseded' ELSE story_state END, valid_to = COALESCE(valid_to, ?), superseded_by_id = ?, modified_at = ? WHERE id = ?",
                         (now, new_id, now, mid),
                     )
                     await self.conn.execute("DELETE FROM memory_fts_v3 WHERE item_id = ?", (mid,))
@@ -1972,8 +2224,9 @@ class MemoryEngine:
                 )
                 stale_derived = [int(r["derived_version_id"]) for r in await cur_der.fetchall()]
                 await self._sync_fts_row(new_id)
+                new_row = await self._cache_row(cid, new_id)
                 await self.conn.commit()
-                self._bump_corpus_rev(cid)
+                self._bump_corpus_rev(cid, inc_sup_id=item_id, removed_ids=valid_merge_ids, inc_new_row=new_row)
                 vec_del_ids.append(int(item_id))
                 vec_add_spec = {
                     "chat_id": cid,
@@ -2651,7 +2904,7 @@ class MemoryEngine:
         *,
         peer_chat_ids: Sequence[int] = (),
         force_refresh: bool = False,
-    ) -> tuple[dict[int, dict[str, Any]], dict[int, list[int]], list[int]]:
+    ) -> EligibleBundle:
         """SQL-baked eligibility predicate + pre-indexed (by_subject_uid, local_open_loop_ids).
         Enforces:
           - Local items: all active/cooling non-superseded items in `chat_id`
@@ -2670,12 +2923,9 @@ class MemoryEngine:
         rev_sig_before, fence_rev_before = revision(), self._fence_rev
         ckey = (cid, peers_t)
         cached_el = self._eligible_cache.get(ckey)
-        if not force_refresh and cached_el and cached_el[1] == self._fence_rev:
-            if cached_el[0] == rev_sig_before:
-                return cached_el[2], cached_el[3], cached_el[4]
-            if self._prefer_bg_cold_dense:
-                self._schedule_bg_eligible_refresh(cid, peers_t)
-                return cached_el[2], cached_el[3], cached_el[4]
+        if (not force_refresh and cached_el and cached_el.fence_revision == self._fence_rev
+                and cached_el.revision == rev_sig_before):
+            return cached_el
 
         # Fast-path: check if ANY erasure fence exists (<0.05ms); avoids 2k correlated subqueries when empty!
         cur_f = await self.ro_conn.execute("SELECT 1 FROM memory_erasure_fences LIMIT 1")
@@ -2736,6 +2986,9 @@ class MemoryEngine:
                               AND COALESCE(m.origin_chat_id, m.scope_chat_id) = m.scope_chat_id
                               AND COALESCE(m.share_scope, 'federated') = 'federated'
                               AND m.family IN ('atomic', 'situation', 'portrait')
+                              AND NOT EXISTS (SELECT 1 FROM portrait_details pd
+                                  WHERE pd.item_version_id=m.id AND pd.dynamic_note!=''
+                                  AND m.statement=pd.dynamic_note)
                           )
                       )
                       {fence_clause}""",
@@ -2745,7 +2998,8 @@ class MemoryEngine:
 
         by_subject: dict[int, list[int]] = {}
         local_open_loops: list[int] = []
-        for iid, row in res_map.items():
+        await _load_story_links(self.ro_conn, res_map)
+        for iid, row in sorted(res_map.items()):
             uid_p = int(row["subject_user_id"] or 0)
             if uid_p > 0 and (
                 row["family"] == "portrait"
@@ -2757,13 +3011,15 @@ class MemoryEngine:
                 local_open_loops.append(iid)
 
         if self._fence_rev != fence_rev_before:
-            return {}, {}, []
+            return EligibleBundle(rev_sig_before, fence_rev_before, {}, {}, [], {})
         if revision() != rev_sig_before:
-            return res_map, by_subject, local_open_loops
-        if len(self._eligible_cache) >= 32:
+            return await self._load_eligible_bundle(cid, peer_chat_ids=peers_t)
+        if len(self._eligible_cache) >= 32 and ckey not in self._eligible_cache:
             self._eligible_cache.pop(next(iter(self._eligible_cache)), None)
-        self._eligible_cache[ckey] = (rev_sig_before, fence_rev_before, res_map, by_subject, local_open_loops)
-        return res_map, by_subject, local_open_loops
+        bundle = EligibleBundle(rev_sig_before, fence_rev_before, res_map, by_subject,
+                                local_open_loops, _story_index(res_map, cid))
+        self._eligible_cache[ckey] = bundle
+        return bundle
 
     async def _load_eligible_items_map(
         self,
@@ -2933,6 +3189,7 @@ class MemoryEngine:
         chat_id: int,
         query: str,
         semantic_query: str = "",
+        ingress_facts: Optional[dict[str, Any]] = None,
         sender_id: int = 0,
         thread_id: int = 0,
         mode_override: Optional[str] = None,
@@ -3003,12 +3260,13 @@ class MemoryEngine:
             return wt, inc_s
 
         # Batch 1: parallel read of eligible corpus, entity aliases, and cached world snapshot
-        (eligible_map, by_subject_idx, local_open_loop_ids), alias_rows, (stable_world_block, snapshot_included_ids) = await asyncio.gather(
+        bundle, alias_rows, (stable_world_block, snapshot_included_ids) = await asyncio.gather(
             self._load_eligible_bundle(cid, peer_chat_ids=peer_ids),
             self._load_entity_aliases(allowed_scopes),
             _load_world_snapshot_cached(),
         )
         # The cached corpus is shared between speakers. Filter a request-local view only.
+        eligible_map, by_subject_idx, local_open_loop_ids = bundle
         eligible_map = {iid: row for iid, row in eligible_map.items() if _visible_to(row, sender_id)}
         eligible_ids = eligible_map.keys()
 
@@ -3334,12 +3592,12 @@ class MemoryEngine:
                 c_re = await self.ro_conn.execute(
                     f"""SELECT id, user_id, kind, summary, msg_id, salience, created_at,
                                slavik_action, human_reaction, unresolved_note, reaction_msg_id,
-                               evidence_kind, refs_json, author, status,
+                               evidence_kind, refs_json, author, status, used_at, note_revision,
                                COALESCE(last_recalled_at, 0.0) AS last_recalled_at,
                                COALESCE(recall_count, 0) AS recall_count
                         FROM relationship_events
                         WHERE chat_id = ? AND user_id IN ({ph_re}) AND status = 'accepted'
-                        ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 120""",
+                        ORDER BY (unresolved_note!='') DESC, CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 120""",
                     (cid, *target_p_uids),
                 )
                 return [dict(r) for r in await c_re.fetchall()]
@@ -3452,6 +3710,7 @@ class MemoryEngine:
                 "is_federated": is_fed,
                 "source_chat_title": peer_titles.get(src_cid, "") if is_fed else "",
                 **pd,
+                "dynamic_note": "" if is_fed else pd.get("dynamic_note", ""),
             }
         for uid_f in missing_p_uids:
             portraits_by_uid[uid_f] = {
@@ -3493,7 +3752,6 @@ class MemoryEngine:
         rel_counts_by_uid: dict[int, int] = {}
         visual_by_uid: dict[int, list[dict[str, Any]]] = {}
         if target_p_uids:
-            re_touch_ids: list[int] = []
             raw_re_by_uid: dict[int, list[dict[str, Any]]] = {}
             for d_re in raw_rel_rows:
                 u_re = int(d_re["user_id"])
@@ -3505,17 +3763,6 @@ class MemoryEngine:
             for u_re, pool_re in raw_re_by_uid.items():
                 picked_re = _rel.rank_relationship_episodes(pool_re, query=query, limit=4, now_ts=now_re)
                 rel_events_by_uid[u_re] = picked_re
-                if not dry_run:
-                    for pev in picked_re:
-                        if str(pev.get("kind") or "") in ("inside_joke", "moment") and int(pev.get("id") or 0) > 0:
-                            re_touch_ids.append(int(pev["id"]))
-            if re_touch_ids and not dry_run:
-                try:
-                    t_rt = asyncio.get_running_loop().create_task(_rel.touch_recalled_episodes(self, re_touch_ids, now_ts=now_re))
-                    self._bg_vec_tasks.add(t_rt)
-                    t_rt.add_done_callback(self._bg_vec_tasks.discard)
-                except Exception:
-                    pass
             for vh in vis_hits_raw:
                 vuid = int(vh.get("subject_user_id") or 0)
                 if vuid in target_p_uids:
@@ -3720,11 +3967,11 @@ class MemoryEngine:
                     segs.append(f"В твоих глазах: {_stmt_clean[:(300 if is_primary else 160)]}")
                 if p.get("debate_style") and is_primary:
                     segs.append(f"Манера: {str(p['debate_style']).strip()[:120]}")
-                if _dn_clean and _dn_clean.lower() != _stmt_clean.lower():
+                if uid_p != sender_id and _dn_clean and _dn_clean.lower() != _stmt_clean.lower():
                     _p_upd = float(p.get("modified_at") or p.get("authored_at") or 0.0)
                     _stale_lbl = " (давно, пересматриваемо)" if (_p_upd > 0 and (time.time() - _p_upd) > 14 * 86400.0) else ""
                     segs.append(f"Моё впечатление{_stale_lbl}: {_dn_clean[:(160 if is_primary else 90)]}")
-                if p.get("episodes"):
+                if uid_p != sender_id and p.get("episodes"):
                     ep_cap = 3 if is_primary else 1
                     ep_bits: list[str] = []
                     for ep in list(p["episodes"])[:ep_cap]:
@@ -3978,7 +4225,15 @@ class MemoryEngine:
         if self._fence_rev != fence_before:
             return System1Result(chat_id=cid, query=query, mode=mode, elapsed_ms=elapsed_ms,
                                  trace={"invalidated": "erasure_fence"})
+        continuity = None
+        if sender_id > 0:
+            continuity = build_continuity_view(
+                bundle, sender_id, now_ts=time.time(), ingress_facts=ingress_facts,
+                portrait=portraits_by_uid.get(sender_id), episodes=rel_events_by_uid.get(sender_id, ()))
+            seen = {x["id"] for x in admitted_facts + rendered_open_loops}
+            shown_refs.extend(x["ref"] for x in continuity.stories if x["id"] not in seen)
         return System1Result(
+            continuity=continuity,
             chat_id=cid,
             query=query,
             mode=mode,
@@ -4258,9 +4513,10 @@ class MemoryEngine:
                      AND (src_version = ? OR dst_version = ?)""",
                 (now, int(item_version_id), int(item_version_id), int(item_version_id)),
             )
+            updated = await self._cache_row(scope[0], item_version_id) if scope else None
             await self.conn.commit()
             if scope:
-                self._bump_corpus_rev(scope[0])
+                self._bump_corpus_rev(scope[0], inc_sup_id=item_version_id, inc_new_row=updated)
         emit_event(
             "memory_verified_use",
             ok=True,
@@ -4562,6 +4818,7 @@ class MemoryEngine:
                    JOIN situation_details s ON s.item_version_id = m.id
                    WHERE m.scope_chat_id = ? AND m.family = 'situation' AND m.superseded_by_id IS NULL
                      AND COALESCE(m.subject_user_id,0)=0 AND m.kind<>'operational_skill'
+                     AND m.kind NOT IN ('open_loop','storyline') AND m.story_state <> 'open'
                      AND m.status NOT IN ('erased', 'quarantined', 'superseded', 'archived')""",
                 (cid,),
             )
@@ -4590,6 +4847,20 @@ class MemoryEngine:
                 if new_st in ("active", "cooling"):
                     active_sits.append((h, int(r["id"]), str(r["title"]), str(r["statement"])))
 
+            # Preserve the shared Dream digest for chat-wide arcs without personal participants.
+            public_arcs = await self.conn.execute("""SELECT m.*,s.title FROM memory_items m
+                JOIN situation_details s ON s.item_version_id=m.id
+                WHERE m.scope_chat_id=? AND m.subject_user_id=0 AND m.kind='storyline'
+                AND m.story_state='open' AND m.status='active' AND m.superseded_by_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM memory_item_people p WHERE p.item_version_id=m.id
+                                AND p.role IN ('subject','participant'))""", (cid,))
+            for arc in await public_arcs.fetchall():
+                score = compute_story_continuity_score(
+                    now_ts=now, last_activity_at=arc["last_activity_at"], salience=arc["salience"],
+                    kind=arc["kind"], last_verified_use_at=arc["last_verified_use_at"],
+                    verified_uses=arc["verified_use_count"])
+                active_sits.append((score, arc["id"], arc["title"], arc["statement"]))
+
             # Select top 8 by heat, then sort DETERMINISTICALLY by id for prefix-cache stability!
             active_sits.sort(key=lambda x: (-x[0], x[1]))
             chosen_sits = sorted(active_sits[:8], key=lambda x: x[1])
@@ -4602,6 +4873,7 @@ class MemoryEngine:
                           modified_at, last_confirmed_at, last_verified_use_at, verified_use_count
                    FROM memory_items
                    WHERE scope_chat_id = ? AND family = 'culture' AND superseded_by_id IS NULL
+                     AND kind NOT IN ('open_loop','storyline') AND story_state<>'open'
                      AND COALESCE(subject_user_id,0)=0 AND kind<>'operational_skill'
                      AND status IN ('active', 'cooling')""",
                 (cid,),
@@ -4841,8 +5113,12 @@ class MemoryEngine:
     async def get_relationship_event(self, chat_id: int, event_id: int) -> Optional[dict[str, Any]]:
         return await _rel.get_relationship_event(self, chat_id, event_id)
 
-    async def resolve_relationship_unresolved_note(self, *, chat_id: int, event_id: int) -> bool:
-        return await _rel.resolve_relationship_unresolved_note(self, chat_id=chat_id, event_id=event_id)
+    async def resolve_relationship_unresolved_note(self, *, chat_id: int, event_id: int,
+                                                   expected_note_revision: Optional[int] = None,
+                                                   resolved_by_msg_id: int = 0) -> bool:
+        return await _rel.resolve_relationship_unresolved_note(
+            self, chat_id=chat_id, event_id=event_id, expected_note_revision=expected_note_revision,
+            resolved_by_msg_id=resolved_by_msg_id)
 
     async def get_relationship_brief(
         self, chat_id: int, user_id: int, *, owner_id: int = 0, limit: int = 4, query: str = ""

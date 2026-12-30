@@ -796,6 +796,7 @@ async def upsert_relation(
     src_label: str = "",
     dst_label: str = "",
     rel_type: str = "relation",
+    epistemic_stance: str = "peer_report",
     status: str = "active",
     ship_name: str = "",
     note: str = "",
@@ -809,6 +810,8 @@ async def upsert_relation(
     """Upsert a typed relation or ship with strict multi-endpoint target-veto immunity against trolling."""
     await engine.ensure_schema()
     cid = int(chat_id or 0)
+    if epistemic_stance not in ("peer_report", "observed", "self_confirmed", "disputed"):
+        return {"ok": False, "error": "invalid_epistemic_stance"}
     rt = str(rel_type or "relation").strip().lower()
     if rt not in RELATION_TYPES:
         rt = "relation"
@@ -927,7 +930,7 @@ async def upsert_relation(
                 """UPDATE entity_relations
                    SET src_label = COALESCE(NULLIF(?, ''), src_label),
                        dst_label = COALESCE(NULLIF(?, ''), dst_label),
-                       status = ?,
+                       status = ?, epistemic_stance = ?,
                        ship_name = COALESCE(NULLIF(?, ''), ship_name),
                        note = COALESCE(NULLIF(?, ''), note),
                        asserted_by_uid = ?,
@@ -939,7 +942,7 @@ async def upsert_relation(
                 (
                     sl,
                     dl,
-                    eff_st,
+                    eff_st, epistemic_stance,
                     sname,
                     snote,
                     act_u,
@@ -959,9 +962,9 @@ async def upsert_relation(
             cur_ins = await engine.conn.execute(
                 """INSERT INTO entity_relations(
                        scope_chat_id, src_key, dst_key, src_label, dst_label,
-                       rel_type, status, ship_name, note, asserted_by_uid, vetoed_by_uid, vetoed_by_uids_json,
+                       rel_type, status, epistemic_stance, ship_name, note, asserted_by_uid, vetoed_by_uid, vetoed_by_uids_json,
                        source_msg_id, share_scope, created_at, updated_at
-                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     cid,
                     sk,
@@ -969,7 +972,7 @@ async def upsert_relation(
                     sl or sk,
                     dl or dk,
                     rt,
-                    st,
+                    st, epistemic_stance,
                     sname,
                     snote,
                     act_u,
@@ -993,6 +996,7 @@ async def upsert_relation(
         "dst_label": dl or dk,
         "rel_type": rt,
         "status": st,
+        "epistemic_stance": epistemic_stance,
         "ship_name": sname,
         "note": snote,
     }

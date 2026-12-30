@@ -43,7 +43,7 @@ _DREAM_SYS = """Ты Славик, участник Telegram-чата, и сей
  "experiential_shifts": [{"kind": "opinion_shift|closed_question|resolved_misunderstanding|shared_interest", "topic": "тема", "before": "как было раньше (если применимо)", "after": "как стало теперь", "user_id": 0, "src": [id]}],
  "discoveries": [{"topic": "короткая тема", "statement": "что ценного Славик сам раскопал в поиске/истории", "finding_id": 12, "src_msg_id": 0}],
  "domain_lore": [{"topic": "термин/продукт/тема чата", "aliases": "синоним1, синоним2, аббревиатура", "content": "чёткое инсайдерское знание для этого чата (1-2 фразы)", "src": [id]}],
- "storylines": [{"topic": "короткое название активной арки чата", "summary": "1 живая фраза: что сейчас происходит по этому сюжету", "state": "active|resolved", "src": [id]}],
+ "storylines": [{"participant_user_ids": [123], "topic": "короткое название активной арки чата", "summary": "1 живая фраза: что сейчас происходит по этому сюжету", "state": "active|resolved", "src": [id]}],
  "self_evolution": [{"category": "view|habit|community_note|lesson|taste|pet_peeve|curiosity", "topic": "тема", "statement": "реальный сдвиг взгляда/вкуса/зацепки/интереса Славика (1 фраза)", "src": [id], "finding_id": 0}],
  "cleanup": {
    "resolved_loops": [{"item_id": 1, "state": "open|in_progress|uncertain|resolved|cancelled|superseded", "how": "что изменилось, по чьим словам. При сомнении uncertain. Шутка, цитата и план не подтверждают исполнение", "src": [id]}],
@@ -374,6 +374,10 @@ def verify_dream_output(
         vs_st = _valid_src(st.get("src"))
         if len(topic_st) >= 3 and len(sum_st) >= 10 and state_st in ("active", "resolved") and vs_st:
             out["storylines"].append({
+                "participant_user_ids": [uid for uid in st["participant_user_ids"]
+                    if type(uid) is int and any(m.get("sender_id") == uid and not m.get("is_bot")
+                                                for m in msg_rows_by_id.values())]
+                    if isinstance(st.get("participant_user_ids"), list) else [],
                 "topic": topic_st,
                 "summary": sum_st,
                 "state": state_st,
@@ -829,7 +833,7 @@ async def run_chat_dream(
             slot_st = f"storyline:{slug_st}"
             if st["state"] == "resolved":
                 cur_ex = await memory_engine.ro_conn.execute(
-                    """SELECT id FROM memory_items
+                    """SELECT id,version_num FROM memory_items
                        WHERE scope_chat_id = ? AND family = 'situation' AND slot_key = ?
                          AND status IN ('active', 'cooling') AND superseded_by_id IS NULL""",
                     (cid, slot_st),
@@ -837,8 +841,10 @@ async def run_chat_dream(
                 for rx in await cur_ex.fetchall():
                     r_arch_st = await memory_engine.change_item(
                         item_id=int(rx["id"]),
-                        op="archive",
-                        authority_tier=int(AuthorityTier.ADMIN_POLICY),
+                        op="resolve_loop",
+                        expected_version=rx["version_num"],
+                        source_msg_id=st["src"][0],
+                        authority_tier=int(AuthorityTier.PEER_ASSERTION),
                         reason=f"storyline_resolved #{st['src'][0]}",
                         expected_chat_id=cid,
                     )
@@ -850,6 +856,7 @@ async def run_chat_dream(
                     chat_id=cid,
                     family="situation",
                     kind="storyline",
+                    participant_user_ids=st["participant_user_ids"],
                     subject_user_id=0,
                     title=str(st["topic"])[:80],
                     slot_key=slot_st,

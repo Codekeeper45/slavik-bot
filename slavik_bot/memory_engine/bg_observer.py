@@ -25,6 +25,7 @@ from typing import Any, Optional, Sequence
 
 from ..telemetry import emit_event
 from .equations import AuthorityTier
+from .continuity import BATCH_FORMAT, apply_batch, load_registry, verify_relations, save_relations
 
 log = logging.getLogger("slavik.bg_observer")
 TZ_LOCAL = timezone(timedelta(hours=5))
@@ -322,15 +323,29 @@ async def run_passive_chat_observer(
     max_mid = max(int(r["msg_id"]) for r in rows)
     non_bot_rows = [r for r in rows if not r.get("is_bot")]
 
+    authors = {row["sender_id"] for row in non_bot_rows if row["sender_id"] > 0}
+    bundle = await memory_engine._load_eligible_bundle(cid)
+    linked = authors.intersection(bundle.stories_by_user)
+    notes = await memory_engine.ro_conn.execute("""SELECT DISTINCT user_id FROM relationship_events
+        WHERE chat_id=? AND status='accepted' AND unresolved_note!=''
+        AND user_id IN (SELECT value FROM json_each(?))""", (cid, json.dumps(sorted(authors))))
+    linked.update(row["user_id"] for row in await notes.fetchall())
+
     # First-time bootstrap: anchor cursor to recent window without scanning ancient backlog
-    if cursor_mid == 0 and len(non_bot_rows) < min_new_msgs and not force:
+    if not linked and cursor_mid == 0 and len(non_bot_rows) < min_new_msgs and not force:
         selected_boot, hi_boot = select_dense_window(non_bot_rows)
         if hi_boot < 2:
             await db.set_setting(cursor_key, str(max_mid))
             return {"ok": True, "skipped": "bootstrap_cursor_set", "chat_id": cid}
 
     selected, high_cnt = select_dense_window(non_bot_rows)
-    if not force:
+    if linked:
+        dense = {r["msg_id"] for r in selected}
+        selected = [r for r in non_bot_rows if r["sender_id"] in linked or r["msg_id"] in dense]
+        if len(selected) > MAX_PROMPT_LINES:
+            selected = selected[:MAX_PROMPT_LINES]
+            max_mid = selected[-1]["msg_id"]
+    elif not force:
         if len(non_bot_rows) < int(min_new_msgs) and high_cnt < 2:
             return {"ok": True, "skipped": "too_few_signals", "chat_id": cid, "msgs": len(non_bot_rows), "high": high_cnt}
         if high_cnt == 0:
@@ -370,11 +385,13 @@ async def run_passive_chat_observer(
     valid_msg_ids = {int(r["msg_id"]) for r in clean_selected}
     valid_user_ids = {int(r["sender_id"]) for r in clean_selected if int(r.get("sender_id") or 0) > 0}
 
+    registry = await load_registry(memory_engine, cid, valid_user_ids)
+    epochs = await memory_engine.capture_subject_epochs(cid, sorted(registry.people))
     # Pull recent active statements in this chat for deduplication
     existing_stmts: list[str] = []
     try:
         cur_ex = await memory_engine.ro_conn.execute(
-            "SELECT statement FROM memory_items WHERE scope_chat_id = ? AND status = 'active' ORDER BY recorded_at DESC LIMIT 25",
+            "SELECT statement FROM memory_items WHERE scope_chat_id = ? AND status = 'active' AND kind NOT IN ('open_loop','storyline','operational_skill') AND (family!='experience' OR subject_user_id=0) ORDER BY recorded_at DESC LIMIT 25",
             (cid,),
         )
         existing_stmts = [str(r["statement"] or "") for r in await cur_ex.fetchall() if r["statement"]]
@@ -409,7 +426,8 @@ async def run_passive_chat_observer(
         '  "facts_and_memes": [{"family": "culture|atomic", "statement": "краткий факт/мем/событие чата на русском", "cues": ["ключ1"], "src_msg_id": 1002}],\n'
         '  "pulse_update": "1-2 короткие фразы, что главного сегодня обсуждали в чате (или пустая строка)"\n'
         "}\n"
-        "Строго: каждый `src_msg_id` и `user_id` обязан быть дословно взят из блока НОВЫЕ СООБЩЕНИЯ."
+        "Источники фактов и авторы people — из блока НОВЫЕ СООБЩЕНИЯ."
+        + BATCH_FORMAT + "\nРеестр участников и открытых сюжетов\n" + registry.render()
     )
 
     model = (
@@ -438,6 +456,10 @@ async def run_passive_chat_observer(
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     parsed = _parse_json_obj(raw_out)
+    if parsed is None:
+        return {"ok": False, "error": "json_parse_failed", "chat_id": cid}
+    if not await memory_engine.epochs_unchanged(cid, epochs):
+        return {"ok": True, "skipped": "epochs_changed", "chat_id": cid}
     verified, vstats = verify_observer_output(
         parsed,
         valid_msg_ids=valid_msg_ids,
@@ -447,6 +469,13 @@ async def run_passive_chat_observer(
     )
 
     applied = {"people": 0, "facts_and_memes": 0, "pulse_updated": 0}
+    applied.update(await apply_batch(memory_engine, cid, parsed, registry, valid_msg_ids, epochs))
+    relations, refused = verify_relations(parsed, set(registry.people), valid_msg_ids,
+                                          {r["msg_id"]: r["sender_id"] for r in clean_selected})
+    applied["rejected"] += refused
+    applied["relations"] = await save_relations(memory_engine, cid, relations,
+        {r["msg_id"]: r["ts"] for r in clean_selected}, epochs, share_scope="local")
+    applied = {k: v for k, v in applied.items() if v or k in ("people", "facts_and_memes", "pulse_updated")}
     saved_previews: list[str] = []
 
     for item in verified["people"]:

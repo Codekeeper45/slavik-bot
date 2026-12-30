@@ -77,6 +77,13 @@ def compute_relationship_stage(
     return (code, _REL_STAGE_LABELS[code])
 
 
+async def _remember_episode(engine, cid, eid, mid, now):
+    await engine.conn.execute("""INSERT INTO continuity_history(chat_id,event_id,msg_id,changed_at,previous)
+        SELECT chat_id,id,?,?,json_object('unresolved_note',unresolved_note,'note_revision',note_revision,
+          'resolved_at',resolved_at,'resolved_by_msg_id',resolved_by_msg_id,'used_at',used_at,'recall_count',recall_count)
+        FROM relationship_events WHERE chat_id=? AND id=?""", (mid, now, cid, eid))
+
+
 async def add_relationship_event(
     engine: Any,
     *,
@@ -148,11 +155,16 @@ async def add_relationship_event(
                 # Enrich existing episode with newly observed action/reaction/unresolved/refs; promote candidate -> accepted when Slavik/Afterthought writes!
                 should_promote = (c_stat == "accepted" and str(rr["status"] or "") == "candidate")
                 if c_act or c_react or c_unres or rmid > 0 or c_refs != "[]" or should_promote:
+                    if c_unres:
+                        await _remember_episode(engine, cid, rr["id"], rmid or mid, now)
                     await engine.conn.execute(
                         """UPDATE relationship_events
                            SET summary = CASE WHEN ? = 'accepted' AND status = 'candidate' THEN ? ELSE summary END,
                                slavik_action = CASE WHEN slavik_action = '' OR (? != '' AND status = 'candidate') THEN ? ELSE slavik_action END,
                                human_reaction = CASE WHEN human_reaction = '' OR (? != '' AND status = 'candidate') THEN ? ELSE human_reaction END,
+                               note_revision = note_revision + (? != ''),
+                               resolved_at = CASE WHEN ? != '' THEN 0 ELSE resolved_at END,
+                               resolved_by_msg_id = CASE WHEN ? != '' THEN 0 ELSE resolved_by_msg_id END,
                                unresolved_note = CASE WHEN ? != '' THEN ? ELSE unresolved_note END,
                                reaction_msg_id = CASE WHEN reaction_msg_id = 0 THEN ? ELSE reaction_msg_id END,
                                refs_json = CASE WHEN refs_json = '[]' AND ? != '[]' THEN ? ELSE refs_json END,
@@ -164,7 +176,7 @@ async def add_relationship_event(
                             c_stat, clean_sum,
                             c_act, c_act,
                             c_react, c_react,
-                            c_unres, c_unres,
+                            c_unres, c_unres, c_unres, c_unres, c_unres,
                             rmid,
                             c_refs, c_refs,
                             c_tid, c_tid,
@@ -240,22 +252,25 @@ def _episode_query_relevance(ev: dict[str, Any], q_tokens: set[str]) -> float:
     return min(1.0, hits / float(max(2, min(len(q_f), 4))))
 
 
-async def touch_recalled_episodes(engine: Any, event_ids: list[int], *, now_ts: Optional[float] = None) -> None:
-    """Record that an episode was auto-surfaced in hot prompt so habituation/refractory fatigue can rest it."""
-    ids = [int(i) for i in (event_ids or ()) if int(i or 0) > 0][:16]
-    if not ids:
-        return
-    now = float(now_ts if now_ts is not None else time.time())
-    ph = ",".join("?" for _ in ids)
-    try:
-        async with engine.db._write_lock:
-            await engine.conn.execute(
-                f"UPDATE relationship_events SET last_recalled_at = ?, recall_count = COALESCE(recall_count, 0) + 1 WHERE id IN ({ph})",
-                (now, *ids),
-            )
-            await engine.conn.commit()
-    except Exception:
-        pass
+async def record_episode_use(engine, chat_id: int, event_id: int, bot_msg_id: int) -> bool:
+    """One credit per delivered message and episode, including after a cursor retry."""
+    async with engine.db._write_lock:
+        row = await (await engine.conn.execute("""SELECT m.ts FROM messages m
+            JOIN relationship_events e ON e.chat_id=m.chat_id AND e.id=?
+            WHERE m.chat_id=? AND m.msg_id=? AND m.is_bot=1 AND m.text!=''
+            AND e.status='accepted' AND e.created_at<=m.ts
+            AND NOT EXISTS (SELECT 1 FROM continuity_history h WHERE h.event_id=e.id
+                AND h.msg_id=m.msg_id AND json_extract(h.previous,'$.delivery')=1)""",
+            (event_id, chat_id, bot_msg_id))).fetchone()
+        if not row:
+            return False
+        await engine.conn.execute("""INSERT INTO continuity_history(chat_id,event_id,msg_id,changed_at,previous)
+            SELECT chat_id,id,?,?,json_object('delivery',1,'used_at',used_at,'recall_count',recall_count)
+            FROM relationship_events WHERE id=?""", (bot_msg_id, time.time(), event_id))
+        await engine.conn.execute("""UPDATE relationship_events SET used_at=MAX(used_at,?),
+            recall_count=recall_count+1 WHERE id=?""", (row[0], event_id))
+        await engine.conn.commit()
+        return True
 
 
 def rank_relationship_episodes(
@@ -287,7 +302,7 @@ def rank_relationship_episodes(
         rel = _episode_query_relevance(r, q_tokens)
         created = float(r.get("created_at") or now)
         age_days = max(0.0, (now - created) / 86400.0)
-        lr_ts = float(r.get("last_recalled_at") or 0.0)
+        lr_ts = float(r.get("used_at") or 0.0)
         lr_age_h = max(0.0, (now - lr_ts) / 3600.0) if lr_ts > 0.0 else None
         has_unres = bool(str(r.get("unresolved_note") or "").strip())
         sc = score_relationship_event(
@@ -295,7 +310,7 @@ def rank_relationship_episodes(
             kind=str(r.get("kind") or "moment"),
             age_days=age_days,
             query_relevance=rel,
-            last_recalled_age_hours=lr_age_h,
+            used_age_hours=lr_age_h,
             recall_count=int(r.get("recall_count") or 0),
             has_unresolved=has_unres,
         )
@@ -328,6 +343,7 @@ async def get_relationship_events(
         f"""SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
                    slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind,
                    turn_id, bot_msg_ids_json, refs_json, author, status,
+                   note_revision, resolved_at, resolved_by_msg_id, used_at,
                    COALESCE(last_recalled_at, 0.0) AS last_recalled_at,
                    COALESCE(recall_count, 0) AS recall_count
             FROM relationship_events
@@ -356,7 +372,7 @@ async def list_unresolved_relationship_notes(
     now = time.time()
     cur = await engine.ro_conn.execute(
         """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
-                  slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
+                  slavik_action, human_reaction, unresolved_note, note_revision, resolved_at, resolved_by_msg_id, used_at, recall_count, reaction_msg_id, evidence_kind
            FROM relationship_events
            WHERE chat_id = ? AND unresolved_note != '' AND created_at BETWEEN ? AND ?
            ORDER BY salience DESC, created_at DESC LIMIT ?""",
@@ -378,7 +394,7 @@ async def get_relationship_event(
         return None
     cur = await engine.ro_conn.execute(
         """SELECT id, chat_id, user_id, kind, summary, msg_id, salience, created_at,
-                  slavik_action, human_reaction, unresolved_note, reaction_msg_id, evidence_kind
+                  slavik_action, human_reaction, unresolved_note, note_revision, resolved_at, resolved_by_msg_id, used_at, recall_count, reaction_msg_id, evidence_kind
            FROM relationship_events
            WHERE chat_id = ? AND id = ? LIMIT 1""",
         (cid, eid),
@@ -387,16 +403,23 @@ async def get_relationship_event(
     return dict(row) if row else None
 
 
-async def resolve_relationship_unresolved_note(engine: Any, *, chat_id: int, event_id: int) -> bool:
-    """Clear `unresolved_note` once a promised follow-up has been handled."""
+async def resolve_relationship_unresolved_note(engine: Any, *, chat_id: int, event_id: int,
+                                                expected_note_revision: Optional[int] = None,
+                                                resolved_by_msg_id: int = 0) -> bool:
     await engine.ensure_schema()
     async with engine.db._write_lock:
+        now = time.time()
+        await _remember_episode(engine, chat_id, event_id, resolved_by_msg_id, now)
         cur = await engine.conn.execute(
-            "UPDATE relationship_events SET unresolved_note = '' WHERE id = ? AND chat_id = ?",
-            (int(event_id), int(chat_id)),
-        )
+            """UPDATE relationship_events SET unresolved_note='', resolved_at=?, resolved_by_msg_id=?,
+                note_revision=note_revision+1 WHERE id=? AND chat_id=? AND unresolved_note!=''
+                AND note_revision=COALESCE(?,note_revision)""",
+            (now, resolved_by_msg_id, event_id, chat_id, expected_note_revision))
+        if not cur.rowcount:
+            await engine.conn.rollback()
+            return False
         await engine.conn.commit()
-        return int(cur.rowcount or 0) > 0
+        return True
 
 
 async def get_relationship_brief(
