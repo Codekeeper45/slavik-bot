@@ -870,6 +870,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("stickers", "set_access_hash", "INTEGER NOT NULL DEFAULT 0"),
     # v15.2: the art director's plan (what the person wanted, the idea, the chosen style, the person's own words)
     ("art_generations", "plan_json", "TEXT NOT NULL DEFAULT '{}'"),
+    # v38.5: origin provenance & cumulative edit chain spec on art_generations
+    ("art_generations", "source_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("art_generations", "chain_spec_json", "TEXT NOT NULL DEFAULT '[]'"),
     # v29.5–v29.6: Lyria 4 music studio chat controls & fully independent song quotas (1 song/user default)
     ("chats", "allow_music", "INTEGER NOT NULL DEFAULT 1"),
     ("chats", "daily_music_limit", "INTEGER NOT NULL DEFAULT 0"),
@@ -998,6 +1001,13 @@ class Database:
         self._sticker_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
         self._saved_gifs_cache_lock = asyncio.Lock()
         self._saved_gifs_cache: dict[tuple[bool, Optional[int], bool], tuple[float, list[dict[str, Any]]]] = {}
+        # v38.5 (P1.1): RAM cache for `settings` (eliminates multi-second WAL stalls on 6x SELECT settings/turn)
+        self._settings_cache: dict[str, str] = {}
+        self._settings_cache_ts: float = 0.0
+        self._settings_loaded_all: bool = False
+        # v38.5 (P1.1): Revision counters for in-RAM vec_index matrix cache invalidation
+        self._vec_global_rev: int = 0
+        self._vec_chat_revs: dict[int, int] = {}
 
     async def warm_read_caches(self) -> None:
         """Background startup warmup of heavy read-mostly RAM caches so the first live turn hits RAM in <1ms."""
@@ -1019,21 +1029,84 @@ class Database:
 
     @property
     def ro_conn(self) -> aiosqlite.Connection:
-        """Round-robin pool of read-only WAL connections so parallel pre-turn reads never serialize on 1 thread."""
+        """Least-busy + round-robin pool of read-only WAL connections so parallel pre-turn reads never queue behind a slow query."""
         if self._ro_pool:
-            idx = self._ro_rr
-            self._ro_rr = (idx + 1) % len(self._ro_pool)
-            return self._ro_pool[idx]
+            n = len(self._ro_pool)
+            start = self._ro_rr % n
+            self._ro_rr = (start + 1) % n
+            best_c = self._ro_pool[start]
+            best_q = getattr(getattr(best_c, "_tx", None), "qsize", lambda: 0)()
+            if best_q > 0:
+                for off in range(1, n):
+                    cand = self._ro_pool[(start + off) % n]
+                    cq = getattr(getattr(cand, "_tx", None), "qsize", lambda: 0)()
+                    if cq < best_q:
+                        best_c = cand
+                        best_q = cq
+                        if best_q == 0:
+                            break
+            return best_c
         return self._ro_conn if self._ro_conn is not None else self.conn  # type: ignore[return-value]
 
     @property
     def bg_ro_conn(self) -> aiosqlite.Connection:
         """Isolated read-only WAL pool for heavy background readers (analysis_jobs, S2, dreams) so live chat turns never queue behind them."""
         if self._bg_ro_pool:
-            idx = self._bg_ro_rr
-            self._bg_ro_rr = (idx + 1) % len(self._bg_ro_pool)
-            return self._bg_ro_pool[idx]
+            n = len(self._bg_ro_pool)
+            start = self._bg_ro_rr % n
+            self._bg_ro_rr = (start + 1) % n
+            best_c = self._bg_ro_pool[start]
+            best_q = getattr(getattr(best_c, "_tx", None), "qsize", lambda: 0)()
+            if best_q > 0:
+                for off in range(1, n):
+                    cand = self._bg_ro_pool[(start + off) % n]
+                    cq = getattr(getattr(cand, "_tx", None), "qsize", lambda: 0)()
+                    if cq < best_q:
+                        best_c = cand
+                        best_q = cq
+                        if best_q == 0:
+                            break
+            return best_c
         return self.ro_conn
+
+    async def run_isolated_read_with_timeout(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        timeout_sec: float = 8.0,
+    ) -> list[dict[str, Any]]:
+        """Execute an ad-hoc/heavy read query on a dedicated RO connection and safely call SQLite interrupt() on timeout.
+        NEVER calls interrupt() on shared pool connections!"""
+        if str(self.path) == ":memory:" or not self.path.exists():
+            async with self.ro_conn.execute(sql, tuple(params)) as cur:
+                return [dict(r) for r in await asyncio.wait_for(cur.fetchall(), timeout=timeout_sec)]
+        uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        iso = await aiosqlite.connect(uri, uri=True, timeout=min(10.0, timeout_sec))
+        iso.row_factory = aiosqlite.Row
+        try:
+            await iso.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+            await iso.execute("PRAGMA query_only = ON")
+            await iso.execute("PRAGMA busy_timeout = 5000")
+            await iso.execute("PRAGMA temp_store = MEMORY")
+            async def _exec() -> list[dict[str, Any]]:
+                async with iso.execute(sql, tuple(params)) as cur:
+                    return [dict(r) for r in await cur.fetchall()]
+            try:
+                return await asyncio.wait_for(_exec(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                raw_conn = getattr(iso, "_conn", None)
+                if raw_conn is not None and hasattr(raw_conn, "interrupt"):
+                    try:
+                        raw_conn.interrupt()
+                    except Exception:
+                        pass
+                raise
+        finally:
+            try:
+                await iso.close()
+            except Exception:
+                pass
 
     def register_extra_conn(self, conn: aiosqlite.Connection) -> None:
         if conn is not None and conn not in self._extra_conns:
@@ -1200,8 +1273,21 @@ class Database:
             await self.conn.close()
             self.conn = None
 
-    # ---- Settings ----
+    # ---- Settings (v38.5: RAM-cached with 15s TTL + immediate write-through invalidation) ----
     async def get_setting(self, key: str, default: str = "") -> str:
+        now_m = time.monotonic()
+        if self._settings_loaded_all and (now_m - self._settings_cache_ts) < 15.0:
+            return self._settings_cache.get(key, default)
+        if self._ro_pool or self._ro_conn is not None or self.conn is not None:
+            try:
+                cur = await self.ro_conn.execute("SELECT key, value FROM settings")
+                rows_s = await cur.fetchall()
+                self._settings_cache = {str(r["key"]): str(r["value"]) for r in rows_s}
+                self._settings_cache_ts = time.monotonic()
+                self._settings_loaded_all = True
+                return self._settings_cache.get(key, default)
+            except Exception:
+                pass
         cur = await self.ro_conn.execute("SELECT value FROM settings WHERE key = ?", (key,))
         row = await cur.fetchone()
         return row["value"] if row else default
@@ -1224,6 +1310,9 @@ class Database:
                 (key, str(value), time.time()),
             )
             await self.conn.commit()
+            self._settings_cache[str(key)] = str(value)
+            if self._settings_loaded_all:
+                self._settings_cache_ts = time.monotonic()
             if switch:
                 self.v35_mode = value
                 self.scene_heat.clear()
@@ -1900,6 +1989,7 @@ class Database:
             ph = ",".join("?" for _ in chunk)
             await self.conn.execute(f"DELETE FROM vec_fts WHERE rowid IN ({ph})", chunk)
             await self.conn.execute(f"DELETE FROM vec_index WHERE id IN ({ph})", chunk)
+        self._vec_global_rev += 1
         return len(vids)
 
     async def _delete_vec_by_query(self, where_sql: str, params: list[Any], *, commit: bool = False) -> int:
@@ -2623,7 +2713,7 @@ class Database:
                 params.append(int(chat_id))
             where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
             sql = f"SELECT * FROM stickers{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC"
-            cur = await self.bg_ro_conn.execute(sql, params)
+            cur = await self.ro_conn.execute(sql, params)
             rows_out = [dict(r) for r in await cur.fetchall()]
             if len(self._sticker_cache) >= 64:
                 self._sticker_cache.clear()
@@ -2983,7 +3073,7 @@ class Database:
                             clauses.append("chat_scope IN (0, ?)")
                             params.append(int(chat_id))
                     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-                    cur = await self.bg_ro_conn.execute(
+                    cur = await self.ro_conn.execute(
                         f"SELECT * FROM saved_gifs{where} ORDER BY vision_done DESC, use_count DESC, created_at DESC",
                         params,
                     )
@@ -3723,17 +3813,17 @@ class Database:
 
         gen_sql = " AND COALESCE(mv.source_kind, 'manual') != 'generated'" if exclude_generated else ""
         if chat_id is None:
-            cur = await self.bg_ro_conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT * FROM media_vault mv WHERE 1=1{gen_sql} ORDER BY use_count DESC, id DESC LIMIT 1000"
             )
         elif strict_chat_id:
-            cur = await self.bg_ro_conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT * FROM media_vault mv WHERE mv.chat_id IN (?, 0){gen_sql} "
                 f"ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 1000",
                 (int(chat_id), int(chat_id)),
             )
         else:
-            cur = await self.bg_ro_conn.execute(
+            cur = await self.ro_conn.execute(
                 f"SELECT mv.* FROM media_vault mv LEFT JOIN chats c ON c.chat_id = mv.chat_id "
                 f"WHERE {self._MV_VISIBLE_SQL}{gen_sql} ORDER BY (mv.chat_id = ?) DESC, mv.use_count DESC, mv.id DESC LIMIT 1000",
                 (chat_id, chat_id),
@@ -4596,6 +4686,7 @@ class Database:
             "INSERT INTO vec_fts(rowid, text, author, vec_id, chat_id, kind) VALUES(?, ?, ?, ?, ?, ?)",
             (vid, fts_text, fts_author, vid, int(chat_id), kind),
         )
+        self._vec_chat_revs[int(chat_id)] = self._vec_chat_revs.get(int(chat_id), 0) + 1
         if commit:
             await self.conn.commit()
         return vid
@@ -4677,7 +4768,7 @@ class Database:
         sql.append("ORDER BY rank ASC LIMIT ?")
         params.append(int(limit))
         try:
-            rc = self.bg_ro_conn or self.conn
+            rc = self.ro_conn or self.conn
             cur = await rc.execute(" ".join(sql), params)
             return [dict(r) for r in await cur.fetchall()]
         except Exception:
@@ -4745,6 +4836,23 @@ class Database:
         rc = self.bg_ro_conn or self.conn
         cur = await rc.execute(" ".join(sql), params)
         return [(int(r["id"]), r["vec"]) for r in await cur.fetchall()]
+
+    async def load_vec_matrix_rows(
+        self,
+        chat_id: int,
+        *,
+        limit: int = 15000,
+    ) -> list[tuple[int, str, int, float, bytes]]:
+        """Bulk-load compact metadata + vec blobs once per chat for VectorMemory's resident RAM float16 matrix."""
+        rc = self.bg_ro_conn or self.conn
+        cur = await rc.execute(
+            "SELECT id, kind, thread_id, ts, vec FROM vec_index WHERE chat_id = ? AND vec IS NOT NULL ORDER BY ts DESC LIMIT ?",
+            (int(chat_id), int(limit)),
+        )
+        return [
+            (int(r["id"]), str(r["kind"] or ""), int(r["thread_id"] or 0), float(r["ts"] or 0.0), r["vec"])
+            for r in await cur.fetchall()
+        ]
 
     async def get_vec_items_by_ids(self, ids: list[int]) -> dict[int, dict[str, Any]]:
         clean_ids = [int(x) for x in ids if int(x) > 0]
@@ -4941,7 +5049,20 @@ class Database:
         reasoning_preview = ""
         if chat_id > 0:
             trigger_text = final_text = ""
-            recall_summary = {}
+            # Preserve strictly non-PII diagnostic counters for DM observability (0 text/quotes/ids!)
+            _rc_src = recall_summary if isinstance(recall_summary, dict) else {}
+            recall_summary = {
+                "redacted_dm": True,
+                "mode": str(_rc_src.get("mode") or ""),
+                "elapsed_ms": float(_rc_src.get("elapsed_ms") or 0.0),
+                "timed_out": bool(_rc_src.get("timed_out", False)),
+                "graph_skipped_deadline": bool(_rc_src.get("graph_skipped_deadline", False)),
+                "admitted_count": int(_rc_src.get("admitted_count") or len(_rc_src.get("admitted_ids") or ())),
+                "author_lessons_lifted": int(_rc_src.get("author_lessons_lifted") or 0),
+                "dossiers_hit": int(_rc_src.get("dossiers_hit") or 0),
+                "lex_candidates": int(_rc_src.get("lex_candidates") or 0),
+                "dense_candidates": int(_rc_src.get("dense_candidates") or 0),
+            } if _rc_src else {"redacted_dm": True}
             steps = [{k:s[k] for k in ("tool","step","ms","ok","out_len") if k in s} for s in steps]
             error = "error" if error else ""
         else:
@@ -6216,9 +6337,18 @@ class Database:
         participants: Optional[Sequence[str]] = None,
         qa_verdict: str = "",
         plan: Optional[dict[str, Any]] = None,
-    ) -> None:
+        source_msg_id: int = 0,
+        chain_spec: Optional[Sequence[str]] = None,
+        created_at_origin: float = 0.0,
+    ) -> bool:
         if int(msg_id or 0) <= 0:
-            return
+            return False
+        from .flight import is_origin_erased_locked
+        eff_source_mid = int(source_msg_id or 0)
+        if not eff_source_mid and isinstance(plan, dict):
+            raw_ask = str(plan.get("ask_msg_id") or "").strip()
+            if raw_ask.lstrip("-").isdigit():
+                eff_source_mid = int(raw_ask)
         refs_s = self._dumps_bounded_list(list(refs or []), 8000, drop_oldest=False)
         plan_s = json.dumps(
             {str(k)[:24]: str(v)[:1200] for k, v in dict(plan or {}).items() if str(v or "").strip()}, ensure_ascii=False
@@ -6226,14 +6356,22 @@ class Database:
         parts_s = self._dumps_bounded_list(
             [str(p) for p in (participants or []) if str(p).strip()], 2000, drop_oldest=False
         )
+        chain_s = self._dumps_bounded_list(
+            [str(x).strip()[:240] for x in (chain_spec or []) if str(x).strip()], 3000, drop_oldest=False
+        )
         async with self._write_lock:
+            if await is_origin_erased_locked(
+                self.conn, int(chat_id), [int(msg_id), eff_source_mid], created_at=float(created_at_origin or 0.0)
+            ):
+                return False
             await self.conn.execute(
                 """
                 INSERT INTO art_generations(
                     chat_id, msg_id, job_id, kind, model, edit_mode,
                     raw_request, scene_prompt, ref_notes, refs_json,
-                    participants_json, qa_verdict, created_at, plan_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    participants_json, qa_verdict, created_at, plan_json,
+                    source_msg_id, chain_spec_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, msg_id) DO UPDATE SET
                     job_id=excluded.job_id,
                     kind=excluded.kind,
@@ -6245,7 +6383,9 @@ class Database:
                     refs_json=excluded.refs_json,
                     participants_json=excluded.participants_json,
                     qa_verdict=excluded.qa_verdict,
-                    plan_json=excluded.plan_json
+                    plan_json=excluded.plan_json,
+                    source_msg_id=excluded.source_msg_id,
+                    chain_spec_json=excluded.chain_spec_json
                 """,
                 (
                     int(chat_id),
@@ -6262,9 +6402,12 @@ class Database:
                     str(qa_verdict or "")[:160],
                     time.time(),
                     plan_s,
+                    eff_source_mid,
+                    chain_s,
                 ),
             )
             await self.conn.commit()
+            return True
 
     def _hydrate_art_gen(self, row: Any) -> dict[str, Any]:
         d = dict(row)
@@ -6282,6 +6425,11 @@ class Database:
             d["plan"] = plan_d if isinstance(plan_d, dict) else {}
         except Exception:
             d["plan"] = {}
+        try:
+            cs = json.loads(d.get("chain_spec_json") or "[]")
+            d["chain_spec"] = cs if isinstance(cs, list) else []
+        except Exception:
+            d["chain_spec"] = []
         return d
 
     async def get_art_generation(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:

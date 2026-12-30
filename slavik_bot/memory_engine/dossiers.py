@@ -102,14 +102,14 @@ _PAREN_ALIAS_RE = re.compile(r"\(([A-Za-zА-Яа-яЁё0-9_-]{2,24})\)")
 _EMOJI_NOISE_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f\u200d]+")
 _NON_SLUG_RE = re.compile(r"[^a-zа-яё0-9_]+")
 
-# Safety-protective boundary fields that even a peer_report may record when unset (never downgrading existing self/admin values)
-_PROTECTIVE_BOUNDARY_KEYS: frozenset[str] = frozenset({
+# Minor-safety boundary fields that even a verified peer_report (auth 1..2, NEVER inferred) may record when unset.
+# All personal boundaries (no_shipping, no_nsfw, avoid_topics, rules) strictly require self_confirmed (auth>=3) or admin (auth>=4).
+_MINOR_SAFETY_BOUNDARY_KEYS: frozenset[str] = frozenset({
     "minor_flag",
     "age_warning",
-    "no_shipping",
-    "no_nsfw",
-    "avoid_topics",
 })
+# Legacy alias retained for backward compatibility with existing imports
+_PROTECTIVE_BOUNDARY_KEYS: frozenset[str] = _MINOR_SAFETY_BOUNDARY_KEYS
 
 
 def make_slug(text: str) -> str:
@@ -213,7 +213,9 @@ def _clean_field_value(val: Any) -> Any:
         return val
     if isinstance(val, str):
         s = re.sub(r"\s+", " ", val).strip()[:320]
-        return s if s else None
+        if not s or s.lower() in ("null", "none", "n/a", "na", "unknown", "...", "-", "—", "–"):
+            return None
+        return s
     if isinstance(val, (list, tuple, set)):
         out: list[str] = []
         seen: set[str] = set()
@@ -597,11 +599,15 @@ async def upsert_dossier_fields(
                         blocked_fields.append(f"{fq}:protected_{prev_stance}")
                         continue
                     if sec_k == "boundaries" and eff_auth < 3:
-                        # Third parties cannot erase/overwrite existing boundaries; only add protective warnings if empty.
+                        # Background inferred extraction NEVER writes boundaries (prevents hallucinated no_shipping/rules).
+                        if eff_stance == "inferred" or eff_auth <= 0:
+                            blocked_fields.append(f"{fq}:boundary_blocks_inferred")
+                            continue
+                        # Verified peer_report (auth 1..2) may ONLY record unset minor-safety warnings, never personal boundaries.
                         if fq in fmeta and cur_sec.get(fk):
                             blocked_fields.append(f"{fq}:boundary_protected")
                             continue
-                        if fk not in _PROTECTIVE_BOUNDARY_KEYS and fk != "rules":
+                        if fk not in _MINOR_SAFETY_BOUNDARY_KEYS:
                             blocked_fields.append(f"{fq}:boundary_requires_self_or_admin")
                             continue
                     if sec_k == "preferences" and eff_auth < 3:
@@ -642,14 +648,14 @@ async def upsert_dossier_fields(
             elif sec_k in sections:
                 sections.pop(sec_k, None)
 
-        # If every requested field was blocked, NEVER mutate protected metadata (owner_user_id/authority/share_scope)!
-        if row is not None and patch_map and not updated_fields and blocked_fields:
+        # If every requested field was blocked, NEVER mutate protected metadata or create an empty shell dossier!
+        if patch_map and not updated_fields and blocked_fields and (row is not None or not sections):
             return {
                 "ok": False,
-                "id": int(row["id"]),
+                "id": int(row["id"]) if row is not None else 0,
                 "entity_key": ekey,
                 "entity_kind": ek,
-                "display_name": str(row["display_name"] or eff_dn or ekey),
+                "display_name": str((row["display_name"] if row is not None else "") or eff_dn or ekey),
                 "updated_fields": [],
                 "blocked_fields": blocked_fields,
                 "sections_count": len(sections),

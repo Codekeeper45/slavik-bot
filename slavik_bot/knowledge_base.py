@@ -515,7 +515,7 @@ async def warmup_lore_cache(db: Any) -> int:
     return await asyncio.to_thread(_encode_all, rows)
 
 
-async def search_lore_in_time(db: Any, vec_mem: Any = None, *, budget_sec: float = 3.0, **kw: Any) -> tuple[list[dict[str, Any]], str]:
+async def search_lore_in_time(db: Any, vec_mem: Any = None, *, budget_sec: float = 4.5, **kw: Any) -> tuple[list[dict[str, Any]], str]:
     """Hybrid lore search within a budget; when late, the local keyword search answers instead of nothing.
 
     22.12: a 1.2 s limit with an empty default dropped the chat's lore in 77 turns of 99 (its median is 1.8 s).

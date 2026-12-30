@@ -202,7 +202,9 @@ def assemble_chat_messages(
         )
         if m.get("media_desc"):
             clean_md = re.sub(r"[\r\n]+", " ", str(m["media_desc"])).strip()[:280]
-            media_part = f" [{mtype or 'медиа'}{_vis_id_tag}: {clean_md}]"
+            _is_vis_summary = mtype in ("фото", "видео", "гифка", "стикер") and not m.get("is_bot")
+            _vis_fact = " | краткая авто-сводка, пиксели оригинала не открыты" if _is_vis_summary else ""
+            media_part = f" [{mtype or 'медиа'}{_vis_id_tag}: {clean_md}{_vis_fact}]"
             if m.get("msg_id") == msg_id and not m.get("is_bot"):
                 media_part += " (визуальный контекст, пересказ нужен лишь по просьбе)"
         elif mtype:

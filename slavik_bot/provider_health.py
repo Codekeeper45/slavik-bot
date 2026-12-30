@@ -10,6 +10,15 @@ class _Circuit:
     level: int = 0
     probing: bool = False
     text_only: int = 0
+    consec_errors: int = 0
+
+
+@dataclass
+class _ModelEwma:
+    err_rate: float = 0.0
+    latency_ms: float = 0.0
+    samples: int = 0
+    updated_at: float = 0.0
 
 
 class ProviderHealth:
@@ -17,8 +26,38 @@ class ProviderHealth:
 
     def __init__(self):
         self._routes: dict[str, _Circuit] = {}
+        self._model_ewma: dict[str, _ModelEwma] = {}
         self.google_busy: dict[int, int] = {}
         self.google_keys: dict[tuple[int, str], float] = {}
+
+    def record_model_call(self, model: str, *, ok: bool, latency_ms: float = 0.0) -> None:
+        """Track lightweight EWMA error rate & latency per model for fast adaptive routing."""
+        key = str(model or "").strip().lower()
+        if not key:
+            return
+        st = self._model_ewma.get(key)
+        now = time.monotonic()
+        alpha = 0.30
+        if st is None or (now - st.updated_at) > 900.0:
+            self._model_ewma[key] = _ModelEwma(
+                err_rate=(0.0 if ok else 1.0),
+                latency_ms=max(0.0, float(latency_ms or 0.0)),
+                samples=1,
+                updated_at=now,
+            )
+            return
+        st.err_rate = (1.0 - alpha) * st.err_rate + alpha * (0.0 if ok else 1.0)
+        if latency_ms > 0:
+            st.latency_ms = (1.0 - alpha) * st.latency_ms + alpha * float(latency_ms)
+        st.samples += 1
+        st.updated_at = now
+
+    def is_model_slow_or_flapping(self, model: str, *, max_err_rate: float = 0.45, max_latency_ms: float = 11000.0) -> bool:
+        key = str(model or "").strip().lower()
+        st = self._model_ewma.get(key)
+        if st is None or (time.monotonic() - st.updated_at) > 600.0 or st.samples < 2:
+            return False
+        return st.err_rate >= max_err_rate or (st.latency_ms >= max_latency_ms and st.samples >= 3)
 
     def reset(self, route: str):
         self._routes.pop(route, None)
@@ -46,14 +85,33 @@ class ProviderHealth:
             return  # late response from a sibling, or a repeated report
         probe, state.probing = state.probing, False
         muse = route in ("muse-chat", "muse/image")
+        fish = route.startswith("fish:")
         text_only = muse and status == 502 and "text only" in detail.lower()
         state.text_only = state.text_only + 1 if text_only else 0
-        if (route == "custom" and status == 402) or (
-            muse and status == 503 and "no usable account" in detail.lower()
-        ):
-            state.opened_at = now
-            state.until = now + self.BACKOFF[state.level]
-            state.level = min(state.level + 1, len(self.BACKOFF) - 1)
+        hard_fail = (
+            (route == "custom" and status == 402)
+            or (muse and status == 503 and "no usable account" in detail.lower())
+            or (muse and status in (0, 408, 502, 503, 504))
+            or (fish and status in (0, 408, 500, 502, 503, 504))
+        )
+        if hard_fail:
+            state.consec_errors += 1
+            # Open immediately on 402/no-account/connect-timeout (status 0/408/504), or on 2nd consecutive 5xx/4xx
+            if (
+                (route == "custom" and status == 402)
+                or (muse and status == 503 and "no usable account" in detail.lower())
+                or status in (0, 408, 504)
+                or state.consec_errors >= 2
+            ):
+                state.opened_at = now
+                state.until = now + self.BACKOFF[state.level]
+                state.level = min(state.level + 1, len(self.BACKOFF) - 1)
+        elif (muse or fish) and status >= 400:
+            state.consec_errors += 1
+            if state.consec_errors >= 2:
+                state.opened_at = now
+                state.until = now + self.BACKOFF[state.level]
+                state.level = min(state.level + 1, len(self.BACKOFF) - 1)
         elif state.text_only >= 2:
             state.opened_at = now
             state.until = now + 120

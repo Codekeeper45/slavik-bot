@@ -12,6 +12,7 @@ from .personality_facets import (
     NSFW_ONLY_CARDS,
     PAIRS,
     SLAVIK_FACETS,
+    split_pins_and_affinities,
     validate_v35_pins,
 )
 
@@ -26,26 +27,41 @@ SCENE_PERSONA_TTL_SEC = 1800.0
 _RESTRAINT_BLOCKED_EMOTIONS = frozenset({"lust", "pissed", "joy", "excited"})
 _RESTRAINT_BLOCKED_FACETS = frozenset({"horny_spark", "flirty", "trickster", "cool_cocky", "raw_edge", "tsundere"})
 
-SHIFT_STATE_SCHEMA: dict = {
-    "type": "function",
-    "function": {
-        "name": "shift_state",
-        "description": (
-            "Сменить, сбросить (release) или посмотреть (inspect) своё текущее состояние, грань или временный сценический образ "
-            "в этом диалоге. Не меняет постоянные настройки чата."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["shift", "release", "inspect"]},
-                "emotion": {"type": "string", "description": "flustered|pissed|joy|excited|warm|tired_sad|melancholy|lust"},
-                "facet": {"type": "string", "description": "crush|flirty|horny_spark|tsundere|rival|cool_cocky|raw_edge|trickster|philosophical|polar_night"},
-                "scene_persona": {"type": "string", "description": "slavik_wise|slavik_zato|slavik_horny|slavik_raw|slavik_chill|slavik_critic|noir_detective|radio_host|tech_lead|none"},
-                "level": {"type": "integer", "description": "Интенсивность 1..3 (по умолч. 2)"},
+def _all_stock_scene_persona_ids() -> list[str]:
+    """Dynamically enumerate ALL non-base stock Slavik persona IDs from `persona.DEFAULT_PERSONAS` (15/15)."""
+    from .persona import DEFAULT_PERSONAS
+    return [str(p["id"]) for p in DEFAULT_PERSONAS if str(p.get("id") or "") and str(p["id"]) != "slavik"]
+
+
+def build_shift_state_schema() -> dict:
+    """Build `shift_state` tool schema dynamically from the unified EMOTIONS / FACETS / DEFAULT_PERSONAS registries."""
+    emo_desc = "|".join(EMOTIONS.keys())
+    fac_desc = "|".join(FACETS.keys())
+    sp_ids = _all_stock_scene_persona_ids()
+    sp_desc = "|".join([*sp_ids, "none"])
+    return {
+        "type": "function",
+        "function": {
+            "name": "shift_state",
+            "description": (
+                "Сменить, сбросить (release) или посмотреть (inspect) своё текущее состояние, грань или временный сценический образ "
+                "в этом диалоге. Не меняет постоянные настройки чата."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["shift", "release", "inspect"]},
+                    "emotion": {"type": "string", "description": emo_desc},
+                    "facet": {"type": "string", "description": fac_desc},
+                    "scene_persona": {"type": "string", "description": sp_desc},
+                    "level": {"type": "integer", "description": "Интенсивность 1..3 (по умолч. 2)"},
+                },
             },
         },
-    },
-}
+    }
+
+
+SHIFT_STATE_SCHEMA: dict = build_shift_state_schema()
 
 
 def questions(adult):
@@ -109,6 +125,17 @@ def questions(adult):
                 creative="Придумать своё: сюжет, пародия, разгон, образ, загадка или угадайка для других",
                 intent="Скрытый сарказм, двойное дно или сложный социальный намёк, где буквальное чтение ошибётся",
             ),
+        ),
+        "director_needed": flag(
+            "Нужна ли здесь тонкая режиссура подачи/юмора/драмы (острый спор, стёб, глубокий разговор, флирт, сторителлинг, эмоциональный момент) "
+            "— или это обычный рабочий/бытовой/технический запрос без особой драматургии?",
+            "Живой эмоциональный/игровой/острый/глубокий момент, где важна тонкая подача и интонация",
+            "Обычный бытовой, справочный, технический или короткий рабочий обмен",
+        ),
+        "tool_likely": flag(
+            "Потребуется ли Славику сначала вызвать инструмент (поиск, код/график, арт, голосовое, просмотр фото/ссылки, БД) до финального текстового ответа?",
+            "Да, вероятнее всего сначала вызовется инструмент",
+            "Нет, это прямой разговорный ответ без обязательного инструмента",
         ),
     }
     if adult:
@@ -203,17 +230,34 @@ def parse_advisor_mode(answers, adult):
     return "none", none_p
 
 
+def parse_director_signals(answers) -> tuple[bool, bool, float]:
+    """Extract pure-AI `(director_needed, tool_likely, director_prob)` from `emotion_v35` answers."""
+    if not isinstance(answers, dict):
+        return False, False, 0.0
+    try:
+        d_prob = float((answers.get("director_needed") or {}).get("noul", 0.0))
+    except (TypeError, ValueError):
+        d_prob = 0.0
+    try:
+        t_prob = float((answers.get("tool_likely") or {}).get("noul", 0.0))
+    except (TypeError, ValueError):
+        t_prob = 0.0
+    return (d_prob >= 0.52), (t_prob >= 0.55), round(max(0.0, min(1.0, d_prob)), 3)
+
+
 def decay(state, elapsed):
     dt = max(0, elapsed)
-    energies = {
-        k: v * 2 ** (-dt / (60 * CARDS[k].minutes))
-        for k, v in state.get("e", {}).items()
-        if k in CARDS and 0 < v <= 1
-    }
+    energies = {}
+    for k, v in state.get("e", {}).items():
+        if k in CARDS and 0 < v <= 1:
+            nv = v * 2 ** (-dt / (60 * CARDS[k].minutes))
+            # v38.5 (P2.1): Prune sub-0.001 float tails (eliminates 1e-188 JSON garbage in emotion_state)
+            if nv >= 1e-3:
+                energies[k] = round(nv, 6)
     r = state.get("r", 0) * 2 ** (-dt / 28800)
     return dict(
         e=energies,
-        r=r if r >= 0.20 else 0,
+        r=round(r, 6) if r >= 0.20 else 0,
         active={k: n for k, n in state.get("active", {}).items() if energies.get(k, 0) >= EXIT_THR},
         cooldown=state.get("cooldown", []) if dt < 3600 else [],
     )
@@ -247,8 +291,8 @@ def advance(state, signal, *, history=False):
         for k in layer.keys() & e.keys():
             if key == "settle" and k == "pissed":
                 e[k] *= 0.35
-            elif key == "hold" and layer is EMOTIONS and k not in LONG and old.get(k, 0) >= 2:
-                # Let short-lived emotions (joy/excited/pissed/flustered) release cleanly on neutral turns (#7660/#7633)
+            elif key == "hold" and k not in LONG and old.get(k, 0) >= 2:
+                # v38.5 (P2.1): Symmetric hold decay for BOTH short EMOTIONS and short FACETS (prevents 9-turn stuck cool_cocky!)
                 e[k] *= 0.65
             elif key == "base" and layer is FACETS and k not in LONG:
                 e[k] *= 0.45
@@ -263,8 +307,12 @@ def advance(state, signal, *, history=False):
         if key in layer:
             b = e.get(key, 0.20 if history and key in LONG else 0)
             u_eff = max(u, prob) if layer is FACETS else max(u, prob * 0.85)
-            mu = 0.68 if u_eff < b else 0.65 if key in LONG else 0.25 if u_eff >= 0.46 else 0.40
-            e[key] = mu * b + (1 - mu) * u_eff
+            # v38.5 (P2.1): Smooth cold-start band for 0.40..0.46 (removes 0.467 cliff) while keeping LONG slow & hysteresis exact
+            if b <= 0.0 and key not in LONG and 0.40 <= u_eff < 0.46:
+                mu = 0.12
+            else:
+                mu = 0.68 if u_eff < b else 0.65 if key in LONG else 0.25 if u_eff >= 0.46 else 0.40
+            e[key] = round(mu * b + (1 - mu) * u_eff, 6)
         keep = bool(prev and e[prev] >= EXIT_THR)
         enter_thr = ENTER_THR if key in LONG else 0.35
         enter = key in layer and e.get(key, 0) >= enter_thr and key not in state["cooldown"]
@@ -282,8 +330,7 @@ def advance(state, signal, *, history=False):
             and e.get(key, 0) > e.get(prev, 0)
         )
         strong_override = (
-            layer is EMOTIONS
-            and key in layer
+            key in layer
             and key != prev
             and (
                 u >= 0.72
@@ -312,6 +359,8 @@ class TurnAffect:
     stop: bool = False
     advisor_mode: str = "none"
     spark_live: bool = False
+    director_needed: bool | None = None
+    tool_likely: bool = False
 
 
 def freeze(
@@ -320,14 +369,18 @@ def freeze(
     mid,
     pins=(),
     *,
+    affinities=(),
     stop=False,
     base=False,
     mutual=False,
     adult=True,
     advisor_mode: str = "none",
     live_spark: bool = False,
+    director_needed: bool | None = None,
+    tool_likely: bool = False,
 ):
     eff_pins = [k for k in pins if adult or k not in NSFW_ONLY_CARDS]
+    eff_affs = [k for k in affinities if (adult or k not in NSFW_ONLY_CARDS) and k not in eff_pins]
     pin_set = set(eff_pins)
     chosen = {k: 2 for k in eff_pins}
     eff_adv = str(advisor_mode or "none").strip().lower()
@@ -341,19 +394,41 @@ def freeze(
             stop=True,
             advisor_mode="none",
             spark_live=False,
+            director_needed=False,
+            tool_likely=bool(tool_likely),
         )
     distant = state["r"] >= 0.35
+    # v38.5 (P2.1): Live AI-selected emotions & facets are NEVER silently dropped by artificial PAIRS restrictions
+    # when they don't collide with an explicit owner hard pin (only AUP allow_nsfw, stop, base, and mutual lust gate them).
     for k in state["active"]:
         if (k in NSFW_ONLY_CARDS and not adult) or (k in FACETS and base and k not in LONG) or (k == "lust" and not mutual):
             continue
         if any((p in EMOTIONS or p == "tired_real") == (k in EMOTIONS) for p in chosen):
             continue
-        if chosen:
-            p = next(iter(chosen))
+        # Only enforce hard-pin compatibility if an explicit hard pin (not soft affinity) is incompatible AND k is not an explicit dynamic sadness/melancholy override
+        if pin_set:
+            p = next(iter(pin_set))
             p_compat = "tired_sad" if p == "tired_real" else p
             if p_compat not in PAIRS.get(k, ()) and k not in PAIRS.get(p_compat, ()):
                 continue
         chosen[k] = level(state["e"][k])
+    # Apply soft background affinities (e.g. `~horny_spark` in Sharys Team) ONLY if that layer is still open
+    # AND compatible with active dynamic emotions (so `tired_sad`/`melancholy` & dynamic facets win freely!).
+    if eff_affs and not base and not distant:
+        for ak in eff_affs:
+            if any((p in EMOTIONS or p == "tired_real") == (ak in EMOTIONS) for p in chosen):
+                continue
+            if chosen:
+                ok_aff = all(
+                    (
+                        ("tired_sad" if ck == "tired_real" else ck) in PAIRS.get(ak, ())
+                        or ak in PAIRS.get("tired_sad" if ck == "tired_real" else ck, ())
+                    )
+                    for ck in chosen
+                )
+                if not ok_aff:
+                    continue
+            chosen[ak] = 1
     if distant:
         # Residue suppresses automatic playful/romantic escalation, keeping spine/edge facets and explicit owner pins.
         for k in ("lust", "crush", "flirty", "horny_spark", "trickster"):
@@ -378,7 +453,12 @@ def freeze(
         and (_chosen_dynamic_spark or _live_spark_unblocked)
     )
     if not chosen and not distant:
-        return TurnAffect(advisor_mode=eff_adv, spark_live=eff_spark_live)
+        return TurnAffect(
+            advisor_mode=eff_adv,
+            spark_live=eff_spark_live,
+            director_needed=director_needed,
+            tool_likely=bool(tool_likely),
+        )
     tone, guides = [], []
     for k, intensity in chosen.items():
         if k in CARDS:
@@ -412,6 +492,8 @@ def freeze(
         stop=False,
         advisor_mode=eff_adv,
         spark_live=eff_spark_live,
+        director_needed=director_needed,
+        tool_likely=bool(tool_likely),
     )
 
 
@@ -543,6 +625,40 @@ def format_scene_persona_tail(persona_id: str, *, max_chars: int = 700) -> str:
     if len(body) > max_chars:
         body = body[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
     return f"Временный сценический образ с этим собеседником ({name}): {body}"
+
+
+def format_volatile_state_fact(
+    affect: TurnAffect,
+    *,
+    scene_persona: dict | None = None,
+    pins: tuple | list = (),
+    affinities: tuple | list = (),
+    adult: bool = False,
+) -> str:
+    """Render a compact factual one-line snapshot of Slavik's live state strictly for `volatile_tail` (KV-cache safe!)."""
+    bits: list[str] = []
+    if affect.stop:
+        bits.append("режим=restraint_stop")
+    elif affect.levels:
+        cards_s = ", ".join(
+            f"{k}(ур.{lvl})" for k, lvl in affect.levels if adult or k not in NSFW_ONLY_CARDS
+        )
+        if cards_s:
+            bits.append(f"активны={cards_s}")
+    if pins:
+        p_s = ",".join(k for k in pins if adult or k not in NSFW_ONLY_CARDS)
+        if p_s:
+            bits.append(f"пин={p_s}")
+    if affinities:
+        a_s = ",".join(f"~{k}" for k in affinities if adult or k not in NSFW_ONLY_CARDS)
+        if a_s:
+            bits.append(f"склонность={a_s}")
+    if scene_persona and scene_persona.get("persona_id"):
+        rem_m = max(1, int((int(scene_persona.get("remaining_sec") or 0) + 59) // 60))
+        bits.append(f"образ={scene_persona['persona_id']} (~{rem_m}м)")
+    if not bits:
+        return ""
+    return "[Факт текущего состояния: " + " | ".join(bits) + " | менять/сбрасывать можно через shift_state]"
 
 
 def _merge_scene_heat_into_raw(db, pair, thread: int, raw: dict, *, adult: bool) -> dict:
@@ -1089,11 +1205,17 @@ class Appraisal:
         self.db, self.pair = db, (int(chat["chat_id"]), int(uid))
         self.mid, self.thread = int(mid), int(thread or 0)
         self.adult = bool(chat.get("allow_nsfw"))
+        raw_pf = chat.get("persona_facets")
         try:
-            self.pins = validate_v35_pins(chat.get("persona_facets"), self.pair[0], allow_nsfw=self.adult)
+            _hp, _af = split_pins_and_affinities(raw_pf, allow_nsfw=self.adult)
+            if _hp:
+                validate_v35_pins(",".join(_hp), self.pair[0], allow_nsfw=self.adult)
+            self.pins = _hp
+            self.affinities = _af
         except ValueError:
             log.warning("emotion_v35: ignoring incompatible legacy pins in chat %s", self.pair[0])
             self.pins = []
+            self.affinities = []
         self.started = time.monotonic()
         self.metrics = {"ready": False, "assessed": False}
         self.previous = decay({}, 0)
@@ -1172,8 +1294,10 @@ class Appraisal:
                 )
                 signal = parse_answers(result["answers"], adult)
                 adv_mode, adv_prob = parse_advisor_mode(result["answers"], adult)
+                dir_needed, tool_likely_ai, dir_prob = parse_director_signals(result["answers"])
                 if signal[3]:
                     adv_mode = "none"
+                    dir_needed = False
                 self.metrics.update(
                     assessed=True,
                     decision_ms=round(1000 * (time.monotonic() - self.started)),
@@ -1181,6 +1305,9 @@ class Appraisal:
                     strength=round(signal[2], 3),
                     advisor_mode=adv_mode,
                     advisor_prob=round(adv_prob, 3),
+                    director_needed=bool(dir_needed),
+                    director_prob=dir_prob,
+                    tool_likely=bool(tool_likely_ai),
                 )
                 for field, card in zip(("affect", "facet"), signal[:2]):
                     if card not in NSFW_ONLY_CARDS:
@@ -1197,18 +1324,21 @@ class Appraisal:
                     self.mode,
                     self.mid,
                     self.pins,
+                    affinities=self.affinities,
                     stop=signal[3],
                     base=signal[1] == "base",
                     mutual=signal[4],
                     adult=adult,
                     advisor_mode=adv_mode,
                     live_spark=_live_spark_now,
+                    director_needed=dir_needed,
+                    tool_likely=tool_likely_ai,
                 )
                 self.metrics["cards"] = [k for k, _ in snap.levels if k not in NSFW_ONLY_CARDS]
                 return snap
-            # Even if emotion_state row wasn't updated (e.g., mode switched mid-flight), still surface pure-AI advisor_mode
-            if adv_mode != "none":
-                return TurnAffect(advisor_mode=adv_mode)
+            # Even if emotion_state row wasn't updated (e.g., mode switched mid-flight), still surface pure-AI signals
+            if adv_mode != "none" or dir_needed or tool_likely_ai:
+                return TurnAffect(advisor_mode=adv_mode, director_needed=dir_needed, tool_likely=tool_likely_ai)
         except Exception as exc:
             log.warning("emotion_v35 unavailable: %s", type(exc).__name__)
         return None
@@ -1236,4 +1366,4 @@ class Appraisal:
                 if k in {"warm", "joy", "tired_sad", "melancholy", "excited", "flustered", "pissed", "cool_cocky", "raw_edge", "rival"}
             },
         )
-        return freeze(safe, self.mode, self.mid, list(self.pins), adult=self.adult)
+        return freeze(safe, self.mode, self.mid, list(self.pins), affinities=list(self.affinities), adult=self.adult)

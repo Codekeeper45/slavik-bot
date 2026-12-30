@@ -1091,10 +1091,22 @@ class CommandHandler:
                 )
                 return True
 
-        if not raw.startswith(("/", ".")):
+        # 2c. Exact bare Slavik info/limit commands without leading "/" (e.g. "сллимит" -> /сллимит, #9380)
+        # Mutually exclusive with AI turn routing so bare command typos never trigger both command + LLM reply.
+        _bare_tok = low.rstrip("!?")
+        _BARE_DIRECT_CMDS = frozenset({
+            "сллимит", "sllimit", "сллимиты", "sllimits",
+            "слтариф", "sltier", "слподписки", "slsubs",
+            "слгайд", "slguide", "слкоманды", "слпомощь", "слсправочник", "слменю", "слхелп", "slhelp",
+            "слпамять", "slmemory", "слпак", "slpack", "слалив", "slalive", "слпинг", "slping",
+        })
+        if raw.startswith(("/", ".")):
+            body = raw[1:].strip()
+        elif _bare_tok in _BARE_DIRECT_CMDS:
+            body = _bare_tok
+        else:
             return False
 
-        body = raw[1:].strip()
         if not body:
             return False
         parts = body.split()

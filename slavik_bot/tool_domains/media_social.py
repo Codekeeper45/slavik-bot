@@ -518,8 +518,8 @@ class MediaSocialMixin:
                 "replied_to_msg_id": target_id,
                 "sent_msg_ids": sent_ids,
                 "error": (
-                    f"Частичная доставка: {len(sent_ids)} ч. сообщения УЖЕ отправлено в чат (#{sent_ids}) — "
-                    f"НЕ повторяй уже отправленную часть! Причина обрыва: {type(partial_err).__name__}: {str(partial_err)[:140]}"
+                    f"Частичная доставка: отправлено {len(sent_ids)} ч. (#{sent_ids}). "
+                    f"Причина обрыва: {type(partial_err).__name__}: {str(partial_err)[:140]}"
                 ),
             }
         return {

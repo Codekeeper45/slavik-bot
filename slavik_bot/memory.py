@@ -85,7 +85,7 @@ _SYS_PORTRAIT_UPDATE = (
     '  "respect": целое от -10 до 10,\n'
     '  "trust": целое от -10 до 10,\n'
     '  "friction": целое от 0 до 10,\n'
-    '  "dossier": {"identity": {"pronouns": "...", "age_note": "...", "role": "..."}, "character": {"vibe": "...", "speech_style": "..."}, "interests": {"hobbies": ["..."], "pets": ["..."]}, "boundaries": {"no_shipping": true}} // опционально: ТОЛЬКО явно сказанные самим участником факты (если нового нет — {})\n'
+    '  "dossier": {} // опционально (обычно {}): добавляй ТОЛЬКО то, что сам участник ЯВНО сказал о себе (identity: pronouns/age_note/role; character: vibe/speech_style; interests: hobbies/pets; preferences: delivery_format/translation_format/work_style/check_rules/slavik_look/art_style/address_as). Отсутствие факта = пропусти ключ (НЕ пиши "не указаны"/"..." и НЕ придумывай boundaries/no_shipping по догадкам!)\n'
     "}"
 )
 _SYS_REFLECT_EPISODE = (
@@ -1699,12 +1699,13 @@ class MemoryManager:
             )
             if not up_res.get("ok") or up_res.get("rejected"):
                 return False
-        # v37.28: Sync zero-token Telegram nick signals & optional sparse dossier fields (never overwrites self/admin/veto!)
+        # v37.28 / v38.5: Sync zero-token Telegram nick signals & optional sparse dossier fields (strictly inferred auth=0, never writes boundaries or overwrites self/admin/veto!)
         try:
             from .memory_engine.dossiers import sync_person_nick_signals, upsert_dossier_fields
             await sync_person_nick_signals(self.memory_engine, storage_chat_id, user_id, display_name, username)
             dos_patch = obj.get("dossier")
             if isinstance(dos_patch, dict) and dos_patch:
+                last_user_mid = max((int(m.get("msg_id") or 0) for m in user_msgs), default=0)
                 await upsert_dossier_fields(
                     self.memory_engine,
                     chat_id=storage_chat_id,
@@ -1715,9 +1716,12 @@ class MemoryManager:
                     username=username,
                     sections_patch=dos_patch,
                     stance="inferred",
-                    authority_tier=1,
+                    authority_tier=0,
                     actor_uid=0,
                     is_admin=False,
+                    source_msg_id=last_user_mid,
+                    expected_epochs={int(user_id): epoch_before},
+                    source_ts=max_msg_ts,
                 )
         except Exception as _dos_e:
             log.debug("portrait dossier sync skipped: %s", _dos_e)

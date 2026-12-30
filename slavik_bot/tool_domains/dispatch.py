@@ -725,7 +725,7 @@ class ToolDispatchMixin:
                     c.repl_notes.clear()
                 _sent_now = c.sent_files_log_in_turn[_sent_before:]
                 if _sent_now:
-                    parts.append(f"ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!): {', '.join(_sent_now)}")
+                    parts.append(f"ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ: {', '.join(_sent_now)}")
                 elif c.media_sends_in_turn:
                     parts.append(f"(в этом ходе уже отправлено медиа: {c.media_sends_in_turn} — {', '.join(c.sent_files_log_in_turn[-4:])})")
                 elif res.get("files"):
@@ -987,7 +987,7 @@ class ToolDispatchMixin:
                     if refs_planned
                     else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото")
                 )
-                miss_note = f" | ⚠️ НЕ найдены в чате: [{', '.join(unresolved_names)}] — НЕ пиши в чате, что взял их авы!" if unresolved_names else ""
+                miss_note = f" | не найдены в чате: [{', '.join(unresolved_names)}]" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 mode_note = " | edit_mode=True" if eff_edit_mode else ""
                 prm_echo = f" | запрос: «{prompt[:140]}»"
@@ -1573,6 +1573,8 @@ class ToolDispatchMixin:
                 )
                 if res.get("replied_to_msg_id"):
                     record_call_effect("reply_parent", res["replied_to_msg_id"])
+                if "topic_id" in res:
+                    record_call_effect("target_topic_id", int(res.get("topic_id") or 0))
                 return json.dumps(res, ensure_ascii=False)
 
             if name == "forward_messages":

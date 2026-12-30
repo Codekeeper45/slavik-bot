@@ -129,13 +129,22 @@ async def add_relationship_event(
         c_stat = "accepted"
     async with engine.db._write_lock:
         cur_rec = await engine.conn.execute(
-            """SELECT id, msg_id, summary, created_at, author, status FROM relationship_events
+            """SELECT id, msg_id, reaction_msg_id, turn_id, summary, created_at, author, status FROM relationship_events
                WHERE chat_id = ? AND user_id = ? AND created_at >= ?
-               ORDER BY created_at DESC LIMIT 16""",
+               ORDER BY created_at DESC LIMIT 24""",
             (cid, uid, now - 86400.0),
         )
         for rr in await cur_rec.fetchall():
-            if (mid == 0 or int(rr["msg_id"] or 0) == 0 or mid == int(rr["msg_id"] or 0)) and _near_dup(str(rr["summary"] or ""), clean_sum):
+            rr_mid = int(rr["msg_id"] or 0)
+            rr_rmid = int(rr["reaction_msg_id"] or 0)
+            rr_tid = str(rr["turn_id"] or "").strip()
+            same_anchor = (
+                (mid > 0 and rr_mid > 0 and mid == rr_mid)
+                or (rmid > 0 and rr_rmid > 0 and rmid == rr_rmid)
+                or (bool(c_tid) and bool(rr_tid) and c_tid == rr_tid)
+            )
+            text_dup = (mid == 0 or rr_mid == 0 or mid == rr_mid) and _near_dup(str(rr["summary"] or ""), clean_sum)
+            if same_anchor or text_dup:
                 # Enrich existing episode with newly observed action/reaction/unresolved/refs; promote candidate -> accepted when Slavik/Afterthought writes!
                 should_promote = (c_stat == "accepted" and str(rr["status"] or "") == "candidate")
                 if c_act or c_react or c_unres or rmid > 0 or c_refs != "[]" or should_promote:

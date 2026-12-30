@@ -340,7 +340,9 @@ class SlavikUserbot:
         from .music_studio import MusicStudio
         from .tool_domains.browser_agent import BrowserAgentManager
         from .background_tasks import BackgroundTaskManager
+        from .operation_registry import OperationRegistry
 
+        self.ops = OperationRegistry()
         self.stream_moments = StreamMoments(settings, db, llm)
         self.music = MusicStudio(settings, db, llm)
         self.browser_agent = BrowserAgentManager(self)
@@ -349,7 +351,7 @@ class SlavikUserbot:
         self.art = ArtPipeline(
             settings, db, llm, self.sender,
             media_gate=self.media_gate, sticker_pack=self.sticker_pack, vec_mem=self.vec_mem, quotas=self.quotas,
-            memory_engine=self.memory_engine,
+            memory_engine=self.memory_engine, ops=self.ops,
         )
         self.fish = FishVoiceCatalog(settings.fish_audio_api_key)
         self.sandbox = SandboxManager(settings.db_path.parent, Path(__file__).resolve().parent / "sandbox_worker.py")
@@ -381,6 +383,8 @@ class SlavikUserbot:
         self._auth_phone_hash: Optional[str] = None
         self._auth_phone: Optional[str] = None
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        # (chat_id, sender_id) -> (cmd_msg_id, raw_cmd_lower, mono_ts) for mutually exclusive burst/command routing
+        self._last_cmd_handled: dict[tuple[int, int], tuple[int, str, float]] = {}
         self._active_turns_count: int = 0
         self._last_turn_activity_ts: float = time.monotonic()
         self._pending_sleep_chats: set[int] = set()
@@ -4158,6 +4162,11 @@ class SlavikUserbot:
                 if await self.commands.try_handle(
                     self.client, event, text, sender_id, sender_name, is_dm, is_owner=is_owner
                 ):
+                    self._last_cmd_handled[(int(chat_id), int(sender_id))] = (
+                        int(event.id),
+                        (text or "").strip().lower().lstrip("/.").split()[0] if (text or "").strip() else "",
+                        time.monotonic(),
+                    )
                     return
             except (ChannelPrivateError, ChatWriteForbiddenError, UserBannedInChannelError) as ae:
                 await self._handle_chat_access_error(chat_id, chat_title, ae)
@@ -4539,6 +4548,15 @@ class SlavikUserbot:
                         data={"answered_by_turn": str(_sc.get("turn") or ""), "trigger_kind": trigger_kind or "direct"},
                     )
                     return
+                _lch = self._last_cmd_handled.get((int(chat_id), int(sender_id)))
+                if _lch and _lch[0] > int(event.id) and (time.monotonic() - _lch[2]) < 15.0:
+                    _bare_self = (stored_text or "").strip().lower().lstrip("/.").rstrip("!?")
+                    if _bare_self and _lch[1] and _bare_self == _lch[1]:
+                        emit_event(
+                            "state_change", chat_id=chat_id, user_id=sender_id, msg_id=event.id,
+                            state={"aborted": "superseded_by_command", "cmd_msg_id": _lch[0], "cmd": _lch[1]},
+                        )
+                        return
                 if getattr(self, "_draining", False) or self._is_write_blocked(chat_id):
                     return
                 # Do NOT let `context_ai` bypass a user's exhausted personal 5h/daily request limit!
@@ -5031,6 +5049,7 @@ class SlavikUserbot:
             rows, lore_source = await search_lore_in_time(
                 self.db,
                 getattr(self, "vec_mem", None),
+                budget_sec=4.5,
                 query=lore_q,
                 focus_text=trigger_text,
                 chat_id=chat_id,
@@ -5104,20 +5123,37 @@ class SlavikUserbot:
                     return best[0]
 
             _media_task = asyncio.create_task(_match_media())
-        # v37.18 (r27_5): Warm the semantic query embedding in parallel with gather (0ms added to recall_system1 SLA!)
-        _sem_focus_q_pre = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip()]))[:200]
+        # v37.18 / v38.5 (P1.1): Compute _reply_media_cue + _sem_focus_q ONCE BEFORE warmup so
+        # `_vec_warm_task`, `recall_system1`, and media/lore share the EXACT same cached query embedding key!
+        _reply_media_cue = ""
+        if reply_to_id:
+            _rm_src = tgt_for_recall
+            if _rm_src is None:
+                for _rm_s1 in (recent or ()):
+                    if int(_rm_s1.get("msg_id") or 0) == int(reply_to_id):
+                        _rm_src = _rm_s1
+                        break
+            if _rm_src is not None:
+                _rm_mt = str(_rm_src.get("media_type") or "").strip()
+                _rm_md = str(_rm_src.get("media_desc") or "").strip()[:140]
+                _rm_tx = str(_rm_src.get("text") or "").strip()[:120]
+                if _rm_md:
+                    _reply_media_cue = f"[{_rm_mt or 'медиа'}: {_rm_md}]"
+                elif _rm_tx:
+                    _reply_media_cue = _rm_tx
+        _sem_focus_q = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip(), _reply_media_cue]))[:280]
         _vec_warm_task: Optional[asyncio.Task] = None
         if (
             self.vec_mem is not None
             and hasattr(self.vec_mem, "_get_query_vector")
-            and len(_sem_focus_q_pre) >= 8
+            and len(_sem_focus_q) >= 8
             and not str(trigger_reason or "").startswith("shadow_bench:")
             and not getattr(self, "_historical_shadow", False)
             and not getattr(self.memory_engine, "_disable_vec_semantic", False)
         ):
             async def _warm_sem_q() -> Any:
                 try:
-                    return await asyncio.wait_for(self.vec_mem._get_query_vector(_sem_focus_q_pre), timeout=0.65)
+                    return await asyncio.wait_for(self.vec_mem._get_query_vector(_sem_focus_q), timeout=0.65)
                 except Exception:
                     return None
             _vec_warm_task = asyncio.create_task(_warm_sem_q())
@@ -5569,25 +5605,8 @@ class SlavikUserbot:
             coach_trigger += "\n" + before_coach
             recall_query += "\n" + before_coach
 
-        _reply_media_cue = ""
-        if reply_to_id:
-            _rm_src = tgt_for_recall
-            if _rm_src is None:
-                for _rm_s1 in (recent or ()):
-                    if int(_rm_s1.get("msg_id") or 0) == int(reply_to_id):
-                        _rm_src = _rm_s1
-                        break
-            if _rm_src is not None:
-                _rm_mt = str(_rm_src.get("media_type") or "").strip()
-                _rm_md = str(_rm_src.get("media_desc") or "").strip()[:140]
-                _rm_tx = str(_rm_src.get("text") or "").strip()[:120]
-                if _rm_md:
-                    _reply_media_cue = f"[{_rm_mt or 'медиа'}: {_rm_md}]"
-                elif _rm_tx:
-                    _reply_media_cue = _rm_tx
         if _reply_media_cue and _reply_media_cue not in recall_query:
             recall_query = (recall_query + "\n" + _reply_media_cue).strip()
-        _sem_focus_q = " ".join(filter(None, [(trigger_text or "").strip(), (quote_text or "").strip(), _reply_media_cue]))[:280]
 
         async def _run_s1_recall():
             return await self.memory_engine.recall_system1(
@@ -5960,6 +5979,7 @@ class SlavikUserbot:
                     affect_stop=affect.stop,
                     advisor_mode=getattr(affect, "advisor_mode", "none"),
                     spark_live=_spark_direct_voice,
+                    director_needed=getattr(affect, "director_needed", None),
                 )
             )
             if _adaptive_wants_sc and not _sc_chat_override:
@@ -6327,9 +6347,31 @@ class SlavikUserbot:
                     is_owner=eff_is_owner,
                     sandbox_allowed=sandbox_allowed,
                     shared_groups=shared_groups,
-                    consult_only_advisors=(_sc_enabled and _sc_mode == "consult_only"),
+                    consult_only_advisors=(_sc_enabled and _sc_mode in ("consult_only", "adaptive")),
                 ),
             )
+            if getattr(self, "ops", None) is not None:
+                _ops_blk = self.ops.format_volatile_fact_block(chat_id, exclude_kinds=("art",))
+                if _ops_blk:
+                    dyn_ctx = (dyn_ctx + "\n\n" + _ops_blk).strip()
+            if _is_slavik_persona and not getattr(self, "_historical_shadow", False):
+                from .emotion_engine import format_volatile_state_fact, get_active_scene_persona
+                _cur_sp_fact = (
+                    get_active_scene_persona(
+                        self.db, (int(chat_id), int(sender_id)), int(thread_id or 0), adult=bool(chat.get("allow_nsfw", 0))
+                    )
+                    if int(sender_id or 0) > 0
+                    else None
+                )
+                _st_fact_line = format_volatile_state_fact(
+                    affect,
+                    scene_persona=_cur_sp_fact,
+                    pins=getattr(appraisal, "pins", ()) if appraisal else (),
+                    affinities=getattr(appraisal, "affinities", ()) if appraisal else (),
+                    adult=bool(chat.get("allow_nsfw", 0)),
+                )
+                if _st_fact_line:
+                    dyn_ctx = (dyn_ctx + "\n\n" + _st_fact_line).strip()
             _pre_marks.append(("context", time.monotonic()))
             pre_steps_ms = {name: int((t - _pre_marks[i - 1][1]) * 1000) for i, (name, t) in enumerate(_pre_marks) if i}
 
@@ -6397,12 +6439,21 @@ class SlavikUserbot:
                 _sc_overlap_ms = int((time.monotonic() - _sc_started_t0) * 1000)
                 _sc_wait_t0 = time.monotonic()
                 try:
-                    # Cap synchronous wait before step 1: wider cap in `adaptive` mode (only runs on acute emotion cards)
-                    # so fast 1-step replies reliably receive direction before generation instead of late_cancelled.
-                    _sc_sync_cap = 4.2 if _sc_mode == "adaptive" else 2.8
-                    _sc_total_cap = 5.8 if _sc_mode == "adaptive" else 4.6
+                    # v38.5 (P1.3): Zero-Wait on tool-likely turns (`_sc_sync_cap=0.0` so coach joins cleanly at Step 2 for free);
+                    # crisp short cap (1.8s) on pure 1-step expressive replies so adaptive never hangs 4-5s before Step 1.
+                    _sc_tool_likely = bool(getattr(affect, "tool_likely", False))
+                    if _sc_mode == "adaptive" and _sc_tool_likely:
+                        _sc_sync_cap = 0.0
+                        _sc_total_cap = 0.0
+                    elif _sc_mode == "adaptive":
+                        _sc_sync_cap = 1.8
+                        _sc_total_cap = 3.2
+                    else:
+                        _sc_sync_cap = 2.8
+                        _sc_total_cap = 4.6
                     remaining = min(_sc_sync_cap, max(0.0, _sc_total_cap - (time.monotonic() - _sc_started_t0)))
-                    style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=remaining)
+                    if remaining > 0.0 or _sc_bg_task.done():
+                        style_coach_res = await asyncio.wait_for(asyncio.shield(_sc_bg_task), timeout=max(0.01, remaining))
                 except asyncio.TimeoutError:
                     pass
                 except Exception as exc:
@@ -6464,8 +6515,10 @@ class SlavikUserbot:
                     _t.cancel()
             raise
 
-        # Decision 2A (v37.18 + v38.4): Compact voice anchor in volatile_tail when no pre-turn coach hint ran
-        # (consult_only or adaptive routine turns; 0 LLM calls, 100% KV-cache safe), plus objective repeated-motif fact.
+        # Decision 2A (v37.18 + v38.4 + v38.5): Compact voice anchor in volatile_tail when no pre-turn coach hint ran
+        # (consult_only or adaptive routine turns; 0 LLM calls, 100% KV-cache safe), plus topic-filtered repeated-motif fact.
+        _voice_anchor_injected = False
+        _overused_motifs_turn: list[tuple[str, int]] = []
         if (
             _is_slavik_persona
             and _sc_enabled
@@ -6476,15 +6529,28 @@ class SlavikUserbot:
         ):
             from .style_coach import CONSULT_ONLY_VOICE_ANCHOR, detect_overused_bot_motifs as _detect_overused_motifs
             style_coach_block = "\n\n".join(filter(None, (CONSULT_ONLY_VOICE_ANCHOR, style_coach_block)))
+            _voice_anchor_injected = True
             try:
-                _overused_direct = _detect_overused_motifs(peak8_recent_replies(recent_bot_turns, recent))
+                _topic_recent_anchor = [row for row in (recent or ()) if not row.get("_other_topic")]
+                _overused_direct = _detect_overused_motifs(peak8_recent_replies(recent_bot_turns, _topic_recent_anchor or recent))
                 if _overused_direct:
+                    _overused_motifs_turn = list(_overused_direct[:5])
                     _motif_fact = (
                         "[Факт по твоим последним репликам в этом чате — уже повторялось: "
-                        + ", ".join(f"«{w}» ({c}×)" for w, c in _overused_direct[:5])
+                        + ", ".join(f"«{w}» ({c}×)" for w, c in _overused_motifs_turn)
                         + "]"
                     )
                     style_coach_block = "\n\n".join(filter(None, (style_coach_block, _motif_fact)))
+                    emit_event(
+                        "overused_motifs",
+                        chat_id=chat_id,
+                        user_id=sender_id,
+                        msg_id=msg_id,
+                        turn_id=turn_id,
+                        ok=True,
+                        echo_info=False,
+                        data={"motifs": [[w, c] for w, c in _overused_motifs_turn]},
+                    )
             except Exception:
                 pass
 
@@ -6698,6 +6764,8 @@ class SlavikUserbot:
             trigger_kind=trigger_kind,
             is_owner_verified=eff_is_owner,
             shared_groups=shared_groups,
+            ops=getattr(self, "ops", None),
+            live_bg_tasks=self._bg_tasks,
         )
         from .turn_context import DELIVERY, TurnUpdates
         from .analysis_jobs import JOB
@@ -7249,7 +7317,7 @@ class SlavikUserbot:
                                 _exp_rep = int(_raw_rt) if str(_raw_rt or "").isdigit() and int(_raw_rt) > 0 else None
                             else:
                                 _exp_rep = tctx.delivery_reply
-                            _exp_top = outcome.side_effects.get("target_topic_id") if _fn_dst == "forward_messages" else tctx.delivery_topic
+                            _exp_top = outcome.side_effects.get("target_topic_id") if _fn_dst in ("forward_messages", "reply_to_message") else tctx.delivery_topic
                             item["destination"] = {"topic": int(_exp_top or 0) if _exp_top is not None else tctx.delivery_topic, "reply": _exp_rep}
                         out_val = str(out_val)
                         raw_val = str(raw_val or out_val)
@@ -7516,11 +7584,16 @@ class SlavikUserbot:
                         )
                         if _meta_suffix:
                             out_s = out_s + _meta_suffix
-                        # Pure factual state notes only (zero imperative instructions in tool outputs)
+                        # Pure factual TurnLedger delivery state (zero imperative instructions in tool outputs)
+                        _dlv_all = sorted(set(int(x) for x in (tctx.sent_msg_ids_in_turn or ()) if int(x or 0) > 0))
                         if item.get("sent_ids") and fn != "chat_update":
-                            out_s += "\n[доставлены сообщения: " + str(item["sent_ids"]) + "]"
+                            out_s += (
+                                "\n[TurnLedger: в этом ходе уже доставлены в чат сообщения "
+                                + str(_dlv_all or item["sent_ids"])
+                                + "; повторная отправка того же содержания не требуется]"
+                            )
                         elif item.get("status") == "queued":
-                            out_s += "\n[фоновая задача принята в очередь]"
+                            out_s += "\n[TurnLedger: фоновая операция принята в очередь]"
                         _search_calls_so_far = sum(
                             1 for st_s in trace_steps
                             if str(st_s.get("tool") or "") in ("web_search", "web_image_search", "web_research", "chat_search", "chat_ant_search", "hybrid_search")
@@ -8284,6 +8357,11 @@ class SlavikUserbot:
                 "graph_pointer_ids": [int(g["id"]) for g in _s1_graph],
                 "lex_candidates": _s1_tr.get("lex_candidates", 0),
                 "dense_candidates": _s1_tr.get("dense_candidates", 0),
+                "admitted_count": int(_s1_tr.get("admitted_count", len(_s1_facts))),
+                "author_lessons_lifted": int(_s1_tr.get("author_lessons_lifted", 0)),
+                "author_lesson_ids": list(_s1_tr.get("author_lesson_ids") or ()),
+                "dossiers_hit": int(_s1_tr.get("dossiers_hit", 0)),
+                "vec_semantic_added": len(_s1_tr.get("vec_semantic_ids") or ()),
                 "rejected_count": len(_s1_tr.get("rejected_sample") or ()),
                 "rejected_sample": list(_s1_tr.get("rejected_sample") or ())[:5],
                 "federated_peers": [int(p["chat_id"]) for p in (_s1_tr.get("federated_peers") or ())],
@@ -8330,7 +8408,9 @@ class SlavikUserbot:
             "style_coach_delivery_stage": _sc_delivery_stage,
             "style_coach_overlap_ms": min(_sc_overlap_ms, int(style_coach_res.get("latency_ms") or _sc_overlap_ms)),
             "style_coach_blocked_ms": int(_sc_blocked_ms),
-            "style_coach_step1_injected": bool(style_coach_block),
+            "style_coach_step1_injected": (_sc_delivery_stage == "step1"),
+            "voice_anchor_injected": bool(_voice_anchor_injected),
+            **({"overused_motifs": [[w, c] for w, c in _overused_motifs_turn]} if _overused_motifs_turn else {}),
             "queue_wait_ms": int(_queue_wait_ms),
             "trigger_eval_ms": int(_trigger_eval_ms),
             "lock_wait_ms": int(_lock_wait_ms),
@@ -8343,6 +8423,18 @@ class SlavikUserbot:
                 "gifs_shown": len(matched_gifs),
                 "inline_images_count": len(inline_images),
                 "inline_media_parsed": len(inline_media_tags),
+                "inline_react_sent": sum(
+                    1 for st_m in trace_steps
+                    if str(st_m.get("tool") or "") == "inline_react" and st_m.get("ok")
+                ),
+                "inline_sticker_sent": sum(
+                    1 for st_m in trace_steps
+                    if str(st_m.get("tool") or "") == "inline_sticker" and st_m.get("ok")
+                ),
+                "inline_gif_sent": sum(
+                    1 for st_m in trace_steps
+                    if str(st_m.get("tool") or "") == "inline_gif" and st_m.get("ok")
+                ),
                 "inline_media_sent": sum(
                     1 for st_m in trace_steps
                     if str(st_m.get("tool") or "").startswith("inline_") and st_m.get("ok")

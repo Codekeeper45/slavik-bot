@@ -175,8 +175,8 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
                 return idea
         if llm is None or not hasattr(llm, "chat_complete"):
             return ""
-    elif not comp and is_group and (cfg_is_muse or not cfg_model) and _muse_local_ready(llm):
-        # Default in group chats: free local muse2api (`muse-chat`) first for charm & zero ikhdev spend!
+    elif not comp and is_group and cfg_is_muse and _muse_local_ready(llm):
+        # Use local muse2api ONLY when explicitly configured (`art_concepts_model=muse-chat`), never as blind #1 default!
         muse_to = min(12.0, max(1.0, stage_deadline - time.monotonic()))
         try:
             idea = await asyncio.wait_for(_invoke_muse_local(llm, order, timeout=muse_to), timeout=muse_to + 0.5)

@@ -1569,6 +1569,20 @@ async def send_gif_from_tool(
             if not sent_sid:
                 raise RuntimeError("У GIF нет подтверждения отправки")
             await c.db.bump_saved_gif_use(eff_did)
+            # Backfill Telegram origin (source_chat_id, source_msg_id) if previously missing so future file_reference expiry refreshes the original GIF!
+            if int(match.get("source_chat_id") or 0) == 0 and sent_sid and hasattr(c.db, "upsert_saved_gif"):
+                try:
+                    await c.db.upsert_saved_gif(
+                        doc_id=eff_did,
+                        access_hash=int(match["access_hash"]),
+                        file_reference_b64=str(match.get("file_reference_b64") or ""),
+                        chat_scope=int(match.get("chat_scope") or 0),
+                        source=str(match.get("source") or "chat"),
+                        source_chat_id=int(c.chat_id),
+                        source_msg_id=int(sent_sid),
+                    )
+                except Exception:
+                    pass
             record_sent_doc(int(c.chat_id), eff_did, msg_id=int(sent_sid or 0), kind="gif")
             if sent_sid:
                 try:
@@ -1657,6 +1671,8 @@ async def send_gif_from_tool(
                 mime_type=str(getattr(chosen_doc, "mime_type", None) or "video/mp4"),
                 approved=1,
                 vision_done=1,
+                source_chat_id=int(c.chat_id),
+                source_msg_id=int(sent_sid),
             )
             await c.db.bump_saved_gif_use(new_did)
             if c.vec_mem is not None:

@@ -261,6 +261,13 @@ class SlavikTelemetry:
             state = None
             data = {"job_id":data["job_id"]} if event_type in ("art_job_started","art_job_finished") and data else None
             error = "error" if error else ""
+        elif data and event_type in ("vector_search", "memory_recall") and "query" in data:
+            # v38.5 privacy hygiene: never persist raw user message text as `query` in append-only JSONL logs!
+            import hashlib as _hl
+            _q_raw = str(data.get("query") or "")
+            data = {k: v for k, v in data.items() if k != "query"}
+            data["query_len"] = len(_q_raw)
+            data["query_hash"] = _hl.sha256(_q_raw.encode("utf-8", errors="replace")).hexdigest()[:12] if _q_raw else ""
         eff_max_str = max(200, min(5000, int(max_str or 1200)))
 
         rec: dict[str, Any] = {
@@ -319,6 +326,23 @@ class SlavikTelemetry:
             )
             log.info("%s %s", tag, " ".join(compact_parts))
         return rec
+
+    def scrub_chat_msgs(self, chat_id: int, mids: Optional[list[int]] = None) -> int:
+        """Remove matching messages/chat entries from in-memory telemetry ring buffer upon erase."""
+        cid = int(chat_id or 0)
+        gone = {int(m) for m in (mids or ()) if int(m or 0) > 0} if mids is not None else None
+        removed = 0
+        with self._lock:
+            kept: deque[dict[str, Any]] = deque(maxlen=self._ring.maxlen)
+            for rec in self._ring:
+                rcid = int(rec.get("chat_id") or 0)
+                rmid = int(rec.get("msg_id") or 0)
+                if cid == 0 or (rcid == cid and (gone is None or rmid in gone)):
+                    removed += 1
+                    continue
+                kept.append(rec)
+            self._ring = kept
+        return removed
 
     def recent(
         self,

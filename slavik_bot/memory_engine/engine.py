@@ -331,6 +331,9 @@ class MemoryEngine:
         self._null_cache: dict[tuple[str, str], tuple[int, float, int, list[float]]] = {}
         self._fed_peers_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self._alias_cache: dict[tuple[int, ...], tuple[float, list[tuple[str, int]]]] = {}
+        self._policy_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._snapshot_cache: dict[int, tuple[float, str, set[int]]] = {}
+        self._edges_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self._eligible_refresh_inflight: set[tuple[int, tuple[int, ...]]] = set()
         self._eligible_cache: dict[
             tuple[int, tuple[int, ...]],
@@ -454,10 +457,21 @@ class MemoryEngine:
 
     @property
     def ro_conn(self):
-        """Lock-free WAL read-only connection so System 2 writes never stall recall_system1."""
+        """v38.5 (P1.1): Use Database's 6-connection least-busy live WAL RO pool instead of serializing on 1 connection."""
+        db_ro = getattr(self.db, "ro_conn", None)
+        if db_ro is not None:
+            return db_ro
         if self._own_ro_conn is not None:
             return self._own_ro_conn
-        return getattr(self.db, "ro_conn", None) or self.conn
+        return self.conn
+
+    @property
+    def bg_ro_conn(self):
+        """Isolated background read-only WAL pool for heavy S2/dream/afterthought scans."""
+        db_bg = getattr(self.db, "bg_ro_conn", None)
+        if db_bg is not None:
+            return db_bg
+        return self.ro_conn
 
     async def ensure_schema(self) -> None:
         if self._schema_ready:
@@ -466,9 +480,13 @@ class MemoryEngine:
             if self._schema_ready:
                 return
             db_path = getattr(self.db, "path", None)
-            # Single shared SQLite writer (`self.db.conn`) eliminates cross-connection WAL write-lock
-            # deadlocks, while keeping a dedicated read-only WAL connection (`_own_ro_conn`) for hot reads.
-            if self._own_ro_conn is None and db_path is not None and str(db_path) != ":memory:":
+            # Only open fallback _own_ro_conn if db doesn't already provide a pooled ro_conn
+            if (
+                getattr(self.db, "ro_conn", None) is None
+                and self._own_ro_conn is None
+                and db_path is not None
+                and str(db_path) != ":memory:"
+            ):
                 try:
                     p_obj = Path(db_path)
                     if p_obj.exists():
@@ -564,6 +582,11 @@ class MemoryEngine:
         old_rev = self._corpus_revs.get(cid, 0)
         rev = old_rev + 1
         self._corpus_revs[cid] = rev
+        self._edges_cache.pop(cid, None)
+        if cid == 0:
+            self._snapshot_cache.clear()
+        else:
+            self._snapshot_cache.pop(cid, None)
         has_inc = (inc_sup_id is not None) or (inc_new_row is not None)
         # Keep resident dense matrix for stale-while-revalidate on large chats (>=60 items);
         # patch local `_eligible_cache` entries incrementally in O(1) on single upserts so hot
@@ -601,6 +624,10 @@ class MemoryEngine:
                             or (
                                 inc_new_row.get("family") == "atomic"
                                 and inc_new_row.get("kind") in ("fact", "preference")
+                            )
+                            or (
+                                inc_new_row.get("family") == "experience"
+                                and inc_new_row.get("kind") in ("correction", "mistake", "lesson")
                             )
                         ):
                             cur_list = list(by_subject.get(nuid) or ())
@@ -649,10 +676,15 @@ class MemoryEngine:
 
     async def get_effective_policy(self, chat_id: int) -> dict[str, Any]:
         await self.ensure_schema()
+        cid = int(chat_id)
+        now_m = time.monotonic()
+        cached_p = self._policy_cache.get(cid)
+        if cached_p is not None and (now_m - cached_p[0]) < 30.0:
+            return {"effective": dict(cached_p[1]["effective"]), "sources": dict(cached_p[1]["sources"]), "scope_chat_id": cid}
         eff = dict(_DEFAULT_POLICY)
         sources: dict[str, str] = {k: "default" for k in _DEFAULT_POLICY}
-        for scope, lbl in ((0, "global"), (int(chat_id), f"chat:{int(chat_id)}")):
-            if scope == int(chat_id) and int(chat_id) == 0 and lbl != "global":
+        for scope, lbl in ((0, "global"), (cid, f"chat:{cid}")):
+            if scope == cid and cid == 0 and lbl != "global":
                 continue
             cur = await self.ro_conn.execute(
                 "SELECT mode, config_json, policy_ver, updated_at FROM memory_policy WHERE scope_chat_id = ?",
@@ -682,7 +714,11 @@ class MemoryEngine:
         elif eff["mode"] == "lite":
             eff["enable_graph"] = False
             eff["enable_local_dense"] = False
-        return {"effective": eff, "sources": sources, "scope_chat_id": int(chat_id)}
+        res_p = {"effective": eff, "sources": sources, "scope_chat_id": cid}
+        if len(self._policy_cache) >= 64:
+            self._policy_cache.clear()
+        self._policy_cache[cid] = (time.monotonic(), {"effective": dict(eff), "sources": dict(sources)})
+        return res_p
 
     async def set_policy(self, scope_chat_id: int, *, mode: Optional[str] = None, patch: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         await self.ensure_schema()
@@ -751,6 +787,7 @@ class MemoryEngine:
             )
             await self.conn.commit()
         self._fed_peers_cache.clear()
+        self._policy_cache.clear()
         return await self.get_effective_policy(int(scope_chat_id))
 
     async def reset_policy(self, scope_chat_id: int) -> dict[str, Any]:
@@ -761,6 +798,7 @@ class MemoryEngine:
             await self.conn.execute("DELETE FROM memory_policy WHERE scope_chat_id = ?", (sc,))
             await self.conn.commit()
         self._fed_peers_cache.clear()
+        self._policy_cache.clear()
         return await self.get_effective_policy(sc)
 
     # ==========================================================================
@@ -2901,7 +2939,36 @@ class MemoryEngine:
                     peer_titles[ep_id] = str(ep.get("title") or ep_id)[:64]
         allowed_scopes = [cid, *peer_ids]
 
-        eligible_map, by_subject_idx, local_open_loop_ids = await self._load_eligible_bundle(cid, peer_chat_ids=peer_ids)
+        async def _load_world_snapshot_cached() -> tuple[str, set[int]]:
+            if mode not in ("pro", "ultra"):
+                return "", set()
+            now_sn = time.monotonic()
+            csn = self._snapshot_cache.get(cid)
+            if csn is not None and (now_sn - csn[0]) < 30.0:
+                return csn[1], set(csn[2])
+            cur_sn = await self.ro_conn.execute(
+                "SELECT world_text, included_ids FROM memory_snapshots WHERE chat_id = ?",
+                (cid,),
+            )
+            sn = await cur_sn.fetchone()
+            wt = str(sn["world_text"]) if (sn and sn["world_text"]) else ""
+            inc_s: set[int] = set()
+            if sn and sn["included_ids"]:
+                try:
+                    inc_s = {int(x) for x in json.loads(sn["included_ids"] or "[]")}
+                except Exception:
+                    inc_s = set()
+            if len(self._snapshot_cache) >= 64:
+                self._snapshot_cache.clear()
+            self._snapshot_cache[cid] = (time.monotonic(), wt, set(inc_s))
+            return wt, inc_s
+
+        # Batch 1: parallel read of eligible corpus, entity aliases, and cached world snapshot
+        (eligible_map, by_subject_idx, local_open_loop_ids), alias_rows, (stable_world_block, snapshot_included_ids) = await asyncio.gather(
+            self._load_eligible_bundle(cid, peer_chat_ids=peer_ids),
+            self._load_entity_aliases(allowed_scopes),
+            _load_world_snapshot_cached(),
+        )
         eligible_ids = eligible_map.keys()
 
         # Resolve focused + mentioned participants across local + federated scopes
@@ -2914,7 +2981,7 @@ class MemoryEngine:
                 mentioned_uids.add(int(fuid))
         ph_sc = ",".join("?" for _ in allowed_scopes)
         q_toks = set(_TOKEN_RE.findall(q_low))
-        for an, a_uid in await self._load_entity_aliases(allowed_scopes):
+        for an, a_uid in alias_rows:
             if len(an) < 2:
                 continue
             if " " in an:
@@ -2926,11 +2993,18 @@ class MemoryEngine:
             elif an in q_toks:
                 mentioned_uids.add(a_uid)
 
-        # --- Channel 1: Facts, Situations, Culture & Lessons (Multi-scope FTS5 + optional Local Dense + Eq. 1) ---
+        # --- Channel 1: Facts, Situations, Culture & Lessons (Multi-scope FTS5 + optional Local Dense + Eq. 1 in parallel!) ---
         search_q = clean_recall_query(query)
-        lex_hits: list[tuple[int, float]] = []
         fts_match = _build_multi_scope_fts_match(allowed_scopes, search_q)
-        if fts_match and eligible_ids:
+        deadline_ms = max(20.0, float(pol.get("system1_deadline_ms", 50)))
+        timed_out = False
+        graph_skipped_deadline = False
+        use_dense = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_local_dense")))
+
+        async def _run_fts_leg() -> list[tuple[int, float]]:
+            if not (fts_match and eligible_ids):
+                return []
+            out_lex: list[tuple[int, float]] = []
             try:
                 cur_fts = await self.ro_conn.execute(
                     """SELECT item_id, (-bm25(memory_fts_v3, 0.0, 6.0, 3.0, 1.0)) AS score
@@ -2943,17 +3017,14 @@ class MemoryEngine:
                 for r in await cur_fts.fetchall():
                     iid = int(r["item_id"])
                     if iid in eligible_ids:
-                        lex_hits.append((iid, float(r["score"])))
+                        out_lex.append((iid, float(r["score"])))
             except Exception as e:
                 log.debug("FTS5 v3 search error: %s", e)
+            return out_lex
 
-        dense_hits: list[tuple[int, float]] = []
-        deadline_ms = max(20.0, float(pol.get("system1_deadline_ms", 50)))
-        timed_out = False
-        graph_skipped_deadline = False
-        use_dense = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_local_dense")))
-        dense_ready = False
-        if use_dense and eligible_ids:
+        async def _run_dense_leg() -> tuple[bool, list[tuple[int, float]]]:
+            if not (use_dense and eligible_ids):
+                return False, []
             non_blocking_cold = (
                 bool(self._prefer_bg_cold_dense)
                 and (not dry_run)
@@ -2961,21 +3032,24 @@ class MemoryEngine:
                 and (len(eligible_ids) >= 60)
             )
             dense_merged: list[tuple[int, float]] = []
+            d_ready = False
             eligible_id_set = set(eligible_ids)
             for sc in allowed_scopes:
                 ready_sc = await self._ensure_local_dense_built(
                     sc, non_blocking_cold=non_blocking_cold, warm_scopes=allowed_scopes
                 )
                 if ready_sc:
-                    dense_ready = True
+                    d_ready = True
                     dense_merged.extend(
                         await asyncio.to_thread(self.local_dense.score_chat, sc, search_q, eligible_ids=eligible_id_set, top_k=24)
                     )
             dense_merged.sort(key=lambda x: (-x[1], x[0]))
-            dense_hits = dense_merged[:24]
+            return d_ready, dense_merged[:24]
 
-        null_lex = await self._get_or_build_null_maxima(
-            cid, "lexical", scope_chat_ids=allowed_scopes, corpus_size=len(eligible_ids)
+        lex_hits, (dense_ready, dense_hits), null_lex = await asyncio.gather(
+            _run_fts_leg(),
+            _run_dense_leg(),
+            self._get_or_build_null_maxima(cid, "lexical", scope_chat_ids=allowed_scopes, corpus_size=len(eligible_ids)),
         )
         null_dense = (
             await self._get_or_build_null_maxima(
@@ -3012,24 +3086,11 @@ class MemoryEngine:
             if fstem not in _GENERIC_FOCUS_STOP:
                 focus_stems.add(fstem)
 
-        query_is_code_related = bool(_CODE_QUERY_RE.search(query or ""))
         admitted_facts: list[dict[str, Any]] = []
         rejected_trace: list[dict[str, Any]] = []
         for iid in cand_ids:
             row = eligible_map.get(iid)
             if not row or row["family"] not in ("atomic", "situation", "experience", "culture"):
-                continue
-            if (
-                row["family"] == "experience"
-                and not query_is_code_related
-                and _CODE_EXP_STMT_RE.search(str(row.get("statement") or ""))
-            ):
-                rejected_trace.append({
-                    "id": iid,
-                    "family": row["family"],
-                    "reason": "code_experience_off_topic",
-                    "statement": str(row.get("statement") or "")[:100],
-                })
                 continue
             r_l, s_l = lex_by_id.get(iid, (None, None))
             r_d, s_d = dense_by_id.get(iid, (None, None))
@@ -3121,8 +3182,6 @@ class MemoryEngine:
                     continue
                 if int(row_al.get("salience") or 0) < 6:
                     continue
-                if (not query_is_code_related) and _CODE_EXP_STMT_RE.search(str(row_al.get("statement") or "")):
-                    continue
                 src_cid_al = int(row_al["scope_chat_id"])
                 is_fed_al = src_cid_al != cid
                 _author_lessons.append({
@@ -3168,12 +3227,10 @@ class MemoryEngine:
                 author_lessons_lifted = _author_lessons[:2]
                 admitted_facts = admitted_facts + author_lessons_lifted
 
-        # --- Channel 2: Rich Relational Portraits + Speaker Facts (local wins; federated only as fallback; batch-loaded!) ---
-        portraits_by_uid: dict[int, dict[str, Any]] = {}
+        # --- Batch 3 (v38.5 P1.1): Parallelize independent Channel 2 / Dossiers / Relations / Visual / Graph SQL hops ---
+        portrait_rows_by_uid: dict[int, tuple[int, dict[str, Any], bool, int]] = {}
         speaker_facts_by_uid: dict[int, list[dict[str, Any]]] = {}
         if mentioned_uids:
-            portrait_item_ids: list[int] = []
-            portrait_rows_by_uid: dict[int, tuple[int, dict[str, Any], bool, int]] = {}
             for uid_p in mentioned_uids:
                 for iid in by_subject_idx.get(uid_p, ()):
                     row = eligible_map.get(iid)
@@ -3195,85 +3252,43 @@ class MemoryEngine:
                             "pinned": int(row["pinned"] or 0),
                             "is_federated": is_fed,
                         })
-            portrait_item_ids = [t[0] for t in portrait_rows_by_uid.values()]
-            pd_by_id: dict[int, dict[str, Any]] = {}
-            if portrait_item_ids:
-                ph_pd = ",".join("?" for _ in portrait_item_ids)
-                c_pd = await self.ro_conn.execute(
-                    f"SELECT * FROM portrait_details WHERE item_version_id IN ({ph_pd})",
-                    portrait_item_ids,
-                )
-                for pdr in await c_pd.fetchall():
-                    pd_by_id[int(pdr["item_version_id"])] = dict(pdr)
-            for uid_p, (iid, row, is_fed, src_cid) in portrait_rows_by_uid.items():
-                pd = pd_by_id.get(iid, {})
-                portraits_by_uid[uid_p] = {
-                    "id": iid,
-                    "version_num": int(row.get("version_num") or 1),
-                    "user_id": uid_p,
-                    "statement": row["statement"],
-                    "is_federated": is_fed,
-                    "source_chat_title": peer_titles.get(src_cid, "") if is_fed else "",
-                    **pd,
-                }
-            missing_p_uids = [u for u in mentioned_uids if u not in portraits_by_uid and speaker_facts_by_uid.get(u)]
-            if missing_p_uids:
-                ph_mu = ",".join("?" for _ in missing_p_uids)
-                c_al_u = await self.ro_conn.execute(
-                    f"SELECT user_id, display FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND user_id IN ({ph_mu})",
-                    (*allowed_scopes, *missing_p_uids),
-                )
-                al_by_uid: dict[int, str] = {}
-                for ar_u in await c_al_u.fetchall():
-                    u_k = int(ar_u["user_id"])
-                    if u_k not in al_by_uid and ar_u["display"]:
-                        al_by_uid[u_k] = str(ar_u["display"])
-                for uid_f in missing_p_uids:
-                    portraits_by_uid[uid_f] = {
-                        "id": speaker_facts_by_uid[uid_f][0]["id"],
-                        "user_id": uid_f,
-                        "statement": "",
-                        "display_name": al_by_uid.get(uid_f, ""),
-                        "username": "",
-                        "respect": 0,
-                        "trust": 0,
-                        "friction": 0,
-                        "debate_style": "",
-                        "dynamic_note": "",
-                        "is_federated": all(x["is_federated"] for x in speaker_facts_by_uid[uid_f]),
-                        "source_chat_title": "",
-                    }
-        q_sig_toks = {t for t in q_toks if len(t) >= 4}
-        for uid_f, flist in speaker_facts_by_uid.items():
-            for fx in flist:
-                f_toks = {t for t in _TOKEN_RE.findall(_norm_alias(fx["statement"])) if len(t) >= 4}
-                fx["_q_overlap"] = len(q_sig_toks & f_toks) if q_sig_toks else 0
-            flist.sort(key=lambda x: (-int(x["_q_overlap"] > 0), -x["_q_overlap"], 1 if x["is_federated"] else 0, -x["pinned"], -x["salience"], -x["id"]))
-            if uid_f in portraits_by_uid:
-                relevant_f = [x for x in flist if x["_q_overlap"] > 0 or x["pinned"]][:5]
-                if len(relevant_f) < 2:
-                    # Keep at most 2 high-salience background facts when off-topic to prevent prompt noise
-                    seen_fids = {x["id"] for x in relevant_f}
-                    for x in flist:
-                        if x["id"] not in seen_fids:
-                            relevant_f.append(x)
-                            seen_fids.add(x["id"])
-                            if len(relevant_f) >= 2:
-                                break
-                top_f = relevant_f[:5]
-                portraits_by_uid[uid_f]["facts"] = [x["statement"] for x in top_f]
-                portraits_by_uid[uid_f]["fact_ids"] = [int(x["id"]) for x in top_f]
-                portraits_by_uid[uid_f]["fact_versions"] = [int(x.get("version_num") or 1) for x in top_f]
+        portrait_item_ids = [t[0] for t in portrait_rows_by_uid.values()]
+        missing_p_uids = [u for u in mentioned_uids if u not in portrait_rows_by_uid and speaker_facts_by_uid.get(u)]
+        target_p_uids = sorted({int(u) for u in mentioned_uids if int(u or 0) > 0} | {int(u) for u in portrait_rows_by_uid if int(u or 0) > 0})
+        _all_speaker_uids_pre: list[int] = list(dict.fromkeys(
+            ([int(sender_id)] if int(sender_id or 0) > 0 else []) + target_p_uids
+        ))
+        use_graph = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_graph")))
 
-        # v13 Pair-First: Batch-load accepted relationship episodes for ALL mentioned/speaking people
-        # (even if no formal `portrait` row exists yet, e.g. fresh «Послевкусие» episode with Алексей!).
-        rel_events_by_uid: dict[int, list[dict[str, Any]]] = {}
-        rel_counts_by_uid: dict[int, int] = {}
-        visual_by_uid: dict[int, list[dict[str, Any]]] = {}
-        target_p_uids = sorted({int(u) for u in mentioned_uids if int(u or 0) > 0} | {int(u) for u in portraits_by_uid if int(u or 0) > 0})
-        if target_p_uids:
+        async def _fetch_portrait_details() -> dict[int, dict[str, Any]]:
+            if not portrait_item_ids:
+                return {}
+            ph_pd = ",".join("?" for _ in portrait_item_ids)
+            c_pd = await self.ro_conn.execute(
+                f"SELECT * FROM portrait_details WHERE item_version_id IN ({ph_pd})",
+                portrait_item_ids,
+            )
+            return {int(pdr["item_version_id"]): dict(pdr) for pdr in await c_pd.fetchall()}
+
+        async def _fetch_missing_aliases() -> dict[int, str]:
+            if not missing_p_uids:
+                return {}
+            ph_mu = ",".join("?" for _ in missing_p_uids)
+            c_al_u = await self.ro_conn.execute(
+                f"SELECT user_id, display FROM entity_aliases WHERE chat_id IN ({ph_sc}) AND user_id IN ({ph_mu})",
+                (*allowed_scopes, *missing_p_uids),
+            )
+            out_al: dict[int, str] = {}
+            for ar_u in await c_al_u.fetchall():
+                u_k = int(ar_u["user_id"])
+                if u_k not in out_al and ar_u["display"]:
+                    out_al[u_k] = str(ar_u["display"])
+            return out_al
+
+        async def _fetch_rel_events() -> list[dict[str, Any]]:
+            if not target_p_uids:
+                return []
             ph_re = ",".join("?" for _ in target_p_uids)
-            re_touch_ids: list[int] = []
             try:
                 c_re = await self.ro_conn.execute(
                     f"""SELECT id, user_id, kind, summary, msg_id, salience, created_at,
@@ -3286,42 +3301,184 @@ class MemoryEngine:
                         ORDER BY CASE WHEN author = 'legacy' THEN 1 ELSE 0 END, created_at DESC LIMIT 120""",
                     (cid, *target_p_uids),
                 )
-                raw_re_by_uid: dict[int, list[dict[str, Any]]] = {}
-                for rer in await c_re.fetchall():
-                    u_re = int(rer["user_id"])
-                    d_re = dict(rer)
-                    rel_counts_by_uid[u_re] = rel_counts_by_uid.get(u_re, 0) + 1
-                    b_raw = raw_re_by_uid.setdefault(u_re, [])
-                    if len(b_raw) < 20:
-                        b_raw.append(d_re)
-                now_re = time.time()
-                for u_re, pool_re in raw_re_by_uid.items():
-                    picked_re = _rel.rank_relationship_episodes(pool_re, query=query, limit=4, now_ts=now_re)
-                    rel_events_by_uid[u_re] = picked_re
-                    if not dry_run:
-                        for pev in picked_re:
-                            if str(pev.get("kind") or "") in ("inside_joke", "moment") and int(pev.get("id") or 0) > 0:
-                                re_touch_ids.append(int(pev["id"]))
-                if re_touch_ids and not dry_run:
-                    try:
-                        t_rt = asyncio.get_running_loop().create_task(_rel.touch_recalled_episodes(self, re_touch_ids, now_ts=now_re))
-                        self._bg_vec_tasks.add(t_rt)
-                        t_rt.add_done_callback(self._bg_vec_tasks.discard)
-                    except Exception:
-                        pass
+                return [dict(r) for r in await c_re.fetchall()]
             except Exception:
-                pass
-            # Also attach compact personal visual memories linked to these speakers (chat-local only!)
+                return []
+
+        async def _fetch_visual_mems() -> list[dict[str, Any]]:
+            if not target_p_uids:
+                return []
             try:
                 from .visual_memory import list_personal_visual_memories
-                vis_hits = await list_personal_visual_memories(self, cid, query=query, user_id=int(sender_id or 0), limit=6)
-                for vh in vis_hits:
-                    vuid = int(vh.get("subject_user_id") or 0)
-                    if vuid in target_p_uids:
-                        visual_by_uid.setdefault(vuid, []).append(vh)
+                return await list_personal_visual_memories(self, cid, query=query, user_id=int(sender_id or 0), limit=6)
+            except Exception:
+                return []
+
+        async def _fetch_dossiers_and_rels() -> tuple[dict[int, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+            if not _all_speaker_uids_pre:
+                return {}, {}
+            from .dossiers import _parse_dossier_row
+            d_by_u: dict[int, dict[str, Any]] = {}
+            r_by_k: dict[str, list[dict[str, Any]]] = {}
+            try:
+                _u_keys = [f"u:{u}" for u in _all_speaker_uids_pre]
+                _ph_u = ",".join("?" for _ in _u_keys)
+                cur_ds = await self.ro_conn.execute(
+                    f"SELECT * FROM entity_dossiers WHERE scope_chat_id = ? AND entity_key IN ({_ph_u})",
+                    (cid, *_u_keys),
+                )
+                for dr in await cur_ds.fetchall():
+                    dd = _parse_dossier_row(dr)
+                    duid = int(dd.get("user_id") or 0)
+                    if duid > 0:
+                        d_by_u[duid] = dd
+                _missing_keys = [k for k in _u_keys if int(k.split(":", 1)[1]) not in d_by_u]
+                if _missing_keys and peer_ids:
+                    _ph_m = ",".join("?" for _ in _missing_keys)
+                    _ph_p = ",".join("?" for _ in peer_ids)
+                    cur_df = await self.ro_conn.execute(
+                        f"""SELECT * FROM entity_dossiers
+                            WHERE scope_chat_id IN ({_ph_p}) AND share_scope = 'federated' AND entity_key IN ({_ph_m})
+                            ORDER BY updated_at DESC""",
+                        (*peer_ids, *_missing_keys),
+                    )
+                    for dr in await cur_df.fetchall():
+                        dd = _parse_dossier_row(dr)
+                        duid = int(dd.get("user_id") or 0)
+                        if duid > 0 and duid not in d_by_u:
+                            d_by_u[duid] = dd
+                cur_rl = await self.ro_conn.execute(
+                    f"""SELECT src_key, dst_key, src_label, dst_label, rel_type, status, ship_name, note
+                        FROM entity_relations
+                        WHERE scope_chat_id = ? AND (src_key IN ({_ph_u}) OR dst_key IN ({_ph_u}))
+                        ORDER BY CASE status WHEN 'vetoed_by_target' THEN 0 WHEN 'canon' THEN 1 WHEN 'mutual' THEN 2 ELSE 3 END, updated_at DESC
+                        LIMIT 40""",
+                    (cid, *_u_keys, *_u_keys),
+                )
+                for rr in await cur_rl.fetchall():
+                    rd = dict(rr)
+                    r_by_k.setdefault(str(rd["src_key"]).lower(), []).append(rd)
+                    r_by_k.setdefault(str(rd["dst_key"]).lower(), []).append(rd)
             except Exception:
                 pass
-            # Synthesize lightweight pair cards for speakers with accepted episodes/visual memories but no portrait yet
+            return d_by_u, r_by_k
+
+        async def _fetch_edges_cached() -> list[dict[str, Any]]:
+            if not (use_graph and admitted_facts):
+                return []
+            now_ec = time.monotonic()
+            cec = self._edges_cache.get(cid)
+            if cec is not None and (now_ec - cec[0]) < 30.0:
+                return cec[1]
+            cur_ed = await self.ro_conn.execute(
+                """SELECT id, src_version, dst_version, edge_type, direction, weight, created_at,
+                          COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
+                          COALESCE(use_count, 0) AS use_count
+                   FROM memory_edges
+                   WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
+                (cid,),
+            )
+            rows_e = [dict(r) for r in await cur_ed.fetchall()]
+            if len(self._edges_cache) >= 64:
+                self._edges_cache.clear()
+            self._edges_cache[cid] = (time.monotonic(), rows_e)
+            return rows_e
+
+        (
+            pd_by_id,
+            al_by_uid,
+            raw_rel_rows,
+            vis_hits_raw,
+            (_dossiers_by_uid, _rels_by_key),
+            cached_edge_rows,
+        ) = await asyncio.gather(
+            _fetch_portrait_details(),
+            _fetch_missing_aliases(),
+            _fetch_rel_events(),
+            _fetch_visual_mems(),
+            _fetch_dossiers_and_rels(),
+            _fetch_edges_cached(),
+        )
+
+        portraits_by_uid: dict[int, dict[str, Any]] = {}
+        for uid_p, (iid, row, is_fed, src_cid) in portrait_rows_by_uid.items():
+            pd = pd_by_id.get(iid, {})
+            portraits_by_uid[uid_p] = {
+                "id": iid,
+                "version_num": int(row.get("version_num") or 1),
+                "user_id": uid_p,
+                "statement": row["statement"],
+                "is_federated": is_fed,
+                "source_chat_title": peer_titles.get(src_cid, "") if is_fed else "",
+                **pd,
+            }
+        for uid_f in missing_p_uids:
+            portraits_by_uid[uid_f] = {
+                "id": speaker_facts_by_uid[uid_f][0]["id"],
+                "user_id": uid_f,
+                "statement": "",
+                "display_name": al_by_uid.get(uid_f, ""),
+                "username": "",
+                "respect": 0,
+                "trust": 0,
+                "friction": 0,
+                "debate_style": "",
+                "dynamic_note": "",
+                "is_federated": all(x["is_federated"] for x in speaker_facts_by_uid[uid_f]),
+                "source_chat_title": "",
+            }
+        q_sig_toks = {t for t in q_toks if len(t) >= 4}
+        for uid_f, flist in speaker_facts_by_uid.items():
+            for fx in flist:
+                f_toks = {t for t in _TOKEN_RE.findall(_norm_alias(fx["statement"])) if len(t) >= 4}
+                fx["_q_overlap"] = len(q_sig_toks & f_toks) if q_sig_toks else 0
+            flist.sort(key=lambda x: (-int(x["_q_overlap"] > 0), -x["_q_overlap"], 1 if x["is_federated"] else 0, -x["pinned"], -x["salience"], -x["id"]))
+            if uid_f in portraits_by_uid:
+                relevant_f = [x for x in flist if x["_q_overlap"] > 0 or x["pinned"]][:5]
+                if len(relevant_f) < 2:
+                    seen_fids = {x["id"] for x in relevant_f}
+                    for x in flist:
+                        if x["id"] not in seen_fids:
+                            relevant_f.append(x)
+                            seen_fids.add(x["id"])
+                            if len(relevant_f) >= 2:
+                                break
+                top_f = relevant_f[:5]
+                portraits_by_uid[uid_f]["facts"] = [x["statement"] for x in top_f]
+                portraits_by_uid[uid_f]["fact_ids"] = [int(x["id"]) for x in top_f]
+                portraits_by_uid[uid_f]["fact_versions"] = [int(x.get("version_num") or 1) for x in top_f]
+
+        rel_events_by_uid: dict[int, list[dict[str, Any]]] = {}
+        rel_counts_by_uid: dict[int, int] = {}
+        visual_by_uid: dict[int, list[dict[str, Any]]] = {}
+        if target_p_uids:
+            re_touch_ids: list[int] = []
+            raw_re_by_uid: dict[int, list[dict[str, Any]]] = {}
+            for d_re in raw_rel_rows:
+                u_re = int(d_re["user_id"])
+                rel_counts_by_uid[u_re] = rel_counts_by_uid.get(u_re, 0) + 1
+                b_raw = raw_re_by_uid.setdefault(u_re, [])
+                if len(b_raw) < 20:
+                    b_raw.append(d_re)
+            now_re = time.time()
+            for u_re, pool_re in raw_re_by_uid.items():
+                picked_re = _rel.rank_relationship_episodes(pool_re, query=query, limit=4, now_ts=now_re)
+                rel_events_by_uid[u_re] = picked_re
+                if not dry_run:
+                    for pev in picked_re:
+                        if str(pev.get("kind") or "") in ("inside_joke", "moment") and int(pev.get("id") or 0) > 0:
+                            re_touch_ids.append(int(pev["id"]))
+            if re_touch_ids and not dry_run:
+                try:
+                    t_rt = asyncio.get_running_loop().create_task(_rel.touch_recalled_episodes(self, re_touch_ids, now_ts=now_re))
+                    self._bg_vec_tasks.add(t_rt)
+                    t_rt.add_done_callback(self._bg_vec_tasks.discard)
+                except Exception:
+                    pass
+            for vh in vis_hits_raw:
+                vuid = int(vh.get("subject_user_id") or 0)
+                if vuid in target_p_uids:
+                    visual_by_uid.setdefault(vuid, []).append(vh)
             ep_only_uids = [u for u in target_p_uids if u not in portraits_by_uid and (rel_events_by_uid.get(u) or visual_by_uid.get(u))]
             if ep_only_uids:
                 name_by_u: dict[int, str] = {}
@@ -3417,27 +3574,17 @@ class MemoryEngine:
         open_loops_out.sort(key=lambda x: (x["match"], x["authored_at"]), reverse=True)
         open_loops_out = open_loops_out[:4]
 
-        # --- Optional Eq. 2 Associative Graph Expansion (mode='ultra' OR enable_graph, within deadline) ---
+        # --- Optional Eq. 2 Associative Graph Expansion (uses pre-fetched cached_edge_rows from Batch 3!) ---
         graph_pointers: list[dict[str, Any]] = []
-        use_graph = (mode_override == "ultra") or (mode != "lite" and bool(pol.get("enable_graph")))
         if use_graph and admitted_facts:
-            # Soft deadline check only on live non-override runs when already far past budget
             elapsed_pre_graph = (time.monotonic() - t0) * 1000.0
             if (not dry_run) and (mode_override is None) and elapsed_pre_graph > max(deadline_ms * 4.0, 250.0):
                 graph_skipped_deadline = True
             else:
                 seed_ids = [x["id"] for x in admitted_facts[:8]]
                 now_eg = time.time()
-                cur_ed = await self.ro_conn.execute(
-                    """SELECT id, src_version, dst_version, edge_type, direction, weight, created_at,
-                              COALESCE(NULLIF(last_used_at, 0), created_at) AS last_used_at,
-                              COALESCE(use_count, 0) AS use_count
-                       FROM memory_edges
-                       WHERE chat_id = ? AND active = 1 AND suppressed_by_admin = 0""",
-                    (cid,),
-                )
                 outgoing: dict[int, list[GraphEdge]] = {}
-                for er in await cur_ed.fetchall():
+                for er in cached_edge_rows:
                     s_id, d_id = int(er["src_version"]), int(er["dst_version"])
                     if s_id not in eligible_ids or d_id not in eligible_ids:
                         continue
@@ -3468,80 +3615,12 @@ class MemoryEngine:
                         "preview": row_g["statement"][:140] if gh.role == "fact_candidate" else row_g["statement"][:70],
                     })
 
-        # --- Cache-Stable World Snapshot (L3 Culture + L2 Situation Index + Lessons, NO volatile heat!) ---
-        stable_world_block = ""
-        snapshot_included_ids: set[int] = set()
-        if mode in ("pro", "ultra"):
-            cur_sn = await self.ro_conn.execute(
-                "SELECT world_text, included_ids FROM memory_snapshots WHERE chat_id = ?",
-                (cid,),
-            )
-            sn = await cur_sn.fetchone()
-            if sn and sn["world_text"]:
-                stable_world_block = str(sn["world_text"])
-                try:
-                    snapshot_included_ids = {int(x) for x in json.loads(sn["included_ids"] or "[]")}
-                except Exception:
-                    snapshot_included_ids = set()
-
         # --- Render Dynamic Block within policy char budgets (ZERO triple-injection; M-id/O-id/P-id + vN anchors!) ---
         already_rendered_ids: set[int] = set(snapshot_included_ids)
         shown_refs: list[str] = []
         dyn_sections: list[str] = []
-        # Pre-load parsed structured dossiers & relations for ALL active/mentioned speakers (even without a legacy portrait!)
-        from .dossiers import _parse_dossier_row, format_dossier_compact_segments
-        _all_speaker_uids: list[int] = []
-        for _u_cand in (
-            [int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0]
-            + [int(u) for u in target_p_uids if int(u or 0) > 0]
-            + ([int(sender_id)] if int(sender_id or 0) > 0 else [])
-        ):
-            if _u_cand > 0 and _u_cand not in _all_speaker_uids:
-                _all_speaker_uids.append(_u_cand)
-        _dossiers_by_uid: dict[int, dict[str, Any]] = {}
-        _rels_by_key: dict[str, list[dict[str, Any]]] = {}
-        if _all_speaker_uids:
-            try:
-                _u_keys = [f"u:{u}" for u in _all_speaker_uids]
-                _ph_u = ",".join("?" for _ in _u_keys)
-                cur_ds = await self.ro_conn.execute(
-                    f"SELECT * FROM entity_dossiers WHERE scope_chat_id = ? AND entity_key IN ({_ph_u})",
-                    (cid, *_u_keys),
-                )
-                for dr in await cur_ds.fetchall():
-                    dd = _parse_dossier_row(dr)
-                    duid = int(dd.get("user_id") or 0)
-                    if duid > 0:
-                        _dossiers_by_uid[duid] = dd
-                _missing_keys = [k for k in _u_keys if int(k.split(":", 1)[1]) not in _dossiers_by_uid]
-                if _missing_keys and peer_ids:
-                    _ph_m = ",".join("?" for _ in _missing_keys)
-                    _ph_p = ",".join("?" for _ in peer_ids)
-                    cur_df = await self.ro_conn.execute(
-                        f"""SELECT * FROM entity_dossiers
-                            WHERE scope_chat_id IN ({_ph_p}) AND share_scope = 'federated' AND entity_key IN ({_ph_m})
-                            ORDER BY updated_at DESC""",
-                        (*peer_ids, *_missing_keys),
-                    )
-                    for dr in await cur_df.fetchall():
-                        dd = _parse_dossier_row(dr)
-                        duid = int(dd.get("user_id") or 0)
-                        if duid > 0 and duid not in _dossiers_by_uid:
-                            _dossiers_by_uid[duid] = dd
-                cur_rl = await self.ro_conn.execute(
-                    f"""SELECT src_key, dst_key, src_label, dst_label, rel_type, status, ship_name, note
-                        FROM entity_relations
-                        WHERE scope_chat_id = ? AND (src_key IN ({_ph_u}) OR dst_key IN ({_ph_u}))
-                        ORDER BY CASE status WHEN 'vetoed_by_target' THEN 0 WHEN 'canon' THEN 1 WHEN 'mutual' THEN 2 ELSE 3 END, updated_at DESC
-                        LIMIT 40""",
-                    (cid, *_u_keys, *_u_keys),
-                )
-                for rr in await cur_rl.fetchall():
-                    rd = dict(rr)
-                    _rels_by_key.setdefault(str(rd["src_key"]).lower(), []).append(rd)
-                    _rels_by_key.setdefault(str(rd["dst_key"]).lower(), []).append(rd)
-            except Exception:
-                pass
+        from .dossiers import format_dossier_compact_segments
+        _all_speaker_uids: list[int] = list(_all_speaker_uids_pre)
         # Synthesize compact portrait cards for speakers who have a structured dossier/relation but no legacy portrait row yet
         _existing_p_uids = {int(p["user_id"]) for p in portraits_out if int(p.get("user_id") or 0) > 0}
         for _duid in _all_speaker_uids:
@@ -3874,6 +3953,8 @@ class MemoryEngine:
                 "dense_candidates": len(dense_hits),
                 "admitted_count": search_admitted_count,
                 "author_lessons_lifted": len(author_lessons_lifted),
+                "author_lesson_ids": [int(x["id"]) for x in author_lessons_lifted],
+                "dossiers_hit": len(_dossiers_by_uid),
                 "deduped_in_render": deduped_in_render,
                 "rejected_sample": rejected_trace[:12],
                 "encoder_id": self.local_dense.encoder_id if use_dense else None,
@@ -4543,17 +4624,17 @@ class MemoryEngine:
                     data={"pruned_count": len(dead_edge_ids), "sample_ids": dead_edge_ids[:10]},
                 )
 
-            # 3. Load active Hermes/experiential lessons (global scope=0 + chat-local, deterministic order by id)
+            # 3. Load active Hermes/experiential lessons (global scope=0 + chat-local, freshness-balanced: pinned + salience + modified_at DESC)
             lesson_scopes = [0, cid] if cid != 0 else [0]
             ph_l = ",".join("?" for _ in lesson_scopes)
             cur_l = await self.conn.execute(
                 f"""SELECT id, scope_chat_id, kind, statement FROM memory_items
                     WHERE scope_chat_id IN ({ph_l}) AND family = 'experience'
                       AND status = 'active' AND superseded_by_id IS NULL
-                    ORDER BY pinned DESC, salience DESC, id ASC LIMIT 6""",
+                    ORDER BY pinned DESC, salience DESC, modified_at DESC, id DESC LIMIT 8""",
                 lesson_scopes,
             )
-            lesson_rows = sorted([dict(r) for r in await cur_l.fetchall()], key=lambda x: (0 if int(x["scope_chat_id"]) == 0 else 1, int(x["id"])))
+            lesson_rows = sorted([dict(r) for r in await cur_l.fetchall()], key=lambda x: (0 if int(x["scope_chat_id"]) == 0 else 1, -int(x["id"])))
 
             parts: list[str] = []
             included_ids: list[int] = []
@@ -4616,6 +4697,8 @@ class MemoryEngine:
                     (cid, ver, new_hash, world_text, json.dumps(included_ids), now),
                 )
                 await self.conn.commit()
+                self._snapshot_cache.pop(cid, None)
+                self._edges_cache.pop(cid, None)
                 snap_res = {"ok": True, "changed": True, "snapshot_ver": ver, "content_hash": new_hash, "included_count": len(included_ids)}
         if archived_sit_ids:
             await self._delete_vec_items(archived_sit_ids)

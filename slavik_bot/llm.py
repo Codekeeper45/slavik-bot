@@ -1164,11 +1164,24 @@ def _parse_ikhdev_usage_probes(data: Optional[dict], now: float) -> Optional[tup
         except (TypeError, ValueError):
             ms_val = 0.0
         is_image_mdl = any(tok in name for tok in ("image", "banana", "imagen", "flux", "seedream"))
+        is_fast_mdl = (not is_image_mdl) and any(tok in name for tok in ("flash", "mini", "lite", "luna", "deepseek"))
+        flapping_hist = False
+        hist_w = probe.get("history")
+        if isinstance(hist_w, list) and len(hist_w) >= 4:
+            tail4_w = hist_w[-4:]
+            err_cnt = sum(
+                1 for pt in tail4_w
+                if isinstance(pt, dict) and (_safe_code(pt.get("code")) >= 500 or _safe_code(pt.get("code")) == 429 or str(pt.get("status") or "").lower() == "err")
+            )
+            if err_cnt >= 2:
+                flapping_hist = True
+        warn_ms_thr = 10000.0 if is_fast_mdl else 35000.0
         is_warn = (
             st == "warn"
             or ist == "warn"
             or reason == "probe_deadline"
-            or (not is_image_mdl and ms_val >= 35000.0)
+            or flapping_hist
+            or (not is_image_mdl and ms_val >= warn_ms_thr)
         )
         if is_warn:
             degraded.add(name)
@@ -1295,6 +1308,7 @@ class LLMClient:
         self._custom_live_updated_mono = self._custom_down_updated_mono = self._custom_probe_updated_mono = 0.0
         self._custom_status_last_err: str = ""
         self._usage_cb: Optional[Any] = None
+        self._aup_gate_cache: dict[str, tuple[float, str]] = {}
         self.health = ProviderHealth()
         self._google_key_cooldowns = self.health.google_keys
         self.configure_custom_provider()
@@ -1421,6 +1435,16 @@ class LLMClient:
                         "IHKDEV live status updated: err=%d %s | warn=%d %s",
                         len(p_down), sorted(p_down)[:8], len(p_deg), sorted(p_deg)[:8],
                     )
+                    emit_event(
+                        "ihkdev_status_change",
+                        ok=True,
+                        echo_info=False,
+                        data={
+                            "down": sorted(p_down)[:20],
+                            "degraded": sorted(p_deg)[:20],
+                            "live_count": len(self._custom_live_models),
+                        },
+                    )
 
         # 3. /healthz (IHKDEV gateway pulse)
         if idx_health >= 0 and idx_health < len(results):
@@ -1462,8 +1486,8 @@ class LLMClient:
             busy[idx] = busy.get(idx, 0) + 1
             try:
                 response = await self._http.post(url, **kwargs)
-                if response.status_code == 503:
-                    self._cool_google_key(idx, model, 503)
+                if response.status_code in (500, 502, 503, 504):
+                    self._cool_google_key(idx, model, response.status_code)
                 return response
             finally:
                 busy[idx] -= 1
@@ -1775,6 +1799,24 @@ class LLMClient:
         need_ai_gate = bool(borderline_m or media_blocks or is_multiline_untrusted)
         if not need_ai_gate:
             return ""
+        # v38.5 (P1.4): Short-TTL (90s) exact-hash cache for identical (payload, policy) AUP checks
+        # Eliminates 5-6 duplicate Google Decisions calls during a single SFW art pipeline!
+        _aup_h = hashlib.sha256()
+        _aup_h.update(f"nsfw={int(allow_nsfw_hint)}:{int(bool(scope.get('allow_nsfw', False)))}|".encode("utf-8"))
+        _aup_h.update(hard_scan_text.encode("utf-8", errors="ignore"))
+        _aup_h.update(b"\x00")
+        _aup_h.update(untrusted_text.encode("utf-8", errors="ignore"))
+        for _mb in media_blocks:
+            _aup_h.update(b"\x01")
+            _aup_h.update(str(_mb.get("type") or "").encode("utf-8"))
+            _aup_h.update(str(_mb.get("mime_type") or "").encode("utf-8"))
+            _d_raw = _mb.get("data") or ""
+            _aup_h.update(hashlib.sha256(_d_raw.encode("ascii", errors="ignore") if isinstance(_d_raw, str) else bytes(_d_raw)).digest())
+        _aup_cache_key = _aup_h.hexdigest()
+        _aup_now = time.monotonic()
+        _aup_cached = self._aup_gate_cache.get(_aup_cache_key)
+        if _aup_cached is not None and (_aup_now - _aup_cached[0]) < 90.0:
+            return _aup_cached[1]
         # Tier 2: Verify 100% of untrusted text & media via direct official Google Decisions API (NOT IHKDEV!).
         if not self.has_google_decisions("gemini-decision-2"):
             if media_blocks:
@@ -1860,12 +1902,16 @@ class LLMClient:
         for extra_mb in media_batches[len(windows) :]:
             tasks_aup.append(("", extra_mb))
         if len(tasks_aup) == 1:
-            return await _check_one_window(tasks_aup[0][0], tasks_aup[0][1])
-        reasons = await asyncio.gather(*(_check_one_window(w, mb) for w, mb in tasks_aup))
-        for rsn in reasons:
-            if rsn:
-                return rsn
-        return ""
+            final_aup_res = await _check_one_window(tasks_aup[0][0], tasks_aup[0][1])
+        else:
+            reasons = await asyncio.gather(*(_check_one_window(w, mb) for w, mb in tasks_aup))
+            final_aup_res = next((rsn for rsn in reasons if rsn), "")
+        # Cache ONLY verified verdicts (never transient/invalid verifier errors so retries work cleanly!)
+        if final_aup_res == "" or final_aup_res.startswith(("decisions_aup_risk(", "decisions_safety_refusal")):
+            if len(self._aup_gate_cache) >= 128:
+                self._aup_gate_cache.pop(next(iter(self._aup_gate_cache)), None)
+            self._aup_gate_cache[_aup_cache_key] = (time.monotonic(), final_aup_res)
+        return final_aup_res
 
     def get_route_health(self) -> dict[str, Any]:
         """Expose live cooldowns and predicted active dialogue route for Web Panel /api/status & /api/health."""
@@ -2057,7 +2103,10 @@ class LLMClient:
                     "quota exceeded for metric", "free_tier_requests",
                 )
             )
-            dur = 1800.0 if is_daily else 70.0
+            is_per_minute = any(
+                tok in low for tok in ("per_minute", "perminute", "requestsperminute", "rpm")
+            )
+            dur = 1800.0 if is_daily else (70.0 if is_per_minute else 12.0)
         elif status_code in (500, 502, 503, 504):
             dur = 120.0
         else:
@@ -6765,8 +6814,16 @@ class LLMClient:
                 models_try = [fish_model]
                 if fish_model != "s2.1-pro-free":
                     models_try.append("s2.1-pro-free")
+                # v38.5 (P1.4): Put healthy (non-cooled) Fish models first so a hanging s3-pro-free never burns 45s every turn!
+                models_ordered = sorted(models_try, key=lambda m: (1 if self.health.remaining(f"fish:{m}") > 0 else 0, models_try.index(m)))
+                fish_timeout = 12.0 if len(text_seg) <= 450 else 24.0
                 last_exc: Optional[Exception] = None
-                for fm in models_try:
+                for fm in models_ordered:
+                    route_k = f"fish:{fm}"
+                    if len(models_ordered) > 1 and not self.health.acquire(route_k):
+                        continue
+                    req_started = time.monotonic()
+                    status_code = 0
                     try:
                         rf = await self._http.post(
                             "https://api.fish.audio/v1/tts",
@@ -6776,15 +6833,34 @@ class LLMClient:
                                 "model": fm,
                             },
                             json=body_f,
-                            timeout=45.0,
+                            timeout=fish_timeout,
                         )
+                        status_code = int(rf.status_code)
                         rf.raise_for_status()
                         if not rf.content or len(rf.content) < 64:
                             raise RuntimeError(f"Fish Audio returned empty body ({len(rf.content or b'')} bytes)")
+                        self.health.finish(route_k, status_code, started_at=req_started)
                         return rf.content, fm
                     except Exception as ex_f:
+                        if isinstance(ex_f, httpx.TimeoutException):
+                            status_code = 504
+                        self.health.finish(route_k, status_code, str(ex_f)[:200], started_at=req_started)
                         last_exc = ex_f
-                assert last_exc is not None
+                if last_exc is None:
+                    # All routes cooled: force one direct probe on s2.1-pro-free fallback
+                    fb_m = "s2.1-pro-free" if "s2.1-pro-free" in models_try else fish_model
+                    rf = await self._http.post(
+                        "https://api.fish.audio/v1/tts",
+                        headers={
+                            "Authorization": f"Bearer {self.settings.fish_audio_api_key}",
+                            "Content-Type": "application/json",
+                            "model": fb_m,
+                        },
+                        json=body_f,
+                        timeout=fish_timeout,
+                    )
+                    rf.raise_for_status()
+                    return rf.content, fb_m
                 raise last_exc
 
             # 1a. Multi-speaker Fish S3 Pro Free dialogue synthesis (splits "Speaker: text" lines & joins smoothly!)

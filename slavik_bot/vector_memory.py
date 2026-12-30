@@ -80,6 +80,130 @@ class HybridVectorMemory:
         self._pending_embed_batch: dict[tuple[int, str, int], dict[str, Any]] = {}
         self._batch_flush_task: Optional[asyncio.Task] = None
         self._flush_lock = asyncio.Lock()
+        # v38.5 (P1.1): Resident float16 vec_index RAM matrix cache (LRU up to 8 chats, eliminates 15k BLOB SQLite scans)
+        self._chat_vec_cache: dict[int, dict[str, Any]] = {}
+        self._chat_vec_locks: dict[int, asyncio.Lock] = {}
+
+    async def get_query_vector(self, query: str) -> Optional[np.ndarray]:
+        """Public shared query-embedding lookup (single cached embedding per turn across recall/lore/media)."""
+        return await self._get_query_vector(query)
+
+    def _invalidate_chat_vec_cache(self, chat_id: Optional[int] = None) -> None:
+        if chat_id is None:
+            self._chat_vec_cache.clear()
+        else:
+            self._chat_vec_cache.pop(int(chat_id), None)
+
+    async def _get_chat_vec_matrix(self, chat_id: int) -> Optional[dict[str, Any]]:
+        cid = int(chat_id)
+        db_g_rev = int(getattr(self.db, "_vec_global_rev", 0))
+        db_c_rev = int(getattr(self.db, "_vec_chat_revs", {}).get(cid, 0))
+        entry = self._chat_vec_cache.get(cid)
+        if entry is not None and entry["global_rev"] == db_g_rev and entry["chat_rev"] == db_c_rev:
+            entry["last_used"] = time.monotonic()
+            return entry
+        lk = self._chat_vec_locks.setdefault(cid, asyncio.Lock())
+        async with lk:
+            db_g_rev = int(getattr(self.db, "_vec_global_rev", 0))
+            db_c_rev = int(getattr(self.db, "_vec_chat_revs", {}).get(cid, 0))
+            entry = self._chat_vec_cache.get(cid)
+            if entry is not None and entry["global_rev"] == db_g_rev and entry["chat_rev"] == db_c_rev:
+                entry["last_used"] = time.monotonic()
+                return entry
+            if not hasattr(self.db, "load_vec_matrix_rows"):
+                return None
+            raw_rows = await self.db.load_vec_matrix_rows(cid, limit=MAX_VEC_CANDIDATES_SCAN)
+
+            def _build_entry() -> dict[str, Any]:
+                valid = [r for r in raw_rows if r[4] and len(r[4]) == EMBED_DIM * 2]
+                if not valid:
+                    return {
+                        "ids": np.zeros(0, dtype=np.int64),
+                        "kinds": [],
+                        "thread_ids": np.zeros(0, dtype=np.int64),
+                        "ts": np.zeros(0, dtype=np.float64),
+                        "mat": np.zeros((0, EMBED_DIM), dtype=np.float16),
+                        "id_to_pos": {},
+                        "global_rev": db_g_rev,
+                        "chat_rev": db_c_rev,
+                        "last_used": time.monotonic(),
+                    }
+                ids_arr = np.array([r[0] for r in valid], dtype=np.int64)
+                kinds_list = [r[1] for r in valid]
+                tids_arr = np.array([r[2] for r in valid], dtype=np.int64)
+                ts_arr = np.array([r[3] for r in valid], dtype=np.float64)
+                mat = np.frombuffer(
+                    b"".join(r[4] for r in valid), dtype=np.float16
+                ).reshape(len(valid), EMBED_DIM).copy()
+                return {
+                    "ids": ids_arr,
+                    "kinds": kinds_list,
+                    "thread_ids": tids_arr,
+                    "ts": ts_arr,
+                    "mat": mat,
+                    "id_to_pos": {int(vid): idx for idx, vid in enumerate(ids_arr.tolist())},
+                    "global_rev": db_g_rev,
+                    "chat_rev": db_c_rev,
+                    "last_used": time.monotonic(),
+                }
+
+            built = await asyncio.to_thread(_build_entry)
+            if len(self._chat_vec_cache) >= 8 and cid not in self._chat_vec_cache:
+                oldest_cid = min(self._chat_vec_cache.items(), key=lambda kv: kv[1].get("last_used", 0.0))[0]
+                self._chat_vec_cache.pop(oldest_cid, None)
+            self._chat_vec_cache[cid] = built
+            return built
+
+    def _patch_chat_vec_cache_batch(self, upserted_rows: list[tuple[int, int, str, int, float, Optional[bytes]]]) -> None:
+        """Incrementally append/update resident chat vec matrices after index_items() so next search hits RAM without SQLite rescan."""
+        if not upserted_rows or not self._chat_vec_cache:
+            return
+        by_chat: dict[int, list[tuple[int, str, int, float, bytes]]] = {}
+        for cid, vid, kind, tid, ts, blob in upserted_rows:
+            if cid in self._chat_vec_cache and blob and len(blob) == EMBED_DIM * 2:
+                by_chat.setdefault(cid, []).append((vid, kind, tid, ts, blob))
+        for cid, rows_c in by_chat.items():
+            entry = self._chat_vec_cache.get(cid)
+            if entry is None:
+                continue
+            db_g_rev = int(getattr(self.db, "_vec_global_rev", 0))
+            if entry["global_rev"] != db_g_rev:
+                self._chat_vec_cache.pop(cid, None)
+                continue
+            app_ids: list[int] = []
+            app_kinds: list[str] = []
+            app_tids: list[int] = []
+            app_ts: list[float] = []
+            app_blobs: list[bytes] = []
+            id_to_pos: dict[int, int] = entry["id_to_pos"]
+            for vid, kind, tid, ts, blob in rows_c:
+                pos = id_to_pos.get(vid)
+                if pos is not None:
+                    entry["kinds"][pos] = kind
+                    entry["thread_ids"][pos] = tid
+                    entry["ts"][pos] = ts
+                    entry["mat"][pos] = np.frombuffer(blob, dtype=np.float16)
+                else:
+                    app_ids.append(vid)
+                    app_kinds.append(kind)
+                    app_tids.append(tid)
+                    app_ts.append(ts)
+                    app_blobs.append(blob)
+            if app_ids:
+                base_n = int(entry["ids"].shape[0])
+                new_ids = np.array(app_ids, dtype=np.int64)
+                new_tids = np.array(app_tids, dtype=np.int64)
+                new_ts = np.array(app_ts, dtype=np.float64)
+                new_mat = np.frombuffer(b"".join(app_blobs), dtype=np.float16).reshape(len(app_ids), EMBED_DIM)
+                entry["ids"] = np.concatenate([entry["ids"], new_ids]) if base_n else new_ids
+                entry["kinds"].extend(app_kinds)
+                entry["thread_ids"] = np.concatenate([entry["thread_ids"], new_tids]) if base_n else new_tids
+                entry["ts"] = np.concatenate([entry["ts"], new_ts]) if base_n else new_ts
+                entry["mat"] = np.vstack([entry["mat"], new_mat]) if base_n else new_mat.copy()
+                for off, vid in enumerate(app_ids):
+                    id_to_pos[vid] = base_n + off
+            entry["chat_rev"] = int(getattr(self.db, "_vec_chat_revs", {}).get(cid, entry["chat_rev"]))
+            entry["last_used"] = time.monotonic()
 
     async def flush_pending_embeds(self) -> int:
         """Immediately flush all queued micro-batched items through `embed_texts` (serialized so stop() drains cleanly)."""
@@ -251,6 +375,7 @@ class HybridVectorMemory:
                     log.debug("Embedding batch failed (FTS5 still indexed): %s", e)
 
         saved = 0
+        upserted_for_cache: list[tuple[int, int, str, int, float, Optional[bytes]]] = []
         async with self._index_lock:
             if self.db.conn is None:
                 return 0
@@ -275,7 +400,13 @@ class HybridVectorMemory:
                         )
                         if vid:
                             saved += 1
+                            upserted_for_cache.append((int(it["chat_id"]), int(vid), str(it["kind"]), int(it["thread_id"]), float(it["ts"]), blob))
                     await self.db.conn.commit()
+        if upserted_for_cache:
+            try:
+                self._patch_chat_vec_cache_batch(upserted_for_cache)
+            except Exception:
+                self._invalidate_chat_vec_cache()
         if saved > 0 or len(clean) >= 5:
             embedded_cnt = sum(1 for b in blobs if b is not None)
             emit_event(
@@ -447,32 +578,65 @@ class HybridVectorMemory:
             if fts_q else []
         )
 
-        # 2. Dense vector leg via gemini-embedding-2 (strictly chat_id scoped; coalesced + offloaded off event loop!)
+        # 2. Dense vector leg via gemini-embedding-2 (strictly chat_id scoped; RAM float16 matrix cache!)
         vec_rows: list[tuple[dict[str, Any], float]] = []
         if use_vector and self.llm.settings.opencode_go_api_key:
             try:
                 qv = await self._get_query_vector(q)
                 if qv is not None:
-                    raw_vecs = await self.db.load_vec_vectors_only(
-                        chat_id, kinds=kinds, thread_id=thread_id,
-                        start_ts=start_ts, end_ts=end_ts, limit=MAX_VEC_CANDIDATES_SCAN,
-                    )
+                    mat_entry = await self._get_chat_vec_matrix(chat_id)
+                    if mat_entry is not None:
+                        def _topk_cosine_ram() -> list[tuple[int, float]]:
+                            ids_arr = mat_entry["ids"]
+                            n_tot = int(ids_arr.shape[0])
+                            if n_tot == 0:
+                                return []
+                            mask = np.ones(n_tot, dtype=bool)
+                            if kinds:
+                                k_set = set(kinds)
+                                mask &= np.fromiter((k in k_set for k in mat_entry["kinds"]), dtype=bool, count=n_tot)
+                            if thread_id is not None and int(thread_id) > 0:
+                                _global_kinds = ("memory_item", "vault", "lore", "experience")
+                                _gk_mask = np.fromiter((k in _global_kinds for k in mat_entry["kinds"]), dtype=bool, count=n_tot)
+                                mask &= ((mat_entry["thread_ids"] == int(thread_id)) | _gk_mask)
+                            if start_ts is not None:
+                                mask &= (mat_entry["ts"] >= float(start_ts))
+                            if end_ts is not None:
+                                mask &= (mat_entry["ts"] < float(end_ts))
+                            sel_idx = np.flatnonzero(mask)
+                            n_sel = int(sel_idx.shape[0])
+                            if n_sel == 0:
+                                return []
+                            sub_mat = mat_entry["mat"][sel_idx].astype(np.float32)
+                            sims = sub_mat @ qv
+                            sims = np.where(np.isfinite(sims), sims, -1.0)
+                            top_k = min(40, n_sel)
+                            top_loc = np.argpartition(sims, -top_k)[-top_k:]
+                            top_loc = top_loc[np.argsort(sims[top_loc])[::-1]]
+                            return [(int(ids_arr[int(sel_idx[int(p)])]), float(sims[int(p)])) for p in top_loc]
 
-                    def _topk_cosine() -> list[tuple[int, float]]:
-                        valid = [(vid, vb) for vid, vb in raw_vecs if vb and len(vb) == EMBED_DIM * 2]
-                        if not valid:
-                            return []
-                        mat = np.frombuffer(
-                            b"".join(vb for _, vb in valid), dtype=np.float16
-                        ).reshape(len(valid), EMBED_DIM).astype(np.float32)
-                        sims = mat @ qv
-                        sims = np.where(np.isfinite(sims), sims, -1.0)
-                        top_k = min(40, len(valid))
-                        top_idx = np.argpartition(sims, -top_k)[-top_k:]
-                        top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
-                        return [(valid[int(idx)][0], float(sims[int(idx)])) for idx in top_idx]
+                        top_pairs = await asyncio.to_thread(_topk_cosine_ram)
+                    else:
+                        raw_vecs = await self.db.load_vec_vectors_only(
+                            chat_id, kinds=kinds, thread_id=thread_id,
+                            start_ts=start_ts, end_ts=end_ts, limit=MAX_VEC_CANDIDATES_SCAN,
+                        )
 
-                    top_pairs = await asyncio.to_thread(_topk_cosine)
+                        def _topk_cosine() -> list[tuple[int, float]]:
+                            valid = [(vid, vb) for vid, vb in raw_vecs if vb and len(vb) == EMBED_DIM * 2]
+                            if not valid:
+                                return []
+                            mat = np.frombuffer(
+                                b"".join(vb for _, vb in valid), dtype=np.float16
+                            ).reshape(len(valid), EMBED_DIM).astype(np.float32)
+                            sims = mat @ qv
+                            sims = np.where(np.isfinite(sims), sims, -1.0)
+                            top_k = min(40, len(valid))
+                            top_idx = np.argpartition(sims, -top_k)[-top_k:]
+                            top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
+                            return [(valid[int(idx)][0], float(sims[int(idx)])) for idx in top_idx]
+
+                        top_pairs = await asyncio.to_thread(_topk_cosine)
                     if top_pairs:
                         hydrated = await self.db.get_vec_items_by_ids([vid for vid, _ in top_pairs])
                         for vid, sim in top_pairs:

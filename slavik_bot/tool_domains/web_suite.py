@@ -871,7 +871,7 @@ class WebSuiteMixin:
         Returns `(raw_bytes, source_label, error_or_empty)`."""
         art_s = str(artifact or "").strip()
         if art_s:
-            m_msg = re.fullmatch(r"(?:msg:#?|#)(\d+)", art_s, re.I)
+            m_msg = re.fullmatch(r"(?:msg:#?|chat:#?|#)(\d+)", art_s, re.I)
             m_vault = re.fullmatch(r"(?:vault|media):(\d+)", art_s, re.I)
             if m_msg:
                 source_msg_id = int(m_msg.group(1))

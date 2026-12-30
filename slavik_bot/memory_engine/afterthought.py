@@ -71,7 +71,7 @@ _AFTERTHOUGHT_SYS = """Ты — внутреннее «послевкусие» 
     {"user_id": 123, "statement": "почему эта картинка/арт/стикер запомнились Славику", "refs": ["msg:30265", "art:30341"], "cues": ["театр", "фурина"], "salience": 7}
   ],
   "lessons": [
-    {"statement": "короткий практический вывод от 1-го лица", "msg_id": 30345, "salience": 7}
+    {"statement": "короткий практический вывод от 1-го лица", "target_scope": "user|chat", "user_id": 123, "msg_id": 30345, "salience": 7}
   ],
   "used_in_reply": [{"reply_id": 123, "memory_id": 456, "quote": "дословный фрагмент ответа с уникальной деталью памяти"}],
   "self_reflections": [
@@ -244,8 +244,19 @@ def verify_afterthought_output(
         if len(st) < 12 or (mid > 0 and mid not in valid_msg_ids):
             dropped += 1
             continue
+        raw_scope = str(ls.get("target_scope") or "").strip().lower()
+        uid_l = _to_int(ls.get("user_id"))
+        if uid_l > 0 and uid_l not in valid_user_ids:
+            uid_l = 0
+        if raw_scope == "user" and uid_l <= 0 and mid > 0 and msg_author_by_id:
+            cand_u = int(msg_author_by_id.get(mid) or 0)
+            if cand_u > 0 and cand_u in valid_user_ids:
+                uid_l = cand_u
+        eff_scope = "user" if (raw_scope == "user" and uid_l > 0) else ("user" if (raw_scope == "" and uid_l > 0) else "chat")
         out["lessons"].append({
             "statement": st,
+            "target_scope": eff_scope,
+            "user_id": uid_l if eff_scope == "user" else 0,
             "msg_id": mid,
             "salience": max(5, min(9, _to_int(ls.get("salience")) or 7)),
         })
@@ -806,17 +817,18 @@ async def run_chat_afterthought(
 
     for ls in verified["lessons"]:
         try:
+            ls_uid = int(ls.get("user_id") or 0) if str(ls.get("target_scope") or "") == "user" else 0
             r_ls = await memory_engine.upsert_memory_item(
                 chat_id=cid,
                 family="experience",
                 kind="lesson",
-                subject_user_id=0,
+                subject_user_id=ls_uid,
                 statement=ls["statement"],
                 provenance="self_asserted",
                 authority_tier=int(AuthorityTier.PEER_ASSERTION),
                 salience=ls["salience"],
                 source_msg_id=ls["msg_id"],
-                source_event_key=f"afterthought:lesson:{cid}:{ls['msg_id']}",
+                source_event_key=f"afterthought:lesson:{cid}:{ls_uid}:{ls['msg_id']}",
                 share_scope="local",
             )
             if r_ls.get("ok") and not r_ls.get("deduped"):

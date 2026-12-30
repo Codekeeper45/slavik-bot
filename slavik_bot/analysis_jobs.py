@@ -76,8 +76,8 @@ CREATE TABLE IF NOT EXISTS analysis_notes(
 """
 
 
-async def rows(db, sql, *params):
-    reader = getattr(db, "bg_ro_conn", None) or db.ro_conn
+async def rows(db, sql, *params, live: bool = False):
+    reader = db.ro_conn if live else (getattr(db, "bg_ro_conn", None) or db.ro_conn)
     async with reader.execute(sql, params) as cur:
         return [dict(r) for r in await cur.fetchall()]
 
@@ -162,6 +162,7 @@ async def pending_brief(db, cid, actor):
         ORDER BY updated DESC LIMIT 5""",
         cid,
         actor,
+        live=True,
     )
     lines = []
     for job in jobs:

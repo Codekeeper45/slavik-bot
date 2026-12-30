@@ -950,9 +950,13 @@ def build_dynamic_context_block(
                 if (sender_id and j_uid and j_uid == int(sender_id))
                 else f"[ЧУЖОЙ ЗАКАЗ ({who or 'другой участник'}) — НЕ блокирует просьбу {safe_sender}]"
             )
+            _rev_s = ""
+            if j.get("requested_revision") or j.get("rendered_revision"):
+                _rev_s = f", rev={j.get('rendered_revision', 0)}/{j.get('requested_revision', 1)}"
+            _hb_s = f", hb={j.get('heartbeat_age_sec', 0)}s" if "heartbeat_age_sec" in j else ""
             aj_lines.append(
                 f"• {owner_tag} Заказ #{j.get('job_id', '?')}: «{str(j.get('raw_request') or '')[:140]}» "
-                f"({j.get('age_sec', 0)} с{', уходит в чат' if j.get('status') == 'delivering' else ''}{rp_s})"
+                f"({j.get('age_sec', 0)} с{', уходит в чат' if j.get('status') == 'delivering' else ''}{_rev_s}{_hb_s}{rp_s})"
             )
         parts.append(
             "\n### СЕЙЧАС РИСУЕТСЯ В ЭТОМ ЧАТЕ (внутренний статус — не озвучивай служебными словами «заказ/очередь/придёт само»)\n"

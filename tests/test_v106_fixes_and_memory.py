@@ -326,7 +326,7 @@ def test_nsfw_static_prompt_budget_and_avatar_canon() -> None:
 
 @pytest.mark.asyncio
 async def test_style_coach_passes_transport_timeout_and_enriched_context() -> None:
-    assert DEFAULT_STYLE_COACH_MODEL == "opencode-go/glm-5.3-flash"
+    assert DEFAULT_STYLE_COACH_MODEL == "custom/deepseek-v4.1-flash-1017"
     assert "6 человеческих регистров" in DEFAULT_STYLE_COACH_PROMPT
 
     ctx = build_style_coach_context(

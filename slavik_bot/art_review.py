@@ -25,7 +25,8 @@ class ArtCall:
     error: str = ""
     redo: bool = False
     original: bool = False
-    repair_mode: str = "in_place"  # "in_place" (edit current render) | "redraw" (regenerate from refs)
+    repair_mode: str = "in_place"  # "in_place" | "redraw" | "crop"
+    crop_box: Optional[tuple[float, float, float, float]] = None  # normalized [x1, y1, x2, y2] in 0..1
     fix: str = ""   # what to change when redrawing
     say: str = ""   # his caption, may be empty
 
@@ -73,6 +74,8 @@ async def ask_slavik_about_art(
     redone: bool = False,
     edit_mode: bool = False,
     thread_id: int = 0,
+    pixel_diff_pct: Optional[float] = None,
+    chain_spec: Optional[list[str]] = None,
     timeout: float = 95.0,
 ) -> ArtCall:
     """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Failure is distinct from an explicit send decision."""
@@ -101,6 +104,10 @@ async def ask_slavik_about_art(
         ]
         if str(full_order or "").strip() and str(full_order).strip() != str(order).strip():
             lines.append(f"Что ты заказал художнику: «{str(full_order).strip()}»")
+        if chain_spec:
+            lines.append("Накопленные требования текущей серии правок:\n" + "\n".join(f"- {s[:200]}" for s in chain_spec[:8]))
+        if pixel_diff_pct is not None:
+            lines.append(f"Факт среды (попиксельная разница с исходником правки): {pixel_diff_pct:.2f}% пикселей изменились.")
         lines.append(f"Visual QA сравнил картинку с заказом и указал, ЧТО и ГДЕ сломано (бывает неправ, проверь глазами): «{prob[:950]}»")
         if fix_hint:
             lines.append(f"Точечная подсказка ремонта от Visual QA: «{fix_hint[:600]}»")
@@ -123,11 +130,11 @@ async def ask_slavik_about_art(
                     if can_say else "• send: отправить стикер как есть."
                 )
                 + (
-                    "\n• redo: отремонтировать до отправки (один раз). Выбирай режим строго по геометрии задачи:\n"
+                    "\n• redo: отремонтировать до отправки (один раз). Выбирай режим по сути задачи:\n"
                     "  — `\"in_place\"`: локальная правка одной кисти/пальцев, лица, текста в облаке или мелкой детали БЕЗ смены кадрирования и геометрии сцены;\n"
-                    "  — `\"redraw\"`: перестроение регулярной сетки (шахматная доска 8×8), распутывание сросшихся рукавов/объятий, "
-                    "исправление карликового масштаба, посадки на мебель, хиральности в тесном контакте или добавление обрезанной половины тела/ног.\n"
-                    "В fix коротко уточни по-английски позитивным визуальным описанием, как должно выглядеть исправленное место (без грубых и триггерных слов)."
+                    "  — `\"redraw\"`: перестроение композиции/сетки/масштаба/хиральности или когда предыдущая правка почти не изменила кадр;\n"
+                    "  — `\"crop\"`: чистая геометрическая обрезка лишней полосы/рамки/плашки с краёв без перерисовки содержимого (передай `\"crop_box\": [x1, y1, x2, y2]` в долях кадра `0.0..1.0`, где `[0,0]` — левый верх, `[1,1]` — правый низ).\n"
+                    "Для `in_place`/`redraw` в `fix` коротко уточни по-английски позитивным визуальным описанием, как должно выглядеть исправленное место (без грубых и триггерных слов)."
                 )
             )
         else:
@@ -154,7 +161,7 @@ async def ask_slavik_about_art(
         lines.append(
             'Ответь одной строкой JSON: '
             + ('{"do":"send","say":""}' if can_say else '{"do":"send"}')
-            + (' или {"do":"redo","mode":"in_place|redraw","fix":"…"}' if can_redo else "")
+            + (' или {"do":"redo","mode":"in_place|redraw|crop","fix":"…","crop_box":[0,0,1,0.94]}' if can_redo else "")
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
         if ref_parts:
@@ -201,6 +208,20 @@ async def ask_slavik_about_art(
             return ArtCall(available=False, error="invalid_decision")
         if can_redo and action == "redo":
             raw_mode = str(data.get("mode") or "").strip().lower()
+            raw_crop = data.get("crop_box")
+            parsed_crop: Optional[tuple[float, float, float, float]] = None
+            if isinstance(raw_crop, (list, tuple)) and len(raw_crop) == 4:
+                try:
+                    cvals = [float(v) for v in raw_crop]
+                    if max(cvals) > 1.0 and max(cvals) <= 1000.0:
+                        cvals = [v / 1000.0 for v in cvals]
+                    x1, y1, x2, y2 = cvals
+                    if 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0 and (x2 - x1) * (y2 - y1) >= 0.25:
+                        parsed_crop = (x1, y1, x2, y2)
+                except (TypeError, ValueError):
+                    parsed_crop = None
+            if raw_mode == "crop" and parsed_crop is not None:
+                return ArtCall(redo=True, repair_mode="crop", crop_box=parsed_crop, fix=str(data.get("fix") or "")[:300])
             rmode = "in_place" if raw_mode in ("in_place", "inplace", "edit", "local", "patch") else "redraw"
             slavik_fix = re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:500]
             # Preserve English Visual QA repair_hint alongside Slavik's concrete direction (never silently overwrite!),

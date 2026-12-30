@@ -218,17 +218,25 @@ class LocalStaticDenseIndex:
         n = len(ids)
         if n == 0:
             return []
-        if eligible_ids is None and n > top_k * 2:
+        if eligible_ids is not None:
+            mask = np.fromiter((iid in eligible_ids for iid in ids), dtype=bool, count=n)
+            if not bool(mask.any()):
+                return []
+            elig_idx = np.flatnonzero(mask)
+            elig_sims = sims[elig_idx]
+            m_n = int(elig_idx.shape[0])
+            if m_n > top_k * 2:
+                k_part = min(m_n - 1, top_k * 2)
+                part_loc = np.argpartition(-elig_sims, k_part)[:k_part]
+                pairs = [(ids[int(elig_idx[int(p)])], float(elig_sims[int(p)])) for p in part_loc]
+            else:
+                pairs = [(ids[int(elig_idx[int(p)])], float(elig_sims[int(p)])) for p in range(m_n)]
+        elif n > top_k * 2:
             k_part = min(n - 1, top_k * 2)
             top_idx = np.argpartition(-sims, k_part)[:k_part]
             pairs = [(ids[int(i)], float(sims[int(i)])) for i in top_idx]
         else:
-            pairs = []
-            for idx, sim in enumerate(sims.tolist()):
-                iid = ids[idx]
-                if eligible_ids is not None and iid not in eligible_ids:
-                    continue
-                pairs.append((iid, float(sim)))
+            pairs = [(ids[idx], float(sims[idx])) for idx in range(n)]
         pairs.sort(key=lambda x: (-x[1], x[0]))
         return pairs[:top_k]
 

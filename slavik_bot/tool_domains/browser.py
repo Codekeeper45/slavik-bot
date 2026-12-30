@@ -621,7 +621,7 @@ async def _run(api, user, ctx, args, executor=None):
             except (ValueError, httpx.HTTPError, TimeoutError) as exc:
                 return {"ok": False, "tab": tab, "completed_steps": done_steps,
                         "failed_step": idx_s, "status": "uncertain", "error": type(exc).__name__,
-                        "note": "Проверь состояние вкладки перед продолжением. Не повторяй весь пакет."}
+                        "note": f"Пакет остановился на шаге {idx_s}; выполнены шаги 0..{max(0, idx_s - 1)}."}
             done_steps.append({"step": idx_s, "action": sa, "ok": True, **({"found": res_s.get("found")} if sa == "wait_text" and isinstance(res_s, dict) else {})})
             if sa == "wait_text" and isinstance(res_s, dict) and not res_s.get("found"):
                 break

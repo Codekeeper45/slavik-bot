@@ -247,7 +247,7 @@ print("CHART2_OK")
     ex = ToolExecutor(ctx)
 
     repl_out = await ex.execute("python_repl", {"code": "send_file('отчёт.docx')"})
-    assert "ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!)" in repl_out, f"Missing receipt: {repl_out}"
+    assert "ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ:" in repl_out, f"Missing receipt: {repl_out}"
     assert "отчёт.docx" in repl_out, f"Cyrillic filename lost in receipt: {repl_out}"
     assert sender.sent[-1]["name"] == "отчёт.docx", f"Cyrillic filename lost in Telegram send: {sender.sent[-1]}"
 

@@ -236,6 +236,25 @@ def _inspect_sticker_alpha_sync(img_bytes: bytes) -> dict[str, Any]:
         return {"checked": False}
 
 
+def _apply_exact_crop_box(img_bytes: bytes, box: tuple[float, float, float, float]) -> tuple[bytes, str]:
+    """Pure geometric crop in normalized 0..1 coordinates chosen by Slavik (`ArtCall.crop_box`).
+    Zero margin padding; preserves exact aspect of kept region and rejects degenerate tiny boxes."""
+    x1, y1, x2, y2 = box
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        im = ImageOps.exif_transpose(im)
+        w, h = im.size
+        left = max(0, min(w - 1, int(round(x1 * w))))
+        top = max(0, min(h - 1, int(round(y1 * h))))
+        right = max(left + 1, min(w, int(round(x2 * w))))
+        bottom = max(top + 1, min(h, int(round(y2 * h))))
+        if (right - left) < 128 or (bottom - top) < 128:
+            raise ValueError(f"crop box too small: {right - left}x{bottom - top}")
+        cropped = im.crop((left, top, right, bottom))
+        out = io.BytesIO()
+        cropped.save(out, format="PNG")
+        return out.getvalue(), "image/png"
+
+
 def _check_noop_edit_diff(cand_bytes: bytes, base_bytes: bytes) -> tuple[bool, float, float]:
     """Compare edit output vs base image on 256x256 RGB thumbnails (for real renders >=256px).
     Returns (is_noop, mean_abs_diff, changed_pixel_ratio). Safe on stub/corrupt inputs."""
@@ -767,7 +786,13 @@ class ArtJob:
     applied_clarifications_count: int = 0
     late_edit_applied: bool = False
     created_at: float = field(default_factory=time.time)
+    last_heartbeat_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
+    requested_revision: int = 1
+    rendered_revision: int = 0
+    qa_revision: int = 0
+    delivered_revision: int = 0
+    chain_spec: list[str] = field(default_factory=list)
     # Set by whoever charged the limit for this picture: an async no-arg callable that gives the charge back.
     quota_refund: Any = None
     refunded: bool = False
@@ -778,6 +803,11 @@ class ArtJob:
     receipt_ids: list[int] = field(default_factory=list)
     avatars: Optional[dict] = None
     qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
+
+    def touch(self, status: Optional[str] = None) -> None:
+        self.last_heartbeat_at = time.time()
+        if status is not None:
+            self.status = status
 
     @property
     def full_order(self) -> str:
@@ -804,6 +834,11 @@ class ArtJob:
             "pending_clarifications": list(self.pending_clarifications[-4:]),
             "applied_clarifications_count": int(self.applied_clarifications_count or 0),
             "late_edit_applied": bool(self.late_edit_applied),
+            "requested_revision": int(self.requested_revision),
+            "rendered_revision": int(self.rendered_revision),
+            "qa_revision": int(self.qa_revision),
+            "delivered_revision": int(self.delivered_revision),
+            "last_heartbeat_at": self.last_heartbeat_at,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
         }
@@ -1057,7 +1092,7 @@ def _build_muse_repair_prompt(
 class ArtPipeline:
     """Pocket_bitik-inspired art pipeline: Prompt Master + Avatars/Fandom/Web Refs + Visual QA + Background Jobs."""
 
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None, vec_mem: Any = None, quotas: Any = None, memory_engine: Any = None):
+    def __init__(self, settings: Settings, db: Database, llm: LLMClient, sender: AntiBanSender, media_gate: Any = None, sticker_pack: Any = None, vec_mem: Any = None, quotas: Any = None, memory_engine: Any = None, ops: Any = None):
         self.settings = settings
         self.db = db
         self.llm = llm
@@ -1067,6 +1102,7 @@ class ArtPipeline:
         self.vec_mem = vec_mem
         self.quotas = quotas
         self.memory_engine = memory_engine or getattr(db, "memory_engine", None)
+        self.ops = ops
         self.jobs: list[ArtJob] = []
         self._tasks: set[asyncio.Task] = set()
         self._task_specs: dict[asyncio.Task, tuple[ArtJob, dict[str, Any]]] = {}
@@ -2935,16 +2971,22 @@ class ArtPipeline:
             return {"ok": True, "status": "cancelled", "job_id": job_id, "refunded": job.refunded}
         return {"ok": False, "error": "Активный заказ не найден"}
 
-    def get_active_jobs(self, chat_id: int, max_age_sec: float = 180.0) -> list[dict[str, Any]]:
-        """Return currently running/queued background art jobs for THIS chat so Slavik never spawns duplicates."""
+    def get_active_jobs(self, chat_id: int, max_age_sec: Optional[float] = None) -> list[dict[str, Any]]:
+        """Return currently running/queued background art jobs for THIS chat so Slavik never spawns duplicates.
+
+        v38.5: Zero arbitrary 180s cutoff — a live job remains visible as long as its real lifecycle status is active.
+        """
         now = time.time()
         out: list[dict[str, Any]] = []
         for j in self.jobs:
             if int(j.chat_id) != int(chat_id):
                 continue
-            if j.status in (*_AMENDABLE_STATUSES, "delivering") and (now - float(j.created_at or 0.0)) <= max_age_sec:
+            if j.status in (*_AMENDABLE_STATUSES, "delivering"):
+                if max_age_sec is not None and (now - float(j.created_at or 0.0)) > float(max_age_sec):
+                    continue
                 d = j.to_dict()
                 d["age_sec"] = max(0, int(now - float(j.created_at or now)))
+                d["heartbeat_age_sec"] = max(0, int(now - float(j.last_heartbeat_at or j.created_at or now)))
                 out.append(d)
         return out
 
@@ -2974,12 +3016,13 @@ class ArtPipeline:
         target_job_id: str = "",
         reply_to_msg_id: int = 0,
         exact_caption: Optional[str] = None,
-        max_age_sec: float = 150.0,
+        max_age_sec: Optional[float] = None,
     ) -> Optional[dict[str, Any]]:
         """Attach a mid-generation user clarification to a specific active in-flight ArtJob (#2112).
 
         - Enforces author/owner authorization (same boundary as `cancel_job`): a non-owner cannot
           amend another user's active art order.
+        - v38.5: Zero arbitrary 150s cutoff — any live amendable job is reachable by lifecycle status.
         - Pre-render (`stage_generation_started=False`): folds straight into `job.raw_request` (`folded=True`).
         - Post-render-start (`stage_generation_started=True`): queues a real follow-up `clarification_edit`
           pass executed automatically right after the first render finishes (`queued_late_edit=True`), so
@@ -2994,7 +3037,7 @@ class ArtPipeline:
             j for j in self.jobs
             if int(j.chat_id) == int(chat_id)
             and j.status in _AMENDABLE_STATUSES
-            and (target_job_id or (now - float(j.created_at or 0.0)) <= max_age_sec)
+            and (target_job_id or max_age_sec is None or (now - float(j.created_at or 0.0)) <= float(max_age_sec))
         ]
         if not cands:
             return None
@@ -3023,6 +3066,10 @@ class ArtPipeline:
         is_new = clar not in job.pending_clarifications
         if is_new:
             job.pending_clarifications.append(clar)
+            job.requested_revision += 1
+            job.touch()
+            if getattr(self, "ops", None) is not None:
+                self.ops.update(job.job_id, requested_revision=job.requested_revision, summary=job.raw_request[:160])
         age_sec = max(0, int(now - float(job.created_at or now)))
         if not job.stage_generation_started:
             if is_new:
@@ -3193,6 +3240,18 @@ class ArtPipeline:
         self.jobs.append(job)
         if len(self.jobs) > 60:
             self.jobs = self.jobs[-60:]
+        if getattr(self, "ops", None) is not None:
+            self.ops.register(
+                op_id=job.job_id,
+                kind="art",
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                user_name=job.user_name,
+                trigger_msg_id=int((job.ask or {}).get("msg_id") or reply_to_msg_id or 0),
+                status=job.status,
+                summary=job.raw_request[:160],
+                started_at=job.created_at,
+            )
 
         task = asyncio.create_task(
             self._observed_job(self._run_job,
@@ -3867,7 +3926,40 @@ class ArtPipeline:
                             log.info("Invalid reference region, retaining source")
             prompt = str(plan.get("prompt") or direct_prompt or job.raw_request).strip()
             scene_prompt = prompt  # Clean Prompt Master / scene description for provenance memory
+            # v38.5: Accumulate edit chain_spec so round-1 requirements survive round-4..5 follow-up edits!
+            _chain_spec: list[str] = []
+            if edit_mode:
+                try:
+                    _parent_mids: list[int] = []
+                    for _re_e in (ref_entries or []):
+                        if isinstance(_re_e, dict) and _re_e.get("kind") == "chat_msg":
+                            _pm = int(_re_e.get("msg_id") or 0)
+                            if _pm > 0 and _pm not in _parent_mids:
+                                _parent_mids.append(_pm)
+                    if reply_to_msg_id and int(reply_to_msg_id) not in _parent_mids:
+                        _parent_mids.append(int(reply_to_msg_id))
+                    for _pm in _parent_mids[:3]:
+                        _pgen = await self.db.get_art_generation(job.chat_id, _pm)
+                        if _pgen:
+                            for _cs_item in (_pgen.get("chain_spec") or []):
+                                _cs_clean = str(_cs_item or "").strip()[:220]
+                                if _cs_clean and _cs_clean not in _chain_spec:
+                                    _chain_spec.append(_cs_clean)
+                            if not _chain_spec and str(_pgen.get("raw_request") or "").strip():
+                                _chain_spec.append(str(_pgen.get("raw_request")).strip()[:220])
+                            break
+                except Exception:
+                    pass
+            _cur_req_spec = re.sub(r"\s+", " ", str((job.ask or {}).get("text") or job.raw_request or "")).strip()[:220]
+            if _cur_req_spec and _cur_req_spec not in _chain_spec:
+                _chain_spec.append(_cur_req_spec)
+            job.chain_spec = _chain_spec[-8:]
             plan_checklist = [str(x) for x in (plan.get("checklist") or []) if str(x).strip()][:20]
+            if edit_mode and len(job.chain_spec) > 1:
+                for _prev_req in job.chain_spec[:-1][-3:]:
+                    _tag_req = f"Сохранено требование серии правок: {_prev_req[:160]}"
+                    if _tag_req not in plan_checklist:
+                        plan_checklist.append(_tag_req)
             if job_avatar_people:
                 plan_checklist = [
                     "На картинке есть и узнаётся КАЖДЫЙ человек с аватарок, по своей аватарке, а не заменён другим персонажем "
@@ -3979,13 +4071,30 @@ class ArtPipeline:
                         transparent_bg=bool(as_sticker), complexity="medium",
                     )
                     job.late_edit_applied = True
+                    job.rendered_revision = max(job.rendered_revision + 1, job.requested_revision)
+                    job.touch("clarification_edit")
+                    if getattr(self, "ops", None) is not None:
+                        self.ops.update(job.job_id, status="clarification_edit", rendered_revision=job.rendered_revision)
                     job.qa_status = "skipped"
                     job.qa_verdict = "Изменено после проверки, новая версия не проверена"
                     await art_evidence.variant(job, img_bytes, "clarified")
                 except Exception as le_err:
                     raise RuntimeError(f"Не применено уточнение: {type(le_err).__name__}") from le_err
 
+            job.rendered_revision = max(1, job.rendered_revision + 1)
+            job.touch("running")
+            if getattr(self, "ops", None) is not None:
+                self.ops.update(job.job_id, status="running", rendered_revision=job.rendered_revision)
             await _drain_late_clarifications()
+
+            # Compute objective pixel_diff_pct for edit_mode (pure factual telemetry for Slavik's review!)
+            _edit_pixel_diff_pct: Optional[float] = None
+            if edit_mode and ref_images:
+                try:
+                    _, _, _chg_r0 = await asyncio.to_thread(_check_noop_edit_diff, img_bytes, ref_images[0][0])
+                    _edit_pixel_diff_pct = round(float(_chg_r0) * 100.0, 2)
+                except Exception:
+                    _edit_pixel_diff_pct = None
 
             # 5. Optional visual self-check: it only reports, what to do about a remark is Slavik's call
             slavik_words = ""
@@ -4002,6 +4111,10 @@ class ArtPipeline:
                     "is_sticker": bool(as_sticker),
                 }
                 ok, hint = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                job.qa_revision = job.rendered_revision
+                job.touch()
+                if getattr(self, "ops", None) is not None:
+                    self.ops.update(job.job_id, qa_revision=job.qa_revision)
                 flight.record("art.qa", dict(hint=hint), job=job.job_id, ok=None if hint == "qa_skipped" else ok)
                 if ok and hint == "qa_skipped":
                     job.qa_status = "skipped"
@@ -4033,63 +4146,46 @@ class ArtPipeline:
                         lbl_t = ref_labels[idx_rt][:180] if idx_rt < len(ref_labels) else f"Ref #{idx_rt + 1}"
                         ref_thumbs.append((lbl_t, await asyncio.to_thread(_vision_part, rb_t, rm_t, 512, 82)))
 
-                    async def _slavik_decides(remark: str, *, redone: bool, original=None):
+                    async def _slavik_decides(remark: str, *, redone: bool, original=None, pix_diff: Optional[float] = None):
                         decision = await ask_slavik_about_art(
                             db=self.db, llm=self.llm, settings=self.settings, chat=chat, author=job.user_name,
                             order=(job.ask or {}).get("text") or job.raw_request, full_order=job.full_order, remark=remark,
                             image_part=await asyncio.to_thread(_vision_part, img_bytes, mime, 1280, 88),
                             original_part=original, ref_parts=ref_thumbs,
                             can_redo=not redone, can_say=not as_sticker, redone=redone, edit_mode=bool(edit_mode), thread_id=int(thread_id or 0),
+                            pixel_diff_pct=pix_diff, chain_spec=job.chain_spec,
                         )
 
                         if not decision.available:
                             job.qa_verdict += f" Решение недоступно: {decision.error}"
-                            # Better to deliver an already-generated picture than discard it when the reviewer fails!
-                            remark_s = str(remark or "")
-                            if (not redone) and ("NOOP_EDIT" in remark_s):
-                                _noop_fix = remark_s.partition("|| FIX:")[2].strip()
-                                return ArtCall(
-                                    available=True,
-                                    redo=True,
-                                    repair_mode="redraw",
-                                    fix=_noop_fix or "Apply the requested visual change clearly and noticeably while keeping the rest intact.",
-                                )
+                            # Constitutional rule: when reviewer AI is unavailable, NEVER override Slavik's voice with hardcoded
+                            # Russian boilerplate or regex-triggered redraws — deliver the already-ready picture cleanly as-is!
                             log.warning(
                                 "Art review unavailable (%s) for ready image in job %s — delivering generated image instead of failing.",
                                 decision.error,
                                 job.job_id,
                             )
                             job.qa_verdict += " (ревьюер недоступен — отправлен готовый результат)"
-                            _fallback_say = ""
-                            if redone and (not as_sticker):
-                                if "переделать не получилось" in remark_s:
-                                    _fallback_say = "Переделать правку сейчас не получилось — отдаю прежний готовый вариант."
-                                elif "NOOP_EDIT" in remark_s:
-                                    _fallback_say = "Правка почти не изменила кадр — отдаю что вышло, скажи, если перерисовать иначе."
-                            return ArtCall(available=True, redo=False, say=_fallback_say)
+                            return ArtCall(available=True, redo=False, say="")
                         return decision
 
-                    call = await _slavik_decides(hint, redone=False)
+                    call = await _slavik_decides(hint, redone=False, pix_diff=_edit_pixel_diff_pct)
                     if call.redo:
                         original = (img_bytes, mime)
                         original_readback = list(_qa_kw["readback"])
-                        job.status = "qa_repair"
-                        _chirality_trap = bool(
-                            re.search(
-                                r"хиральн|зеркальн|правая\s+кисть\s+на\s+левой|левая\s+кисть\s+на\s+правой|вывернут\w*\s+кист|две\s+правы[хе]\s+рук|две\s+левы[хе]\s+рук|chirality|mirrored\s+hand|reversed\s+thumb|two\s+right\s+hands|two\s+left\s+hands",
-                                f"{hint or ''}\n{getattr(call, 'fix', '') or ''}",
-                                re.I,
-                            )
-                        )
-                        use_in_place = (
-                            getattr(call, "repair_mode", "in_place") == "in_place"
-                            and ("NOOP_EDIT" not in hint)
-                            and (not _chirality_trap)
-                            and not as_sticker
-                        )
-                        used_repair_model = img_model
+                        job.touch("qa_repair")
+                        if getattr(self, "ops", None) is not None:
+                            self.ops.update(job.job_id, status="qa_repair")
+                        _rmode_chosen = str(getattr(call, "repair_mode", "in_place") or "in_place")
+                        use_crop = (_rmode_chosen == "crop" and getattr(call, "crop_box", None) is not None)
+                        use_in_place = (_rmode_chosen == "in_place" and not as_sticker)
+                        used_repair_model = "crop_box" if use_crop else img_model
                         try:
-                            if use_in_place:
+                            if use_crop:
+                                img_bytes, mime = await asyncio.to_thread(_apply_exact_crop_box, original[0], call.crop_box)
+                                repair_refs = ref_images
+                                repair_prm = prompt
+                            elif use_in_place:
                                 repair_model = await self._repair_model_for(
                                     use_in_place=True, as_sticker=bool(as_sticker), fallback_model=img_model, allow_nsfw=allow_nsfw
                                 )
@@ -4256,12 +4352,37 @@ class ArtPipeline:
                     slavik_words = call.say
 
             # Catch any clarification that arrived during Visual QA / repair right before final delivery
+            # v38.5 (#9497 fix): ALWAYS re-run Visual QA on the newly clarified revision when qa_on=True
+            # so a late revision never ships unchecked!
             while len(job.pending_clarifications) > job.applied_clarifications_count:
                 await _drain_late_clarifications()
                 if job.qa_status == "skipped":
                     slavik_words = ""
                     if qa_on:
                         _qa_kw["readback"].clear()
+            if qa_on and job.rendered_revision > job.qa_revision:
+                _qa_kw["raw_request"] = job.full_order
+                _qa_kw["checklist"] = plan_checklist
+                _qa_kw["readback"] = []
+                ok_l, hint_l = await self.visual_qa_check(img_bytes, mime, scene_prompt, vis_model, allow_nsfw, **_qa_kw)
+                job.qa_revision = job.rendered_revision
+                job.touch()
+                if getattr(self, "ops", None) is not None:
+                    self.ops.update(job.job_id, qa_revision=job.qa_revision)
+                flight.record("art.qa", dict(hint=hint_l, late_clarification=True), job=job.job_id,
+                              artifact=flight.digest(img_bytes), ok=None if hint_l == "qa_skipped" else ok_l)
+                if hint_l == "qa_skipped":
+                    job.qa_status = "skipped"
+                    job.qa_verdict = "пропущена после позднего уточнения (ошибка проверки)"
+                elif ok_l and hint_l:
+                    job.qa_status = "passed_with_notes"
+                    job.qa_verdict = f"OK (после уточнения, замечания: {hint_l[:200]})"
+                elif ok_l:
+                    job.qa_status = "passed"
+                    job.qa_verdict = "OK"
+                else:
+                    job.qa_status = "failed"
+                    job.qa_verdict = f"После уточнения найдено: {hint_l[:260]}"
             caption = job.ask.get("exact_caption")
             if caption and not (qa_on and _has_caption(caption, _qa_kw["readback"])):
                 try:
@@ -4285,7 +4406,9 @@ class ArtPipeline:
                     job.qa_verdict = f"{job.qa_verdict} Подпись ушла текстом под артом: {cap_err}".strip()
             if job.status == "cancelled":
                 raise asyncio.CancelledError
-            job.status = "delivering"
+            job.touch("delivering")
+            if getattr(self, "ops", None) is not None:
+                self.ops.update(job.job_id, status="delivering")
             await self._sync_pending_art_jobs(timeout=2.0)
             flight.record("art.selected",dict(qa=job.qa_verdict, caption=caption, ref_notes=ref_notes_clean),job=job.job_id,artifact=flight.digest(img_bytes))
 
@@ -4382,6 +4505,14 @@ class ArtPipeline:
             receipt = await audit_receipts(client, job.chat_id, [int(sent_id)],
                                            Target(int(thread_id or 0), reply_to_msg_id or None))
             if sent_id:
+                job.delivered_revision = job.rendered_revision
+                if getattr(self, "ops", None) is not None:
+                    self.ops.update(
+                        job.job_id,
+                        status="done",
+                        delivered_revision=job.delivered_revision,
+                        delivered_msg_ids=[int(sent_id)],
+                    )
                 try:
                     await self.db.save_art_generation(
                         chat_id=job.chat_id,
@@ -4396,6 +4527,9 @@ class ArtPipeline:
                         refs=ref_entries,
                         participants=all_pnames,
                         qa_verdict=job.qa_verdict or "off",
+                        source_msg_id=int((job.ask or {}).get("msg_id") or reply_to_msg_id or 0),
+                        chain_spec=job.chain_spec,
+                        created_at_origin=float(job.created_at or 0.0),
                         plan={
                             "intent": plan.get("intent") or "", "idea": plan.get("idea") or "",
                             "style": plan.get("style") or "",
@@ -4518,11 +4652,15 @@ class ArtPipeline:
             if job.status != "cancelled":
                 job.status = "interrupted"
             job.finished_at = time.time()
+            if getattr(self, "ops", None) is not None:
+                self.ops.update(job.job_id, status="cancelled")
             raise  # slot withdrawal happens in _cleanup_art_task, including before first tick
         except Exception as e:
             job.status = "failed"
             job.error = str(e)
             job.finished_at = time.time()
+            if getattr(self, "ops", None) is not None:
+                self.ops.update(job.job_id, status="failed", error=str(e)[:180])
             if album is not None and album_slot >= 0:
                 try:
                     await album.withdraw(album_slot)
@@ -4641,6 +4779,18 @@ class ArtPipeline:
         self.jobs.append(job)
         if len(self.jobs) > 60:
             self.jobs = self.jobs[-60:]
+        if getattr(self, "ops", None) is not None:
+            self.ops.register(
+                op_id=job.job_id,
+                kind="art",
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                user_name=job.user_name,
+                trigger_msg_id=int((job.ask or {}).get("msg_id") or reply_to_msg_id or 0),
+                status=job.status,
+                summary=job.raw_request[:160],
+                started_at=job.created_at,
+            )
         task = asyncio.create_task(
             self._observed_job(self._run_sticker_sheet_job,
                 job=job,

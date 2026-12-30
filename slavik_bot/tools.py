@@ -117,6 +117,8 @@ class ToolContext:
     non_control_work_in_turn: bool = False
     bg_tasks_enabled: bool = False
     bg_tasks: Any = None
+    ops: Any = None
+    live_bg_tasks: Any = None
     bg_turn_tools: list[dict[str, Any]] = field(default_factory=list)
     bg_recent_snapshot: str = ""
     bg_turn_findings: list[dict[str, Any]] = field(default_factory=list)
@@ -1414,12 +1416,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     voice_display = f"{auto_hits[0]['title']} ({voice[:8]}…)"
                     c.last_voice_id_in_turn = voice
                 else:
-                    # Do NOT silently send the wrong voice! Let Slavik search another phrasing or explicitly send default + tell the chat honestly.
                     c.last_voice_id_in_turn = ""
                     return (
-                        f"Голос «{explicit_v}» не найден в каталоге Fish Audio (голосовое НЕ отправлено). "
-                        "Попробуй поискать через voice_settings(action='search', query=..., language='all') другим запросом "
-                        "либо вызови send_voice без voice_id (своим голосом) и честно скажи об этом в чате."
+                        f"Голос «{explicit_v}» не найден в каталоге Fish Audio "
+                        f"(голосовое не отправлено, catalog_hits=0)."
                     )
             elif is_fish_voice_id(raw_voice):
                 voice = raw_voice
@@ -1435,30 +1435,131 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             prov = global_prov or "edge"
             voice = raw_voice or DEFAULT_FISH_VOICE_ID
 
-        tts_meta: dict[str, str] = {}
+        # v38.5 (P1.4): Track TTS in OperationRegistry, start Telegram `record-audio` action BEFORE HTTP synthesis,
+        # and run long (>500 chars) or multi-speaker TTS asynchronously so dialogue is never blocked for 30-50s!
+        _ops_reg = getattr(c, "ops", None) or getattr(getattr(c, "art", None), "ops", None)
+        _tts_op_id = f"tts-{int(c.msg_id or 0)}-{int(time.time() * 1000) % 100000}"
+        _is_long_async_tts = bool(
+            _ops_reg is not None
+            and c.client is not None
+            and (len(txt) > 500 or bool(speakers))
+        )
+
+        async def _synthesize_now() -> tuple[Optional[bytes], dict[str, str]]:
+            _meta: dict[str, str] = {}
+            try:
+                _b = await c.llm.synthesize_voice_ogg(
+                    txt,
+                    provider=prov,
+                    voice=voice,
+                    style=eff_style,
+                    scene=scene,
+                    pace=pace,
+                    accent=accent,
+                    speakers=speakers,
+                    meta_out=_meta,
+                )
+            except TypeError:
+                _b = await c.llm.synthesize_voice_ogg(
+                    txt,
+                    provider=prov,
+                    voice=voice,
+                    style=eff_style,
+                    scene=scene,
+                    pace=pace,
+                    accent=accent,
+                    speakers=speakers,
+                )
+            return _b, _meta
+
+        if _is_long_async_tts:
+            self._consume_media_send()
+            _ops_reg.register(
+                op_id=_tts_op_id,
+                kind="tts",
+                chat_id=int(c.chat_id),
+                thread_id=int(c.delivery_topic or 0),
+                user_id=int(c.sender_id or 0),
+                user_name=str(c.sender_name or ""),
+                trigger_msg_id=int(c.msg_id or 0),
+                summary=txt[:90],
+                status="running",
+                stage="synthesizing",
+            )
+            c.sent_media_in_turn = True
+            c.sent_voice_in_turn = True
+
+            async def _bg_tts_job() -> None:
+                try:
+                    if hasattr(c.client, "action"):
+                        async with c.client.action(c.chat_id, "record-audio"):
+                            bg_ogg, bg_meta = await _synthesize_now()
+                    else:
+                        bg_ogg, bg_meta = await _synthesize_now()
+                    if not bg_ogg:
+                        _ops_reg.update(_tts_op_id, status="failed", stage="empty_audio")
+                        return
+                    _ops_reg.update(_tts_op_id, stage="uploading")
+                    bio_bg = io.BytesIO(bg_ogg)
+                    bio_bg.name = "slavik_voice.ogg"
+                    bg_sid = await c.sender.send_file_safe(
+                        c.client, c.chat_id, bio_bg, reply_to=c.delivery_reply, voice_note=True,
+                        action="record-audio", thread_id=c.delivery_topic,
+                    )
+                    eff_p_bg = bg_meta.get("provider") or prov
+                    eff_m_bg = bg_meta.get("model") or (c.settings.fish_audio_model if eff_p_bg == "fish" else eff_p_bg)
+                    eff_v_bg = bg_meta.get("voice") or voice
+                    await self._record_bot_media(
+                        bg_sid, "voice",
+                        f"Голосовое ({eff_p_bg}/{eff_m_bg}, voice_id={eff_v_bg}): {txt[:400]}",
+                    )
+                    _ops_reg.update(
+                        _tts_op_id, status="done", stage="delivered",
+                        delivered_revision=1, delivered_msg_id=int(bg_sid or 0),
+                    )
+                except Exception as _bg_e:
+                    log.warning("Async TTS job %s failed: %s", _tts_op_id, _bg_e)
+                    _ops_reg.update(_tts_op_id, status="failed", stage="error", note=str(_bg_e)[:140])
+
+            _bg_t = asyncio.create_task(_bg_tts_job())
+            _bg_set = getattr(c, "live_bg_tasks", None)
+            if isinstance(_bg_set, set):
+                _bg_set.add(_bg_t)
+                _bg_t.add_done_callback(_bg_set.discard)
+            try:
+                record_call_effect("delivery_status", "queued")
+            except Exception:
+                pass
+            return (
+                f"Длинное/многоголосое голосовое запущено в фоне (op_id={_tts_op_id} | "
+                f"requested_voice={explicit_v or voice} | chars={len(txt)} | status=running)."
+            )
+
+        if _ops_reg is not None:
+            _ops_reg.register(
+                op_id=_tts_op_id,
+                kind="tts",
+                chat_id=int(c.chat_id),
+                thread_id=int(c.delivery_topic or 0),
+                user_id=int(c.sender_id or 0),
+                user_name=str(c.sender_name or ""),
+                trigger_msg_id=int(c.msg_id or 0),
+                summary=txt[:90],
+                status="running",
+                stage="synthesizing",
+            )
         try:
-            ogg = await c.llm.synthesize_voice_ogg(
-                txt,
-                provider=prov,
-                voice=voice,
-                style=eff_style,
-                scene=scene,
-                pace=pace,
-                accent=accent,
-                speakers=speakers,
-                meta_out=tts_meta,
-            )
-        except TypeError:
-            ogg = await c.llm.synthesize_voice_ogg(
-                txt,
-                provider=prov,
-                voice=voice,
-                style=eff_style,
-                scene=scene,
-                pace=pace,
-                accent=accent,
-                speakers=speakers,
-            )
+            if c.client is not None and hasattr(c.client, "action"):
+                async with c.client.action(c.chat_id, "record-audio"):
+                    ogg, tts_meta = await _synthesize_now()
+            else:
+                ogg, tts_meta = await _synthesize_now()
+        except Exception:
+            if _ops_reg is not None:
+                _ops_reg.update(_tts_op_id, status="failed", stage="synthesis_error")
+            raise
+        if _ops_reg is not None:
+            _ops_reg.update(_tts_op_id, status=("done" if ogg else "failed"), stage=("synthesized" if ogg else "empty"))
         from . import flight
         actual_voice = tts_meta.get("voice") or voice
         conflict = bool(voice and actual_voice != voice and not speakers)
@@ -1502,7 +1603,16 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 recipient_msg_id=int(c.delivery_reply or 0),
                 note=prov_tag,
             )
-        echo_bits = [f"msg_id=#{sent_id or 0}", f"движок={prov_tag}", f"голос={eff_voice_disp} ({eff_voice_id})"]
+        prev_vid_turn = str(getattr(c, "last_voice_id_in_turn", "") or "")
+        same_as_prev_voice = bool(prev_vid_turn and eff_voice_id and str(prev_vid_turn) == str(eff_voice_id))
+        c.last_voice_id_in_turn = str(eff_voice_id or "")
+        echo_bits = [
+            f"msg_id=#{sent_id or 0}",
+            f"движок={prov_tag}",
+            f"requested_voice={explicit_v or voice}",
+            f"applied_voice={eff_voice_disp} ({eff_voice_id})",
+            f"same_as_previous_voice={same_as_prev_voice}",
+        ]
         if eff_style:
             echo_bits.append(f"style={eff_style[:50]}")
         if scene:
@@ -1515,10 +1625,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             echo_bits.append(f"lyrics_source={lyrics_source_url[:100]}")
         spoken_echo = f"{txt[:600]}… [усечено, всего {len(txt)} симв.]" if len(txt) > 600 else txt
         return (
-            f"Голосовое отправлено ({' | '.join(echo_bits)}).\n"
-            f"Фактически переданный в синтезатор текст: «{spoken_echo}»\n"
-            "НЕ пиши отдельный текст-подтверждение («голосовое улетело», «записал войс», «[отправил голосовое: ...]») и не дублируй сказанное текстом — "
-            "если в запросе не было отдельных текстовых вопросов и озвученный текст/параметры выше корректны, верни ровно [SILENT] (или пустой финальный ответ)."
+            f"Голосовое доставлено в чат ({' | '.join(echo_bits)}).\n"
+            f"Фактически озвученный текст: «{spoken_echo}»"
         )
 
     async def _refresh_sticker_ref(self, row: dict[str, Any]) -> Optional[InputDocument]:

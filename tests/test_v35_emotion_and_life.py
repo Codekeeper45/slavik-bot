@@ -105,7 +105,7 @@ def answers():
 
 def test_decision_contract_sfw_romantic_and_restraint():
     q = em.questions(False)
-    assert len(q) == 6 and len(em.questions(True)) == 7
+    assert len(q) == 8 and len(em.questions(True)) == 9
     assert "lust" not in q["affect"]["criteria"] and "lust_pull" not in q
     assert "romantic_pull" in q
     assert "рабочая задача" in q["restraint"]["criteria"]["false"]

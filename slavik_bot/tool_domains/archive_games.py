@@ -328,8 +328,8 @@ def query_games(arch: Any, *, player: str = "", role: str = "", team: str = "", 
                         "black_pct_range":[round(100*n/counts["played"],2) for n in
                                            (counts["black"],counts["black"]+counts["unknown"])]}
                        for name,counts in sorted(population.items())],
-        "note": "Роли извлечены из субтитров. won=null — исход игрока не записан. Для сверки есть role_evidence, basis и ссылки. Игроки могут блефовать, сверяй заявления со словами ведущего и ночными действиями."
-                + ("; ничьи и выставления собраны не все, для «найди все» добавь scan" if tie or nominated_min else "")}
+        "note": "Роли извлечены из субтитров (won=null — исход не записан; в полях есть role_evidence, basis и ссылки; часть реплик в субтитрах относится к игровым заявлениям участников)."
+                + ("; индекс ничьих и выставлений неполный (доступен scan по полным субтитрам)" if tie or nominated_min else "")}
     alias_pairs = [(a, b) for a, b in (("Клод", "Клод Опус"), ("Флэш", "Гемини Флэш")) if a in population and b in population]
     if alias_pairs:
         ans["same_character_labels"] = [list(p) for p in alias_pairs]

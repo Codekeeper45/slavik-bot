@@ -1042,7 +1042,7 @@ class SandboxBridgeMixin:
                 return {
                     "ok": False,
                     "already_sent": True,
-                    "error": f"Видео '{out_fname}' с таким же содержимым УЖЕ отправлено в этом ходе! НЕ дублируй отправку.",
+                    "error": f"Видео '{out_fname}' с таким же SHA-256 уже отправлено в этом ходе.",
                 }
             # Mandatory fail-closed MediaEgressGate across multi-frame sampling
             if not c.chat.get("allow_nsfw", 0):
@@ -1155,7 +1155,7 @@ class SandboxBridgeMixin:
                 return {
                     "ok": False,
                     "already_sent": True,
-                    "error": f"Файл '{fp.name}' с таким же содержимым УЖЕ отправлен в этом ходе! НЕ дублируй отправку.",
+                    "error": f"Файл '{fp.name}' с таким же SHA-256 уже отправлен в этом ходе.",
                 }
             if not is_voice and not c.chat.get("allow_nsfw", 0):
                 await self._assert_media_safe(data, label=f"repl:{fp.name}")

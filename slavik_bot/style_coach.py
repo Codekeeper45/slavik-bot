@@ -37,7 +37,7 @@ DEFAULT_CONTEXT_AI_CONDITION = (
     "говорил или единственное, что тут можно сделать — поддакнуть и пересказать чужую фразу другими словами."
 )
 
-DEFAULT_STYLE_COACH_MODEL = "opencode-go/glm-5.3-flash"
+DEFAULT_STYLE_COACH_MODEL = "custom/deepseek-v4.1-flash-1017"
 DEFAULT_STYLE_CONSULT_MODEL = "opencode-go/glm-5.4"
 DEFAULT_CREATIVE_ADVISOR_MODEL = "custom/gemini-4-helium"
 DEFAULT_STYLE_COACH_INTENSITY = "sharp"
@@ -45,7 +45,7 @@ DEFAULT_STYLE_COACH_MODE = "full"
 VALID_STYLE_COACH_MODES = ("full", "adaptive", "consult_only")
 VALID_STYLE_COACH_INTENSITIES = ("soft", "balanced", "sharp", "spicy")
 
-# Pure-AI emotion/facet cards (from `emotion_v35`) that trigger fast pre-turn StyleCoach in `adaptive` mode.
+# Fallback expressive card set used ONLY if pure-AI `director_needed` from `emotion_v35` is unavailable (None).
 ADAPTIVE_STYLE_COACH_CARDS: frozenset[str] = frozenset({
     "pissed", "raw_edge", "cool_cocky", "trickster", "flustered",
     "flirty", "crush", "melancholy", "philosophical", "polar_night",
@@ -59,16 +59,19 @@ def should_run_adaptive_style_coach(
     affect_stop: bool = False,
     advisor_mode: str = "none",
     spark_live: bool = False,
+    director_needed: Optional[bool] = None,
 ) -> bool:
-    """In `adaptive` mode, wake fast pre-turn StyleCoach strictly on pure-AI expressive/acute emotion cards.
+    """In `adaptive` mode, wake fast pre-turn StyleCoach based on pure-AI `director_needed` from `emotion_v35`.
 
-    Leaves routine/technical turns, crisis stops, active `Auto-Advisor` turns, and 18+ `spark_live` turns
-    at 0ms overhead — zero regex intent hacks.
+    Falls back to `affect_levels` ONLY when `director_needed is None` (e.g. `emotion_v35` timeout or legacy caller).
+    Leaves crisis stops, active `Auto-Advisor` turns, and 18+ `spark_live` turns at 0ms overhead.
     """
     if affect_stop or spark_live:
         return False
     if str(advisor_mode or "none").strip().lower() not in ("", "none"):
         return False
+    if director_needed is not None:
+        return bool(director_needed)
     return any(str(k or "").strip().lower() in ADAPTIVE_STYLE_COACH_CARDS for k, _ in (affect_levels or ()))
 
 
@@ -78,6 +81,8 @@ def pick_adaptive_fast_coach_model(configured_model: str, llm: Any, *, allow_nsf
 
     cfg = str(configured_model or "").strip()
     is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
+    health = getattr(llm, "health", None)
+    is_flapping = getattr(health, "is_model_slow_or_flapping", lambda _m: False)
 
     def _ok_fast(m: str) -> bool:
         lm = m.lower()
@@ -86,19 +91,18 @@ def pick_adaptive_fast_coach_model(configured_model: str, llm: Any, *, allow_nsf
         if lm.startswith("custom/") and not _is_custom_model_available(llm, m):
             return False
         if lm.startswith("opencode-go/"):
+            return False  # dead opencode-go flash route excluded from fast adaptive pool
+        if not lm.startswith(("custom/", "opencode-go/", "openrouter/")):
             st = getattr(llm, "settings", None)
-            if not getattr(st, "opencode_go_api_key", ""):
+            if not (getattr(st, "cliproxy_api_key", "") or getattr(st, "openai_api_key", "")):
                 return False
-            if hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled():
-                return False
-        return (not _is_style_model_cooled(llm, m)) and (not is_deg(m))
+        return (not _is_style_model_cooled(llm, m)) and (not is_deg(m)) and (not is_flapping(m))
 
-    # If caller already configured a fast non-thinking flash model and it's healthy, keep it directly.
-    low_cfg = cfg.lower()
+    # v38.5 (P1.3): Healthy fast pool (no dead opencode-go/glm-5.3-flash, no slow qwen3.8-max; 1017/luna ahead of flapping 1214)
     fast_pool = (
-        ("custom/deepseek-v4.1-flash-1214", "custom/qwen3.8-max-0902")
+        ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/deepseek-v4.1-flash-1214")
         if allow_nsfw
-        else ("custom/deepseek-v4.1-flash-1214", "custom/glm-5.3-flash", "opencode-go/glm-5.3-flash")
+        else ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/deepseek-v4.1-flash-1214", "custom/glm-5.3-flash")
     )
     if cfg and cfg in fast_pool and _ok_fast(cfg):
         return cfg
@@ -155,6 +159,7 @@ CONSULT_ONLY_VOICE_ANCHOR = (
     "Служебные статусы (очередь, активных задач 0, придёт само, результат не проверен) — это твои внутренние факты, НЕ озвучивай их языком техподдержки и не пиши канцелярских оговорок (утверждать не могу / подтверждения нет / предыдущий ответ неверный). О картинке, сбое или своей ошибке скажи просто одной живой фразой без покаяния на 3 сообщения.\n"
     "В обзорах дня, мнениях и рассказах говори как живой друг в телеге — без структуры школьного эссе (без вводки «день получился не только X, но и Y», подзаголовков «важный урок для меня» и морального вывода «если выбрать главное»).\n"
     "Не пересказывай собеседника и не ставь дежурный ? в конце — двигай разговор как живой парень: дай свежий угол, небанальный факт, короткую байку или историю (можно выдуманную ради прикола, не выдавая за новость), анекдот, шутку, идею, мини-игру или уместное заигрывание. Если разговор явно просит другую роль/вайб (нуар, ночной по душам, жёсткий разбор) — используй shift_state.\n"
+    "Удерживай длинную сцену на несколько ходов (история, тихая меланхолия, разговор по душам), не сбивая её спешной шуткой; при первом «стоп» или границе отступай сразу и без нотаций; в серии правок арта говори как живой напарник, без статусных рапортов.\n"
     "На гифку/стикер не комментируй кадр, а на спасибо/красава/хаха не пиши Пасиба/приятного отдыха — лучше [sticker: id], [gif: id] или сольный [react: ...].]"
 )
 
@@ -173,7 +178,7 @@ DEFAULT_STYLE_COACH_PROMPT = (
     "   • подыграть. Посмотри, что собеседник сделал внутри общей сценки, кем он тебя считает и как это меняет дело. Предложи следующий ход из этой роли — порой хватает пары слов.\n"
     "   • острый юмор и чёрная ирония — неожиданный смешной/абсурдный панчлайн с хлёстким ритмом (полный стоп на реальные трагедии/ЧП/болезни); "
     "если просят просто пошутить/рассмешить, НЕ пересказывай чужой спор из переписки — дай 2–3 свежие неожиданные идеи с нуля (абсурд, самоирония, резкий бытовой поворот), пусть GPT выберет самую смешную;\n"
-    "   • живое любопытство, сторителлинг или искреннее признание — увлечься темой, рассказать короткую байку/историю (можно выдуманную ради прикола), анекдот, небанальный факт, предложить мини-игру/идею, мягко заиграть, красиво признать чужой ход или кинуть опрос (`telegram_poll`);\n"
+    "   • живое любопытство, сторителлинг или искреннее признание — увлечься темой, удержать длинную сцену или тихую меланхолию на несколько ходов, рассказать короткую байку/историю (можно выдуманную ради прикола), анекдот, небанальный факт, предложить мини-игру/идею, мягко заиграть (отступая сразу с первого «стоп»), красиво признать чужой ход или кинуть опрос (`telegram_poll`);\n"
     "   • острый спор или дерзкий ответ. Переверни предпосылку одним ярким образом или точным фактом. Можно самому красиво проиграть.\n"
     "   • творческий/инструментальный ход — меткий стикер или GIF (`send_sticker`, можно сольно!), локальный мем (`media_vault`), карикатура (`generate_art`), мини-график/стата (`chat_sql`/`python_repl`); если человек по делу недоволен результатом Славика — веди к немедленной правке (но не перерисовывай чужой рисунок, когда его просто обсуждают);\n"
     "   • простой человечный минимум — на усталость, благодарность или прощание: короткое пасиба, практичная деталь без нравоучений, спокойное несогласие или `[SILENT]`.\n"
@@ -1828,9 +1833,9 @@ def _build_advisor_candidate_chain(
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (
-            ("custom/deepseek-v4.1-flash-1214", "gpt-6-luna", "custom/deepseek-v4.1-flash-1017", "custom/kimi-k3.1-pro", "custom/qwen4-max")
+            ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214", "custom/qwen4-max")
             if mode in ("intent", "theory")
-            else ("custom/deepseek-v4.1-flash-1214", "custom/qwen4-max", "custom/kimi-k3.1-pro", "gpt-6-luna")
+            else ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/qwen4-max", "custom/kimi-k3.1-pro", "custom/deepseek-v4.1-flash-1214")
         )
         for cand in text_cands:
             _add(cand)

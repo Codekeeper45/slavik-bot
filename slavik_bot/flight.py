@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 import zlib
@@ -24,9 +25,14 @@ CREATE TABLE IF NOT EXISTS research_steps(
 CREATE INDEX IF NOT EXISTS research_scope ON research_steps(chat_id,topic,actor,rid,ts);
 CREATE TABLE IF NOT EXISTS task_runs(
  turn_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, conversation_id TEXT NOT NULL, chat_id INTEGER,
- thread_id INTEGER, msg_id INTEGER, ts REAL, version TEXT, state TEXT, incomplete INTEGER DEFAULT 0);
+ thread_id INTEGER, msg_id INTEGER, ts REAL, version TEXT, state TEXT, incomplete INTEGER DEFAULT 0,
+ incomplete_reason TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS task_origin ON task_runs(chat_id,msg_id);
 CREATE INDEX IF NOT EXISTS task_trace ON task_runs(task_id);
+CREATE TABLE IF NOT EXISTS erased_msg_origins(
+ chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, erased_at REAL NOT NULL,
+ PRIMARY KEY(chat_id, msg_id));
+CREATE INDEX IF NOT EXISTS idx_erased_origins_ts ON erased_msg_origins(erased_at);
 CREATE TABLE IF NOT EXISTS trace_spans(
  id INTEGER PRIMARY KEY, turn_id TEXT, span_id TEXT UNIQUE, parent_span_id TEXT, ts REAL,
  kind TEXT, ms INTEGER, ok INTEGER, job_id TEXT, artifact_id TEXT);
@@ -203,6 +209,20 @@ async def chat_post(post, *args, **kwargs):
 async def bootstrap(db):
     con = db.conn
     await con.executescript(SCHEMA)
+    # Safe migration for existing DBs created before v38.5 (incomplete_reason separation)
+    cols = {r[1] for r in await (await con.execute("PRAGMA table_info(task_runs)")).fetchall()}
+    if "incomplete_reason" not in cols:
+        await con.execute("ALTER TABLE task_runs ADD COLUMN incomplete_reason TEXT NOT NULL DEFAULT ''")
+        await con.execute(
+            """UPDATE task_runs
+               SET incomplete_reason = CASE
+                   WHEN chat_id > 0 THEN 'dm_private'
+                   WHEN incomplete = 1 THEN 'legacy_incomplete'
+                   ELSE ''
+               END
+               WHERE incomplete_reason = ''"""
+        )
+        await con.commit()
     if not await (await con.execute("SELECT 1 FROM recorder_stats WHERE key='migrated'")).fetchone():
         # Use exact integer ids only. Do not infer delivery from text or nearby timestamps.
         await con.executescript("""
@@ -259,6 +279,8 @@ class Recorder:
     def pack(batch, low):
         runs, spans, blobs, snaps, sources = [], [], {}, [], []
         for tid, task, cid, thread, mid, start, ts, sid, parent, kind, ms, ok, job, art, data, ids in batch:
+            inc_flag = int(low or cid > 0)
+            inc_reason = "dm_private" if cid > 0 else ("low_disk" if low else "")
             runs.append(
                 (
                     tid,
@@ -270,7 +292,8 @@ class Recorder:
                     start,
                     get_bot_version(),
                     kind,
-                    int(low or cid > 0),
+                    inc_flag,
+                    inc_reason,
                 )
             )
             spans.append((tid, sid, parent or tid, ts, kind, ms, ok, job, art))
@@ -305,9 +328,17 @@ class Recorder:
                     await con.execute("SAVEPOINT flight")
                     try:
                         await con.executemany(
-                            """INSERT INTO task_runs VALUES(?,?,?,?,?,?,?,?,?,?)
-                            ON CONFLICT(turn_id) DO UPDATE SET state=excluded.state,
-                            incomplete=max(incomplete,excluded.incomplete)""",
+                            """INSERT INTO task_runs(
+                                turn_id, task_id, conversation_id, chat_id, thread_id,
+                                msg_id, ts, version, state, incomplete, incomplete_reason
+                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(turn_id) DO UPDATE SET
+                                state=excluded.state,
+                                incomplete=max(incomplete,excluded.incomplete),
+                                incomplete_reason=CASE
+                                    WHEN task_runs.incomplete_reason != '' THEN task_runs.incomplete_reason
+                                    ELSE excluded.incomplete_reason
+                                END""",
                             runs,
                         )
                         await con.executemany(
@@ -342,7 +373,9 @@ class Recorder:
         self.low = shutil.disk_usage(self.db.path.parent).free < RESERVE
         total = (await (await con.execute("SELECT sum(length(data)) FROM trace_blobs")).fetchone())[0] or 0
         if self.low or total > CAP:
-            await con.execute("""UPDATE task_runs SET incomplete=1 WHERE turn_id IN
+            await con.execute("""UPDATE task_runs SET incomplete=1,
+                incomplete_reason=CASE WHEN incomplete_reason='' THEN 'low_disk' ELSE incomplete_reason END
+                WHERE turn_id IN
                 (SELECT turn_id FROM task_runs WHERE incomplete=0 ORDER BY ts LIMIT
                 (SELECT 1+count(*)/10 FROM task_runs WHERE incomplete=0))""")
         await con.execute(
@@ -350,6 +383,12 @@ class Recorder:
             reasoning_preview='',error=CASE WHEN error!='' THEN 'error' ELSE '' END
             WHERE ts<? AND (steps_json!='[]' OR trigger_text!='' OR final_text!='' OR reasoning_preview!='')""",
             (now - 14 * DAY,),
+        )
+        await con.execute(
+            """UPDATE art_generations SET raw_request='', scene_prompt='', ref_notes='', refs_json='[]',
+               participants_json='[]', plan_json='{}', chain_spec_json='[]'
+               WHERE (chat_id > 0 AND created_at < ?) OR (chat_id <= 0 AND created_at < ?)""",
+            (now - 3 * DAY, now - 14 * DAY),
         )
         await con.execute(
             """UPDATE chat_feedback SET preview='',actor_name='',meta_json='{}'
@@ -361,7 +400,13 @@ class Recorder:
             WHERE ts<? AND (input_state!='' OR reason!='' OR meta_json!='{}')""",
             (now - 14 * DAY,),
         )
-        await con.execute("UPDATE task_runs SET incomplete=1 WHERE ts<? AND incomplete=0", (now - 14 * DAY,))
+        await con.execute(
+            """UPDATE task_runs SET incomplete=1,
+               incomplete_reason=CASE WHEN incomplete_reason='' THEN 'retention_14d' ELSE incomplete_reason END
+               WHERE ts<? AND incomplete=0""",
+            (now - 14 * DAY,),
+        )
+        await con.execute("DELETE FROM erased_msg_origins WHERE erased_at < ?", (now - 30 * DAY,))
         await con.execute("""DELETE FROM context_snapshots WHERE span_id IN
             (SELECT s.span_id FROM trace_spans s JOIN task_runs r USING(turn_id) WHERE r.incomplete=1)""")
         await con.execute(
@@ -455,7 +500,91 @@ class Recorder:
                 hit,
             )
 
+    async def _erase_art_generations(self, cid, mids=None):
+        """Cascade-erase derived art_generations, sent_media_log and local art_originals for deleted messages/chats."""
+        con = self.db.conn
+        now = time.time()
+        art_dir = self.db.path.parent / "art_originals"
+
+        def _unlink_originals(target_cid: int, target_mids: set[int]) -> None:
+            if not art_dir.is_dir():
+                return
+            for m in target_mids:
+                for p in art_dir.glob(f"{int(target_cid)}_{int(m)}.*"):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        if mids:
+            gone = {int(m) for m in mids if int(m) > 0}
+            if not gone:
+                return
+            await con.executemany(
+                "INSERT INTO erased_msg_origins(chat_id, msg_id, erased_at) VALUES(?,?,?) "
+                "ON CONFLICT(chat_id, msg_id) DO UPDATE SET erased_at=excluded.erased_at",
+                [(int(cid), m, now) for m in sorted(gone)],
+            )
+            cur = await con.execute(
+                "SELECT msg_id, source_msg_id, plan_json, refs_json FROM art_generations WHERE chat_id=?",
+                (int(cid),),
+            )
+            del_mids: set[int] = set()
+            ref_pat = re.compile(rf"(?<!\d)(?:#|\"msg_id\"\s*:\s*)(?:{'|'.join(str(m) for m in sorted(gone))})(?!\d)")
+            for row_mid, src_mid, plan_raw, refs_raw in await cur.fetchall():
+                rm = int(row_mid or 0)
+                sm = int(src_mid or 0)
+                ask_mid = 0
+                if plan_raw:
+                    try:
+                        pd = json.loads(plan_raw)
+                        if isinstance(pd, dict) and str(pd.get("ask_msg_id") or "").lstrip("-").isdigit():
+                            ask_mid = int(pd.get("ask_msg_id") or 0)
+                    except Exception:
+                        pass
+                if rm in gone or sm in gone or ask_mid in gone or (refs_raw and ref_pat.search(refs_raw)):
+                    del_mids.add(rm)
+            all_scrub = gone | del_mids
+            if del_mids:
+                dm_list = sorted(del_mids)
+                for i in range(0, len(dm_list), 400):
+                    ch = dm_list[i : i + 400]
+                    ph = ",".join("?" for _ in ch)
+                    await con.execute(f"DELETE FROM art_generations WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
+            if all_scrub:
+                sc_list = sorted(all_scrub)
+                try:
+                    for i in range(0, len(sc_list), 400):
+                        ch = sc_list[i : i + 400]
+                        ph = ",".join("?" for _ in ch)
+                        await con.execute(f"DELETE FROM sent_media_log WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
+                except sqlite3.OperationalError:
+                    pass
+                _unlink_originals(int(cid), all_scrub)
+        else:
+            await con.execute(
+                "INSERT INTO erased_msg_origins(chat_id, msg_id, erased_at) VALUES(?, 0, ?) "
+                "ON CONFLICT(chat_id, msg_id) DO UPDATE SET erased_at=excluded.erased_at",
+                (int(cid), now),
+            )
+            if int(cid) == 0:
+                await con.execute("DELETE FROM art_generations")
+                try:
+                    await con.execute("DELETE FROM sent_media_log")
+                except sqlite3.OperationalError:
+                    pass
+            else:
+                cur = await con.execute("SELECT msg_id FROM art_generations WHERE chat_id=?", (int(cid),))
+                all_mids = {int(r[0]) for r in await cur.fetchall() if int(r[0] or 0) > 0}
+                await con.execute("DELETE FROM art_generations WHERE chat_id=?", (int(cid),))
+                try:
+                    await con.execute("DELETE FROM sent_media_log WHERE chat_id=?", (int(cid),))
+                except sqlite3.OperationalError:
+                    pass
+                _unlink_originals(int(cid), all_mids)
+
     async def erase_locked(self, cid, mids=None):
+        from .telemetry import get_telemetry
         self.epoch += 1
         self.dropped += len(self.queue)
         self.queue.clear()
@@ -463,15 +592,20 @@ class Recorder:
         if mids:
             await self._erase_research(cid, mids)
             await self._erase_traces_for_mids(cid, mids)
+            await self._erase_art_generations(cid, mids)
             await con.executemany(
-                """UPDATE task_runs SET incomplete=1 WHERE turn_id IN
+                """UPDATE task_runs SET incomplete=1, incomplete_reason='erased' WHERE turn_id IN
                 (SELECT turn_id FROM trace_sources WHERE chat_id=? AND msg_id=?)""",
                 [(cid, m) for m in mids],
             )
         else:
             await con.execute("DELETE FROM research_steps WHERE chat_id=? OR ?=0", (cid, cid))
+            await self._erase_art_generations(cid, None)
             # Memory may be embedded in another participant's prompt in this chat.
-            await con.execute("UPDATE task_runs SET incomplete=1 WHERE chat_id=? OR ?=0", (cid, cid))
+            await con.execute(
+                "UPDATE task_runs SET incomplete=1, incomplete_reason='erased' WHERE chat_id=? OR ?=0",
+                (cid, cid),
+            )
             await con.execute(
                 """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
                 reasoning_preview='',suppressed_reason='redacted' WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1 AND (chat_id=? OR ?=0))""",
@@ -480,7 +614,35 @@ class Recorder:
         await con.execute(
             "DELETE FROM scene_evaluations WHERE turn_id IN (SELECT turn_id FROM task_runs WHERE incomplete=1)"
         )
+        tel = get_telemetry()
+        if tel is not None:
+            tel.scrub_chat_msgs(int(cid), mids)
         await self.prune_locked()
+
+
+async def is_origin_erased_locked(con, chat_id: int, msg_ids: list[int] | tuple[int, ...] = (), *, created_at: float = 0.0) -> bool:
+    """Return True if chat_id (whole chat erase after created_at) or any msg_id in msg_ids was explicitly erased."""
+    cid = int(chat_id or 0)
+    if not cid:
+        return False
+    cur = await con.execute(
+        "SELECT erased_at FROM erased_msg_origins WHERE chat_id IN (?, 0) AND msg_id = 0 ORDER BY erased_at DESC LIMIT 1",
+        (cid,),
+    )
+    row = await cur.fetchone()
+    if row is not None:
+        er_ts = float(row[0] or 0.0)
+        if created_at <= 0.0 or er_ts >= float(created_at):
+            return True
+    clean_ids = sorted({int(m) for m in (msg_ids or ()) if int(m or 0) > 0})
+    if not clean_ids:
+        return False
+    ph = ",".join("?" for _ in clean_ids)
+    cur2 = await con.execute(
+        f"SELECT 1 FROM erased_msg_origins WHERE chat_id = ? AND msg_id IN ({ph}) LIMIT 1",
+        [cid, *clean_ids],
+    )
+    return (await cur2.fetchone()) is not None
 
 
 async def save_receipts(con, cid, tid, ids, steps):

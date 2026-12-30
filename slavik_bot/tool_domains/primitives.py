@@ -910,10 +910,65 @@ def run_chat_sql_sync(
         mem, _ = _build_isolated_chat_memdb(db_path, chat_id, dataset_id)
         entry_lock = threading.Lock()
     else:
+        def _delta_append_memdb(mem_conn: sqlite3.Connection, old_max: int) -> bool:
+            """Append only newly arrived messages (msg_id > old_max) into cached :memory: DB in ~1-2ms instead of full rebuild."""
+            src_d = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+            src_d.row_factory = sqlite3.Row
+            try:
+                delta_rows = src_d.execute(
+                    """SELECT msg_id, ts, sender_id, sender_name, sender_username, reply_to_msg_id,
+                              text, media_type, media_desc, is_bot, thread_id
+                       FROM messages WHERE chat_id = ? AND msg_id > ? ORDER BY msg_id ASC""",
+                    (int(chat_id), int(old_max)),
+                ).fetchall()
+            finally:
+                src_d.close()
+            if not delta_rows:
+                return True
+            d_batch = []
+            for r in delta_rows:
+                rts = float(r["ts"] or 0.0)
+                dt_l = datetime.fromtimestamp(rts, TZ_LOCAL)
+                sun = str(r["sender_username"] or "")
+                is_own = int(bool(r["is_bot"]))
+                is_tgb = int(bool(sun.lower().endswith("bot")) and not is_own)
+                d_batch.append((
+                    int(r["msg_id"]), rts, dt_l.strftime("%Y-%m-%d %H:%M"), int(dt_l.hour),
+                    int(r["sender_id"] or 0), str(r["sender_name"] or ""), sun, r["reply_to_msg_id"],
+                    str(r["text"] or ""), str(r["media_type"] or ""), str(r["media_desc"] or ""),
+                    is_own, is_tgb, int(r["thread_id"] or 0),
+                ))
+            mem_conn.set_authorizer(None)
+            try:
+                mem_conn.execute("PRAGMA query_only = OFF")
+                mem_conn.executemany("INSERT OR REPLACE INTO chat_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", d_batch)
+                mem_conn.commit()
+            finally:
+                mem_conn.execute("PRAGMA query_only = ON")
+                mem_conn.set_authorizer(_sql_authorizer)
+            return True
+
         with _CHAT_SQL_LOCK:
             cached = _CHAT_SQL_CACHE.get(key)
             if cached and cached[1] == cur_cnt and cached[2] == cur_max and (now_m - cached[0]) < 120.0:
                 mem, entry_lock = cached[3], cached[4]
+            elif (
+                cached
+                and cur_cnt >= cached[1]
+                and cur_max > cached[2]
+                and (cur_cnt - cached[1]) <= 500
+                and (now_m - cached[0]) < 600.0
+            ):
+                mem, entry_lock = cached[3], cached[4]
+                try:
+                    with entry_lock:
+                        _delta_append_memdb(mem, int(cached[2]))
+                    _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem, entry_lock)
+                except Exception:
+                    evicted_conns.append((mem, entry_lock))
+                    mem, _ = _build_isolated_chat_memdb(db_path, chat_id, dataset_id)
+                    entry_lock = threading.Lock()
+                    _CHAT_SQL_CACHE[key] = (now_m, cur_cnt, cur_max, mem, entry_lock)
             else:
                 if cached:
                     evicted_conns.append((cached[3], cached[4]))
@@ -998,9 +1053,15 @@ async def exec_chat_sql(
     limit: int = 200,
     max_limit: int = 500,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(
-        run_chat_sql_sync, Path(db_path), int(chat_id), sql, params=params, limit=limit, max_limit=max_limit
-    )
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                run_chat_sql_sync, Path(db_path), int(chat_id), sql, params=params, limit=limit, max_limit=max_limit
+            ),
+            timeout=12.0,
+        )
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "SQL-запрос превысил таймаут (12с) — сузь выборку по дате или LIMIT."}
 
 
 # ==============================================================================

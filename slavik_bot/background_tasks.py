@@ -518,7 +518,8 @@ async def _finalize_scoped(
         try:
             sc_on = str(await db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
             sc_mode = str(await db.get_setting("style_coach_mode", "full") or "full").strip().lower()
-            if sc_on and sc_mode != "consult_only":
+            # v38.5: respect `adaptive` and `consult_only` — only run unconditional bg coach in `full` mode!
+            if sc_on and sc_mode == "full":
                 sc_mdl = (
                     str(eff_chat.get("style_coach_model_override") or "").strip()
                     or str(await db.get_setting("style_coach_model", DEFAULT_STYLE_COACH_MODEL) or "").strip()
@@ -1386,6 +1387,14 @@ class BackgroundTaskManager:
                             log.exception("Worker delivery receipts %s", jid)
                     if not job.finished_at:
                         job.finished_at = time.time()
+                    _ops = getattr(self.bot, "ops", None)
+                    if _ops is not None:
+                        _ops.update(
+                            jid,
+                            status=("done" if job.status == "done" else ("cancelled" if job.status == "cancelled" else "failed")),
+                            delivered_msg_ids=list(job.sent_msg_ids or ()),
+                            error=job.error[:180],
+                        )
                     emit_event(
                         "bg_task_finished",
                         chat_id=job.chat_id,
@@ -1401,6 +1410,19 @@ class BackgroundTaskManager:
                         echo_info=False,
                     )
 
+        _ops = getattr(self.bot, "ops", None)
+        if _ops is not None:
+            _ops.register(
+                op_id=jid,
+                kind="background_task",
+                chat_id=job.chat_id,
+                user_id=job.sender_id,
+                user_name=job.sender_name,
+                trigger_msg_id=int(job.msg_id or 0),
+                status="running",
+                summary=job.task[:160],
+                started_at=job.created_at,
+            )
         job._asyncio_task = asyncio.create_task(_runner(), name=f"bg_task_{jid}")
         return {
             "ok": True,

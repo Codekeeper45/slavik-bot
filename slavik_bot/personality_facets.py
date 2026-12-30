@@ -324,39 +324,64 @@ _BASE_TOKENS: frozenset[str] = frozenset({
 })
 
 
+def split_pins_and_affinities(
+    raw: Any,
+    *,
+    max_facets: int = MAX_ACTIVE_FACETS,
+    allow_nsfw: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Split chat facet config into `(hard_pins, soft_affinities)`.
+
+    Tokens prefixed with `~` (e.g. `~horny_spark`) are soft background inclinations:
+    active when the scene is neutral/compatible, but freely yielding whenever AI chooses
+    another dynamic facet or emotion (like `tired_sad`, `melancholy`, `polar_night`).
+    Plain tokens remain explicit hard pins.
+    """
+    if not raw:
+        return [], []
+    raw_tokens: list[str] = []
+    if isinstance(raw, str):
+        for part in re.split(r"[+,/|;\s]+", raw.strip()):
+            p = part.strip().strip("`\"'«»()[]").lower()
+            if p:
+                raw_tokens.append(p)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            p = str(item or "").strip().strip("`\"'«»()[]").lower()
+            if p:
+                raw_tokens.append(p)
+    pins: list[str] = []
+    affs: list[str] = []
+    seen: set[str] = set()
+    cap = max(1, min(MAX_ACTIVE_FACETS, int(max_facets)))
+    for tok in raw_tokens:
+        is_soft = tok.startswith("~")
+        clean_tok = tok.lstrip("~").strip()
+        if not clean_tok or clean_tok in _BASE_TOKENS:
+            continue
+        fid = FACET_ALIASES.get(clean_tok)
+        if fid and fid in SLAVIK_FACETS and fid not in seen:
+            if not allow_nsfw and fid in NSFW_ONLY_FACETS:
+                continue
+            seen.add(fid)
+            if is_soft:
+                affs.append(fid)
+            else:
+                pins.append(fid)
+            if len(pins) + len(affs) >= cap:
+                break
+    return pins, affs
+
+
 def normalize_facet_list(
     raw: Any,
     *,
     max_facets: int = MAX_ACTIVE_FACETS,
     allow_nsfw: bool = True,
 ) -> list[str]:
-    """Normalize a list or delimited string (`a+b+c`, `a, b`) into deduplicated valid facet IDs (<=3)."""
-    if not raw:
-        return []
-    tokens: list[str] = []
-    if isinstance(raw, str):
-        for part in re.split(r"[+,/|;\s]+", raw.strip()):
-            p = part.strip().strip("`\"'«»()[]").lower()
-            if p:
-                tokens.append(p)
-    elif isinstance(raw, (list, tuple, set)):
-        for item in raw:
-            p = str(item or "").strip().strip("`\"'«»()[]").lower()
-            if p:
-                tokens.append(p)
-    out: list[str] = []
-    cap = max(1, min(MAX_ACTIVE_FACETS, int(max_facets)))
-    for tok in tokens:
-        if tok in _BASE_TOKENS:
-            continue
-        fid = FACET_ALIASES.get(tok)
-        if fid and fid in SLAVIK_FACETS and fid not in out:
-            if not allow_nsfw and fid in NSFW_ONLY_FACETS:
-                continue
-            out.append(fid)
-            if len(out) >= cap:
-                break
-    return out
+    """Normalize a list or delimited string (`a+b+c`, `a, b`, `~a`) into deduplicated valid facet IDs (<=3)."""
+    pins, affs = split_pins_and_affinities(raw, max_facets=max_facets, allow_nsfw=allow_nsfw)
+    return (pins + affs)[: max(1, min(MAX_ACTIVE_FACETS, int(max_facets)))]
 
 
 def serialize_facet_list(facets: Sequence[str], *, allow_nsfw: bool = True) -> str:
