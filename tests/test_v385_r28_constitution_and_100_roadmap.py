@@ -220,7 +220,7 @@ def test_p02_operation_registry_crop_box_and_long_art_visibility():
 @pytest.mark.asyncio
 async def test_p03_constitutional_clean_outputs_and_bare_command_routing(tmp_path: Path):
     # 1. Verify no imperative prompt-hacks remain in core tool output modules
-    base = Path("/var/home/emir/Projects/slavik_bot/slavik_bot")
+    base = Path(__file__).resolve().parent.parent / "slavik_bot"
     forbidden_imperatives = [
         "НЕ пиши роботский отчёт — верни",
         "ОТПРАВЛЕНО В ЧАТ В ЭТОМ ЗАПУСКЕ (НЕ дублируй!)",
@@ -590,7 +590,7 @@ def test_p21_15_of_15_personas_decay_affinities_burst_and_kv_prefix_invariance()
 @pytest.mark.asyncio
 async def test_v385_kubik_hygiene_script_apply_and_reversible_rollback(tmp_path: Path):
     import sys
-    sys.path.insert(0, str(Path("/var/home/emir/Projects/slavik_bot/scripts")))
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
     import v385_kubik_hygiene as hyg
 
     db_file = tmp_path / "hyg.db"

@@ -38,6 +38,8 @@ def test_adaptive_style_coach_mode_gating_and_fast_model_selection():
         custom_llm_base_url="https://api.ikhdev.net/v1",
         custom_llm_api_key="test-key",
         custom_llm_models="qwen3.8-max-0902,deepseek-v4.1-flash-1214,glm-5.3-flash",
+        cliproxy_api_key="",
+        openai_api_key="",
     ))
     picked = sc.pick_adaptive_fast_coach_model("custom/qwen3.8-max-0902", llm, allow_nsfw=False)
     assert picked == "custom/deepseek-v4.1-flash-1214"
