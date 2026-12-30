@@ -211,6 +211,7 @@ class SandboxBridgeMixin:
                 width=int(args.get("width") or 1280),
                 height=int(args.get("height") or 800),
                 wait_ms=int(args.get("wait_ms") or 1500),
+                full_page=bool(args.get("full_page", False)),
             )
 
         if method == "ocr_vlm":
@@ -1229,6 +1230,42 @@ class SandboxBridgeMixin:
                 if _rt_row_f and bool(_rt_row_f.get("is_bot")):
                     return {"ok": False, "error": f"Нельзя отправлять файл реплаем на своё сообщение #{_req_rt_f}. Укажи #msg_id нужного участника."}
             _eff_rt_f = (_req_rt_f if _req_rt_f > 0 else (c.delivery_reply or None))
+            _ws_path_snap = str(args.get("path") or f"/workspace/{fp.name}")[:300]
+            _recipe_snap = (
+                "\n\n# --- cell ---\n".join(c.repl_code_history[-8:])[:24000]
+                if c.repl_code_history
+                else c.last_repl_code
+            )
+            _title_arg = str(args.get("title") or "").strip()[:120]
+            _perf_arg = str(args.get("performer") or "").strip()[:120]
+            _replace_mid = int(args.get("replace_msg_id") or 0)
+            _data_snap = bytes(data)
+            _fname_snap = bio.name
+
+            if _replace_mid > 0:
+                if c.client is None:
+                    return {"ok": False, "error": "Telegram-клиент недоступен для замены файла."}
+                _own_ok = False
+                if getattr(c, "db", None) is not None and hasattr(c.db, "get_message_by_id"):
+                    _r_row = await c.db.get_message_by_id(c.chat_id, _replace_mid)
+                    if _r_row:
+                        _own_ok = bool(_r_row.get("is_bot"))
+                if not _own_ok:
+                    try:
+                        _me_r = await c.client.get_me()
+                        _m_r = await c.client.get_messages(c.chat_id, ids=_replace_mid)
+                        if _m_r and _me_r and int(getattr(_m_r, "sender_id", 0) or 0) == int(_me_r.id):
+                            _own_ok = True
+                    except Exception:
+                        pass
+                if not _own_ok:
+                    return {
+                        "ok": False,
+                        "error": f"Нельзя заменить чужое сообщение #{_replace_mid} — можно обновлять только свой ранее отправленный файл.",
+                    }
+
+            bio_now = io.BytesIO(_data_snap)
+            bio_now.name = _fname_snap
             try:
                 _send_kw: dict[str, Any] = {
                     "caption": cap,
@@ -1249,20 +1286,34 @@ class SandboxBridgeMixin:
                 elif not is_voice and fp.suffix.lower() in AUDIO_EXTS:
                     from ..video_meme import probe_video_info
                     with tempfile.TemporaryDirectory(prefix="slavik_audp_") as td_a:
-                        tmp_a = Path(td_a) / bio.name
-                        tmp_a.write_bytes(data)
+                        tmp_a = Path(td_a) / bio_now.name
+                        tmp_a.write_bytes(_data_snap)
                         ai = await probe_video_info(tmp_a)
                     dur_a = max(1, int(round(float(ai.get("duration") or 1.0))))
                     _send_kw["attributes"] = [
                         DocumentAttributeAudio(
                             duration=dur_a,
                             voice=False,
-                            title=(str(args.get("title") or "").strip()[:120] or fp.stem),
-                            performer=(str(args.get("performer") or "").strip()[:120] or c.settings.bot_name),
+                            title=(_title_arg or fp.stem),
+                            performer=(_perf_arg or c.settings.bot_name),
                         )
                     ]
                     _send_kw["action"] = "record-audio"
-                sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
+                if _replace_mid > 0:
+                    _edit_kw: dict[str, Any] = {"file": bio_now}
+                    if cap is not None:
+                        _edit_kw["text"] = cap
+                    if force_original:
+                        _edit_kw["force_document"] = True
+                    if "attributes" in _send_kw:
+                        _edit_kw["attributes"] = _send_kw["attributes"]
+                    edited_msg = await c.sender.run_action_safe(
+                        c.chat_id,
+                        lambda: c.client.edit_message(c.chat_id, _replace_mid, **_edit_kw),
+                    )
+                    sent_id = int(getattr(edited_msg, "id", 0) or _replace_mid)
+                else:
+                    sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio_now, **_send_kw)
                 if getattr(c, "ledger", None) is not None and hasattr(c.ledger, "record_artifact"):
                     _ext_a = fp.suffix.lower()
                     _akind = (
@@ -1272,7 +1323,7 @@ class SandboxBridgeMixin:
                     c.ledger.record_artifact(
                         kind=_akind,
                         msg_id=int(sent_id or 0),
-                        path=bio.name,
+                        path=bio_now.name,
                         recipient_msg_id=int(_eff_rt_f or 0),
                     )
             except Exception as send_err:
@@ -1301,24 +1352,30 @@ class SandboxBridgeMixin:
             if img_mime and mtype == "document" and not force_original:
                 mtype = "photo"
             from ..flight import record
-            record("file.delivery",dict(sent_id=sent_id,format=mtype,name=bio.name,size=len(data)),artifact=f_sha,ok=bool(sent_id))
+            record("file.delivery", dict(sent_id=sent_id, format=mtype, name=bio_now.name, size=len(_data_snap), replaced=bool(_replace_mid)), artifact=f_sha, ok=bool(sent_id))
             if mtype == "document":
-                sz_lbl = f"{len(data) / 1024.0:.1f} КБ" if len(data) >= 1024 else f"{len(data)} Б"
+                sz_lbl = f"{len(_data_snap) / 1024.0:.1f} КБ" if len(_data_snap) >= 1024 else f"{len(_data_snap)} Б"
                 preview_ln = ""
-                ext_d = Path(bio.name or "").suffix.lower()
-                if len(data) <= 262_144 and ext_d in (".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".js", ".ts", ".html", ".css", ".log", ".ini", ".cfg", ".toml", ".sql"):
+                ext_d = Path(bio_now.name or "").suffix.lower()
+                if len(_data_snap) <= 262_144 and ext_d in (".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".py", ".js", ".ts", ".html", ".css", ".log", ".ini", ".cfg", ".toml", ".sql"):
                     try:
-                        txt_p = data[:4096].decode("utf-8", errors="ignore")
+                        txt_p = _data_snap[:4096].decode("utf-8", errors="ignore")
                         preview_ln = next((ln.strip() for ln in txt_p.splitlines() if ln.strip()), "")[:140]
                     except Exception:
                         preview_ln = ""
-                saved_desc = f"файл: {bio.name} ({sz_lbl})" + (f" | {preview_ln}" if preview_ln else "")
+                saved_desc = f"файл: {bio_now.name} ({sz_lbl})" + (f" | {preview_ln}" if preview_ln else "")
             else:
-                saved_desc = f"Из браузера ({bio.name})" if browser_file else f"Создано в python_repl ({bio.name})"
-            await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
+                saved_desc = f"Из браузера ({bio_now.name})" if browser_file else f"Создано в python_repl ({bio_now.name})"
+            if _replace_mid > 0 and getattr(c, "db", None) is not None and hasattr(c.db, "update_message_media_desc"):
+                try:
+                    await c.db.update_message_media_desc(c.chat_id, int(sent_id), saved_desc)
+                except Exception:
+                    pass
+            else:
+                await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
             # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
-            if not browser_file and img_mime and c.llm is not None and len(data) <= 6_000_000 and sent_id:
-                async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = bytes(data), _mime: str = img_mime, _bname: str = bio.name) -> None:
+            if not browser_file and img_mime and c.llm is not None and len(_data_snap) <= 6_000_000 and sent_id:
+                async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = _data_snap, _mime: str = img_mime, _bname: str = bio_now.name) -> None:
                     try:
                         from ..llm import resolve_vision_model
                         vis_mdl = await resolve_vision_model(c.db, c.chat, c.settings)
@@ -1349,34 +1406,38 @@ class SandboxBridgeMixin:
             already_sent_media = bool(c.sent_media_in_turn or c.replied_in_turn or c.sent_texts_in_turn)
             c.sent_media_in_turn = True
             c.sent_file_hashes_in_turn.add(f_sha)
-            c.sent_files_log_in_turn.append(f"{bio.name} (#{sent_id})")
+            _log_tag = f"{bio_now.name} (#{sent_id})"
+            if _log_tag not in c.sent_files_log_in_turn:
+                c.sent_files_log_in_turn.append(_log_tag)
             if sent_id:
                 c.verified_msg_ids.add(int(sent_id))
                 record_call_effect("sent_media_ids", [int(sent_id)])
                 # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
                 if not browser_file and c.memory_engine is not None:
                     try:
-                        ws_path_s = str(args.get("path") or f"/workspace/{fp.name}")[:300]
-                        full_recipe = "\n\n# --- cell ---\n".join(c.repl_code_history[-8:])[:24000] if c.repl_code_history else c.last_repl_code
                         await c.memory_engine.record_artifact_version(
                             chat_id=c.chat_id,
                             artifact_key=fp.stem[:64] or "artifact",
-                            file_path=ws_path_s,
-                            recipe_code=full_recipe,
+                            file_path=_ws_path_snap,
+                            recipe_code=_recipe_snap,
                             msg_id=int(sent_id),
-                            meta={"filename": bio.name, "media_type": mtype, "bytes": len(data), "owner_only": bool(c.is_owner)},
+                            meta={"filename": bio_now.name, "media_type": mtype, "bytes": len(_data_snap), "owner_only": bool(c.is_owner)},
                         )
                     except Exception as ae:
                         log.warning("record_artifact_version failed: %s", ae)
             if cap:
                 c.sent_media_caption_in_turn = True
-                c.sent_texts_in_turn.append(cap)
-            if already_sent_media and c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
+                if cap not in c.sent_texts_in_turn:
+                    c.sent_texts_in_turn.append(cap)
+            if not _replace_mid and already_sent_media and c.quotas is not None and hasattr(c.quotas, "record_extra_outgoing"):
                 try:
                     await c.quotas.record_extra_outgoing(c.chat_id, delta_msg=1)
                 except Exception:
                     pass
-            return {"ok": True, "sent_msg_id": sent_id, "caption_sent": bool(cap)}
+            out_send: dict[str, Any] = {"ok": True, "sent_msg_id": sent_id, "caption_sent": bool(cap)}
+            if _replace_mid > 0:
+                out_send["replaced_msg_id"] = int(sent_id)
+            return out_send
 
         if method == "list_artifacts":
             if c.memory_engine is None:
@@ -2441,6 +2502,43 @@ class SandboxBridgeMixin:
 
         raise ValueError(f"Неизвестный RPC метод песочницы: {method}")
 
+    _HTML_BROWSER_IMAGE_CACHE: Optional[str] = None
+
+    @classmethod
+    async def _resolve_html_browser_image(cls, docker_bin: str) -> str:
+        """Discover a local Playwright/Camoufox Docker image for zero-network HTML+JS verification."""
+        env_img = str(os.environ.get("SLAVIK_HTML_BROWSER_IMAGE") or "").strip()
+        if env_img:
+            return env_img
+        if cls._HTML_BROWSER_IMAGE_CACHE:
+            return cls._HTML_BROWSER_IMAGE_CACHE
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            if proc.returncode != 0:
+                return ""
+            imgs = [ln.strip() for ln in (out_b or b"").decode("utf-8", errors="replace").splitlines() if ln.strip() and "<none>" not in ln]
+        except Exception:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            return ""
+        # Preserve `docker images` recency order (newest first, avoiding string sort pitfalls like -9 > -10)
+        slavik_imgs = [i for i in imgs if i.startswith("slavik-browser:")]
+        camo_imgs = [i for i in imgs if i.startswith("ghcr.io/jo-inc/camofox-browser:")]
+        chosen = (slavik_imgs or camo_imgs or [""])[0]
+        if chosen:
+            cls._HTML_BROWSER_IMAGE_CACHE = chosen
+        return chosen
+
     async def _do_render_html_browser(
         self,
         *,
@@ -2449,10 +2547,13 @@ class SandboxBridgeMixin:
         width: int = 1280,
         height: int = 800,
         wait_ms: int = 1500,
+        full_page: bool = False,
     ) -> dict[str, Any]:
-        """P1-17: Render a workspace HTML file to PNG inside an isolated one-shot locked-down Docker container
+        """Render & inspect a workspace HTML file inside an isolated one-shot locked-down Docker container
         (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`).
-        Never executes untrusted HTML/JS on the host or via `--no-sandbox` Chromium!"""
+        Prefers a real headless Camoufox/Playwright browser (`js_executed=True`, console/page errors,
+        DOM layout metrics, localStorage via container-local loopback) and falls back cleanly to
+        container WeasyPrint (`js_executed=False`) if no browser image is installed."""
         c = self.ctx
         if c.sandbox is None:
             return {"ok": False, "error": "sandbox_unavailable"}
@@ -2464,7 +2565,7 @@ class SandboxBridgeMixin:
             return {"ok": False, "error": "container_render_unavailable: docker_not_found"}
 
         ws_root = self._ws_root().resolve()
-        src = c.sandbox.resolve_workspace_path(scope_for(c), path, is_owner=c.is_owner, for_write=False)
+        src, allowed_src_root = c.sandbox.resolve_workspace_read(scope_for(c), path, is_owner=c.is_owner)
         if not src.is_file() or src.is_symlink() or src.suffix.lower() not in (".html", ".htm"):
             return {"ok": False, "error": "invalid_html_path"}
         if src.stat().st_size > 8 * 1024 * 1024:
@@ -2472,6 +2573,7 @@ class SandboxBridgeMixin:
 
         vw = max(240, min(2400, int(width or 1280)))
         vh = max(240, min(2400, int(height or 800)))
+        eff_wait_ms = max(50, min(5000, int(wait_ms if wait_ms is not None else 1500)))
         out_name = _safe_fname(output, f"preview_{src.stem}.png")
         if not out_name.lower().endswith(".png"):
             out_name += ".png"
@@ -2481,6 +2583,133 @@ class SandboxBridgeMixin:
             ".woff", ".woff2", ".ttf", ".otf", ".json",
         })
         from ..sandbox_repl import SANDBOX_IMAGE
+
+        node_browser_script = r"""
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+const { firefox } = require("/app/node_modules/playwright-core");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+  ".webp": "image/webp", ".gif": "image/gif", ".woff": "font/woff", ".woff2": "font/woff2",
+  ".ttf": "font/ttf", ".otf": "font/otf",
+};
+
+const [entryName, vwRaw, vhRaw, waitRaw, fullRaw] = process.argv.slice(1);
+const vw = parseInt(vwRaw, 10) || 1280;
+const vh = parseInt(vhRaw, 10) || 800;
+const waitMs = Math.max(50, Math.min(5000, parseInt(waitRaw, 10) || 1500));
+const fullPage = fullRaw === "1";
+const inRoot = path.resolve("/in");
+const missingLocalAssets = [];
+
+const server = http.createServer((req, res) => {
+  try {
+    const clean = decodeURIComponent((req.url || "/").split("?")[0]).replace(/^\/+/, "") || entryName;
+    const fp = path.resolve(inRoot, clean);
+    if (fp !== inRoot && !fp.startsWith(inRoot + path.sep)) {
+      res.writeHead(403); return res.end("forbidden");
+    }
+    if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+      if (missingLocalAssets.length < 15 && !missingLocalAssets.includes(clean)) {
+        missingLocalAssets.push(clean.slice(0, 160));
+      }
+      res.writeHead(404); return res.end("not found");
+    }
+    const ext = path.extname(fp).toLowerCase();
+    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+    fs.createReadStream(fp).pipe(res);
+  } catch (e) {
+    res.writeHead(500); res.end("err");
+  }
+});
+
+const hardTimer = setTimeout(() => {
+  console.error("browser_hard_timeout");
+  process.exit(3);
+}, 27000);
+
+(async () => {
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = server.address().port;
+  const execPath = "/root/.cache/camoufox/camoufox-bin";
+  const launchOpts = { headless: true, args: ["--headless"] };
+  if (fs.existsSync(execPath)) launchOpts.executablePath = execPath;
+  const browser = await firefox.launch(launchOpts);
+  try {
+    const context = await browser.newContext({ viewport: { width: vw, height: vh }, deviceScaleFactor: 1 });
+    const page = await context.newPage();
+    const consoleErrors = [];
+    const pageErrors = [];
+    const blockedExternal = [];
+    await page.route("**/*", (route) => {
+      const u = route.request().url();
+      if (u.startsWith(`http://127.0.0.1:${port}/`) || u.startsWith("data:") || u.startsWith("blob:")) {
+        return route.continue();
+      }
+      if (blockedExternal.length < 10) blockedExternal.push(u.slice(0, 160));
+      return route.abort();
+    });
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && consoleErrors.length < 15) {
+        consoleErrors.push(String(msg.text() || "").slice(0, 240));
+      }
+    });
+    page.on("pageerror", (err) => {
+      if (pageErrors.length < 15) {
+        pageErrors.push(String(err && err.message ? err.message : err).slice(0, 240));
+      }
+    });
+    await page.goto(`http://127.0.0.1:${port}/${encodeURIComponent(entryName)}`, {
+      waitUntil: "load",
+      timeout: 12000,
+    });
+    await page.waitForTimeout(waitMs);
+    const metrics = await page.evaluate(() => {
+      const de = document.documentElement;
+      const body = document.body;
+      const sw = Math.max(de ? de.scrollWidth : 0, body ? body.scrollWidth : 0);
+      const cw = de ? de.clientWidth : window.innerWidth;
+      const sh = Math.max(de ? de.scrollHeight : 0, body ? body.scrollHeight : 0);
+      const textLen = (body && body.innerText ? body.innerText.trim().length : 0);
+      const interactive = document.querySelectorAll('button,a[href],input,select,textarea,[role="button"]').length;
+      return {
+        title: String(document.title || "").slice(0, 120),
+        scroll_width: sw,
+        client_width: cw,
+        scroll_height: sh,
+        overflow_x: sw > cw + 1,
+        dom_text_chars: textLen,
+        interactive_elements: interactive,
+      };
+    });
+    await page.screenshot({ path: "/out/shot.png", type: "png", fullPage });
+    fs.writeFileSync(
+      "/out/meta.json",
+      JSON.stringify({
+        ...metrics,
+        console_errors: consoleErrors,
+        page_errors: pageErrors,
+        blocked_external_urls: blockedExternal,
+        missing_local_assets: missingLocalAssets,
+      })
+    );
+  } finally {
+    clearTimeout(hardTimer);
+    await browser.close().catch(() => {});
+    server.close();
+  }
+})().catch((err) => {
+  clearTimeout(hardTimer);
+  server.close();
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
 
         render_script = (
             "import pathlib, sys, fitz, weasyprint\n"
@@ -2493,11 +2722,17 @@ class SandboxBridgeMixin:
             "    pix = doc[0].get_pixmap(dpi=144)\n"
             "    pix.save('/out/shot.png')\n"
         )
+        renderer_used = "container_weasyprint"
+        js_executed = False
+        browser_meta: dict[str, Any] = {}
+        fallback_reason = ""
+
         with tempfile.TemporaryDirectory(prefix="slavik_html_shot_") as td:
             td_p = Path(td)
             staged_dir = td_p / "site"
             out_dir = td_p / "out"
             out_png = out_dir / "shot.png"
+            out_meta = out_dir / "meta.json"
             staged_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -2506,67 +2741,197 @@ class SandboxBridgeMixin:
             except Exception:
                 pass
 
-            # Copy target HTML + safe sibling local assets (no symlinks, bounded size)
+            # Copy target HTML + safe local asset tree (subdirectories included, O_NOFOLLOW safe reads, bounded size)
             src_parent = src.parent.resolve()
             copied_bytes = 0
             copied_files = 0
             staged_html = staged_dir / src.name
-            raw_html = src.read_bytes()
+            try:
+                raw_html = safe_read_workspace(src, max_bytes=8 * 1024 * 1024, root=allowed_src_root)
+            except Exception:
+                return {"ok": False, "error": "invalid_html_path"}
             staged_html.write_bytes(raw_html)
             copied_bytes += len(raw_html)
             copied_files += 1
-            if src_parent.is_relative_to(ws_root):
-                for item in sorted(src_parent.iterdir()):
-                    if copied_files >= 40 or copied_bytes >= 12 * 1024 * 1024:
-                        break
-                    if item == src or item.is_symlink() or not item.is_file():
-                        continue
-                    if item.suffix.lower() not in asset_exts:
-                        continue
+            if src_parent.is_relative_to(allowed_src_root):
+                walk_queue: list[tuple[Path, int]] = [(src_parent, 0)]
+                while walk_queue and copied_files < 40 and copied_bytes < 12 * 1024 * 1024:
+                    cur_dir, depth = walk_queue.pop(0)
                     try:
-                        sz = item.stat().st_size
-                        if sz <= 0 or sz > 4 * 1024 * 1024 or (copied_bytes + sz) > 12 * 1024 * 1024:
-                            continue
-                        (staged_dir / item.name).write_bytes(item.read_bytes())
-                        copied_bytes += sz
-                        copied_files += 1
-                    except Exception:
+                        entries = sorted(cur_dir.iterdir())
+                    except OSError:
                         continue
+                    for item in entries:
+                        if copied_files >= 40 or copied_bytes >= 12 * 1024 * 1024:
+                            break
+                        if item == src or item.is_symlink():
+                            continue
+                        if item.is_dir():
+                            if depth < 4 and item.name not in (".git", "node_modules", "__pycache__", ".venv"):
+                                try:
+                                    if item.resolve().is_relative_to(allowed_src_root):
+                                        walk_queue.append((item, depth + 1))
+                                except OSError:
+                                    pass
+                            continue
+                        if not item.is_file() or item.suffix.lower() not in asset_exts:
+                            continue
+                        try:
+                            rel_p = item.relative_to(src_parent)
+                            raw_asset = safe_read_workspace(item, max_bytes=4 * 1024 * 1024, root=allowed_src_root)
+                            sz = len(raw_asset)
+                            if sz <= 0 or (copied_bytes + sz) > 12 * 1024 * 1024:
+                                continue
+                            dst_asset = staged_dir / rel_p
+                            dst_asset.parent.mkdir(parents=True, exist_ok=True)
+                            dst_asset.write_bytes(raw_asset)
+                            copied_bytes += sz
+                            copied_files += 1
+                        except Exception:
+                            continue
 
-            cmd = [
-                docker_bin, "run", "--rm",
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--memory=512m",
-                "--memory-swap=512m",
-                "--cpus=1.0",
-                "--pids-limit=32",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
-                "-v", f"{staged_dir}:/in:ro",
-                "-v", f"{out_dir}:/out:rw",
-                SANDBOX_IMAGE,
-                "python3", "-c", render_script, src.name, str(vw), str(vh),
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=25.0)
-            except asyncio.TimeoutError:
+            _cname_prefix = str(getattr(c.sandbox, "container_prefix", "") or "slavik-repl-")
+
+            async def _cleanup_container(cname: str) -> None:
+                if hasattr(c.sandbox, "_force_rm_container"):
+                    try:
+                        await c.sandbox._force_rm_container(cname)
+                        return
+                    except Exception:
+                        pass
                 try:
-                    proc.kill()
-                    await proc.wait()
+                    rm_p = await asyncio.create_subprocess_exec(
+                        docker_bin, "rm", "-f", cname,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(rm_p.wait(), timeout=5.0)
                 except Exception:
                     pass
-                return {"ok": False, "error": "container_render_timeout"}
 
-            if proc.returncode != 0 or not out_png.is_file() or out_png.stat().st_size < 64:
-                err_s = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:200]
-                return {"ok": False, "error": f"container_render_failed(rc={proc.returncode}): {err_s}"}
+            browser_img = await self._resolve_html_browser_image(docker_bin)
+            if browser_img:
+                governor = getattr(c.sandbox, "governor", None)
+                from contextlib import asynccontextmanager
+
+                @asynccontextmanager
+                async def _null_token():
+                    yield True
+
+                reserve_cm = governor.reserve("browser_session", wait=False) if governor is not None else _null_token()
+                b_cname = f"{_cname_prefix}htmlb-{uuid.uuid4().hex[:10]}"
+                browser_cmd = [
+                    docker_bin, "run", "--rm", "--pull=never",
+                    "--name", b_cname,
+                    "--network=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--memory=1024m",
+                    "--memory-swap=1024m",
+                    "--cpus=2.0",
+                    "--pids-limit=256",
+                    "--tmpfs", "/tmp:rw,nosuid,size=256m",
+                    "--tmpfs", "/dev/shm:rw,nosuid,noexec,size=128m",
+                    "-e", "HOME=/tmp",
+                    "-e", "XDG_CONFIG_HOME=/tmp",
+                    "-e", "XDG_CACHE_HOME=/tmp",
+                    "-e", "MOZ_HEADLESS=1",
+                    "-v", f"{staged_dir}:/in:ro",
+                    "-v", f"{out_dir}:/out:rw",
+                    "--entrypoint", "node",
+                    browser_img,
+                    "-e", node_browser_script,
+                    "--", src.name, str(vw), str(vh), str(eff_wait_ms), ("1" if full_page else "0"),
+                ]
+                async with reserve_cm as b_token:
+                    if b_token is None:
+                        fallback_reason = "browser_slot_busy_or_low_ram"
+                    else:
+                        bproc = None
+                        try:
+                            bproc = await asyncio.create_subprocess_exec(
+                                *browser_cmd,
+                                stdout=asyncio.subprocess.DEVNULL,
+                                stderr=asyncio.subprocess.PIPE,
+                            )
+                            _, b_stderr = await asyncio.wait_for(bproc.communicate(), timeout=30.0)
+                        except asyncio.TimeoutError:
+                            fallback_reason = "browser_render_timeout"
+                        else:
+                            if bproc.returncode == 0 and out_png.is_file() and out_png.stat().st_size >= 64:
+                                renderer_used = "container_camoufox"
+                                js_executed = True
+                                if out_meta.is_file():
+                                    try:
+                                        browser_meta = json.loads(out_meta.read_text(encoding="utf-8"))
+                                    except Exception:
+                                        browser_meta = {}
+                            else:
+                                err_b = (b_stderr or b"").decode("utf-8", errors="replace").strip()[:180]
+                                fallback_reason = f"browser_render_failed(rc={bproc.returncode}): {err_b}"
+                                try:
+                                    out_png.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                        finally:
+                            if bproc is not None and bproc.returncode is None:
+                                try:
+                                    bproc.kill()
+                                    await asyncio.shield(bproc.wait())
+                                except Exception:
+                                    pass
+                                try:
+                                    await asyncio.shield(_cleanup_container(b_cname))
+                                except Exception:
+                                    pass
+            else:
+                fallback_reason = "browser_image_unavailable"
+
+            if not js_executed:
+                w_cname = f"{_cname_prefix}htmlw-{uuid.uuid4().hex[:10]}"
+                cmd = [
+                    docker_bin, "run", "--rm", "--pull=never",
+                    "--name", w_cname,
+                    "--network=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--memory=512m",
+                    "--memory-swap=512m",
+                    "--cpus=1.0",
+                    "--pids-limit=32",
+                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
+                    "-v", f"{staged_dir}:/in:ro",
+                    "-v", f"{out_dir}:/out:rw",
+                    SANDBOX_IMAGE,
+                    "python3", "-c", render_script, src.name, str(vw), str(vh),
+                ]
+                proc = None
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+                except asyncio.TimeoutError:
+                    return {"ok": False, "error": "container_render_timeout"}
+                finally:
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            proc.kill()
+                            await asyncio.shield(proc.wait())
+                        except Exception:
+                            pass
+                        try:
+                            await asyncio.shield(_cleanup_container(w_cname))
+                        except Exception:
+                            pass
+
+                if proc.returncode != 0 or not out_png.is_file() or out_png.stat().st_size < 64:
+                    err_s = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:200]
+                    return {"ok": False, "error": f"container_render_failed(rc={proc.returncode}): {err_s}"}
 
             png_bytes = out_png.read_bytes()
             if len(png_bytes) > 20 * 1024 * 1024:
@@ -2578,14 +2943,35 @@ class SandboxBridgeMixin:
 
         dest = c.sandbox.resolve_workspace_path(scope_for(c), out_name, is_owner=c.is_owner, for_write=True)
         safe_write_workspace(dest, png_bytes, root=ws_root)
-        return {
+        result_out: dict[str, Any] = {
             "ok": True,
             "path": f"/workspace/{dest.name}",
             "width": int(real_w),
             "height": int(real_h),
             "bytes": len(png_bytes),
-            "renderer": "container_weasyprint",
-            "js_executed": False,
+            "renderer": renderer_used,
+            "js_executed": js_executed,
+            "full_page": bool(full_page) if js_executed else False,
         }
+        if js_executed and browser_meta:
+            result_out.update({
+                "console_errors": list(browser_meta.get("console_errors") or [])[:15],
+                "page_errors": list(browser_meta.get("page_errors") or [])[:15],
+                "scroll_width": int(browser_meta.get("scroll_width") or real_w),
+                "client_width": int(browser_meta.get("client_width") or vw),
+                "scroll_height": int(browser_meta.get("scroll_height") or real_h),
+                "overflow_x": bool(browser_meta.get("overflow_x", False)),
+                "dom_text_chars": int(browser_meta.get("dom_text_chars") or 0),
+                "interactive_elements": int(browser_meta.get("interactive_elements") or 0),
+            })
+            if browser_meta.get("title"):
+                result_out["title"] = str(browser_meta["title"])[:120]
+            if browser_meta.get("blocked_external_urls"):
+                result_out["blocked_external_urls"] = list(browser_meta["blocked_external_urls"])[:10]
+            if browser_meta.get("missing_local_assets"):
+                result_out["missing_local_assets"] = list(browser_meta["missing_local_assets"])[:15]
+        elif fallback_reason:
+            result_out["browser_fallback_reason"] = fallback_reason
+        return result_out
 
     # ---------- Shared guarded actions (direct tools + sandbox RPC) ----------

@@ -3552,7 +3552,7 @@ class ArtPipeline:
             ref_entries: list[dict[str, Any]] = []
             seen_uids: set[int] = set()
 
-            # 1. Explicit agent-selected visual refs FIRST (NEVER evicted by auto-avatars out of the 6-image cap!)
+            # 1. Explicit agent-selected visual refs FIRST (fair reservation with requested avatars happens below)
             slots: list[int] = []
             slot_n = 0
 
@@ -3624,6 +3624,7 @@ class ArtPipeline:
                         ref_entries.append({
                             "kind": "chat_msg",
                             "msg_id": int(mid),
+                            "chat_id": _src_cid_m,
                             "label": str((mr_db or {}).get("sender_name") or "")[:24],
                         })
                         ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}{desc_part}) — {dir_s}")
@@ -3652,6 +3653,7 @@ class ArtPipeline:
                         "kind": "vault",
                         "media_id": int(mv_id),
                         "source_msg_id": int(item.get("source_msg_id") or 0),
+                        "chat_id": int(item.get("chat_id") or job.chat_id),
                         "title": v_title[:35],
                         })
                         desc_part = "" if (edit_mode and slot_n == 1) else (f" [depicts: {v_vis}]" if v_vis else f" [{v_title}]")
@@ -3693,8 +3695,9 @@ class ArtPipeline:
                     ref_labels.append(f"Reference image #{slot_n} (curated image {p.name}) — {dir_s}")
                     gen_ref_labels.append(f"Image #{slot_n}: {dir_s}")
 
-            gaps = _reference_gaps(slot_n, slots, edit_mode)
-            gaps_en = _reference_gaps_en(slot_n, slots, reindexed=True)
+            ex_slot_max = slot_n
+            gaps = _reference_gaps(ex_slot_max, slots, edit_mode)
+            gaps_en = _reference_gaps_en(ex_slot_max, slots, reindexed=True)
             if gaps:
                 pre_ref_context.insert(0, gaps)
                 ref_sources.append(gaps)
@@ -3795,13 +3798,50 @@ class ArtPipeline:
                         unresolved_people.append(name_r or str(pname))
                 elif not resolved:
                     unresolved_people.append(str(pname))
-            # Index avatars by unique slot key so two members sharing display_name never overwrite each other
-            av_keys = [str(i) for i in range(len(pending_avs))]
-            _, av_single_k, av_sheets_k, av_dropped_k = layout_ref_slots_multi(["x"] * len(ref_images), av_keys)
+            # Index explicit refs & avatars by tagged slot keys so fair reservation never drops 100% of avatars
+            ex_count = len(ref_images)
+            ex_keys = [f"ex:{i}" for i in range(ex_count)]
+            av_keys = [f"av:{i}" for i in range(len(pending_avs))]
+            ex_keep_k, av_single_k, av_sheets_k, dropped_k = layout_ref_slots_multi(ex_keys, av_keys)
+            keep_ex_n = len(ex_keep_k)
+            dropped_ex_sources: list[str] = []
+            if keep_ex_n < ex_count:
+                dropped_ex_sources = list(ref_sources[keep_ex_n:ex_count])
+                dropped_ex_entries = list(ref_entries[keep_ex_n:ex_count])
+                trailing_sources = [s for s in ref_sources[ex_count:] if s != gaps]
+                ref_images = ref_images[:keep_ex_n]
+                slots = slots[:keep_ex_n]
+                ref_entries = ref_entries[:keep_ex_n]
+                ref_labels = ref_labels[:keep_ex_n]
+                gen_ref_labels = gen_ref_labels[:keep_ex_n]
+                ref_sources = ref_sources[:keep_ex_n] + trailing_sources
+                # Strip displaced explicit refs + old gap line from pre_ref_context so Prompt Master stays 100% truthful
+                old_gaps = gaps
+                drop_prefixes: list[str] = []
+                for de in dropped_ex_entries:
+                    dk_e = str(de.get("kind") or "")
+                    if dk_e == "chat_msg" and de.get("msg_id"):
+                        drop_prefixes.append(f"сообщ.#{int(de['msg_id'])}")
+                    elif dk_e == "vault" and de.get("media_id"):
+                        drop_prefixes.append(f"сейф#{int(de['media_id'])}")
+                    elif dk_e == "web_url" and de.get("url"):
+                        drop_prefixes.append(f"веб-реф ({str(de['url'])[:80]})")
+                    elif dk_e == "file" and de.get("name"):
+                        drop_prefixes.append(f"локальный файл ({str(de['name'])[:60]})")
+                pre_ref_context = [
+                    rc for rc in pre_ref_context
+                    if rc != old_gaps and not any(rc.startswith(dp) for dp in drop_prefixes)
+                ]
+                # Keep slot_n monotonically increasing (NEVER reuse displaced explicit slot numbers for avatars!)
+                gaps = _reference_gaps(ex_slot_max, slots, edit_mode)
+                gaps_en = _reference_gaps_en(ex_slot_max, slots, reindexed=True)
+                if gaps:
+                    pre_ref_context.insert(0, gaps)
+                    ref_sources.append(gaps)
             loaded_av_names: list[str] = []
             self_av_slot_num = 0
             for sk in av_single_k:
-                _uid_s, nm, un_s, lbl, av, is_me_av = pending_avs[int(sk)]
+                _uid_s, nm, un_s, lbl, av, is_me_av = pending_avs[int(sk.split(":", 1)[1])]
                 ref_images.append(av)
                 slot_n += 1
                 slots.append(slot_n)
@@ -3829,7 +3869,7 @@ class ArtPipeline:
             for sh_idx, sheet_keys in enumerate(av_sheets_k, 1):
                 if not sheet_keys:
                     continue
-                sheet_items = [pending_avs[int(sk)] for sk in sheet_keys]
+                sheet_items = [pending_avs[int(sk.split(":", 1)[1])] for sk in sheet_keys]
                 sheet_img, ok_idxs, fail_idxs = await asyncio.to_thread(
                     make_avatar_cast_sheet_detailed,
                     [(nm, av[0], av[1]) for _u, nm, _un, _lbl, av, _ime in sheet_items],
@@ -3855,10 +3895,13 @@ class ArtPipeline:
                 for _u, nm, un_s, _lbl, _av, _ime in ok_items:
                     loaded_av_names.append(nm)
                     ref_entries.append({"kind": "avatar", "name": nm, "username": un_s, "user_id": _u, "cast_sheet": True, "slot": slot_n})
-            for sk in av_dropped_k:
-                nm = pending_avs[int(sk)][1]
-                ref_sources.append(f"НЕ влез: аватар {nm}")
-                unresolved_people.append(nm)
+            for src_d in dropped_ex_sources:
+                ref_sources.append(f"НЕ влез (слот уступил аватарам): {src_d}")
+            for dk in dropped_k:
+                if dk.startswith("av:"):
+                    nm = pending_avs[int(dk.split(":", 1)[1])][1]
+                    ref_sources.append(f"НЕ влез: аватар {nm}")
+                    unresolved_people.append(nm)
             job_avatar_people = list(dict.fromkeys(loaded_av_names))
             job.avatars = {"loaded": job_avatar_people, "unresolved": list(dict.fromkeys(unresolved_people))}
             expected_people_all: list[str] = list(dict.fromkeys(job_avatar_people + unresolved_people))
@@ -4579,6 +4622,29 @@ class ArtPipeline:
                         delivered_msg_ids=[int(sent_id)],
                     )
                 try:
+                    # Compute parent_art_msg_id strictly from the FINAL actually-used refs (after fair-slot trim,
+                    # drop_ref_slots, and degraded_no_refs), restricted to same-chat art_generations!
+                    eff_parent_art_mid = 0
+                    if ref_entries:
+                        slot1_entry = next(
+                            (e for e in ref_entries if isinstance(e, dict) and int(e.get("slot") or 0) == 1),
+                            ref_entries[0] if isinstance(ref_entries[0], dict) else None,
+                        )
+                        if isinstance(slot1_entry, dict):
+                            s1_kind = str(slot1_entry.get("kind") or "")
+                            s1_cid = int(slot1_entry.get("chat_id") or job.chat_id)
+                            cand_pmid = 0
+                            if s1_cid == int(job.chat_id):
+                                if s1_kind == "chat_msg":
+                                    cand_pmid = int(slot1_entry.get("msg_id") or 0)
+                                elif s1_kind == "vault":
+                                    cand_pmid = int(slot1_entry.get("source_msg_id") or 0)
+                            if cand_pmid > 0 and (edit_mode or s1_kind in ("chat_msg", "vault")):
+                                try:
+                                    if await self.db.get_art_generation(job.chat_id, cand_pmid):
+                                        eff_parent_art_mid = cand_pmid
+                                except Exception:
+                                    pass
                     await self.db.save_art_generation(
                         chat_id=job.chat_id,
                         msg_id=int(sent_id),
@@ -4593,6 +4659,7 @@ class ArtPipeline:
                         participants=all_pnames,
                         qa_verdict=job.qa_verdict or "off",
                         source_msg_id=int((job.ask or {}).get("msg_id") or reply_to_msg_id or 0),
+                        parent_art_msg_id=eff_parent_art_mid,
                         chain_spec=job.chain_spec,
                         created_at_origin=float(job.created_at or 0.0),
                         plan={

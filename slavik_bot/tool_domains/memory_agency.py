@@ -226,8 +226,9 @@ async def handle_memory_tool(
                     if isinstance(ro, dict):
                         if ro.get("msg_id") and str(ro.get("msg_id")).isdigit():
                             mids_r.add(int(ro["msg_id"]))
-                        if ro.get("vault_id") and str(ro.get("vault_id")).isdigit():
-                            vids_r.add(int(ro["vault_id"]))
+                        vid_val = ro.get("vault_id") or ro.get("media_id")
+                        if vid_val and str(vid_val).isdigit():
+                            vids_r.add(int(vid_val))
                 return mids_r, vids_r
 
             recent_ags: list[dict[str, Any]] = []
@@ -273,9 +274,32 @@ async def handle_memory_tool(
                             if target_mid in r_mids:
                                 art_rows.append(ag)
 
-                # Expand strictly via EXPLICIT lineage links (ref msg_id, shared edit source ref, same job_id, direct reply chain).
+                # Expand strictly via EXPLICIT lineage links (parent_art_msg_id, ref msg_id, shared edit source ref, same job_id, direct reply chain).
                 # NEVER merge unrelated drawings merely because their timestamps are close!
                 if art_rows:
+                    # Walk explicit parent_art_msg_id ancestors even if older than recent_ags window (up to 8 hops)
+                    if hasattr(c.db, "get_art_generation"):
+                        anc_queue = [int(a.get("parent_art_msg_id") or 0) for a in art_rows if int(a.get("parent_art_msg_id") or 0) > 0]
+                        anc_seen: set[int] = set(ag_by_mid.keys())
+                        anc_hops = 0
+                        while anc_queue and anc_hops < 8:
+                            p_aid = anc_queue.pop(0)
+                            if p_aid <= 0 or p_aid in anc_seen:
+                                continue
+                            anc_seen.add(p_aid)
+                            anc_hops += 1
+                            try:
+                                ag_anc = await c.db.get_art_generation(c.chat_id, p_aid)
+                            except Exception:
+                                ag_anc = None
+                            if ag_anc:
+                                am_anc = int(ag_anc.get("msg_id") or 0)
+                                if am_anc > 0:
+                                    ag_by_mid[am_anc] = ag_anc
+                                    next_p = int(ag_anc.get("parent_art_msg_id") or 0)
+                                    if next_p > 0 and next_p not in anc_seen:
+                                        anc_queue.append(next_p)
+
                     reply_parent_cache: dict[int, int] = {}
                     for mid_k in ag_by_mid:
                         try:
@@ -302,6 +326,7 @@ async def handle_memory_tool(
                                 continue
                             c_mids, c_vids = _extract_ref_keys(cand_ag)
                             c_job = str(cand_ag.get("job_id") or "").strip()
+                            c_parent = int(cand_ag.get("parent_art_msg_id") or 0)
                             cites_us = bool(c_mids & linked_ids)
                             we_cite_it = any(cand_mid in _extract_ref_keys(a)[0] for a in cur_nodes)
                             same_job = bool(c_job and c_job in cur_jobs)
@@ -313,7 +338,11 @@ async def handle_memory_tool(
                                 cand_ag.get("edit_mode")
                                 and ((c_mids & cur_edit_src_mids) or (c_vids & cur_edit_src_vids))
                             )
-                            if cites_us or we_cite_it or same_job or reply_linked or shared_edit_src:
+                            parent_linked = (
+                                (c_parent > 0 and c_parent in linked_ids)
+                                or any(int(a.get("parent_art_msg_id") or 0) == cand_mid for a in cur_nodes)
+                            )
+                            if cites_us or we_cite_it or same_job or reply_linked or shared_edit_src or parent_linked:
                                 linked_ids.add(cand_mid)
                                 art_rows.append(cand_ag)
                                 changed = True
@@ -331,29 +360,98 @@ async def handle_memory_tool(
                 if not art_rows:
                     gaps.append(f"по запросу «{q_m}» в журнале art_generations совпадений не найдено (посторонние арты не подставлены)")
             else:
-                art_rows = recent_ags[:5]
+                art_rows = recent_ags[-5:]
 
             art_rows.sort(key=lambda x: int(x.get("msg_id") or 0))
+            lineage_mids = {int(ag.get("msg_id") or 0) for ag in art_rows if int(ag.get("msg_id") or 0) > 0}
+            parent_map: dict[int, int] = {}
+            parent_inferred_map: dict[int, bool] = {}
+            children_map: dict[int, list[int]] = {}
+            lineage_cast_union: list[str] = []
+            seen_cast_union: set[str] = set()
+
+            def _extract_cast_loaded(ag_row: dict[str, Any]) -> list[str]:
+                out_c: list[str] = []
+                seen_c: set[str] = set()
+                for rr in ag_row.get("refs") or []:
+                    if isinstance(rr, dict) and str(rr.get("kind") or "") == "avatar":
+                        nm_c = str(rr.get("name") or "").strip()
+                        if nm_c and nm_c.lower() not in seen_c:
+                            seen_c.add(nm_c.lower())
+                            out_c.append(nm_c)
+                return out_c
+
+            for ag in art_rows:
+                amid = int(ag.get("msg_id") or 0)
+                p_mid = int(ag.get("parent_art_msg_id") or 0)
+                p_inferred = False
+                if p_mid <= 0:
+                    # Prefer explicit slot #1 ref first when inferring legacy parent (mark as inferred!)
+                    refs_cur = ag.get("refs") if isinstance(ag.get("refs"), list) else []
+                    slot1_mids = [
+                        int(rr["msg_id"])
+                        for rr in refs_cur
+                        if isinstance(rr, dict)
+                        and int(rr.get("slot") or 0) == 1
+                        and rr.get("msg_id")
+                        and str(rr.get("msg_id")).isdigit()
+                    ]
+                    r_mids_i, _ = _extract_ref_keys(ag)
+                    ordered_cands = slot1_mids + [m for m in sorted(r_mids_i) if m not in slot1_mids]
+                    cand_ps = [m for m in ordered_cands if m != amid and (m in lineage_mids or m in ag_by_mid) and m < amid]
+                    if cand_ps:
+                        p_mid = cand_ps[0]
+                        p_inferred = True
+                if amid > 0:
+                    parent_map[amid] = p_mid
+                    parent_inferred_map[amid] = p_inferred
+                    if p_mid > 0:
+                        children_map.setdefault(p_mid, []).append(amid)
+                if mode_ah == "targeted":
+                    for nm_u in (*_extract_cast_loaded(ag), *(str(p).strip() for p in (ag.get("participants") or []) if str(p).strip())):
+                        if nm_u.lower() not in seen_cast_union:
+                            seen_cast_union.add(nm_u.lower())
+                            lineage_cast_union.append(nm_u)
+
+            # Select up to 12 versions while guaranteeing `target_mid` stays in window and keeping JSON compact (<32k)
+            max_window = 12
+            if len(art_rows) <= max_window:
+                window_rows = art_rows
+            else:
+                window_rows = art_rows[-max_window:]
+                if target_mid > 0 and not any(int(r.get("msg_id") or 0) == target_mid for r in window_rows):
+                    t_row = next((r for r in art_rows if int(r.get("msg_id") or 0) == target_mid), None)
+                    if t_row is not None:
+                        window_rows = [t_row] + art_rows[-(max_window - 1) :]
+            truncated_versions_count = max(0, len(art_rows) - len(window_rows))
+            prompt_cap = 1200 if len(window_rows) > 6 else 2600
 
             delivered_mids: list[int] = []
-            for ag in art_rows[-6:]:
+            for ag in window_rows:
                 amid = int(ag.get("msg_id") or 0)
                 if amid > 0:
                     delivered_mids.append(amid)
                 dt_a = datetime.fromtimestamp(float(ag.get("created_at") or 0), TZ_LOCAL).strftime("%Y-%m-%d %H:%M") if ag.get("created_at") else ""
-                versions.append({
+                cast_loaded_v = _extract_cast_loaded(ag)
+                v_entry: dict[str, Any] = {
                     "msg_id": amid,
+                    "parent_art_msg_id": parent_map.get(amid, 0),
+                    "child_art_msg_ids": children_map.get(amid, []),
                     "date": dt_a,
                     "kind": ag.get("kind") or "photo",
                     "model": ag.get("model") or "",
                     "edit_mode": bool(ag.get("edit_mode")),
-                    "raw_request": str(ag.get("raw_request") or "")[:800],
-                    "scene_prompt": str(ag.get("scene_prompt") or "")[:3200],
-                    "ref_notes": str(ag.get("ref_notes") or "")[:400],
+                    "raw_request": str(ag.get("raw_request") or "")[:600],
+                    "scene_prompt": str(ag.get("scene_prompt") or "")[:prompt_cap],
+                    "ref_notes": str(ag.get("ref_notes") or "")[:320],
                     "refs": ag.get("refs") or [],
                     "participants": ag.get("participants") or [],
-                    "qa_verdict": str(ag.get("qa_verdict") or "")[:240],
-                })
+                    "cast_loaded": cast_loaded_v,
+                    "qa_verdict": str(ag.get("qa_verdict") or "")[:200],
+                }
+                if parent_inferred_map.get(amid):
+                    v_entry["parent_inferred"] = True
+                versions.append(v_entry)
 
             # Check target message itself in messages + media_vault (covers non-art files/voices/originals too)
             target_msg_info: Optional[dict[str, Any]] = None
@@ -420,7 +518,7 @@ async def handle_memory_tool(
             if not critiques:
                 gaps.append("прямых реплаев-замечаний на доставленные версии в локальной БД пока нет")
 
-            payload_ah = {
+            payload_ah: dict[str, Any] = {
                 "ok": True,
                 "lane": "artifact_history",
                 "mode": mode_ah,
@@ -432,6 +530,10 @@ async def handle_memory_tool(
                 "human_critiques": critiques,
                 "provenance_gaps": gaps,
             }
+            if mode_ah == "targeted":
+                payload_ah["lineage_cast_union"] = lineage_cast_union
+            if truncated_versions_count > 0:
+                payload_ah["truncated_versions_count"] = truncated_versions_count
             return wrap_untrusted("история артефакта и правок", json.dumps(payload_ah, ensure_ascii=False, default=str))
         if lane == "lessons":
             lessons = await c.memory_engine.list_active_lessons(c.chat_id, include_global=True, limit=12)

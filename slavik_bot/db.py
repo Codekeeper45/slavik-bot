@@ -930,6 +930,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     # v37.18: O(1) progress counters on analysis_jobs (zero analysis_rows scans in pending_brief)
     ("analysis_jobs", "collected_count", "INTEGER NOT NULL DEFAULT 0"),
     ("analysis_jobs", "processed_count", "INTEGER NOT NULL DEFAULT 0"),
+    # v39.1: explicit parent art message link for branching multi-iteration art lineage
+    ("art_generations", "parent_art_msg_id", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -6469,6 +6471,7 @@ class Database:
         qa_verdict: str = "",
         plan: Optional[dict[str, Any]] = None,
         source_msg_id: int = 0,
+        parent_art_msg_id: int = 0,
         chain_spec: Optional[Sequence[str]] = None,
         created_at_origin: float = 0.0,
     ) -> bool:
@@ -6480,6 +6483,7 @@ class Database:
             raw_ask = str(plan.get("ask_msg_id") or "").strip()
             if raw_ask.lstrip("-").isdigit():
                 eff_source_mid = int(raw_ask)
+        eff_parent_mid = int(parent_art_msg_id or 0)
         refs_s = self._dumps_bounded_list(list(refs or []), 8000, drop_oldest=False)
         plan_s = json.dumps(
             {str(k)[:24]: str(v)[:1200] for k, v in dict(plan or {}).items() if str(v or "").strip()}, ensure_ascii=False
@@ -6501,8 +6505,8 @@ class Database:
                     chat_id, msg_id, job_id, kind, model, edit_mode,
                     raw_request, scene_prompt, ref_notes, refs_json,
                     participants_json, qa_verdict, created_at, plan_json,
-                    source_msg_id, chain_spec_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_msg_id, chain_spec_json, parent_art_msg_id
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, msg_id) DO UPDATE SET
                     job_id=excluded.job_id,
                     kind=excluded.kind,
@@ -6516,7 +6520,8 @@ class Database:
                     qa_verdict=excluded.qa_verdict,
                     plan_json=excluded.plan_json,
                     source_msg_id=excluded.source_msg_id,
-                    chain_spec_json=excluded.chain_spec_json
+                    chain_spec_json=excluded.chain_spec_json,
+                    parent_art_msg_id=CASE WHEN excluded.parent_art_msg_id > 0 THEN excluded.parent_art_msg_id ELSE art_generations.parent_art_msg_id END
                 """,
                 (
                     int(chat_id),
@@ -6535,6 +6540,7 @@ class Database:
                     plan_s,
                     eff_source_mid,
                     chain_s,
+                    eff_parent_mid,
                 ),
             )
             await self.conn.commit()
@@ -6574,7 +6580,7 @@ class Database:
     async def list_recent_art_generations(self, chat_id: int, limit: int = 4) -> list[dict[str, Any]]:
         cur = await self.ro_conn.execute(
             "SELECT * FROM art_generations WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?",
-            (int(chat_id), max(1, min(20, int(limit or 4)))),
+            (int(chat_id), max(1, min(40, int(limit or 4)))),
         )
         rows = [self._hydrate_art_gen(r) for r in await cur.fetchall()]
         rows.reverse()

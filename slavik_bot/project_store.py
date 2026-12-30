@@ -148,6 +148,18 @@ class ProjectStore:
                 (now, now+lease_sec, project_id, lease_owner, lease_generation, now))
             return bool(cur.rowcount)
 
+    async def set_origin_reply(self, project_id, msg_ids, text=""):
+        """Persist only origin reply message IDs in spec_json (never copies erasable message text)."""
+        ids = [int(m) for m in (msg_ids or ()) if int(m or 0) > 0][:8]
+        if not ids:
+            return False
+        async with self.write() as conn:
+            cur = await conn.execute(
+                """UPDATE project_runs SET spec_json=json_set(spec_json,'$.origin_reply',json(?))
+                   WHERE project_id=?""",
+                (encode({"msg_ids": ids}), project_id))
+            return bool(cur.rowcount)
+
     async def append_note(self, project_id, text, *, source_msg_id, content_rev=1, author_id=0,
                           author_name="", delivery_timing="after_current_step", expected_step_id="",
                           art_job_id=""):

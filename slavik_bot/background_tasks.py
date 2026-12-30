@@ -21,7 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from . import flight
 from .project_runtime import OperationController, ProjectRuntime, ProjectSender, Replan
@@ -433,6 +433,7 @@ async def _finalize_scoped(
     steps_used: Optional[int] = None,
     timed_out: bool = False,
     worker_telemetry_note: str = "",
+    origin_reply: Optional[dict[str, Any]] = None,
 ) -> str:
     """Run Slavik's own finishing turn over a completed background work result.
 
@@ -693,6 +694,27 @@ async def _finalize_scoped(
         "background_task": "состояние поручения",
     }.get(work_kind, "выполненная работа")
 
+    _orig_rep_line = ""
+    if isinstance(origin_reply, dict):
+        _or_ids = [int(m) for m in (origin_reply.get("msg_ids") or ()) if int(m or 0) > 0][:6]
+        _or_txt = str(origin_reply.get("text") or "").strip()[:1200]
+        if _or_ids and db is not None and hasattr(db, "get_message_by_id"):
+            _live_parts: list[str] = []
+            for _oid in _or_ids:
+                try:
+                    _orow = await db.get_message_by_id(int(chat_id), int(_oid))
+                    if _orow and str(_orow.get("text") or "").strip():
+                        _live_parts.append(str(_orow["text"]).strip())
+                except Exception:
+                    pass
+            if _live_parts:
+                _or_txt = "\n".join(_live_parts)[:1200]
+            elif _or_ids and "text" not in origin_reply:
+                _or_txt = ""
+        if _or_txt:
+            _or_id_s = f", {', '.join(f'#{m}' for m in _or_ids)}" if _or_ids else ""
+            _orig_rep_line = f"Стартовый ответ основного хода (уже отправлен в чат{_or_id_s}): {_or_txt}\n"
+
     user_content = (
         ("\n\n".join(ctx_parts) + "\n\n" if ctx_parts else "")
         + f"### ЗАВЕРШАЮЩИЙ ХОД СЛАВИКА ({work_label})\n"
@@ -701,6 +723,7 @@ async def _finalize_scoped(
         + (f" (ответ на #{reply_to_id})" if reply_to_id else "")
         + "\n"
         + (f"Исходный запрос: {(trigger_text or '').strip()[:1200]}\n" if (trigger_text or "").strip() else "")
+        + _orig_rep_line
         + (f"Поручение: {task.strip()[:1200]}\n" if (task or "").strip() and task.strip() != (trigger_text or "").strip() else "")
         + (f"\n### ВЛОЖЕНИЯ И МЕДИА ПО ИТОГАМ РАБОТЫ\n" + "\n\n".join(media_inventory) + "\n" if media_inventory else "")
         + (f"\n### ЧЕРНОВИК ИСПОЛНИТЕЛЯ\n{raw[:64000]}\n\n" if raw else "\n")
@@ -957,6 +980,8 @@ class BackgroundTaskJob:
     notes: list[dict[str, Any]] = field(default_factory=list)
     child_art_job_ids: list[str] = field(default_factory=list)
     art_delivery: dict[str, str] = field(default_factory=dict)
+    origin_reply: dict[str, Any] = field(default_factory=dict)
+    origin_reply_injected: bool = False
     runtime_state_required: bool = False
     child_update: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     runtime: Optional[ProjectRuntime] = field(default=None, repr=False)
@@ -1027,6 +1052,20 @@ class BackgroundTaskManager:
     def bind(self, db):
         self.store = ProjectStore(db)
         db.project_manager = self
+
+    async def record_origin_reply(self, job_id: str, msg_ids: Sequence[int], text: str) -> None:
+        ids = [int(m) for m in (msg_ids or ()) if int(m or 0) > 0][:8]
+        body = str(text or "").strip()[:1600]
+        if not ids and not body:
+            return
+        job = self._jobs.get(str(job_id))
+        if job is not None:
+            job.origin_reply = {"msg_ids": ids, "text": body}
+        if self.store is not None:
+            try:
+                await self.store.set_origin_reply(str(job_id), ids, body)
+            except Exception as exc:
+                log.debug("record_origin_reply store update skipped (%s): %s", job_id, exc)
 
     async def erase_project(self, pid):
         job = self._jobs.pop(pid, None)
@@ -1113,8 +1152,15 @@ class BackgroundTaskManager:
             ctx.bg_turn_tools.append(toster_archive.TOOL_SCHEMA)
         if music_studio.offered(ctx.settings, chat):
             ctx.bg_turn_tools.append(music_studio.TOOL_SCHEMA)
-        result = self.spawn(ctx, task=spec["task"], focus=spec["focus"], deliverables=spec["deliverables"],
-                            restored_id=pid, runtime_state_required=spec.get("runtime_state_required", False))
+        result = self.spawn(
+            ctx,
+            task=spec["task"],
+            focus=spec["focus"],
+            deliverables=spec["deliverables"],
+            restored_id=pid,
+            runtime_state_required=spec.get("runtime_state_required", False),
+            origin_reply=(spec.get("origin_reply") if isinstance(spec.get("origin_reply"), dict) else None),
+        )
         if result.get("ok"):
             await self._jobs[pid].runtime.ready.wait()
 
@@ -1399,6 +1445,7 @@ class BackgroundTaskManager:
         deliverables: Optional[list[str]] = None,
         restored_id: str = "",
         runtime_state_required: bool = False,
+        origin_reply: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         self._prune_old()
         clean_task = (task or "").strip()
@@ -1461,6 +1508,7 @@ class BackgroundTaskManager:
             focus=eff_focus,
             deliverables=clean_deliv,
             origin_turn_id=str(getattr(ctx, "turn_id", "") or current_turn_id() or ""),
+            origin_reply=dict(origin_reply) if isinstance(origin_reply, dict) else {},
         )
         self._jobs[jid] = job
         if jid not in self._chat_jobs.setdefault(cid, []):
@@ -1840,6 +1888,35 @@ class BackgroundTaskManager:
             user_parts.append("Состояние проекта: " + json.dumps(runtime.facts, ensure_ascii=False))
             for note in job.notes:
                 note["read"] = False
+        async def _resolve_origin_reply_text() -> tuple[list[int], str]:
+            if not isinstance(job.origin_reply, dict) or not job.origin_reply:
+                return [], ""
+            _ids = [int(m) for m in (job.origin_reply.get("msg_ids") or ()) if int(m or 0) > 0][:6]
+            _txt = str(job.origin_reply.get("text") or "").strip()[:1200]
+            if _ids and bg_ctx.db is not None and hasattr(bg_ctx.db, "get_message_by_id"):
+                _parts: list[str] = []
+                for _oid in _ids:
+                    try:
+                        _orow = await bg_ctx.db.get_message_by_id(int(job.chat_id), int(_oid))
+                        if _orow and str(_orow.get("text") or "").strip():
+                            _parts.append(str(_orow["text"]).strip())
+                    except Exception:
+                        pass
+                if _parts:
+                    _txt = "\n".join(_parts)[:1200]
+                elif "text" not in job.origin_reply:
+                    _txt = ""
+            return _ids, _txt
+
+        _or_ids_0, _or_txt_0 = await _resolve_origin_reply_text()
+        if _or_txt_0:
+            _or_id_s = (", ".join(f"#{m}" for m in _or_ids_0)) if _or_ids_0 else ""
+            user_parts.append(
+                f"Стартовый ответ Славика на исходное сообщение #{job.msg_id} (уже отправлен в чат"
+                + (f", {_or_id_s}" if _or_id_s else "")
+                + f"):\n{_or_txt_0}"
+            )
+            job.origin_reply_injected = True
         if recent_snap:
             user_parts.append(f"Контекст последних сообщений чата (для понимания ссылок и #msg_id):\n{recent_snap[:6000]}")
         messages: list[dict[str, Any]] = [
@@ -1896,6 +1973,19 @@ class BackgroundTaskManager:
                 break
 
             revision = job.version
+            if not job.origin_reply_injected and job.origin_reply:
+                _or_ids_l, _or_txt_l = await _resolve_origin_reply_text()
+                if _or_txt_l:
+                    _or_id_sl = (", ".join(f"#{m}" for m in _or_ids_l)) if _or_ids_l else ""
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"Факт: стартовый ответ Славика на исходное сообщение #{job.msg_id} уже отправлен в чат"
+                            + (f" ({_or_id_sl})" if _or_id_sl else "")
+                            + f": {_or_txt_l}"
+                        ),
+                    })
+                    job.origin_reply_injected = True
             new_note_msg = _drain_unread_notes()
             if runtime:
                 await runtime.apply_revision(revision)
@@ -2277,6 +2367,7 @@ class BackgroundTaskManager:
                     steps_used=job.steps_used,
                     timed_out=timed_out,
                     worker_telemetry_note=worker_telemetry_note,
+                    origin_reply=(dict(job.origin_reply) if job.origin_reply else None),
                 )
                 txt = (voiced or "").strip()
                 if re.fullmatch(r"\W*SILENT\W*", txt, re.I):

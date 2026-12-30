@@ -8194,6 +8194,28 @@ class SlavikUserbot:
                     thread_id=delivery_thread,
                 )
 
+        if tctx.started_bg_job_ids and getattr(self, "bg_tasks", None) is not None:
+            _origin_ids = list(
+                dict.fromkeys(
+                    [int(rc["msg_id"]) for rc in (sent_receipts or ()) if int(rc.get("msg_id") or 0) > 0]
+                    + [int(m) for m in (tctx.sent_msg_ids_in_turn or ()) if int(m or 0) > 0]
+                )
+            )[:8]
+            _origin_parts = [
+                str(rc.get("clean_text") or rc.get("text") or "").strip()
+                for rc in (sent_receipts or ())
+                if str(rc.get("clean_text") or rc.get("text") or "").strip()
+            ]
+            if not _origin_parts and tctx.sent_texts_in_turn:
+                _origin_parts = [str(t).strip() for t in tctx.sent_texts_in_turn if str(t).strip()]
+            _origin_txt = "\n".join(_origin_parts)
+            if _origin_ids or _origin_txt:
+                for _started_jid in list(tctx.started_bg_job_ids):
+                    try:
+                        await self.bg_tasks.record_origin_reply(_started_jid, _origin_ids, _origin_txt)
+                    except Exception:
+                        pass
+
         # Zero-roundtrip inline `[sticker: ...]` / `[gif: ...]` delivery (autonomous expressive stickers/GIFs!)
         if has_inline_media and inline_media_tags and not tctx.sent_media_in_turn:
             im_kind, im_val = inline_media_tags[0]

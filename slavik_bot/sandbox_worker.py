@@ -713,10 +713,17 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             raise ValueError("Кадры не читаются. Проверь кодек и длительность.")
         return {"seconds": duration, "frames_decoded": frames, "video": meta["streams"][0]}
 
-    def send_photo(self, path: str, caption: str = "", reply_to: int = 0) -> dict[str, Any]:
-        """Send an image from /workspace to the current chat (runs quick local visual preflight)."""
+    def send_photo(self, path: str, caption: str = "", reply_to: int = 0, replace_msg_id: int = 0) -> dict[str, Any]:
+        """Send an image from /workspace to the current chat (runs quick local visual preflight).
+        Pass replace_msg_id to replace the media inside your own already-sent message instead of posting a duplicate."""
         warn = self._preflight_image_check(path)
-        res = _rpc_call("send_photo", path=str(path), caption=str(caption), reply_to=int(reply_to or 0))
+        res = _rpc_call(
+            "send_photo",
+            path=str(path),
+            caption=str(caption),
+            reply_to=int(reply_to or 0),
+            replace_msg_id=int(replace_msg_id or 0),
+        )
         if warn and isinstance(res, dict):
             res["preflight_warning"] = warn
         return res
@@ -731,9 +738,11 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         title: str = "",
         performer: str = "",
         reply_to: int = 0,
+        replace_msg_id: int = 0,
     ) -> dict[str, Any]:
         """Send any file (image, PDF, GIF, video, audio, zip) from /workspace to the current chat.
-        Pass as_gif=True for a silent H.264 MP4 (-an -pix_fmt yuv420p) to display it as a native looping Telegram GIF."""
+        Pass as_gif=True for a silent H.264 MP4 (-an -pix_fmt yuv420p) to display it as a native looping Telegram GIF.
+        Pass replace_msg_id to replace the file inside your own already-sent message instead of posting a duplicate."""
         checked = self._check_artifact(path)
         result = _rpc_call(
             "send_file",
@@ -745,6 +754,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             title=str(title or ""),
             performer=str(performer or ""),
             reply_to=int(reply_to or 0),
+            replace_msg_id=int(replace_msg_id or 0),
         )
         if checked and isinstance(result, dict):
             result["preflight"] = checked
@@ -2192,8 +2202,8 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
             "check_project(path,commands=[['python','-m','pytest','-q']]) проверяет дерево или ZIP, синтаксис Python, импорты и запускает заданные проверки в песочнице. По умолчанию без запуска.",
-            "package_files(paths, output='') -> пакует файлы/папки в проверенный ZIP в корне /workspace (sha256, archive_verified) · inspect_artifact(path) -> факты по ZIP/картинке/видео/PDF/HTML/SVG/коду · render_preview(path, output='', viewport=None, pages=None) -> PNG-превью для SVG/PDF/HTML(живой Chromium с JS и CSS -> фолбэк WeasyPrint)/видео/GIF.",
-            "Отправка в чат — строго явные: send_photo(path, caption='') / send_album(paths, caption='') [2..10 фото/видео одним сообщением] / send_file(path, caption='', filename='', as_gif=False) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
+            "package_files(paths, output='') -> пакует файлы/папки в проверенный ZIP в корне /workspace (sha256, archive_verified) · inspect_artifact(path) -> факты по ZIP/картинке/видео/PDF/HTML/SVG/коду · render_preview(path, output='', viewport=None, pages=None, full_page=False) -> PNG-превью для SVG/PDF/HTML(изолированный headless-браузер без сети с JS + console_errors/page_errors/overflow_x/missing_local_assets -> фолбэк WeasyPrint)/видео/GIF.",
+            "Отправка в чат — строго явные: send_photo(path, caption='', replace_msg_id=0) / send_album(paths, caption='') [2..10 фото/видео одним сообщением] / send_file(path, caption='', filename='', as_gif=False, replace_msg_id=0) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
             "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
             "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
             "inpaint_region(img_or_path, boxes=[(x,y,w,h)], radius=3, method='telea') -> OpenCV бесшовное удаление текста с сохранением фона!",

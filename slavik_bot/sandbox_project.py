@@ -384,10 +384,14 @@ class ProjectCheckMixin:
         output: str = "",
         viewport: Optional[Sequence[int]] = None,
         pages: Optional[Sequence[int]] = None,
+        full_page: bool = False,
     ) -> dict[str, Any]:
-        """Render a PNG preview into /workspace root for SVG, PDF, static HTML, video, GIF, or image.
+        """Render a PNG preview into /workspace root for SVG, PDF, HTML, video, GIF, or image.
 
-        Honest renderer reporting: HTML renders statically via WeasyPrint (`js_executed=False`).
+        HTML uses an isolated zero-network headless browser (`js_executed=True`, returning real
+        `console_errors`, `page_errors`, `overflow_x`, `scroll_width`, `scroll_height`,
+        `dom_text_chars`, `interactive_elements`, optional `full_page=True`), falling back honestly
+        to static WeasyPrint (`js_executed=False`) if no browser container image is available.
         """
         root, target = self._resolve_ws_target(path)
         if not target.is_file():
@@ -458,15 +462,17 @@ class ProjectCheckMixin:
             if callable(rpc_fn) and not pages:
                 try:
                     rel_src = target.relative_to(root).as_posix()
-                    br = rpc_fn(
-                        "render_html_browser",
-                        path=rel_src,
-                        output=dest.name,
-                        width=vw,
-                        height=vh,
-                    )
+                    rpc_kw: dict[str, Any] = {
+                        "path": rel_src,
+                        "output": dest.name,
+                        "width": vw,
+                        "height": vh,
+                    }
+                    if full_page:
+                        rpc_kw["full_page"] = True
+                    br = rpc_fn("render_html_browser", **rpc_kw)
                     if isinstance(br, dict) and br.get("ok") and dest.is_file():
-                        return {
+                        out_br: dict[str, Any] = {
                             "ok": True,
                             "path": f"/workspace/{dest.name}",
                             "width": int(br.get("width") or vw),
@@ -476,6 +482,15 @@ class ProjectCheckMixin:
                             "js_executed": bool(br.get("js_executed", True)),
                             "has_scripts": has_scripts,
                         }
+                        for extra_k in (
+                            "full_page", "console_errors", "page_errors", "scroll_width",
+                            "client_width", "scroll_height", "overflow_x", "dom_text_chars",
+                            "interactive_elements", "title", "blocked_external_urls",
+                            "missing_local_assets", "browser_fallback_reason",
+                        ):
+                            if extra_k in br:
+                                out_br[extra_k] = br[extra_k]
+                        return out_br
                 except Exception:
                     pass
 

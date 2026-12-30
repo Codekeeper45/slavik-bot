@@ -20,9 +20,11 @@ pkg = package_files(["my_app"], output="my_app.zip")
 # -> {"ok": True, "path": "/workspace/my_app.zip", "files": [...], "bytes": ..., "sha256": "...", "archive_verified": True}
 send_file(pkg["path"], caption="Готовый проект с README и командой запуска")
 
-# 3) Визуальное превью в PNG (SVG, PDF, видео-листы, GIF, статичный HTML через WeasyPrint — js_executed=False):
-prev = render_preview("/workspace/poster.html", viewport=(1080, 1350))
+# 3) Визуальное превью в PNG (SVG, PDF, видео-листы, GIF, HTML — в изолированном браузере без сети с живым JS):
+prev = render_preview("/workspace/app.html", viewport=(1280, 800), full_page=True)
 if prev.get("ok"):
-    print(inspect_image(prev["path"], "Нет ли наезжающего текста, обрезок или пустых блоков?"))
+    # Вернёт js_executed, console_errors, page_errors, overflow_x, dom_text_chars, interactive_elements, missing_local_assets
+    print(inspect_image(prev["path"], "Нет ли наезжающего текста, обрезок, 404 или пустых блоков?"))
 ```
-- `render_preview` для HTML работает через WeasyPrint (без исполнения JavaScript, честно возвращает `js_executed: False, has_scripts: ...`). Для проверки интерактивного JS-холста проверяй логику, структуру и `inspect_artifact`, не выдумывай, что видел рендер JS-анимации.
+- `render_preview` для HTML запускает изолированный безсетевой браузер (`js_executed: True`) и возвращает факты DOM (`console_errors`, `page_errors`, `overflow_x`, `scroll_width`, `scroll_height`, `interactive_elements`, `missing_local_assets`), а если браузерный образ/слот недоступен — честно откатывается на WeasyPrint (`js_executed: False`, `browser_fallback_reason`).
+- Если уже отправил файл в чат и нужно молча заменить его на исправленную версию в том же сообщении — передай `send_file(path, replace_msg_id=prev_sent_msg_id)` (или `send_photo(..., replace_msg_id=...)`).

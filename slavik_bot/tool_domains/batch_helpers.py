@@ -786,7 +786,9 @@ def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int =
                      ) -> tuple[list[str], list[str], list[str], list[str]]:
     """Split references over the generator's image slots (backwards-compatible single-sheet layout).
     Returns (explicit_used, avatars_single, avatars_in_sheet, dropped)."""
-    ex, singles, sheets, dropped = layout_ref_slots_multi(explicit, avatars, cap=cap, max_sheets=1)
+    ex, singles, sheets, dropped = layout_ref_slots_multi(
+        explicit, avatars, cap=cap, max_sheets=1, reserve_for_avatars=False
+    )
     flat_sheet = [a for sh in sheets for a in sh]
     return ex, singles, flat_sheet, dropped
 
@@ -798,14 +800,22 @@ def layout_ref_slots_multi(
     *,
     max_sheets: int = MAX_CAST_SHEETS,
     per_sheet: int = AVATARS_PER_SHEET,
+    reserve_for_avatars: bool = True,
 ) -> tuple[list[str], list[str], list[list[str]], list[str]]:
-    """Split references over the generator's image slots: explicit refs keep theirs first; overflow avatars
-    pack across up to `max_sheets` balanced captioned cast-sheet images (default 6 tiles/sheet @ 416px,
-    scaling up to MAX_CAST_AVATARS/sheet when only 1 slot is free) so large 9-18 person group scenes keep sharp faces.
+    """Split references over the generator's image slots: explicit refs keep priority, while
+    `reserve_for_avatars=True` guarantees at least 1 slot (or 2 slots when >MAX_CAST_AVATARS avatars
+    are requested and `max_sheets >= 2`) for requested participant avatars so 6 explicit refs never
+    starve 100% of requested people. Overflow avatars pack across up to `max_sheets` balanced
+    captioned cast-sheet images.
     Returns (explicit_used, avatars_single, cast_sheets, dropped)."""
-    ex = list(explicit)[:cap]
-    dropped = list(explicit)[cap:]
     avs = list(avatars)
+    raw_ex = list(explicit)
+    ex_cap = int(cap)
+    if reserve_for_avatars and avs and raw_ex and cap >= 2:
+        reserve_av = 2 if (len(avs) > MAX_CAST_AVATARS and int(max_sheets or 1) >= 2 and cap >= 4) else 1
+        ex_cap = max(1, cap - reserve_av)
+    ex = raw_ex[:ex_cap]
+    dropped = raw_ex[ex_cap:]
     free = cap - len(ex)
     if free <= 0:
         return ex, [], [], dropped + avs
