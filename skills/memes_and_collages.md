@@ -5,10 +5,14 @@
 - `FONT_BOLD` — путь к `DejaVuSans-Bold.ttf` (100% поддержка русского и кириллицы!)
 - `FONT_REGULAR` — путь к `DejaVuSans.ttf`
 
-## Как получить исходники
-- Аватарка автора / реплая / участника: `p = download_avatar("sender")` / `download_avatar("replied")` / `download_avatar("@username")`
+## Как получить исходники и все прошлые аватарки (`v40.0`)
+- Галерея всех аватарок участника (с пагинацией и стабильными `A-N`/`photo_id`): `chat_info(action="avatars", query="@nick", limit=12, cursor="")`, а в `python_repl` — `list_avatars("@nick")` / `download_avatars("@nick", indices=[0, 1, 2])` / `download_avatar("@nick", index=2)` (статический кадр даже у видео-аватарок!).
+- Единые адреса аватаров работают везде (`generate_art`, `generate_art_to_file`, `chat_inspect_image`, `send_dm`): `avatar:@nick` (текущая), `avatar:@nick/2` (конкретная по индексу), `avatar:@nick/all` (контакт-лист всех), `avatar:bot` (своя ава Славика), `A-N` (закреплённая из `avatars`).
 - Медиа из сообщения в чате: `p = download_chat_media(msg_id)`
-- Несколько участников чата: `members = chat_members(limit=20)` → цикл `download_avatar(m["user_id"])` (ловить `Exception`, если у кого-то скрыта аватарка!)
+- Несколько участников чата: `members = chat_members(limit=30)` → `download_avatar(m["user_id"])` (ловить `Exception`, если у кого-то скрыта аватарка!).
+- **Большие групповые арты на 12–24+ участников (например, «все Сюси»):**
+  - GPT Image (`gpt-image-2.6*`) принимает **до 16 физических входов**: `ReferencePlan` (`pack="auto"|"pairs"|"triples"|"exact"`) автоматически собирает чёткие подписанные доски 1×2 (`896×896` = `1840 px`) и 1×3 (`640×640` = `1984 px`) под потолок `2048 px` без даунскейла лиц; вручную доску можно собрать через `api.make_ref_board(paths, labels, ids=...)`.
+  - Для больших сцен используй `generate_art_to_file(..., participant_names=[...], pack="auto", size=..., observe=True)`, осмотри лица глазами (`api.look(path, crop=...)`), при смазывании одного персонажа поправь только его область через `edit_box=[x1,y1,x2,y2]` или `mask_path` (остальной кадр останется нетронутым), и отправь проверенный финал через `send_photo(...)`!
 - Готовая картинка по описанию: `p = generate_image("описание фона без текста")`
 
 ## Рецепт: читаемый русский текст с обводкой (Pillow)

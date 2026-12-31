@@ -20,11 +20,26 @@ pkg = package_files(["my_app"], output="my_app.zip")
 # -> {"ok": True, "path": "/workspace/my_app.zip", "files": [...], "bytes": ..., "sha256": "...", "archive_verified": True}
 send_file(pkg["path"], caption="Готовый проект с README и командой запуска")
 
-# 3) Визуальное превью в PNG (SVG, PDF, видео-листы, GIF, HTML — в изолированном браузере без сети с живым JS):
-prev = render_preview("/workspace/app.html", viewport=(1280, 800), full_page=True)
-if prev.get("ok"):
-    # Вернёт js_executed, console_errors, page_errors, overflow_x, dom_text_chars, interactive_elements, missing_local_assets
-    print(inspect_image(prev["path"], "Нет ли наезжающего текста, обрезок, 404 или пустых блоков?"))
+# 3) Интерактивное визуальное превью в PNG + нативный осмотр глазами (`observe=True` -> `img#N`):
+prev = render_preview(
+    "/workspace/app.html",
+    viewport=(1280, 800),
+    full_page=True,
+    actions=[{"type": "click", "selector": "#start-btn"}, {"type": "wait_ms", "ms": 400}],
+    observe=True,
+)
+# Вернёт js_executed, action_results, console_errors, page_errors, overflow_x, interactive_elements, observation (img#N)
+
+# 4) Локальный черновик арта с полным кастом и хирургической правкой области ДО отправки в чат:
+draft = generate_art_to_file(
+    prompt="...", participant_names=["@user1", "@user2"], pack="auto", size="auto", observe=True
+)
+# Если на готовом черновике смазалось одно лицо/деталь — точечная правка по edit_box=[x1,y1,x2,y2] (0..1 или px) или mask_path:
+fixed = generate_art_to_file(
+    prompt="...", refs=[draft["path"], "avatar:@user1"], edit_mode=True, edit_box=[0.1, 0.1, 0.4, 0.5], observe=True
+)
 ```
-- `render_preview` для HTML запускает изолированный безсетевой браузер (`js_executed: True`) и возвращает факты DOM (`console_errors`, `page_errors`, `overflow_x`, `scroll_width`, `scroll_height`, `interactive_elements`, `missing_local_assets`), а если браузерный образ/слот недоступен — честно откатывается на WeasyPrint (`js_executed: False`, `browser_fallback_reason`).
+- `render_preview` для HTML запускает изолированный безсетевой браузер (`js_executed: True`), умеет выполнять структурированные действия `actions` (`click`, `fill`, `press`, `hover`, `select`, `scroll`, `wait_ms`), возвращает `action_results` и факты DOM, а при `observe=True` сразу прикладывает скриншот кадром `img#N`.
+- `api.look(path, crop=None, label="", pin=False)` открывает любую картинку или кроп из `/workspace` напрямую в текущий ход.
 - Если уже отправил файл в чат и нужно молча заменить его на исправленную версию в том же сообщении — передай `send_file(path, replace_msg_id=prev_sent_msg_id)` (или `send_photo(..., replace_msg_id=...)`).
+- Для отправки готового результата/пересылки в ЛС участнику группы доступен `send_dm(user=..., reason=..., text=..., forward_msg_ids=[...], attachments=[{"src": "ws:...|msg:#id|vault:id|img#N|avatar:@nick/N", "kind": "auto", "caption": "..."}])` — весь пакет считается 1 логическим ходом.

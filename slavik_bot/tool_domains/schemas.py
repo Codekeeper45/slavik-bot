@@ -16,7 +16,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "python_repl",
-            "description": "КОГДА: Docker /workspace 250МБ, ffmpeg, OCR. Не делай glob('/**', recursive=True). api.look, api.batch, render_preview, package_files, inspect_artifact, generate_arts_to_files, send_*, help_api.",
+            "description": "КОГДА: Docker /workspace 250МБ, ffmpeg, OCR, clean_plot_label. Не делай glob('/**', recursive=True). api.look, api.batch, render_preview, package_files, inspect_artifact, generate_arts_to_files, send_*, help_api.",
             "parameters": {
                 "type": "object",
                 "properties": {
