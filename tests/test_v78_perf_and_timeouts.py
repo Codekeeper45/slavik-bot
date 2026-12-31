@@ -40,12 +40,12 @@ def test_v78_raised_timeouts_and_config_defaults():
     assert st.min_cross_chat_gap_sec == 1.5
     assert st.max_stored_msgs_per_chat == 25000
 
-    # Verify tg_client raised outer python_repl timeout and ro_sem concurrency
+    # Verify tg_client raised outer python_repl timeout and parallel_limit=6 concurrency
     from tests._source_sets import read_source_set
     tg_src = read_source_set("turn")
-    assert "ro_sem = asyncio.Semaphore(6)" in tg_src
-    assert '420.0 if item["fn"] == "python_repl" else 150.0' in tg_src
-    assert '600.0 if item["fn"] == "video_director"' in tg_src
+    assert "parallel_limit=6" in tg_src
+    assert '420.0 if call.name == "python_repl" else 150.0' in tg_src
+    assert '600.0 if call.name == "video_director"' in tg_src
 
     # v8.6 Agent Freedom: hardcoded regex _match_skill_hint router removed; custom skills come from SkillsForge
     assert not hasattr(SlavikUserbot, "_match_skill_hint")

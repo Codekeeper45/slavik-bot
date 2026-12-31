@@ -6989,11 +6989,239 @@ class SlavikUserbot:
             cancel = copy.deepcopy(BG_TASK_SCHEMA)
             cancel["function"]["parameters"]["properties"]["action"]["enum"] = ["status", "cancel"]
             turn_tools = [*turn_tools, cancel]
+        from contextlib import asynccontextmanager
+        from .agent_loop import AgentLoop, LoopConfig, LoopHooks
+
+        main_loop = AgentLoop(
+            self.llm,
+            executor,
+            turn,
+            messages,
+            tctx,
+            chat,
+            LoopConfig(
+                parallel="runs",
+                parallel_limit=6,
+                dedupe_in_batch=True,
+                isolate_cancel=True,
+                first_tools=frozenset({"chat_update"}),
+                store_over=2000,
+                store_skip=frozenset({"get_tool_result"}),
+                name_in_tool_message=False,
+                assistant_message="raw",
+            ),
+        )
+        cur_step = 0
         consec_dups = 0
         progress_nudged = False
         budget_time_nudged = False
+
+        def _main_prepare(call) -> None:
+            if call.error:
+                call.error = call.error + " Повтори вызов с корректным JSON."
+                return
+            call.read_only = ToolExecutor.is_read_only_call(call.name, call.args)
+            _is_archive_scan_poll = (
+                call.name == "toster_archive"
+                and str(call.args.get("action") or "").strip().lower() == "scan"
+            )
+            if (
+                call.name not in ("browser", "browser_agent", "background_task", "project_control", "analysis_job")
+                and not _is_archive_scan_poll
+            ):
+                call.signature = normalize_tool_signature(call.name, call.args)
+
+        def _main_timeout(call) -> float:
+            base_to = 600.0 if call.name == "video_director" else (420.0 if call.name == "python_repl" else 150.0)
+            if call.name == "toster_archive" and str(call.args.get("action") or "").lower() in ("mashup", "scan"):
+                base_to = 420.0      # words + build + ear check + send in one call; scan waits 240 s of its reading
+            rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
+            return max(8.0, min(base_to, rem_wall + 12.0))
+
+        def _main_execute(call):
+            call.extra["sent_before"] = set(tctx.sent_msg_ids_in_turn)
+            return executor.execute_outcome(call.name, call.args, call_id=call.id)
+
+        def _main_failure(call, exc: BaseException) -> str:
+            if isinstance(exc, asyncio.TimeoutError):
+                out_val = f"Ошибка инструмента {call.name}: превышен таймаут выполнения ({int(call.timeout_s)}с)."
+                if call.name == "python_repl":
+                    _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
+                    if callable(_get_env_st):
+                        try:
+                            _env_after = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
+                            out_val += f"\n[СРЕДА КОНТЕЙНЕРА: ⚠️ контейнер перезапущен (переменные RAM сброшены, файлы /workspace сохранены) | {_env_after}]"
+                        except Exception:
+                            pass
+                return out_val
+            if isinstance(exc, Exception):
+                log.warning("Tool %s unexpected crash: %s", call.name, exc)
+                return f"Ошибка инструмента {call.name}: {type(exc).__name__}: {str(exc)[:200]}"
+            return f"Ошибка инструмента {call.name}: {type(exc).__name__}: {str(exc)[:180]}"
+
+        async def _main_on_done(call) -> None:
+            finding = None
+            if call.exc is None:
+                finding = call.effects.get("finding")
+                if not call.read_only:
+                    sent_before = call.extra.get("sent_before") or set()
+                    call.extra["sent_ids"] = sorted(set(tctx.sent_msg_ids_in_turn) - sent_before)
+                    _fn_dst = str(call.name or "")
+                    _pa_dst = call.args if isinstance(call.args, dict) else {}
+                    if _fn_dst == "reply_to_message":
+                        _exp_rep = call.effects.get("reply_parent") or _pa_dst.get("message_id")
+                        _exp_rep = int(_exp_rep) if str(_exp_rep).isdigit() else None
+                    elif _fn_dst == "forward_messages":
+                        _exp_rep = None
+                    elif _fn_dst in ("click_bot_button", "chat_update", "telegram_poll", "send_dice"):
+                        _exp_rep = None
+                    elif "reply_to_msg_id" in _pa_dst:
+                        _raw_rt = _pa_dst.get("reply_to_msg_id")
+                        _exp_rep = int(_raw_rt) if str(_raw_rt or "").isdigit() and int(_raw_rt) > 0 else None
+                    else:
+                        _exp_rep = tctx.delivery_reply
+                    _exp_top = call.effects.get("target_topic_id") if _fn_dst in ("forward_messages", "reply_to_message") else tctx.delivery_topic
+                    call.extra["destination"] = {"topic": int(_exp_top or 0) if _exp_top is not None else tctx.delivery_topic, "reply": _exp_rep}
+                if call.ok and hasattr(self, "meme_tracker"):
+                    _fn_m = str(call.name or "")
+                    _pa_m = call.args or {}
+                    if _fn_m == "send_saved_media" or (_fn_m == "media_vault" and str(_pa_m.get("action") or "").lower() == "send"):
+                        _sent_mid_v = int(_pa_m.get("media_id") or 0)
+                        if _sent_mid_v > 0:
+                            self.meme_tracker.record_use(chat_id, f"vault:{_sent_mid_v}")
+            from .search_notebook import RESEARCH_TOOLS, research_step
+            if live_direct and call.name in RESEARCH_TOOLS and not getattr(self, "_historical_shadow", False):
+                try:
+                    info = await research_step(tctx, call.name, call.args, call.raw, call.status, finding=finding)
+                    call.display += "\n[" + info + "]"
+                except Exception as err:
+                    log.debug("Research unavailable: %s", type(err).__name__)
+            flight.record(
+                "tool." + call.name,
+                dict(
+                    step=cur_step + 1,
+                    args=call.args,
+                    status=call.status,
+                    sent_ids=call.extra.get("sent_ids", []),
+                    destination=call.extra.get("destination"),
+                    raw=call.raw,
+                    visible=call.display,
+                    parallel=call.parallel,
+                ),
+                ms=call.ms,
+                ok=call.ok,
+            )
+            emit_event(
+                "tool_exec",
+                chat_id=chat_id,
+                user_id=sender_id,
+                msg_id=msg_id,
+                turn_id=turn_id,
+                ok=call.ok,
+                ms=call.ms,
+                max_str=2500,
+                state={
+                    "sent_media": tctx.sent_media_in_turn,
+                    "sent_voice": tctx.sent_voice_in_turn,
+                    "sent_texts_cnt": len(tctx.sent_texts_in_turn),
+                    "replied_in_turn": tctx.replied_in_turn,
+                    "replied_to_other": tctx.replied_to_other_in_turn,
+                    "parallel_batch": call.parallel,
+                    "verified_msg_ids_cnt": len(tctx.verified_msg_ids),
+                },
+                data={
+                    "step": cur_step + 1,
+                    "tool": call.name,
+                    "args": call.args,
+                    "out_len": len(call.display),
+                    "raw_len": len(call.raw),
+                    "out_preview": call.display[:2000],
+                },
+            )
+
+        @asynccontextmanager
+        async def _main_typing_busy():
+            _stop_step_bg = asyncio.Event()
+
+            async def _typing_pulse() -> None:
+                while not _stop_step_bg.is_set():
+                    try:
+                        if self.client and self.connected:
+                            async with self.client.action(chat_id, "typing"):
+                                try:
+                                    await asyncio.wait_for(_stop_step_bg.wait(), timeout=4.2)
+                                except asyncio.TimeoutError:
+                                    pass
+                        else:
+                            break
+                    except Exception:
+                        break
+
+            _bg_typing_task = (
+                asyncio.create_task(_typing_pulse())
+                if (self.client and self.connected)
+                else None
+            )
+            try:
+                yield
+            finally:
+                _stop_step_bg.set()
+                if _bg_typing_task is not None:
+                    _bg_typing_task.cancel()
+                    try:
+                        await _bg_typing_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+        def _main_suffix(calls) -> str:
+            nonlocal progress_nudged, budget_time_nudged
+            _elapsed_turn = time.monotonic() - turn_t0
+            _rem_turn = MAX_TURN_WALL_SEC - _elapsed_turn
+            step_tools_run = [c.name for c in calls]
+            _meta_suffix, progress_nudged, budget_time_nudged = self._build_step_turn_meta(
+                step=cur_step,
+                step_tools=step_tools_run,
+                elapsed_sec=_elapsed_turn,
+                remaining_sec=_rem_turn,
+                allow_progress_updates=bool(int(chat.get("allow_progress_updates", 1))),
+                progress_sent=tctx.progress_sent_in_turn,
+                sent_media=tctx.sent_media_in_turn,
+                sent_texts=bool(tctx.sent_texts_in_turn),
+                progress_nudged=progress_nudged,
+                budget_time_nudged=budget_time_nudged,
+            )
+            tail = _meta_suffix or ""
+            last_c = calls[-1]
+            _dlv_all = sorted(set(int(x) for x in (tctx.sent_msg_ids_in_turn or ()) if int(x or 0) > 0))
+            if last_c.extra.get("sent_ids") and last_c.name != "chat_update":
+                tail += (
+                    "\n[TurnLedger: в этом ходе уже доставлены в чат сообщения "
+                    + str(_dlv_all or last_c.extra["sent_ids"])
+                    + "; повторная отправка того же содержания не требуется]"
+                )
+            elif last_c.status == "queued":
+                tail += "\n[TurnLedger: фоновая операция принята в очередь]"
+            _search_tools_set = ("web_search", "web_image_search", "web_research", "chat_search", "chat_ant_search", "hybrid_search")
+            _search_calls_so_far = sum(
+                1 for st_s in trace_steps if str(st_s.get("tool") or "") in _search_tools_set
+            ) + sum(1 for c in calls if c.name in _search_tools_set)
+            if _search_calls_so_far == 4 and _elapsed_turn >= 35.0:
+                tail += f"\n[поиск: вызовов={_search_calls_so_far}, прошло {int(_elapsed_turn)}с]"
+            return tail
+
+        main_hooks = LoopHooks(
+            prepare=_main_prepare,
+            timeout=_main_timeout,
+            failure=_main_failure,
+            execute=_main_execute,
+            on_done=_main_on_done,
+            busy=_main_typing_busy,
+            suffix=_main_suffix,
+        )
+
         try:
             for step in range(MAX_TOOL_STEPS + 1):
+                cur_step = step
                 if tctx.updates:
                     changes = await tctx.updates.consume(tctx)
                     if changes:
@@ -7014,7 +7242,7 @@ class SlavikUserbot:
                         "role": "user",
                         "content": "Инструменты на этом шаге отключены (лимит времени/шагов хода исчерпан). НЕ пиши никаких тегов вызова функций/XML/DSML и НЕ обещай «ща дожму / ща кину позже» (после этого ответа ход завершится). Коротко и честно ответь по тому, что реально успел сделать.",
                     })
-                turn.compact(messages, tool_msg_handles, tctx.tool_results)
+                main_loop.compact()
 
                 step_effort = choose_adaptive_reasoning_effort(
                     effort, default_effort=self.settings.default_reasoning_effort,
@@ -7076,14 +7304,12 @@ class SlavikUserbot:
                     self._historical_voice.update(director_ok=bool(_sc_delivery_stage))
                 if llm_rounds == 0 and first_llm_started_ms == 0:
                     first_llm_started_ms = max(0, int((time.monotonic() - _pre_t0) * 1000))
-                res = await self.llm.chat_complete(
-                    messages,
+                res = await main_loop.complete(
                     model=model,
                     tools=None if last_step else turn_tools,
                     tool_choice="auto",
                     temperature=temp,
                     reasoning_effort=step_effort,
-                    use_responses=True, multimodal_turn=turn,
                     max_tokens=10240,
                     session_key=f"chat_{chat_id}",
                     allow_empty=tctx.ledger.has_user_facing_action(
@@ -7317,261 +7543,13 @@ class SlavikUserbot:
                     })
                     break
 
-                turn.add_output(res)
-                tctx.round_index = step
-                tctx.native_vision_active = _use_native_vis and _model_supports_inline_images(used_model)
-                messages.append(res["raw_message"])
-
-                # Parse tool_calls and execute contiguous read-only runs in parallel (asyncio.gather) while
-                # preserving exact tool_call_id response ordering and keeping mutating calls strictly sequential!
-                prepared_calls: list[dict[str, Any]] = []
-                for tc in tcalls:
-                    fn = (tc.get("function") or {}).get("name", "")
-                    raw_args = (tc.get("function") or {}).get("arguments", "{}")
-                    parse_err = ""
-                    parsed_args: dict[str, Any] = {}
-                    try:
-                        pa = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
-                        parsed_args = pa if isinstance(pa, dict) else {}
-                    except json.JSONDecodeError as e:
-                        parse_err = f"Ошибка: аргументы {fn} — невалидный JSON ({e.msg}). Повтори вызов с корректным JSON."
-                    prepared_calls.append({
-                        "tc": tc,
-                        "fn": fn,
-                        "raw_args": raw_args,
-                        "parsed_args": parsed_args,
-                        "parse_err": parse_err,
-                        "read_only": (not parse_err) and ToolExecutor.is_read_only_call(fn, parsed_args),
-                    })
-
-                ro_sem = asyncio.Semaphore(6)
-
-                async def _run_one_tc(
-                    item: dict[str, Any], *, parallel_batch: int = 1, sem: Optional[asyncio.Semaphore] = None
-                ) -> tuple[str, str, int, bool]:
-                    if item["parse_err"]:
-                        return item["parse_err"], item["parse_err"], 0, False
-                    tc_t0 = time.monotonic()
-                    sent_before = set(tctx.sent_msg_ids_in_turn)
-                    item["parallel_batch"] = parallel_batch
-                    base_to = 600.0 if item["fn"] == "video_director" else (420.0 if item["fn"] == "python_repl" else 150.0)
-                    if item["fn"] == "toster_archive" and str((item.get("parsed_args") or {}).get("action") or "").lower() in ("mashup", "scan"):
-                        base_to = 420.0      # words + build + ear check + send in one call; scan waits 240 s of its reading
-                    rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
-                    _tc_to = max(8.0, min(base_to, rem_wall + 12.0))
-                    raw_val = ""
-                    finding = None
-                    tc_ok = False
-                    try:
-                        if sem is not None:
-                            async with sem:
-                                outcome = await asyncio.wait_for(
-                                    executor.execute_outcome(item["fn"], item["parsed_args"], call_id=item["tc"]["id"]), timeout=_tc_to
-                                )
-                        else:
-                            outcome = await asyncio.wait_for(
-                                executor.execute_outcome(item["fn"], item["parsed_args"], call_id=item["tc"]["id"]), timeout=_tc_to
-                            )
-                        out_val, raw_val, tc_ok = outcome.display_out, outcome.raw_out, outcome.ok
-                        item["observations"] = outcome.observations
-                        item["status"] = outcome.status
-                        item["effects"] = dict(outcome.side_effects or {})
-                        finding = outcome.side_effects.get("finding")
-                        if not item.get("read_only"):
-                            item["sent_ids"] = sorted(set(tctx.sent_msg_ids_in_turn) - sent_before)
-                            _fn_dst = str(item.get("fn") or "")
-                            _pa_dst = item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else {}
-                            if _fn_dst == "reply_to_message":
-                                _exp_rep = outcome.side_effects.get("reply_parent") or _pa_dst.get("message_id")
-                                _exp_rep = int(_exp_rep) if str(_exp_rep).isdigit() else None
-                            elif _fn_dst == "forward_messages":
-                                _exp_rep = None
-                            elif _fn_dst in ("click_bot_button", "chat_update", "telegram_poll", "send_dice"):
-                                # These tools intentionally do not pin to trigger_msg_id (still audit topic & chat!)
-                                _exp_rep = None
-                            elif "reply_to_msg_id" in _pa_dst:
-                                _raw_rt = _pa_dst.get("reply_to_msg_id")
-                                _exp_rep = int(_raw_rt) if str(_raw_rt or "").isdigit() and int(_raw_rt) > 0 else None
-                            else:
-                                _exp_rep = tctx.delivery_reply
-                            _exp_top = outcome.side_effects.get("target_topic_id") if _fn_dst in ("forward_messages", "reply_to_message") else tctx.delivery_topic
-                            item["destination"] = {"topic": int(_exp_top or 0) if _exp_top is not None else tctx.delivery_topic, "reply": _exp_rep}
-                        out_val = str(out_val)
-                        raw_val = str(raw_val or out_val)
-                        if tc_ok and hasattr(self, "meme_tracker"):
-                            _fn_m = str(item.get("fn") or "")
-                            _pa_m = item.get("parsed_args") or {}
-                            if _fn_m == "send_saved_media" or (_fn_m == "media_vault" and str(_pa_m.get("action") or "").lower() == "send"):
-                                _sent_mid_v = int(_pa_m.get("media_id") or 0)
-                                if _sent_mid_v > 0:
-                                    self.meme_tracker.record_use(chat_id, f"vault:{_sent_mid_v}")
-                    except asyncio.TimeoutError:
-                        item["status"] = "failed" if item.get("read_only") else "uncertain"
-                        out_val = f"Ошибка инструмента {item['fn']}: превышен таймаут выполнения ({int(_tc_to)}с)."
-                        if item["fn"] == "python_repl":
-                            _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
-                            if callable(_get_env_st):
-                                try:
-                                    _env_after = _get_env_st(chat_id, is_owner=eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
-                                    out_val += f"\n[СРЕДА КОНТЕЙНЕРА: ⚠️ контейнер перезапущен (переменные RAM сброшены, файлы /workspace сохранены) | {_env_after}]"
-                                except Exception:
-                                    pass
-                        raw_val = out_val
-                        tc_ok = False
-                    except Exception as te:
-                        log.warning("Tool %s unexpected crash: %s", item["fn"], te)
-                        out_val = f"Ошибка инструмента {item['fn']}: {type(te).__name__}: {str(te)[:200]}"
-                        raw_val = out_val
-                        tc_ok = False
-                    dur_ms = int((time.monotonic() - tc_t0) * 1000)
-                    status = item.get("status", "failed")
-                    from .search_notebook import RESEARCH_TOOLS, research_step
-                    if live_direct and item["fn"] in RESEARCH_TOOLS and not getattr(self, "_historical_shadow", False):
-                        try:
-                            info = await research_step(tctx, item["fn"], item["parsed_args"], raw_val, status, finding=finding)
-                            out_val += "\n[" + info + "]"
-                        except Exception as err:
-                            log.debug("Research unavailable: %s", type(err).__name__)
-                    flight.record("tool." + item["fn"], dict(step=step+1, args=item["parsed_args"], status=status,
-                                    sent_ids=item.get("sent_ids", []), destination=item.get("destination"),
-                                    raw=raw_val, visible=out_val, parallel=parallel_batch), ms=dur_ms, ok=tc_ok)
-                    emit_event(
-                        "tool_exec",
-                        chat_id=chat_id,
-                        user_id=sender_id,
-                        msg_id=msg_id,
-                        turn_id=turn_id,
-                        ok=tc_ok,
-                        ms=dur_ms,
-                        max_str=2500,
-                        state={
-                            "sent_media": tctx.sent_media_in_turn,
-                            "sent_voice": tctx.sent_voice_in_turn,
-                            "sent_texts_cnt": len(tctx.sent_texts_in_turn),
-                            "replied_in_turn": tctx.replied_in_turn,
-                            "replied_to_other": tctx.replied_to_other_in_turn,
-                            "parallel_batch": parallel_batch,
-                            "verified_msg_ids_cnt": len(tctx.verified_msg_ids),
-                        },
-                        data={
-                            "step": step + 1,
-                            "tool": item["fn"],
-                            "args": item["parsed_args"],
-                            "out_len": len(out_val),
-                            "raw_len": len(raw_val),
-                            "out_preview": out_val[:2000],
-                        },
-                    )
-                    return out_val, raw_val, dur_ms, tc_ok
-
-                # Priority-execute Slavik's explicit chat_update FIRST so the user sees immediate feedback before slow tools block!
-                # Preserve exact tool_call_id response order in executed_results.
-                # Pure AI agency: Slavik decides himself via chat_update when to narrate progress vs stay quiet (no blind watchdog).
-                _result_by_idx: dict[int, tuple[dict[str, Any], str, str, int, bool]] = {}
-
-                step_tools_start = time.monotonic()
-                for _ci, _cit in enumerate(prepared_calls):
-                    if _cit["fn"] == "chat_update":
-                        out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(_cit, parallel_batch=1)
-                        _result_by_idx[_ci] = (_cit, out_s, raw_s, dur_ms, tc_ok)
-
-                # Continuous Telegram typing pulse while remaining tools execute (started AFTER priority chat_update).
-                _has_remaining_work = len(_result_by_idx) < len(prepared_calls)
-                _stop_step_bg = asyncio.Event()
-
-                async def _typing_pulse() -> None:
-                    while not _stop_step_bg.is_set():
-                        try:
-                            if self.client and self.connected:
-                                async with self.client.action(chat_id, "typing"):
-                                    try:
-                                        await asyncio.wait_for(_stop_step_bg.wait(), timeout=4.2)
-                                    except asyncio.TimeoutError:
-                                        pass
-                            else:
-                                break
-                        except Exception:
-                            break
-
-                _bg_typing_task = (
-                    asyncio.create_task(_typing_pulse())
-                    if (self.client and self.connected and _has_remaining_work)
-                    else None
-                )
-
-                try:
-                    idx_p = 0
-                    while idx_p < len(prepared_calls):
-                        if idx_p in _result_by_idx:
-                            idx_p += 1
-                            continue
-                        if prepared_calls[idx_p]["read_only"]:
-                            # Gather contiguous read-only calls, skipping already-executed priority chat_update slots!
-                            batch_idxs: list[int] = []
-                            j = idx_p
-                            while j < len(prepared_calls):
-                                if j in _result_by_idx:
-                                    j += 1
-                                    continue
-                                if prepared_calls[j]["read_only"]:
-                                    batch_idxs.append(j)
-                                    j += 1
-                                else:
-                                    break
-                            batch = [prepared_calls[k] for k in batch_idxs]
-                            if len(batch) >= 2:
-                                uniq_items: list[dict[str, Any]] = []
-                                key_to_uidx: dict[str, int] = {}
-                                batch_map: list[int] = []
-                                for it in batch:
-                                    try:
-                                        bkey = f"{it['fn']}:{json.dumps(it['parsed_args'], ensure_ascii=False, sort_keys=True, default=str)}"
-                                    except Exception:
-                                        bkey = f"{it['fn']}:{it['parsed_args']!r}"
-                                    if bkey not in key_to_uidx:
-                                        key_to_uidx[bkey] = len(uniq_items)
-                                        uniq_items.append(it)
-                                    batch_map.append(key_to_uidx[bkey])
-                                raw_uniq = await asyncio.gather(
-                                    *(_run_one_tc(it, parallel_batch=len(uniq_items), sem=ro_sem) for it in uniq_items),
-                                    return_exceptions=True,
-                                )
-                                for orig_i, it, uidx in zip(batch_idxs, batch, batch_map):
-                                    res_item = raw_uniq[uidx]
-                                    if isinstance(res_item, BaseException):
-                                        out_s = f"Ошибка инструмента {it['fn']}: {type(res_item).__name__}: {str(res_item)[:180]}"
-                                        _result_by_idx[orig_i] = (it, out_s, out_s, 0, False)
-                                    else:
-                                        out_s, raw_s, dur_ms, tc_ok = res_item
-                                        _result_by_idx[orig_i] = (it, out_s, raw_s, dur_ms, tc_ok)
-                            else:
-                                out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(batch[0], parallel_batch=1)
-                                _result_by_idx[batch_idxs[0]] = (batch[0], out_s, raw_s, dur_ms, tc_ok)
-                            idx_p = j
-                        else:
-                            out_s, raw_s, dur_ms, tc_ok = await _run_one_tc(prepared_calls[idx_p], parallel_batch=1)
-                            _result_by_idx[idx_p] = (prepared_calls[idx_p], out_s, raw_s, dur_ms, tc_ok)
-                            idx_p += 1
-                finally:
-                    _stop_step_bg.set()
-                    if _bg_typing_task is not None:
-                        _bg_typing_task.cancel()
-                        try:
-                            await _bg_typing_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-
-                total_tools_ms += int((time.monotonic() - step_tools_start) * 1000)
-                executed_results: list[tuple[dict[str, Any], str, str, int, bool]] = [
-                    _result_by_idx[k] for k in range(len(prepared_calls))
-                ]
-
-                step_tools_run: list[str] = []
-                for idx_res, (item, out_s, raw_s, dur_ms, tc_ok) in enumerate(executed_results):
-                    tc = item["tc"]
-                    fn = item["fn"]
-                    step_tools_run.append(fn)
-                    raw_args = item["raw_args"]
+                calls = await main_loop.run_tools(step, res, main_hooks)
+                total_tools_ms = main_loop.result.tools_ms
+                for call in calls:
+                    fn = call.name
+                    out_s = call.display
+                    raw_s = call.raw
+                    tc_ok = call.ok
                     if "уже выполнен в этом ходе" in out_s:
                         consec_dups += 1
                     else:
@@ -7581,26 +7559,13 @@ class SlavikUserbot:
                         ok_tool_names.add(fn)
                     else:
                         tool_errors_count += 1
-                    tsig = normalize_tool_signature(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else raw_args)
-                    # Browser refs, polling background tasks, and repeating in-progress archive scans change state on identical args.
-                    _is_archive_scan_poll = (
-                        fn == "toster_archive"
-                        and str((item.get("parsed_args") or {}).get("action") or "").strip().lower() == "scan"
-                    )
-                    is_dup_call = (
-                        fn not in ("browser", "browser_agent", "background_task", "project_control", "analysis_job")
-                        and not _is_archive_scan_poll
-                        and tsig in seen_tool_sigs
-                    )
-                    if is_dup_call:
+                    if call.duplicate:
                         duplicate_tool_calls += 1
-                    else:
-                        seen_tool_sigs.add(tsig)
                     if fn == "python_repl":
-                        _sb_fx = (item.get("effects") or {}).get("sandbox_timing") if isinstance(item.get("effects"), dict) else None
+                        _sb_fx = call.effects.get("sandbox_timing") if isinstance(call.effects, dict) else None
                         if isinstance(_sb_fx, dict):
                             sandbox_boot_ms_total += max(0, int(_sb_fx.get("boot_ms") or 0))
-                        py_code = str((item.get("parsed_args") or {}).get("code") or "")
+                        py_code = str(call.args.get("code") or "")
                         if py_code.strip():
                             python_runs.append({
                                 "code": py_code[:4000],
@@ -7611,74 +7576,33 @@ class SlavikUserbot:
                     trace_steps.append({
                         "step": step + 1,
                         "tool": fn,
-                        "args": str(raw_args)[:600],
-                        "args_obj": item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else {},
+                        "args": str(call.raw_args)[:600],
+                        "args_obj": call.args if isinstance(call.args, dict) else {},
                         "out": clean_out_tr,
-                        "ms": dur_ms,
+                        "ms": call.ms,
                         "ok": tc_ok,
-                        "status": item.get("status", "failed"),
-                        "dup": is_dup_call,
-                        "parallel_batch": item.get("parallel_batch", 1),
-                        "sent_ids": item.get("sent_ids", []),
-                        "operation_id": item["tc"].get("id", ""),
-                        "default_destination": item.get("destination"),
+                        "status": call.status,
+                        "dup": call.duplicate,
+                        "parallel_batch": call.parallel,
+                        "sent_ids": call.extra.get("sent_ids", []),
+                        "operation_id": call.id,
+                        "default_destination": call.extra.get("destination"),
                         "out_len": len(out_s),
                         "round_pt": int(res.get("prompt_tokens") or 0),
                         "round_ct": int(res.get("completion_tokens") or 0),
                     })
-                    msg_idx = len(messages)
                     store_full = raw_s if len(raw_s) >= len(out_s) else out_s
-                    rk_here = ""
-                    if len(store_full) > 2000 and fn != "get_tool_result":
-                        rk_here = f"res#{len(tctx.tool_results) + 1}"
-                        tctx.tool_results[rk_here] = store_full
-                        tctx.ledger.res_handles[rk_here] = fn
-                        flight.record("tool_result", dict(handle=rk_here, tool=fn, length=len(store_full)))
-                        tool_msg_handles[msg_idx] = rk_here
-                    if ToolExecutor.is_read_only_call(fn, item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else None):
+                    if call.handle:
+                        flight.record("tool_result", dict(handle=call.handle, tool=fn, length=len(store_full)))
+                    if ToolExecutor.is_read_only_call(fn, call.args if isinstance(call.args, dict) else None):
                         tctx.bg_turn_findings.append({
                             "tool": fn,
-                            "args": str(raw_args)[:280],
+                            "args": str(call.raw_args)[:280],
                             "ok": bool(tc_ok),
-                            "handle": rk_here,
+                            "handle": call.handle,
                             "content": store_full[:6000],
                             "full_len": len(store_full),
                         })
-                    if idx_res == len(executed_results) - 1:
-                        _elapsed_turn = time.monotonic() - turn_t0
-                        _rem_turn = MAX_TURN_WALL_SEC - _elapsed_turn
-                        _meta_suffix, progress_nudged, budget_time_nudged = self._build_step_turn_meta(
-                            step=step,
-                            step_tools=step_tools_run,
-                            elapsed_sec=_elapsed_turn,
-                            remaining_sec=_rem_turn,
-                            allow_progress_updates=bool(int(chat.get("allow_progress_updates", 1))),
-                            progress_sent=tctx.progress_sent_in_turn,
-                            sent_media=tctx.sent_media_in_turn,
-                            sent_texts=bool(tctx.sent_texts_in_turn),
-                            progress_nudged=progress_nudged,
-                            budget_time_nudged=budget_time_nudged,
-                        )
-                        if _meta_suffix:
-                            out_s = out_s + _meta_suffix
-                        # Pure factual TurnLedger delivery state (zero imperative instructions in tool outputs)
-                        _dlv_all = sorted(set(int(x) for x in (tctx.sent_msg_ids_in_turn or ()) if int(x or 0) > 0))
-                        if item.get("sent_ids") and fn != "chat_update":
-                            out_s += (
-                                "\n[TurnLedger: в этом ходе уже доставлены в чат сообщения "
-                                + str(_dlv_all or item["sent_ids"])
-                                + "; повторная отправка того же содержания не требуется]"
-                            )
-                        elif item.get("status") == "queued":
-                            out_s += "\n[TurnLedger: фоновая операция принята в очередь]"
-                        _search_calls_so_far = sum(
-                            1 for st_s in trace_steps
-                            if str(st_s.get("tool") or "") in ("web_search", "web_image_search", "web_research", "chat_search", "chat_ant_search", "hybrid_search")
-                        )
-                        if _search_calls_so_far == 4 and _elapsed_turn >= 35.0:
-                            out_s += f"\n[поиск: вызовов={_search_calls_so_far}, прошло {int(_elapsed_turn)}с]"
-                    turn.add_tool(tc["id"], step, item.get("observations", ()))
-                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
         except Exception as e:
