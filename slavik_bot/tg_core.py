@@ -595,19 +595,27 @@ class TgCore:
         sent_texts: bool,
         progress_nudged: bool,
         budget_time_nudged: bool,
+        workspace_files_count: int = 0,
+        bg_tasks_enabled: bool = False,
+        started_bg_jobs: int = 0,
     ) -> tuple[str, bool, bool]:
         """Return (meta_suffix, new_progress_nudged, new_budget_time_nudged) for the last tool output of a step."""
         notes: list[str] = []
         used_py = "python_repl" in step_tools
         used_art = "generate_art" in step_tools
         if used_py and remaining_sec > 0:
-            notes.append(f"step={step + 1}/{MAX_TOOL_STEPS}, remaining_sec={int(remaining_sec)}")
+            ws_note = f", workspace_files={int(workspace_files_count)}" if workspace_files_count > 0 else ""
+            notes.append(f"step={step + 1}/{MAX_TOOL_STEPS}, elapsed_sec={int(max(0, elapsed_sec))}, remaining_sec={int(remaining_sec)}{ws_note}")
 
         if step + 1 in (12, 18, 24):
             notes.append(f"шаг {step + 1}/{MAX_TOOL_STEPS}, прошло {int(max(0, elapsed_sec))}с")
-        elif not budget_time_nudged and remaining_sec <= 120 and step >= 2:
+        elif not budget_time_nudged and remaining_sec <= 180 and step >= 2:
             budget_time_nudged = True
-            notes.append(f"осталось ~{int(max(1, remaining_sec))}с до лимита хода")
+            handoff_part = ""
+            if bg_tasks_enabled and not started_bg_jobs:
+                ws_part = f", workspace_files={int(workspace_files_count)}" if workspace_files_count > 0 else ""
+                handoff_part = f"{ws_part}, warm_handoff=project_control(action='start', handoff=...)"
+            notes.append(f"осталось ~{int(max(1, remaining_sec))}с до лимита хода{handoff_part}")
 
         if (
             allow_progress_updates

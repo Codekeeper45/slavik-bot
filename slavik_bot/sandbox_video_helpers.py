@@ -577,7 +577,7 @@ class SandboxVideoHelpersMixin:
 
         return voiced_f0, total_frames
 
-    def _audio_stats_one(self, raw_path: Any, *, pitch: bool = False) -> dict[str, Any]:
+    def _audio_stats_one(self, raw_path: Any, *, pitch: bool = False, include_segments: bool = False) -> dict[str, Any]:
         import numpy as np
 
         silence_thresh_db = -55.0
@@ -615,6 +615,8 @@ class SandboxVideoHelpersMixin:
                "-map", "0:a:0", "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"]
         win = max(1, round(sr * 0.02))
         n_frames = silent_frames = clipped = pitch_frames = 0
+        non_silent_segments = 0
+        in_sound = False
         energy = peak = 0.0
         voiced = []
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
@@ -633,9 +635,22 @@ class SandboxVideoHelpersMixin:
                     energy += float(squares.sum())
                     full = len(pcm) // win * win
                     blocks = squares[:full].reshape(-1, win * ch)
-                    silent_frames += int(np.count_nonzero(blocks.mean(axis=1) < silence_linear**2)) * win
-                    if full < len(pcm) and squares[full:].mean() < silence_linear**2:
-                        silent_frames += len(pcm) - full
+                    blk_silent = blocks.mean(axis=1) < silence_linear**2
+                    silent_frames += int(np.count_nonzero(blk_silent)) * win
+                    for is_sil in blk_silent:
+                        if not is_sil and not in_sound:
+                            non_silent_segments += 1
+                            in_sound = True
+                        elif is_sil and in_sound:
+                            in_sound = False
+                    if full < len(pcm):
+                        tail_sil = bool(squares[full:].mean() < silence_linear**2)
+                        if tail_sil:
+                            silent_frames += len(pcm) - full
+                            in_sound = False
+                        elif not in_sound:
+                            non_silent_segments += 1
+                            in_sound = True
                     if pitch:
                         values, count = self._yin_frames(pcm.mean(axis=1, dtype=np.float64), sr, silence_linear)
                         voiced.extend(values)
@@ -656,6 +671,9 @@ class SandboxVideoHelpersMixin:
             pitch_info = dict(method="yin", voiced_fraction=fraction,
                               median_hz=round(float(np.median(voiced)), 2) if fraction >= 0.08 else None)
 
+        sil_out: dict[str, Any] = {"threshold_dbfs": silence_thresh_db, "ratio": silence_ratio}
+        if include_segments:
+            sil_out["non_silent_segments"] = non_silent_segments
         return {
             "path": ws_path,
             "decoded": True,
@@ -665,7 +683,7 @@ class SandboxVideoHelpersMixin:
             "rms_dbfs": rms_db,
             "peak_dbfs": peak_db,
             "clipped_samples": clipped,
-            "silence": {"threshold_dbfs": silence_thresh_db, "ratio": silence_ratio},
+            "silence": sil_out,
             "pitch": pitch_info,
         }
 
@@ -677,6 +695,232 @@ class SandboxVideoHelpersMixin:
             return self._audio_stats_one(paths, pitch=bool(pitch))
         items = list(paths or [])
         return [self._audio_stats_one(p, pitch=bool(pitch)) for p in items]
+
+    @staticmethod
+    def _mp4_has_faststart(path: Path) -> bool:
+        """Fast physical check whether MP4/MOV puts 'moov' atom before 'mdat' (streaming-ready)."""
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(262144)
+            moov_i = head.find(b"moov")
+            mdat_i = head.find(b"mdat")
+            if moov_i >= 0 and (mdat_i < 0 or moov_i < mdat_i):
+                return True
+            return False
+        except OSError:
+            return False
+
+    def verify_deliverable(
+        self,
+        paths: str | Path | Sequence[Any],
+        *,
+        pitch: bool = False,
+        observe: bool = False,
+    ) -> dict[str, Any]:
+        """Instant physical verification (<30ms, zero LLM calls) of one or more /workspace deliverables.
+
+        Returns objective facts for audio (duration, rms/peak dBFS, clipping, silence ratio, non-silent segments,
+        optional YIN pitch, inline readiness), images (dimensions, blank/flat check, edge content ratio, optional
+        native vision observe=True), videos (codecs, pix_fmt, MP4 faststart), ZIP archives (CRC, empty/tmp entries),
+        and Python/text files (syntax check, byte size).
+        """
+        import ast as _ast
+        import zipfile as _zipfile
+
+        raw_list = [paths] if isinstance(paths, (str, os.PathLike)) else list(paths or [])
+        if not raw_list:
+            return {"ok": False, "count": 0, "passed": 0, "failed": 0, "all_inline_ready": False, "items": []}
+
+        audio_exts = {".ogg", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".opus"}
+        img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+        vid_exts = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".gif"}
+        preview_exts = {".html", ".htm", ".svg", ".pdf"}
+        inline_ready_kinds = {"photo", "audio_player", "voice_or_audio", "streaming_video", "gif"}
+
+        items: list[dict[str, Any]] = []
+        for raw_p in raw_list:
+            try:
+                resolved, ws_path = self._safe_ws_file(raw_p)
+            except ValueError as ve:
+                items.append({"path": str(raw_p), "exists": False, "ok": False, "kind": "invalid", "error": str(ve)})
+                continue
+            if not resolved.is_file():
+                items.append({"path": ws_path, "exists": False, "ok": False, "kind": "missing", "error": "file_not_found"})
+                continue
+
+            ext = resolved.suffix.lower()
+            size_b = int(resolved.stat().st_size)
+
+            if ext in audio_exts:
+                info = self.probe_media(resolved)
+                st = self._audio_stats_one(resolved, pitch=bool(pitch), include_segments=True)
+                acodec = str(info.get("acodec") or "").lower()
+                if ext in (".mp3", ".m4a"):
+                    tg_inline = "audio_player"
+                elif ext in (".ogg", ".opus") and acodec in ("opus", "libopus", "vorbis"):
+                    tg_inline = "voice_or_audio"
+                else:
+                    tg_inline = "raw_audio_transcode_for_playlist"
+                sil_info = st.get("silence") or {}
+                sil_ratio = float(sil_info.get("ratio", 1.0))
+                dur_s = float(st.get("duration_sec") or 0.0)
+                ok_a = bool(st.get("decoded") and dur_s > 0.05 and sil_ratio < 0.995)
+                items.append({
+                    "path": ws_path,
+                    "exists": True,
+                    "kind": "audio",
+                    "ext": ext,
+                    "bytes": size_b,
+                    "ok": ok_a,
+                    "acodec": acodec,
+                    "duration_sec": dur_s,
+                    "sample_rate": int(st.get("sample_rate") or 0),
+                    "channels": int(st.get("channels") or 0),
+                    "rms_dbfs": st.get("rms_dbfs"),
+                    "peak_dbfs": st.get("peak_dbfs"),
+                    "clipped_samples": int(st.get("clipped_samples") or 0),
+                    "silence_ratio": sil_ratio,
+                    "speech_segments": int(sil_info.get("non_silent_segments") or 0),
+                    "pitch": st.get("pitch"),
+                    "telegram_inline": tg_inline,
+                })
+                continue
+
+            if ext in img_exts:
+                from PIL import Image as _PILImage, ImageFilter as _PILFilter, ImageStat as _PILStat
+                import numpy as _np
+
+                try:
+                    with _PILImage.open(resolved) as im:
+                        w, h = im.size
+                        mode = str(im.mode)
+                        fmt = str(im.format or ext.lstrip(".").upper())
+                        gray = im.convert("L")
+                        st_l = _PILStat.Stat(gray)
+                        luma_mean = round(float(st_l.mean[0]), 2)
+                        luma_std = round(float(st_l.stddev[0]), 2)
+                        small = gray.copy()
+                        small.thumbnail((256, 256))
+                        edges = _np.asarray(small.filter(_PILFilter.FIND_EDGES), dtype=_np.uint8)
+                        edge_ratio = round(float(_np.mean(edges > 16)), 4) if edges.size else 0.0
+                    is_blank = bool(luma_std < 2.0)
+                    rec_i: dict[str, Any] = {
+                        "path": ws_path,
+                        "exists": True,
+                        "kind": "image",
+                        "ext": ext,
+                        "bytes": size_b,
+                        "ok": bool(w > 0 and h > 0 and not is_blank),
+                        "width": int(w),
+                        "height": int(h),
+                        "mode": mode,
+                        "format": fmt,
+                        "luma_mean": luma_mean,
+                        "luma_std": luma_std,
+                        "is_blank_or_flat": is_blank,
+                        "edge_content_ratio": edge_ratio,
+                        "telegram_inline": "photo",
+                    }
+                    if observe:
+                        try:
+                            rec_i["observation"] = self._rpc_invoke("look", path=ws_path, crop=None, label="", pin=False)
+                        except Exception as exc_obs:
+                            rec_i["observe_error"] = str(exc_obs)[:160]
+                    items.append(rec_i)
+                except Exception as exc_im:
+                    items.append({"path": ws_path, "exists": True, "kind": "image", "ext": ext, "bytes": size_b, "ok": False, "error": str(exc_im)[:200]})
+                continue
+
+            if ext in vid_exts:
+                info = self.probe_media(resolved)
+                vcodec = str(info.get("vcodec") or "").lower()
+                acodec = str(info.get("acodec") or "").lower()
+                pix_fmt = str(info.get("pix_fmt") or "").lower()
+                w = int(info.get("width") or 0)
+                h = int(info.get("height") or 0)
+                dur_s = float(info.get("duration") or 0.0)
+                faststart = self._mp4_has_faststart(resolved) if ext in (".mp4", ".mov", ".m4v") else None
+                if ext == ".gif":
+                    tg_inline = "gif"
+                elif ext == ".mp4" and vcodec in ("h264", "hevc") and pix_fmt.startswith("yuv420p") and bool(faststart):
+                    tg_inline = "streaming_video"
+                else:
+                    tg_inline = "needs_h264_faststart"
+                ok_v = bool(info.get("ok") and dur_s > 0.05 and w > 0 and h > 0)
+                items.append({
+                    "path": ws_path,
+                    "exists": True,
+                    "kind": "video",
+                    "ext": ext,
+                    "bytes": size_b,
+                    "ok": ok_v,
+                    "width": w,
+                    "height": h,
+                    "duration_sec": dur_s,
+                    "fps": float(info.get("fps") or 0.0),
+                    "vcodec": vcodec,
+                    "acodec": acodec,
+                    "pix_fmt": pix_fmt,
+                    "has_audio": bool(info.get("has_audio")),
+                    "faststart": faststart,
+                    "telegram_inline": tg_inline,
+                })
+                continue
+
+            if ext == ".zip":
+                try:
+                    with _zipfile.ZipFile(resolved, "r") as zf:
+                        bad_m = zf.testzip()
+                        infos = [zi for zi in zf.infolist() if not zi.is_dir()]
+                        empty_c = sum(1 for zi in infos if zi.file_size == 0)
+                        tmp_c = sum(1 for zi in infos if Path(zi.filename).name.startswith(("tmp_", ".")) or zi.filename.endswith(".tmp"))
+                    items.append({
+                        "path": ws_path,
+                        "exists": True,
+                        "kind": "zip",
+                        "ext": ext,
+                        "bytes": size_b,
+                        "ok": bool(bad_m is None and len(infos) > 0),
+                        "valid_zip": bad_m is None,
+                        "corrupt_member": bad_m,
+                        "entries_count": len(infos),
+                        "empty_entries": empty_c,
+                        "tmp_entries": tmp_c,
+                        "telegram_inline": "opaque_archive",
+                    })
+                except Exception as exc_z:
+                    items.append({"path": ws_path, "exists": True, "kind": "zip", "ext": ext, "bytes": size_b, "ok": False, "error": str(exc_z)[:200], "telegram_inline": "opaque_archive"})
+                continue
+
+            rec_o: dict[str, Any] = {
+                "path": ws_path,
+                "exists": True,
+                "kind": "code" if ext == ".py" else ("document_previewable" if ext in preview_exts else "file"),
+                "ext": ext,
+                "bytes": size_b,
+                "ok": size_b > 0,
+                "telegram_inline": "needs_render_preview" if ext in preview_exts else "document",
+            }
+            if ext == ".py":
+                try:
+                    _ast.parse(resolved.read_text(encoding="utf-8", errors="replace"), filename=resolved.name)
+                    rec_o["syntax_ok"] = True
+                except SyntaxError as se:
+                    rec_o["syntax_ok"] = False
+                    rec_o["syntax_error"] = f"{se.msg} (line {se.lineno})"
+                    rec_o["ok"] = False
+            items.append(rec_o)
+
+        passed = sum(1 for it in items if it.get("ok"))
+        all_inline = bool(items) and all(it.get("telegram_inline") in inline_ready_kinds for it in items)
+        return {
+            "ok": passed == len(items),
+            "count": len(items),
+            "passed": passed,
+            "failed": len(items) - passed,
+            "all_inline_ready": all_inline,
+            "items": items,
+        }
 
     def ffmpeg_run(self, args: list[str], timeout: int = 180) -> dict[str, Any]:
         """Run local ffmpeg cleanly inside sandbox (-nostdin -hide_banner -y + nice -n 10).

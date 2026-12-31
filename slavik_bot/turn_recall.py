@@ -335,6 +335,8 @@ async def run_turn_recall(self, ts: TurnState) -> None:
                         stop=ts.affect.stop,
                         advisor_mode=ts.affect.advisor_mode,
                         spark_live=_sp_spark,
+                        director_needed=ts.affect.director_needed,
+                        tool_likely=ts.affect.tool_likely,
                     )
         ts._sc_int = resolve_turn_style_intensity(
             _base_sc_int,

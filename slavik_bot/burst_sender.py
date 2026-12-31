@@ -1416,9 +1416,11 @@ class AntiBanSender:
         allow_tg_links: bool = True,
         thread_id: int = 0,
         captions: Optional[list[str]] = None,
+        action: str = "photo",
+        per_item_attrs: Optional[list[tuple[str, list]]] = None,
     ) -> list[int]:
-        """Send a multi-photo album through AntiBanSender rate-limit + FloodWait + Telegram HTML caption.
-        `captions` gives every item its own caption (mixed albums of generated arts and found images)."""
+        """Send a homogeneous 2..10 album (photo/video, audio playlist, or documents) through
+        AntiBanSender rate-limit + FloodWait + Telegram HTML caption."""
         cap_pm: Optional[str] = None
         if captions is not None:
             rendered: list[str] = []
@@ -1457,8 +1459,23 @@ class AntiBanSender:
                             fo.seek(0)
                         except Exception:
                             pass
+                payload_files = file_objs
+                if (
+                    per_item_attrs
+                    and len(per_item_attrs) == len(file_objs)
+                    and callable(getattr(client, "upload_file", None))
+                ):
+                    from telethon.tl.types import InputMediaUploadedDocument
+                    uploaded = []
+                    for fo, (mime_t, attrs) in zip(file_objs, per_item_attrs):
+                        up = await client.upload_file(fo, file_name=getattr(fo, "name", "track.mp3"))
+                        uploaded.append(
+                            InputMediaUploadedDocument(file=up, mime_type=mime_t, attributes=list(attrs))
+                        )
+                    payload_files = uploaded
                 return await send_in_topic(
-                    client.send_file, chat_id, file_objs, thread_id=thread_id, caption=caption, reply_to=rt, parse_mode=cap_pm,
+                    client.send_file, chat_id, payload_files, thread_id=thread_id,
+                    caption=caption, reply_to=rt, parse_mode=cap_pm, supports_streaming=True,
                 )
             return _do
 
@@ -1467,8 +1484,8 @@ class AntiBanSender:
         async with self._lock:
             await self._wait_rate_limit(chat_id, weight=max(1, len(file_objs)))
             try:
-                async with client.action(chat_id, "photo"):
-                    await asyncio.sleep(random.uniform(0.5, 1.0))
+                async with client.action(chat_id, action or "photo"):
+                    await asyncio.sleep(random.uniform(0.4, 0.9))
             except Exception:
                 pass
             try:

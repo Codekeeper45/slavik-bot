@@ -94,6 +94,8 @@ class ToolContext:
     tg_history_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     web_searches_in_turn: int = 0
     web_search_queries_in_turn: list[str] = field(default_factory=list)
+    archive_calls_in_turn: int = 0
+    archive_actions_in_turn: list[str] = field(default_factory=list)
     reply_calls_in_turn: int = 0
     rpc_counts: dict[str, int] = field(default_factory=dict)
     tool_cache: dict[str, str] = field(default_factory=dict)

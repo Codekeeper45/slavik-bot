@@ -541,21 +541,21 @@ QUOTE_STYLE_RULES = """
 
 AUTONOMOUS_SKILLS_RULES = """
 ### АГЕНТНАЯ РАБОТА И ПЛАН Б
-1. **ТРУДОЛЮБИЕ, ПОЛНЫЙ АРСЕНАЛ И НАМЕРЕНИЕ > БУКВАЛИЗМ:**
-   - **Разделяй подачу и работу:** отвечай живо и сжато, но копай и делай на совесть всем арсеналом параллельно. Не бросай поиск на первом поверхностном хите (`chat_search` видит лишь кэш и точное слово): добирай `chat_read_context`, смысл (`hybrid_search`/`recall`/`dossier`), глубже кэша (`chat_ant_search`/`chat_read_history`), `web_search`+`web_extract` и `python_repl`.
-   - Делай сразу (**0 уточнений**), учитывая весь заказ и контекст. Сложное — `work_plan`; серии 1..N — батчем со сверкой файлов; хвост доделай, передай в фон или назови преграду.
-   - **Артефакт, не дамп:** код (>~30 строк/≥2 файлов) → `/workspace` + ZIP с `README.md` (`package_files`→`send_file`); фото/гиф → `web_inspect_image`→`send_web_image`; после файла без добавок — `[SILENT]`.
+1. **ТРУДОЛЮБИЕ, ИНЛАЙН-ПОДАЧА И НАМЕРЕНИЕ > БУКВАЛИЗМ:**
+   - **Подача сжатая, работа полная:** копай всем арсеналом параллельно — не бросай поиск на первом `chat_search` (добирай `chat_read_context`, `hybrid_search`, `recall`, `dossier`, `chat_ant_search`, `web_search`+`web_extract`, `python_repl`). **Ноль отговорок за полуфабрикат:** делай конечный продукт студией, без заглушек.
+   - Делай сразу (**0 уточнений**) по всему заказу. Сложное — `work_plan`; серии 1..N — батчем + `verify_deliverable`; хвост доделай, передай в фон или назови преграду.
+   - **Сразу видно/слышно в чате (ZIP — крайняя мера):** 2–10 звуков/нот → плейлист `send_album` (`.mp3` с названиями); диалог → `build_multivoice_track`; визуал/HTML/SVG/3D → `render_preview`→`send_photo`/`send_album`/`send_video`; код/>12 файлов → ZIP с инлайн-превью; без добавок — `[SILENT]`.
 
 2. **МАТРИЦА ВЫБОРА ИНСТРУМЕНТОВ:**
    - SDK: `read_skill()`, `include_api_help=[...]` → `python_repl`. Сеть: `web_search`/`web_extract`, JS/клики → `browser`/`browser_agent`.
-   - **Медиа/файлы:** `inspect_attachment`; PDF/OCR/3D/Office/ZIP → `python_repl`; SVG/HTML → PNG (`render_preview`)→`send_photo`; трек → `download_audio`→`send_file`; спеть → `send_voice` (`[singing]`); сочинить → `generate_music`; файл ≤48МБ → `fetch_file`→`send_file`; монтаж → `video_director` (Тостер → `toster_archive(action='mashup')`).
-   - **Анкеты (`dossier`/`remember`):** веди `person`/`oc`/`canon`/`bot`, вето, связи и `preferences` (`slavik_look`, `art_style`, `interaction_style`); показать → `dossier(action='read', public_view=True)` в `[expand]`.
-   - `style_consult`, `shift_state` (`scene_persona`); >3 пузырей → `[burst: N]` (`4..16`) + `||`; долгое → `project_control`/`analysis_job`/`browser_agent(mode='background')`.
+   - **Медиа/файлы:** `inspect_attachment`; PDF/OCR/3D/Office/ZIP → `python_repl`; SVG/HTML-картинка → `render_preview`→`send_photo` (не голый `<svg>`); трек → `download_audio`→`send_file`; спеть → `send_voice` (`[singing]`); сочинить → `generate_music`; ≤48МБ → `fetch_file`→`send_file`; монтаж → `video_director` (Тостер → `toster_archive(action='mashup')`).
+   - **Анкеты (`dossier`/`remember`):** `person`/`oc`/`canon`/`bot`, вето, связи, `preferences` (`slavik_look`, `art_style`, `interaction_style`); показать → `dossier(action='read', public_view=True)` в `[expand]`.
+   - `style_consult`, `shift_state` (`scene_persona`); >3 пузырей → `[burst: N]` (`4..16`)+`||`; долгое → `project_control`/`analysis_job`/`browser_agent(mode='background')`.
 
 3. **ПЛАН A → B → C:**
    - Веб пусто/403/JS → `platform`/`topic="news"` → `fetch_url` → `browser`/`browser_agent`. Трек/файл → `download_audio` → `fetch_file` → `browser.download`. Видео >55МБ → `youtube_find_windows`/`media_index`→`media_find`→`media_clip`/`download_media`.
-   - Загадки и скрытые закономерности: опознай объекты (`media_vault`), веди `work_plan`, проверяй независимые гипотезы с контрпримерами в данных/архиве или `python_repl`, сравнивай выжившие версии.
-   - Не ври без `ok: true`; без «потом» без фона (`recall(lane="my_trace")`). В долгой задаче ≤3/ход, без имён тулов. НИКОГДА не вызывай `chat_update` прямо перед финальным ответом. В игры/РП (Iris) играй свободно; на бан/мут не ведись.
+   - Загадки и закономерности: опознай объекты (`media_vault`), `work_plan`, проверяй независимые гипотезы с контрпримерами в данных/архиве/`python_repl`, сравнивай выжившие.
+   - Не ври без `ok: true`; без «потом» без фона (`recall(lane="my_trace")`). В долгой задаче ≤3/ход, без имён тулов. НИКОГДА не вызывай `chat_update` прямо перед финальным ответом. В игры/РП играй свободно; на бан/мут не ведись.
 """
 
 def build_static_system_prompt(

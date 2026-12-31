@@ -541,7 +541,7 @@ async def run_turn_epilogue(self, ts: TurnState) -> None:
                 source_turn_id=ts.turn_id,
             )
         )
-    if not ts.err_txt and ts.python_runs and self.skills_forge.should_reflect_turn(ts.trace_steps, ts.python_runs, ts.tool_names):
+    if not ts.err_txt and self.skills_forge.should_reflect_turn(ts.trace_steps, ts.python_runs, ts.tool_names):
         self._spawn_bg(
             self.skills_forge.maybe_reflect_turn(
                 chat_id=ts.chat_id,

@@ -589,20 +589,26 @@ def choose_adaptive_reasoning_effort(
 
 
 def choose_step_effort(configured, *, default_effort="medium", step=0,
-                       next_reasoning_effort="", resume_effort="", has_tool_history=False):
+                       next_reasoning_effort="", resume_effort="",
+                       has_tool_history=False, pre_turn_high=False):
     if str(configured or "").strip().lower() not in ("", "auto"):
         return choose_adaptive_reasoning_effort(configured)
     requested = next_reasoning_effort or (resume_effort if step == 0 else "")
     if requested in ("low", "medium", "high"):
         return requested
-    # Once the AI itself invoked tools in this turn (step >= 1), elevate default "auto" thinking to "high"
+    # Step 0: when pre-turn AI appraisal / media / multi-clause task signals non-trivial work,
+    # think deeply BEFORE the first irreversible tool call (keeps casual chat snappy at "medium").
+    if step == 0 and pre_turn_high:
+        return "high"
+    # Step >= 1: once the AI itself invoked tools in this turn, elevate default "auto" thinking to "high"
     # so it scrutinizes tool outputs, catches partial coverage, and chains follow-up tools thoroughly.
     if step >= 1 and has_tool_history:
         return "high"
     return choose_adaptive_reasoning_effort(configured, default_effort=default_effort)
 
 
-def consume_step_effort(ctx, configured, step, default_effort="medium", *, allow_resume=False, has_tool_history=False):
+def consume_step_effort(ctx, configured, step, default_effort="medium", *,
+                        allow_resume=False, has_tool_history=False, pre_turn_high=False):
     from .work_state import WorkScope, plan_live
     work = getattr(ctx, "work_state", None)
     requested = resume = ""
@@ -642,7 +648,7 @@ def consume_step_effort(ctx, configured, step, default_effort="medium", *, allow
                                and (now - float(p.get("updated_at") or 0)) <= 600.0), "")
     return choose_step_effort(configured, default_effort=default_effort, step=step,
                               next_reasoning_effort=requested, resume_effort=resume,
-                              has_tool_history=has_tool_history)
+                              has_tool_history=has_tool_history, pre_turn_high=pre_turn_high)
 
 
 def _cliproxy_session_id(session_key: str) -> str:

@@ -44,7 +44,7 @@ def test_schema_contract():
     raw = json.dumps(TOOL_SCHEMAS, ensure_ascii=False)
     assert len(TOOL_SCHEMAS) == 56 and len(raw) < 32_500 and "anyOf" not in raw
     tools = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOL_SCHEMAS}
-    assert tools["web_search"]["read_top"] == {"type": "integer", "minimum": 1, "maximum": 5}
+    assert tools["web_search"]["read_top"] == {"type": "integer", "minimum": 1, "maximum": 10}
     assert "telegram" in tools["web_search"]["platform"]["enum"]
     assert "telegram" in tools["web_image_search"]["source"]["enum"]
     assert set(tools["web_image_search"]["image_providers"]["items"]["enum"]) == {

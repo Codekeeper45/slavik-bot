@@ -349,11 +349,41 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 except (asyncio.CancelledError, Exception):
                     pass
 
+    def _count_workspace_files() -> int:
+        sb = getattr(ts.tctx, "sandbox", None)
+        sessions = getattr(sb, "_sessions", None)
+        if not isinstance(sessions, dict) or not sessions:
+            return 0
+        from .sandbox_repl import scope_for
+        sc = scope_for(ts.tctx)
+        sess = sessions.get(sc) or sessions.get((ts.chat_id, bool(ts.eff_is_owner))) or sessions.get((ts.chat_id, False))
+        if sess is None:
+            return 0
+        ws_dir = getattr(sess, "workspace_dir", None)
+        if ws_dir is not None:
+            try:
+                if ws_dir.is_dir():
+                    cnt = 0
+                    for p in ws_dir.iterdir():
+                        if p.name.startswith("."):
+                            continue
+                        if p.is_file():
+                            cnt += 1
+                        elif p.is_dir():
+                            cnt += sum(1 for sub in p.iterdir() if not sub.name.startswith(".") and sub.is_file())
+                        if cnt >= 200:
+                            break
+                    return cnt
+            except OSError:
+                pass
+        return len(getattr(sess, "last_files", ()) or ())
+
     def _step_suffix(calls) -> str:
         nonlocal progress_nudged, budget_time_nudged
         _elapsed_turn = time.monotonic() - turn_t0
         _rem_turn = MAX_TURN_WALL_SEC - _elapsed_turn
         step_tools_run = [c.name for c in calls]
+        _ws_files_cnt = _count_workspace_files() if ("python_repl" in step_tools_run or _rem_turn <= 180) else 0
         _meta_suffix, progress_nudged, budget_time_nudged = self._build_step_turn_meta(
             step=cur_step,
             step_tools=step_tools_run,
@@ -365,6 +395,9 @@ async def run_turn_loop(self, ts: TurnState) -> None:
             sent_texts=bool(ts.tctx.sent_texts_in_turn),
             progress_nudged=progress_nudged,
             budget_time_nudged=budget_time_nudged,
+            workspace_files_count=_ws_files_cnt,
+            bg_tasks_enabled=bool(getattr(ts.tctx, "bg_tasks_enabled", False)),
+            started_bg_jobs=len(getattr(ts.tctx, "started_bg_job_ids", ()) or ()),
         )
         tail = _meta_suffix or ""
         tail += _main_suffix(ts.tctx.ledger, ts.tctx.sent_msg_ids_in_turn)
@@ -415,9 +448,22 @@ async def run_turn_loop(self, ts: TurnState) -> None:
             main_loop.compact()
 
             from .llm_base import consume_step_effort
+            _pre_turn_high = bool(
+                step == 0
+                and ts.trigger_kind == "direct"
+                and (
+                    bool(getattr(ts.affect, "tool_likely", False))
+                    or str(getattr(ts.affect, "advisor_mode", "none") or "none") in ("theory", "world")
+                    or bool(getattr(ts, "inline_images", None))
+                    or bool((getattr(ts, "initial_row", None) or {}).get("media_type"))
+                    or bool((getattr(ts, "tgt_for_recall", None) or {}).get("media_type"))
+                    or len((ts.trigger_text or "").strip()) >= 120
+                )
+            )
             step_effort = consume_step_effort(
                 ts.tctx, ts.effort, step, self.settings.default_reasoning_effort,
                 allow_resume=True, has_tool_history=bool(ts.tool_names),
+                pre_turn_high=_pre_turn_high,
             )
             ts.last_effort_chosen = step_effort
             # Join at the model boundary, independent of which tool ended the

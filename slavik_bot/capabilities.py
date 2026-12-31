@@ -175,6 +175,15 @@ _SPECS: tuple[CapabilitySpec, ...] = (
         returns=("ok", "path", "timeline", "truncated_lines"),
     ),
     CapabilitySpec(
+        "build_audio_pack", frozenset({"mutate", "external_llm"}), transports=_PY, category="studio",
+        availability_key="allow_voice", quota_kind="tts",
+        signature=(
+            "build_audio_pack(items=None, out_dir='/workspace/audio_pack', *, base_audio='', "
+            "notes=None, format='mp3', normalize=True, demo_path='')"
+        ),
+        returns=("ok", "paths", "titles", "demo_path", "ready_for_send_album", "stats"),
+    ),
+    CapabilitySpec(
         "dub_video", frozenset({"mutate", "external_llm"}), transports=_PY, category="studio",
         availability_key="allow_voice", quota_kind="tts",
         signature=(
@@ -318,6 +327,15 @@ _SPECS: tuple[CapabilitySpec, ...] = (
         category="QA",
         signature="audio_stats(paths, pitch=False)",
         returns=("decoded", "duration_sec", "sample_rate", "channels", "rms_dbfs", "peak_dbfs", "clipped_samples", "silence", "pitch"),
+    ),
+    CapabilitySpec(
+        "verify_deliverable",
+        frozenset({"read", "local"}),
+        parallel_safe=True,
+        transports=_PY,
+        category="QA",
+        signature="verify_deliverable(paths, *, pitch=False, observe=False)",
+        returns=("ok", "count", "passed", "failed", "all_inline_ready", "items"),
     ),
     CapabilitySpec(
         "look",
@@ -740,8 +758,8 @@ _SPECS: tuple[CapabilitySpec, ...] = (
         check_turn_updates=True,
         quota_kind="media",
         category="output",
-        signature="send_album(paths, caption='')",
-        returns=("ok", "sent_msg_ids"),
+        signature="send_album(paths, caption='', titles=None, performer='')",
+        returns=("ok", "sent_msg_ids", "inline_kind", "count"),
     ),
     CapabilitySpec(
         "send_voice",

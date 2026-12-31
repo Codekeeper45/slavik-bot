@@ -564,11 +564,24 @@ class ToolDispatchMixin:
 
             if name == "toster_archive":
                 from .toster_archive import exec_toster_archive
+                act_ta = str(args.get("action") or "search").strip().lower()
+                c.archive_calls_in_turn = int(getattr(c, "archive_calls_in_turn", 0) or 0) + 1
+                if hasattr(c, "archive_actions_in_turn"):
+                    c.archive_actions_in_turn.append(act_ta)
                 res_ta = await exec_toster_archive(c, args)
                 if not res_ta.get("ok"):
                     set_call_ok(False)
-                elif res_ta.get("next_offset") is not None or (res_ta.get("coverage") or {}).get("truncated"):
-                    record_call_effect("status", "partial")
+                else:
+                    if res_ta.get("next_offset") is not None or (res_ta.get("coverage") or {}).get("truncated"):
+                        record_call_effect("status", "partial")
+                    if c.archive_calls_in_turn >= 2:
+                        res_ta.setdefault(
+                            "turn_archive_facts",
+                            {
+                                "serial_archive_calls_in_turn": c.archive_calls_in_turn,
+                                "actions_in_turn": list(getattr(c, "archive_actions_in_turn", ()) or ())[-8:],
+                            },
+                        )
                 return wrap_untrusted("архив шоу Тостера (субтитры YouTube)", json.dumps(res_ta, ensure_ascii=False, default=str))
 
             if name == "live_quote":

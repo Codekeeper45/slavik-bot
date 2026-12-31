@@ -975,11 +975,22 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             explanation=str(explanation or ""),
         )
 
-    def send_album(self, paths: list[str], caption: str = "") -> dict[str, Any]:
-        """Send 2..10 images and/or short videos from /workspace as ONE Telegram album (one message)."""
+    def send_album(
+        self,
+        paths: list[str],
+        caption: str = "",
+        titles: Optional[list[str]] = None,
+        performer: str = "",
+    ) -> dict[str, Any]:
+        """Send 2..10 homogeneous photos/videos OR 2..10 audio tracks (native Telegram inline audio playlist) as ONE album."""
         for path in paths or []:
             self._check_artifact(path)
-        return _rpc_call("send_album", paths=[str(x) for x in (paths or [])], caption=str(caption or ""))
+        kw: dict[str, Any] = dict(paths=[str(x) for x in (paths or [])], caption=str(caption or ""))
+        if titles is not None:
+            kw["titles"] = [str(t) for t in titles]
+        if performer:
+            kw["performer"] = str(performer)
+        return _rpc_call("send_album", **kw)
 
     def send_dice(self, emoji: str = "🎲") -> dict[str, Any]:
         """Roll a native Telegram animated dice/darts/basketball/football/bowling/slots (🎲🎯🏀⚽🎳🎰) and get its real value."""
@@ -2302,11 +2313,11 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "chat_topics() / chat_oldest() / chat_recent(limit=100) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
             "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / fetch_url(url) / fetch_file(url, filename='', referer='')",
             "=== Видео и аудио локальный монтаж (read_skill('video_studio')) ===",
-            "probe_media(path) / audio_stats(paths, pitch=False) / preflight_verify_media(path) / ffmpeg_run(args) / extract_frames(video_path, ...) / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio / make_video_sticker / convert_media",
+            "probe_media(path) / audio_stats(paths, pitch=False) / verify_deliverable(paths, pitch=False, observe=False) / preflight_verify_media(path) / ffmpeg_run(args) / extract_frames(video_path, ...) / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio / make_video_sticker / convert_media",
             "detect_beats(audio_path) / make_edit_clip(...) / build_beat_edit(...) / build_sentence_mashup(...) / kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, observe=False, **args)",
         ]
         if voice_ok:
-            methods.append("tts_to_file(text, filename='', voice_id='') / tts_to_files(items, concurrency=3, workspace_only=False) / search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst) / dub_video(src_video, lines, dst)")
+            methods.append("tts_to_file(text, filename='', voice_id='') / tts_to_files(items, concurrency=3, workspace_only=False) / search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst) / build_audio_pack(items=None, out_dir='/workspace/audio_pack', base_audio='', notes=None, format='mp3') / dub_video(src_video, lines, dst)")
         if art_ok:
             methods.append("generate_art_to_file(prompt, filename='', refs=None, ...) / generate_arts_to_files(items, concurrency=3)")
         if ta_ok:
@@ -2411,13 +2422,13 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "compare_records", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "fetch_file", "download_file", "stage_media", "download_media", "search_music", "download_audio", "detect_beats",
+            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "send_album", "fetch_file", "download_file", "stage_media", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",
             "mark_bad_archive_clip", "verify_mashup_speakers", "load_mashup_clips",
-            "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "dub_video",
+            "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "build_audio_pack", "dub_video",
             "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
             "inspect_video", "youtube_find_windows",
-            "generate_art_to_file", "generate_arts_to_files", "tts_to_file", "tts_to_files", "toster_archive_query", "probe_media", "audio_stats",
+            "generate_art_to_file", "generate_arts_to_files", "tts_to_file", "tts_to_files", "toster_archive_query", "probe_media", "audio_stats", "verify_deliverable",
             "preflight_verify_media", "ffmpeg_run", "extract_frames", "trim_media", "ken_burns_clip",
             "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
             "make_video_sticker", "convert_media",

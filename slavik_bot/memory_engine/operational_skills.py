@@ -18,7 +18,16 @@ STUDIOS = {
     "browser_agent": "browser_agent",
     "background_task": "background_worker",
 }
-CAPABILITIES = (*STUDIOS, "python_repl", "send_voice", "dialogue_format")
+CAPABILITIES = (
+    *STUDIOS,
+    "python_repl",
+    "send_voice",
+    "dialogue_format",
+    "chat_research",
+    "archive_analysis",
+    "audio_production",
+    "deliverable_format",
+)
 CONSUMERS = ("caller_llm", *STUDIOS.values(), "sandbox_sdk")
 
 

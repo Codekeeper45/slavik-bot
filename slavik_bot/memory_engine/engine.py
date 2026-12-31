@@ -3557,6 +3557,60 @@ class MemoryEngine:
                 author_lessons_lifted = _author_lessons[:2]
                 admitted_facts = admitted_facts + author_lessons_lifted
 
+        # Recent-Window Bridge (v42.0): non-destructively lift up to 2 freshest local situations/memes
+        # created within the last 45 minutes so revelations that just rolled above the `recent` tail
+        # never fall into the crack between live dialogue and long-term memory.
+        _adm_ids_rec = {int(f["id"]) for f in admitted_facts}
+        _recent_cutoff = time.time() - 2700.0
+        _recent_local: list[dict[str, Any]] = []
+        for iid_r, row_r in eligible_map.items():
+            if iid_r in _adm_ids_rec or int(row_r["scope_chat_id"]) != cid:
+                continue
+            if row_r["family"] not in ("situation", "culture"):
+                continue
+            if str(row_r.get("kind") or "") not in ("situation", "meme", "event"):
+                continue
+            if int(row_r.get("salience") or 0) < 5:
+                continue
+            auth_ts = float(row_r.get("authored_at") or 0.0)
+            if auth_ts < _recent_cutoff:
+                continue
+            _recent_local.append({
+                "id": iid_r,
+                "version_num": int(row_r.get("version_num") or 1),
+                "series_id": row_r["series_id"],
+                "family": row_r["family"],
+                "kind": row_r["kind"],
+                "subject_user_id": int(row_r.get("subject_user_id") or 0),
+                "statement": row_r["statement"],
+                "provenance": row_r["provenance"],
+                "authority_tier": int(row_r["authority_tier"]),
+                "pinned": bool(row_r["pinned"]),
+                "verified_use_count": int(row_r["verified_use_count"]),
+                "salience": int(row_r["salience"]),
+                "authored_at": auth_ts,
+                "source_chat_id": cid,
+                "source_chat_title": "",
+                "is_federated": False,
+                "exact_hit": False,
+                "focus_overlap": 0,
+                "is_strong_hit": False,
+                "rank_lex": None,
+                "score_lex": None,
+                "p_lex": 0.0,
+                "rank_dense": None,
+                "score_dense": None,
+                "p_dense": 0.0,
+                "rrf_key": (0, 0.0),
+                "tier": "HOT",
+                "recent_bridge_lift": True,
+            })
+        recent_bridge_lifted: list[dict[str, Any]] = []
+        if _recent_local:
+            _recent_local.sort(key=lambda x: (-float(x["authored_at"]), -int(x["salience"]), -int(x["id"])))
+            recent_bridge_lifted = _recent_local[:2]
+            admitted_facts = admitted_facts + recent_bridge_lifted
+
         # --- Batch 3 (v38.5 P1.1): Parallelize independent Channel 2 / Dossiers / Relations / Visual / Graph SQL hops ---
         portrait_rows_by_uid: dict[int, tuple[int, dict[str, Any], bool, int]] = {}
         speaker_facts_by_uid: dict[int, list[dict[str, Any]]] = {}
@@ -3897,7 +3951,7 @@ class MemoryEngine:
         graph_pointers: list[dict[str, Any]] = []
         if use_graph and admitted_facts:
             elapsed_pre_graph = (time.monotonic() - t0) * 1000.0
-            if (not dry_run) and (mode_override is None) and elapsed_pre_graph > max(deadline_ms * 4.0, 250.0):
+            if (not dry_run) and (mode_override is None) and elapsed_pre_graph > max(deadline_ms * 12.0, 900.0):
                 graph_skipped_deadline = True
             else:
                 seed_ids = [x["id"] for x in admitted_facts[:8]]
@@ -4286,6 +4340,8 @@ class MemoryEngine:
                 "admitted_count": search_admitted_count,
                 "author_lessons_lifted": len(author_lessons_lifted),
                 "author_lesson_ids": [int(x["id"]) for x in author_lessons_lifted],
+                "recent_bridge_lifted": len(recent_bridge_lifted),
+                "recent_bridge_ids": [int(x["id"]) for x in recent_bridge_lifted],
                 "dossiers_hit": len(_dossiers_by_uid),
                 "deduped_in_render": deduped_in_render,
                 "rejected_sample": rejected_trace[:12],

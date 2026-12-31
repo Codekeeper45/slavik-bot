@@ -255,7 +255,7 @@ def test_schema_contracts():
     assert "10 URL" in tools["web_extract"]["description"]
     assert "≤10" in tools["web_crawl"]["description"]
     assert tools["web_search"]["parameters"]["properties"]["read_top"] == {
-        "type": "integer", "minimum": 1, "maximum": 5,
+        "type": "integer", "minimum": 1, "maximum": 10,
     }
 
 

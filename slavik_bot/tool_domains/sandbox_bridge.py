@@ -7,6 +7,7 @@ from ..art_pipeline import ArtRenderService
 
 import asyncio
 import math
+import shutil
 from typing import Sequence
 import tempfile
 import urllib.parse
@@ -2302,52 +2303,139 @@ class SandboxBridgeMixin:
         if method == "send_album":
             raw_paths = [str(x) for x in (args.get("paths") or []) if str(x).strip()][:10]
             if len(raw_paths) < 2:
-                raise ValueError("Для альбома нужно 2..10 файлов в /workspace (картинки и/или видео)")
+                raise ValueError("Для альбома нужно 2..10 файлов в /workspace (фото/видео ИЛИ однородный аудио-плейлист)")
             cap = str(args.get("caption") or "").strip()[:1000] or None
+            raw_titles = args.get("titles") if isinstance(args.get("titles"), list) else []
+            performer = str(args.get("performer") or "Славик").strip()[:64] or "Славик"
             bios: list[io.BytesIO] = []
             names: list[str] = []
             kinds: list[str] = []
+            per_item_attrs: list[tuple[str, list]] = []
+            album_group: Optional[str] = None  # "visual" | "audio"
             total_bytes = 0
             max_album_bytes = 100 * 1024 * 1024
-            for rp in raw_paths:
+            _audio_exts = {".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac", ".aac"}
+            from telethon.tl.types import DocumentAttributeFilename
+            from ..video_meme import probe_video_info
+
+            for idx_p, rp in enumerate(raw_paths):
                 fp, data = self._read_ws_file(rp, max_bytes=48 * 1024 * 1024)
-                total_bytes += len(data)
-                if total_bytes > max_album_bytes:
-                    raise ValueError(f"Суммарный размер альбома превышает {max_album_bytes // (1024 * 1024)} МБ")
-                m_kind, m_mime = sniff_media_kind(data, mime_hint=mimetypes.guess_type(fp.name)[0] or "")
-                if m_kind not in ("image", "video") or m_mime == "image/gif":
+                ext_low = fp.suffix.lower()
+                guessed_mime = mimetypes.guess_type(fp.name)[0] or ""
+                m_kind, m_mime = sniff_media_kind(data, mime_hint=guessed_mime)
+                is_audio_file = (
+                    ext_low in _audio_exts
+                    or (m_mime or "").startswith("audio/")
+                    or guessed_mime.startswith("audio/")
+                )
+                if is_audio_file and m_kind == "video" and ext_low in (".m4a", ".ogg", ".opus"):
+                    info_probe = await probe_video_info(fp)
+                    if not (info_probe.get("has_audio") and not info_probe.get("vcodec")):
+                        is_audio_file = False
+                item_group = "audio" if is_audio_file else ("visual" if (m_kind in ("image", "video") and m_mime != "image/gif") else "unsupported")
+                if item_group == "unsupported":
                     raise ValueError(
-                        f"Файл {fp.name} ({m_mime or m_kind}) нельзя смешивать в фото/видео-альбоме Telegram — отправь отдельно."
+                        f"Файл {fp.name} ({m_mime or m_kind}) нельзя поместить в медиа-альбом Telegram — отправь отдельно."
                     )
-                if not c.chat.get("allow_nsfw", 0):
-                    await self._assert_media_safe(data, mime=m_mime, label=f"album:{fp.name}")
-                b = io.BytesIO(data)
-                b.name = _safe_fname(fp.name, "clip.mp4" if m_kind == "video" else "img.png")
-                bios.append(b)
-                names.append(b.name)
-                kinds.append("video" if m_kind == "video" else "photo")
+                if album_group is None:
+                    album_group = item_group
+                elif album_group != item_group:
+                    raise ValueError(
+                        f"Telegram не позволяет смешивать аудио и фото/видео в одном альбоме ({fp.name}); отправь их двумя разными альбомами."
+                    )
+                if item_group == "visual":
+                    total_bytes += len(data)
+                    if total_bytes > max_album_bytes:
+                        raise ValueError(f"Суммарный размер альбома превышает {max_album_bytes // (1024 * 1024)} МБ")
+                    if not c.chat.get("allow_nsfw", 0):
+                        await self._assert_media_safe(data, mime=m_mime, label=f"album:{fp.name}")
+                    b = io.BytesIO(data)
+                    b.name = _safe_fname(fp.name, "clip.mp4" if m_kind == "video" else "img.png")
+                    bios.append(b)
+                    names.append(b.name)
+                    kinds.append("video" if m_kind == "video" else "photo")
+                else:
+                    # Inline-First Telegram Audio Playlist: auto-transcode raw WAV/FLAC/OGG -> MP3 192k
+                    # so every track renders with a native inline Play button, title, performer & scrubbing.
+                    track_title = (
+                        str(raw_titles[idx_p]).strip()[:64]
+                        if idx_p < len(raw_titles) and str(raw_titles[idx_p] or "").strip()
+                        else fp.stem.replace("_", " ").strip()[:64] or f"Трек {idx_p + 1}"
+                    )
+                    out_bytes = data
+                    out_name = _safe_fname(fp.name, f"track_{idx_p + 1:02d}.mp3")
+                    out_mime = "audio/mpeg" if ext_low == ".mp3" else ("audio/mp4" if ext_low == ".m4a" else "audio/mpeg")
+                    info_a = await probe_video_info(fp)
+                    dur_sec = max(1, int(round(float(info_a.get("duration") or 1.0))))
+                    if ext_low not in (".mp3", ".m4a"):
+                        ff_bin = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+                        if Path(ff_bin).is_file():
+                            with tempfile.TemporaryDirectory(prefix="slavik_albmp3_") as td_a:
+                                mp3_out = Path(td_a) / f"{fp.stem}.mp3"
+                                proc_a = await asyncio.create_subprocess_exec(
+                                    ff_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                                    "-i", str(fp), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "48000",
+                                    "-metadata", f"title={track_title}", "-metadata", f"artist={performer}",
+                                    str(mp3_out),
+                                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                                )
+                                try:
+                                    await asyncio.wait_for(proc_a.wait(), timeout=30.0)
+                                except asyncio.TimeoutError:
+                                    proc_a.kill()
+                                if proc_a.returncode == 0 and mp3_out.is_file() and mp3_out.stat().st_size > 200:
+                                    out_bytes = mp3_out.read_bytes()
+                                    out_name = _safe_fname(f"{fp.stem}.mp3", f"track_{idx_p + 1:02d}.mp3")
+                                    out_mime = "audio/mpeg"
+                    total_bytes += len(out_bytes)
+                    if total_bytes > max_album_bytes:
+                        raise ValueError(f"Суммарный размер альбома превышает {max_album_bytes // (1024 * 1024)} МБ")
+                    b = io.BytesIO(out_bytes)
+                    b.name = out_name
+                    bios.append(b)
+                    names.append(out_name)
+                    kinds.append("audio")
+                    per_item_attrs.append((
+                        out_mime,
+                        [
+                            DocumentAttributeAudio(duration=dur_sec, voice=False, title=track_title, performer=performer),
+                            DocumentAttributeFilename(file_name=out_name),
+                        ],
+                    ))
+
             # P1-18: Reserve outgoing media budget BEFORE Telegram upload, refunding on any failure/cancellation
             self._consume_media_send()
+            inline_kind = "audio_playlist" if album_group == "audio" else "media_album"
+            send_kwargs: dict[str, Any] = dict(
+                caption=cap, reply_to=c.delivery_reply,
+                allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
+                thread_id=c.delivery_topic,
+            )
+            if album_group == "audio":
+                send_kwargs["action"] = "audio"
+                send_kwargs["per_item_attrs"] = per_item_attrs
             try:
-                ids = await c.sender.send_album_safe(
-                    c.client, c.chat_id, bios, caption=cap, reply_to=c.delivery_reply,
-                    allow_tg_links=bool(c.chat.get("allow_tg_links", 1)),
-                    thread_id=c.delivery_topic,
-                )
+                ids = await c.sender.send_album_safe(c.client, c.chat_id, bios, **send_kwargs)
+            except TypeError:
+                # Compatible with legacy/shadow stubs whose send_album_safe doesn't accept action/per_item_attrs
+                send_kwargs.pop("action", None)
+                send_kwargs.pop("per_item_attrs", None)
+                ids = await c.sender.send_album_safe(c.client, c.chat_id, bios, **send_kwargs)
             except BaseException:
                 c.media_sends_in_turn = max(0, int(c.media_sends_in_turn or 0) - 1)
                 raise
             for idx_a, aid in enumerate(ids):
-                m_t = kinds[idx_a] if idx_a < len(kinds) else "photo"
+                m_t = kinds[idx_a] if idx_a < len(kinds) else ("audio" if album_group == "audio" else "photo")
+                lbl_a = "Аудио-плейлист" if album_group == "audio" else "Альбом"
                 await self._record_bot_media(
-                    aid, m_t, f"Альбом ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'img'})",
+                    aid, m_t, f"{lbl_a} ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'item'})",
                     caption=(cap or "") if idx_a == 0 else "",
                 )
             c.sent_media_in_turn = True
             if cap:
                 c.sent_media_caption_in_turn = True
                 c.sent_texts_in_turn.append(cap)
-            return {"ok": True, "sent_msg_ids": ids}
+            return {"ok": True, "sent_msg_ids": ids, "inline_kind": inline_kind, "count": len(ids)}
 
         if method == "send_dice":
             from telethon.tl.types import InputMediaDice

@@ -952,6 +952,286 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
             "info": info_out,
         }
 
+    @staticmethod
+    def _note_to_hz(note: str) -> Optional[float]:
+        """Parse scientific pitch notation (e.g. 'C4', 'A#3', 'Bb4', 'F#5') -> Hz (A4 = 440.0)."""
+        m = re.fullmatch(r"\s*([A-Ga-g])([#b♯♭]?)(-?\d)\s*", str(note or ""))
+        if not m:
+            return None
+        base_map = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
+        semi = base_map[m.group(1).lower()]
+        acc = m.group(2)
+        if acc in ("#", "♯"):
+            semi += 1
+        elif acc in ("b", "♭"):
+            semi -= 1
+        octave = int(m.group(3))
+        midi = (octave + 1) * 12 + semi
+        return 440.0 * (2.0 ** ((midi - 69) / 12.0))
+
+    def build_audio_pack(
+        self,
+        items: Optional[list[dict[str, Any]]] = None,
+        out_dir: str = "/workspace/audio_pack",
+        *,
+        base_audio: Any = "",
+        notes: Optional[list[Any]] = None,
+        format: str = "mp3",
+        normalize: bool = True,
+        demo_path: str = "",
+    ) -> dict[str, Any]:
+        """Build a clean, normalized pack of up to 24 individual audio tracks (ready for Telegram inline
+        Audio Playlists via `send_album(paths, titles=...)` or optional stitched `demo_path`).
+
+        Two studio modes:
+        - Mode A (`items`): parallel Fish Audio TTS batch (`[{text, voice_id, title, style, pace, accent, filename, performer}]`)
+          -> silence trim, -16 dBFS RMS normalization, 12ms cosine fade, MP3/OGG/M4A/WAV encoding with ID3 tags.
+        - Mode B (`base_audio` + `notes`): pitch-shift a base voice/sample across musical notes (`['C4','D4','E4',...]`)
+          or semitone offsets (`[0, 2, 4, 5, 7]`) using YIN base-pitch estimation + FFmpeg rubberband/asetrate fallback.
+        """
+        import math as _math
+        import numpy as np
+        import wave as _wave
+
+        t0 = time.monotonic()
+        sr = 48000
+        fmt = str(format or "mp3").strip().lower().lstrip(".")
+        if fmt not in ("mp3", "wav", "ogg", "m4a"):
+            fmt = "mp3"
+        codec_map = {
+            "mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
+            "m4a": ["-c:a", "aac", "-b:a", "192k"],
+            "ogg": ["-c:a", "libopus", "-b:a", "96k"],
+            "wav": ["-c:a", "pcm_s16le"],
+        }
+        codec_args = codec_map[fmt]
+
+        try:
+            od_res, ws_out_dir = self._safe_ws_file(out_dir or "/workspace/audio_pack")
+        except ValueError as ve:
+            return {"ok": False, "error": str(ve)}
+        ws_root = self._workspace_dir().resolve()
+        if not (od_res == ws_root or od_res.is_relative_to(ws_root)):
+            return {"ok": False, "error": f"out_dir escapes workspace: {out_dir}"}
+        od_res.mkdir(parents=True, exist_ok=True)
+
+        def _safe_stem(raw: str, fallback: str) -> str:
+            cleaned = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_#-]+", "_", str(raw or "").strip()).strip("_")[:48]
+            return cleaned or fallback
+
+        def _polish_pcm(wav_in: Path) -> Optional[Any]:
+            if not wav_in.is_file():
+                return None
+            with _wave.open(str(wav_in), "rb") as wf:
+                raw_b = wf.readframes(wf.getnframes())
+                nch = wf.getnchannels()
+            pcm_raw = np.frombuffer(raw_b, dtype=np.int16).astype(np.float32) / 32768.0
+            if nch == 1:
+                pcm = np.stack([pcm_raw, pcm_raw], axis=1)
+            else:
+                pcm = pcm_raw.reshape(-1, nch)[:, :2]
+            if pcm.shape[0] < int(sr * 0.04):
+                return None
+            env = np.max(np.abs(pcm), axis=1)
+            nz = np.flatnonzero(env > 0.004)
+            if nz.size > 0:
+                pad_n = int(sr * 0.025)
+                i0 = max(0, int(nz[0]) - pad_n)
+                i1 = min(pcm.shape[0], int(nz[-1]) + pad_n)
+                pcm = pcm[i0:i1].copy()
+            if normalize and pcm.shape[0] > 0:
+                rms = float(np.sqrt(np.mean(pcm * pcm)))
+                if rms > 1e-4:
+                    gain = min(3.2, max(0.35, 0.16 / rms))
+                    pcm = pcm * gain
+                peak = float(np.max(np.abs(pcm)))
+                if peak > 0.90:
+                    pcm = pcm * (0.90 / peak)
+            fade_n = min(int(sr * 0.012), pcm.shape[0] // 4)
+            if fade_n > 2:
+                ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))[:, None]
+                pcm[:fade_n] *= ramp
+                pcm[-fade_n:] *= ramp[::-1]
+            return pcm
+
+        def _encode_pcm(pcm: Any, dest: Path, td_p: Path, tag: str, title: str, performer: str) -> bool:
+            tmp_w = td_p / f"pol_{tag}.wav"
+            out_i16 = np.clip(np.round(pcm * 32767.0), -32768, 32767).astype(np.int16)
+            with _wave.open(str(tmp_w), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(out_i16.tobytes())
+            cmd = ["-i", str(tmp_w), *codec_args, "-ar", str(sr), "-ac", "2"]
+            if title:
+                cmd += ["-metadata", f"title={title[:96]}"]
+            if performer:
+                cmd += ["-metadata", f"artist={performer[:64]}"]
+            cmd.append(str(dest))
+            rr = self.ffmpeg_run(cmd, timeout=45)
+            return bool(rr.get("ok") and dest.is_file() and dest.stat().st_size > 100)
+
+        out_paths: list[str] = []
+        out_titles: list[str] = []
+        polished_pcms: list[Any] = []
+        errors: list[dict[str, Any]] = []
+        mode = ""
+
+        with tempfile.TemporaryDirectory(prefix="apack_") as td, ExitStack() as cleanup:
+            td_p = Path(td)
+            if items:
+                mode = "tts_items"
+                used_items = [x for x in list(items)[:24] if isinstance(x, dict) and str(x.get("text") or "").strip()]
+                if not used_items:
+                    return {"ok": False, "error": "empty_items"}
+                batch_id = uuid.uuid4().hex[:10]
+                requests = []
+                for idx, it in enumerate(used_items):
+                    tmp_name = f"tmp_ap_{batch_id}_{idx:02d}.ogg"
+                    cleanup.callback(self._ws_resolve(tmp_name).unlink, missing_ok=True)
+                    requests.append(dict(
+                        text=str(it.get("text") or "").strip(),
+                        filename=tmp_name,
+                        voice_id=str(it.get("voice_id") or it.get("voice") or it.get("speaker") or ""),
+                        **{k: str(it.get(k) or "") for k in ("style", "scene", "pace", "accent")},
+                    ))
+                batch = self.tts_to_files(requests, concurrency=4, workspace_only=True)
+                results = batch.get("results") or []
+                for idx, (it, res_t) in enumerate(zip(used_items, results)):
+                    title = str(it.get("title") or it.get("label") or it.get("text") or f"Track {idx + 1}").strip()[:80]
+                    performer = str(it.get("performer") or it.get("speaker") or it.get("voice_id") or "").strip()[:64]
+                    if not isinstance(res_t, dict) or not res_t.get("ok") or not res_t.get("path"):
+                        errors.append({"index": idx, "title": title, "error": str((res_t or {}).get("error") or "tts_failed")})
+                        continue
+                    try:
+                        src_p, _ = self._safe_ws_file(res_t["path"])
+                    except ValueError:
+                        src_p = self._ws_resolve(res_t["path"])
+                    dec_w = td_p / f"dec_{idx:02d}.wav"
+                    rr_d = self.ffmpeg_run(["-i", str(src_p), "-vn", "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(dec_w)], timeout=30)
+                    pcm = _polish_pcm(dec_w) if rr_d.get("ok") else None
+                    if pcm is None:
+                        errors.append({"index": idx, "title": title, "error": "decode_or_empty"})
+                        continue
+                    raw_fn = str(it.get("filename") or "").strip()
+                    stem = _safe_stem(Path(raw_fn).stem if raw_fn else title, f"track_{idx + 1:02d}")
+                    dest = od_res / f"{idx + 1:02d}_{stem}.{fmt}"
+                    if _encode_pcm(pcm, dest, td_p, f"{idx:02d}", title, performer):
+                        out_paths.append(f"/workspace/{dest.relative_to(ws_root).as_posix()}")
+                        out_titles.append(title)
+                        polished_pcms.append(pcm)
+                    else:
+                        errors.append({"index": idx, "title": title, "error": "encode_failed"})
+
+            elif str(base_audio or "").strip() and notes:
+                mode = "pitch_notes"
+                try:
+                    base_p, _ = self._safe_ws_file(base_audio)
+                except ValueError as ve:
+                    return {"ok": False, "error": str(ve)}
+                if not base_p.is_file():
+                    return {"ok": False, "error": f"base_audio not found: {base_audio}"}
+                base_st = self._audio_stats_one(base_p, pitch=True)
+                base_hz = float(((base_st.get("pitch") or {}).get("median_hz")) or 0.0)
+                if base_hz < 50.0 or base_hz > 2000.0:
+                    base_hz = 261.6256  # C4 fallback for unvoiced/percussive base samples
+                used_notes = list(notes)[:24]
+                for idx, nspec in enumerate(used_notes):
+                    if isinstance(nspec, (int, float)):
+                        semi = max(-24.0, min(24.0, float(nspec)))
+                        title = f"{base_p.stem} ({semi:+g}st)"
+                        fname_part = f"{semi:+g}st"
+                    else:
+                        n_str = str(nspec or "").strip()
+                        tgt_hz = self._note_to_hz(n_str)
+                        if tgt_hz is not None:
+                            semi = max(-24.0, min(24.0, 12.0 * _math.log2(tgt_hz / base_hz)))
+                            title = n_str.upper()
+                            fname_part = n_str.upper()
+                        else:
+                            try:
+                                semi = max(-24.0, min(24.0, float(n_str)))
+                            except ValueError:
+                                errors.append({"index": idx, "note": n_str, "error": "invalid_note"})
+                                continue
+                            title = f"{base_p.stem} ({semi:+g}st)"
+                            fname_part = f"{semi:+g}st"
+                    factor = 2.0 ** (semi / 12.0)
+                    shifted_w = td_p / f"sh_{idx:02d}.wav"
+                    if abs(semi) < 0.05:
+                        rr_s = self.ffmpeg_run(["-i", str(base_p), "-vn", "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(shifted_w)], timeout=30)
+                    else:
+                        rr_s = self.ffmpeg_run(
+                            ["-i", str(base_p), "-vn", "-af", f"rubberband=pitch={factor:.6f}:tempo=1.0:formant=preserved",
+                             "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(shifted_w)],
+                            timeout=30,
+                        )
+                        if not rr_s.get("ok") or not shifted_w.is_file():
+                            # Clean fallback without librubberband: asetrate + aresample + chained atempo
+                            f_steps = [f"asetrate={max(4000, int(round(sr * factor)))}", f"aresample={sr}"]
+                            rem_t = 1.0 / factor
+                            while rem_t < 0.5:
+                                f_steps.append("atempo=0.5")
+                                rem_t /= 0.5
+                            while rem_t > 2.0:
+                                f_steps.append("atempo=2.0")
+                                rem_t /= 2.0
+                            if abs(rem_t - 1.0) > 0.01:
+                                f_steps.append(f"atempo={rem_t:.5f}")
+                            rr_s = self.ffmpeg_run(
+                                ["-i", str(base_p), "-vn", "-af", ",".join(f_steps),
+                                 "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(shifted_w)],
+                                timeout=30,
+                            )
+                    pcm = _polish_pcm(shifted_w) if rr_s.get("ok") else None
+                    if pcm is None:
+                        errors.append({"index": idx, "title": title, "error": "pitch_shift_failed"})
+                        continue
+                    stem = _safe_stem(fname_part, f"note_{idx + 1:02d}")
+                    dest = od_res / f"{idx + 1:02d}_{stem}.{fmt}"
+                    if _encode_pcm(pcm, dest, td_p, f"n{idx:02d}", title, base_p.stem):
+                        out_paths.append(f"/workspace/{dest.relative_to(ws_root).as_posix()}")
+                        out_titles.append(title)
+                        polished_pcms.append(pcm)
+                    else:
+                        errors.append({"index": idx, "title": title, "error": "encode_failed"})
+            else:
+                return {"ok": False, "error": "provide either items=[...] or base_audio=... with notes=[...]"}
+
+            demo_ws = ""
+            if str(demo_path or "").strip() and polished_pcms:
+                try:
+                    demo_p, demo_ws_cand = self._safe_ws_file(demo_path)
+                    demo_p.parent.mkdir(parents=True, exist_ok=True)
+                    gap_z = np.zeros((int(sr * 0.28), 2), dtype=np.float32)
+                    parts_d: list[Any] = []
+                    for ci, pc in enumerate(polished_pcms):
+                        if ci > 0:
+                            parts_d.append(gap_z)
+                        parts_d.append(pc)
+                    demo_pcm = np.concatenate(parts_d, axis=0)
+                    if _encode_pcm(demo_pcm, demo_p, td_p, "demo", "Audio Pack Demo", ""):
+                        demo_ws = demo_ws_cand
+                except Exception:
+                    demo_ws = ""
+
+        stats = self.audio_stats(out_paths, pitch=(mode == "pitch_notes")) if out_paths else []
+        return {
+            "ok": bool(out_paths) and not errors,
+            "mode": mode,
+            "out_dir": ws_out_dir,
+            "format": fmt,
+            "count": len(out_paths),
+            "failed": len(errors),
+            "errors": errors[:10],
+            "paths": out_paths,
+            "titles": out_titles,
+            "demo_path": demo_ws,
+            "ready_for_send_album": 2 <= len(out_paths) <= 10,
+            "stats": stats,
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+        }
+
     def dub_video(
         self,
         src_video: Any,
