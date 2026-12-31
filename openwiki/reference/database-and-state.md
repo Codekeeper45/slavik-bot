@@ -12,12 +12,12 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-30T14:48:55.888Z
+    at: 2026-12-31T05:30:07.315Z
 sources:
-  - id: openwiki-source-db86aa7217494ed65a80064f
-    resource: repo://slavik_bot/background_tasks.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
+  - id: openwiki-source-87fcf91706835f3f4393ae2d
+    resource: repo://slavik_bot/dm_bridge.py
   - id: openwiki-source-1064d04439b23cf047f17fd5
     resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-83494e55345253327c7f048d
@@ -26,6 +26,8 @@ sources:
     resource: repo://slavik_bot/history_sync.py
   - id: openwiki-source-6737f2fd205ac68413a78e92
     resource: repo://slavik_bot/memory_engine/engine.py
+  - id: openwiki-source-00df8ed2c7429bfaf2d03e90
+    resource: repo://slavik_bot/memory_engine/maintenance.py
   - id: openwiki-source-5663e8e12a27a81f1d3e77c6
     resource: repo://slavik_bot/memory_engine/schema.py
   - id: openwiki-source-95400467329b6672a78443a9
@@ -40,7 +42,9 @@ sources:
     resource: repo://slavik_bot/telemetry.py
   - id: openwiki-source-b585ceaaa495a00cfb569ca2
     resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
-generated: { by: "codex", at: "2026-12-30T14:48:55.888Z" }
+  - id: openwiki-source-fa5cf57af13032f516c18c2a
+    resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
+generated: { by: "codex", at: "2026-12-31T05:30:07.315Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -156,9 +160,27 @@ erDiagram
 
 ---
 
+## Инициативные ЛС в v40.0
+
+[Исполнитель `send_dm`](../mechanisms/telegram-turn-lifecycle.md) резервирует одну запись `dm_turns` на пару `(target_uid, root_key)`. Индекс `idx_dm_turns_target_ts` связывает адресата со временем начала хода. Текст, пересылки и вложения одного вызова расходуют один ход.
+
+`reserve_dm_turn` под `_write_lock` в транзакции `BEGIN IMMEDIATE` проверяет повтор ключа и серию без ответа за 12 часов. После двух ходов следующий доступен только владельцу как адресату. Сообщение адресата в ЛС закрывает предыдущие ходы. Время хода определяется по первой подтверждённой доставке, до неё используется время резерва. Старые сообщения `proactive_dm` без группы квитанций учитываются отдельно, если они не дублируют первую доставку хода.
+
+```mermaid
+flowchart TD
+  R["reserved"] -->|Есть подтверждённый ID| P["Запись части и квитанции"]
+  P -->|Всё доставлено| S["sent"]
+  P -->|Часть отклонена| A["partial"]
+  R -->|Подтверждённый отказ до доставки| D["Освобождение ключа"]
+  R -->|Исход неизвестен| U["uncertain"]
+  P -->|Следующая отправка без подтверждения| U
+```
+
+При первом подтверждении создаётся или открывается чат ЛС. `record_dm_part` сохраняет первые `first_msg_id` и `first_sent_at`, отдельное сообщение и квитанцию с общим для пакета `delivery_group_id`. Состояние `uncertain` сохраняет ключ от повторной отправки. Резервирование и обслуживание удаляют записи старше семи суток, а `forget_user` удаляет записи по адресату.
+
 ## Автоматические миграции
 
-При открытии базы `Database.connect()` создаёт недостающие таблицы и индексы. `_apply_migrations()` сверяет `MIGRATIONS` с `PRAGMA table_info`. Для справочника участников используется общий `ensure_source_schema`, доступный до первого запуска `MemoryEngine`. Свои дополнительные столбцы `delivery_receipts` проверяет `flight.bootstrap`. Повторное открытие существующей базы проверяет `test_legacy_upgrade_twice`.
+При открытии базы `Database.connect()` создаёт недостающие таблицы и индексы. `_apply_migrations()` сверяет `MIGRATIONS` с `PRAGMA table_info`. Для справочника участников используется общий `ensure_source_schema`, доступный до первого запуска `MemoryEngine`. Схема `flight` создаётся до общих миграций. Столбец `delivery_receipts.delivery_group_id` с пустой строкой по умолчанию проверяет `_apply_migrations`, остальные дополнительные поля квитанции проверяет `flight.bootstrap`. Повторное открытие существующей базы проверяет `test_legacy_upgrade_twice`.
 
 ### Источники и квитанции v39.0
 

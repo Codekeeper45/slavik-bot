@@ -134,8 +134,8 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     - `"muse"`: call free local `muse2api` (`muse-chat`) in group chats (fail-open to Helium/GLM on error).
     - `None` / empty (default): in group chats (`chat_id < 0`), prefer free local `muse-chat` (`muse2api`)
       when `art_concepts_model` is empty or `muse-chat` and `muse2api` is configured (0 paid spend on `ikhdev`),
-      falling back seamlessly to `custom/gemini-4-helium` -> `style_coach_model` (`custom/glm-5.3-flash`).
-      In DMs (`chat_id >= 0`), skip local `muse2api` for privacy and use Helium -> GLM.
+      falling back seamlessly to `custom/gemini-4-helium` -> Neon -> Astra -> `style_coach_model` (`custom/glm-5.3-flash`).
+      In DMs (`chat_id >= 0`), skip local `muse2api` for privacy and use Helium -> Neon -> Astra -> GLM.
     - `"creative"`: explicitly call `Gemini 4 Helium` (or configured non-muse `art_concepts_model`) -> GLM.
     - `"glm"`: call `style_coach_model` (`custom/glm-5.3-flash`) directly.
     """
@@ -143,7 +143,8 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     from .style_coach import (
         DEFAULT_CREATIVE_ADVISOR_MODEL,
         DEFAULT_STYLE_COACH_MODEL,
-        _is_custom_model_available,
+        _helium_candidates,
+        _cool_missing_model,
     )
 
     comp = str(composition or "").strip().lower()
@@ -191,26 +192,20 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
         return ""
 
     cfg_glm = str(await db.get_setting("style_coach_model", "") or "").strip()
-    glm_fallback = (
-        cfg_glm
-        if (cfg_glm and (not cfg_glm.lower().startswith("custom/") or _is_custom_model_available(llm, cfg_glm)))
-        else DEFAULT_STYLE_COACH_MODEL
-    )
     cands: list[str] = []
-    if comp == "glm":
-        cands.append(glm_fallback)
-    else:
-        if cfg_model and not cfg_is_muse:
-            if not cfg_low.startswith("custom/") or _is_custom_model_available(llm, cfg_model):
-                cands.append(cfg_model)
-        else:
-            cfg_creative = str(await db.get_setting("creative_consult_model", "") or "").strip()
-            for _cm in (DEFAULT_CREATIVE_ADVISOR_MODEL, cfg_creative, "custom/gemini-4-hydrogen", "custom/gemini-4-carbon"):
-                if _cm and _cm not in cands and (not _cm.lower().startswith("custom/") or _is_custom_model_available(llm, _cm)):
-                    cands.append(_cm)
-                    break
-        if glm_fallback not in cands:
-            cands.append(glm_fallback)
+    if comp != "glm":
+        primary = cfg_model if cfg_model and not cfg_is_muse else DEFAULT_CREATIVE_ADVISOR_MODEL
+        cands.extend(_helium_candidates(llm, primary))
+        if primary.lower() == DEFAULT_CREATIVE_ADVISOR_MODEL:
+            creative = str(await db.get_setting("creative_consult_model", "") or "").strip()
+            cands.extend(_helium_candidates(llm, creative))
+            if not cands:
+                for legacy in ("custom/gemini-4-hydrogen", "custom/gemini-4-carbon"):
+                    cands.extend(_helium_candidates(llm, legacy))
+                    if cands:
+                        break
+    cands.extend(_helium_candidates(llm, cfg_glm) or [DEFAULT_STYLE_COACH_MODEL])
+    cands = list(dict.fromkeys(cands))
 
     from .llm import current_ihkdev_safety_scope, is_ihkdev_strict_model
     if (chat or {}).get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"]:
@@ -265,14 +260,18 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
                 ),
                 timeout=eff_to + 0.5,
             )
+            if (out or {}).get("error"):
+                raise RuntimeError(out["error"])
             txt = str((out or {}).get("content") or "").strip()
             if txt:
                 used_mdl = str((out or {}).get("model") or mdl)
                 if isinstance(meta_out, dict):
-                    lbl = "Gemini" if "gemini" in used_mdl.lower() else ("Muse" if "muse" in used_mdl.lower() else "GLM")
+                    lbl = next((label for key, label in (("gemini", "Gemini"), ("astra", "Astra"), ("muse", "Muse"),
+                                                         ("glm", "GLM")) if key in used_mdl.lower()), used_mdl)
                     meta_out.update({"model": used_mdl, "label": lbl})
                 return whole_sentences(txt)
-        except Exception:
+        except Exception as exc:
+            _cool_missing_model(llm, mdl, exc)
             continue
     return ""
 

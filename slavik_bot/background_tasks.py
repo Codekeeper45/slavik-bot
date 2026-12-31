@@ -1369,6 +1369,8 @@ class BackgroundTaskManager:
             sender_name=str(src.sender_name or ""),
             sender_username=str(src.sender_username or ""),
             is_dm=bool(src.is_dm),
+            origin_is_dm=src.effective_origin_is_dm,
+            is_shadow=src.is_shadow,
             media_gate=src.media_gate,
             vec_mem=src.vec_mem,
             memory_engine=src.memory_engine,
@@ -1397,7 +1399,7 @@ class BackgroundTaskManager:
             max_turn_wall_sec=MAX_BG_WALL_SEC,
             shared_groups=list(getattr(src, "shared_groups", None) or ()),
         )
-        if job.runtime:
+        if getattr(job, "runtime", None):
             cloned.sandbox = job.runtime.sandbox
             cloned.sandbox_scope = job.runtime.scope
             cloned.project_runtime = job.runtime

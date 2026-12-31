@@ -14,18 +14,18 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-31T05:30:07.315Z
 sources:
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
+  - id: openwiki-source-73ed4738415567742ecde264
+    resource: repo://slavik_bot/art_evidence.py
   - id: openwiki-source-45f8a4fb61c9aa93dc5b7d83
     resource: repo://slavik_bot/commands.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
   - id: openwiki-source-1064d04439b23cf047f17fd5
     resource: repo://slavik_bot/emotion_engine.py
-  - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
-    resource: repo://slavik_bot/fish_voice.py
   - id: openwiki-source-f37d3e1735d871ff717d80f8
     resource: repo://slavik_bot/gemini_tts.py
   - id: openwiki-source-0b68bf9afe47fbec950a92df
@@ -42,23 +42,31 @@ sources:
     resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
-  - id: openwiki-source-54414e005d339c899aa4935f
-    resource: repo://slavik_bot/tool_domains/hypotheses.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+  - id: openwiki-source-fa5cf57af13032f516c18c2a
+    resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
+generated: { by: "codex", at: "2026-12-31T05:30:07.315Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
 
-В v35 для оценки эмоций используется отдельный короткий маршрут gemini-decision-2 с резервом gpt-6-luna-decision без ScaleDown. Первой попытке выделяется до 950 мс, всему расчёту до 1550 мс. Ожидание на стыке с подготовкой ответа ограничено остатком бюджета и 400 мс. Сырые ответы классификатора исключены из события decision_api_call.
+## Резервные модели для Helium в v40.0
 
-На v34.4 фоновый GLM 5.3 Flash при исключении может повторить запрос через второй настроенный маршрут. Совет приходит до первого ответа либо на продолжении после инструмента. Длительность генерации и факт передачи различаются.
+Если выбран `custom/gemini-4-helium`, советник, StyleCoach и генератор концептов используют один порядок. У советника он одинаков для `world`, `intent`, `creative` и `theory`. На этапе Astra передаются и изображения, и аудио. В чате с `allow_nsfw=1` все три строгие модели IHKDEV исключаются.
 
+```mermaid
+flowchart LR
+    H["Helium"] -->|ошибка или пауза| N["Neon"]
+    N -->|ошибка или пауза| A["Astra на IHKDEV"]
+    A -->|сбой| R["Остальные резервы подсистемы в пределах её бюджета"]
+```
 
-Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
+При HTTP 404 или `model_not_found` Helium и Neon пропускаются без сетевого запроса до 600 секунд. Свежий каталог IHKDEV с моделью снимает эту паузу досрочно. Отдельные сигналы недоступности и ограничения аккаунта продолжают действовать. Тесты Wave 2 проверяют порядок HTTP-запросов на локальном транспорте. Доступность реального провайдера они не измеряют.
+
+Оценка эмоций использует `gemini-decision-2` с исключением ScaleDown и скрытием ответов в телеметрии. Бюджет составляет 4,2 секунды. На стыке с подготовкой ответа ожидание ограничено остатком бюджета и 0,5 секунды. При доступности CLIProxy для совместимых вопросов предусмотрен резерв `gpt-6-luna`.
 
 ---
 
@@ -103,12 +111,12 @@ flowchart LR
 | Подсистема | Метод / модуль | Модель по умолчанию | Провайдер и эндпоинт | Цепочка отказоустойчивости |
 | :--- | :--- | :--- | :--- | :--- |
 | Основной чат и оркестрация тулов | `LLMClient.chat_complete()` | `opencode-go/deepseek-v4.1-flash` (в проде на Kubik: `gpt-6.1-terra`) | OpenCode Go / CliProxy / `custom/*` | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
-| Стиль на входе и по запросу | `generate_style_coach_hint()` / `generate_post_tool_style_pass()` (`style_coach.py`) | `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`) | OpenCode Go (режимы `full` / `consult_only`, отдельный флаг `style_post_tool_enabled`) | Строго fail-open: при таймауте/сбое ход продолжается без задержки |
-| Советник догадок (`style_consult`) | `ToolDispatchMixin` (`dispatch.py#L65-L120`) | `opencode-go/glm-5.4` (`reasoning_effort="low"`, `max_tokens=2200`) | OpenCode Go (настройка `style_consult_model`) | Автоматический фоллбэк на `style_coach_model` (`glm-5.3-flash`) |
+| Стиль на входе и редактура | `generate_style_coach_hint`, `edit_draft` | `custom/deepseek-v4.1-flash-1017` | Модель коуча из настроек | Доступные резервы в пределах времени шага |
+| Мультимодальный советник | `generate_multimodal_advisor_advice` | `custom/gemini-4-helium` | IHKDEV | Neon → Astra → резервы по типу входа |
 | Автономный браузер-субагент | `run_browser_subagent()` (`browser_agent.py`) | `opencode-go/deepseek-v4.1-flash` (`browser_agent_model`) | OpenCode Go поверх Camofox (`127.0.0.1:9381`) | `allow_fallback=True`, авто-закрытие своих вкладок в `finally` |
-| Нативное видео-зрение и OCR | `video_describe()` (`llm.py#L2001`) | `openrouter/meta/muse-ember-1.1:free` (`Settings.default_video_model`) | OpenRouter (`video_model` настраивается в панели) + параллельный STT | При ошибке `:free` → `openrouter/meta/muse-ember` → 8-кадровый контакт-лист + `vision_describe()` |
+| Видео | `video_describe` | `Settings.default_video_model` | Предел по умолчанию 12 МБ, звук включён | Контактный лист кадров и `vision_describe` |
 | Видео-режиссёр (монтаж) | `run_video_director()` (`video_director.py`) | `gpt-6.2-sol` (`video_director_effort="medium"`) | Local CliProxy (`video_director_model` и `video_director_effort` в панели) | До 18 раундов в рамках бюджета с авто-QA глазами и ушами |
-| Быстрый классификатор / скоринг | `decision_evaluate()` / `score_chat_chunks()` (`llm.py#L791`, `#L1071`) | `gemini-decision-1` + `openrouter/scaledown/classify-1` | OpenCode Go SystemOne / OpenRouter Decisions (для NSFW и цензурных фоллбэков) | При `429` пробует `gpt-6-luna-decision` / `scaledown/classify-1`, затем `180s` cooldown |
+| Классификация | `decision_evaluate` | Зависит от задачи | Google, OpenCode Go, custom, ScaleDown | Бюджет и доступность определяют резерв |
 | Семантические эмбеддинги | `embed_texts()` (`llm.py#L648`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
 | Распознавание речи (STT) | `word_times()` / `hear_clip()` / `transcribe_audio()` (`llm.py#L2833-L3135`) | Прямой Google GenAI (`Semaphore(2)`, эскалируемый 429-кулдаун) + OpenRouter STT | Google GenAI → CliProxy (`_audio_proxy_bad_models`) → OpenRouter (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`) | Трёхуровневый каскад с биллингом через `_dispatch_usage` |
 | Генерация и правка артов | `generate_image()` (`llm.py#L3138`) | `gpt-image-2.6` | CliProxy (`/images/edits`, `/images/generations`, `/chat/completions`) | По Ст. 6 Конституции действует встроенный фильтр самой модели |
@@ -120,14 +128,14 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    IN["Сообщение в чате"] --> PRE["Pre-Turn: GLM 5.3 Flash (reasoning=none, ожидание совета до 8 с на первом шаге)"]
+    IN["Сообщение в чате"] --> PRE["Настроенный StyleCoach"]
     IN --> S1["System 1 Recall + контекст"]
     PRE --> GPT["GPT-6.1 Terra (SLAVIK_DEEP_PROMPT + тулы)"]
     S1 --> GPT
-    GPT -->|"style_consult, режим style или theory"| SC["style_consult → GLM 5.4 (reasoning=low)"]
+    GPT -->|"style_consult"| SC["Коуч или мультимодальный советник"]
     SC --> GPT
     GPT -->|"Решение"| OUT["Текст, действие, ожидание или молчание"]
-    GPT -->|"После инструментов"| POST["Редактура GLM 5.3 Flash"]
+    GPT -->|"После инструментов"| POST["Редактура по настройке чата"]
     POST -->|"Исходник и предложение"| GPT
 ```
 
@@ -136,13 +144,13 @@ flowchart TD
    - Сохраняет живую, острую и некабинетную манеру (без `!`, `...`, длинных тире ` — `, скобочек `))`, канцелярита и серий извинений) в пределах бюджета `static_sys ≤ 15 600` символов.
    - В п. 4 Славик сопоставляет версии с фактами и ищет противоречия перед ответом. Он может высказать догадку с конкретной зацепкой или спросить `style_consult`. Выбор принадлежит модели.
    - Контрольные суммы `SLAVIK_DEEP_PROMPT`, `SLAVIK_SELF_CORE` и `format_style_coach_post_tool_echo` закреплены в `tests/test_peak8.py#L20-L56`, при этом пользовательские промпты персон в БД не перезаписываются.
-   - В общей инструкции `AUTONOMOUS_SKILLS_RULES` есть подсказки по [связям реплик](./memory-3-and-graph.md), сравнению групп и проверке исключений. Модель сама выбирает источники и формулирует ставку по итогам проверки.
+   - Общие правила `AUTONOMOUS_SKILLS_RULES` описывают инструменты, подготовку файлов и доступ к источникам.
 2. **Pre-Turn режиссура (`generate_style_coach_hint()` в `slavik_bot/style_coach.py`):**
-   - Работает параллельно с подготовкой хода на `opencode-go/glm-5.3-flash` (`reasoning_effort="none"`, `max_tokens=700`) в режиме `style_coach_mode="full"` (или отключается в `consult_only`).
+   - Работает параллельно с подготовкой хода. Ожидание ограничено, поздний результат доступен на следующем шаге.
    - Опирается на `FACT_FOCUS` и `CHAT_RHYTHM` (`style_coach.py#L62-L98`): короткий первый заход без преамбул и переименований («это не X, а Y»), смелые догадки по контексту, продолжение ролевой игры прямо из роли, и полная глубина, когда человек просит объяснить или выполнить поручение.
-3. **Советник догадок `style_consult` (`dispatch.py#L65-L120`):**
-   - Роутится на `style_consult_model` (по умолчанию `opencode-go/glm-5.4`, `reasoning_effort="low"`, `max_tokens=2200`, `timeout=22s`) с автоматическим фоллбэком на `style_coach_model`.
-   - В режиме `style` коуч получает диалог и помогает с подтекстом и подачей. Для `mode="theory"` Славик передаёт только задачу `goal`, наблюдения `facts` и при желании черновик `draft`. Советник сначала проверяет, что следует из наблюдений. Для оставшихся пробелов предлагает версии и способы проверки в отдельной сессии без инструментов. Его мнение само по себе не подтверждает факт. История чата автоматически не добавляется. Модель сама выбирает вызов и проверяет вывод. Сокращение полей помечается. Оба режима учитывают включение коуча и выбор модели.
+3. **Консультации через `style_consult`**
+   - В режиме `style` используется `style_consult_model`. Для консультации на GLM 5.4 предусмотрено до 2200 токенов и низкое усилие рассуждения.
+   - В режиме `theory` отдельная сессия получает цель, факты, черновик и недавние реплики. Промпт различает сведения участников и возможные версии.
 4. **Редактура после инструментов.** Предложение коуча может вернуться основной модели для повторной формулировки. Система проверяет сохранность ответа. Для отдельного совета Terra может вызвать `style_consult` с goal, facts или draft.
 5. **Диагностика владельца `/слречь` (`slavik_bot/commands.py#L1649-L1672`):**
    - Показывает статус коуча (`включён` / `по запросу` / `выключен`), модель стиля (`style_coach_model` с учётом по-чатового override), доступность редактуры (`style_post_tool_enabled`), градус (`soft`/`balanced`/`sharp`/`spicy`) и модель советника `style_consult` (`style_consult_model`).

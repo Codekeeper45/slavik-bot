@@ -144,6 +144,7 @@ class ToolContext:
     scene_persona_in_turn: str = ""
     shared_groups: list[dict[str, Any]] = field(default_factory=list)
     dm_sent_targets_in_turn: set[int] = field(default_factory=set)
+    is_shadow: bool = False
     origin_is_dm: Optional[bool] = None
     skill_routes: tuple = ()
     output_target: Optional[OutputTarget] = None

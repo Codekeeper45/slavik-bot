@@ -1297,6 +1297,11 @@ def _parse_ikhdev_usage_probes(data: Optional[dict], now: float) -> Optional[tup
     return down, degraded
 
 
+DEFAULT_CREATIVE_ADVISOR_MODEL = "custom/gemini-4-helium"
+DEFAULT_HELIUM_FALLBACK_CHAIN = ("custom/gemini-4-neon", "custom/gpt-6.3-astra")
+HELIUM_CHAIN = (DEFAULT_CREATIVE_ADVISOR_MODEL, *DEFAULT_HELIUM_FALLBACK_CHAIN)
+
+
 IHKDEV_TEXT_CHAIN = (
     "custom/qwen3.8-max-0902",
     "custom/deepseek-v4.1-flash-1214",
@@ -1457,6 +1462,14 @@ class LLMClient:
                 return f"https://{root}"
         return ""
 
+    def custom_model_listed(self, spec: str) -> bool:
+        """The fresh authenticated IHKDEV list supersedes the configured catalogue."""
+        wire = spec.lower().removeprefix(CUSTOM_PREFIX)
+        if (self._custom_live_updated_mono and time.monotonic() - self._custom_live_updated_mono < 300
+                and self._ikhdev_status_origin()):
+            return wire in self._custom_live_models
+        return not self.custom_models or any(m.lower().removeprefix(CUSTOM_PREFIX) == wire for m in self.custom_models)
+
     async def refresh_custom_model_status(self, *, timeout: float = 5.0) -> dict[str, Any]:
         """Lightweight, zero-token, fail-open poller for custom provider model availability.
 
@@ -1520,6 +1533,13 @@ class LLMClient:
         ):
             self._custom_live_models = {m["id"].strip().lower() for m in data}
             self._custom_live_updated_mono = now_m
+            # Only a fresh authenticated catalogue can lift a missing-model pause early.
+            # Never clear rate limits, AUP/credit pauses or independent down probes.
+            if origin:
+                for spec in HELIUM_CHAIN[:2]:
+                    if (spec.removeprefix(CUSTOM_PREFIX) in self._custom_live_models
+                            and self._model_cooldowns.get(spec, (0, ""))[1] == "model_not_found"):
+                        self._model_cooldowns.pop(spec, None)
             updated_any = True
 
         if idx_down >= 0:
@@ -1653,7 +1673,9 @@ class LLMClient:
                     and now_m - float(getattr(self, "_custom_probe_updated_mono", 0.0)) < 300
                     and wire in (getattr(self, "_custom_probe_down_models", None) or ())):
                 rem = max(rem, 90.0)
-            if (self._custom_live_updated_mono and now_m - self._custom_live_updated_mono < 300
+            if low_spec in HELIUM_CHAIN and not self.custom_model_listed(low_spec):
+                rem = max(rem, 90.0)
+            elif (self._custom_live_updated_mono and now_m - self._custom_live_updated_mono < 300
                     and self._custom_live_models and wire != "jev-1.14"
                     and wire not in self._custom_live_models and self._ikhdev_status_origin()):
                 rem = max(rem, 90.0)
@@ -1741,7 +1763,9 @@ class LLMClient:
                     float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
                     time.monotonic() + dur,
                 )
-        elif status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low):
+        elif (status_code == 404 and key in HELIUM_CHAIN[:2]) or (
+            status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low)
+        ):
             dur = 600.0
             reason = "model_not_found"
         elif status_code in (429, 503) and (
@@ -1804,6 +1828,10 @@ class LLMClient:
             return list(candidates)
         ready = [c for c in candidates if self._cooldown_remaining(c) <= 0.0]
         if ready:
+            if candidates[0] in HELIUM_CHAIN[:2]:
+                route = [m for m in HELIUM_CHAIN if m in ready]
+                rest = [m for m in ready if m not in route]
+                return route + sorted(rest, key=self.is_custom_model_degraded)
             if preserve_primary_on_degraded and ready[0] == candidates[0]:
                 head = [ready[0]]
                 rest = ready[1:]
@@ -1836,6 +1864,8 @@ class LLMClient:
                 pool = (FLASH, "opencode-go/deepseek-v4.1-flash")
         else:
             pool = FALLBACK_CHAT_MODELS
+        if has_custom and prim in HELIUM_CHAIN[:2]:
+            pool = (*HELIUM_CHAIN[HELIUM_CHAIN.index(prim) + 1:], *pool)
         cands = [prim] + [m for m in pool if m != prim]
         if nsfw_active:
             cands = [m for m in cands if not is_ihkdev_strict_model(m)]
@@ -3632,6 +3662,8 @@ class LLMClient:
             non_terra = tuple(dict.fromkeys(custom_bg_fast_fb + non_terra))
             terra_tail = ("custom/gpt-6.1-terra", TERRA) if has_custom else (TERRA,)
             pool = non_terra if session_key == "chat_digest" else (non_terra + terra_tail)
+        if allow_fallback and has_custom and primary in HELIUM_CHAIN[:2]:
+            pool = (*HELIUM_CHAIN[HELIUM_CHAIN.index(primary) + 1:], *pool)
         raw_candidates = [primary] + ([m for m in pool if m != primary] if allow_fallback else [])
         if session_key.startswith(("chat_digest", "chat_scan")):
             raw_candidates = [m for m in raw_candidates if m.rsplit("/", 1)[-1] != TERRA]
@@ -3943,7 +3975,7 @@ class LLMClient:
                                 "attempt": cur_idx + 1,
                             },
                         )
-                    last_err = RuntimeError(f"error payload from {mdl_spec}")
+                    last_err = RuntimeError(f"error payload from {mdl_spec} (code={err_code})")
                     continue
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 choice = _responses_choice(data) if use_native_api else (data.get("choices") or [{}])[0] or {}

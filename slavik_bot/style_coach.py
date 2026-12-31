@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from .llm import DEFAULT_CREATIVE_ADVISOR_MODEL, DEFAULT_HELIUM_FALLBACK_CHAIN, HELIUM_CHAIN
+
 log = logging.getLogger("slavik.style_coach")
 TZ_LOCAL = timezone(timedelta(hours=5))
 
@@ -39,7 +41,6 @@ DEFAULT_CONTEXT_AI_CONDITION = (
 
 DEFAULT_STYLE_COACH_MODEL = "custom/deepseek-v4.1-flash-1017"
 DEFAULT_STYLE_CONSULT_MODEL = "opencode-go/glm-5.4"
-DEFAULT_CREATIVE_ADVISOR_MODEL = "custom/gemini-4-helium"
 DEFAULT_STYLE_COACH_INTENSITY = "sharp"
 DEFAULT_STYLE_COACH_MODE = "full"
 VALID_STYLE_COACH_MODES = ("full", "adaptive", "consult_only")
@@ -645,6 +646,12 @@ def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
     if not (getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", "")):
         return False
     wire = s.split("/", 1)[1].strip().lower()
+    if s.lower() in HELIUM_CHAIN:
+        # Live down/probe/catalogue pauses expire with the snapshot. No sticky second timer.
+        if getattr(llm, "_cooldown_remaining", lambda _: 0)(s) > 0:
+            return False
+        if hasattr(llm, "custom_model_listed"):
+            return llm.custom_model_listed(s)
     listed = {str(m or "").strip().lower().removeprefix("custom/") for m in (getattr(llm, "custom_models", None) or ())}
     return bool(wire and (not listed or wire in listed))
 
@@ -732,6 +739,10 @@ def pick_style_coach_model(
         return prim
     if base_ratio <= 0.0:
         return prim
+    if h_mdl.lower() == DEFAULT_CREATIVE_ADVISOR_MODEL:
+        h_mdl = next(iter(_helium_candidates(llm, h_mdl)), "")
+        if not h_mdl:
+            return prim
     if h_mdl.lower().startswith("custom/") and not _is_custom_model_available(llm, h_mdl):
         return prim
     if _is_style_model_cooled(llm, h_mdl) and not _is_style_model_cooled(llm, prim):
@@ -795,6 +806,8 @@ def _is_hard_model_cooled(llm: Any, mdl: str) -> bool:
     low = str(mdl or "").strip().lower()
     if not low:
         return False
+    if low in HELIUM_CHAIN and not _is_custom_model_available(llm, low):
+        return True
     remaining = getattr(llm, "_cooldown_remaining", None)
     if callable(remaining) and remaining(mdl) > 0:
         return True
@@ -829,6 +842,29 @@ def _clear_style_model_cooled(llm: Any, mdl: str) -> None:
         _style_coach_cooldowns(llm).pop(low, None)
 
 
+def _helium_candidates(llm: Any, model: str) -> list[str]:
+    """Expand the requested IHKDEV route before filtering, even if Helium itself is down."""
+    low = model.strip().lower()
+    route = HELIUM_CHAIN[HELIUM_CHAIN.index(low):] if low in HELIUM_CHAIN else (model,)
+    return [m for m in route if m and _is_custom_model_available(llm, m)
+            and not _is_style_model_cooled(llm, m)]
+
+
+def _cool_missing_model(llm: Any, model: str, exc: Exception) -> bool:
+    if model.lower() not in HELIUM_CHAIN[:2]:
+        return False
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code != 404 and not any(token in str(exc).lower() for token in ("404", "model_not_found")):
+        return False
+    # One owner for the timer so a later live listing restores all three consumers.
+    mark = getattr(llm, "_mark_model_cooldown", None)
+    if callable(mark):
+        mark(model, 404, "model_not_found")
+    else:
+        _mark_style_model_cooled(llm, model, sec=600, hard=True)
+    return True
+
+
 def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
     """Ordered cross-provider + intra-provider fail-over chain (uncooled healthy candidates first)."""
     low = (mdl or "").strip().lower()
@@ -845,20 +881,27 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
             raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
         pool = (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017")
         if not wire.startswith(("gemini-", "qwen3.8-max", "kimi-")):
-            pool = (*pool, "custom/gemini-4-helium")
+            pool = (*pool, *HELIUM_CHAIN)
         raw.extend(c for c in pool if _is_custom_model_available(llm, c))
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
         if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
             raw.append(f"custom/{wire}")
-            raw.extend(c for c in (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017", "custom/gemini-4-helium") if _is_custom_model_available(llm, c))
+            raw.extend(c for c in (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017", *HELIUM_CHAIN) if _is_custom_model_available(llm, c))
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
     is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
     uncooled = [c for c in dedup if not _is_style_model_cooled(llm, c)]
     uncooled_healthy = [c for c in uncooled if not is_deg(c)]
     uncooled_degraded = [c for c in uncooled if is_deg(c)]
     cooled = [c for c in dedup if _is_style_model_cooled(llm, c)]
-    return uncooled_healthy + uncooled_degraded + cooled
+    generic = [m for m in uncooled_healthy + uncooled_degraded + cooled if m not in HELIUM_CHAIN]
+    route = [m for m in _helium_candidates(llm, low) if m != low] if low in HELIUM_CHAIN else []
+    tail = [m for m in uncooled if m in HELIUM_CHAIN]
+    from .llm import current_ihkdev_safety_scope, is_ihkdev_strict_model
+    ordered = route + generic + tail
+    if current_ihkdev_safety_scope()["allow_nsfw"]:
+        return [m for m in ordered if not is_ihkdev_strict_model(m)]
+    return ordered
 
 
 def _style_coach_fallback_model(mdl: str, llm: Any) -> str:
@@ -922,7 +965,8 @@ async def _call_style_llm(
     if (getattr(getattr(llm, "settings", None), "cliproxy_api_key", "")
             and mdl != reserve and not _is_style_model_cooled(llm, reserve)):
         uncooled = [c for c in uncooled if c != reserve]
-        uncooled.insert(len(uncooled) if allow_nsfw else int(mdl in uncooled), reserve)
+        position = sum(c in HELIUM_CHAIN for c in uncooled) if mdl.lower() in HELIUM_CHAIN else int(mdl in uncooled)
+        uncooled.insert(len(uncooled) if allow_nsfw else position, reserve)
     if not uncooled:
         raise RuntimeError("all_providers_cooled")
     plan = uncooled
@@ -989,6 +1033,8 @@ async def _call_style_llm(
                 ),
                 timeout=min(rem, cand_to + (0 if cand == reserve else 0.35)),
             )
+            if cand in HELIUM_CHAIN and not (res or {}).get("content"):
+                raise RuntimeError((res or {}).get("error") or "empty_reply")
             _clear_style_model_cooled(llm, cand)
             if isinstance(res, dict) and (idx > 0 or skipped_primary):
                 res = dict(res)
@@ -1003,7 +1049,9 @@ async def _call_style_llm(
             err_low = f"{type(err).__name__} {err}".lower()
             if "403" in err_low or "all_providers_cooled" in err_low:
                 attempts -= 1
-            if "402" in err_low and cand.startswith("custom/") and hasattr(llm, "_mark_model_cooldown"):
+            if _cool_missing_model(llm, cand, err):
+                attempts -= 1
+            elif "402" in err_low and cand.startswith("custom/") and hasattr(llm, "_mark_model_cooldown"):
                 llm._mark_model_cooldown(cand, 402)
             elif any(k in err_low for k in ("404", "model_not_found", "403", "402", "insufficient_balance", "insufficient credits")):
                 _mark_style_model_cooled(llm, cand, sec=1800.0, hard=True)
@@ -1795,8 +1843,9 @@ def _build_advisor_candidate_chain(
             return
         if allow_nsfw and is_ihkdev_strict_model(ms):
             return
-        if _is_advisor_candidate_usable(llm, ms):
-            raw.append(ms)
+        for spec in (_helium_candidates(llm, ms) if ms.lower() in HELIUM_CHAIN else [ms]):
+            if spec not in raw and _is_advisor_candidate_usable(llm, spec):
+                raw.append(spec)
 
     if allow_nsfw and not (has_audio or has_image):
         pool = IHKDEV_TEXT_CHAIN
@@ -1808,7 +1857,7 @@ def _build_advisor_candidate_chain(
         _add(prim)
 
     if has_audio:
-        # Native audio understanding: primary custom/gemini-4-helium -> free-tier <=flash-lite Google GenAI.
+        # Native audio understanding: Helium -> Neon -> Astra -> free-tier <=flash-lite Google GenAI.
         # (ikhdev muse-ember-1.1 returns 400 on input_audio; if image frames also exist, fall back to visual-only below.)
         _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
         if has_image:
@@ -1816,7 +1865,7 @@ def _build_advisor_candidate_chain(
             _add("gpt-6.1-terra")
     elif has_image:
         # Visual recognition (games/anime/characters/memes/screenshots):
-        # SFW: custom/gemini-4-helium -> gemini-3.5-flash-lite -> custom/qwen4-max -> gpt-6.1-terra
+        # SFW: Helium -> Neon -> Astra -> gemini-3.5-flash-lite -> custom/qwen4-max -> gpt-6.1-terra
         # NSFW: never strict IHKDEV; use gpt-6.1-terra -> custom/qwen4-max -> gemini-3.5-flash-lite
         if not allow_nsfw:
             _add(_FREE_GOOGLE_MULTIMODAL_MODEL)
@@ -1829,7 +1878,7 @@ def _build_advisor_candidate_chain(
         _add("gpt-6-luna")
     else:
         # Text-only: ZERO Google API key usage!
-        # SFW: Helium primary -> Kimi K3.1 Pro / Qwen4-Max / DeepSeek -> Luna.
+        # SFW: Helium -> Neon -> Astra -> Kimi K3.1 Pro / Qwen4-Max / DeepSeek -> Luna.
         if mode == "creative" and fb:
             _add(fb)
         text_cands = (
@@ -1844,7 +1893,9 @@ def _build_advisor_candidate_chain(
 
     uncooled = [c for c in raw if not _is_style_model_cooled(llm, c)]
     is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
-    return [c for c in uncooled if not is_deg(c)] + [c for c in uncooled if is_deg(c)]
+    # A warning is not a down signal. Keep the explicitly ordered route together.
+    return ([c for c in uncooled if c in HELIUM_CHAIN or not is_deg(c)]
+            + [c for c in uncooled if c not in HELIUM_CHAIN and is_deg(c)])
 
 
 async def _audio_bytes_to_openai_input(raw_bytes: bytes, mime_type: str) -> tuple[str, str]:
@@ -1967,9 +2018,8 @@ async def generate_multimodal_advisor_advice(
     """Multimodal world-knowledge, intent-decoding, and lateral creative advisor for Terra.
 
     Supports real images/screenshots, audio/songs/voice notes, and video keyframe+audio extracts.
-    Primary model is `custom/gemini-4-helium` (`ikhdev`), auto-skipped in 0ms while cooled/403:
-    - Media/audio fallback -> `gemini-3.5-flash-lite` (strict <= flash-lite Google-key ceiling) -> `custom/qwen4-max` / `custom/muse-ember-1.1`.
-    - Text-only fallback -> `custom/qwen4-max` -> `custom/kimi-k3.1-pro` -> `custom/glm-5.3-flash` -> `gpt-6-luna` (0 Google key spend).
+    Helium, Neon and Astra share the IHKDEV availability policy. Cooled models
+    are skipped before encoding attachments. Free Google keys are media-only.
     """
     t0 = time.monotonic()
     eff_mode = str(mode or "world").strip().lower()
@@ -2089,7 +2139,7 @@ async def generate_multimodal_advisor_advice(
             last_err = "chat_complete_unavailable"
             continue
 
-        cand_audio_ok = ("gemini-" in low_c)
+        cand_audio_ok = "gemini-" in low_c or low_c == DEFAULT_HELIUM_FALLBACK_CHAIN[-1]
         content_items: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         dropped_audio = False
         for att in att_list:
@@ -2170,12 +2220,16 @@ async def generate_multimodal_advisor_advice(
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                     "error": "",
                 }
+            if (res or {}).get("error"):
+                raise RuntimeError(res["error"])
             last_err = "empty_idea"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
             err_low = last_err.lower()
+            if _cool_missing_model(llm, cand, exc):
+                continue
             if any(k in err_low for k in ("403", "404", "402", "model_access_frozen", "group_denied")):
                 _mark_style_model_cooled(llm, cand, sec=1800.0, hard=True)
             elif any(k in err_low for k in ("429", "502", "503", "504")):

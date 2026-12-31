@@ -15,24 +15,36 @@ Core privacy invariants:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
+import mimetypes
+import tempfile
 import time
+import uuid
+import zlib
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from telethon.errors import (
+    ChatForwardsRestrictedError,
     ChatWriteForbiddenError,
     InputUserDeactivatedError,
     PeerFloodError,
+    RPCError,
     UserIsBlockedError,
     UserPrivacyRestrictedError,
 )
 from telethon.tl.functions.messages import GetCommonChatsRequest
 from telethon.utils import get_peer_id
 
+from .burst_sender import FloodCooldownActive, PartialSendError
+from .media_gate import is_animated_image, sniff_media_kind
+from .sandbox_repl import scope_for
 from .telemetry import emit_event
-from .tool_domains._shared import record_call_effect, set_call_ok, wrap_untrusted
+from .tool_domains._shared import MAX_FILE_BYTES, record_call_effect, safe_read_workspace, set_call_ok, wrap_untrusted
 from .turn_context import schema
 
 log = logging.getLogger("slavik.dm_bridge")
@@ -106,14 +118,15 @@ async def get_live_common_chat_ids(
     *,
     ttl_sec: float = 180.0,
     force_refresh: bool = False,
+    strict: bool = False,
 ) -> Optional[set[int]]:
     """Query Telegram `GetCommonChatsRequest` for groups where BOTH Slavik and `user_id` currently sit.
-    Returns `None` (fail-closed!) when Telegram cannot be queried and no recent cache exists."""
+    Strict calls never use a cached answer, including when the RPC fails."""
     uid = int(user_id or 0)
     if uid <= 0:
         return set()
     now_m = time.monotonic()
-    cached = _COMMON_CHATS_CACHE.get(uid)
+    cached = None if strict else _COMMON_CHATS_CACHE.get(uid)
     if not force_refresh and cached is not None and (now_m - cached[0]) < float(ttl_sec):
         return set(cached[1])
     if client is None:
@@ -136,7 +149,7 @@ async def get_live_common_chat_ids(
             for ch in chats_list:
                 try:
                     pid = int(get_peer_id(ch))
-                    if pid < 0:
+                    if pid < 0 and not (getattr(ch, "left", False) or getattr(ch, "kicked", False)):
                         found.add(pid)
                     cid_raw = int(getattr(ch, "id", 0) or 0)
                     if cid_raw > 0:
@@ -149,6 +162,8 @@ async def get_live_common_chat_ids(
         _COMMON_CHATS_CACHE[uid] = (now_m, set(found))
         return found
     except Exception as exc:
+        if strict and isinstance(exc, PeerFloodError):
+            raise
         log.debug("GetCommonChatsRequest failed for user=%s: %s", uid, exc)
         if cached is not None and (now_m - cached[0]) < _COMMON_CHATS_STALE_MAX_SEC:
             return set(cached[1])
@@ -506,23 +521,20 @@ SHARED_GROUP_MESSAGES_SCHEMA = schema(
     required=(),
 )
 
+_DM_KINDS = ["auto", "photo", "voice", "audio", "video", "video_note", "gif", "document", "sticker"]
 SEND_DM_SCHEMA = schema(
     "send_dm",
-    "Написать участнику ЭТОЙ группы первым в личные сообщения (ЛС), когда это нужно или уместно "
-    "(попросил в личку, личный вопрос, секрет/роль, длинный материал, чтобы не засорять чат). "
-    "После отправки ЛС с этим человеком откроется для продолжения диалога.",
+    "ЛС участнику группы (sender/@имя/ID). Текст, пересылки или файлы. reason приватен. "
+    "src: msg:#id, vault:id, ws:path, img#N, avatar:@имя.",
     {
-        "user": {
-            "type": "string",
-            "description": "Кому написать из этого чата: 'sender' (автор текущего сообщения), @username, имя или user_id",
-        },
-        "text": {"type": "string", "description": "Текст личного сообщения от первого лица Славика"},
-        "reason": {
-            "type": "string",
-            "description": "Краткий внутренний повод (сохраняется в контексте ЛС, собеседнику не отправляется)",
-        },
+        "user": {"type": "string"}, "reason": {"type": "string"}, "text": {"type": "string"},
+        "forward_msg_ids": {"type": "array", "maxItems": 10, "items": {"type": "integer"}},
+        "attachments": {"type": "array", "maxItems": 10, "items": {
+            "type": "object", "required": ["src"], "additionalProperties": False,
+            "properties": {"src": {"type": "string"}, "kind": {"type": "string", "enum": _DM_KINDS}, "caption": {"type": "string"}},
+        }},
     },
-    required=("user", "text", "reason"),
+    required=("user", "reason"),
 )
 
 
@@ -747,233 +759,505 @@ async def execute_shared_group_messages(c: Any, args: dict[str, Any]) -> str:
     )
 
 
-async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
-    """Proactively initiate/send a private DM from a group chat to a verified member of that group."""
+class _DMError(ValueError):
+    """A public protocol or permission failure. Never echo private exception text."""
+
+
+def _failure(exc: BaseException) -> str:
     global _PEER_FLOOD_UNTIL
+    if isinstance(exc, _DMError):
+        return str(exc)
+    if isinstance(exc, PeerFloodError):
+        _PEER_FLOOD_UNTIL = time.time() + 1800
+        return "peer_flood"
+    if isinstance(exc, ChatForwardsRestrictedError) or "CHAT_FORWARDS_RESTRICTED" in str(exc):
+        return "noforwards"
+    if isinstance(exc, UserPrivacyRestrictedError):
+        return "privacy_restricted"
+    if isinstance(exc, UserIsBlockedError):
+        return "user_blocked_bot"
+    if isinstance(exc, (InputUserDeactivatedError, ChatWriteForbiddenError)):
+        return "send_forbidden"
+    return type(exc).__name__
+
+
+async def _member_id(executor, query: str) -> int:
     c = executor.ctx
-    if getattr(c, "is_dm", False):
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "already_in_dm", "detail": "Ты уже общаешься с этим человеком в ЛС."}, ensure_ascii=False)
-    if c.client is None or c.sender is None:
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "client_unavailable", "detail": "Telegram-клиент недоступен."}, ensure_ascii=False)
-
-    user_q = str(args.get("user") or "").strip()
-    text = str(args.get("text") or "").strip()
-    reason = str(args.get("reason") or "").strip()[:200]
-    if not text:
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "empty_text", "detail": "Текст личного сообщения пуст."}, ensure_ascii=False)
-    if len(text) > 3500:
-        text = text[:3500]
-
-    now = time.time()
-    if _PEER_FLOOD_UNTIL > now:
-        wait_s = int(_PEER_FLOOD_UNTIL - now)
-        set_call_ok(False)
-        return json.dumps(
-            {"ok": False, "error": "peer_flood_cooldown", "detail": f"Временная пауза Telegram на первые сообщения в ЛС (осталось {wait_s} сек)."},
-            ensure_ascii=False,
-        )
-
-    owner_id = int(getattr(c.settings, "owner_id", 0) or 0)
-    me_id = 0
-    try:
-        me = await c.client.get_me()
-        me_id = int(getattr(me, "id", 0) or 0)
-    except Exception:
-        me_id = 0
-
-    # Resolve target user strictly within this group chat
-    target_uid = 0
-    target_name = ""
-    target_username = ""
-    if not user_q or user_q.lower() in ("sender", "автор", "отправитель", "ему", "ей"):
-        target_uid = int(c.sender_id or 0)
-        target_name = str(c.sender_name or "")
-        target_username = str(c.sender_username or "")
-    elif user_q.lstrip("-").isdigit():
-        target_uid = int(user_q)
-    elif hasattr(executor, "_resolve_user"):
+    if query.lower() in ("sender", "автор", "отправитель", "ему", "ей"):
+        uid = c.sender_id
+    elif query.isdecimal():
+        uid = int(query)
+    else:
         try:
-            ru, rname, runame = await executor._resolve_user(user_q)
-            target_uid = int(ru or 0)
-            target_name = str(rname or "")
-            target_username = str(runame or "")
-        except Exception:
-            target_uid = 0
+            uid, _, _ = await executor._resolve_user(query, strict_identity=True)
+        except (ValueError, PermissionError, LookupError):
+            raise _DMError("user_not_found_in_chat") from None
+    if not uid or uid <= 0:
+        raise _DMError("user_not_found_in_chat")
+    return uid
 
-    if target_uid <= 0:
-        set_call_ok(False)
-        return json.dumps(
-            {"ok": False, "error": "user_not_found_in_chat", "detail": f"Не удалось найти участника '{user_q}' в этом чате."},
-            ensure_ascii=False,
-        )
-    if me_id and target_uid == me_id:
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "cannot_dm_self", "detail": "Нельзя написать в ЛС самому себе."}, ensure_ascii=False)
 
-    # Confirm target belongs to this group (sender, owner, stored group message, or live Telegram permissions)
-    in_group = (target_uid == int(c.sender_id or 0)) or (owner_id and target_uid == owner_id)
-    if not in_group and hasattr(c.db, "get_user_group_chat_ids"):
+async def _verified_member(c, uid: int):
+    if c.chat_id not in (await get_live_common_chat_ids(c.client, uid, strict=True) or ()):
+        raise _DMError("not_in_current_group")
+    entity = await asyncio.wait_for(c.client.get_entity(uid), timeout=3.5)
+    if getattr(entity, "id", None) != uid or getattr(entity, "deleted", False):
+        raise _DMError("user_not_found_in_chat")
+    if await c.db.is_user_ignored(uid, getattr(entity, "username", "") or ""):
+        raise _DMError("user_ignored")
+    return entity
+
+
+async def _group_message(c, mid: int):
+    """Native forwarding and byte copies share the same live source and erasure checks."""
+    msg = await c.client.get_messages(c.chat_id, ids=mid)
+    if getattr(msg, "chat_id", None) != c.chat_id or getattr(msg, "id", None) != mid:
+        raise _DMError("message_not_in_current_group")
+    if getattr(msg, "noforwards", False) or (c.chat or {}).get("noforwards"):
+        raise _DMError("noforwards")
+    group = await c.client.get_entity(c.chat_id)
+    if group is None or getattr(group, "noforwards", False):
+        raise _DMError("noforwards")
+    uid = int(getattr(msg, "sender_id", 0) or 0)
+    if not uid:
+        raise _DMError("unknown_author")
+    date = getattr(msg, "date", None)
+    ts = date.timestamp() if date else 0
+    if await c.db.dm_source_erased(c.chat_id, mid, uid, ts):
+        raise _DMError("source_erased")
+    sender = getattr(msg, "sender", None)
+    if sender is None and hasattr(msg, "get_sender"):
+        sender = await msg.get_sender()
+    username = getattr(sender, "username", "") or ""
+    if not username:
+        stored = await c.db.get_message_by_id(c.chat_id, mid)
+        username = (stored or {}).get("sender_username", "")
+    if await c.db.is_user_ignored(uid, username):
+        raise _DMError("author_ignored")
+    return msg
+
+
+@dataclass
+class _DMMedia:
+    data: bytes
+    name: str
+    mime: str = ""
+    kind: str = "auto"
+    attributes: tuple = ()
+    source_mid: int = 0
+
+
+async def _message_media(c, msg) -> _DMMedia:
+    file = getattr(msg, "file", None)
+    doc = getattr(msg, "document", None)
+    if (getattr(file, "size", 0) or 0) > MAX_FILE_BYTES:
+        raise _DMError("media_too_large")
+    # Read this revision, never a thumbnail or the media cache keyed by message ID alone.
+    data = await asyncio.wait_for(c.client.download_media(msg, file=bytes), timeout=35)
+    kind = next((k for k in ("sticker", "voice", "video_note", "gif", "audio", "video", "photo")
+                 if getattr(msg, k, None)), "document" if doc else "auto")
+    mime = getattr(file, "mime_type", "") or getattr(doc, "mime_type", "") or ""
+    name = getattr(file, "name", "") or f"msg-{msg.id}{getattr(file, 'ext', '') or ''}"
+    return _DMMedia(data, name, mime, kind, tuple(getattr(doc, "attributes", ()) or ()), msg.id)
+
+
+def _source_id(raw: str) -> int:
+    if not raw.isdecimal() or int(raw) <= 0:
+        raise _DMError("invalid_source")
+    return int(raw)
+
+
+async def _vault_item(c, src):
+    item = await c.db.get_media_item(_source_id(src.removeprefix("vault:").removeprefix("V-")))
+    if not item or item["chat_id"] != c.chat_id:
+        raise _DMError("vault_not_in_current_group")
+    if item["source_msg_id"] > 0:
+        await _group_message(c, item["source_msg_id"])
+    return item
+
+
+async def _resolve_dm_media(executor, src: str) -> _DMMedia:
+    c = executor.ctx
+    if src.startswith(("msg:#", "#")):
+        mid = _source_id(src.partition("#")[2])
+        return await _message_media(c, await _group_message(c, mid))
+    if src.startswith(("vault:", "V-")):
+        item = await _vault_item(c, src)
+        path = Path(item["file_path"])
+        data = await asyncio.to_thread(safe_read_workspace, path)
+        return _DMMedia(data, path.name, item["mime_type"], item["media_kind"], source_mid=item["source_msg_id"])
+    if src.startswith(("ws:", "/workspace/")):
+        scope = scope_for(c)
+        rel = Path(src.removeprefix("ws:").removeprefix("/workspace/"))
+        if getattr(scope, "chat_id", scope) != c.chat_id or rel.is_absolute() or ".." in rel.parts:
+            raise _DMError("outside_workspace")
+        root = c.sandbox.workspace_for(scope, is_owner=c.is_owner)
+        data = await asyncio.to_thread(safe_read_workspace, root / rel, root=root)
+        return _DMMedia(data, rel.name)
+    if src.startswith("img#"):
+        store = c.observation_store
+        frame = store.get(src) if store else None
+        if frame is None:
+            raise _DMError("observation_unavailable")
+        # Do not bypass a protected message or a foreign vault through its observed crop.
+        origin = frame.source_ref
+        mid = 0
+        if origin.startswith(("msg:#", "#")):
+            mid = _source_id(origin.partition("#")[2])
+            await _group_message(c, mid)
+        elif origin.startswith(("vault:", "V-")):
+            mid = (await _vault_item(c, origin))["source_msg_id"]
+        return _DMMedia(store.read(src), f"{src}{mimetypes.guess_extension(frame.mime)}", frame.mime,
+                        "photo", source_mid=mid)
+    if src.startswith("avatar:"):
+        user, _, index = src[7:].partition("/")
+        if not user or index not in ("", "0"):
+            raise _DMError("avatar_unavailable")
+        member = await _verified_member(c, await _member_id(executor, user))
+        data = await c.client.download_profile_photo(member, file=bytes)
+        return _DMMedia(data, "avatar.jpg", "image/jpeg", "photo")
+    raise _DMError("invalid_source")
+
+
+def _sniff_dm_media(media: _DMMedia):
+    from PIL import Image, UnidentifiedImageError
+
+    raw = media.data
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_FILE_BYTES:
+        raise _DMError("media_unavailable")
+    named_type = mimetypes.guess_type(media.name)[0] or ""
+    hinted = (media.mime or named_type).lower()
+    if media.name.lower().endswith(".tgs") or "tgsticker" in hinted:
+        raise _DMError("unsupported_animation")
+    if raw.startswith(b"\x1f\x8b"):
+        # TGS is gzipped Lottie JSON, including when renamed and sent as a document.
+        header = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, 4096).lstrip()
+        if header.startswith(b"{") or len(header) == 4096:
+            raise _DMError("unsupported_animation")
+    category, mime = sniff_media_kind(raw)
+    if category != "video":
         try:
-            in_group = int(c.chat_id) in await c.db.get_user_group_chat_ids(target_uid)
-        except Exception:
-            in_group = False
-    if not in_group:
+            with Image.open(io.BytesIO(raw)) as image:
+                mime = image.get_format_mimetype() or mime
+                category = "image"
+                image.verify()
+        except UnidentifiedImageError:
+            if category == "image" or hinted.startswith("image/"):
+                raise _DMError("unsupported_visual") from None
+    if category == "other":
+        if (hinted.startswith("video/") or named_type.startswith(("image/", "video/"))
+                or media.kind in ("photo", "video", "video_note", "gif", "sticker")):
+            raise _DMError("unsupported_visual")
+        if raw[:4] == b"OggS" and b"theora" in raw[:128]:
+            return "video", "video/ogg"
+        mime = hinted
+    return category, mime
+
+
+async def _check_dm_media(c, uid: int, media: _DMMedia, kind: str, allow_nsfw: bool) -> str:
+    category, mime = await asyncio.to_thread(_sniff_dm_media, media)
+    animated = category == "image" and await asyncio.to_thread(is_animated_image, media.data)
+    if category == "video" and (media.mime.startswith("audio/") or media.name.lower().endswith(".m4a")):
+        # ISO BMFF and WebM can also carry audio alone. Verify the actual streams first.
+        from .video_meme import probe_video_info
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "media.bin"
+            await asyncio.to_thread(path.write_bytes, media.data)
+            info = await probe_video_info(path)
+        if info["has_audio"] and not info["vcodec"]:
+            category, mime = "other", media.mime or "audio/mp4"
+    if category != "other":
+        if c.media_gate is None:
+            raise _DMError("media_gate_unavailable")
         try:
-            perm = await asyncio.wait_for(c.client.get_permissions(int(c.chat_id), target_uid), timeout=3.5)
-            in_group = perm is not None
-        except Exception:
-            in_group = False
-    if not in_group:
-        set_call_ok(False)
-        return json.dumps(
-            {"ok": False, "error": "not_in_current_group", "detail": "Можно написать в ЛС только участнику текущей группы."},
-            ensure_ascii=False,
-        )
+            verdict = await c.media_gate.assert_safe(
+                media.data, mime_hint=mime, chat_id=uid, user_id=c.sender_id,
+                label="send_dm", allow_nsfw=allow_nsfw,
+            )
+        except PermissionError:
+            raise _DMError("media_blocked") from None
+        if not verdict or not verdict.get("safe") or verdict.get("category") == "non_visual":
+            raise _DMError("media_blocked")
+        if (animated or category == "video") and int(verdict.get("frames_checked") or 0) < 2:
+            raise _DMError("unverified_animation")
+    if kind == "auto":
+        kind = media.kind
+    if kind == "auto" or kind not in _DM_KINDS:
+        kind = ("gif" if animated or mime == "image/gif" else "photo" if category == "image"
+                else "video" if category == "video" else "audio" if mime.startswith("audio/") else "document")
+    if category == "other" and kind in ("photo", "video", "video_note", "gif", "sticker"):
+        raise _DMError("unsupported_visual")
+    if mime and (not Path(media.name).suffix or (category != "other" and kind != "document"
+                                                 and mimetypes.guess_type(media.name)[0] != mime)):
+        media.name = Path(media.name).stem + (mimetypes.guess_extension(mime) or "")
+    return kind
 
-    # Check entity is human (not bot) and enrich name/username
-    try:
-        ent = await asyncio.wait_for(c.client.get_entity(target_uid), timeout=3.5)
-        if getattr(ent, "bot", False):
-            set_call_ok(False)
-            return json.dumps({"ok": False, "error": "target_is_bot", "detail": "Нельзя писать в ЛС другому боту."}, ensure_ascii=False)
-        if not target_name:
-            fn = str(getattr(ent, "first_name", "") or "").strip()
-            ln = str(getattr(ent, "last_name", "") or "").strip()
-            target_name = f"{fn} {ln}".strip() or str(target_uid)
-        if not target_username:
-            target_username = str(getattr(ent, "username", "") or "")
-    except Exception:
-        pass
 
-    # Respect ignore list & manual dm_opt_out
-    if target_uid != owner_id:
-        if await c.db.is_user_ignored(target_uid, target_username):
-            set_call_ok(False)
-            return json.dumps({"ok": False, "error": "user_ignored", "detail": "Пользователь в списке игнорируемых."}, ensure_ascii=False)
-        dm_row = await c.db.get_chat(target_uid)
-        if dm_row and int(dm_row.get("dm_opt_out") or 0) == 1:
-            set_call_ok(False)
-            return json.dumps({"ok": False, "error": "dm_opt_out", "detail": "Для этого пользователя ЛС отключены."}, ensure_ascii=False)
-
-    # Anti-spam / PeerFlood protection: max 1 DM per target per turn, max 2 unanswered proactive DMs per 12h
-    sent_targets: set[int] = getattr(c, "dm_sent_targets_in_turn", None)
-    if sent_targets is None:
-        sent_targets = set()
-        c.dm_sent_targets_in_turn = sent_targets
-    if target_uid in sent_targets:
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "duplicate_dm_in_turn", "detail": "В этом ходе уже отправлено личное сообщение этому человеку."}, ensure_ascii=False)
-
-    if target_uid != owner_id and hasattr(c.db, "count_unanswered_bot_dm_streak"):
-        try:
-            streak = await c.db.count_unanswered_bot_dm_streak(target_uid, now - 12 * 3600.0)
-            if streak >= 2:
-                set_call_ok(False)
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "unanswered_dm_limit",
-                        "detail": "У пользователя уже есть 2 неотвеченных личных сообщения от Славика за последние 12 часов — дождись ответа.",
-                    },
-                    ensure_ascii=False,
-                )
-        except Exception:
-            pass
-
-    # Send DM via AntiBanSender
-    try:
-        sent_ids = await c.sender.send_burst(
-            c.client,
-            target_uid,
-            text,
-            burst_enabled=False,
-            allow_tg_links=True,
-        )
-    except UserPrivacyRestrictedError:
-        set_call_ok(False)
-        return json.dumps(
-            {"ok": False, "error": "privacy_restricted", "detail": "У пользователя закрыты личные сообщения в настройках приватности Telegram."},
-            ensure_ascii=False,
-        )
-    except UserIsBlockedError:
-        set_call_ok(False)
-        return json.dumps(
-            {"ok": False, "error": "user_blocked_bot", "detail": "Пользователь заблокировал аккаунт Славика в Telegram."},
-            ensure_ascii=False,
-        )
-    except PeerFloodError:
-        _PEER_FLOOD_UNTIL = time.time() + 1800.0
-        set_call_ok(False)
-        emit_event("proactive_dm_sent", chat_id=int(c.chat_id), user_id=target_uid, ok=False, echo_info=True, data={"error": "peer_flood"})
-        return json.dumps(
-            {"ok": False, "error": "peer_flood", "detail": "Telegram временно ограничил отправку первых сообщений в ЛС (PeerFlood)."},
-            ensure_ascii=False,
-        )
-    except (InputUserDeactivatedError, ChatWriteForbiddenError) as exc:
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "send_forbidden", "detail": str(exc)[:140]}, ensure_ascii=False)
-    except Exception as exc:
-        set_call_ok(False)
-        return json.dumps({"ok": False, "error": "send_failed", "detail": f"{type(exc).__name__}: {str(exc)[:140]}"}, ensure_ascii=False)
-
-    dm_msg_id = int(sent_ids[-1]) if sent_ids else 0
-    await ensure_dm_chat_provisioned(
-        c.db,
-        target_uid,
-        title=target_name,
-        username=target_username,
-        initiated_by_bot=True,
-        source_chat_id=int(c.chat_id),
+async def _upload_options(media: _DMMedia, kind: str, caption: str):
+    from telethon.tl.types import (
+        DocumentAttributeAnimated, DocumentAttributeAudio, DocumentAttributeSticker,
+        DocumentAttributeVideo, InputStickerSetEmpty,
     )
-    invalidate_common_chats_cache(target_uid)
+    options = dict(caption=caption or None, action=kind)
+    if kind == "document":
+        options.update(force_document=True)
+    elif kind in ("voice", "audio"):
+        voice = kind == "voice"
+        attrs = [a for a in media.attributes if isinstance(a, DocumentAttributeAudio) and bool(a.voice) == voice]
+        if not attrs:
+            from .video_meme import probe_video_info
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "audio.bin"
+                await asyncio.to_thread(path.write_bytes, media.data)
+                info = await probe_video_info(path)
+            if not info["has_audio"]:
+                raise _DMError("audio_unavailable")
+            attrs = [DocumentAttributeAudio(round(info["duration"]), voice=voice,
+                                            title=None if voice else Path(media.name).stem)]
+        options.update(voice_note=voice, action="record-audio", attributes=attrs)
+    elif kind in ("video", "video_note"):
+        note = kind == "video_note"
+        attrs = [a for a in media.attributes if isinstance(a, DocumentAttributeVideo) and bool(a.round_message) == note]
+        options.update(action="record-round" if note else "video", video_note=note,
+                       supports_streaming=True, attributes=attrs or None)
+    elif kind == "gif":
+        options.update(action="video", attributes=[DocumentAttributeAnimated()], nosound_video=False)
+    elif kind == "sticker":
+        attrs = [a for a in media.attributes if isinstance(a, DocumentAttributeSticker)]
+        options.update(action="document", force_document=True,
+                       attributes=attrs or [DocumentAttributeSticker(alt="", stickerset=InputStickerSetEmpty())])
+    return options
 
-    src_title = str((c.chat or {}).get("title") or c.chat_id)
-    if dm_msg_id > 0:
+
+def _dm_parts(args: dict) -> list[dict]:
+    if not all(isinstance(args.get(k), str) and args[k].strip() for k in ("user", "reason")):
+        raise _DMError("missing_user_or_reason")
+    text = args.get("text", "")
+    forwards = args.get("forward_msg_ids", [])
+    attachments = args.get("attachments", [])
+    if not isinstance(text, str) or not all(isinstance(v, list) and len(v) <= 10 for v in (forwards, attachments)):
+        raise _DMError("invalid_payload")
+    parts = [{"type": "text"}] if text.strip() else []
+    for mid in forwards:
+        if type(mid) is not int or mid <= 0:
+            raise _DMError("invalid_message_id")
+        parts.append({"type": "forward", "source_msg_id": mid})
+    for n, item in enumerate(attachments):
+        if (not isinstance(item, dict) or set(item) - {"src", "kind", "caption"}
+                or not isinstance(item.get("src"), str) or not item["src"].strip()
+                or item.get("kind", "auto") not in _DM_KINDS or not isinstance(item.get("caption", ""), str)):
+            raise _DMError("invalid_attachment")
+        parts.append({"type": "attachment", "index": n, "src": item["src"].strip()})
+    if not parts:
+        raise _DMError("empty_payload")
+    return parts
+
+
+def _dm_receipt(delivered, failed, *, unanswered_turns=None, **facts):
+    ids = [part["msg_id"] for part in delivered]
+    status = ("partial" if failed else "sent") if ids else "failed"
+    if status != "sent":
+        set_call_ok(False)
+        facts["error"] = failed[0]["error"]
+    return json.dumps(dict(ok=status == "sent", status=status, dm_msg_id=ids[-1] if ids else 0, dm_msg_ids=ids,
+                           delivered=delivered, failed=failed, unanswered_turns=unanswered_turns, **facts),
+                      ensure_ascii=False)
+
+
+def _message_revision(msg):
+    return (getattr(msg, "edit_date", None), getattr(msg, "sender_id", None),
+            getattr(getattr(msg, "document", None), "id", None),
+            getattr(getattr(msg, "photo", None), "id", None))
+
+
+async def _dm_policy(c, uid, username, root):
+    """Refresh revocable permissions, including after downloads and slow visual checks."""
+    if _PEER_FLOOD_UNTIL > time.time():
+        raise _DMError("peer_flood_cooldown")
+    dm = await c.db.get_chat(uid) or {}
+    if dm.get("dm_opt_out"):
+        raise _DMError("dm_opt_out")
+    if await c.db.is_user_ignored(uid, username):
+        raise _DMError("user_ignored")
+    if not await c.db.dm_turn_active(uid, root):
+        raise _DMError("reservation_revoked")
+    source = await c.db.get_chat(c.chat_id) or {}
+    return bool(c.chat.get("allow_nsfw") and source.get("allow_nsfw") and dm.get("allow_nsfw"))
+
+
+async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
+    """One durable logical turn per target and group trigger. Only positive RPC IDs are deliveries."""
+    c = executor.ctx
+    cid = int(c.chat_id)
+    try:
+        if cid >= 0 or c.is_dm or getattr(c, "effective_origin_is_dm", False):
+            raise _DMError("already_in_dm")
+        if getattr(c, "is_shadow", False) or getattr(c, "_historical_shadow", False):
+            raise _DMError("shadow_dry_run")
+        if c.client is None or c.sender is None:
+            raise _DMError("client_unavailable")
+        if time.time() < _PEER_FLOOD_UNTIL:
+            raise _DMError("peer_flood_cooldown")
+        parts = _dm_parts(args)
+        uid = await _member_id(executor, args["user"].strip())
+        if (await c.db.get_chat(uid) or {}).get("dm_opt_out"):
+            raise _DMError("dm_opt_out")
+        turn_id = str(getattr(c, "turn_id", "") or "")
+        # Foreground, its workers and replays can have different trace IDs for the same trigger.
+        root = str(getattr(c, "root_key", "") or (f"{cid}:{c.msg_id}" if c.msg_id else turn_id))
+        error, count = await c.db.reserve_dm_turn(uid, root, is_owner=uid == c.settings.owner_id)
+        if error:
+            return _dm_receipt([], [{"error": error}], unanswered_turns=count)
+    except Exception as exc:
+        return _dm_receipt([], [{"error": _failure(exc)}])
+
+    try:
+        member = await _verified_member(c, uid)
+        me_id = (await c.client.get_me()).id
+        if uid == me_id:
+            raise _DMError("cannot_dm_self")
+        if getattr(member, "bot", False):
+            raise _DMError("target_is_bot")
+        username = getattr(member, "username", "") or ""
+        name = " ".join(filter(None, (getattr(member, "first_name", ""), getattr(member, "last_name", "")))) or str(uid)
+    except (Exception, asyncio.CancelledError) as exc:
+        count = await c.db.finalize_dm_turn(uid, root, "failed")
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return _dm_receipt([], [{"error": _failure(exc)}], unanswered_turns=count)
+
+    delivered, failed, warnings = [], [], []
+    group_id = uuid.uuid4().hex
+    first_at = None
+    uncertain = False
+    stop = ""
+    restricted = False
+
+    async def checkpoint(part, value, text, source_mid):
+        nonlocal first_at
+        if isinstance(value, dict):
+            text = value.get("clean_text", value.get("text", text))
+            value = value.get("msg_id")
+        if getattr(value, "chat_id", uid) != uid:
+            raise _DMError("unexpected_destination")
+        mid = getattr(value, "id", value)
+        if type(mid) is not int or mid <= 0 or any(p["msg_id"] == mid for p in delivered):
+            raise _DMError("missing_delivery_id")
+        now = time.time()
+        delivered.append({**part, "msg_id": mid})
+        if first_at is None:
+            first_at = now
+            invalidate_common_chats_cache(uid)
+            if hasattr(c, "dm_sent_targets_in_turn"):
+                c.dm_sent_targets_in_turn.add(uid)
+            try:
+                await ensure_dm_chat_provisioned(c.db, uid, title=name, username=username,
+                                                 initiated_by_bot=True, source_chat_id=cid)
+            except Exception as exc:
+                warnings.append({"msg_id": mid, "provision": _failure(exc)})
         try:
-            bot_name = str(getattr(c.settings, "bot_name", "Славик") or "Славик")
-            await c.db.save_message(
-                chat_id=target_uid,
-                msg_id=dm_msg_id,
-                sender_id=me_id or 0,
-                sender_name=bot_name,
-                sender_username="",
-                reply_to_msg_id=None,
-                text=text,
-                media_type="proactive_dm",
-                media_desc=f"Славик написал первым из группы «{src_title}» (chat_id={int(c.chat_id)}); повод: {reason or 'не указан'}",
-                is_bot=1,
-                ts=time.time(),
-                thread_id=0,
+            title = (c.chat or {}).get("title") or cid
+            await c.db.record_dm_part(
+                uid, root, msg_id=mid, sent_at=now, turn_id=turn_id, requester_id=c.sender_id,
+                source_chat_id=cid, source_msg_id=source_mid or c.msg_id, kind="dm_" + part["type"],
+                delivery_group_id=group_id, sender_id=me_id, sender_name=getattr(c.settings, "bot_name", "Славик"),
+                text=text, description=f"ЛС из группы «{title}» (chat_id={cid}), повод: {args['reason'][:200]}",
             )
         except Exception as exc:
-            log.debug("Failed to store proactive DM message target=%s: %s", target_uid, exc)
+            warnings.append({"msg_id": mid, "record": _failure(exc)})
 
-    sent_targets.add(target_uid)
-    record_call_effect("send_dm", {"target_user_id": target_uid, "dm_msg_id": dm_msg_id, "source_chat_id": int(c.chat_id)})
-    emit_event(
-        "proactive_dm_sent",
-        chat_id=int(c.chat_id),
-        user_id=target_uid,
-        msg_id=int(c.msg_id or 0),
-        ok=True,
-        echo_info=True,
-        data={
-            "target_user_id": target_uid,
-            "target_name": target_name[:48],
-            "dm_msg_id": dm_msg_id,
-            "reason": reason[:140],
-        },
-    )
-    return json.dumps(
-        {
-            "ok": True,
-            "target_user_id": target_uid,
-            "target_name": target_name or str(target_uid),
-            "dm_msg_id": dm_msg_id,
-            "source_chat_id": int(c.chat_id),
-        },
-        ensure_ascii=False,
-    )
+    try:
+        for part in parts:
+            if stop or time.time() < _PEER_FLOOD_UNTIL:
+                failed.append({**part, "error": stop or "peer_flood_cooldown", "attempted": False})
+                continue
+            sending = False
+            try:
+                allow = await _dm_policy(c, uid, username, root)
+                if part["type"] == "text":
+                    text = args["text"].strip()
+                    sending = True
+                    try:
+                        receipts = await c.sender.send_burst(c.client, uid, text, burst_enabled=False,
+                                                             allow_tg_links=True, is_dm=True, return_receipts=True)
+                    except PartialSendError as exc:
+                        for value in exc.receipts:
+                            await checkpoint(part, value, text, 0)
+                        raise exc.cause
+                    for value in receipts or [None]:
+                        await checkpoint(part, value, text, 0)
+                elif part["type"] == "forward":
+                    mid = part["source_msg_id"]
+                    if restricted:
+                        raise _DMError("noforwards")
+                    msg = await _group_message(c, mid)
+                    revision = _message_revision(msg)
+                    if any(getattr(msg, k, None) for k in ("media", "file", "photo", "document", "video", "sticker",
+                                                          "voice", "video_note", "gif", "audio")):
+                        media = await _message_media(c, msg)
+                        await _check_dm_media(c, uid, media, "auto", allow)
+                        if revision != _message_revision(await _group_message(c, mid)):
+                            raise _DMError("source_changed")
+                        if not await _dm_policy(c, uid, username, root) and allow:
+                            raise _DMError("media_policy_changed")
+                    sending = True
+                    result = await c.sender.run_action_safe(
+                        uid, lambda: c.client.forward_messages(uid, mid, from_peer=cid),
+                    )
+                    if isinstance(result, (list, tuple)):
+                        result = result[0] if len(result) == 1 else None
+                    await checkpoint(part, result, getattr(msg, "raw_text", "") or "", mid)
+                else:
+                    item = args["attachments"][part["index"]]
+                    media = await _resolve_dm_media(executor, part["src"])
+                    if media.source_mid and restricted:
+                        raise _DMError("noforwards")
+                    kind = await _check_dm_media(c, uid, media, item.get("kind", "auto"), allow)
+                    part["kind"] = kind
+                    caption = item.get("caption", "")
+                    options = await _upload_options(media, kind, caption)
+                    if media.source_mid:
+                        await _group_message(c, media.source_mid)
+                    if not await _dm_policy(c, uid, username, root) and allow:
+                        raise _DMError("media_policy_changed")
+                    file = io.BytesIO(media.data)
+                    file.name = Path(media.name).name
+                    sending = True
+                    result = await c.sender.send_file_safe(c.client, uid, file, **options)
+                    await checkpoint(part, result, caption, media.source_mid)
+            except asyncio.CancelledError:
+                uncertain |= sending
+                raise
+            except Exception as exc:
+                code = _failure(exc)
+                known = (isinstance(exc, FloodCooldownActive)
+                         or isinstance(exc, RPCError) and 0 < exc.code < 500
+                         or code == "noforwards")
+                unknown = sending and not known
+                uncertain |= unknown
+                failed.append({**part, "error": code, "attempted": sending, "uncertain": unknown})
+                if isinstance(exc, ChatForwardsRestrictedError) or "CHAT_FORWARDS_RESTRICTED" in str(exc):
+                    restricted = True
+                if unknown or code in {"reservation_revoked", "peer_flood", "privacy_restricted", "user_blocked_bot", "send_forbidden",
+                                       "dm_opt_out", "user_ignored"}:
+                    stop = "not_attempted"
+    finally:
+        state = ("uncertain" if uncertain else "failed" if not delivered
+                 else "partial" if failed or len(delivered) < len(parts) else "sent")
+        try:
+            count = await c.db.finalize_dm_turn(uid, root, state,
+                                               first_msg_id=delivered[0]["msg_id"] if delivered else None,
+                                               first_sent_at=first_at)
+        except Exception as exc:
+            warnings.append({"finalize": _failure(exc)})
+            count = None
+    facts = dict(target_user_id=uid, target_name=name, source_chat_id=cid, delivery_group_id=group_id,
+                 unanswered_turns=count, uncertain=uncertain)
+    if warnings:
+        facts["storage_errors"] = warnings
+    if delivered:
+        record_call_effect("send_dm", {**facts, "dm_msg_id": delivered[-1]["msg_id"],
+                                       "dm_msg_ids": [part["msg_id"] for part in delivered]})
+    emit_event("proactive_dm_sent", chat_id=cid, user_id=uid, msg_id=c.msg_id, ok=bool(delivered) and not failed,
+               data={"group": group_id, "state": state, "delivered": len(delivered), "failed": len(failed)})
+    return _dm_receipt(delivered, failed, **facts)

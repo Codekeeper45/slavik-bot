@@ -244,7 +244,6 @@ _RECEIPT_COLUMNS = {
     "source_chat_id": "INTEGER NOT NULL DEFAULT 0",
     "source_msg_id": "INTEGER NOT NULL DEFAULT 0",
     "delivery_kind": "TEXT NOT NULL DEFAULT ''",
-    "delivery_group_id": "TEXT NOT NULL DEFAULT ''",
     "delivery_revision": "INTEGER NOT NULL DEFAULT 1",
 }
 
@@ -268,7 +267,6 @@ ON CONFLICT(chat_id,msg_id) DO UPDATE SET
 
 async def bootstrap(db):
     con = db.conn
-    await con.executescript(SCHEMA)
     receipt_cols = {r[1] for r in await (await con.execute("PRAGMA table_info(delivery_receipts)")).fetchall()}
     for name, spec in _RECEIPT_COLUMNS.items():
         if name not in receipt_cols:
@@ -434,6 +432,7 @@ class Recorder:
     async def prune_locked(self):
         con = self.db.conn
         now = time.time()
+        await con.execute("DELETE FROM dm_turns WHERE started_at<?", (now - 7 * DAY,))
         await con.execute("DELETE FROM research_steps WHERE ts<?", (now - 2 * DAY,))
         self.next_check = now + 300
         self.low = shutil.disk_usage(self.db.path.parent).free < RESERVE

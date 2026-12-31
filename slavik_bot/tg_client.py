@@ -6803,6 +6803,7 @@ class SlavikUserbot:
         turn = MultimodalTurn(ObservationStore())
         tctx = ToolContext(
             observation_store=turn.store,
+            is_shadow=shadow_turn,
             skill_routes=skill_routes,
             affect_card=affect.coach,
             affect_pins=tuple(appraisal.pins) if appraisal else (),

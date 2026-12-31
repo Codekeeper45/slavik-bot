@@ -131,6 +131,17 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS dm_turns (
+    target_uid INTEGER NOT NULL,
+    root_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    first_msg_id INTEGER,
+    first_sent_at REAL,
+    PRIMARY KEY (target_uid, root_key)
+);
+CREATE INDEX IF NOT EXISTS idx_dm_turns_target_ts ON dm_turns(target_uid, started_at DESC);
+
 CREATE TABLE IF NOT EXISTS chats (
     chat_id INTEGER PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
@@ -810,6 +821,7 @@ CREATE INDEX IF NOT EXISTS idx_group_calls_chat_ts ON chat_group_calls(chat_id, 
 """
 
 MIGRATIONS: list[tuple[str, str, str]] = [
+    ("delivery_receipts", "delivery_group_id", "TEXT NOT NULL DEFAULT ''"),
     ("messages", "content_rev", "INTEGER NOT NULL DEFAULT 1"),
     ("messages", "edit_ts", "REAL NOT NULL DEFAULT 0.0"),
     ("model_usage_log", "operation", "TEXT NOT NULL DEFAULT ''"),
@@ -1161,7 +1173,8 @@ class Database:
         await self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         from .analysis_jobs import SCHEMA as analysis_schema
-        await self.conn.executescript(SCHEMA_SQL + analysis_schema)
+        from .flight import SCHEMA as flight_schema
+        await self.conn.executescript(SCHEMA_SQL + analysis_schema + flight_schema)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self._apply_migrations()
         mode = await self.get_setting("slavik_v35_mode")
@@ -2308,24 +2321,142 @@ class Database:
         )
         return bool(await cur.fetchone())
 
-    async def count_unanswered_bot_dm_streak(self, dm_chat_id: int, since_ts: float) -> int:
-        """Count how many consecutive newest messages in a DM since `since_ts` were sent by Slavik without a user reply."""
-        cur = await self.ro_conn.execute(
+    async def dm_source_erased(self, chat_id: int, msg_id: int, author_id: int, ts: float) -> bool:
+        """Includes Telegram-only sources that never had a local message row."""
+        from .flight import is_origin_erased_locked
+        con = self.ro_conn
+        if await is_origin_erased_locked(con, chat_id, [msg_id], created_at=ts):
+            return True
+        if await (await con.execute(
+            "SELECT 1 FROM memory_source_state WHERE chat_id=? AND msg_id=? AND availability='erased'",
+            (chat_id, msg_id),
+        )).fetchone():
+            return True
+        # MemoryEngine bootstraps fences separately from the base Database.
+        if not await (await con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_erasure_fences'"
+        )).fetchone():
+            return False
+        return bool(await (await con.execute(
+            "SELECT 1 FROM memory_erasure_fences WHERE user_id=? AND chat_id IN (0,?) AND cutoff_ts>=?",
+            (author_id, chat_id, ts),
+        )).fetchone())
+
+    async def dm_turn_active(self, target_uid: int, root_key: str) -> bool:
+        return bool(await (await self.ro_conn.execute(
+            "SELECT 1 FROM dm_turns WHERE target_uid=? AND root_key=? AND state='reserved'",
+            (target_uid, root_key),
+        )).fetchone())
+
+    @staticmethod
+    async def _dm_streak(conn, uid: int, since: float) -> int:
+        # A reply between reservation and the first confirmed send cannot answer that send.
+        row = await (await conn.execute(
             """
-            SELECT is_bot FROM messages
-            WHERE chat_id = ? AND ts >= ?
-            ORDER BY ts DESC, msg_id DESC
-            LIMIT 10
-            """,
-            (int(dm_chat_id), float(since_ts)),
-        )
-        streak = 0
-        for r in await cur.fetchall():
-            if int(r["is_bot"] or 0) == 1:
-                streak += 1
+            WITH reply AS (
+                SELECT COALESCE(MAX(ts), 0) AS last_ts FROM messages
+                WHERE chat_id=:uid AND sender_id=:uid AND is_bot=0 AND ts>=:since
+            ), turns(ts) AS (
+                SELECT COALESCE(first_sent_at,started_at) FROM dm_turns
+                WHERE target_uid=:uid AND state IN ('reserved','sent','partial','uncertain')
+                UNION ALL
+                SELECT m.ts FROM messages m
+                LEFT JOIN delivery_receipts d USING(chat_id,msg_id)
+                WHERE m.chat_id=:uid AND m.is_bot=1 AND m.media_type='proactive_dm'
+                  AND m.ts>=:since AND COALESCE(d.delivery_group_id,'')=''
+                  AND NOT EXISTS (SELECT 1 FROM dm_turns t
+                                  WHERE t.target_uid=:uid AND t.first_msg_id=m.msg_id)
+            )
+            SELECT COUNT(*) FROM turns,reply WHERE ts>=:since AND ts>=last_ts
+            """, {"uid": uid, "since": since},
+        )).fetchone()
+        return int(row[0])
+
+    async def count_unanswered_bot_dm_streak(self, dm_chat_id: int, since_ts: float) -> int:
+        return await self._dm_streak(self.ro_conn, dm_chat_id, since_ts)
+
+    async def reserve_dm_turn(self, target_uid: int, root_key: str, *, is_owner: bool = False) -> tuple[str, int]:
+        """Return (rejection reason or '', unanswered count) before any outgoing RPC."""
+        if not root_key or target_uid <= 0:
+            raise ValueError("Invalid DM reservation")
+        async with self._write_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            await self.conn.execute("DELETE FROM dm_turns WHERE started_at<?", (now - 7 * 86400,))
+            streak = await self._dm_streak(self.conn, target_uid, now - 12 * 3600)
+            duplicate = await (await self.conn.execute(
+                "SELECT 1 FROM dm_turns WHERE target_uid=? AND root_key=?", (target_uid, root_key)
+            )).fetchone()
+            error = ""
+            if duplicate:
+                error = "duplicate_dm_in_turn"
+            elif not is_owner and streak >= 2:
+                error = "unanswered_dm_limit"
             else:
-                break
-        return streak
+                await self.conn.execute(
+                    "INSERT INTO dm_turns(target_uid,root_key,state,started_at) VALUES(?,?,'reserved',?)",
+                    (target_uid, root_key, now),
+                )
+                streak += 1
+            await self.conn.commit()
+            return error, streak
+
+    async def record_dm_part(
+        self, target_uid: int, root_key: str, *, msg_id: int, sent_at: float, turn_id: str,
+        requester_id: int, source_chat_id: int, source_msg_id: int, kind: str, delivery_group_id: str,
+        sender_id: int, sender_name: str, text: str, description: str,
+    ) -> None:
+        """Checkpoint each confirmed delivery independently, including before a possible crash."""
+        from .flight import save_receipts
+        if msg_id <= 0:
+            raise ValueError("Missing DM delivery ID")
+        async with self._write_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            updated = await self.conn.execute(
+                """UPDATE dm_turns SET first_msg_id=COALESCE(first_msg_id,?),
+                   first_sent_at=COALESCE(first_sent_at,?)
+                   WHERE target_uid=? AND root_key=? AND state='reserved'""",
+                (msg_id, sent_at, target_uid, root_key),
+            )
+            if not updated.rowcount:
+                raise ValueError("DM reservation no longer active")
+            await save_receipts(
+                self.conn, target_uid, turn_id, [msg_id], [], requester_id=requester_id,
+                source_chat_id=source_chat_id, source_msg_id=source_msg_id,
+                delivery_kind=kind, delivery_group_id=delivery_group_id, thread_id=0, verified=True,
+            )
+            pruned = await self._save_message_locked(
+                target_uid, msg_id, sender_id, sender_name, "", None, text,
+                "proactive_dm", description, True, sent_at,
+            )
+            await self.conn.commit()
+        if pruned:
+            async with self._vec_lock, self._write_lock:
+                await self._prune_message_vectors_locked(target_uid, pruned)
+                await self.conn.commit()
+
+    async def finalize_dm_turn(self, target_uid: int, root_key: str, state: str, *,
+                               first_msg_id: int | None = None, first_sent_at: float | None = None) -> int:
+        """Only a known rejection with no confirmed messages releases a reserved key."""
+        if state not in ("failed", "sent", "partial", "uncertain"):
+            raise ValueError("Invalid DM outcome")
+        async with self._write_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            if state == "failed":
+                await self.conn.execute(
+                    """DELETE FROM dm_turns WHERE target_uid=? AND root_key=?
+                       AND state='reserved' AND first_msg_id IS NULL""", (target_uid, root_key),
+                )
+            else:
+                await self.conn.execute(
+                    """UPDATE dm_turns SET state=?, first_msg_id=COALESCE(first_msg_id,?),
+                       first_sent_at=COALESCE(first_sent_at,?)
+                       WHERE target_uid=? AND root_key=? AND state='reserved'""",
+                    (state, first_msg_id, first_sent_at, target_uid, root_key),
+                )
+            streak = await self._dm_streak(self.conn, target_uid, time.time() - 12 * 3600)
+            await self.conn.commit()
+            return streak
 
     async def set_subscription(
         self,

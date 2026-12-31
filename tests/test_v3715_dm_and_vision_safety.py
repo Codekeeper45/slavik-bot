@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from telethon.errors import UserPrivacyRestrictedError
+from telethon.tl.types import PeerChat
 
 from slavik_bot.config import Settings
 from slavik_bot.db import Database
@@ -312,11 +313,15 @@ async def test_proactive_send_dm_from_group_and_guards(tmp_path):
         await db.update_chat(group_id, enabled=1)
         await db.save_message(group_id, 50, alice_id, "Алиса", "alice", None, "Скинь мне в лс пж", "", "", 0, time.time())
 
-        fake_client = SimpleNamespace(
-            get_me=AsyncMock(return_value=SimpleNamespace(id=bot_id)),
-            get_entity=AsyncMock(return_value=SimpleNamespace(id=alice_id, first_name="Алиса", last_name="", username="alice", bot=False)),
-            get_permissions=AsyncMock(return_value=None),
-        )
+        # Live GetCommonChatsRequest only confirms Alice, including on subsequent turns.
+        fake_client = AsyncMock(side_effect=lambda req: SimpleNamespace(
+            chats=[PeerChat(-group_id)] if req.user_id == alice_id else [],
+        ))
+        fake_client.get_input_entity = AsyncMock(side_effect=lambda uid: uid)
+        fake_client.get_me = AsyncMock(return_value=SimpleNamespace(id=bot_id))
+        fake_client.get_entity = AsyncMock(return_value=SimpleNamespace(
+            id=alice_id, first_name="Алиса", last_name="", username="alice", bot=False,
+        ))
         fake_sender = SimpleNamespace(send_burst=AsyncMock(return_value=[7001]))
         ctx = SimpleNamespace(
             is_dm=False,
@@ -361,6 +366,7 @@ async def test_proactive_send_dm_from_group_and_guards(tmp_path):
         assert res_dup["ok"] is False and res_dup["error"] == "duplicate_dm_in_turn"
 
         # 3. Outsider not in this group blocked
+        ctx.msg_id += 1
         ctx.dm_sent_targets_in_turn.clear()
         res_out = json.loads(await execute_send_dm(executor, {
             "user": str(outsider_id), "text": "Привет чужак", "reason": "тест",
@@ -373,6 +379,7 @@ async def test_proactive_send_dm_from_group_and_guards(tmp_path):
             "user": "sender", "text": "Второе сообщение", "reason": "уточнение",
         }))
         assert res_2["ok"] is True
+        ctx.msg_id += 1
         ctx.dm_sent_targets_in_turn.clear()
         res_3 = json.loads(await execute_send_dm(executor, {
             "user": "sender", "text": "Третье без ответа", "reason": "спам",
@@ -381,6 +388,7 @@ async def test_proactive_send_dm_from_group_and_guards(tmp_path):
 
         # 5. UserPrivacyRestrictedError returns clean objective fact
         await db.save_message(alice_id, 7003, alice_id, "Алиса", "alice", None, "Ответила", "", "", 0, time.time() + 1)
+        ctx.msg_id += 1
         ctx.dm_sent_targets_in_turn.clear()
         fake_sender.send_burst = AsyncMock(side_effect=UserPrivacyRestrictedError(request=None))
         res_priv = json.loads(await execute_send_dm(executor, {

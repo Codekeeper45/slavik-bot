@@ -79,6 +79,8 @@ async def forget_user(
         now = time.time()
         g_ep, c_ep = await engine._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
 
+        await engine.conn.execute("DELETE FROM dm_turns WHERE target_uid=?", (uid,))
+
         # Purge derived analysis too. A summary cannot be safely split back into individual authors.
         from ..analysis_jobs import erase_user_locked
         await erase_user_locked(engine.conn, cid, uid, now)
