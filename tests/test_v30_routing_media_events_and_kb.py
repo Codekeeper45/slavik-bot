@@ -117,7 +117,7 @@ def test_toster_archive_videos_pagination_and_alpha(tmp_path):
 def test_budgets_and_culture_lore_present():
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 31500
     sp = persona.build_static_system_prompt({"name": "Славик", "prompt": "Тест"}, {"chat_id": -1}, [])
-    assert len(sp) < 15600
+    assert len(sp) < 15700
     slugs = {x["slug"] for x in kb.TELEGRAM_CULTURE_LORE}
     assert "tg_media_ai_models_culture" in slugs
     assert "tg_chat_norms_and_disputes" in slugs

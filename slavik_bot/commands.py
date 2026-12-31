@@ -1852,7 +1852,7 @@ class CommandHandler:
                 await reply_html("Команда только для Embro")
                 return True
             from .marinara_craft import list_evolution_proposals, resolve_evolution_proposal, run_card_evolution_auditor
-            sub_parts = (arg or "").strip().split()
+            sub_parts = (args or "").strip().split()
             sub = sub_parts[0].lower() if sub_parts else ""
             if sub in ("scan", "скан", "обновить"):
                 aux_e = str(await self.db.get_setting("aux_model", self.settings.default_aux_model) or self.settings.default_aux_model)

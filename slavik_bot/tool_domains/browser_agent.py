@@ -458,16 +458,20 @@ async def run_browser_subagent(
                     continue
                 fn = (tc.get("function") or {}).get("name", "")
                 raw_a = (tc.get("function") or {}).get("arguments", "{}")
+                json_err = ""
                 try:
                     parsed = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
                     if not isinstance(parsed, dict):
                         parsed = {}
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as je:
                     parsed = {}
+                    json_err = f"Ошибка: аргументы {fn} — невалидный JSON ({je.msg})."
                 steps_used += 1
                 if job is not None:
                     job.steps_used = steps_used
-                if fn != "browse":
+                if json_err:
+                    out_s = json.dumps({"error": json_err}, ensure_ascii=False)
+                elif fn != "browse":
                     out_s = json.dumps({"error": f"Доступен только инструмент browse (передан {fn})"}, ensure_ascii=False)
                 else:
                     out_s = await _call_browse(parsed)

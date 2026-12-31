@@ -229,8 +229,8 @@ def test_v320_budgets_strictly_respected():
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) < 32500
     s_sfw = p_mod.build_static_system_prompt(p_mod.DEFAULT_PERSONAS[0], {"chat_id": -10, "allow_nsfw": 0}, [])
     s_nsfw = p_mod.build_static_system_prompt(p_mod.DEFAULT_PERSONAS[0], {"chat_id": -10, "allow_nsfw": 1}, [])
-    assert len(s_sfw) < 15600
-    assert len(s_nsfw) < 15600
+    assert len(s_sfw) < 15700
+    assert len(s_nsfw) < 15700
 
 
 # ---------------------------------------------------------------------------

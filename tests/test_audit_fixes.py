@@ -89,6 +89,9 @@ def test_h1_static_ast_signatures() -> None:
         "stream_moments": "StreamMoments",
     }
 
+    missing_cls = [c for c in set(attr_to_cls.values()) if c not in cls_map]
+    assert not missing_cls, f"Static AST guard lost classes (did a module become a package?): {missing_cls}"
+
     errors: list[str] = []
     for py in py_files:
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))

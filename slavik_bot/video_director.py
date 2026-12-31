@@ -549,9 +549,11 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             tname = str(fn_obj.get("name") or "").strip()
             raw_arg_s = fn_obj.get("arguments") or "{}"
             try:
-                targs = json.loads(raw_arg_s) if isinstance(raw_arg_s, str) else dict(raw_arg_s or {})
-            except Exception:
-                targs = {}
+                targs = json.loads(raw_arg_s) if isinstance(raw_arg_s, str) and raw_arg_s.strip() else (dict(raw_arg_s) if isinstance(raw_arg_s, dict) else {})
+                if not isinstance(targs, dict):
+                    targs = {}
+            except json.JSONDecodeError as exc:
+                return tc, f"Ошибка: аргументы {tname} — невалидный JSON ({exc.msg})."
             if tname not in DIRECTOR_ALLOWED_TOOLS:
                 return tc, f"Инструмент `{tname}` недоступен внутри субагента video_director."
             tools_used.append(tname)
@@ -586,13 +588,15 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             tn = str(fn_d.get("name") or "")
             if tn not in DIRECTOR_READONLY_TOOLS:
                 return False
-            if tn == "toster_archive":
-                try:
-                    ta_args = json.loads(fn_d.get("arguments") or "{}")
-                except Exception:
+            raw_a = fn_d.get("arguments") or "{}"
+            try:
+                ta_args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (dict(raw_a) if isinstance(raw_a, dict) else {})
+                if not isinstance(ta_args, dict):
                     ta_args = {}
-                return str(ta_args.get("action") or "").strip().lower() != "mashup"
-            return True
+            except Exception:
+                return False
+            from .tools import ToolExecutor
+            return ToolExecutor.is_read_only_call(tn, ta_args)
 
         all_ro = all(_tc_is_ro(tc) for tc in tcs)
         if all_ro and len(tcs) > 1:

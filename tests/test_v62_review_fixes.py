@@ -52,7 +52,8 @@ async def test_1_ai_contextual_reflection_no_regex_and_global_snapshot_propagati
     # Structural invariant: NO keyword-matching regex crutches in cognitive reflection!
     for banned in ("_OWNER_CRITIQUE_RE", "_CLASH_RE", "_PALACE_INJECT_RE"):
         assert not hasattr(memory_mod, banned), f"Banned semantic regex crutch still present: {banned}"
-    tg_src = inspect.getsource(tg_mod)
+    from tests._source_sets import read_source_set
+    tg_src = read_source_set("tg_client")
     assert "_bg_post_turn_reflect" not in tg_src
     assert "_is_user_correction" not in tg_src
 

@@ -555,16 +555,23 @@ async def _run_proactive_agenda_turn_scoped(
                 final_txt = _ECHO_PREFIX_RE.sub("", (res.get("content") or "").strip())
                 break
             messages.append(res.get("raw_message") or {"role": "assistant", "content": res.get("content") or "", "tool_calls": tcalls})
-            for tc in tcalls[:3]:
+            for idx_tc, tc in enumerate(tcalls):
+                if idx_tc >= 3:
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "Шаг пропущен: достигнут лимит 3 вызовов за раунд."})
+                    continue
                 fn = (tc.get("function") or {}).get("name", "")
                 raw_a = (tc.get("function") or {}).get("arguments", "{}")
+                json_err = ""
                 try:
                     p_args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
                     if not isinstance(p_args, dict):
                         p_args = {}
-                except Exception:
+                except json.JSONDecodeError as je:
                     p_args = {}
-                if fn not in allowed_tool_names:
+                    json_err = f"Ошибка: аргументы {fn} — невалидный JSON ({je.msg})."
+                if json_err:
+                    out_p = json_err
+                elif fn not in allowed_tool_names:
                     out_p = f"Инструмент {fn} недоступен в проактивном выходе."
                 else:
                     try:

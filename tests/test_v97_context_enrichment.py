@@ -353,9 +353,10 @@ async def test_v971_reaction_remove_inline_ast_and_style_coach(tmp_path):
     m1_cleared = await db.get_message_by_id(cid, 22531)
     assert m1_cleared["reactions_json"] == ""
 
-    # 3. Static AST guard: zero undefined `steps` loads in tg_client._generate_and_send_reply
+    # 3. Static AST guard: zero undefined `steps` loads in turn pipeline
+    from tests._source_sets import read_source_set
     repo_root = Path(__file__).resolve().parent.parent
-    tg_tree = ast.parse((repo_root / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8"))
+    tg_tree = ast.parse(read_source_set("turn"))
     gen_fn = next(
         n for n in ast.walk(tg_tree)
         if isinstance(n, ast.AsyncFunctionDef) and n.name == "_generate_and_send_reply"

@@ -390,7 +390,7 @@ def evaluate_turn_anomalies(
     has_sticker_send = "send_sticker" in tnames
     if (
         burn_tok >= 25_000
-        or tot_tok >= 140_000
+        or tot_tok >= 400_000
         or (
             burn_tok >= 15_000
             and final_text_len < 240

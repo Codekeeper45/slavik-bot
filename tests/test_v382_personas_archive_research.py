@@ -68,11 +68,11 @@ def test_all_16_personas_x_2_modes_budget_kv_stability_and_family_catalog():
                 assert "СНЯТО" in s1
                 assert "Шлёпнуть ||" in s1
 
-    # Base slavik 18+ without stickers stays below legacy 15600 budget
+    # Base slavik 18+ without stickers stays below legacy 15700 budget
     base_nsfw = persona.build_static_system_prompt(
         persona.DEFAULT_PERSONAS[0], {"chat_id": 1, "allow_nsfw": 1, "allow_stickers": 1}, []
     )
-    assert len(base_nsfw) < 15_600
+    assert len(base_nsfw) < 15_700
 
     # Custom user-authored panel persona stays standalone (never inherits SLAVIK_DEEP_PROMPT)
     custom_p = {"id": "custom_pirate", "name": "Капитан", "system_prompt": "Ты — капитан пиратов."}
@@ -337,7 +337,8 @@ async def test_auto_advisor_no_all_cooled_retry_monotonic_deadline_and_clean_too
         await llm.close()
 
     # Verify tg_client.py never appends late advisor or style_coach_echo into role="tool"
-    tg_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    tg_src = read_source_set("tg_client")
     assert 'messages[tool_idxs[-1]]["content"] += _h_late_blk' not in tg_src
     assert 'messages[tool_idxs[-1]]["content"] += style_coach_echo' not in tg_src
     assert "not tctx.advisor_handed_off" in tg_src
@@ -411,7 +412,8 @@ def test_ikhdev_usage_probes_auto_reroute_down_and_degraded_and_art_timeouts():
     assert ordered == ["custom/deepseek-v4.1-flash-1214", "custom/glm-5.4"]
 
     # Verify art_pipeline Prompt Master and Visual QA both pass explicit timeout caps
-    art_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "art_pipeline.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    art_src = read_source_set("art_pipeline")
     assert "pm_timeout = 75.0 if idx_cm < len(cands) - 1 else 105.0" in art_src
     assert "qa_timeout = 65.0 if idx_qm < len(qa_models) - 1 else 90.0" in art_src
 

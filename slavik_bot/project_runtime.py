@@ -470,8 +470,13 @@ class OperationController:
 
         manager = self.manager
         action = str(args.get("action") or "status").strip().lower()
+        art_jid = str(args.get("art_job_id") or "").strip()
         jid = str(args.get("job_id") or "").strip()
         kind = args.get("kind", "project")
+        if kind == "project" and art_jid and not jid:
+            kind = "art"
+        if kind == "art" and not jid and art_jid:
+            jid = art_jid
         store = getattr(manager, "store", None)
         if kind != "project" and not getattr(ctx, "bg_tasks_enabled", False):
             return dict(ok=False, error="unavailable")

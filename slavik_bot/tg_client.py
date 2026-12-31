@@ -2022,10 +2022,13 @@ class SlavikUserbot:
         return True
 
     _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\U00020000-\U000dffff\ufffd]")
+    _CJK_BRACKET_GLITCH_RE = re.compile(r"[【】「」『』〔〕《》]{2,}|】【")
+    _CTRL_TAIL_GLITCH_RE = re.compile(r"[\t\x00-\x08\x0b\x0c\x0e-\x1f]+[A-Za-z0-9_]{2,}\s*$")
+    _FOREIGN_SCRIPT_GLITCH_RE = re.compile(r"[\u0530-\u058f\u0900-\u0dff\u10a0-\u10ff]{2,}")
     _GLUED_LATIN_RE = re.compile(r"[а-яё]{2,}[a-z]{4,}")
     _NON_RU_CYR_RE = re.compile(r"[үөһӊҥ]")
     _INTENTIONAL_SCRIPT_HINT_RE = re.compile(
-        r"\b(казах\w*|қазақ\w*|япон\w*|китай\w*|корей\w*|иероглиф\w*|кандзи|хираган\w*|катакан\w*|хангыль|перевод\w*|переведи|как будет|по-японски|по-китайски|по-корейски|по-казахски)\b",
+        r"\b(казах\w*|қазақ\w*|япон\w*|китай\w*|корей\w*|армян\w*|грузин\w*|инди\w*|хинди|телугу|малаялам|тамил\w*|иероглиф\w*|кандзи|хираган\w*|катакан\w*|хангыль|перевод\w*|переведи|как будет|по-японски|по-китайски|по-корейски|по-казахски)\b",
         flags=re.I,
     )
 
@@ -2037,9 +2040,15 @@ class SlavikUserbot:
         trig = trigger_text or ""
         if not re.search(r"[А-Яа-яЁё]", d):
             return ""
+        if cls._CTRL_TAIL_GLITCH_RE.search(d) and not cls._CTRL_TAIL_GLITCH_RE.search(trig):
+            return "управляющий мусорный хвост в конце ответа"
         script_requested = bool(cls._INTENTIONAL_SCRIPT_HINT_RE.search(trig))
         if not script_requested and cls._CJK_RE.search(d) and not cls._CJK_RE.search(trig):
             return "иероглифы в русском тексте"
+        if not script_requested and cls._CJK_BRACKET_GLITCH_RE.search(d) and not cls._CJK_BRACKET_GLITCH_RE.search(trig):
+            return "артефактные CJK-скобки в русском тексте"
+        if not script_requested and cls._FOREIGN_SCRIPT_GLITCH_RE.search(d) and not cls._FOREIGN_SCRIPT_GLITCH_RE.search(trig):
+            return "посторонняя письменность в русском тексте"
         if not script_requested and cls._NON_RU_CYR_RE.search(d.lower()) and not cls._NON_RU_CYR_RE.search(trig.lower()):
             return "буквы чужой кириллицы"
         m = cls._GLUED_LATIN_RE.search(d.lower())
@@ -6890,6 +6899,7 @@ class SlavikUserbot:
             except Exception:
                 tctx.bg_reply_anchors = []
         tctx.ledger.turn_id = turn_id
+        tctx.ledger.turn_started_mono = _pre_t0
         tctx.ledger.prefix_hash = assembled.prefix_hash
         tctx.ledger.dynamic_hash = assembled.dynamic_hash
         for _sref in (getattr(s1_res, "shown_refs", None) or ()):
@@ -8126,24 +8136,8 @@ class SlavikUserbot:
                     already_typed_ms=_already_typed_ms,
                     is_dm=is_dm,
                 )
-            except TypeError:
-                # Backwards-compat for unit-test monkeypatches of send_burst without already_typed_ms
-                sent_receipts = await self.sender.send_burst(
-                    self.client,
-                    chat_id,
-                    final_text,
-                    reply_to=reply_anchor,
-                    burst_enabled=(bool(persona.get("burst_enabled", 1)) and eff_max_burst > 1),
-                    max_burst=eff_max_burst,
-                    human_typos=bool(cur_chat.get("human_typos", 0)),
-                    quote_lookup=quote_lookup,
-                    chat_username=chat_un,
-                    auto_collapse=False,  # Slavik decides himself what goes into [expand] (Embro, 20.12)
-                    allow_tg_links=allow_links,
-                    thread_id=delivery_thread,
-                    return_receipts=True,
-                    valid_msg_ids=(valid_link_ids if cand_link_ids else None),
-                )
+                if sent_receipts:
+                    tctx.ledger.mark_first_useful()
             except PartialSendError as pe:
                 sent_receipts = list(pe.receipts)
                 err_txt = f"PartialSendError: {pe.cause}"[:300]
@@ -8507,6 +8501,7 @@ class SlavikUserbot:
             "queue_wait_ms": int(_queue_wait_ms),
             "trigger_eval_ms": int(_trigger_eval_ms),
             "lock_wait_ms": int(_lock_wait_ms),
+            "total_perceived_ms": int(_trigger_eval_ms) + int(_queue_wait_ms) + int(total_wall_ms),
             "pre_turn_completed_ms": max(0, pre_turn_db_only_ms),
             "first_llm_started_ms": int(first_llm_started_ms),
             "first_useful_delivery_ms": int(getattr(tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
@@ -8934,7 +8929,14 @@ class SlavikUserbot:
             t = re.sub(r"[\U000323b0-\U000dffff\ufffd]+", "", t).strip()
         if "\u220e" not in _trig_s and t.endswith("\u220e"):
             t = re.sub(r"\s*\u220e+$", "", t).strip()
+        # Strip trailing raw control-char debug tokens (e.g. '\tRTDBG') and CJK bracket/foreign-script EOS glitches
+        if not re.search(r"[\t\x00-\x08\x0b\x0c\x0e-\x1f]+[A-Za-z0-9_]{2,}\s*$", _trig_s):
+            t = re.sub(r"[\t\x00-\x08\x0b\x0c\x0e-\x1f]+[A-Za-z0-9_]{2,}\s*$", "", t).strip()
         if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) >= 8:
+            if not re.search(r"[【】「」『』〔〕]", _trig_s):
+                t = re.sub(r"[\s\"”'«»]*[【】「」『』〔〕][【】「」『』〔〕\"”'«»\s]*$", "", t).strip()
+            if not re.search(r"[\u0530-\u058f\u0900-\u0dff\u10a0-\u10ff]", _trig_s):
+                t = re.sub(r"(?:[\s,.:;!?-]+|(?<=[А-Яа-яЁё]{3}))[\u0530-\u058f\u0900-\u0dff\u10a0-\u10ff]{2,}[\u0530-\u058f\u0900-\u0dff\u10a0-\u10ff\s]*$", "", t).strip()
             if not re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\U00020000-\U000323af]", _trig_s):
                 t = re.sub(
                     r"(?:[\s,.:;!?-]+(?:[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af]{2,}|[\U00020000-\U000323af]+)[\u4e00-\u9fff\u3400-\u4dbf\uac00-\ud7af\U00020000-\U000323af\s]*)+$",

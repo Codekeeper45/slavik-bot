@@ -345,7 +345,8 @@ print("CHART2_OK")
     )
     assert "3500 символов" in dyn, f"Missing 3500-char hint for max_burst_override=1: {dyn}"
 
-    tg_src = inspect.getsource(SlavikUserbot)
+    from tests._source_sets import read_source_set
+    tg_src = read_source_set("tg_client")
     assert "_max_inf = 4 if int(sender_id) == int(self.settings.owner_id) else 2" in tg_src
     assert 'if raw_c.startswith("[res#"):' in tg_src
     assert '".last_chart.py"' in tg_src
@@ -423,8 +424,8 @@ print("CHART2_OK")
     assert row_upd and "СЮСЯ" in (row_upd.get("media_desc") or ""), f"update_message_media_desc failed: {row_upd}"
 
     from slavik_bot.art_pipeline import ArtPipeline
-    art_src = inspect.getsource(ArtPipeline)
-    assert "find_chat_visual_refs(" not in inspect.getsource(ArtPipeline._run_job), "Silent background auto-ref crutch must stay removed (v4.9)"
+    art_src = read_source_set("art_pipeline")
+    assert "find_chat_visual_refs(" not in art_src, "Silent background auto-ref crutch must stay removed (v4.9)"
     assert "dup_item = await self.db.find_media_by_dhash" in tg_src
     assert "get_vault_desc_by_msg_id" in tg_src
     print("[PASS] 9. v4.6 reply on-demand Vision, dHash media_desc back-prop, and explicit art-ref auto-gallery isolation")

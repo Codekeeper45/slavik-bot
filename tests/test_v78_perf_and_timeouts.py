@@ -41,7 +41,8 @@ def test_v78_raised_timeouts_and_config_defaults():
     assert st.max_stored_msgs_per_chat == 25000
 
     # Verify tg_client raised outer python_repl timeout and ro_sem concurrency
-    tg_src = inspect.getsource(SlavikUserbot._generate_and_send_reply)
+    from tests._source_sets import read_source_set
+    tg_src = read_source_set("turn")
     assert "ro_sem = asyncio.Semaphore(6)" in tg_src
     assert '420.0 if item["fn"] == "python_repl" else 150.0' in tg_src
     assert '600.0 if item["fn"] == "video_director"' in tg_src

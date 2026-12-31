@@ -62,7 +62,8 @@ async def test_art_review_handles_allow_nsfw_cleanly_without_nameerror(tmp_path:
 
 
 def test_art_pipeline_delivers_ready_image_when_reviewer_unavailable():
-    src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "art_pipeline.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    src = read_source_set("art_pipeline")
     assert "from .art_review import ArtCall, ask_slavik_about_art" in src
     assert "delivering generated image instead of failing" in src
     assert "принять решение о правке сейчас не удалось" not in src

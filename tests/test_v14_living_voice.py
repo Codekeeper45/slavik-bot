@@ -67,7 +67,8 @@ def test_people_are_remembered_at_the_8_december_pace(tmp_path: Path):
     mm = MemoryManager(Database(tmp_path / "m.db"), llm=None)
     assert mm._fact_cadence == 15 and mm._portrait_cadence == 14
     # the caller in tg_client uses the same numbers
-    src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    src = read_source_set("tg_client")
     assert "msg_cnt >= 15" in src and "p_cnt >= 14" in src
 
 
@@ -197,7 +198,8 @@ async def test_unasked_empty_reply_is_just_silence(tmp_path: Path):
 
 
 def test_no_canned_lines_and_no_regex_judges_left():
-    src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    src = read_source_set("tg_client")
     for gone in ("тупанул", "скорострел", "Не нашёл подходящий", "_detect_ungrounded_claim", "_context_ai_check_missing",
                  "_should_suppress_post_reply", "_minimal_filler"):
         assert gone not in src, gone
@@ -232,8 +234,9 @@ class _Judge:
 
 
 def test_no_dice_left_in_the_client():
+    from tests._source_sets import read_source_set
     root = Path(__file__).resolve().parent.parent / "slavik_bot"
-    src = (root / "tg_client.py").read_text(encoding="utf-8")
+    src = read_source_set("tg_client")
     assert "import random" not in src and "random.random" not in src
     ui = (root / "web_ui.html").read_text(encoding="utf-8")
     assert "Случайный %" not in ui and "csppct_" not in ui and "cspon_" not in ui

@@ -11,7 +11,9 @@ log = logging.getLogger("slavik.image")
 # Image fallback pools (Codex GPT-Image + xAI Grok). Every Gemini on CLIProxy runs on Embro's Antigravity account, and
 # he does not use it there because the account can be banned (22.12): no automatic fallback may pick one by itself.
 FALLBACK_REF_IMAGE_MODELS = (
+    "gpt-image-2.6-flare",
     "gpt-image-2.6",
+    "gpt-image-2.6-sunburst",
     "gpt-image-2.5",
     "gpt-image-2",
     "custom/gpt-image-2.5-sunburst",
@@ -19,7 +21,9 @@ FALLBACK_REF_IMAGE_MODELS = (
     "custom/gpt-image-2.5-flare",
 )
 FALLBACK_TEXT_IMAGE_MODELS = (
+    "gpt-image-2.6-flare",
     "gpt-image-2.6",
+    "gpt-image-2.6-sunburst",
     "grok-imagine-image-2.0",
     "grok-imagine-image-quality",
     "gpt-image-2.5",

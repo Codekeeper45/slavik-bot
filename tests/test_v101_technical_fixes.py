@@ -112,7 +112,8 @@ def test_honest_refusal_and_art_echo_guard_and_verbatim_credits():
     assert "реплаить на его сообщения нельзя" in ms and "Обратиться к нему можно" in ms
     dp = inspect.getsource(tool_domains.dispatch)
     assert "свои прошлые сообщения о прошлых генерациях не повторяй" in dp
-    ap = inspect.getsource(art_pipeline)
+    from tests._source_sets import read_source_set
+    ap = read_source_set("art_pipeline")
     assert "«оставить без изменений, символ в символ»" in ap
 
 

@@ -101,7 +101,13 @@ class TurnLedger:
     requested_model: str = ""
     actual_models: list[str] = field(default_factory=list)
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    turn_started_mono: float = 0.0
     first_useful_ms: int = 0
+
+    def mark_first_useful(self) -> None:
+        if not self.first_useful_ms and self.turn_started_mono > 0.0:
+            import time as _t
+            self.first_useful_ms = max(1, int((_t.monotonic() - self.turn_started_mono) * 1000))
 
     def record_artifact(
         self,
@@ -113,6 +119,8 @@ class TurnLedger:
         recipient_msg_id: int = 0,
         note: str = "",
     ) -> None:
+        if int(msg_id or 0) > 0:
+            self.mark_first_useful()
         self.artifacts.append({
             "kind": str(kind or "unknown")[:40],
             "msg_id": int(msg_id or 0),
@@ -155,6 +163,13 @@ class TurnLedger:
             for rx in eff.get("reactions", ()):
                 if isinstance(rx, (list, tuple)) and len(rx) == 2:
                     self.reactions_sent.append((int(rx[0]), str(rx[1])))
+            if (
+                eff.get("sent_media_ids")
+                or eff.get("sent_text_ids")
+                or eff.get("receipt_ids")
+                or outcome.tool in ("chat_update", "send_voice", "send_sticker", "send_sticker_file", "send_web_image", "send_dm", "reply_to_message", "forward_messages")
+            ):
+                self.mark_first_useful()
 
     def delivery_facts(self, steps, *, text=False, reaction=False, media=False, voice=False, clicked=False):
         """Observed sends and failures coexist, e.g. a reaction following a failed GIF."""

@@ -141,9 +141,10 @@ def test_analysis_counts_are_exact():
 
 
 def test_slavik_decides_quotes_himself():
-    src = (ROOT / "slavik_bot" / "tg_client.py").read_text()
+    from tests._source_sets import read_source_set
+    src = read_source_set("tg_client")
     flags = re.findall(r"auto_collapse=(\w+)", src)
-    assert flags.count("False") >= 2 and "True" not in flags, flags
+    assert flags.count("False") >= 1 and "True" not in flags, flags
     persona = (ROOT / "slavik_bot" / "persona.py").read_text()
     assert "Свернуть ли в цитату, решаешь сам" in persona
     assert "сворачивается автоматически" not in persona

@@ -5321,6 +5321,11 @@ class Database:
                 "dense_candidates": int(_rc_src.get("dense_candidates") or 0),
             } if _rc_src else {"redacted_dm": True}
             steps = [{k:s[k] for k in ("tool","step","ms","ok","out_len") if k in s} for s in steps]
+            if isinstance(phases, dict):
+                phases = dict(phases)
+                motifs = phases.pop("overused_motifs", None)
+                if motifs is not None:
+                    phases["overused_motifs_count"] = len(motifs) if isinstance(motifs, (list, tuple)) else 0
             error = "error" if error else ""
         else:
             steps, trigger_text, final_text, recall_summary, error = clean([steps,trigger_text,final_text,recall_summary,error])

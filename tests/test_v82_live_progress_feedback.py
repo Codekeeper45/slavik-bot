@@ -41,6 +41,7 @@ def _make_light_bot(db: Database, *, llm: object, sender: object, client: object
         recall_system1=AsyncMock(return_value=SimpleNamespace(stable_world_block="", rendered_dynamic_block="")),
         consolidate_chat_system2=AsyncMock(),
         recompute_chat_federation=AsyncMock(),
+        skill_resolver=SimpleNamespace(resolve=AsyncMock(return_value=[])),
     )
     bot.living = SimpleNamespace(
         get_cached_daily_life=lambda: {"blocks": []},
@@ -120,7 +121,7 @@ def _as_outcome(fake):
 
     async def run(self_ex, name, args, call_id=""):
         shown, raw, ok = await fake(self_ex, name, args)
-        return ToolOutcome(tool=name, args=args, call_id=call_id, ok=ok, display_out=shown, raw_out=raw)
+        return ToolOutcome(tool=name, call_id=call_id, ok=ok, display_out=shown, raw_out=raw)
     return run
 
 

@@ -36,7 +36,8 @@ def test_art_director_prompt_forbids_cardboard_extras_and_static_comic_camera():
 
 
 def test_avatar_checklist_allows_per_panel_appearance_in_comics():
-    src = inspect.getsource(ArtPipeline)
+    from tests._source_sets import read_source_set
+    src = read_source_set("art_pipeline")
     assert "На картинке есть и узнаётся КАЖДЫЙ человек с аватарок" in src
     assert "не клонируя статистом в каждый кадр" in src
 

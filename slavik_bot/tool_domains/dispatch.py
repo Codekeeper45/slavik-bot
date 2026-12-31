@@ -1115,11 +1115,10 @@ class ToolDispatchMixin:
                     return wrap_untrusted("визуальные фрагменты чата", json.dumps(res, ensure_ascii=False))
                 q_ref = str(args.get("query") or "").strip()
                 raw_qs = args.get("queries") if isinstance(args.get("queries"), list) else []
-                extra_qs_dropped = max(0, len(raw_qs) - 8)
-                # Each entry in queries may be a string or {"query": ..., "appearance": ...}
+                # Process all unique queries in bounded concurrent batches (no hard 8-item drop!)
                 q_items: list[tuple[str, str]] = []
                 seen_q_low: set[str] = set()
-                for rq in raw_qs[:8]:
+                for rq in raw_qs[:32]:
                     if isinstance(rq, dict):
                         qs_i = str(rq.get("query") or "").strip()
                         ap_i = str(rq.get("appearance") or "").strip()
@@ -1129,6 +1128,7 @@ class ToolDispatchMixin:
                     if qs_i and qs_i.lower() not in seen_q_low:
                         seen_q_low.add(qs_i.lower())
                         q_items.append((qs_i, ap_i))
+                extra_qs_dropped = max(0, len(raw_qs) - 32)
                 if q_ref and not q_items:
                     q_items = [(q_ref, str(args.get("appearance") or "").strip())]
                 if not q_ref and q_items:
@@ -1168,10 +1168,9 @@ class ToolDispatchMixin:
                                         _av_d = str(_sp_obj.get("avatar_desc") or "")
                                 except Exception:
                                     _av_d = ""
-                            _av_d = _av_d or "твоя аватарка профиля Telegram"
+                            _av_d = _av_d or "аватарка профиля Telegram (@slavik_sweet)"
                             e_lines.append(
-                                f"★ ТВОЯ СОБСТВЕННАЯ АВАТАРКА (@slavik_sweet): {_av_d}. "
-                                "Чтобы нарисовать СЕБЯ по своей реальной аве — передай «Славик» в participant_names! НЕ бери случайные старые стикеры из сейфа за свою внешность!"
+                                f"★ ПРОФИЛЬ БОТА (@slavik_sweet): {_av_d} (доступен как avatar:bot или «Славик» в participant_names)."
                             )
                         if c.ref_engine is not None:
                             try:
@@ -1220,7 +1219,13 @@ class ToolDispatchMixin:
                                     })
                         return sub_q, e_lines, sub_hits
 
-                    multi_res = await asyncio.gather(*(_search_one_entity(sq, sa) for sq, sa in q_items), return_exceptions=True)
+                    _ref_sem = asyncio.Semaphore(6)
+
+                    async def _search_bounded(sq: str, sa: str):
+                        async with _ref_sem:
+                            return await _search_one_entity(sq, sa)
+
+                    multi_res = await asyncio.gather(*(_search_bounded(sq, sa) for sq, sa in q_items), return_exceptions=True)
                     sections: list[str] = []
                     total_hits = 0
                     for r_item in multi_res:
@@ -1256,7 +1261,7 @@ class ToolDispatchMixin:
                             sec.append("  (Рефов в чате не найдено)")
                         sections.append("\n".join(sec))
                     if extra_qs_dropped:
-                        sections.append(f"Обработано до 8 запросов, пропущено: {extra_qs_dropped}.")
+                        sections.append(f"Обработано до 32 запросов, пропущено: {extra_qs_dropped}.")
                     if app_ref:
                         sections.append("Общая строка appearance не применялась к отдельным запросам.")
                     if not total_hits and not any("VISUAL ENTITY" in s for s in sections):
@@ -1281,10 +1286,9 @@ class ToolDispatchMixin:
                                 _av_d1 = str(_sp_obj1.get("avatar_desc") or "")
                         except Exception:
                             _av_d1 = ""
-                    _av_d1 = _av_d1 or "твоя аватарка профиля Telegram"
+                    _av_d1 = _av_d1 or "аватарка профиля Telegram (@slavik_sweet)"
                     ent_lines.append(
-                        f"★ ТВОЯ СОБСТВЕННАЯ АВАТАРКА (@slavik_sweet): {_av_d1}. "
-                        "Чтобы нарисовать СЕБЯ по своей реальной аве — передай «Славик» в participant_names!"
+                        f"★ ПРОФИЛЬ БОТА (@slavik_sweet): {_av_d1} (доступен как avatar:bot или «Славик» в participant_names)."
                     )
                 if c.ref_engine is not None:
                     try:

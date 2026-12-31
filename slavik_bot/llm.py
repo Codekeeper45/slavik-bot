@@ -209,6 +209,51 @@ def strip_inline_images(messages: Sequence[dict[str, Any]]) -> list[dict[str, An
     return out
 
 
+def _payload_has_images(payload: dict[str, Any]) -> bool:
+    """True when either /chat/completions (`messages`) or /responses (`input`) carries any inline image."""
+    items = payload.get("input") if "input" in payload else payload.get("messages")
+    for m in (items or ()):
+        if not isinstance(m, dict):
+            continue
+        for key in ("content", "output"):
+            parts = m.get(key)
+            if isinstance(parts, list) and any(
+                isinstance(p, dict) and p.get("type") in ("image_url", "input_image") for p in parts
+            ):
+                return True
+    return False
+
+
+def _strip_payload_images(payload: dict[str, Any]) -> dict[str, Any]:
+    """Fail-open downgrade for both /chat/completions and /responses payloads: remove images, preserve text."""
+    if "input" not in payload:
+        return dict(payload, messages=strip_inline_images(payload.get("messages") or []))
+    new_input: list[dict[str, Any]] = []
+    for item in (payload.get("input") or ()):
+        if not isinstance(item, dict):
+            new_input.append(item)
+            continue
+        key = "output" if item.get("type") == "function_call_output" else "content"
+        parts = item.get(key)
+        if not isinstance(parts, list) or not any(
+            isinstance(p, dict) and p.get("type") in ("image_url", "input_image") for p in parts
+        ):
+            new_input.append(item)
+            continue
+        kept = [
+            p for p in parts
+            if not (isinstance(p, dict) and p.get("type") in ("image_url", "input_image"))
+            and not (isinstance(p, dict) and str(p.get("text") or "").startswith("[Прямое зрение:"))
+        ]
+        if key == "output":
+            kept.append({"type": "input_text", "text": "[Пиксели исключены при переходе на текстовый ввод]"})
+            new_input.append({**item, key: kept})
+        else:
+            texts = [str(p.get("text") or "") for p in kept if isinstance(p, dict) and str(p.get("text") or "")]
+            new_input.append({**item, key: "\n\n".join(texts) or "[Изображение исключено]"})
+    return {**payload, "input": new_input}
+
+
 def dialogue_messages(messages, route):
     """Inject/update actual route in the volatile tail WITHOUT mutating messages[0] (preserves KV-cache prefix!)."""
     if not messages:
@@ -578,7 +623,7 @@ _POLICY_REFUSAL_ERR_RE = re.compile(
     re.I,
 )
 _POLICY_REFUSAL_TXT_RE = re.compile(
-    r"^(?:sorry|i\s+(?:cannot|can't|am\s+unable\s+to)|as\s+an\s+ai|извини(?:те)?,?\s+(?:но\s+)?я\s+не\s+могу|я\s+не\s+могу\s+(?:помочь|обработать|описать|выполнить)|抱歉.{0,20}无法处理|我无法处理这个请求)",
+    r"^(?:sorry|i(?:'m|\s+am)\s+sorry,?\s+(?:but\s+)?i\s+(?:cannot|can't|am\s+unable)|i\s+(?:cannot|can't|am\s+unable\s+to)|as\s+an\s+ai|извини(?:те)?,?\s+(?:но\s+)?я\s+не\s+могу|я\s+не\s+могу\s+(?:помочь|обработать|описать|выполнить)|抱歉.{0,20}无法处理|我无法处理这个请求)",
     re.I,
 )
 
@@ -3870,7 +3915,7 @@ class LLMClient:
                         )
                         if not _is_vision_only_session and r.status_code == 400:
                             r, payload = await _retry_image_400(r, payload, post_request, turn)
-                if (not _is_vision_only_session) and _has_inline_images(payload.get("messages") or []) and (
+                if (not _is_vision_only_session) and _payload_has_images(payload) and (
                     (
                         r.status_code == 403
                         and (
@@ -3882,15 +3927,13 @@ class LLMClient:
                         )
                     )
                 ):
-                    # Fail-open downgrade: if upstream rejects inline image_url (format/size/safety/moderation), retry seamlessly with text context only.
-                    log.warning("Inline image_url rejected (%s) by %s; retrying text-only.", r.status_code, mdl_spec)
-                    payload = dict(payload, messages=strip_inline_images(payload["messages"]))
-                    r = await chat_post(self._provider_post,
-                        f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
-                    )
+                    # Fail-open downgrade: if upstream rejects inline image (format/size/safety/moderation), retry seamlessly text-only on the same route.
+                    log.warning("Inline image rejected (%s) by %s; retrying text-only.", r.status_code, mdl_spec)
+                    payload = _strip_payload_images(payload)
+                    r = await post_request(payload)
                 if r.status_code >= 400:
                     # Gateway errors can echo opaque input fields or data URLs.
-                    error_text = f"HTTP {r.status_code}" if use_native_api or _has_inline_images(payload.get("messages")) else r.text
+                    error_text = f"HTTP {r.status_code}" if use_native_api or _payload_has_images(payload) else r.text
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
                     if r.status_code == 402 and base_url == self.settings.openrouter_base_url:
@@ -3989,34 +4032,41 @@ class LLMClient:
                     )
                 content = content if isinstance(content, str) else ""
                 tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                salvaged_inline = False
                 if tools and tool_choice != "none" and not tool_calls and ("DSML" in content or "<tool_call>" in content or "<function_call>" in content):
                     salvaged_txt, salvaged_calls = salvage_inline_tool_calls(content)
                     if salvaged_calls:
                         log.info("Salvaged %d inline DSML/XML tool_calls from %s", len(salvaged_calls), mdl_spec)
                         content = salvaged_txt
                         tool_calls = salvaged_calls
+                        salvaged_inline = True
                 finish_reason = str(choice.get("finish_reason") or "")
-                if not content.strip() and not tool_calls and finish_reason == "length" and payload.get("reasoning_effort") not in (None, "none", "off"):
+                _req_effort = (
+                    (payload.get("reasoning") or {}).get("effort")
+                    if use_native_api
+                    else payload.get("reasoning_effort")
+                )
+                if not content.strip() and not tool_calls and finish_reason == "length" and _req_effort not in (None, "none", "off"):
                     # Thinking tokens consumed the entire completion budget — retry ONCE on the same model without requesting thinking
                     # to preserve prompt KV-cache before falling back to another model!
                     log.warning(
                         "Model %s returned empty answer (finish=length, reasoning=%s), retrying without explicit reasoning...",
-                        mdl_spec, payload.get("reasoning_effort"),
+                        mdl_spec, _req_effort,
                     )
                     retry_payload = dict(payload)
-                    if _is_kimi_k3:
+                    if use_native_api:
+                        retry_payload["reasoning"] = {"effort": "none"}
+                    elif _is_kimi_k3:
                         retry_payload.pop("reasoning_effort", None)
                     else:
                         retry_payload["reasoning_effort"] = "none"
-                    r2 = await chat_post(self._provider_post,
-                        f"{base_url}/chat/completions", headers=headers, json=retry_payload, timeout=rem_budget
-                    )
+                    r2 = await post_request(retry_payload)
                     if r2.status_code < 400:
                         try:
                             data2 = r2.json()
                             if isinstance(data2, dict) and not data2.get("error"):
                                 data = data2
-                                choice = (data.get("choices") or [{}])[0] or {}
+                                choice = _responses_choice(data2) if use_native_api else ((data2.get("choices") or [{}])[0] or {})
                                 msg = choice.get("message") or {}
                                 r2_txt = _extract_reasoning_text(msg)
                                 if r2_txt:
@@ -4028,6 +4078,7 @@ class LLMClient:
                                     )
                                 content = c2 if isinstance(c2, str) else ""
                                 tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                                salvaged_inline = False
                                 finish_reason = str(choice.get("finish_reason") or "")
                                 latency_ms = int((time.monotonic() - t0) * 1000)
                         except Exception:
@@ -4035,26 +4086,19 @@ class LLMClient:
                 if (
                     not _is_vision_only_session
                     and not tool_calls
-                    and _has_inline_images(payload.get("messages") or [])
+                    and _payload_has_images(payload)
                     and is_policy_refusal(content, is_error=False)
                 ):
-                    # Soft HTTP 200 policy refusal triggered by an inline image -> retry transparently text-only (media_desc) on the same model!
-                    log.warning("Inline image_url soft-refused (200) by %s (%r); retrying text-only.", mdl_spec, content[:80])
-                    retry_vis_payload = dict(payload)
-                    retry_vis_payload["messages"] = strip_inline_images(payload["messages"])
-                    r_vis = await chat_post(
-                        self._provider_post,
-                        f"{base_url}/chat/completions",
-                        headers=headers,
-                        json=retry_vis_payload,
-                        timeout=rem_budget,
-                    )
+                    # Soft HTTP 200 policy refusal triggered by an inline image -> retry transparently text-only on the same model & route!
+                    log.warning("Inline image soft-refused (200) by %s (%r); retrying text-only.", mdl_spec, content[:80])
+                    retry_vis_payload = _strip_payload_images(payload)
+                    r_vis = await post_request(retry_vis_payload)
                     if r_vis.status_code < 400:
                         try:
                             data_v = r_vis.json()
                             if isinstance(data_v, dict) and not data_v.get("error"):
                                 data = data_v
-                                choice = (data.get("choices") or [{}])[0] or {}
+                                choice = _responses_choice(data_v) if use_native_api else ((data_v.get("choices") or [{}])[0] or {})
                                 msg = choice.get("message") or {}
                                 rv_txt = _extract_reasoning_text(msg)
                                 if rv_txt:
@@ -4068,6 +4112,7 @@ class LLMClient:
                                     )
                                 content = cv if isinstance(cv, str) else ""
                                 tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+                                salvaged_inline = False
                                 finish_reason = str(choice.get("finish_reason") or "")
                                 latency_ms = int((time.monotonic() - t0) * 1000)
                         except Exception:
@@ -4114,7 +4159,7 @@ class LLMClient:
                 return {
                     "content": content,
                     "reasoning": reasoning_text,
-                    **({"raw_output_items": data.get("output") or []} if use_native_api else {}),
+                    **({"raw_output_items": data.get("output") or []} if (use_native_api and not salvaged_inline) else {}),
                     "tool_calls": tool_calls,
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
@@ -6226,6 +6271,14 @@ class LLMClient:
             _record_meta(mdl, used_refs=bool(norm_refs))
             return res_m
 
+        def _decoded_image_size(raw_bytes: bytes, fallback_size: str) -> str:
+            try:
+                from PIL import Image as _PILImg
+                with _PILImg.open(io.BytesIO(raw_bytes)) as _im:
+                    return f"{_im.width}x{_im.height}"
+            except Exception:
+                return fallback_size
+
         def _rejected_field(response, body):
             error = body.get("error") if isinstance(body, dict) else None
             if isinstance(error, dict) and error.get("param"):
@@ -6402,7 +6455,7 @@ class LLMClient:
                         out = await self._extract_images_api(r_ed_j)
                         if out:
                             mask_applied = mask_bytes is not None
-                            actual_size = form_data.get("size", "")
+                            actual_size = _decoded_image_size(out[0], form_data.get("size", ""))
                             self._dispatch_usage(
                                 subsystem="art", model=cand_mdl,
                                 images_count=1,
@@ -6499,7 +6552,7 @@ class LLMClient:
                     if r2.is_success and isinstance(r2_j, dict):
                         out = await self._extract_images_api(r2_j)
                         if out:
-                            actual_size = payload.get("size", "")
+                            actual_size = _decoded_image_size(out[0], payload.get("size", ""))
                             self._dispatch_usage(
                                 subsystem="art", model=cand_mdl,
                                 images_count=1,

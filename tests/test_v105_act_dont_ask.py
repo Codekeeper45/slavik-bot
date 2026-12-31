@@ -99,6 +99,7 @@ async def test_repeat_note_reports_what_the_earlier_turn_sent(tmp_path: Path):
 
 
 def test_repeat_note_reaches_the_turn_prompt():
-    src = Path("slavik_bot/tg_client.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    src = read_source_set("tg_client")
     assert "### ПОВТОР ПРОСЬБЫ" in src and "repeat_note=repeat_note" in src
     assert types  # keep import used

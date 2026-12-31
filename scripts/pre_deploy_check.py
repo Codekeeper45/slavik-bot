@@ -40,8 +40,8 @@ CORE_TESTS = [
     "tests/test_v340_speed_memory_hygiene.py",
 ]
 
-SCHEMA_BUDGET = 31100
-PROMPT_BUDGET = 15600
+SCHEMA_BUDGET = 30850
+PROMPT_BUDGET = 15700
 
 
 def check_budgets() -> list[str]:

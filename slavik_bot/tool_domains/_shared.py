@@ -400,7 +400,7 @@ async def edit_own_message(c: Any, msg_id: int, text: str) -> dict[str, Any]:
     edit_html, edit_pm = render_telegram_html(new_txt, allow_tg_links=bool(c.chat.get("allow_tg_links", 1)))
     edited = await c.client.edit_message(c.chat_id, mid, edit_html, parse_mode=edit_pm)
     stamp = getattr(edited, "edit_date", None)
-    await c.db.update_message_text(c.chat_id, mid, new_txt, edit_ts=stamp.timestamp() if stamp else None)
+    await c.db.update_message_text(c.chat_id, mid, new_txt, edit_ts=stamp.timestamp() if isinstance(stamp, datetime) else None)
     await c.db.log_audit("edit_own", chat_id=c.chat_id, user_id=c.sender_id, summary=f"Edited #{mid}: {new_txt[:100]}")
     return {"ok": True, "msg_id": mid}
 

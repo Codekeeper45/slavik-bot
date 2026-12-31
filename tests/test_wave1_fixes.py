@@ -216,7 +216,8 @@ async def test_4_chat_complete_finish_length_retries_same_model_reasoning_none(t
 
 
 def test_5_default_audio_model_and_no_dead_gemini20_stt():
+    from tests._source_sets import read_source_set
     assert Settings().default_audio_model == "gemini-3.8-flash"
-    src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "llm.py").read_text(encoding="utf-8")
+    src = read_source_set("llm")
     assert '"gemini-2.0-flash"' not in src
     assert '"gemini-2.5-flash"' in src

@@ -578,7 +578,7 @@ class Recorder:
         if hit:
             await con.executemany(
                 """UPDATE turn_traces SET steps_json='[]',trigger_text='',final_text='',recall_json='{}',
-                reasoning_preview='',suppressed_reason='redacted' WHERE id=?""",
+                phases_json='{}',reasoning_preview='',suppressed_reason='redacted' WHERE id=?""",
                 hit,
             )
 

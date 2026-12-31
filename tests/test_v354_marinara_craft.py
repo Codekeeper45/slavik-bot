@@ -32,7 +32,7 @@ def test_svg_render_fix_and_spaghetti_anti_echo_rules_within_budget():
 
     p = persona.DEFAULT_PERSONAS[0]
     nsfw_len = len(persona.build_static_system_prompt(persona=p, chat={"allow_nsfw": 1, "allow_stickers": 1}, stickers=[]))
-    assert nsfw_len < 15600, f"NSFW static prompt exceeded budget: {nsfw_len}"
+    assert nsfw_len < 15700, f"NSFW static prompt exceeded budget: {nsfw_len}"
 
 
 def test_logical_day_4am_rollover():

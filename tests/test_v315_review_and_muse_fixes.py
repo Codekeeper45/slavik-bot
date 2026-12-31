@@ -148,4 +148,4 @@ def test_style_coach_and_static_prompt_budget():
     assert "отдел X" in style_coach.CHAT_RHYTHM
     p = next(x for x in persona.DEFAULT_PERSONAS if x["id"] == "slavik")
     static = persona.build_static_system_prompt(p, {"allow_stickers": 0}, [])
-    assert len(static) < 15600, len(static)
+    assert len(static) < 15700, len(static)

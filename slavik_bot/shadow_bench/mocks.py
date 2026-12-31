@@ -615,8 +615,15 @@ class ShadowAntiBanSender(AntiBanSender):
         valid_msg_ids: Optional[set[int]] = None,
         already_typed_ms: int = 0,
         is_dm: bool = False,
+        hard_max_burst: int = 0,
     ) -> list:
-        chunks = split_into_burst(text, burst_enabled=burst_enabled, max_burst=max_burst, is_dm=is_dm)
+        chunks = split_into_burst(
+            text,
+            burst_enabled=burst_enabled,
+            max_burst=max_burst,
+            is_dm=is_dm,
+            hard_max_burst=hard_max_burst,
+        )
         sent_ids: list[int] = []
         receipts: list[dict[str, Any]] = []
         for idx, ch in enumerate(chunks):

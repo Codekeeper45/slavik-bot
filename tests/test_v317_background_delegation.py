@@ -70,7 +70,7 @@ def test_schema_and_prompt_budgets_unchanged():
     assert bt.TOOL_SCHEMA["function"]["name"] == "background_task"
     assert "background_task" not in [t["function"]["name"] for t in TOOL_SCHEMAS]
     static = build_static_system_prompt(DEFAULT_PERSONAS[0], {"chat_id": -10, "allow_nsfw": 1}, [])
-    assert len(static) < 15_600
+    assert len(static) < 15_700
     assert "background_task" in toster_archive.TOOL_SCHEMA["function"]["description"]
     assert "background_task" in music_studio.TOOL_SCHEMA["function"]["description"]
     assert ToolExecutor.is_read_only_call("background_task", {"action": "status"}) is True

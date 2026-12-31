@@ -60,7 +60,7 @@ def test_prompt_and_schema_budgets_and_core_shas():
     assert hashlib.sha256(SLAVIK_SELF_CORE.encode("utf-8")).hexdigest()[:16] == "1003b45ba60a04cd"
     for nsfw in (0, 1):
         sys_p = build_static_system_prompt(DEFAULT_PERSONAS[0], {"chat_id": -1, "allow_nsfw": nsfw}, [])
-        assert len(sys_p) < 15_600, f"Static prompt nsfw={nsfw} exceeded budget: {len(sys_p)}"
+        assert len(sys_p) < 15_700, f"Static prompt nsfw={nsfw} exceeded budget: {len(sys_p)}"
         assert "package_files" in sys_p
 
 

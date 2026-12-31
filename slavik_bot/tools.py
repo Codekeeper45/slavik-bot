@@ -2249,7 +2249,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.observation_cache[key] = tuple(o.observation_id for o in observations)
         elif (name not in ("browser", "manage_operational_skill") and not side_effect_free and not out.startswith("СТОП —")
               and effects.get("status") not in ("partial", "uncertain") and not effects.get("receipt_ids")):
-            out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
+            out += "\n[статус действия: не выполнено]"
         outcome = ToolOutcome(
             tool=name,
             call_id=call_id,

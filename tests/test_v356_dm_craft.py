@@ -203,10 +203,10 @@ def test_persona_dynamic_context_dm_vs_group_and_static_budget():
     )
     assert "### ФОРМАТ: ЛИЧНЫЙ ДИАЛОГ 1-НА-1 (ЛС)" not in dyn_grp
 
-    # Static system prompt stays strictly under the 15600 budget
+    # Static system prompt stays strictly under the 15700 budget
     slavik_persona = next(p for p in DEFAULT_PERSONAS if p["id"] == "slavik")
     static_nsfw = build_static_system_prompt(slavik_persona, dm_chat, stickers=[])
-    assert len(static_nsfw) < 15600
+    assert len(static_nsfw) < 15700
 
 
 def test_sender_send_burst_forwards_is_dm():

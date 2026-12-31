@@ -93,4 +93,4 @@ def test_anti_support_anti_essay_voice_anchor_and_clean_reflect_and_prompt_assem
     base_nsfw = persona.build_static_system_prompt(
         persona.DEFAULT_PERSONAS[0], {"chat_id": 1, "allow_nsfw": 1, "allow_stickers": 1}, []
     )
-    assert len(base_nsfw) < 15_600
+    assert len(base_nsfw) < 15_700

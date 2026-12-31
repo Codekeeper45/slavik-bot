@@ -2179,6 +2179,7 @@ class BackgroundTaskManager:
                         )
                     frames = getattr(out, "observations", ())
                     item["observations"] = frames
+                    item["raw_out"] = str(getattr(out, "raw_out", "") or out.display_out)
                     if runtime:
                         from .search_notebook import RESEARCH_TOOLS, research_step
                         if frames:
@@ -2243,9 +2244,11 @@ class BackgroundTaskManager:
             for idx_out, (item, out_str) in enumerate(zip(prepared, results)):
                 worker_turn.add_tool(item["tc"]["id"], step, item.get("observations", ()))
                 msg_idx = len(messages)
-                if len(out_str) > 2000:
+                raw_full = str(item.get("raw_out") or "")
+                full_out = raw_full if len(raw_full) >= len(out_str) else out_str
+                if len(full_out) > 2000:
                     rk = f"res#{len(bg_ctx.tool_results) + 1}"
-                    bg_ctx.tool_results[rk] = out_str
+                    bg_ctx.tool_results[rk] = full_out
                     bg_ctx.ledger.res_handles[rk] = item["fn"]
                     tool_msg_handles[msg_idx] = rk
                 eff_out_str = out_str

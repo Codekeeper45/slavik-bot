@@ -4609,6 +4609,7 @@ class ArtPipeline:
             from .turn_context import Target, audit_receipts
             receipt = await audit_receipts(client, job.chat_id, [int(sent_id)],
                                            Target(int(thread_id or 0), reply_to_msg_id or None))
+            _receipt_ok = receipt.get("ok") is not False
             if sent_id:
                 job.delivered_revision = job.rendered_revision
                 if getattr(self, "ops", None) is not None:
@@ -4617,6 +4618,7 @@ class ArtPipeline:
                         status="done",
                         delivered_revision=job.delivered_revision,
                         delivered_msg_ids=[int(sent_id)],
+                        meta_patch={"reply_verified": _receipt_ok},
                     )
                 try:
                     # Compute parent_art_msg_id strictly from the FINAL actually-used refs (after fair-slot trim,
@@ -4722,10 +4724,12 @@ class ArtPipeline:
                             "step": 1,
                             "tool": "art_delivered",
                             "receipt": receipt,
+                            "delivered": True,
+                            "reply_verified": _receipt_ok,
                             "args": f"msg=#{sent_id} refs=[{refs_str[:220]}]",
                             "out": f"самопроверка: {job.qa_verdict or 'off'} | запрос: {job.raw_request[:480]} | сцена: {scene_prompt[:1600]}",
                             "ms": int((time.monotonic() - t0) * 1000),
-                            "ok": True,
+                            "ok": _receipt_ok,
                             "out_len": len(scene_prompt),
                         }],
                         prompt_tokens=0,
@@ -4741,8 +4745,8 @@ class ArtPipeline:
                     )
                 except Exception as tr_err:
                     log.warning("save_turn_trace(art_delivered) failed: %s", tr_err)
-                flight.record("art.delivered",dict(sent_id=sent_id,thread=thread_id),job=job.job_id,
-                              artifact=flight.digest(img_bytes),ok=True,ms=int((time.monotonic()-t0)*1000))
+                flight.record("art.delivered", dict(sent_id=sent_id, thread=thread_id, delivered=True, reply_verified=_receipt_ok), job=job.job_id,
+                              artifact=flight.digest(img_bytes), ok=_receipt_ok, ms=int((time.monotonic()-t0)*1000))
                 # Auto-archive generated art/sticker into THIS chat's isolated visual gallery (SFW only)
                 if not allow_nsfw:
                     g_bytes = st_webp if (as_sticker and chat.get("allow_stickers", 1)) else img_bytes

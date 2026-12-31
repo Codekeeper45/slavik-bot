@@ -161,8 +161,8 @@ def test_r25_12_wasted_autonomy_only_flags_expensive_silent_opt_outs():
 # ---------------------------------------------------------------------------
 
 def test_r25_8_no_random_sticker_or_gif_filler_in_tg_client():
-    from pathlib import Path
-    src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
+    from tests._source_sets import read_source_set
+    src = read_source_set("tg_client")
     assert "random.shuffle(_pk_list)" not in src
     assert "matched_stickers.append(random.choice" not in src
     assert "random.shuffle(_cand_gf)" not in src
