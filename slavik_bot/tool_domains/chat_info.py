@@ -266,7 +266,7 @@ async def _exec_chat_summary(executor: Any, target_cid: int, meta_hint: Optional
             f"реакции={'да' if db_chat.get('allow_reactions', 1) else 'нет'}, "
             f"18+={'да' if db_chat.get('allow_nsfw', 0) else 'нет'}"
         )
-        if db_chat.get("custom_note"):
+        if c.is_owner and c.is_dm and int(c.chat_id) > 0 and db_chat.get("custom_note"):
             lines.append(f"Заметка Embro по чату: {str(db_chat['custom_note'])[:250]}")
     if is_forum and is_current and hasattr(executor, "_do_list_forum_topics"):
         try:

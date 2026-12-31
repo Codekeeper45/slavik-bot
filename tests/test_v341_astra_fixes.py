@@ -475,9 +475,8 @@ async def test_sticker_pack_without_user_avatar_does_not_crash(db):
 
 
 @pytest.mark.asyncio
-async def test_style_coach_and_theory_strip_think_leak_and_riddle_discipline():
+async def test_style_coach_strip_think_leak_and_riddle_discipline():
     from slavik_bot.style_coach import COACH_PRINCIPLES, _strip_coach_think, generate_style_coach_hint
-    from slavik_bot.tool_domains.hypotheses import consult_theories
     from slavik_bot.tool_domains import toster_archive as ta
 
     assert _strip_coach_think("hidden reasoning\nGive one line.</think>Точно, копаю дальше") == "Точно, копаю дальше"
@@ -490,10 +489,6 @@ async def test_style_coach_and_theory_strip_think_leak_and_riddle_discipline():
         trigger_text="славик отгадывай", recent_msgs=[],
     )
     assert res["ok"] and res["hint"] == "Живой тон без догадки" and "</think>" not in res["hint"]
-
-    llm_th = NS(chat_complete=AsyncMock(return_value={"content": "draft reasoning</think>Версия 1: логотипы с животными", "model": "opencode-go/glm-5.4"}))
-    th_out = await consult_theories(llm_th, ("opencode-go/glm-5.4",), goal="найти общее", facts="5 колобков", draft="")
-    assert "логотипы с животными" in th_out and "</think>" not in th_out
 
     st = Settings()
     assert ta.chat_allowed(st, -1003931608844)

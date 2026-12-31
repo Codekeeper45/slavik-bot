@@ -1,4 +1,4 @@
-"""Compact, byte-stable OpenAI tool schemas for Slavik Bot (53 tools, v11.4).
+"""Compact, byte-stable OpenAI tool schemas for Slavik Bot (56 tools, v40).
 
 Re-exported by `slavik_bot.tools.TOOL_SCHEMAS` for full backwards compatibility.
 Descriptions are kept crisp and cache-stable (<31.1k chars total) without dropping
@@ -16,11 +16,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "python_repl",
-            "description": (
-                "КОГДА: код/ZIP/проект, графики, PDF/Office, монтаж (`ffmpeg`), стримы, OCR, песня/файл. "
-                "Docker (/workspace 250МБ). Вывод: `send_photo`/`send_video`/`send_file`/`send_album`/`send_voice`/`send_sticker_file`. "
-                "SDK: `api.batch`, `package_files`, `inspect_artifact`, `render_preview`, `generate_arts_to_files`, `download_audio`/`media`, `fetch_file`, `reverse_image_search`, `identify_audio`, `dossier`, `chat_*`, `web_*`, `help_api`."
-            ),
+            "description": "КОГДА: Docker /workspace 250МБ, ffmpeg, OCR. clean_plot_label. glob('/**', recursive=True) перегружает контейнер. send_photo/send_video/send_file/send_album/send_voice/send_sticker_file. api.look, api.batch, package_files, inspect_artifact, render_preview, generate_arts_to_files, download_audio/media, fetch_file, reverse_image_search, identify_audio, dossier, chat_*, web_*, help_api.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -34,7 +30,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_tool_result",
-            "description": "Дочитать сжатый хэндл 'res#N' по offset/limit или найти строку по query.",
+            "description": "КОГДА: res#N по offset/limit или поиск query.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -52,10 +48,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "generate_art",
-            "description": (
-                "КОГДА: арт/мем/стикер (as_sticker→WebP), ≤6/ход. "
-                "Рефы: фандомы/звёзды→web_image_search+find_chat_references; edit_mode=диффузия (мелкий текст→python_repl)."
-            ),
+            "description": "КОГДА: Арт/мем/WebP, ≤6/ход. Фандом: web_image_search+find_chat_references. edit_mode=диффузия, текст→python_repl.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -65,12 +58,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "composition": {
                         "type": "string",
                         "enum": ["solo", "creative", "muse", "glm"],
-                        "description": "muse=группы; creative=Helium/ЛС; glm=мем; solo=правка.",
+                        "description": "muse=группы по умолчанию, creative=Helium/ЛС; glm=мем; solo=правка.",
                     },
                     "as_sticker": {"type": "boolean"},
                     "sticker_emoji": {"type": "string"},
                     "amend_job_id": {"type": "string", "description": "Поправить активный заказ."},
-                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Авы участников («Славик»=себя)."},
+                    "participant_names": {"type": "array", "items": {"type": "string"}, "description": "Авы КАЖДОГО из действующих лиц («Славик»=себя)."},
                     "include_sender_avatar": {"type": "boolean", "description": "Ава автора (не твой!), если сам в кадре."},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
@@ -87,7 +80,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "generate_sticker_set",
-            "description": "Набор 4 (2x2) или 6 (3x2) стикеров WebP в паке Славика. Передавай рефы; custom_pack_title='' по умолч.",
+            "description": "КОГДА: Пак Славика: 4 (2x2) или 6 (3x2) WebP по рефам.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -109,13 +102,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": (
-                "КОГДА: рефы ИЗ ЧАТА/паков; для фандомов/знаменитостей сверяй с web_image_search. "
-                "queries=['Имя1','Имя2']; verify_canon=true осматривает глазами."
-            ),
+            "description": "КОГДА: Рефы чата/паков. verify_canon=осмотр. like_ref=msg:#id|vault:id|ws:path|img#N, crop=[x,y,w,h].",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "like_ref": {"type": "string"},
+                    "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
                     "appearance": {"type": "string"},
@@ -138,7 +130,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_voice",
-            "description": "ГС/озвучка/песня (Fish s3-pro-free; резерв Gemini). Голос→voice_settings(search); speakers=[...]. Теги: [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause].",
+            "description": "КОГДА: Fish Audio s3-pro-free/Gemini, песня, speakers, web_search, voice_settings. [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -165,7 +157,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "voice_settings",
-            "description": "Найти голос в Fish Audio (search) или сменить постоянный голос чата (select, Embro/ЛС).",
+            "description": "КОГДА: Fish Audio, выбор в ЛС Embro.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -185,7 +177,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "Сейф: looks, learn_look (query/своё фото, note, message_id), forget_look, similar, save_chat/web, list, send, fandom; box=[x1,y1,x2,y2].",
+            "description": "КОГДА: Сейф, образы learn_look (своё фото/запрос), similar, box=[x1,y1,x2,y2].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -209,7 +201,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_sticker",
-            "description": "Стикер или GIF. kind=gif+preview=true ищет без отправки, doc_id шлёт конкретную. live_search ищет в TG.",
+            "description": "КОГДА: Стикер/GIF. preview=true без отправки, doc_id конкретная, live_search в TG.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -229,7 +221,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sticker_pack",
-            "description": "Инфо о паке Славика (info) или добавить #message_id (add). Новые — generate_art.",
+            "description": "КОГДА: Пак Славика или добавление #message_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -246,7 +238,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "video_to_meme",
-            "description": "Кружок/видео/GIF → мем-гифка или видео-стикер (.webm ≤3с) с сабами (subtitle_text='auto').",
+            "description": "КОГДА: Кружок/видео/GIF → GIF или webm-стикер ≤3с, subtitle_text=auto.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -268,7 +260,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "react_to_message",
-            "description": "Эмодзи-реакция (emoji/remove) на #message_id. Тег: [react: 🔥] / [react #id: remove].",
+            "description": "КОГДА: Реакция или снятие. [react: 🔥] / [react #id: remove].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -284,7 +276,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reply_to_message",
-            "description": "Ответить другому участнику, админу (target_user='админ') или на старое #msg_id.",
+            "description": "КОГДА: Ответ участнику, #msg_id или target_user='админ'.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -301,7 +293,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "forward_messages",
-            "description": "Переслать 1–10 сообщ./файлов (#msg_id) с именем файла (в ЛС можно source_chat_id).",
+            "description": "КОГДА: Пересылка 1–10 сообщений/файлов. source_chat_id в ЛС.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -318,7 +310,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_update",
-            "description": "Краткий статус долгой задачи (≤160 симв., макс 1/3); не перед финальным ответом.",
+            "description": "КОГДА: Статус ≤160, макс 1/3. НИКОГДА не вызывай перед финальным ответом.",
             "parameters": {
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -330,7 +322,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delete_my_message",
-            "description": "Удалить свои сообщения (last_n/msg_ids), править (new_text) или перенести (move_to_topic).",
+            "description": "КОГДА: Свои сообщения: удалить, править (new_text), перенос в раздел (move_to_topic, в т.ч. альбом).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -347,7 +339,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_my_quota",
-            "description": "КОГДА: проверить лимит участника или бюджет чата.",
+            "description": "КОГДА: Лимиты участника и чата.",
             "parameters": {
                 "type": "object",
                 "properties": {"target_user": {"type": "string"}},
@@ -358,7 +350,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_self_settings",
-            "description": "КОГДА: Embro меняет ЧС, лимиты, настройки. quieter: админ/Embro просит реже вклиниваться.",
+            "description": "КОГДА: ЧС, лимиты, настройки Embro. quieter: админ/Embro.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -379,7 +371,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_topics",
-            "description": "КОГДА: список разделов форума (topic_id + названия).",
+            "description": "КОГДА: Разделы форума с ID.",
             "parameters": {
                 "type": "object",
                 "properties": {"limit": {"type": "integer", "default": 40}},
@@ -390,7 +382,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_info",
-            "description": "КОГДА: участники/админы (user_id, @nick), инфо группы, профиль или список чатов Славика.",
+            "description": "КОГДА: Участники/админы, группа, профиль, список чатов.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -406,7 +398,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_history",
-            "description": "КОГДА: Telegram от #1. mode='oldest' с sender, latest последние, range даты/ID, message одно.",
+            "description": "КОГДА: TG от #1, mode='oldest' с sender.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -430,7 +422,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_search",
-            "description": "КОГДА: точный поиск слов до #1 в Telegram (queries до 5, deep, sender, даты, timeline, topic_ids).",
+            "description": "КОГДА: Точный поиск TG до #1, ≤5 queries, sender, даты.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -460,7 +452,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "count_mentions",
-            "description": "КОГДА: точный подсчёт упоминаний по истории + топ авторов и топиков.",
+            "description": "КОГДА: Упоминания, топ авторов и тем.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -477,7 +469,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_read_context",
-            "description": "КОГДА: контекст 1–6 #msg_id: window, ветка thread или полный текст full.",
+            "description": "КОГДА: Контекст 1–6 #msg_id, thread=ветка, full=полный.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -494,10 +486,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: осмотреть/сравнить 1–6 фото/стикеров/GIF/видео; crop=[x,y,w,h] (0..1|px) — зум.",
+            "description": "КОГДА: 1–6 фото/GIF/видео (3 кадра), file_path=/workspace или img#N, crop=[x,y,w,h] (0..1|px).",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "view": {"type": "string", "enum": ["auto", "pixels", "describe", "both"]},
                     "message_id": {"type": "integer"},
                     "message_ids": {"type": "array", "items": {"type": "integer"}},
                     "media_id": {"type": "integer"},
@@ -513,7 +506,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_video",
-            "description": "КОГДА: посмотреть видео/кружок/GIF/YouTube (из чата, сейфа, /workspace или по URL).",
+            "description": "КОГДА: Видео/кружок/GIF/YouTube из чата, сейфа, /workspace, URL.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -532,7 +525,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_analytics",
-            "description": "КОГДА: статистика чата (топ авторов, пики, пары), профиль или подсчёт terms (кеш до 25k, см. coverage).",
+            "description": "КОГДА: Статистика, профиль, terms. Кэш ≤25k, coverage.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -551,7 +544,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "Батч-скан истории (≤6000); несколько тем — criteria (≤8); глубже — before_id.",
+            "description": "КОГДА: Скан ≤6000, criteria ≤8, глубже before_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -573,7 +566,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_chat_digest",
-            "description": "КОГДА: дайджест периода (≤6000 сообщ., focus, topic_ids).",
+            "description": "КОГДА: Дайджест ≤6000 сообщений.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -591,7 +584,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "КОГДА: FTS5 + вектор по чату/памяти/сейфу (пусто → chat_ant_search).",
+            "description": "КОГДА: FTS5+вектор чата, памяти, сейфа.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -610,7 +603,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "Реплики/связи темы → lane='connections', query='слово|@ник', msg_id. all: факты, портреты, лор, обещания; my_trace, artifact_history, visual, research.",
+            "description": "КОГДА: Связи: connections+msg_id. all: факты, лор, портреты, обещания.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -626,7 +619,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_open",
-            "description": "КОГДА: раскрыть записи памяти (#id), находки рабочей тетради (F-id), сдвиги опыта (E-id), refs до 6, или ход исследования (ref=R-id, offset).",
+            "description": "КОГДА: Память #id, находки F-id, опыт E-id, refs ≤6, исследование R-id+offset.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -642,7 +635,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "Запомнить факт/портрет (portrait+target_user), знание темы (domain+title+cues), опыт (self_evolution), refs (sticker/vault/art/msg:id); research_ref=R-id.",
+            "description": "КОГДА: Факт, portrait+target_user, domain+title+cues, опыт, refs=sticker/vault/art/msg:id, research_ref=R-id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -666,7 +659,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_change",
-            "description": "КОГДА: обновить память по ref ([M-id]/[O-id]/[P-id]/[E-id]/self_note_*): supersede, resolve_loop, merge, archive, pin/unpin.",
+            "description": "КОГДА: Правки по ref [M-id]/[O-id]/[P-id]/[E-id]/self_note_*.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -686,7 +679,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "dossier",
-            "description": "Анкеты людей/ОСов/персонажей/ботов, предпочтения (slavik_look, art_style, format), границы, шипы: read (public_view), list, update, remove_field, link.",
+            "description": "КОГДА: Анкеты людей/ОСов/ботов, границы, шипы, предпочтения (slavik_look, art_style, format).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -718,7 +711,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminders",
-            "description": "КОГДА: напоминания UTC+5 и события (member_join/rejoin/leave).",
+            "description": "КОГДА: Напоминания UTC+5 и события.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -738,7 +731,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_game",
-            "description": "КОГДА: чат-игры (clocktower → read_skill('clocktower_snv'), spy, danetki, quiz, crop_guess, custom_show) и TG-эмодзи action='dice' (topic='🎲|🎯|🏀|⚽|🎳|🎰').",
+            "description": "КОГДА: Чат-игры, clocktower_snv, action=dice (topic=🎲|🎯|🏀|⚽|🎳|🎰).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -761,7 +754,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "forget_me",
-            "description": "КОГДА: «забудь меня» — стирает факты об авторе (scope='chat'|'all').",
+            "description": "КОГДА: Забыть автора в чате или везде.",
             "parameters": {
                 "type": "object",
                 "properties": {"scope": {"type": "string", "enum": ["chat", "all"]}},
@@ -772,7 +765,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "propose_skill",
-            "description": "КОГДА: на одобрение Embro. code_recipe: Python или общий метод без личных данных и ответов (method=true).",
+            "description": "КОГДА: На одобрение Embro: code_recipe Python/метод (method=true) без личных данных и ответов.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -791,7 +784,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "До 6 запросов. read_top читает N разных URL на пакет.",
+            "description": "КОГДА: проверь факты, ≤6 запросов, read_top=N URL. Гипотезы только для пробелов после проверки.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -816,7 +809,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": "Текст и метаданные 1–5 URL, include_images для медиа.",
+            "description": "КОГДА: Текст и метаданные 1–5 URL, include_images.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -832,7 +825,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_crawl",
-            "description": "КОГДА: обойти раздел сайта (≤8 стр.); для 1–5 стр. — web_extract.",
+            "description": "КОГДА: Обход раздела сайта ≤8 стр.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -849,7 +842,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_map",
-            "description": "КОГДА: карта ≤40 URL сайта перед web_extract.",
+            "description": "КОГДА: Карта сайта ≤40 URL.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -865,7 +858,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "Поиск картинок (pages, bing_images, ddgs_images, commons, danbooru, safebooru) и обратный поиск фото/видео (yandex, saucenao, ascii2d, iqdb, tracemoe; crop, regions, frame_secs).",
+            "description": "КОГДА: Картинки, обратный поиск фото/видео (yandex, saucenao, ascii2d, iqdb, tracemoe; crop, regions, frame_secs).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -899,7 +892,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pinterest",
-            "description": "КОГДА: пины/рефы (search) или доска/пин (board) → прямые i.pinimg.com URL.",
+            "description": "КОГДА: Пины/доска → i.pinimg.com.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -916,10 +909,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_inspect_image",
-            "description": "Vision браузерного artifact или 1–6 URL (Tenor/Giphy→direct_url); compare_msg_id сравнит ≤5 с фото чата.",
+            "description": "КОГДА: artifact/имя img#N или 1–6 URL (Tenor/Giphy direct_url), compare_msg_id + ≤5.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "view": {"type": "string", "enum": ["auto", "pixels", "describe", "both"]},
                     "artifact": {"type": "string"},
                     "url": {"type": "string"},
                     "urls": {"type": "array", "items": {"type": "string"}},
@@ -933,7 +927,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "КОГДА: отправить веб-фото (url) или альбом 2–10 (urls); save_to_vault=true.",
+            "description": "КОГДА: Веб-фото или альбом 2–10, save_to_vault.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -951,7 +945,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_digest_link",
-            "description": "КОГДА: разбор ссылки YouTube/GitHub/PDF/соцсети/статьи → тезисы.",
+            "description": "КОГДА: Тезисы YouTube/GitHub/PDF/соцсетей.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -966,7 +960,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Чтение 1–5 URL с offset.",
+            "description": "КОГДА: Чтение 1–5 URL с offset.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -982,7 +976,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "Пусто→список, name#раздел (video_studio#7), deep_research_and_context, character_riddles, art_and_references, web_and_files, include_api_help→SDK.",
+            "description": "КОГДА: Пусто→список, name#раздел, include_api_help→SDK.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -997,7 +991,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_attachment",
-            "description": "КОГДА: файл чата без Docker (PDF/DOCX/XLSX/код/логи/ZIP/APK).",
+            "description": "КОГДА: Файл чата без Docker: PDF, Office, код, логи, ZIP, APK.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1014,7 +1008,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "style_consult",
-            "description": "Советники: Helium (theory: смелые догадки/подборки/вайб по facts; world: мир/медиа/фандомы; creative/intent) | GLM (style: панч) | muse. Неси собранные facts к Helium.",
+            "description": "КОГДА: Helium: theory по facts, world медиа/фандомы, creative/intent. GLM: style. muse.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1034,10 +1028,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_sql",
-            "description": (
-                "SQL SELECT (~10мс) по `chat_messages` (msg_id, ts, date_local, hour_local, sender_id/name/username, reply_to_msg_id, text, media_type/desc, is_bot, is_tg_bot, thread_id). "
-                "С period/date_from дозагрузит из TG (`coverage`)."
-            ),
+            "description": "КОГДА: SELECT chat_messages (msg_id, ts, date_local, hour_local, sender_id/name/username, reply_to_msg_id, text, media_type/desc, is_bot, is_tg_bot, thread_id). period/date_from: TG coverage.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1056,7 +1047,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "live_quote",
-            "description": "КОГДА: курсы USD/KZT, BTC/USD, металлы XPT/XPD/XAU/XAG (унция, грамм), history_days, погода weather_city, время timezone.",
+            "description": "КОГДА: Курсы, металлы XPT/XPD/XAU/XAG (унция, грамм), история, погода, время.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1072,7 +1063,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "telegram_poll",
-            "description": "КОГДА: опрос/викторина: create, vote (message_id, vote_options), retract или list.",
+            "description": "КОГДА: Опрос/викторина, голос и отзыв.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1094,7 +1085,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "video_director",
-            "description": "Монтаж, бит-эдит, Kimo MCP, мешап (простой: toster_archive mashup) или дубляж. Без пометок «монтаж».",
+            "description": "КОГДА: Монтаж, бит-эдит, Kimo MCP, мешап (простой: toster_archive mashup), дубляж.",
             "parameters": {
                 "type": "object",
                 "properties": {

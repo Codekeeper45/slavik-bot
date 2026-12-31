@@ -253,9 +253,9 @@ async def test_v96_overlap_typing_adaptive_effort_and_read_skill():
         asyncio.sleep = orig_sleep  # type: ignore
     assert sleeps == [], f"Expected 0 post-LLM typing sleep when already_typed_ms>=800, got {sleeps}"
 
-    # Adaptive reasoning_effort router
-    assert choose_adaptive_reasoning_effort("auto", "ага", step=0) == "none"
-    assert choose_adaptive_reasoning_effort("auto", "как дела?", step=0) == "low"
+    # Auto follows configuration across texts and tool rounds
+    assert choose_adaptive_reasoning_effort("auto", "ага", step=0) == "medium"
+    assert choose_adaptive_reasoning_effort("auto", "как дела?", step=0, default_effort="low") == "low"
     assert choose_adaptive_reasoning_effort("auto", "докажи теорему и напиши python скрипт", step=0) == "medium"
     assert choose_adaptive_reasoning_effort("auto", "ок", step=2, tool_names=["python_repl"]) == "medium"
     assert choose_adaptive_reasoning_effort("medium", "ага", step=0) == "medium"

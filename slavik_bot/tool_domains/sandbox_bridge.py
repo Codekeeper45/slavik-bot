@@ -38,6 +38,12 @@ class SandboxBridgeMixin:
             update = await c.updates.poll(c)
             if update:
                 raise RuntimeError("Отправка отложена. Уточнение автора — " + update)
+        from ..multimodal_turn import observe
+        if method in ("look", "observe"):
+            path = str(args.get("path") or "")
+            _, raw = await asyncio.to_thread(self._read_ws_file, path)
+            return await observe(c, raw, "ws:" + path, crop=args.get("crop"),
+                                 label=str(args.get("label") or ""), pin=bool(args.get("pin")))
         project_output = isinstance(getattr(c, "output_target", None), ProjectTarget)
         if project_output and method in ("send_photo", "send_video", "send_file", "send_album", "send_sticker_file"):
             if method == "send_sticker_file" and not c.chat.get("allow_stickers", 1):
@@ -88,7 +94,8 @@ class SandboxBridgeMixin:
                 image_providers=args.get("image_providers") if isinstance(args.get("image_providers"), list) else None,
             )
         if method == "web_inspect_image":
-            return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""))
+            return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""),
+                                                    view=str(args.get("view") or "describe"))
         if method == "send_web_image":
             return await self._do_send_web_image(
                 str(args.get("url") or ""),
@@ -201,7 +208,8 @@ class SandboxBridgeMixin:
 
         if method == "vision":
             self._consume_rpc_budget("vision", non_owner_max=5)
-            return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""))
+            return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""),
+                                                view=str(args.get("view") or "describe"))
 
         if method == "render_html_browser":
             self._consume_rpc_budget("vision", non_owner_max=8, owner_max=20)
@@ -371,6 +379,8 @@ class SandboxBridgeMixin:
                 result = await ArtRenderService(c, c.output_target).save(
                     img_bytes, mime, filename=_safe_fname(args.get("filename"), ""))
                 result.update(size_bytes=len(img_bytes), **art_report)
+                if args.get("observe") and method == "generate_art_to_file":
+                    result["observation"] = await observe(c, img_bytes, "ws:" + result["path"])
                 return result if method == "generate_art_to_file" else result["path"]
             ext = "png" if "png" in mime else "jpg"
             fname = _safe_fname(args.get("filename"), f"gen_{uuid.uuid4().hex[:8]}.{ext}")
@@ -379,6 +389,8 @@ class SandboxBridgeMixin:
             remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
             if method == "generate_art_to_file":
                 out_g = {"ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
+                if args.get("observe"):
+                    out_g["observation"] = await observe(c, img_bytes, "ws:" + out_g["path"])
                 return dict(out_g, self_check=remark) if remark else out_g
             if remark:
                 c.repl_notes.append(f"самопроверка /workspace/{dest.name}: {remark}")

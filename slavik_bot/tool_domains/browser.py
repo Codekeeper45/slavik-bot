@@ -53,7 +53,7 @@ TOOL_SCHEMA = schema(
     "upload_file(message_id|file_path|media_id|artifact,crop,query|selector|x,y) грузит файл в форму; send(artifact); tabs/close. Только публичные сайты, без паролей.",
     {
         "action": {"type": "string", "enum": list(ACTIONS)},
-        "view": {"type": "string", "enum": ["snapshot", "read", "media", "none"]},
+        "view": {"type": "string", "enum": ["snapshot", "read", "media", "none", "auto", "pixels", "describe", "both"]},
         "tab": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"},
         "text": {"type": "string", "maxLength": 2000}, "query": {"type": "string", "maxLength": 300},
         "key": {"type": "string"}, "value": {"type": "string"}, "label": {"type": "string"},
@@ -816,7 +816,16 @@ async def _run(api, user, ctx, args, executor=None):
                   **({"crop": crop_rect} if crop_rect else {}),
                   **({"marks": marks} if marks else {}),
                   **await browser_files.deliver(executor, user, args, "screenshot.png", png)}
-        if action != "vision":
+        from ..multimodal_turn import observe, pixel_view
+        view = args.get("view")
+        if view in (None, "snapshot", "read", "media", "none"):
+            view = "auto"
+        if pixel_view(ctx, view):
+            screen["observation"] = await observe(ctx, png, f"browser:{tab}", crop=crop_rect, cropped=True,
+                                                  label="SoM" if marks else "screenshot")
+            if view != "both" and "error" not in screen["observation"]:
+                return screen
+        if action != "vision" and view not in ("describe", "both"):
             return screen
         model = await resolve_vision_model(ctx.db, ctx.chat, ctx.settings)
         question = str(args.get("question") or "Что видно на странице?")[:700]

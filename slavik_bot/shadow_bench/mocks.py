@@ -214,6 +214,7 @@ class ShadowTelegramClient:
         self.forbid_docs = bool(forbid_docs)
         self.forbid_voice = bool(forbid_voice)
         self.media_fixture_map = dict(media_fixture_map or {})
+        self.visual_bytes: dict[tuple[int, int], bytes] = {}
         self.forum_topics = list(forum_topics or [])
 
     def is_connected(self) -> bool:
@@ -242,9 +243,9 @@ class ShadowTelegramClient:
 
     def _hydrate_row(self, r: sqlite3.Row) -> ShadowMessage:
         mid = int(r["msg_id"])
-        fbytes = None
+        fbytes = self.visual_bytes.get((int(r["chat_id"]), mid))
         fpath = None
-        if mid in self.media_fixture_map:
+        if not fbytes and mid in self.media_fixture_map:
             cand = Path(self.media_fixture_map[mid])
             if not cand.is_absolute() and self.fixtures_dir:
                 cand = self.fixtures_dir / cand

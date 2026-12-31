@@ -53,6 +53,8 @@ _SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("video_search", frozenset({"read"}), parallel_safe=True, quota_kind="web"),
     CapabilitySpec("identify_audio", frozenset({"read"}), parallel_safe=True),
     CapabilitySpec("youtube_find_windows", frozenset({"read"}), parallel_safe=True),
+    CapabilitySpec("look", frozenset({"read", "local"}), parallel_safe=True, transports=frozenset({"python"})),
+    CapabilitySpec("observe", frozenset({"read", "local"}), parallel_safe=True, transports=frozenset({"python"})),
     CapabilitySpec("inspect_image", frozenset({"read", "external_llm"}), parallel_safe=True, quota_kind="vision"),
     CapabilitySpec("web_inspect_image", frozenset({"read", "external_llm"}), parallel_safe=True, quota_kind="vision"),
     CapabilitySpec("inspect_video", frozenset({"read", "external_llm"}), parallel_safe=False, quota_kind="vision"),

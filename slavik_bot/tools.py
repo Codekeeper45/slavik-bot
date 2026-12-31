@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .multimodal_turn import drain_visual_observations
 from .sandbox_repl import scope_for
 from .project_artifacts import OutputTarget, TelegramTarget, ProjectTarget, target_for, stage_bytes, delivery_artifacts
 
@@ -11,7 +12,7 @@ from .tool_domains._shared import (
     _safe_fname as _safe_fname,
     _sanitize_llm_msg_ids as _sanitize_llm_msg_ids,
 )
-from .tool_domains.chat_history import ChatHistoryMixin
+from .tool_domains.chat_history import AmbiguousUserError, ChatHistoryMixin
 from .tool_domains.dispatch import ToolDispatchMixin
 from .tool_domains.media_social import MediaSocialMixin
 from .tool_domains.sandbox_bridge import SandboxBridgeMixin
@@ -148,6 +149,10 @@ class ToolContext:
     output_target: Optional[OutputTarget] = None
     artifact_registry: Any = None
     staged_videos: list[dict] = field(default_factory=list)
+    observation_store: Any = None
+    native_vision_active: bool = False
+    round_index: int = 0
+    observation_cache: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def effective_origin_is_dm(self) -> bool:
@@ -524,6 +529,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         sub_ctx.chat = dict(target_chat or {"chat_id": int(target_cid)})
         sub_ctx.thread_id = 0
         sub_ctx.is_dm = False
+        from .dm_bridge import is_native_vision_enabled
+        sub_ctx.native_vision_active = self.ctx.native_vision_active and is_native_vision_enabled(sub_ctx.chat)
         sub_ctx.verified_msg_ids = self.ctx.verified_msg_ids
         return ToolExecutor(sub_ctx)
 
@@ -671,10 +678,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         except Exception:
             return False
 
-    async def _resolve_user(self, target: str | int) -> tuple[int, str, str]:
+    async def _resolve_user(self, target: str | int, *, strict_identity: bool = False) -> tuple[int, str, str]:
         """Resolve 'sender', 'replied', user_id, @username, or Cyrillic/Latin/declined name strictly within THIS chat."""
         t_str = str(target or "").strip()
-        if not t_str or t_str.lower() in ("sender", "me", "author", "текущий"):
+        if not strict_identity and (not t_str or t_str.lower() in ("sender", "me", "author", "текущий")):
             return self.ctx.sender_id, self.ctx.sender_name, self.ctx.sender_username
 
         if t_str.lower() in ("replied", "reply", "parent", "реплай"):
@@ -745,14 +752,16 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 for u_k, (sc_k, nm_k, un_k) in scored_hits.items()
                 if sc_k >= (best_score - 0.02)
             ]
-            if len(ties) > 1 and best_score < 0.96:
+            if len(ties) > 1 and (strict_identity or best_score < 0.96):
                 self._last_resolve_candidates = [
                     {"user_id": u_k, "display_name": nm_k, "username": un_k, "score": round(sc_k, 3)}
                     for u_k, nm_k, un_k, sc_k in sorted(ties, key=lambda x: -x[3])[:5]
                 ]
-                raise ValueError(f"Неоднозначный участник '{target}': несколько совпадений ({len(ties)}) — укажи точный u:<uid> или @username")
-            self._last_resolve_candidates = []
-            return best_hit
+                raise AmbiguousUserError(f"Неоднозначный участник '{target}': несколько совпадений ({len(ties)})")
+            if not strict_identity:
+                self._last_resolve_candidates = []
+                return best_hit
+            # A single recent hit can still have a namesake in the full chat directory.
 
         # 2. Unified ChatPeopleDirectory (ALL distinct chat senders, ALL entity_aliases, portraits,
         #    parenthetical memory nicknames + live Telegram get_participants with phonetic queries!)
@@ -761,9 +770,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             res_p = await resolve_chat_person(self.ctx.db, self.ctx.client, self.ctx.chat_id, t_str)
             self._last_resolve_candidates = list(res_p.get("candidates") or [])
             m_p = res_p.get("match")
+            candidates = self._last_resolve_candidates
+            if strict_identity and not m_p and len(candidates) > 1 and candidates[0]["score"] == candidates[1]["score"]:
+                raise AmbiguousUserError(t_str)
             if m_p and float(m_p[3]) > best_score:
                 best_score = float(m_p[3])
                 best_hit = (int(m_p[0]), str(m_p[1] or m_p[0]), str(m_p[2] or ""))
+        except AmbiguousUserError:
+            raise
         except Exception:
             self._last_resolve_candidates = []
 
@@ -2131,12 +2145,25 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             self.ctx.dice_rolls_in_turn = int(getattr(self.ctx, "dice_rolls_in_turn", 0) or 0) + 1
         if getattr(self.ctx, "target", None) and not side_effect_free:
             key += f"@{self.ctx.target}"
+        if side_effect_free and self.ctx.native_vision_active:
+            key += "@native_vision"
         cached = None if is_repeatable_interactive else self.ctx.tool_cache.get(key)
+        cached_frames = ()
+        if cached is not None and side_effect_free and self.ctx.native_vision_active:
+            try:
+                cached_frames = tuple(
+                    self.ctx.observation_store.reopen(ref, call_id=call_id, round_index=self.ctx.round_index)
+                    for ref in self.ctx.observation_cache.get(key, ())
+                )
+            except ValueError:
+                cached = None  # the RAM archive has been reclaimed, re-read this source
+
         if cached is not None:
             if side_effect_free:
                 raw_c = self.ctx.tool_cache.get(f"__raw__:{key}", cached)
                 out_c = ToolOutcome(
                     tool=name, call_id=call_id, ok=True, display_out=cached, raw_out=raw_c,
+                    read_only=True, observations=cached_frames,
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                 )
                 self.ctx.ledger.record_outcome(out_c)
@@ -2150,11 +2177,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             return out_d
 
         sent_before = set(self.ctx.sent_msg_ids_in_turn) if not side_effect_free else set()
-        scratch, scratch_tok = begin_call_scratch()
+        scratch, scratch_tok = begin_call_scratch(call_id, self.ctx.round_index)
         try:
             out = await self._execute_inner(name, args)
             raw_out = (scratch.raw_out or out)[:250000]
             inner_ok = bool(scratch.ok)
+            observations = drain_visual_observations()
             effects = dict(scratch.side_effects)
             routes = [p for p in getattr(self.ctx, "skill_routes", ()) if p.capability == name and p.skill_id]
             if routes and inner_ok:
@@ -2195,6 +2223,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     raw_k = k_old[len("__ro__:"):]
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(raw_k, None)
+                    self.ctx.observation_cache.pop(raw_k, None)
                     self.ctx.tool_cache.pop(f"__raw__:{raw_k}", None)
                 elif name in ("dossier", "manage_operational_skill", "memory_change", "remember_user", "remember_lore", "forget_me", "shift_state") and k_old.startswith(f"{name}:") and k_old != key:
                     # State-dependent mutations (e.g. dossier update -> remove_field -> same update) must invalidate prior cached mutations!
@@ -2206,6 +2235,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
+                self.ctx.observation_cache[key] = tuple(o.observation_id for o in observations)
         elif (name not in ("browser", "manage_operational_skill") and not side_effect_free and not out.startswith("СТОП —")
               and effects.get("status") not in ("partial", "uncertain") and not effects.get("receipt_ids")):
             out += "\n[⚠️ ДЕЙСТВИЕ НЕ ВЫПОЛНЕНО: НЕ говори пользователю, что всё готово/добавлено/удалено — исправь параметры или честно сообщи причину!]"
@@ -2218,6 +2248,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             read_only=side_effect_free,
             side_effects=effects,
+            observations=observations,
         )
         self.ctx.ledger.record_outcome(outcome)
         return outcome

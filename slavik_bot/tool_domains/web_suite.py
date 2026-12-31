@@ -12,6 +12,7 @@ from ..free_web_search import (
 )
 from ..gemini_web import gemini_web_search, is_available as gemini_web_available
 from ..media_utils import album_photo_bytes, download_best_visual
+from ..multimodal_turn import inspect_pixels, native, observe
 
 from ..social_media import (
     detect_social_platform,
@@ -920,6 +921,31 @@ class WebSuiteMixin:
             return raw_u, str(image_url).strip()[:120], ""
         return None, "", "Укажи source_msg_id, media_id, file_path или image_url для обратного поиска по картинке."
 
+    async def _reverse_strip(self, query, result, source):
+        hits = (result.get("images") or [])[:4]
+        if not native(self.ctx) or not hits:
+            return
+        from .batch_helpers import build_labeled_contact_sheet
+
+        async def thumbnail(i, hit):
+            url = hit.get("thumbnail") or hit.get("thumb_url") or hit.get("url")
+            if not url:
+                return None
+            try:
+                # Same SSRF, redirect and media safety checks as web_inspect_image.
+                raw, *_ = await asyncio.wait_for(self._fetch_and_verify_web_image(url), timeout=4.0)
+                return (str(i), raw)
+            except Exception:
+                return None
+
+        thumbs = await asyncio.gather(*(thumbnail(i, hit) for i, hit in enumerate(hits, 1)))
+        labeled = [("Query", query), *(item for item in thumbs if item)]
+        if len(labeled) > 1:
+            sheet = await asyncio.to_thread(build_labeled_contact_sheet, labeled, cell_size=(240, 240), max_cols=5)
+            if sheet:
+                result["comparison"] = await observe(self.ctx, sheet, "sheet:" + source,
+                                                     label=" | ".join(n for n, _ in labeled))
+
     async def _do_reverse_image_search(
         self,
         *,
@@ -975,6 +1001,7 @@ class WebSuiteMixin:
                     if prov_list:
                         kf_kw["providers"] = prov_list
                     rr = await reverse_search_image(fbytes, **kf_kw)
+                    await self._reverse_strip(fbytes, rr, f"{vid_label}@{ts_s}")
                     return {"id": f"t={ts_s:.1f}s", "op": "search", "image_meta": {}, **rr}
 
                 kf_outs = list(await asyncio.gather(*(_run_kf(t_v, fb_v) for t_v, fb_v in kframes[:3]), return_exceptions=True))
@@ -1055,6 +1082,7 @@ class WebSuiteMixin:
                 if prov_list:
                     r_kwargs["providers"] = prov_list
                 res_r = await reverse_search_image(r_bytes, **r_kwargs)
+                await self._reverse_strip(r_bytes, res_r, f"{src_label}/{rid}")
                 return {"id": rid, "op": "search", "image_meta": r_meta, **res_r}
 
             reg_outs = list(await asyncio.gather(*(_run_region(r) for r in clean_regions), return_exceptions=True))
@@ -1090,13 +1118,17 @@ class WebSuiteMixin:
         if prov_list:
             rev_kwargs["providers"] = prov_list
         res = await reverse_search_image(search_bytes, **rev_kwargs)
+        await self._reverse_strip(search_bytes, res, src_label)
         res["source_label"] = src_label
         res["image_meta"] = crop_meta
         return res
 
-    async def _do_web_inspect_image(self, url: str = "", question: str = "", *, compare_msg_id: int = 0, artifact: str = "") -> str:
+    async def _do_web_inspect_image(self, url: str = "", question: str = "", *, compare_msg_id: int = 0, artifact: str = "", view: str = "auto") -> str:
         if int(compare_msg_id or 0) > 0:
-            return await self._do_batch_web_inspect_images([url], question=question, compare_msg_id=int(compare_msg_id))
+            return await self._do_batch_web_inspect_images([url], question=question, compare_msg_id=int(compare_msg_id), view=view)
+        ref = artifact or url
+        if ref.startswith("img#"):
+            return await self._do_inspect_image(ref, question, view=view)
         if artifact:
             raw, label, error = await self._load_source_image_bytes(artifact=artifact)
             if error or not raw:
@@ -1109,12 +1141,16 @@ class WebSuiteMixin:
             raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=question)
         from ..harness import record_call_effect
         from ..llm import resolve_vision_model
-        vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
-        q = (question or "").strip() or (
-            "Подробно и точно опиши это изображение на русском: что изображено, стиль, качество, видимый текст и суть мема/картинки."
-        )
-        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-        desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
+        source = "browser:" + artifact if artifact else "url:" + str(verdict.get("direct_url") or url)
+        fact, describe = await inspect_pixels(self.ctx, view, raw, source)
+        desc = ""
+        if describe:
+            vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
+            q = (question or "").strip() or (
+                "Подробно и точно опиши это изображение на русском: что изображено, стиль, качество, видимый текст и суть мема/картинки."
+            )
+            desc = await self.ctx.llm.vision_describe(raw, mime_type=mime, prompt=q, model=vis_mdl,
+                                                      allow_nsfw=bool(self.ctx.chat.get("allow_nsfw", 0)))
         media_facts = {
             **({"artifact": artifact} if artifact else {"direct_url": str(verdict.get("direct_url") or url)}),
             "mime": str(verdict.get("mime") or mime),
@@ -1126,11 +1162,11 @@ class WebSuiteMixin:
         return (
             f"[Фильтр безопасности: OK ({verdict.get('model')}, риск={verdict.get('score')})]\n"
             f"[Медиа: {facts_json}]\n"
-            + (desc or "Не удалось описать картинку.")
+            + ("\n".join(filter(None, (fact, desc))) or "Не удалось описать картинку.")
         )
 
     async def _do_batch_web_inspect_images(
-        self, urls: list[str], question: str = "", *, compare_msg_id: int = 0
+        self, urls: list[str], question: str = "", *, compare_msg_id: int = 0, view: str = "auto"
     ) -> str:
         """v9.6+v32.0 Batch Web Vision: concurrently fetch & safety-check up to 6 URLs (or 5 + [TARGET] chat image),
         compose 1 labeled contact sheet, and inspect/compare all of them in ONE Vision LLM call!"""
@@ -1189,6 +1225,12 @@ class WebSuiteMixin:
         sheet_bytes = await asyncio.to_thread(build_labeled_contact_sheet, labeled)
         if not sheet_bytes:
             return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(manifest)
+        fact, describe = await inspect_pixels(self.ctx, view, sheet_bytes, "sheet:web",
+                                             label=", ".join(lbl for lbl, _ in labeled))
+        if fact:
+            manifest.append(fact)
+        if not describe:
+            return "\n".join(manifest)
         from ..llm import resolve_vision_model
         vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         if cmp_mid > 0 and target_raw:

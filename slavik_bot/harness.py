@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .multimodal_turn import VisualObservation, begin_visual_capture, end_visual_capture
+
 
 @dataclass
 class _CallScratch:
@@ -23,14 +25,16 @@ class _CallScratch:
 _CALL_SCRATCH: ContextVar[Optional[_CallScratch]] = ContextVar("slavik_call_scratch", default=None)
 
 
-def begin_call_scratch() -> tuple[_CallScratch, Any]:
+def begin_call_scratch(call_id: str = "", round_index: int = 0) -> tuple[_CallScratch, Any]:
     scratch = _CallScratch()
     token = _CALL_SCRATCH.set(scratch)
-    return scratch, token
+    return scratch, (token, begin_visual_capture(call_id, round_index))
 
 
 def end_call_scratch(token: Any) -> None:
-    _CALL_SCRATCH.reset(token)
+    call, visual = token
+    end_visual_capture(visual)
+    _CALL_SCRATCH.reset(call)
 
 
 def current_call_scratch() -> Optional[_CallScratch]:
@@ -66,6 +70,7 @@ class ToolOutcome:
     elapsed_ms: int = 0
     read_only: bool = False
     side_effects: dict[str, Any] = field(default_factory=dict)
+    observations: tuple[VisualObservation, ...] = ()
 
     @property
     def status(self) -> str:

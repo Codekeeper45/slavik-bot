@@ -378,6 +378,13 @@ class ProjectCheckMixin:
         base["kind"] = "binary"
         return base
 
+    def look(self, path: str, crop=None, label: str = "", pin: bool = False) -> dict:
+        """Observe a workspace image in this turn, optionally cropped [x,y,w,h]."""
+        rpc = self._rpc_invoke
+        return rpc("look", path=str(path), crop=crop, label=str(label), pin=bool(pin))
+
+    observe = look
+
     def render_preview(
         self,
         path: str,
@@ -385,7 +392,15 @@ class ProjectCheckMixin:
         viewport: Optional[Sequence[int]] = None,
         pages: Optional[Sequence[int]] = None,
         full_page: bool = False,
+        observe: bool = False,
     ) -> dict[str, Any]:
+        """Render and optionally attach the exact resulting preview to this tool call."""
+        result = self._render_preview(path, output, viewport, pages, full_page)
+        if observe and result.get("ok"):
+            result["observation"] = self.look(result["path"])
+        return result
+
+    def _render_preview(self, path, output, viewport, pages, full_page):
         """Render a PNG preview into /workspace root for SVG, PDF, HTML, video, GIF, or image.
 
         HTML uses an isolated zero-network headless browser (`js_executed=True`, returning real

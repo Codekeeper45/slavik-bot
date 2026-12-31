@@ -643,7 +643,7 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
     except Exception as e:
         cases.append(_case_result("v96_concurrent_wal_ro_recall_sla", "memory_recall", "RO WAL пул", passed=False, score=0.0, t0=t0, error=str(e)))
 
-    # 20. v9.6 Batch Contact-Sheet Vision + Adaptive Effort + Artifact Structural QA
+    # 20. v9.6 Batch Contact-Sheet Vision + Configured Effort + Artifact Structural QA
     t0 = time.monotonic()
     try:
         import io as _io
@@ -667,13 +667,14 @@ async def _run_deterministic_cases() -> list[dict[str, Any]]:
             sheet is not None and len(sheet) > 1000
             and qa_good["ok"] is True
             and qa_blank["ok"] is False
-            and choose_adaptive_reasoning_effort("auto", "четко", step=0) == "none"
+            and choose_adaptive_reasoning_effort("auto", "четко", step=0) == "medium"
+            and choose_adaptive_reasoning_effort("auto", "скрипт", default_effort="low") == "low"
             and choose_adaptive_reasoning_effort("auto", "напиши python скрипт и сравни архитектуру", step=0) == "medium"
             and choose_adaptive_reasoning_effort("high", "четко", step=0) == "high"
         )
         cases.append(_case_result(
             "v96_batch_sheet_adaptive_effort_and_artifact_qa", "tools_efficiency",
-            "Контакт-лист Vision, адаптивный reasoning_effort и структурный QA артефактов",
+            "Контакт-лист Vision, настроенный reasoning_effort и структурный QA артефактов",
             passed=ok20, score=100.0 if ok20 else 0.0, t0=t0,
             detail=f"sheet_bytes={len(sheet or b'')}, blank_caught={not qa_blank['ok']}",
         ))

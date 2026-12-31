@@ -56,7 +56,7 @@ def test_prompt_and_schema_budgets_and_core_shas():
     assert schema_len < 30_850, f"TOOL_SCHEMAS too large: {schema_len}"
     assert "deliverables" in bt.TOOL_SCHEMA["function"]["parameters"]["properties"]
     assert bt._tool_timeout_sec("python_repl", {}) == 690.0
-    assert hashlib.sha256(SLAVIK_DEEP_PROMPT.encode("utf-8")).hexdigest()[:16] == "a8c3b0042c062a95"
+    assert hashlib.sha256(SLAVIK_DEEP_PROMPT.encode("utf-8")).hexdigest()[:16] == "d72b4699cf308500"
     assert hashlib.sha256(SLAVIK_SELF_CORE.encode("utf-8")).hexdigest()[:16] == "1003b45ba60a04cd"
     for nsfw in (0, 1):
         sys_p = build_static_system_prompt(DEFAULT_PERSONAS[0], {"chat_id": -1, "allow_nsfw": nsfw}, [])

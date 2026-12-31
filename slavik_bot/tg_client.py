@@ -699,9 +699,14 @@ class SlavikUserbot:
         tgt_row: Optional[dict[str, Any]],
         *,
         max_images: int = 2,
+        shadow: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch & compress up to 2 compact JPEG images (trigger + reply_target) for Terra's direct native vision."""
-        if self.client is None or getattr(self, "_historical_shadow", False):
+        shadow = shadow or bool(getattr(self, "_historical_shadow", False))
+        provider = getattr(self, "_shadow_visual_provider", None) if shadow else None
+        local = getattr(self, "_shadow_visual_bytes", {}) if shadow else {}
+        client_read = not shadow or getattr(self, "_shadow_visual_client_read", False)
+        if not (provider or local or (client_read and self.client is not None)):
             return []
         cand_ids: list[tuple[int, str]] = []
         trig_row = next((r for r in reversed(recent or ()) if int(r.get("msg_id") or 0) == int(msg_id)), None)
@@ -709,7 +714,7 @@ class SlavikUserbot:
         if t_mt in self._NATIVE_VISUAL_MEDIA_TYPES:
             cand_ids.append((int(msg_id), f"{t_mt} из #{int(msg_id)}"))
         rep_mid = int(reply_to_id or 0)
-        if rep_mid > 0 and rep_mid != int(msg_id) and len(cand_ids) < max_images:
+        if 0 < rep_mid < int(msg_id) and len(cand_ids) < max_images:
             r_row = tgt_row or next((r for r in reversed(recent or ()) if int(r.get("msg_id") or 0) == rep_mid), None)
             r_mt = str((r_row or {}).get("media_type") or "").strip().lower()
             if r_mt in self._NATIVE_VISUAL_MEDIA_TYPES:
@@ -749,21 +754,33 @@ class SlavikUserbot:
         out: list[dict[str, Any]] = []
         for mid_c, lbl_c in cand_ids[:max_images]:
             try:
-                tg_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=mid_c), timeout=2.5)
-                if not tg_msg or not getattr(tg_msg, "media", None):
+                if not 0 < mid_c <= int(msg_id):
                     continue
-                raw_vis: Optional[bytes] = None
-                if isinstance(tg_msg.media, MessageMediaPhoto):
-                    raw_vis = await download_media_cached(
-                        self.client, tg_msg, chat_id=int(chat_id), msg_id=mid_c, timeout=2.5
-                    )
-                else:
-                    # Handles static stickers, video/GIF thumbnails, image documents cleanly
-                    vis_b, _ = await asyncio.wait_for(
-                        download_best_visual(self.client, tg_msg, max_bytes=8_000_000),
-                        timeout=2.5,
-                    )
-                    raw_vis = vis_b
+                raw_vis = local.get((chat_id, mid_c))
+                if provider and not raw_vis:
+                    import inspect
+                    result = provider(chat_id, mid_c)
+                    raw_vis = await result if inspect.isawaitable(result) else result
+                    if raw_vis:
+                        # Only the per-case Shadow client shares this map, including for later crops.
+                        local[(chat_id, mid_c)] = raw_vis
+                if not raw_vis and client_read and self.client is not None:
+                    tg_msg = await asyncio.wait_for(self.client.get_messages(chat_id, ids=mid_c), timeout=2.5)
+                    if not tg_msg or not getattr(tg_msg, "media", None):
+                        continue
+                    if shadow:
+                        # Isolated reads bypass the process-wide production media cache.
+                        if tg_msg.id != mid_c or tg_msg.chat_id != chat_id:
+                            continue
+                        raw_vis = await asyncio.wait_for(self.client.download_media(tg_msg, file=bytes), timeout=2.5)
+                    elif isinstance(tg_msg.media, MessageMediaPhoto):
+                        raw_vis = await download_media_cached(
+                            self.client, tg_msg, chat_id=int(chat_id), msg_id=mid_c, timeout=2.5
+                        )
+                    else:
+                        raw_vis, _ = await asyncio.wait_for(
+                            download_best_visual(self.client, tg_msg, max_bytes=8_000_000), timeout=2.5,
+                        )
                 if not raw_vis or len(raw_vis) < 64:
                     continue
                 b64 = await asyncio.to_thread(_compress_jpeg, raw_vis)
@@ -5252,15 +5269,12 @@ class SlavikUserbot:
             _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=chat_id), default=list)
         )
         from .dm_bridge import is_native_vision_enabled, resolve_verified_shared_groups
-        _use_native_vis = (
-            is_native_vision_enabled(chat)
-            and not str(trigger_reason or "").startswith("shadow_bench:")
-            and not getattr(self, "_historical_shadow", False)
-        )
+        _use_native_vis = is_native_vision_enabled(chat)
+        shadow_turn = bool(getattr(self, "_historical_shadow", False) or str(trigger_reason or "").startswith("shadow_bench:"))
         _native_vis_task = asyncio.create_task(
             _timed_gather_branch(
                 "native_vision",
-                self._prepare_turn_inline_images(chat_id, msg_id, reply_to_id, recent, tgt_for_recall)
+                self._prepare_turn_inline_images(chat_id, msg_id, reply_to_id, recent, tgt_for_recall, shadow=shadow_turn)
                 if _use_native_vis
                 else _empty_list(),
                 default=list,
@@ -6784,7 +6798,11 @@ class SlavikUserbot:
             },
         )
 
+        from .multimodal_turn import MultimodalTurn, ObservationStore
+        from .llm import _model_supports_inline_images
+        turn = MultimodalTurn(ObservationStore())
         tctx = ToolContext(
+            observation_store=turn.store,
             skill_routes=skill_routes,
             affect_card=affect.coach,
             affect_pins=tuple(appraisal.pins) if appraisal else (),
@@ -6889,7 +6907,6 @@ class SlavikUserbot:
         python_runs: list[dict[str, Any]] = []
         reasoning_parts: list[str] = []
         tool_msg_handles: dict[int, str] = {}
-        res_counter = 0
         err_txt = ""
         suppressed_reason = ""
         sent_receipts: list[dict[str, Any]] = []
@@ -6986,40 +7003,10 @@ class SlavikUserbot:
                         "role": "user",
                         "content": "Инструменты на этом шаге отключены (лимит времени/шагов хода исчерпан). НЕ пиши никаких тегов вызова функций/XML/DSML и НЕ обещай «ща дожму / ща кину позже» (после этого ответа ход завершится). Коротко и честно ответь по тому, что реально успел сделать.",
                     })
-                # Smart res#N handle compaction (v9.4 fix: NEVER compact tool results from the just-executed round,
-                # preventing cascading get_tool_result storms when parallel read-only calls exceed 4!)
-                tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-                last_round_tools = 0
-                for m_tail in reversed(messages):
-                    if m_tail.get("role") == "tool":
-                        last_round_tools += 1
-                    else:
-                        break
-                keep_tail = max(10, last_round_tools)
-                total_msg_chars = sum(len(str(m.get("content") or "")) for m in messages)
-                if len(tool_idxs) > keep_tail and (total_msg_chars > 180000 or len(tool_idxs) > 14):
-                    for ti in tool_idxs[:-keep_tail]:
-                        raw_c = str(messages[ti].get("content") or "")
-                        if len(raw_c) > 1400:
-                            # Never re-compact a get_tool_result slice into a brand-new res#N handle (prevents recursive res# loops!)
-                            if raw_c.startswith("[res#"):
-                                if len(raw_c) > 2600:
-                                    messages[ti]["content"] = raw_c[:1100] + "\n...[ранее прочитанный фрагмент обрезан]..."
-                                continue
-                            rk = tool_msg_handles.get(ti)
-                            if not rk:
-                                res_counter += 1
-                                rk = f"res#{res_counter}"
-                                tctx.tool_results[rk] = raw_c
-                                tool_msg_handles[ti] = rk
-                            messages[ti]["content"] = (
-                                raw_c[:500]
-                                + f"\n...[сжато для бюджета токенов; полный вывод сохранён в {rk} — прочитай через инструмент get_tool_result(handle='{rk}')]...\n"
-                                + raw_c[-250:]
-                            )
+                turn.compact(messages, tool_msg_handles, tctx.tool_results)
 
                 step_effort = choose_adaptive_reasoning_effort(
-                    effort, trigger_text, step=step, tool_names=tool_names, has_reply=bool(reply_to_id),
+                    effort, default_effort=self.settings.default_reasoning_effort,
                 )
                 last_effort_chosen = step_effort
                 # Join at the model boundary, independent of which tool ended the
@@ -7085,6 +7072,7 @@ class SlavikUserbot:
                     tool_choice="auto",
                     temperature=temp,
                     reasoning_effort=step_effort,
+                    use_responses=True, multimodal_turn=turn,
                     max_tokens=10240,
                     session_key=f"chat_{chat_id}",
                     allow_empty=tctx.ledger.has_user_facing_action(
@@ -7318,6 +7306,9 @@ class SlavikUserbot:
                     })
                     break
 
+                turn.add_output(res)
+                tctx.round_index = step
+                tctx.native_vision_active = _use_native_vis and _model_supports_inline_images(used_model)
                 messages.append(res["raw_message"])
 
                 # Parse tool_calls and execute contiguous read-only runs in parallel (asyncio.gather) while
@@ -7371,6 +7362,7 @@ class SlavikUserbot:
                                 executor.execute_outcome(item["fn"], item["parsed_args"], call_id=item["tc"]["id"]), timeout=_tc_to
                             )
                         out_val, raw_val, tc_ok = outcome.display_out, outcome.raw_out, outcome.ok
+                        item["observations"] = outcome.observations
                         item["status"] = outcome.status
                         item["effects"] = dict(outcome.side_effects or {})
                         finding = outcome.side_effects.get("finding")
@@ -7626,9 +7618,8 @@ class SlavikUserbot:
                     msg_idx = len(messages)
                     store_full = raw_s if len(raw_s) >= len(out_s) else out_s
                     rk_here = ""
-                    if len(store_full) > 2000:
-                        res_counter += 1
-                        rk_here = f"res#{res_counter}"
+                    if len(store_full) > 2000 and fn != "get_tool_result":
+                        rk_here = f"res#{len(tctx.tool_results) + 1}"
                         tctx.tool_results[rk_here] = store_full
                         tctx.ledger.res_handles[rk_here] = fn
                         flight.record("tool_result", dict(handle=rk_here, tool=fn, length=len(store_full)))
@@ -7675,6 +7666,7 @@ class SlavikUserbot:
                         )
                         if _search_calls_so_far == 4 and _elapsed_turn >= 35.0:
                             out_s += f"\n[поиск: вызовов={_search_calls_so_far}, прошло {int(_elapsed_turn)}с]"
+                    turn.add_tool(tc["id"], step, item.get("observations", ()))
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_s})
                 # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
             self.diag.record_ok()
@@ -7683,6 +7675,7 @@ class SlavikUserbot:
             log.warning("Reply generation failed chat=%s: %s", chat_id, e)
             await self.diag.record_llm_error(err_txt, alert_fn=self._send_owner_alert)
         finally:
+            turn.close()
             if _helium_advisor_task is not None and not _helium_advisor_task.done() and not tctx.advisor_handed_off:
                 _helium_advisor_task.cancel()
                 try:

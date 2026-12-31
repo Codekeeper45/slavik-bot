@@ -10,6 +10,8 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Optional
 
 from .telemetry import emit_event
@@ -23,6 +25,17 @@ _TTL_SEC = 900.0
 _CACHE: OrderedDict[tuple[int, int], tuple[float, bytes]] = OrderedDict()
 _LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 _TOTAL_BYTES = 0
+_shadow = ContextVar("shadow_media", default=False)
+
+
+@contextmanager
+def isolated_media_reads():
+    """Shadow fixtures must neither read nor populate the live Telegram cache."""
+    token = _shadow.set(True)
+    try:
+        yield
+    finally:
+        _shadow.reset(token)
 
 
 def _evict_if_needed() -> None:
@@ -42,6 +55,8 @@ def _evict_if_needed() -> None:
 
 
 def get_cached_media(chat_id: int, msg_id: int) -> Optional[bytes]:
+    if _shadow.get():
+        return None
     key = (int(chat_id), int(msg_id))
     item = _CACHE.get(key)
     if not item:
@@ -56,7 +71,7 @@ def get_cached_media(chat_id: int, msg_id: int) -> Optional[bytes]:
 
 def put_cached_media(chat_id: int, msg_id: int, raw: bytes) -> None:
     global _TOTAL_BYTES
-    if not raw or len(raw) > 16 * 1024 * 1024:
+    if _shadow.get() or not raw or len(raw) > 16 * 1024 * 1024:
         return
     key = (int(chat_id), int(msg_id))
     if key in _CACHE:
@@ -163,7 +178,7 @@ async def download_media_cached(
     """Download Telegram media once per `(chat_id, msg_id)` with bounded timeout and single-flight lock."""
     cid = int(chat_id or getattr(msg, "chat_id", 0) or 0)
     mid = int(msg_id or getattr(msg, "id", 0) or 0)
-    if cid and mid:
+    if cid and mid and not _shadow.get():
         cached = get_cached_media(cid, mid)
         if cached is not None:
             return cached

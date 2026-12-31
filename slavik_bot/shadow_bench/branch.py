@@ -173,6 +173,7 @@ class ShadowBranch:
             shutil.copy2(self.base_db_path, case_db)
         conn = sqlite3.connect(str(case_db), timeout=15.0)
         conn.row_factory = sqlite3.Row
+        origin_media_type = ""
         trimmed_msgs = 0
         trimmed_mem = 0
         seeded_msg_ids: list[int] = []
@@ -213,9 +214,10 @@ class ShadowBranch:
             # Mode 1: Time-Travel Pin (`at_msg_id`) — rewind this chat strictly before `origin_msg_id`
             if context_mode == "at_msg_id" and int(origin_msg_id or 0) > 0:
                 om = conn.execute(
-                    "SELECT ts FROM messages WHERE chat_id=? AND msg_id=?",
+                    "SELECT ts,media_type FROM messages WHERE chat_id=? AND msg_id=?",
                     (int(chat_id), int(origin_msg_id)),
                 ).fetchone()
+                origin_media_type = str(om["media_type"] or "") if om else ""
                 if origin_ts is None and om and om["ts"]:
                     origin_ts = float(om["ts"])
                 cur = conn.execute(
@@ -223,6 +225,15 @@ class ShadowBranch:
                     (int(chat_id), int(origin_msg_id), origin_ts),
                 )
                 trimmed_msgs = cur.rowcount or 0
+                # Remove later attachments as well: a vault id is independently addressable.
+                # Retain original pixels from the triggering post for read-only visual replay.
+                vault_cols = {r[1] for r in conn.execute("PRAGMA table_info(media_vault)")}
+                if {"chat_id", "source_msg_id", "created_at"} <= vault_cols:
+                    conn.execute(
+                        "DELETE FROM media_vault WHERE chat_id=? AND (source_msg_id>? OR "
+                        "(COALESCE(source_msg_id,0)=0 AND created_at>=?))",
+                        (int(chat_id), int(origin_msg_id), origin_ts),
+                    )
                 from .history import rewind_sources, rewind_continuity, rewind_skills
                 rewind_skills(conn, int(chat_id), int(origin_msg_id), origin_ts)
                 rewind_continuity(conn, int(chat_id), int(origin_msg_id), origin_ts)
@@ -355,6 +366,7 @@ class ShadowBranch:
             "seeded_msg_ids": seeded_msg_ids,
             "next_msg_id": next_mid,
             "origin_ts": origin_ts,
+            "origin_media_type": origin_media_type,
         }
 
 

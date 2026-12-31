@@ -154,6 +154,7 @@ class SandboxVideoHelpersMixin:
         edit_mode: bool = False,
         use_prompt_master: bool = True,
         aspect_ratio: str = "",
+        observe: bool = False,
     ) -> dict[str, Any]:
         """Generate custom art (with full refs + visual self-check) straight into /workspace WITHOUT spamming chat."""
         return self._rpc_invoke(
@@ -168,6 +169,7 @@ class SandboxVideoHelpersMixin:
             edit_mode=bool(edit_mode),
             use_prompt_master=bool(use_prompt_master),
             aspect_ratio=str(aspect_ratio or ""),
+            observe=bool(observe),
         )
 
     def generate_arts_to_files(

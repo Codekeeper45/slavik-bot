@@ -569,7 +569,7 @@ async def run_single_shadow_case(
             fixtures_dir=fixtures_dir or DEFAULT_FIXTURES_DIR,
             forbid_docs=bool(sim_errs.get("forbid_docs")),
             forbid_voice=bool(sim_errs.get("forbid_voice")),
-            media_fixture_map=case.get("media_fixture_map"),
+            media_fixture_map={int(k): v for k, v in (case.get("media_fixture_map") or {}).items()},
             forum_topics=case.get("forum_topics"),
         )
         shadow_sender = ShadowAntiBanSender(outbox)
@@ -582,6 +582,13 @@ async def run_single_shadow_case(
             await install(bot, case["ablation"], case["observed"])
             bot._exam_cancel = True
         bot.client = shadow_client
+        # ShadowTelegramClient reads only isolated branch messages, mapped fixtures and local vault files.
+        bot._shadow_visual_client_read = bool(case.get("shadow_visual_client_read", True))
+        bot._shadow_visual_provider = case.get("shadow_visual_provider")
+        bot._shadow_visual_bytes = {
+            (chat_id, int(mid)): data for mid, data in (case.get("shadow_visual_bytes") or {}).items()
+        }
+        shadow_client.visual_bytes = bot._shadow_visual_bytes
         bot.me = shadow_client.me
         bot.connected = True
         bot.authorized = True
@@ -622,7 +629,8 @@ async def run_single_shadow_case(
         case_thread_id = int(case.get("thread_id") or 0)
         import contextlib
         tel_cm = contextlib.nullcontext() if telemetry_already_isolated else isolated_shadow_telemetry(branch.root_dir)
-        with tel_cm:
+        from ..media_cache import isolated_media_reads
+        with tel_cm, isolated_media_reads():
             chain = case.get("chain") if historical else None
             remap = {}
             for turn_idx, prompt_text in enumerate(prompts):
@@ -651,6 +659,8 @@ async def run_single_shadow_case(
                     reply = remap.get(old_reply, old_reply if old_reply < origin_msg_id else None)
                 first_bot_id = outbox.next_msg_id
                 trig_media = (current.get("trigger_media") or {}) if chain or turn_idx == 0 else {}
+                if not turn_idx and "trigger_media" not in current and prep["origin_media_type"]:
+                    trig_media = {"media_type": prep["origin_media_type"]}
                 await case_db.save_message(
                     chat_id=chat_id,
                     msg_id=cur_mid,

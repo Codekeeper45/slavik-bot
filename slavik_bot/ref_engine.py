@@ -1243,6 +1243,7 @@ class RefEngine:
         local_pack_items: Optional[list[dict[str, Any]]] = None,
         extra_media_candidates: Optional[list[dict[str, Any]]] = None,
         run_id: str = "",
+        observation_context=None,
     ) -> dict[str, Any]:
         """One-call multi-pack + chat-photo parallel Vision contact-sheet search & multi-variant pixel judge!
 
@@ -1606,6 +1607,10 @@ class RefEngine:
                     r["verdict"] = "CAPTION_ONLY_TRAP"
                     r["reason"] = "Текст есть только в подписи Telegram, а на самих пикселях картинки его нет (обманка)."
         sheet_bytes_final = judged.get("sheet_bytes") or b""
+        comparison = None
+        if sheet_bytes_final and observation_context is not None:
+            from .multimodal_turn import observe
+            comparison = await observe(observation_context, sheet_bytes_final, "sheet:finalists", label=q)
 
         # 5. Deterministically copy ALL verified exact_matches + comparison sheet into `/workspace/found_refs/` (or isolated per-call subdir)!
         comparison_ws_path = ""
@@ -1708,4 +1713,79 @@ class RefEngine:
             "rejected": rejected,
             "caption_traps_caught": caption_traps,
             "comparison_sheet_path": comparison_ws_path,
+            **({"comparison": comparison} if comparison else {}),
         }
+
+
+async def _read_ref(executor, ref: str) -> tuple[int, bytes | None]:
+    """Use the current chat's visibility/erasure checks and the existing workspace fence."""
+    from .visual_fragments import load_source
+
+    c = executor.ctx
+    if ref.startswith("img#") and c.observation_store:
+        return 0, c.observation_store.read(ref)
+    kind, _, key = ref.partition(":")
+    if kind == "vault" and key.isdigit():
+        row = await c.db.get_media_item_for_chat(int(key), c.chat_id)
+        if row and row.get("chat_id") == c.chat_id and row.get("file_path"):
+            return 0, await asyncio.to_thread(Path(row["file_path"]).read_bytes)
+    elif kind == "ws":
+        _, raw = await asyncio.to_thread(executor._read_ws_file, key)
+        return 0, raw
+    else:
+        mid = (key if kind == "msg" else ref).removeprefix("#")
+        if mid.isdigit() and int(mid) > 0:
+            return int(mid), await load_source(c, int(mid))
+    return 0, None
+
+
+async def reference_sheet(executor, hits, *, query=None, label=""):
+    """Number tiles by their result position, including gaps for unavailable originals."""
+    from .multimodal_turn import native, observe
+    from .tool_domains.batch_helpers import build_labeled_contact_sheet
+
+    if not hits or not native(executor.ctx):
+        return None
+
+    async def tile(n, hit):
+        ref = f"vault:{hit['vault_id']}" if hit.get("vault_id") else f"msg:#{hit.get('msg_id')}"
+        try:
+            _, raw = await _read_ref(executor, ref)
+            if raw and hit.get("box"):
+                from .reverse_image_search import apply_image_crop
+                x, y, right, bottom = hit["box"]
+                crop = [v / 1000 for v in (x, y, right-x, bottom-y)]
+                raw, _, _ = await asyncio.to_thread(apply_image_crop, raw, crop, upscale_small=False)
+            return (f"{n} {ref}", raw) if raw else None
+        except Exception:
+            return None
+
+    images = await asyncio.gather(*(tile(n, hit) for n, hit in enumerate(hits[:4], 1)))
+    tiles = [im for im in images if im]
+    if not tiles:
+        return {"ok": False, "error": "Пиксели кандидатов недоступны"}
+    if query:
+        tiles.insert(0, ("Query", query))
+    sheet = await asyncio.to_thread(build_labeled_contact_sheet, tiles, cell_size=(240, 240), max_cols=5)
+    if sheet:
+        return await observe(executor.ctx, sheet, "sheet:refs", label=" | ".join([label, *(t[0] for t in tiles)]).strip(" |"))
+    return None
+
+
+async def find_similar_references(executor, like_ref, crop=None, limit=6):
+    from .reverse_image_search import apply_image_crop
+    from .visual_fragments import similar
+
+    mid, image = await _read_ref(executor, like_ref)
+    if not image:
+        return {"ok": False, "error": "Исходное изображение недоступно", "like_ref": like_ref}
+    if crop is not None:
+        image, _, _ = await asyncio.to_thread(apply_image_crop, image, crop, upscale_small=False)
+    result = await similar(executor.ctx, mid, image, limit=limit)
+    result.update(like_ref=like_ref, crop=crop)
+    hits = result.get("candidates") or []
+    executor.ctx.verified_msg_ids.update(int(h["msg_id"]) for h in hits)
+    sheet = await reference_sheet(executor, hits, query=image, label=like_ref)
+    if sheet:
+        result["comparison"] = sheet
+    return result

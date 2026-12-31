@@ -169,7 +169,7 @@ async def similar(c, mid, image, box=None, limit=6):
     api_keys = tuple(getattr(getattr(c, "settings", None), "google_genai_api_keys", ()) or ())
     q = await fingerprints_async(image, [box], api_keys=api_keys) if image else {}
     if not q:
-        return dict(ok=False, error="Проверь фото этого чата и box=[x1,y1,x2,y2] от 0 до 1000")
+        return dict(ok=False, error="Фото или box=[x1,y1,x2,y2] от 0 до 1000 недоступны для сравнения")
     sql = """SELECT f.msg_id,f.slug,f.box,f.descriptor,v.name,v.source_kind,v.appearance,
                     v.location,v.evidence,m.ts
              FROM visual_fragments f JOIN visual_sightings v USING(chat_id,msg_id,slug)
@@ -190,5 +190,5 @@ async def similar(c, mid, image, box=None, limit=6):
               else "цвет и расположение пятен (меньше = ближе)")
     return dict(ok=True, box=box, compared=min(len(rows), 4000), truncated=len(rows) > 4000,
                 scope="Только записи с рамкой в этом чате. Старые текстовые наблюдения доступны в looks.",
-                metric=metric + ". Проверь оригиналы и приметы.",
+                metric=metric,
                 candidates=hits)

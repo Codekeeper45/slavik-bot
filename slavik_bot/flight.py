@@ -89,6 +89,8 @@ def clean(value):
                 "reasoning",
                 "reasoning_preview",
                 "reasoning_content",
+                "encrypted_content",
+                "raw_output_items",
                 "reasoning_details",
                 "thinking",
                 "signature",
@@ -184,7 +186,24 @@ def record(kind, data=None, *, ms=0, ok=None, parent="", job="", artifact="", so
 
 async def chat_post(post, *args, **kwargs):
     payload = kwargs["json"]
-    sid = record("model.input", payload)
+    # Remove volatile content before the recorder can even enqueue a turn.
+    key = "input" if "input" in payload else "messages"
+    visible_items = []
+    for item in payload.get(key, []):
+        if item.get("type") == "reasoning":
+            continue
+        field = "output" if item.get("type") == "function_call_output" else "content"
+        parts = item.get(field)
+        if isinstance(parts, list):
+            item = {**item, field: [
+                {"type": p["type"], "image_url": digest(str(p["image_url"]).encode())}
+                if isinstance(p, dict) and p.get("type") in ("image_url", "input_image") and "image_url" in p else p
+                for p in parts
+            ]}
+        visible_items.append(item)
+    snapshot = {**payload, key: visible_items}
+    snapshot.pop("include", None)
+    sid = record("model.input", snapshot)
     started = time.monotonic()
     response = None
     visible = {}
@@ -193,12 +212,16 @@ async def chat_post(post, *args, **kwargs):
         if sid and response.status_code == 200:
             try:
                 obj = response.json()
-                msg = obj["choices"][0]["message"]
-                visible = {
-                    "content": msg.get("content"),
-                    "tool_calls": msg.get("tool_calls"),
-                    "usage": obj.get("usage"),
-                }
+                if "output" in obj:
+                    visible = {"output": [i for i in obj["output"] if i.get("type") in ("message", "function_call")],
+                               "usage": obj.get("usage")}
+                else:
+                    msg = obj["choices"][0]["message"]
+                    visible = {
+                        "content": msg.get("content"),
+                        "tool_calls": msg.get("tool_calls"),
+                        "usage": obj.get("usage"),
+                    }
             except Exception:
                 pass
         return response
@@ -345,7 +368,7 @@ class Recorder:
             sources.extend((cid, int(i), tid) for i in set(ids) | {mid} if i)
             parts = [data]
             if kind == "model.input":
-                messages = data.pop("messages", [])
+                messages = data.pop("input" if "input" in data else "messages", [])
                 tools = data.pop("tools", [])
                 parts = [data, tools, *messages]
             for i, part in enumerate(parts):

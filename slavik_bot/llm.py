@@ -23,6 +23,7 @@ import httpx
 from .config import Settings
 from .gemini_tts import DEFAULT_TTS_MODELS, GeminiTTSClient, is_gemini_voice, resolve_gemini_voice
 from .provider_health import ProviderHealth
+from .multimodal_turn import MultimodalTurn, ObservationStore
 from .pricing import infer_subsystem_from_session
 from .telemetry import current_scope, emit_event
 
@@ -30,6 +31,136 @@ log = logging.getLogger("slavik.llm")
 
 TERRA = "gpt-6.1-terra"
 FLASH = "opencode-go/glm-5.3-flash"
+
+
+def _responses_payload(chat, turn, model):
+    payload = {
+        "model": chat["model"],
+        "input": turn.responses_input(chat["messages"], model),
+        "store": False,
+        "reasoning": {"effort": chat.get("reasoning_effort", "medium")},
+        "include": ["reasoning.encrypted_content"],
+        "max_output_tokens": chat["max_tokens"],
+    }
+    if not turn.cache_key_disabled and "prompt_cache_key" in chat:
+        payload["prompt_cache_key"] = chat["prompt_cache_key"]
+    if chat.get("tools"):
+        payload["tools"] = [
+            {**tool["function"], "type": "function", "strict": False} for tool in chat["tools"]
+        ]
+        choice = chat["tool_choice"]
+        if isinstance(choice, dict) and choice.get("function"):
+            choice = {"type": "function", "name": choice["function"]["name"]}
+        payload["tool_choice"] = choice
+    return payload
+
+
+def _responses_choice(data):
+    text, calls = [], []
+    for item in data.get("output") or ():
+        if item.get("type") == "function_call":
+            calls.append({"id": item.get("call_id"), "type": "function",
+                          "function": {"name": item.get("name"), "arguments": item.get("arguments")}})
+        elif item.get("type") == "message":
+            for part in item.get("content") or ():
+                if part.get("type") in ("output_text", "refusal"):
+                    text.append(part.get("text") or part.get("refusal") or "")
+    finish = "tool_calls" if calls else ("length" if data.get("status") == "incomplete" else "stop")
+    return {"message": {"content": "".join(text), "tool_calls": calls}, "finish_reason": finish}
+
+
+def _latest_image_parts(payload):
+    """Only the current tool batch, or initial user images before any assistant calls."""
+    messages = payload.get("input", payload.get("messages", []))
+    found = []
+    for i in reversed(range(len(messages))):
+        msg = messages[i]
+        if msg.get("role") == "assistant" or msg.get("type") == "function_call":
+            break
+        key = "output" if msg.get("type") == "function_call_output" else "content"
+        parts = msg.get(key)
+        if not isinstance(parts, list):
+            continue
+        for j in reversed(range(len(parts))):
+            if parts[j].get("type") in ("input_image", "image_url"):
+                found.append((i, key, j))
+    return found
+
+
+def _inline_key(part):
+    image = part["image_url"]
+    url = image["url"] if isinstance(image, dict) else image
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def _filter_initial_images(messages, rejected):
+    # The original chat transcript stays immutable across provider retries.
+    for msg in messages:
+        if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+            msg = {**msg, "content": [
+                {"type": "text", "text": f"[HTTP 400: кадр {index} исключён из запроса]"}
+                if part.get("type") == "image_url" and _inline_key(part) in rejected else part
+                for index, part in enumerate(msg["content"])
+            ]}
+        yield msg
+
+
+def _without_frame(payload, pos, turn):
+    field = "input" if "input" in payload else "messages"
+    i, key, j = pos
+    messages = list(payload[field])
+    parts = list(messages[i][key])
+    ref = ""
+    frames = turn.observations.get(messages[i].get("call_id"), ()) if turn and key == "output" else ()
+    if len(frames) == 1:
+        ref = frames[0].observation_id
+    elif j and (frames or parts[0].get("text") == "[Кадры инструментов]"):
+        try:
+            ref = json.loads(parts[j - 1].get("text", "")).get("ref", "")
+        except (ValueError, AttributeError):
+            pass
+    fact = f"[HTTP 400: кадр {ref or j} исключён из запроса]"
+    if ref:
+        call_id = messages[i].get("call_id")
+        if not call_id:
+            # Chat uses a single user item with a call_id marker for each parallel tool.
+            call_id = next((p["text"].removeprefix("call_id=") for p in reversed(parts[:j])
+                            if p.get("text", "").startswith("call_id=")), "")
+        identity = (call_id, ref)
+    else:
+        identity = _inline_key(parts[j])
+    parts[j] = {"type": "input_text" if field == "input" else "text", "text": fact}
+    messages[i] = {**messages[i], key: parts}
+    return {**payload, field: messages}, identity
+
+
+async def _retry_image_400(response, payload, post, turn):
+    # Use the gateway's protocol path if present. With no index, test one omission at
+    # a time against the same prefix. No speculative removal of previously accepted frames.
+    pending = set()
+    while response.status_code == 400:
+        body = response.text.lower()
+        if not any(k in body for k in ("image", "base64", "picture", "vision", "jpeg", "png")):
+            break
+        positions = _latest_image_parts(payload)
+        match = re.search(r"(?:messages|input)\[?(?:\.)?(\d+)\]?\.(content|output)\[?(?:\.)?(\d+)", body)
+        if match:
+            path = (int(match[1]), match[2], int(match[3]))
+            if path not in positions:
+                break
+            positions = [path]
+        for pos in positions:
+            attempt, identity = _without_frame(payload, pos, turn)
+            retry = await post(attempt)
+            if retry.status_code != 400 or match:
+                pending.add(identity)
+                payload, response = attempt, retry
+                break
+        else:
+            break
+    if response.status_code < 400 and turn is not None:
+        turn.rejected.update(pending)
+    return response, payload
 
 
 class DialogueUnavailable(RuntimeError):
@@ -70,6 +201,8 @@ def strip_inline_images(messages: Sequence[dict[str, Any]]) -> list[dict[str, An
                 t = str(p.get("text") or "")
                 if t and not t.startswith("[Прямое зрение:"):
                     texts.append(t)
+        if texts and texts[0] == "[Кадры инструментов]":
+            texts.append("[Пиксели исключены при переходе на текстовый ввод]")
         nm = dict(m)
         nm["content"] = "\n\n".join(texts)
         out.append(nm)
@@ -114,7 +247,9 @@ def dialogue_messages(messages, route):
     # Otherwise insert right before the last user message (or append) so messages[0] stays byte-identical
     note = {"role": "system", "content": line}
     if len(out) >= 2:
-        out.insert(-1, note)
+        # Never insert a route note between an assistant call and its tool outputs.
+        first_call = next((i for i, m in enumerate(out) if m.get("tool_calls")), len(out))
+        out.insert(max(1, first_call - 1), note)
     else:
         out.append(note)
     return out
@@ -388,14 +523,6 @@ class DecisionProviderCooldownError(RuntimeError):
 class DecisionSafetyRefusalError(RuntimeError):
     """Raised when a Decision provider explicitly blocks input via safety/content policy (HTTP 400)."""
 
-_COMPLEX_REASONING_RE = re.compile(
-    r"(?:докажи|формул|теорем|архитектур|оптимиз|код|скрипт|python|sql|график|диаграмм|таблиц|excel|pdf|docx|"
-    r"gif|анимац|игр[уае]|html|разбер|сравни|проанализир|статистик|расследован|почему\s+не\s+работает|баг|дебаг|"
-    r"курс|инфографик|подробн|пошагов|аудит|рефактор|проверь\s+все|напиши\s+программ)",
-    re.I,
-)
-
-
 def choose_adaptive_reasoning_effort(
     configured: Optional[str],
     trigger_text: str = "",
@@ -403,24 +530,12 @@ def choose_adaptive_reasoning_effort(
     step: int = 0,
     tool_names: Sequence[str] = (),
     has_reply: bool = False,
+    default_effort: str = "medium",
 ) -> str:
-    """v9.6 Adaptive reasoning_effort router: keeps quick banter snappy while giving complex
-    code/math/research/multi-tool synthesis full medium/high reasoning depth."""
+    """Keep the legacy call signature. Auto uses the configured default, independent of content."""
     cfg = str(configured or "").strip().lower()
-    if cfg in ("none", "off", "low", "medium", "high"):
-        return cfg
-    txt = (trigger_text or "").strip()
-    is_complex = bool(_COMPLEX_REASONING_RE.search(txt)) or len(txt) >= 180 or ("\n" in txt and len(txt) >= 90)
-    if step == 0:
-        if is_complex:
-            return "medium"
-        if len(txt) <= 75 and not has_reply and "?" not in txt:
-            return "none"
-        return "low"
-    heavy_tools = {"python_repl", "web_extract", "web_crawl", "chat_sql", "inspect_attachment", "chat_ant_search"}
-    if any(t in heavy_tools for t in tool_names) or len(tool_names) >= 4 or is_complex:
-        return "medium"
-    return "low"
+    default = str(default_effort or "").strip().lower()
+    return (default if default not in ("", "auto") else "medium") if cfg in ("", "auto") else cfg
 
 
 def _cliproxy_session_id(session_key: str) -> str:
@@ -952,16 +1067,13 @@ def _extract_ihkdev_scan_payload_split(
         if p_clean.strip():
             hard_chunks.append(p_clean)
             untrusted_chunks.append(p_clean)
-    for raw_b, mime_b in (inline_images or ())[:10]:
+    for raw_b, mime_b in inline_images or ():
         if raw_b:
             media.append({
                 "type": "image",
                 "data": base64.b64encode(raw_b).decode("ascii"),
                 "mime_type": str(mime_b or "image/jpeg"),
             })
-    n_images = len(media)
-    if inline_images and len(inline_images) > 10:
-        media.append({"type": "unverified", "kind": "image_overflow"})
     msgs_list = list(messages or ())
     for idx, m in enumerate(msgs_list):
         if not isinstance(m, dict):
@@ -1020,10 +1132,6 @@ def _extract_ihkdev_scan_payload_split(
                 elif ptype in ("video_url", "file"):
                     media.append({"type": "unverified", "kind": ptype})
                 elif ptype in ("image_url", "input_image"):
-                    n_images += 1
-                    if n_images > 10:
-                        media.append({"type": "unverified", "kind": "image_overflow"})
-                        continue
                     image = part.get("image_url")
                     url = str((image.get("url") if isinstance(image, dict) else image) or "")
                     if url.startswith("data:") and ";base64," in url:
@@ -1901,11 +2009,21 @@ class LLMClient:
             tasks_aup.append((w_txt, mb))
         for extra_mb in media_batches[len(windows) :]:
             tasks_aup.append(("", extra_mb))
-        if len(tasks_aup) == 1:
-            final_aup_res = await _check_one_window(tasks_aup[0][0], tasks_aup[0][1])
-        else:
-            reasons = await asyncio.gather(*(_check_one_window(w, mb) for w, mb in tasks_aup))
-            final_aup_res = next((rsn for rsn in reasons if rsn), "")
+        final_aup_res = ""
+        for window, batch in tasks_aup:
+            # Bind each media verdict to the exact accompanying text and ordered content.
+            key = hashlib.sha256(json.dumps([window, batch], sort_keys=True).encode()).hexdigest()
+            cached = self._aup_gate_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 90:
+                final_aup_res = cached[1]
+            else:
+                final_aup_res = await _check_one_window(window, batch)
+                if not final_aup_res and batch:
+                    if len(self._aup_gate_cache) >= 128:
+                        self._aup_gate_cache.pop(next(iter(self._aup_gate_cache)), None)
+                    self._aup_gate_cache[key] = (time.monotonic(), "")
+            if final_aup_res:
+                break
         # Cache ONLY verified verdicts (never transient/invalid verifier errors so retries work cleanly!)
         if final_aup_res == "" or final_aup_res.startswith(("decisions_aup_risk(", "decisions_safety_refusal")):
             if len(self._aup_gate_cache) >= 128:
@@ -3455,8 +3573,15 @@ class LLMClient:
         allow_fallback: bool = True,
         allow_empty: bool = False,
         timeout: Optional[float] = None,
+        use_responses: bool = False,
+        multimodal_turn: Optional[MultimodalTurn] = None,
     ) -> dict[str, Any]:
         from .flight import chat_post
+        turn = multimodal_turn
+        if use_responses and turn is None:
+            turn = MultimodalTurn(ObservationStore())
+        if turn and turn.rejected:
+            messages = list(_filter_initial_images(messages, turn.rejected))
         primary = model or self.settings.default_chat_model
         has_custom = bool(self.custom_base_url and self.custom_api_key)
         dialogue = (
@@ -3542,17 +3667,21 @@ class LLMClient:
                     kind = "provider_402" if mdl_spec.startswith(CUSTOM_PREFIX) and self.health.remaining("custom") else "all_providers_cooled"
                     last_err = DecisionProviderCooldownError(kind, retry_after_s=self._cooldown_remaining(mdl_spec))
                 continue
+            use_native_api = bool(
+                use_responses and not turn.responses_disabled and mdl_spec.startswith("gpt-6")
+            )
+            route_messages = turn.chat_messages(messages) if turn and not use_native_api else messages
             # Lazy per-candidate IHKDEV AUP check: 0ms / 0 API calls when non-strict routes (e.g. CLIProxy Terra) answer!
             if is_ihkdev_strict_model(mdl_spec):
                 if current_ihkdev_safety_scope()["allow_nsfw"]:
                     aup_reason = "chat_allow_nsfw"
                 elif not aup_checked:
-                    aup_reason = await self._ihkdev_aup_risk_reason(messages)
+                    aup_reason = await self._ihkdev_aup_risk_reason(route_messages)
                     aup_checked = True
                 if aup_reason:
                     if not aup_logged:
                         aup_logged = True
-                        _needs_vis = _has_inline_images(messages)
+                        _needs_vis = _has_inline_images(route_messages)
                         rem_safe = [m for m in candidates[idx:] if not is_ihkdev_strict_model(m)]
                         if mdl_spec == primary or not rem_safe or aup_reason == "chat_allow_nsfw":
                             sub_mdl = self._ihkdev_safe_substitutes(
@@ -3600,7 +3729,7 @@ class LLMClient:
                     last_err = RuntimeError("GOOGLE_GENAI_API_KEYS: нет доступных ключей для " + wire_model)
                     continue
                 g_key_idx = self._google_key_turn
-            eff_msgs = dialogue_messages(messages, mdl_spec) if dialogue else messages
+            eff_msgs = dialogue_messages(route_messages, mdl_spec) if dialogue else route_messages
             if _has_inline_images(eff_msgs) and not _model_supports_inline_images(mdl_spec):
                 eff_msgs = strip_inline_images(eff_msgs)
             _is_kimi_k3 = "kimi-k3" in wire_model.lower()
@@ -3612,7 +3741,7 @@ class LLMClient:
             # Kimi K3 / K3.1 Pro rejects custom temperature (!=1.0) with HTTP 400 unsupported_temperature.
             if not _is_kimi_k3:
                 payload["temperature"] = temperature
-            if session_key and base_url != GOOGLE_OPENAI_URL and not mdl_spec.startswith(("opencode-go/", "openrouter/", CUSTOM_PREFIX)):
+            if (session_key or use_native_api) and base_url != GOOGLE_OPENAI_URL and not mdl_spec.startswith(("opencode-go/", "openrouter/", CUSTOM_PREFIX)):
                 # v9.6 KV-Cache affinity for OpenAI-compatible CliProxy pools (safe 400-retry strips if unsupported)
                 _sk_id = _cliproxy_session_id(session_key)
                 payload["prompt_cache_key"] = _sk_id
@@ -3645,9 +3774,28 @@ class LLMClient:
             if timeout is not None and float(timeout) > 0:
                 rem_budget = min(rem_budget, max(1.5, float(timeout)))
             try:
-                r = await chat_post(self._provider_post,
-                    f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
-                )
+                endpoint = "responses" if use_native_api else "chat/completions"
+
+                async def post_request(body):
+                    return await chat_post(self._provider_post, f"{base_url}/{endpoint}",
+                                           headers=headers, json=body, timeout=rem_budget)
+
+                if use_native_api:
+                    chat_payload = payload
+                    payload = _responses_payload(chat_payload, turn, mdl_spec)
+                    r = await post_request(payload)
+                    if r.status_code == 400 and "prompt_cache_key" in payload and "prompt_cache_key" in r.text.lower():
+                        turn.cache_key_disabled = True
+                        payload = {k: v for k, v in payload.items() if k != "prompt_cache_key"}
+                        r = await post_request(payload)
+                    if r.status_code in (404, 405, 501):
+                        turn.responses_disabled = True
+                        use_native_api = False
+                        endpoint = "chat/completions"
+                        payload = dict(chat_payload, messages=turn.chat_messages(eff_msgs))
+                        r = await post_request(payload)
+                else:
+                    r = await post_request(payload)
                 if base_url == GOOGLE_OPENAI_URL:
                     g_keys_n = len(tuple(str(k).strip() for k in (self.settings.google_genai_api_keys or ()) if str(k).strip()))
                     for _ in range(max(0, g_keys_n - 1)):
@@ -3667,8 +3815,12 @@ class LLMClient:
                         )
                     if r.status_code in (401, 403, 404, 429, 503):
                         self._cool_google_key(g_key_idx, wire_model, r.status_code, body_text=r.text)
-                if r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key", "temperature")):
+                _is_vision_only_session = str(session_key or "").startswith(("vision", "browser:"))
+                if not _is_vision_only_session and r.status_code == 400:
+                    r, payload = await _retry_image_400(r, payload, post_request, turn)
+                if not use_native_api and r.status_code == 400 and any(k in payload for k in ("reasoning_effort", "prompt_cache_key", "temperature")):
                     body_low = (r.text or "").lower()
+                    payload = dict(payload)
                     stripped_any = False
                     if "prompt_cache_key" in payload and any(w in body_low for w in ("prompt_cache_key", "unknown", "unsupported", "unrecognized", "extra_forbidden", "additional properties")):
                         payload.pop("prompt_cache_key", None)
@@ -3683,10 +3835,10 @@ class LLMClient:
                         r = await chat_post(self._provider_post,
                             f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                         )
-                _is_vision_only_session = str(session_key or "").startswith(("vision", "browser:"))
+                        if not _is_vision_only_session and r.status_code == 400:
+                            r, payload = await _retry_image_400(r, payload, post_request, turn)
                 if (not _is_vision_only_session) and _has_inline_images(payload.get("messages") or []) and (
-                    r.status_code == 400
-                    or (
+                    (
                         r.status_code == 403
                         and (
                             is_policy_refusal(r.text, is_error=True)
@@ -3699,11 +3851,13 @@ class LLMClient:
                 ):
                     # Fail-open downgrade: if upstream rejects inline image_url (format/size/safety/moderation), retry seamlessly with text context only.
                     log.warning("Inline image_url rejected (%s) by %s; retrying text-only.", r.status_code, mdl_spec)
-                    payload["messages"] = strip_inline_images(payload["messages"])
+                    payload = dict(payload, messages=strip_inline_images(payload["messages"]))
                     r = await chat_post(self._provider_post,
                         f"{base_url}/chat/completions", headers=headers, json=payload, timeout=rem_budget
                     )
                 if r.status_code >= 400:
+                    # Gateway errors can echo opaque input fields or data URLs.
+                    error_text = f"HTTP {r.status_code}" if use_native_api or _has_inline_images(payload.get("messages")) else r.text
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
                     if r.status_code == 402 and base_url == self.settings.openrouter_base_url:
@@ -3711,8 +3865,8 @@ class LLMClient:
                             float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
                             time.monotonic() + 3600.0,
                         )
-                    self._mark_model_cooldown(mdl_spec, r.status_code, r.text[:3000])
-                    log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, r.text[:160])
+                    self._mark_model_cooldown(mdl_spec, r.status_code, error_text[:3000])
+                    log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, error_text[:160])
                     if idx < len(candidates):
                         emit_event(
                             "llm_fallback",
@@ -3721,7 +3875,7 @@ class LLMClient:
                             data={
                                 "from_model": mdl_spec,
                                 "to_model": candidates[idx],
-                                "reason": f"HTTP {r.status_code}: {r.text[:120]}",
+                                "reason": f"HTTP {r.status_code}: {error_text[:120]}",
                                 "attempt": cur_idx + 1,
                             },
                         )
@@ -3730,7 +3884,7 @@ class LLMClient:
                 try:
                     data = r.json()
                 except ValueError as e:
-                    log.warning("Model %s returned non-JSON body (%s), trying fallback...", mdl_spec, r.text[:120])
+                    log.warning("Model %s returned non-JSON body, trying fallback...", mdl_spec)
                     if idx < len(candidates):
                         emit_event(
                             "llm_fallback",
@@ -3747,6 +3901,9 @@ class LLMClient:
                     continue
                 if not isinstance(data, dict) or data.get("error"):
                     err_obj = data.get("error") if isinstance(data, dict) else data
+                    if use_native_api or _has_inline_images(payload.get("messages")):
+                        err_obj = {"code": err_obj.get("code")} if isinstance(err_obj, dict) else {}
+                        data = {"error": err_obj}
                     err_code = 0
                     if isinstance(err_obj, dict):
                         raw_code = err_obj.get("code")
@@ -3789,7 +3946,7 @@ class LLMClient:
                     last_err = RuntimeError(f"error payload from {mdl_spec}")
                     continue
                 latency_ms = int((time.monotonic() - t0) * 1000)
-                choice = (data.get("choices") or [{}])[0] or {}
+                choice = _responses_choice(data) if use_native_api else (data.get("choices") or [{}])[0] or {}
                 msg = choice.get("message") or {}
                 reasoning_text = _extract_reasoning_text(msg)
                 content = msg.get("content")
@@ -3924,6 +4081,7 @@ class LLMClient:
                 return {
                     "content": content,
                     "reasoning": reasoning_text,
+                    **({"raw_output_items": data.get("output") or []} if use_native_api else {}),
                     "tool_calls": tool_calls,
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
@@ -6283,7 +6441,7 @@ class LLMClient:
                     [],
                     allow_nsfw_hint=allow_nsfw,
                     prompt_text=safe_prompt,
-                    inline_images=[(rb, rm) for rb, rm, _ in norm_refs[:6]],
+                    inline_images=[(rb, rm) for rb, rm, _ in norm_refs],
                 )
                 img_aup_checked = True
             if not img_aup_reason:

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 from ..chat_scan import ScanReport
+from ..multimodal_turn import inspect_pixels, pixel_view
 
 from ._shared import *  # noqa: F401,F403
+
+
+class AmbiguousUserError(ValueError):
+    """Several current-chat participants match a requested identity."""
 
 
 class ChatHistoryMixin:
@@ -1207,17 +1212,20 @@ class ChatHistoryMixin:
         c = self.ctx
         if c.quotas is None:
             return "Менеджер лимитов сейчас не инициализирован."
-        tu = str(target_user or "sender").strip()
+        tu = str(target_user if target_user is not None else "sender").strip()
         uid = c.sender_id
         dname = c.sender_name
         if tu and tu.lower() not in ("sender", "me", "self", "я", "мой", "свой"):
             try:
-                r_uid, r_name, _ = await self._resolve_user(tu)
-                if r_uid:
-                    uid = int(r_uid)
-                    dname = r_name or tu
+                r_uid, r_name, _ = await self._resolve_user(tu, strict_identity=True)
+                uid = int(r_uid)
+                if uid <= 0:
+                    raise ValueError("invalid user id")
+                dname = r_name or tu
+            except AmbiguousUserError:
+                return "Ошибка: ambiguous — найдено несколько участников."
             except Exception:
-                pass
+                return "Ошибка: unresolved — участник не найден."
         return await c.quotas.format_user_status_plain(c.chat_id, uid, display_name=dname, include_chat_budget=True)
 
     async def _do_chat_read_context(
@@ -1517,6 +1525,7 @@ class ChatHistoryMixin:
         message_ids: list[int],
         media_ids: list[int],
         question: str = "",
+        *, view: str = "auto",
     ) -> str:
         """v9.6 Batch Chat Vision: fetch up to 6 chat messages/vault images concurrently, auto-skip text-only IDs,
         compose ONE labeled contact sheet, and inspect all in a single Vision LLM call."""
@@ -1571,6 +1580,12 @@ class ChatHistoryMixin:
             sheet_mime = "image/jpeg"
             if not sheet_bytes:
                 return "Не удалось собрать контакт-лист изображений:\n" + "\n".join(notes)
+        fact, describe = await inspect_pixels(self.ctx, view, sheet_bytes, "sheet:chat",
+                                             label=", ".join(lbl for lbl, _ in labeled))
+        if fact:
+            notes.append(fact)
+        if not describe:
+            return "\n".join(notes)
         vis_mdl = (
             self.ctx.chat.get("vision_model_override")
             or await self.ctx.db.get_setting("vision_model", "")
@@ -1595,12 +1610,16 @@ class ChatHistoryMixin:
         *,
         media_id: int = 0,
         crop: Any = None,
+        view: str = "auto",
     ) -> str:
         raw: Optional[bytes] = None
         mime = "image/jpeg"
         mid_inspected = 0
         anim_meta: dict[str, Any] = {}
         vault_fallback_note = ""
+        pixels = pixel_view(self.ctx, view)
+        ref = str(target).strip()
+        previous = None
 
         async def _load_from_vault(vid: int) -> Optional[tuple[bytes, str, dict[str, Any]]]:
             if self.ctx.db is None or vid <= 0:
@@ -1632,6 +1651,12 @@ class ChatHistoryMixin:
             if not v_loaded:
                 return f"В медиа-сейфе этого чата не найден файл media_id={int(media_id)}."
             raw, mime, anim_meta = v_loaded
+        elif ref.startswith("img#"):
+            store = self.ctx.observation_store
+            previous = store.get(ref) if store else None
+            if not previous:
+                return f"Ошибка: {ref} отсутствует в этом ходе."
+            raw, mime = store.read(ref), previous.mime
         elif isinstance(target, int) or (isinstance(target, str) and target.strip().lstrip("#").isdigit()):
             mid = int(str(target).strip().lstrip("#"))
             if mid <= 0:
@@ -1644,7 +1669,8 @@ class ChatHistoryMixin:
                 if v_loaded:
                     raw, mime, anim_meta = v_loaded
                     mid_inspected = 0
-                    vault_fallback_note = f"(Открыто из медиа-сейфа media_id={mid}; в следующий раз передавай media_id={mid}.)\n"
+                    media_id = mid
+                    vault_fallback_note = f"(Открыто из медиа-сейфа media_id={mid}.)\n"
                 else:
                     return f"В сообщении #{mid} нет медиа."
             if raw is None and msg and msg.media:
@@ -1657,7 +1683,7 @@ class ChatHistoryMixin:
                         raw = await self._download_msg_media(msg, max_bytes=16_000_000)
                     else:
                         # Seamless upgrade: route real chat videos / video_notes / GIFs through native video_describe (tinsel-alpha + STT)!
-                        if is_animated_video_msg(msg) and dm not in ("image/webp", "application/x-tgsticker") and (not dsize or dsize <= 45_000_000) and hasattr(self.ctx.llm, "video_describe"):
+                        if not pixels and is_animated_video_msg(msg) and dm not in ("image/webp", "application/x-tgsticker") and (not dsize or dsize <= 45_000_000) and hasattr(self.ctx.llm, "video_describe"):
                             try:
                                 v_out = await self._do_inspect_video(message_id=mid, question=question)
                                 if v_out and not v_out.startswith("Не удалось"):
@@ -1692,7 +1718,7 @@ class ChatHistoryMixin:
         else:
             fp, raw_ws = self._read_ws_file(str(target))
             ext = fp.suffix.lower()
-            if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v") and hasattr(self.ctx.llm, "video_describe"):
+            if not pixels and ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v") and hasattr(self.ctx.llm, "video_describe"):
                 try:
                     v_out = await self._do_inspect_video(file_path=str(target), question=question)
                     if v_out and not v_out.startswith("Не удалось"):
@@ -1731,64 +1757,43 @@ class ChatHistoryMixin:
             sz_p = probe_image_size(raw)
             if sz_p:
                 size_hdr = f"[Изображение: {sz_p[0]}×{sz_p[1]} px]"
-        vis_mdl = (
-            self.ctx.chat.get("vision_model_override")
-            or await self.ctx.db.get_setting("vision_model", "")
-            or await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)
-        )
-        base_q = question.strip()
-        target_hint_s = f"{base_q} {target if isinstance(target, str) else ''}"
-        is_chart_request = bool(
-            re.search(
-                r"(?:график|чарт|диаграм|радар|таблиц|хитмап|инфографик|шкал|легенд|ось|оси|столбц|цифр|chart|graph|plot|radar|table|heatmap|donut|bar|race|stat|metric|score|рейтинг)",
-                target_hint_s,
-                re.I,
+        if previous and crop is None and pixels:
+            fact = json.dumps(store.reopen(ref).fact(), ensure_ascii=False)
+            describe = view == "both"
+        else:
+            source = f"msg:#{mid_inspected}" if mid_inspected else (f"vault:{media_id}" if media_id else f"ws:{ref}")
+            fact, describe = await inspect_pixels(self.ctx, view, raw, ref if previous else source,
+                                                  crop=crop, cropped=True)
+        desc = ""
+        if describe:
+            vis_mdl = (
+                self.ctx.chat.get("vision_model_override")
+                or await self.ctx.db.get_setting("vision_model", "")
+                or await self.ctx.db.get_setting("aux_model", self.ctx.settings.default_aux_model)
             )
-        )
-        chart_precision = (
-            " Если на картинке есть график, радар-чарт, диаграмма, таблица или хитмап — "
-            "ОБЯЗАТЕЛЬНО сначала выпиши сырые числа/позиции для каждой модели/серии и каждой оси или столбца, "
-            "точно проверь привязку цветов легенды и явно укажи направление шкалы (больше = лучше или хуже), чтобы не перепутать местами."
-            if is_chart_request
-            else ""
-        )
-        anim_note = ""
-        if anim_meta and int(anim_meta.get("frames_extracted") or 0) > 1:
-            anim_note = (
-                f" Это контакт-лист из {anim_meta['frames_extracted']} ключевых кадров видео/GIF слева направо "
-                "(начало → середина → финал). Тёмные верхние полосы с подписями «КАДР 1/3 · ...», «КАДР 2/3 · ...», «КАДР 3/3 · ...» — "
-                "это наша служебная разметка контакт-листа, НЕ часть самого видео/GIF (не упоминай их как элементы видео!). "
-                "Опиши визуальный стиль, динамику изменений между кадрами, даты/числа/лидеров на каждом кадре и заметные перестановки."
+            base_q = question.strip()
+            anim_note = ""
+            if anim_meta and int(anim_meta.get("frames_extracted") or 0) > 1:
+                anim_note = (
+                    f" Это контакт-лист из {anim_meta['frames_extracted']} ключевых кадров видео/GIF слева направо "
+                    "(начало → середина → финал). Тёмные верхние полосы с подписями «КАДР 1/3 · ...», «КАДР 2/3 · ...», «КАДР 3/3 · ...» — "
+                    "это наша служебная разметка контакт-листа, НЕ часть самого видео/GIF (не упоминай их как элементы видео!). "
+                    "Опиши визуальный стиль, динамику изменений между кадрами, даты/числа/лидеров на каждом кадре и заметные перестановки."
+                )
+            q = (base_q or "Опиши сцену, людей, персонажей, стиль и видимый текст.") + anim_note + (
+                " Отдели видимые элементы от догадок. На скриншоте учти поле ввода, выделение и подсказки рядом."
+                " При чтении диаграмм выпиши сырые числа/позиции, цвета легенды и направление шкалы."
+                " При транскрипции каждый пункт С НОВОЙ СТРОКИ отдельным маркером, НИКОГДА не склеивай две отдельные подписи."
             )
-        is_transcribe_request = bool(
-            re.search(
-                r"(?:перепиш|транскрип|надпис|уровн|айсберг|подпис|список|все слова|мелкий текст|текст на картинк|ocr)",
-                target_hint_s,
-                re.I,
-            )
-        )
-        transcribe_precision = (
-            " Формат переписки текста: КАЖДУЮ отдельную надпись/пункт выводи С НОВОЙ СТРОКИ отдельным маркером «- », "
-            "строго сохраняя визуальные интервалы и границы между соседними пунктами и уровнями "
-            "(НИКОГДА не склеивай две отдельные подписи в одну строку через пробел!)."
-            if is_transcribe_request
-            else ""
-        )
-        if base_q:
-            base_q += (" На скриншоте отдели видимые элементы от догадки о том, что интересует автора. "
-                       "Прочитай поле ввода, выделение и подсказки рядом с ним, если видны.")
-        q = (base_q + transcribe_precision + anim_note + chart_precision) if base_q else (
-            "Подробно и точно опиши изображение: сцена, люди/персонажи (внешность, одежда, эмоции, поза), стиль и весь видимый текст." + transcribe_precision + anim_note + chart_precision
-        )
-        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
-        vis_kw: dict[str, Any] = {"mime_type": mime, "prompt": q, "model": vis_mdl}
-        if allow_nsfw:
-            vis_kw["allow_nsfw"] = True
-        if isinstance(self.ctx.llm, LLMClient):
-            vis_kw["fallback_models"] = await self._search_fallback_models()
-            if base_q:
-                vis_kw["reasoning_effort"] = "low"
-        desc = await self.ctx.llm.vision_describe(raw, **vis_kw)
+            allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
+            vis_kw: dict[str, Any] = {"mime_type": mime, "prompt": q, "model": vis_mdl}
+            if allow_nsfw:
+                vis_kw["allow_nsfw"] = True
+            if isinstance(self.ctx.llm, LLMClient):
+                vis_kw["fallback_models"] = await self._search_fallback_models()
+                if base_q:
+                    vis_kw["reasoning_effort"] = "low"
+            desc = await self.ctx.llm.vision_describe(raw, **vis_kw)
         meta_hdr = format_video_meta_header(anim_meta) if anim_meta else ""
         art_gen_hdr = ""
         if mid_inspected > 0 and self.ctx.db is not None and hasattr(self.ctx.db, "get_art_generation"):
@@ -1803,7 +1808,7 @@ class ChatHistoryMixin:
                 pass
         hdr_combined = "\n".join(x for x in (size_hdr, art_gen_hdr, meta_hdr) if x)
         full_desc = f"{hdr_combined}\n\n{desc}".strip() if (hdr_combined and desc) else (desc or hdr_combined)
-        if full_desc and mid_inspected > 0 and crop is None and self.ctx.db is not None:
+        if desc and mid_inspected > 0 and crop is None and self.ctx.db is not None:
             try:
                 old_row = await self.ctx.db.get_message_by_id(self.ctx.chat_id, mid_inspected)
                 old_md = str((old_row or {}).get("media_desc") or "").strip()
@@ -1824,6 +1829,7 @@ class ChatHistoryMixin:
                     )
             except Exception:
                 pass
+        full_desc = "\n".join(filter(None, (fact, full_desc)))
         if full_desc:
             anchor_note = ""
             trig_mid = int(getattr(self.ctx, "msg_id", 0) or 0)
