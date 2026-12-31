@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .turn_state import TurnState
-from .tg_client import (
+from .tg_base import (
     Any,
     MAX_TOOL_STEPS,
     MAX_TURN_WALL_SEC,
