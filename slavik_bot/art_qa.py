@@ -1,0 +1,402 @@
+"""ArtPipeline layer: ArtQa."""
+from __future__ import annotations
+
+from .art_base import (
+    Any,
+    Optional,
+    _build_qa_quadrant_grid,
+    _build_qa_zoom_crops,
+    _check_noop_edit_diff,
+    _extract_json_obj,
+    _format_defect_location,
+    _inspect_sticker_alpha_sync,
+    asyncio,
+    build_vision_fallback_chain,
+    log,
+    re,
+)
+from .art_core import ArtCore
+
+
+class ArtQa(ArtCore):
+    async def visual_qa_check(
+        self,
+        img_bytes: bytes,
+        mime: str,
+        prompt: str,
+        vision_model: str,
+        allow_nsfw: bool,
+        *,
+        raw_request: str = "",
+        checklist: Optional[list[str]] = None,
+        ref_images: Optional[list[tuple[bytes, str]]] = None,
+        ref_labels: Optional[list[str]] = None,
+        ref_slots: Optional[list[int]] = None,
+        ref_notes: str = "",
+        edit_mode: bool = False,
+        expected_people: Optional[list[str]] = None,
+        unverified_people: Optional[list[str]] = None,
+        readback: Optional[list[str]] = None,
+        order_context: str = "",
+        intent: str = "",
+        is_sticker: bool = False,
+    ) -> tuple[bool, str]:
+        """Visual self-check of a generated image against the request, the Prompt Master checklist, EVERY reference,
+        and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
+        Returns (ok, findings): on ok=False the findings say what is wrong and how to fix it.
+        Fail-open on transport errors: ("qa_skipped")."""
+        from . import art_pipeline as _facade
+
+        if readback is not None:
+            readback.clear()
+        checks = [str(c).strip() for c in (checklist or []) if str(c).strip()][:20]
+        refs = list(ref_images or [])
+        labels = list(ref_labels or [])
+        # Programmatic NOOP_EDIT detector: catch identical/untouched edit outputs immediately before LLM QA!
+        if edit_mode and refs and refs[0][0]:
+            is_noop, mean_d, chg_r = await asyncio.to_thread(_check_noop_edit_diff, img_bytes, refs[0][0])
+            if is_noop:
+                log.warning("Visual QA programmatic NOOP_EDIT detected (mean_diff=%.2f, changed=%.4f)", mean_d, chg_r)
+                return (
+                    False,
+                    "Правка не применилась — итоговая картинка почти идентична исходнику (NOOP_EDIT) "
+                    "|| FIX: Apply the requested visual edit decisively and clearly across the target region; "
+                    "visibly redraw the affected area instead of returning the unchanged base image.",
+                )
+        sticker_alpha_note = ""
+        sticker_missing_alpha = False
+        if is_sticker:
+            st_alpha = await asyncio.to_thread(_inspect_sticker_alpha_sync, img_bytes)
+            if st_alpha.get("checked"):
+                if st_alpha.get("has_alpha"):
+                    sticker_alpha_note = (
+                        f"ПРОГРАММНАЯ ПРОВЕРКА АЛЬФА-КАНАЛА: PNG уже имеет настоящий прозрачный фон (прозрачно {st_alpha['trans_pct']}%); "
+                        "светло-серый цвет на превью — это подложка просмотра, НЕ считай его сплошным фоном и НЕ проси убрать серый фон; "
+                        "не придирайся к узким внешним полям — пост-обработка сама добавит 24px отступа!\n"
+                    )
+                elif min(int(st_alpha.get("w") or 0), int(st_alpha.get("h") or 0)) >= 32 and not st_alpha.get("uniform_bg"):
+                    sticker_missing_alpha = True
+                    sticker_alpha_note = (
+                        "ПРОГРАММНАЯ ПРОВЕРКА АЛЬФА-КАНАЛА: прозрачный фон ОТСУТСТВУЕТ (альфа-канал непрозрачный и фон неоднородный) — "
+                        "обязательно отметь отсутствие прозрачного фона стикера в problems и поставь ok=false, severity=\"critical\"!\n"
+                    )
+        exp_p = [str(p).strip() for p in (expected_people or []) if str(p).strip()]
+        unv_p = [str(p).strip() for p in (unverified_people or []) if str(p).strip()]
+        ref_notes_q = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
+        zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
+        quad_grid: Optional[tuple[str, bytes, str]] = None
+        if not zoom_crops and not is_sticker:
+            quad_grid = await asyncio.to_thread(_build_qa_quadrant_grid, img_bytes)
+        extra_views: list[tuple[str, bytes, str]] = list(zoom_crops)
+        if quad_grid is not None:
+            extra_views.append(quad_grid)
+        people_sys_rule = (
+            "5) полнота группового портрета: посчитай людей/персонажей в кадре и сверь каждого со списком ожидаемых участников; "
+            "если кого-то из списка забыли, склеили двух людей в одного или подменили другим — ставь ok=false и укажи, кто именно потерялся! "
+            "Если по рефам сходство конкретного человека нельзя достоверно установить — честно запиши его в unverified_resemblance.\n"
+            if exp_p
+            else ""
+        )
+        qa_sys_msg = (
+            "Ты — строгий и дотошный Visual QA проверяющий готовый арт перед отправкой. Изображение #1 — ПОЛНЫЙ РЕЗУЛЬТАТ. "
+            + (
+                f"Следующие {len(extra_views)} изображения — УВЕЛИЧЕННЫЕ ФРАГМЕНТЫ ТОГО ЖЕ РЕЗУЛЬТАТА (НЕ отдельные кадры и НЕ референсы — не считай текст и героев повторно! Используй их как лупу для проверки пальцев, глаз, лиц, лап, стыков и букв). "
+                if extra_views
+                else ""
+            )
+            + (f"Далее приложены {len(refs)} РЕФЕРЕНС(ОВ), которые получил генератор, с пометкой, что требовалось с них взять. " if refs else "")
+            + "Сверь результат с запросом, со списком требований и с каждым референсом. "
+            "Если найдёшь реальный артефакт или дефект — ОБЯЗАТЕЛЬНО опиши в `defects` ТОЧНО, ЧТО И ГДЕ ИМЕННО сломано (сектор [TL]/[TR]/[BL]/[BR] или верх/низ/лево/право/центр + конкретный персонаж/предмет/часть тела), чтобы модель-ремонтник смогла точечно исправить это место!\n"
+            + (
+                "Это ПРАВКА исходной картинки (РЕФЕРЕНС 1): ОБЯЗАТЕЛЬНО сравни РЕЗУЛЬТАТ с РЕФЕРЕНС 1 — проверь, что запрошенное изменение "
+                "РЕАЛЬНО и наглядно применено и при правке НЕ появились новые артефакты (например лишние пальцы на ручке кружки или размазанные стыки)! "
+                "Если дефект остался на месте или результат почти идентичен исходнику — СТРОГО ставь ok=false "
+                "и в defects/repair_hint точно укажи, как исправленное место должно выглядеть чисто. "
+                "СОХРАННОСТЬ СОСЕДЕЙ (ОБЯЗАТЕЛЬНО!): по очереди сравни КАЖДОГО НЕЗАТРОНУТОГО персонажа, его лицо, причёску, аксессуары "
+                "(например повязку/маску/очки) и позу между РЕЗУЛЬТАТ и РЕФЕРЕНС 1 — если соседний персонаж превратился в клона другого героя, "
+                "получил чужой аксессуар/маску или его лицо/одежда поплыли, СТРОГО ставь ok=false и severity=\"critical\"!\n"
+                if edit_mode
+                else ""
+            )
+            + "Пошагово проверь КАЖДУЮ зону на реальные артефакты и дефекты (используй увеличенные фрагменты как лупу! НЕ останавливайся после первого найденного дефекта — пройди по ВСЕМ героям, КАЖДОЙ видной кисти (пересчитай пальцы на левой и правой руке отдельно), ВСЕМ животным (пересчитай все 4 лапы), ВСЕМ лицам/глазам и ВСЕМ надписям и запиши в `defects` КАЖДЫЙ найденный дефект!):\n"
+            "1) анатомия, лица, животные и физика (ПРОВЕРЯЙ В ПЕРВУЮ ОЧЕРЕДЬ! Физическая 3D-анатомия ВСЕГДА главнее промпта генератора — даже если промпт просил показать конечность за телом, "
+            "проход сквозь торс/броню или телепортация конечности на другую сторону тела = СТРОГО ok=false, severity=\"critical\"!): "
+            "у КАЖДОГО персонажа по очереди проверь: "
+            "(а) счёт конечностей и пальцев на КАЖДОЙ видимой кисти (левой и правой отдельно; ровно 2 руки от плеч до кистей и ровно 2 ноги от бёдер до колен и голеней — нет третьей руки, лишнего колена-петли, 5-сегментного узла Эшера; "
+            "на крупных/видных раскрытых, поднятых или держащих предмет кистях — ровно 5 пальцев, НЕ 6+ и НЕ недосчёт 2–4 пальцев / «крабового щипка» и НЕ лишние фантомные кончики пальцев на обратной стороне ручки/предмета "
+            "(недосчёт пальцев как defect применяй ТОЛЬКО к крупным плоским/раскрытым/растопыренным ладоням с явно сросшимися, лишними 6+ или явно сломанными/отсутствующими пальцами — "
+            "НЕ бракуй ракурсные 3/4 кисти в перспективе, где 1–2 крайних пальца естественно уходят за ладонь или край силуэта, "
+            "а также естественно расслабленные/покоящиеся кисти с мягко подвёрнутыми пальцами, если пальцы не сросшиеся, не 6+ и не выглядят явно сломанными); "
+            "у стилизованных мультяшных маскотов-нелюдей вроде антропоморфной сосиски/колобка естественно могут быть 4 мультяшных пальца, если 5 не просили явно; "
+            "если сам пользователь прямо попросил необычное число пальцев или конечностей — уважай запрос и НЕ считай дефектом; "
+            "у безруких/безногих существ по канону или рефу (колобки, шары, countryballs) отсутствие рук и ног — НОРМА, КРОМЕ случая, когда заказ прямо просил превратить их в людей/аниме-героев в стойках; "
+            "у животных вроде котов/собак — ровно 4 лапы с естественными суставами и 1 хвост: пропавшая передняя/задняя лапа (3-лапый кот/пёс!), лишняя нога, слитые лапы или двойной хвост = СТРОГО defect + severity=\"critical\"); "
+            "(б) непрерывный 3D-скелет, стопы и пропорции длины через перекрытия (если рука/нога уходит за чужое тело/броню/плащ и выходит в другом месте — мысленно соедини плечо/бедро → сустав → видимый конец: "
+            "может ли реальная кость дойти туда под этим углом и длиной БЕЗ прохода сквозь чужой торс, выворота сустава и «резинового» растяжения? "
+            "Стопа/голень/бедро/рука, вынырнувшая с противоположной стороны чужого тела/плеча или из-под чужого плаща, пустая видимая штанина без стопы/обуви там где она открыто висит в воздухе, а также «резиновая» нога/рука, явно растянутая ~1.5× длиннее парной конечности/торса = СТРОГО defect + severity=\"critical\"! "
+            "ЕСТЕСТВЕННАЯ ОККЛЮЗИЯ — НОРМА (НИКОГДА не дефект!): кисти, руки, ступни или ноги, естественно скрытые за мебелью, ступенями, штаниной/одеждой, предметами переднего плана, другими персонажами или краем кадра, считаются `consistent` — НЕ требуй рисовать скрытые ступни! Также НЕ бракуй естественно подвёрнутый большой палец или частично скрытые пальцы при боковом хвате края/предмета, если силуэт кисти естественный); "
+            "(в) точку выхода, кинематику 4 рук в парных объятиях и хиральность (проследи КАЖДУЮ руку по цепочке своё плечо -> локоть -> запястье -> кисть: две руки одного героя на одном плече партнёра или рука, выныривающая из-за дальнего края чужой спины без пути от своего плеча = `critical`; большой палец видимой кисти соответствует левой/правой руке и стороне ладони/тыла — правая ладонь на левой руке или две одинаковые кисти = СТРОГО defect + severity=\"critical\"; фантомная голая кисть вместо перчатки = СТРОГО `critical`); "
+            "(г) лица и глаза (пустые/выбеленные глаза без зрачков там где стиль предполагает зрачки, сильное непроизвольное косоглазие, «поплывшее» лицо, двойной рот, лишние зубы, очки/брови висящие мимо лица, сломанные уши/рога = СТРОГО defect + severity=\"critical\"); "
+            "(д) масштаб, физическую посадку, регулярные сетки и логику в фокусе (1 — масштаб голова:торс:ноги соответствует возрасту и рефу: сжатие подростка/взрослого в чиби-карлика ~2.5–3 головы, персонаж переднего плана на ≥30% меньше заднего или два одинаковых предмета рядом вроде геймпадов с разницей масштаба ~2× = `critical`; 2 — посадка на мебель: таз и бёдра сидящего лежат НА плоскости сиденья, а не «растут по грудь» из плоской подушки дивана = `critical`; 3 — регулярные сетки: на шахматной доске буквально сосчитай ряды × столбцы и проверь разный цвет крайних углов одной стороны — `!= 8×8` = `critical`; 4 — физический/оптический абсурд в центре действия: трубочка для питья в тарелке с едой, луч проектора мимо работающего экрана, предметы сквозь пальцы, парящие герои, артефактные пятна/логотипы = СТРОГО ok=false, severity=\"critical\", а не мелкое замечание!). "
+            "Пометку `uncertain` в `anatomy_observations` используй ТОЛЬКО для реально мелких/скрытых пальцев — любая телепортация/разрыв ноги или руки, «резиновая» вытянутая конечность, 6+ или недосчёт 2–4 пальцев на видной кисти человека, фантомная голая кисть вместо перчатки, 3-лапый кот/зверь, зеркальная кисть, третья рука, "
+            "лишнее колено-петля, рука из спины, поломанное лицо/глаза, пустая штанина без ноги, прохождение предмета сквозь кисть, слипшиеся персонажи, битый текст = СТРОГО `defect` и `severity=\"critical\"`!\n"
+            "2) полнота: если в запросе перечислены эпизоды, кадры, герои или реплики, пройди по КАЖДОМУ и найди его на картинке; "
+            "ненайденные назови в problems и defects поимённо. Пропала заметная часть заказа или проигнорирована ключевая трансформация из запроса (например, превратить шары/колобков в сёнэн-аниме героев в боевых стойках с цветными аурами, или превратить героя в сосиску) — СТРОГО ok=false и severity=\"critical\", даже если картинка красивая; "
+            "неточность: что-то из запроса или списка требований отсутствует, сделано иначе или добавлено лишнее; "
+            "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот. Сначала подмена героя и смысла, потом мелочи;\n"
+            "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека; "
+            "верность заказу оценивай в первую очередь по `Запрос пользователя` и `Что хотел человек`, НЕ ставь ok=false / severity=\"critical\" из-за второстепенных режиссёрских выдумок промпта, которых не просил человек (например, рука на поясе вместо груди, оттенок текстуры шляпы, простые чёрные зрачки в мелком кадре комикса). При явном запросе альтернативного облика (другой пол/возраст/обычная одежда/животное) НЕ требуй матросский или человеческий `self_look`;\n"
+            "3) референсы: персонаж, предмет или кадр с рефа не узнаётся, забыт или взят не тот, что просили; при правке изменено то, что менять не просили;\n"
+            "4) текст и комиксы (ДОСЛОВНАЯ ВЫЧИТКА!): если на картинке есть ЛЮБЫЕ надписи, облачка диалогов, звуки (SFX) или таблички — "
+            "Сверь по панелям порядок чтения, говорящего и смысл относительно оригинала. В problems и defects.where укажи номер панели и расхождение. "
+            "Для реального устройства проследи соединения от начала до конца по референсу. "
+            "СНАЧАЛА дословно и побуквенно перепиши КАЖДУЮ видимую надпись/облако в поле `transcribed_text` (как реально нарисовано на картинке, "
+            "НЕ додумывая правильное слово!). Затем сверь каждую букву: битая кириллица, бессмысленный набор букв, пропуск/подмена слова, "
+            "оставшийся старый иностранный текст вместо перевода, пустой пузырь или перепутанные реплики — СТРОГО `ok: false`, `severity: \"critical\"`.\n"
+            + people_sys_rule
+            + (
+                "Для 18+ сцен (allow_nsfw=1) формулируй `repair_hint` и `defects[].how_to_fix` ТОЛЬКО безопасным спортивно-комедийным языком "
+                "(`stockinged knees/calves clamping both sides of his helmet`, `playfully tilting beer mug`) и НИКОГДА не пиши триггеры "
+                "вроде `thighs press`, `force to drink`, `choke`.\n"
+                if allow_nsfw
+                else ""
+            )
+            + "Мелкие стилистические расхождения проблемой не считай, но стиль, который человек прямо назвал, — требование. "
+            "Различай тяжесть найденных проблем:\n"
+            "- `severity: \"critical\"` — сломанная анатомия (лишние/сросшиеся/искажённые руки, ноги и пальцы, недосчёт 2–4 пальцев на видной/держащей кисти, "
+            "телепортированная, проходящая сквозь чужое тело или «резиново» вытянутая конечность, пустая штанина без стопы, неверное число лап у животного, "
+            "рука из-за спины/противоположного плеча, зеркальная кисть / две правые руки, лишнее колено-петля, поплывшее лицо/глаза/два рта, предметы сквозь пальцы), "
+            "чужой, пропущенный или случайно склонированный соседний персонаж, битый/нечитаемый текст или опечатка в облаке, крупные артефактные пятна/логотипы/стрелки, или при правке изменение НЕ применено.\n"
+            "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
+            "Ответь СТРОГО JSON: "
+            '{"visible_text_count": число видимых надписей, "transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
+            '"neighbor_preserved": true/false, '
+            '"anatomy_observations": [{"region": "персонаж/рука/глаза/лапы/перекрытие", "visible": "что реально видно", "assessment": "consistent|defect|uncertain"}], '
+            '"defects": [{"where": "точное место (сектор + персонаж/часть тела/зона кадра)", "what": "что именно сломано", "how_to_fix": "precise positive English visual description of how that exact spot looks cleanly (avoid chat words like fix/redraw/replace)", "severity": "critical|minor"}], '
+            '"ok": true/false, "severity": "none|minor|critical", "problems": ["[где] что именно не так"], "missing_people": ["кого забыли, если есть"], '
+            '"unverified_resemblance": ["чьё сходство нельзя установить"], '
+            '"repair_hint": "precise actionable English visual description of every target region when cleanly rendered while keeping everything else intact"}'
+        )
+        task = (
+            sticker_alpha_note
+            + ("Режим: ПРАВКА исходной картинки (РЕФЕРЕНС 1).\n" if edit_mode else "")
+            + (f"ОЖИДАЕМЫЕ УЧАСТНИКИ НА КАРТИНКЕ ({len(exp_p)} чел.): {', '.join(exp_p)}.\n" if exp_p else "")
+            + (
+                f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()}\n"
+                if str(order_context or "").strip() else ""
+            )
+            + (f"Суть заказа: {str(intent).strip()[:300]}\n" if str(intent or "").strip() else "")
+            + (f"Запрос пользователя: {raw_request}\n" if raw_request else "")
+            + (f"Указания по референсам (что брать/игнорировать): {ref_notes_q}\n" if ref_notes_q else "")
+            + f"Промпт генератора: {prompt}\n"
+            + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
+        )
+        res_max_side, res_quality = (1280, 86) if extra_views else (1536, 88)
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": task},
+            {"type": "text", "text": "РЕЗУЛЬТАТ:"},
+            await asyncio.to_thread(_facade._vision_part, img_bytes, mime, res_max_side, res_quality),
+        ]
+        # Geometry alone decides whether the result needs magnified detail (already computed above so task header matches!).
+        for z_lbl, z_raw, z_mime in extra_views:
+            content.append({"type": "text", "text": z_lbl})
+            content.append(await asyncio.to_thread(_facade._vision_part, z_raw, z_mime, 1024, 86))
+        for i, (raw_r, mime_r) in enumerate(refs):
+            lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
+            slot = ref_slots[i] if (ref_slots and i < len(ref_slots)) else i + 1
+            content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl[:1100]}"})
+            content.append(await asyncio.to_thread(_facade._vision_part, raw_r, mime_r, 896, 84))
+        qa_models = build_vision_fallback_chain(
+            vision_model,
+            allow_nsfw=allow_nsfw,
+            settings=self.settings,
+            llm=self.llm,
+        ) or [vision_model]
+        qa_effort = "low" if (is_sticker and not refs and not edit_mode) else "medium"
+        qa_max_toks = 4500 if qa_effort == "medium" else 2400
+        res = None
+        last_qa_err: Optional[Exception] = None
+        for idx_qm, qa_mdl in enumerate(qa_models):
+            try:
+                qa_timeout = 65.0 if idx_qm < len(qa_models) - 1 else 90.0
+                res = await self.llm.chat_complete(
+                    [{"role": "system", "content": qa_sys_msg}, {"role": "user", "content": content}],
+                    model=qa_mdl,
+                    temperature=0.1,
+                    reasoning_effort=qa_effort,
+                    max_tokens=qa_max_toks,
+                    session_key="vision_art_qa",
+                    allow_fallback=(idx_qm == len(qa_models) - 1),
+                    timeout=qa_timeout,
+                )
+                break
+            except Exception as e_qa:
+                last_qa_err = e_qa
+                log.warning("Visual QA candidate %s failed: %s", qa_mdl, e_qa)
+        _missing_alpha_msg = (
+            "У стикера отсутствует прозрачный фон (неоднородный непрозрачный задник). "
+            "|| FIX: Isolate the character on a fully transparent alpha background with no solid backdrop or scenery."
+        )
+        if res is None:
+            log.warning("Visual QA skipped: %s", last_qa_err)
+            if sticker_missing_alpha:
+                return False, _missing_alpha_msg
+            return True, "qa_skipped"
+        try:
+            txt = str(res.get("content") or "")
+            j = _extract_json_obj(txt)
+            if j is not None:
+                # Never silently default a missing `ok` field in malformed JSON to True (treat as qa_skipped!)
+                if "ok" not in j or j.get("ok") is None:
+                    log.warning("Visual QA JSON missing explicit 'ok' field -> qa_skipped")
+                    if sticker_missing_alpha:
+                        return False, _missing_alpha_msg
+                    return True, "qa_skipped"
+                raw_ok = j.get("ok")
+                if isinstance(raw_ok, bool):
+                    ok = raw_ok
+                elif isinstance(raw_ok, str):
+                    low_ok = raw_ok.strip().lower()
+                    if low_ok in ("true", "1", "yes", "да"):
+                        ok = True
+                    elif low_ok in ("false", "0", "no", "нет"):
+                        ok = False
+                    else:
+                        if sticker_missing_alpha:
+                            return False, _missing_alpha_msg
+                        return True, "qa_skipped"
+                else:
+                    if sticker_missing_alpha:
+                        return False, _missing_alpha_msg
+                    return True, "qa_skipped"
+                transcript = j.get("transcribed_text")
+                anat_obs = j.get("anatomy_observations")
+                raw_defects = j.get("defects")
+                from . import flight
+                flight.record("art.readback", {
+                    "transcribed_text": transcript, "visible_text_count": j.get("visible_text_count"),
+                    "neighbor_preserved": j.get("neighbor_preserved"),
+                    "anatomy_observations": anat_obs,
+                    "defects": raw_defects,
+                    "missing_people": j.get("missing_people"), "unverified_resemblance": j.get("unverified_resemblance"),
+                }, artifact=flight.digest(img_bytes))
+                complete = isinstance(transcript, list) and all(
+                    isinstance(line, str) and line.strip() for line in transcript
+                )
+                if "visible_text_count" in j:
+                    count = j["visible_text_count"]
+                    complete = complete and type(count) is int and count == len(transcript)
+                if edit_mode:
+                    complete = complete and isinstance(j.get("neighbor_preserved"), bool)
+                neighbor_changed = edit_mode and j.get("neighbor_preserved") is False
+                if exp_p and any(not isinstance(j.get(k), list) for k in ("missing_people", "unverified_resemblance")):
+                    complete = False
+                anat_defects: list[str] = []
+                if isinstance(anat_obs, list):
+                    for obs in anat_obs:
+                        if not isinstance(obs, dict):
+                            continue
+                        if str(obs.get("assessment") or "").strip().lower() == "defect":
+                            reg = str(obs.get("region") or "анатомия").strip()
+                            vis = str(obs.get("visible") or "").strip()
+                            anat_defects.append(f"{reg}: {vis}" if vis else reg)
+                located_crit_probs: list[str] = []
+                located_crit_fixes: list[str] = []
+                located_minor_probs: list[str] = []
+                if isinstance(raw_defects, list):
+                    for d_item in raw_defects:
+                        if not isinstance(d_item, dict):
+                            continue
+                        d_where_tag = _format_defect_location(str(d_item.get("where") or ""))
+                        d_what = re.sub(r"\s+", " ", str(d_item.get("what") or "")).strip()
+                        d_fix = re.sub(r"\s+", " ", str(d_item.get("how_to_fix") or "")).strip()
+                        d_sev = str(d_item.get("severity") or ("minor" if str(j.get("severity") or "").strip().lower() == "minor" else "critical")).strip().lower()
+                        if not (d_what or d_fix):
+                            continue
+                        loc_txt = f"{d_where_tag} {d_what}".strip() if d_where_tag else d_what
+                        if d_sev == "minor":
+                            if loc_txt:
+                                located_minor_probs.append(loc_txt)
+                        else:
+                            if loc_txt:
+                                located_crit_probs.append(loc_txt)
+                            if d_fix:
+                                located_crit_fixes.append(f"{d_where_tag} {d_fix}" if d_where_tag else d_fix)
+                if neighbor_changed or j.get("severity") == "critical" or anat_defects or located_crit_probs:
+                    ok = False
+                sev = str(j.get("severity") or ("none" if ok else "critical")).strip().lower()
+                if anat_defects or located_crit_probs:
+                    sev = "critical"
+                raw_problems = [str(x).strip() for x in (j.get("problems") or []) if str(x).strip()]
+                problems: list[str] = []
+                for lp in located_crit_probs + located_minor_probs:
+                    if lp and not any(lp[:32].lower() in p.lower() for p in problems):
+                        problems.append(lp)
+                for rp in raw_problems:
+                    if not any(rp[:28].lower() in p.lower() or p[:28].lower() in rp.lower() for p in problems):
+                        problems.append(rp)
+                for ad in anat_defects:
+                    if not any(ad[:28].lower() in p.lower() for p in problems):
+                        problems.append(ad)
+                if complete and readback is not None:
+                    readback[:] = transcript
+                missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
+                if not exp_p and not refs and not unv_p:
+                    unv_res = []
+                else:
+                    unv_res = [str(x).strip() for x in (j.get("unverified_resemblance") or []) if str(x).strip()]
+                    for up in unv_p:
+                        if up not in unv_res:
+                            unv_res.append(up)
+                if neighbor_changed and not problems:
+                    problems.append("При правке изменился соседний персонаж или объект.")
+                if missing_p:
+                    ok = False
+                    sev = "critical"
+                    problems.append("пропущены участники: " + ", ".join(missing_p))
+                # v13.1: Do NOT trigger a 2x-latency/2x-cost regeneration for minor background/composite nitpicks
+                # on fresh generations when all requested characters & anatomy are clean!
+                if (not ok) and sev == "minor" and (not edit_mode) and (not missing_p):
+                    ok = True
+                unv_note = (f"сходство не подтверждено для: {', '.join(unv_res)}" if unv_res else "")
+                fix = str(j.get("repair_hint") or j.get("reason") or "").strip()
+                if located_crit_fixes:
+                    loc_fix_joined = "; ".join(f"{i}) {lf}" for i, lf in enumerate(located_crit_fixes[:6], 1))
+                    if fix and fix[:32].lower() not in loc_fix_joined.lower():
+                        fix = f"{loc_fix_joined}. {fix}"
+                    else:
+                        fix = loc_fix_joined
+                if missing_p and "missing" not in fix.lower():
+                    fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
+                if sticker_missing_alpha:
+                    ok = False
+                    sev = "critical"
+                    if not any("прозрач" in p.lower() or "transparen" in p.lower() or "альфа" in p.lower() for p in problems):
+                        problems.append("У стикера отсутствует прозрачный фон (неоднородный непрозрачный задник).")
+                    if "transparent" not in fix.lower():
+                        fix = (fix + "; " if fix else "") + "Isolate the character on a fully transparent alpha background with no solid backdrop or scenery."
+                if j.get("severity") == "critical" and not problems:
+                    problems.append("Проверка отметила критическое расхождение.")
+                if ok and not complete:
+                    # A partial response cannot confirm a pass. Keep explicit negative evidence.
+                    if problems:
+                        return False, "; ".join(filter(None, [*problems, unv_note]))[:900]
+                    if sticker_missing_alpha:
+                        return False, _missing_alpha_msg
+                    return True, "qa_skipped"
+                if ok and not problems and not unv_note:
+                    return True, ""
+                if ok:
+                    notes = list(problems)
+                    if unv_note:
+                        notes.append(unv_note)
+                    return True, "; ".join(notes)[:600]
+                if unv_note:
+                    problems.append(unv_note)
+                findings = "; ".join(problems)[:900] or "Проверка отметила несоответствие без пояснения."
+                return False, (f"{findings} || FIX: {fix}" if findings and fix else (findings or fix))[:1400]
+        except Exception as e:
+            log.warning("Visual QA skipped: %s", e)
+        if sticker_missing_alpha:
+            return False, _missing_alpha_msg
+        return True, "qa_skipped"

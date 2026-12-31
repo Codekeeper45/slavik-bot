@@ -667,7 +667,8 @@ async def test_v117_video_director_subagent_gpt62_sol_routing_and_qa_gate():
     assert "send_message" not in calls_seen[0]["tool_names"]
     assert "video_director" not in calls_seen[0]["tool_names"]
     assert "python_repl" in calls_seen[0]["tool_names"] and "inspect_video" in calls_seen[0]["tool_names"]
-    # tg_client must grant video_director a subagent-scale timeout (>= 540s) and hide it when sandbox is disabled
-    tg_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tg_client.py").read_text(encoding="utf-8")
-    assert '600.0 if item["fn"] == "video_director"' in tg_src
+    # tg_client/turn_loop must grant video_director a subagent-scale timeout (>= 540s) and hide it when sandbox is disabled
+    from tests._source_sets import read_source_set
+    tg_src = read_source_set("turn")
+    assert '600.0 if call.name == "video_director"' in tg_src
     assert '_hidden_tools.add("video_director")' in tg_src
