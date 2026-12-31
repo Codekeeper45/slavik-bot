@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from .project_store import safe_id
-from .project_artifacts import project_path
+from .project_artifacts import ProjectTarget, project_path
 from .resource_governor import ResourceGovernor
 
 log = logging.getLogger("slavik.sandbox")
@@ -40,6 +40,82 @@ WORKSPACE_MAX_BYTES = 250 * 1024 * 1024
 WORKSPACE_MAX_FILES = 500
 MAX_FILE_BYTES = 100 * 1024 * 1024  # RLIMIT_FSIZE inside the container
 PROTOCOL_LINE_LIMIT = 8 * 1024 * 1024
+
+
+def _rpc_failure(status: str, error: str) -> dict[str, Any]:
+    return dict(ok=False, transport_ok=False, operation_ok=False, status=status, error=error)
+
+
+@dataclass
+class _ExecRPC:
+    """One admission budget and ordered log for single and batched RPC frames."""
+    handler: Callable[[str, dict[str, Any]], Awaitable[Any]]
+    hard_deadline: float
+    ledger: list[dict[str, Any]] = field(default_factory=list)
+
+    async def invoke(self, method: str, args: dict, index: int | None = None) -> dict:
+        started = time.monotonic()
+        label = f"calls[{index}]" if index is not None else "RPC"
+        if len(self.ledger) >= MAX_RPC_PER_EXEC:
+            return _rpc_failure("not_started", f"{label}: исчерпан лимит RPC ({MAX_RPC_PER_EXEC})")
+        if started >= self.hard_deadline:
+            return _rpc_failure("not_started", f"{label}: истёк hard_deadline")
+        # Reserve only after acquiring a read slot. Completion order cannot reorder the ledger.
+        entry = dict(seq=len(self.ledger) + 1, method=method, batch=index is not None)
+        if index is not None:
+            entry["index"] = index
+        self.ledger.append(entry)
+        try:
+            val = await asyncio.wait_for(self.handler(method, args), timeout=self.hard_deadline - started)
+            ok = not isinstance(val, dict) or "ok" not in val or bool(val["ok"])
+            row = dict(ok=ok, transport_ok=True, operation_ok=ok, result=val,
+                       status="completed" if ok else "failed")
+            if not ok:
+                row["error"] = str(val.get("error") or val.get("message") or "ok=false")
+            try:
+                json.dumps(row, ensure_ascii=False, default=str).encode()
+            except (ValueError, TypeError, RecursionError):
+                row = _rpc_failure("failed", f"{label}: результат RPC не сериализуется")
+        except asyncio.TimeoutError:
+            from .capabilities import is_parallel_safe_rpc
+            status = "failed" if is_parallel_safe_rpc(method, args) else "uncertain"
+            row = _rpc_failure(status, f"{label} {method}: превышено время")
+        except Exception as exc:
+            row = _rpc_failure("failed", str(exc)[:500] or type(exc).__name__)
+        entry.update({k: v for k, v in row.items() if k != "result"})
+        entry["ms"] = int((time.monotonic() - started) * 1000)
+        return row
+
+    async def batch(self, calls: list, max_concurrency: int, offset: int = 0) -> list[dict]:
+        from .capabilities import is_parallel_safe_rpc
+
+        sem = asyncio.Semaphore(max(1, min(6, max_concurrency)))
+        results: list[dict] = [{} for _ in calls]
+        reads = []
+
+        async def run(index: int, method: str, args: dict):
+            async with sem:
+                results[index] = await self.invoke(method, args, offset + index)
+
+        async def flush():
+            if reads:
+                await asyncio.gather(*(run(*item) for item in reads))
+                reads.clear()
+
+        for index, item in enumerate(calls):
+            if not isinstance(item, dict) or not item.get("method") or not isinstance(item.get("args", {}), dict):
+                results[index] = _rpc_failure("not_started", f"calls[{offset + index}]: некорректный элемент батча")
+                continue
+            method, args = str(item["method"]), item.get("args", {})
+            if len(self.ledger) < MAX_RPC_PER_EXEC and is_parallel_safe_rpc(method, args):
+                reads.append((index, method, args))
+                if len(self.ledger) + len(reads) == MAX_RPC_PER_EXEC:
+                    await flush()
+            else:
+                await flush()
+                results[index] = await self.invoke(method, args, offset + index)
+        await flush()
+        return results
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,14 +208,15 @@ class SandboxManager:
             return (chat_id.chat_id, chat_id.owner_scope)
         return (int(chat_id), bool(is_owner))
 
-    def project_root(self, scope: SandboxScope):
+    def project_root(self, scope: SandboxScope, *, create=True):
         if scope.mode != "project":
             raise ValueError("Expected project scope")
         root = self.root_dir / "projects" / safe_id(scope.project_id)
         for d in (root.parent, root, root / "workspace", root / "staging", root / "artifacts"):
             if d.is_symlink():
                 raise ValueError("Symlink in project root")
-            d.mkdir(exist_ok=True)
+            if create:
+                d.mkdir(exist_ok=True)
         return root
 
     def staging_for(self, scope, step_id):
@@ -147,14 +224,17 @@ class SandboxManager:
         path.mkdir(exist_ok=True)
         return path
 
-    def workspace_for(self, chat_id: int | SandboxScope, is_owner: bool = False) -> Path:
+    def workspace_location(self, chat_id: int | SandboxScope, is_owner: bool = False) -> Path:
         key = self._skey(chat_id, is_owner)
         if isinstance(key, SandboxScope):
-            d = self.project_root(key) / "workspace"
-        else:
-            cid, owner = key
-            suffix = "_owner" if owner else ""
-            d = self.root_dir / f"chat_{cid}{suffix}"
+            return self.project_root(key, create=False) / "workspace"
+        cid, owner = key
+        suffix = "_owner" if owner else ""
+        return self.root_dir / f"chat_{cid}{suffix}"
+
+    def workspace_for(self, chat_id: int | SandboxScope, is_owner: bool = False) -> Path:
+        key = self._skey(chat_id, is_owner)
+        d = self.project_root(key) / "workspace" if isinstance(key, SandboxScope) else self.workspace_location(chat_id, is_owner)
         d.mkdir(parents=True, exist_ok=True)
         # Ensure container uid 10001 can read/write its isolated workspace
         try:
@@ -334,6 +414,11 @@ class SandboxManager:
             *(["-v", f"{chat_ws_ro}:/chat_workspace:ro"] if chat_ws_ro is not None else []),
             "-v", f"{self.worker_script}:/app/sandbox_worker.py:ro",
             "-v", f"{self.worker_script.parent / 'sandbox_project.py'}:/app/sandbox_project.py:ro",
+            *(
+                ["-v", f"{self.worker_script.parent / 'capabilities.py'}:/app/capabilities.py:ro"]
+                if (self.worker_script.parent / "capabilities.py").is_file()
+                else []
+            ),
             *(
                 ["-v", f"{self.worker_script.parent / 'sandbox_video_helpers.py'}:/app/sandbox_video_helpers.py:ro"]
                 if (self.worker_script.parent / "sandbox_video_helpers.py").is_file()
@@ -642,7 +727,7 @@ class SandboxManager:
     async def _write_line(self, sess: ReplSession, obj: dict[str, Any], *, timeout: float = 15.0) -> None:
         assert sess.proc.stdin is not None
         sess.proc.stdin.write((json.dumps(obj, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
-        await asyncio.wait_for(sess.proc.stdin.drain(), timeout=max(1.0, float(timeout)))
+        await asyncio.wait_for(sess.proc.stdin.drain(), timeout=float(timeout))
 
     async def execute(
         self,
@@ -718,9 +803,9 @@ class SandboxManager:
         t_start = time.monotonic()
         deadline = t_start + timeout_sec  # "CPU" deadline, extended by time spent inside host RPCs
         hard_deadline = t_start + timeout_sec + RPC_EXTRA_BUDGET_SEC
-        rpc_calls_used = 0
+        rpc = _ExecRPC(rpc_handler, hard_deadline)
         rpc_wall_sec = 0.0
-        sub_rpc_ledger: list[dict[str, Any]] = []
+        pending_batch = None
         noise: list[str] = []
         stderr_seq0 = sess.stderr_seq
 
@@ -764,41 +849,13 @@ class SandboxManager:
                         continue
                     method = str(msg.get("method", ""))
                     args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
-                    rpc_calls_used += 1
                     t_rpc = time.monotonic()
-                    if rpc_calls_used > MAX_RPC_PER_EXEC:
-                        rpc_reply = {
-                            "type": "rpc_res",
-                            "req_id": req_id,
-                            "ok": False,
-                            "error": f"Превышен лимит вызовов API за один запуск ({MAX_RPC_PER_EXEC})",
-                        }
-                    else:
-                        try:
-                            budget = max(1.0, hard_deadline - t_rpc)
-                            res = await asyncio.wait_for(rpc_handler(method, args), timeout=budget)
-                            rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": True, "result": res}
-                        except asyncio.TimeoutError:
-                            rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": f"RPC {method}: превышено время"}
-                        except Exception as e:
-                            rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": str(e)[:500]}
-                    # Time the container spent waiting for the host does not count against its CPU budget
+                    row = await rpc.invoke(method, args)
+                    # Single-call SDK returns application failures as values, as before.
+                    rpc_reply = {**row, "type": "rpc_res", "req_id": req_id, "ok": row["transport_ok"]}
                     _rpc_dt = time.monotonic() - t_rpc
                     rpc_wall_sec += _rpc_dt
                     deadline += _rpc_dt
-                    sub_rpc_ledger.append(
-                        {
-                            "seq": rpc_calls_used,
-                            "method": method,
-                            "ok": bool(rpc_reply.get("ok")),
-                            "ms": int(_rpc_dt * 1000),
-                            "batch": False,
-                        }
-                    )
-                    try:
-                        json.dumps(rpc_reply, ensure_ascii=False, default=str)
-                    except Exception:
-                        rpc_reply = {"type": "rpc_res", "req_id": req_id, "ok": False, "error": "Результат RPC не сериализуется"}
                     write_rem = hard_deadline - time.monotonic()
                     if write_rem <= 0:
                         raise asyncio.TimeoutError("Sandbox execution timed out before RPC reply")
@@ -806,8 +863,6 @@ class SandboxManager:
                     continue
 
                 if mtype == "rpc_batch":
-                    from .capabilities import is_parallel_safe_rpc
-
                     rpc_eid = str(msg.get("exec_id") or "")
                     req_id = msg.get("req_id", "")
                     if rpc_eid != exec_id:
@@ -826,103 +881,25 @@ class SandboxManager:
                             timeout=max(1.0, min(10.0, hard_deadline - time.monotonic())),
                         )
                         continue
-                    max_conc = max(1, min(6, int(msg.get("max_concurrency") or 6)))
                     t_batch0 = time.monotonic()
-                    batch_items = raw_calls[:24]
-                    results: list[dict[str, Any]] = [
-                        {"ok": False, "error": "не выполнено"} for _ in range(len(batch_items))
-                    ]
-                    # Reserve RPC slots and partition consecutive parallel-safe read-only calls vs sequential writes
-                    runnable: list[tuple[int, int, str, dict[str, Any], bool]] = []
-                    for idx_b, item_b in enumerate(batch_items):
-                        if not isinstance(item_b, dict) or not item_b.get("method"):
-                            results[idx_b] = {"ok": False, "error": "некорректный элемент батча"}
-                            continue
-                        m_b = str(item_b.get("method") or "")
-                        a_b = item_b.get("args") if isinstance(item_b.get("args"), dict) else {}
-                        rpc_calls_used += 1
-                        if rpc_calls_used > MAX_RPC_PER_EXEC:
-                            results[idx_b] = {
-                                "ok": False,
-                                "error": f"Превышен лимит вызовов API за один запуск ({MAX_RPC_PER_EXEC})",
-                            }
-                            sub_rpc_ledger.append(
-                                {"seq": rpc_calls_used, "method": m_b, "ok": False, "ms": 0, "batch": True}
-                            )
-                            continue
-                        runnable.append((idx_b, rpc_calls_used, m_b, a_b, is_parallel_safe_rpc(m_b, a_b)))
-
-                    sem = asyncio.Semaphore(max_conc)
-
-                    async def _run_one_batch(
-                        idx_b: int, seq_no: int, m_b: str, a_b: dict[str, Any], *, use_sem: bool
-                    ) -> None:
-                        t_one = time.monotonic()
-                        try:
-                            budget = max(1.0, hard_deadline - t_one)
-                            if use_sem:
-                                async with sem:
-                                    val = await asyncio.wait_for(rpc_handler(m_b, a_b), timeout=budget)
-                            else:
-                                val = await asyncio.wait_for(rpc_handler(m_b, a_b), timeout=budget)
-                            results[idx_b] = {"ok": True, "result": val}
-                        except asyncio.TimeoutError:
-                            results[idx_b] = {"ok": False, "error": f"RPC {m_b}: превышено время"}
-                        except Exception as e_b:
-                            results[idx_b] = {"ok": False, "error": str(e_b)[:500]}
-                        sub_rpc_ledger.append(
-                            {
-                                "seq": seq_no,
-                                "method": m_b,
-                                "ok": bool(results[idx_b].get("ok")),
-                                "ms": int((time.monotonic() - t_one) * 1000),
-                                "batch": True,
-                            }
-                        )
-
-                    pos = 0
-                    while pos < len(runnable):
-                        if runnable[pos][4]:
-                            grp = []
-                            while pos < len(runnable) and runnable[pos][4]:
-                                grp.append(runnable[pos])
-                                pos += 1
-                            if len(grp) > 1:
-                                await asyncio.gather(
-                                    *(_run_one_batch(i, s, m, a, use_sem=True) for i, s, m, a, _ in grp)
-                                )
-                            else:
-                                i, s, m, a, _ = grp[0]
-                                await _run_one_batch(i, s, m, a, use_sem=False)
-                        else:
-                            i, s, m, a, _ = runnable[pos]
-                            await _run_one_batch(i, s, m, a, use_sem=False)
-                            pos += 1
-
+                    max_conc = msg.get("max_concurrency", 6)
+                    offset = msg.get("offset", 0)
+                    pending_batch = await rpc.batch(raw_calls, max_conc if isinstance(max_conc, int) else 6,
+                                                    offset if isinstance(offset, int) and offset >= 0 else 0)
                     _batch_dt = time.monotonic() - t_batch0
                     rpc_wall_sec += _batch_dt
                     deadline += _batch_dt
-                    batch_reply: dict[str, Any] = {
-                        "type": "rpc_batch_res",
-                        "req_id": req_id,
-                        "ok": True,
-                        "results": results,
-                    }
-                    try:
-                        json.dumps(batch_reply, ensure_ascii=False, default=str)
-                    except Exception:
-                        safe_res = []
-                        for r_item in results:
-                            try:
-                                json.dumps(r_item, ensure_ascii=False, default=str)
-                                safe_res.append(r_item)
-                            except Exception:
-                                safe_res.append({"ok": False, "error": "Результат RPC не сериализуется"})
-                        batch_reply["results"] = safe_res
+                    batch_reply = {"type": "rpc_batch_res", "req_id": req_id, "ok": True,
+                                   "results": pending_batch}
                     write_rem = hard_deadline - time.monotonic()
                     if write_rem <= 0:
+                        # No more execution or drain budget. Preserve the complete terminal frame
+                        # both on the pipe (best effort) and in the host reset report.
+                        if sess.proc.stdin:
+                            sess.proc.stdin.write((json.dumps(batch_reply, default=str) + "\n").encode())
                         raise asyncio.TimeoutError("Sandbox execution timed out before RPC batch reply")
                     await self._write_line(sess, batch_reply, timeout=min(15.0, write_rem))
+                    pending_batch = None
                     continue
 
                 if mtype == "result" and msg.get("id") == exec_id:
@@ -955,7 +932,7 @@ class SandboxManager:
                         "ws_limit_mb": WORKSPACE_MAX_BYTES // 1_048_576,
                         "ws_files": ws_files,
                         "ws_files_limit": WORKSPACE_MAX_FILES,
-                        "rpc_used": rpc_calls_used,
+                        "rpc_used": len(rpc.ledger),
                         "rpc_limit": MAX_RPC_PER_EXEC,
                         "exec_sec": round(total_spent, 2),
                         "cpu_sec": round(cpu_spent, 2),
@@ -968,8 +945,8 @@ class SandboxManager:
                     })
                     sess.last_resources = res_meta
                     msg["resources"] = res_meta
-                    if sub_rpc_ledger:
-                        msg["sub_rpc_ledger"] = sub_rpc_ledger
+                    if rpc.ledger:
+                        msg["sub_rpc_ledger"] = rpc.ledger
                     return msg
         except asyncio.CancelledError:
             if isinstance(chat_id, SandboxScope) and chat_id.mode == "project":
@@ -1016,6 +993,8 @@ class SandboxManager:
                 "ok": False,
                 "stdout": "",
                 "stderr": err_msg,
+                "sub_rpc_ledger": rpc.ledger,
+                **({"results": pending_batch} if pending_batch is not None else {}),
                 "repr": "",
                 "files": [],
                 "vars": [],
@@ -1030,7 +1009,7 @@ class SandboxManager:
                     "ws_limit_mb": WORKSPACE_MAX_BYTES // 1_048_576,
                     "ws_files": ws_files,
                     "ws_files_limit": WORKSPACE_MAX_FILES,
-                    "rpc_used": rpc_calls_used,
+                    "rpc_used": len(rpc.ledger),
                     "rpc_limit": MAX_RPC_PER_EXEC,
                     "exec_sec": round(spent, 2),
                     "cpu_sec": round(max(0.0, spent - rpc_wall_sec), 2),
@@ -1175,13 +1154,50 @@ class SandboxManager:
             out += "\n⚠️ " + "; ".join(warns)
         return out
 
-    def get_env_status_text(self, chat_id: int, *, is_owner: bool = False, max_turn_sec: float = 600.0) -> str:
-        """Turn-start snapshot of this chat's sandbox container limits & current resource usage."""
+    def get_env_status_text(
+        self,
+        chat_id: int | SandboxScope,
+        *,
+        is_owner: bool = False,
+        max_turn_sec: float = 600.0,
+        chat: Optional[dict[str, Any]] = None,
+        settings: Any = None,
+        extra_archive_chats: str = "",
+        output_target: Any = None,
+    ) -> str:
+        """Turn-start snapshot of this chat's sandbox container limits, resource usage & live Python SDK catalog."""
+        from .capabilities import render_python_sdk_catalog, sdk_availability
+
         skey = self._skey(chat_id, is_owner)
         sess = self._sessions.get(skey)
-        ws_dir = sess.workspace_dir if (sess and sess.workspace_dir) else self.workspace_for(chat_id, is_owner=is_owner)
+        if sess and sess.workspace_dir:
+            ws_dir = sess.workspace_dir
+        elif isinstance(skey, SandboxScope):
+            ws_dir = self.workspace_location(skey)
+        else:
+            ws_dir = self.workspace_location(chat_id, is_owner=is_owner)
         ws_used, ws_files = self._workspace_usage(ws_dir)
         ws_lim = WORKSPACE_MAX_BYTES // 1_048_576
+        eff_cid = int(chat_id.chat_id) if isinstance(chat_id, SandboxScope) else int(chat_id)
+        is_project = (
+            (isinstance(chat_id, SandboxScope) and chat_id.mode == "project")
+            or isinstance(output_target, ProjectTarget)
+            or bool(getattr(output_target, "project_id", ""))
+        )
+        avail = sdk_availability(
+            chat=chat,
+            chat_id=eff_cid,
+            settings=settings,
+            is_owner=is_owner,
+            extra_archive_chats=extra_archive_chats,
+        )
+        sdk_block = render_python_sdk_catalog(
+            availability=avail,
+            scope="project" if is_project else "interactive",
+            detail="compact",
+            rpc_limit=MAX_RPC_PER_EXEC,
+            batch_parallel=6,
+        )
         budgets = (
             f"лимиты шага: CPU {int(DEFAULT_EXEC_TIMEOUT_SEC)}с + RPC {int(RPC_EXTRA_BUDGET_SEC)}с "
             f"(до 420с/вызов, {MAX_RPC_PER_EXEC} RPC), ход {int(max_turn_sec)}с; прямой сети в контейнере нет, "
@@ -1198,22 +1214,25 @@ class SandboxManager:
                 tmp_u = float(lr.get("tmp_used_mb") or 0.0)
                 tmp_l = int(round(float(lr.get("tmp_limit_mb") or SANDBOX_TMPFS_MB)))
                 vars_part = f" | живые var ({len(sess.last_vars)}): {', '.join(sess.last_vars[:10])}" if sess.last_vars else ""
-                return (
+                header = (
                     f"Контейнер активен (запусков: {sess.exec_count}) | "
                     f"RAM {mem_u:.0f}/{mem_l} МБ ({mem_pct:.0f}%) | CPU {SANDBOX_CPUS:.1f} vCPU | "
                     f"PIDs {pids_c}/{pids_l} | /tmp {tmp_u:.0f}/{tmp_l} МБ | "
                     f"/workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{WORKSPACE_MAX_FILES} файлов){vars_part} | {budgets}"
                 )
-            return (
+                return f"{header}\n{sdk_block}"
+            header = (
                 f"Контейнер активен (запусков: {sess.exec_count}) | "
                 f"RAM {SANDBOX_MEMORY_MB} МБ | CPU {SANDBOX_CPUS:.1f} vCPU | PIDs {SANDBOX_PIDS_LIMIT} | "
                 f"/tmp {SANDBOX_TMPFS_MB} МБ | /workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{WORKSPACE_MAX_FILES} файлов) | {budgets}"
             )
-        return (
+            return f"{header}\n{sdk_block}"
+        header = (
             f"Контейнер холодный (стартанёт при вызове python_repl) | "
             f"квоты: RAM {SANDBOX_MEMORY_MB} МБ (без swap), CPU {SANDBOX_CPUS:.1f} vCPU, PIDs {SANDBOX_PIDS_LIMIT}, "
             f"/tmp {SANDBOX_TMPFS_MB} МБ, /workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{WORKSPACE_MAX_FILES} файлов, макс файл {MAX_FILE_BYTES // 1_048_576} МБ) | {budgets}"
         )
+        return f"{header}\n{sdk_block}"
 
     async def _kill_session_proc(self, sess: ReplSession) -> None:
         sess.dead = True

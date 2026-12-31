@@ -440,6 +440,8 @@ class DbVault(DbMessages):
         """Keep audit_log, usage_window, and done agenda_items bounded so SQLite never bloats."""
         now = time.time()
         async with self._write_lock:
+            from .work_store import prune_work_locked
+            await prune_work_locked(self.conn, now)
             await self.flight.prune_locked()
             c1 = await self.conn.execute("DELETE FROM usage_window WHERE ts < ?", (now - 48 * 3600,))
             c2 = await self.conn.execute(

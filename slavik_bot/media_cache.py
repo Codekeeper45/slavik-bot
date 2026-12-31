@@ -54,6 +54,17 @@ def _evict_if_needed() -> None:
         _TOTAL_BYTES -= len(data)
 
 
+def forget_media(origins):
+    global _TOTAL_BYTES
+    if _shadow.get():
+        return
+    for key in origins:
+        old = _CACHE.pop(key, None)
+        if old:
+            _TOTAL_BYTES -= len(old[1])
+        _LOCKS.pop(key, None)
+
+
 def get_cached_media(chat_id: int, msg_id: int) -> Optional[bytes]:
     if _shadow.get():
         return None
@@ -188,7 +199,7 @@ async def download_media_cached(
             if cached is not None:
                 return cached
             raw = await _run_download(client, msg, cid=cid, mid=mid, timeout=timeout)
-            if raw:
+            if raw and _LOCKS.get((cid, mid)) is lock:
                 put_cached_media(cid, mid, raw)
             return raw
     return await _run_download(client, msg, cid=cid, mid=mid, timeout=timeout)

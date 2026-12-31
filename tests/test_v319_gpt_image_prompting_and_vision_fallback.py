@@ -36,7 +36,9 @@ def _sample_png() -> bytes:
     return buf.getvalue()
 
 
-def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled():
+def test_build_vision_fallback_chain_crosses_providers_and_skips_cooled(monkeypatch):
+    # _mark_model_cooldown updates the process-wide provider clock.
+    monkeypatch.setattr("slavik_bot.llm._OPENCODE_429_UNTIL", 0.0)
     settings = Settings(openrouter_api_key="or-key", cliproxy_api_key="cp-key")
     llm = LLMClient(settings)
     # Primary & aux are BOTH on opencode-go -> cross-provider fallbacks MUST come BEFORE same-provider aux!

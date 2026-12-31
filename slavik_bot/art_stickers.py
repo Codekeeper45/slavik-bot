@@ -50,6 +50,7 @@ class ArtStickers(ArtReferences, ArtQa):
         custom_pack_title: str,
         thread_id: int = 0,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
+        participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         effective_allow_nsfw: Optional[bool] = None,
         render_service: Optional[ArtRenderService] = None,
@@ -106,7 +107,7 @@ class ArtStickers(ArtReferences, ArtQa):
                     seen_uids.add(job.user_id)
 
             for pname in participant_names[:3]:
-                resolved = await self._resolve_participant_across_chats(client, job.chat_id, str(pname), _allowed_rcids_s)
+                resolved = await self._resolve_participant_across_chats(client, participant_chat_id or job.chat_id, str(pname), () if participant_chat_id else _allowed_rcids_s)
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, uname_r = resolved
                     entry = {"kind": "avatar", "name": name_r, "username": str(uname_r or "")}
@@ -140,7 +141,7 @@ class ArtStickers(ArtReferences, ArtQa):
                         ref_images.append((raw_m, sn))
                         slots.append(number)
                         ref_labels.append(f"Reference image #{number} is a style/character reference from this chat — match its art style!")
-                        sheet_ref_entries.append({"kind": "chat_msg", "msg_id": int(mid)})
+                        sheet_ref_entries.append({"kind": "chat_msg", "msg_id": int(mid), "chat_id": _src_cid_s})
                 except Exception:
                     pass
 

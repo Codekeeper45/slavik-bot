@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 
 class SandboxVideoHelpersMixin:
@@ -55,6 +56,13 @@ class SandboxVideoHelpersMixin:
     # ------------------------------------------------------------------
     # Host-bridged Studio RPCs (network/AI/egress live safely on host)
     # ------------------------------------------------------------------
+
+    def stage_media(self, source: Any, filename: str = "") -> dict[str, Any]:
+        """Stage a chat message attachment (#msg_id or {'kind': 'message', 'msg_id': ...}),
+        vault item ('vault:ID' or {'kind': 'vault', 'media_id': ...}), or avatar
+        ({'kind': 'avatar', 'user': ..., 'index': 0} / {'kind': 'avatar', 'ref': 'A-1'})
+        into /workspace with permission checks, SHA-256, provenance, and compact probe."""
+        return self._rpc_invoke("stage_media", source=source, filename=str(filename or ""))
 
     def download_media(
         self,
@@ -393,9 +401,47 @@ class SandboxVideoHelpersMixin:
     # Local FFmpeg Studio Helpers (run offline inside Docker container)
     # ------------------------------------------------------------------
 
+    def _safe_ws_file(self, path: Any) -> tuple[Path, str]:
+        ws_root = self._workspace_dir().resolve()
+        raw = str(path or "").strip()
+        if not raw or "\x00" in raw:
+            raise ValueError("Empty or invalid path")
+        p = Path(raw)
+        if not p.is_absolute():
+            cand = ws_root / p
+        elif raw == "/workspace" or raw.startswith("/workspace/"):
+            rel = raw[len("/workspace/"):] if raw.startswith("/workspace/") else "."
+            cand = ws_root / rel
+        else:
+            cand = p
+        allowed_roots = [ws_root]
+        for extra in ("/artifacts", "/chat_workspace"):
+            ep = Path(extra)
+            if ep.exists():
+                allowed_roots.append(ep.resolve())
+        resolved = cand.resolve()
+        if not any(resolved == r or resolved.is_relative_to(r) for r in allowed_roots):
+            raise ValueError(f"Path escapes workspace: {path}")
+        if resolved.is_relative_to(ws_root) and resolved != ws_root:
+            ws_path = f"/workspace/{resolved.relative_to(ws_root).as_posix()}"
+        else:
+            ws_path = str(resolved)
+        return resolved, ws_path
+
     def probe_media(self, path: Any) -> dict[str, Any]:
         """Run local ffprobe on a /workspace media file and return duration, size, codecs, fps, rotation, audio."""
         p = self._ws_resolve(path)
+        if p.is_symlink():
+            ws_root = self._workspace_dir().resolve()
+            allowed = [ws_root, Path(tempfile.gettempdir()).resolve()]
+            for extra in ("/artifacts", "/chat_workspace"):
+                ep = Path(extra)
+                if ep.exists():
+                    allowed.append(ep.resolve())
+            resolved = p.resolve()
+            if not any(resolved == r or resolved.is_relative_to(r) for r in allowed):
+                return {"ok": False, "error": f"Path escapes workspace: {path}"}
+            p = resolved
         if not p.is_file():
             return {"ok": False, "error": f"Файл не найден: {p}"}
         fp_bin = shutil.which("ffprobe") or "/usr/bin/ffprobe"
@@ -425,20 +471,203 @@ class SandboxVideoHelpersMixin:
                 rot = int((v_st.get("tags") or {}).get("rotate") or 0)
             except Exception:
                 rot = 0
+        dur = round(
+            float(fmt.get("duration") or (v_st or {}).get("duration") or (a_st or {}).get("duration") or 0.0),
+            3,
+        )
+        try:
+            sr = int((a_st or {}).get("sample_rate") or 0)
+        except (TypeError, ValueError):
+            sr = 0
+        try:
+            ch = int((a_st or {}).get("channels") or 0)
+        except (TypeError, ValueError):
+            ch = 0
         return {
             "ok": True,
             "path": str(p),
-            "duration": round(float(fmt.get("duration") or (v_st or {}).get("duration") or (a_st or {}).get("duration") or 0.0), 3),
+            "duration": dur,
+            "duration_sec": dur,
             "width": int((v_st or {}).get("width") or 0),
             "height": int((v_st or {}).get("height") or 0),
             "fps": fps,
             "vcodec": str((v_st or {}).get("codec_name") or ""),
             "pix_fmt": str((v_st or {}).get("pix_fmt") or ""),
             "acodec": str((a_st or {}).get("codec_name") or ""),
+            "sample_rate": sr,
+            "channels": ch,
             "has_audio": a_st is not None,
             "rotation": rot,
             "size_bytes": int(p.stat().st_size),
         }
+
+    @staticmethod
+    def _yin_frames(mono: Any, sr: int, silence_linear: float) -> tuple[list[float], int]:
+        import numpy as np
+
+        n = int(mono.shape[0])
+        tau_min = max(2, int(sr / 2000.0))
+        tau_max = min(int(sr / 50.0), n // 2)
+        if n < 8 or tau_max <= tau_min:
+            return [], 0
+
+        w = min(tau_max, n - tau_max)
+        if w <= tau_min:
+            return [], 0
+        frame_len = w + tau_max
+        hop = max(1, w // 2)
+        n_fft = 1 << (w + frame_len - 1).bit_length()
+
+        total_frames = 0
+        voiced_f0: list[float] = []
+        starts = range(0, n - frame_len + 1, hop)
+        taus = np.arange(1, tau_max + 1, dtype=np.float64)
+
+        for st in starts:
+            total_frames += 1
+            seg = mono[st : st + frame_len]
+            if float(np.sqrt(np.mean(seg * seg))) < silence_linear:
+                continue
+            x0 = seg[:w]
+            e0 = float(np.dot(x0, x0))
+            if e0 <= 1e-18:
+                continue
+            sq = seg * seg
+            cs = np.empty(frame_len + 1, dtype=np.float64)
+            cs[0] = 0.0
+            np.cumsum(sq, out=cs[1:])
+            e_tau = cs[w : w + tau_max + 1] - cs[0 : tau_max + 1]
+            corr = np.fft.irfft(np.conj(np.fft.rfft(x0, n=n_fft)) * np.fft.rfft(seg, n=n_fft), n=n_fft)[: tau_max + 1]
+            d = np.maximum(0.0, e0 + e_tau - 2.0 * corr)
+
+            cum = np.cumsum(d[1:])
+            cmndf = np.ones(tau_max + 1, dtype=np.float64)
+            np.divide(d[1:] * taus, cum, out=cmndf[1:], where=cum > 1e-18)
+
+            cand = None
+            for tau in range(tau_min, tau_max + 1):
+                if cmndf[tau] < 0.15:
+                    t = tau
+                    while t + 1 <= tau_max and cmndf[t + 1] <= cmndf[t]:
+                        t += 1
+                    cand = t
+                    break
+            if cand is None:
+                continue
+            if 0 < cand < tau_max:
+                y0, y1, y2 = float(d[cand - 1]), float(d[cand]), float(d[cand + 1])
+                denom = y0 - 2.0 * y1 + y2
+                delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-18 else 0.0
+                tau_est = float(cand) + max(-0.5, min(0.5, delta))
+            else:
+                tau_est = float(cand)
+            if tau_est > 0:
+                f0 = float(sr) / tau_est
+                if 50.0 <= f0 <= 2000.0:
+                    voiced_f0.append(f0)
+
+        return voiced_f0, total_frames
+
+    def _audio_stats_one(self, raw_path: Any, *, pitch: bool = False) -> dict[str, Any]:
+        import numpy as np
+
+        silence_thresh_db = -55.0
+        silence_linear = 10.0 ** (silence_thresh_db / 20.0)
+        resolved, ws_path = self._safe_ws_file(raw_path)
+
+        def _empty() -> dict[str, Any]:
+            return {
+                "path": ws_path,
+                "decoded": False,
+                "duration_sec": 0.0,
+                "sample_rate": 0,
+                "channels": 0,
+                "rms_dbfs": None,
+                "peak_dbfs": None,
+                "clipped_samples": 0,
+                "silence": {"threshold_dbfs": silence_thresh_db, "ratio": 1.0},
+                "pitch": ({"method": "yin", "median_hz": None, "voiced_fraction": 0.0} if pitch else None),
+            }
+
+        if not resolved.is_file():
+            return _empty()
+        info = self.probe_media(resolved)
+        if not info.get("ok") or not info.get("has_audio"):
+            return _empty()
+        sr = int(info.get("sample_rate") or 0)
+        ch = int(info.get("channels") or 0)
+        if sr <= 0 or ch <= 0:
+            return _empty()
+
+        ff = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        # Decode the entire first audio stream. Fixed-size blocks bound RAM even
+        # for high-rate multichannel sources and leave no unreported time cutoff.
+        cmd = [ff, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(resolved),
+               "-map", "0:a:0", "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"]
+        win = max(1, round(sr * 0.02))
+        n_frames = silent_frames = clipped = pitch_frames = 0
+        energy = peak = 0.0
+        voiced = []
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                while chunk := proc.stdout.read(4 * ch * win * 100):
+                    if len(chunk) % (4 * ch):
+                        return _empty()
+                    pcm = np.frombuffer(chunk, dtype="<f4").reshape(-1, ch)
+                    if not np.isfinite(pcm).all():
+                        return _empty()
+                    n_frames += len(pcm)
+                    absolute = np.abs(pcm)
+                    peak = max(peak, float(absolute.max()))
+                    clipped += int(np.count_nonzero(absolute >= 0.9999))
+                    squares = np.square(pcm, dtype=np.float64)
+                    energy += float(squares.sum())
+                    full = len(pcm) // win * win
+                    blocks = squares[:full].reshape(-1, win * ch)
+                    silent_frames += int(np.count_nonzero(blocks.mean(axis=1) < silence_linear**2)) * win
+                    if full < len(pcm) and squares[full:].mean() < silence_linear**2:
+                        silent_frames += len(pcm) - full
+                    if pitch:
+                        values, count = self._yin_frames(pcm.mean(axis=1, dtype=np.float64), sr, silence_linear)
+                        voiced.extend(values)
+                        pitch_frames += count
+                if proc.wait() or not n_frames:
+                    return _empty()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        dur_sec = round(n_frames / sr, 4)
+        rms = math.sqrt(energy / (n_frames * ch))
+        rms_db = round(20.0 * math.log10(rms), 2) if rms > 1e-12 else None
+        peak_db = round(20.0 * math.log10(peak), 2) if peak > 1e-12 else None
+        silence_ratio = round(silent_frames / n_frames, 4)
+        pitch_info = None
+        if pitch:
+            fraction = round(len(voiced) / pitch_frames, 4) if pitch_frames else 0.0
+            pitch_info = dict(method="yin", voiced_fraction=fraction,
+                              median_hz=round(float(np.median(voiced)), 2) if fraction >= 0.08 else None)
+
+        return {
+            "path": ws_path,
+            "decoded": True,
+            "duration_sec": dur_sec,
+            "sample_rate": sr,
+            "channels": ch,
+            "rms_dbfs": rms_db,
+            "peak_dbfs": peak_db,
+            "clipped_samples": clipped,
+            "silence": {"threshold_dbfs": silence_thresh_db, "ratio": silence_ratio},
+            "pitch": pitch_info,
+        }
+
+    def audio_stats(self, paths: str | Path | Sequence[Any], pitch: bool = False) -> dict[str, Any] | list[dict[str, Any]]:
+        """Measure deterministic physical audio metrics (duration_sec, sample_rate, channels,
+        rms_dbfs, peak_dbfs, clipped_samples, silence ratio at -55 dBFS, and optional YIN pitch)
+        for one path or a sequence of /workspace paths."""
+        if isinstance(paths, (str, os.PathLike)):
+            return self._audio_stats_one(paths, pitch=bool(pitch))
+        items = list(paths or [])
+        return [self._audio_stats_one(p, pitch=bool(pitch)) for p in items]
 
     def ffmpeg_run(self, args: list[str], timeout: int = 180) -> dict[str, Any]:
         """Run local ffmpeg cleanly inside sandbox (-nostdin -hide_banner -y + nice -n 10).

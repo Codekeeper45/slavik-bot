@@ -22,6 +22,14 @@ from .tool_domains.schemas import TOOL_SCHEMAS  # noqa: F401
 from .tool_domains.video_inspect import VideoInspectMixin
 from .tool_domains.web_suite import WebSuiteMixin
 
+def media_download_timeout(size_bytes: int = 0, *, max_bytes: int = MAX_FILE_BYTES) -> float:
+    """Scale Telegram download timeout cleanly with expected byte size (35s baseline up to 115s for 55 MB videos)."""
+    sz = int(size_bytes or 0)
+    if sz > 0:
+        return round(max(35.0, min(115.0, 25.0 + (sz / 1_000_000.0) * 1.7)), 1)
+    return 65.0 if int(max_bytes or 0) > 20_000_000 else 35.0
+
+
 def _failed_envelope(out):
     # Inspect only a complete top-level tool envelope. Quotes in documents are data.
     if out.startswith("⟦НЕДОВЕРЕННЫЕ ДАННЫЕ:") and out.endswith("\n⟦КОНЕЦ ДАННЫХ⟧"):
@@ -76,6 +84,8 @@ class ToolContext:
     sent_files_log_in_turn: list[str] = field(default_factory=list)
     verified_msg_ids: set[int] = field(default_factory=set)
     discovered_vault_ids: set[int] = field(default_factory=set)
+    work_state: Any = None
+    work_origins: set = field(default_factory=set)
     ledger: TurnLedger = field(default_factory=TurnLedger)
     before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)
     last_voice_id_in_turn: str = ""
@@ -652,8 +662,9 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             except asyncio.TimeoutError:
                 raise RuntimeError(f"Таймаут скачивания превью из Telegram (>30с, #{mid})")
         else:
+            dl_timeout = media_download_timeout(size, max_bytes=max_bytes)
             raw = await download_media_cached(
-                self.ctx.client, msg, chat_id=cid, msg_id=mid, timeout=35.0
+                self.ctx.client, msg, chat_id=cid, msg_id=mid, timeout=dl_timeout
             )
         if not raw:
             raise RuntimeError(f"Не удалось скачать медиа из Telegram (таймаут или обрыв загрузки, #{mid})")
@@ -1418,11 +1429,15 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         from .memory_engine.operational_skills import project
         voice_formats = await project(c, "caller_llm", capability="send_voice")
         defaults = {}
+        applied = set()
+        explicit = dict(style=style, scene=scene, pace=pace, accent=accent)
         for fmt in voice_formats:
             if fmt.skill_id:
                 for field_name, value in fmt.fields.items():
                     if isinstance(value, str):
-                        defaults.setdefault(field_name, value)
+                        if field_name in explicit and not explicit[field_name] and value and field_name not in defaults:
+                            defaults[field_name] = value
+                            applied.add(fmt.skill_id)
         style = style or defaults.get("style", "")
         scene = scene or defaults.get("scene", "")
         pace = pace or defaults.get("pace", "")
@@ -1511,7 +1526,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             prov = global_prov or "edge"
             voice = raw_voice or DEFAULT_FISH_VOICE_ID
 
-        record_call_effect("skill_version_ids", [p.skill_id for p in voice_formats if p.skill_id])
+        record_call_effect("skill_version_ids", sorted(applied))
         record_call_effect("applied_parameters", dict(voice_id=voice, provider=prov, style=eff_style,
                                                       scene=scene, pace=pace, accent=accent))
         # v38.5 (P1.4): Track TTS in OperationRegistry, start Telegram `record-audio` action BEFORE HTTP synthesis,
@@ -2051,6 +2066,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         """True iff the tool call is strictly side-effect-free (safe for caching & asyncio.gather parallel runs)."""
         a = args if isinstance(args, dict) else {}
         act = str(a.get("action") or "").strip().lower()
+        if name == "work_plan":
+            return act == "read"
         if name == "send_sticker" and a.get("preview") is True:
             return True
         if name == "toster_archive" and act == "mashup":
@@ -2157,7 +2174,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         # A previous turn-tool result cannot attest that Telegram still exposes a pinned photo.
         live_avatar = ((name == "chat_info" and _act_l == "avatars") or
                        (name == "chat_inspect_image" and str(args.get("file_path", "")).startswith(("avatar:", "A-"))))
-        dynamic_state = name == "check_my_quota" or (name == "chat_info" and _act_l == "self")
+        dynamic_state = name in ("check_my_quota", "work_plan", "project_control", "background_task") or (name == "chat_info" and _act_l == "self")
         cached = None if is_repeatable_interactive or live_avatar or dynamic_state else self.ctx.tool_cache.get(key)
         cached_frames = ()
         if cached is not None and side_effect_free and self.ctx.native_vision_active:
@@ -2174,14 +2191,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 raw_c = self.ctx.tool_cache.get(f"__raw__:{key}", cached)
                 out_c = ToolOutcome(
                     tool=name, call_id=call_id, ok=True, display_out=cached, raw_out=raw_c,
-                    read_only=True, observations=cached_frames,
+                    read_only=True, observations=cached_frames, side_effects={"status": "replayed"},
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                 )
                 self.ctx.ledger.record_outcome(out_c)
                 return out_c
             dup_msg = "Этот же вызов с теми же аргументами уже выполнен в этом ходе — результат выше, не повторяй его."
             out_d = ToolOutcome(
-                tool=name, call_id=call_id, ok=True, display_out=dup_msg, raw_out=dup_msg,
+                tool=name, call_id=call_id, ok=True, display_out=dup_msg, raw_out=dup_msg, side_effects={"status": "replayed"},
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
             self.ctx.ledger.record_outcome(out_d)
@@ -2196,9 +2213,9 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             observations = drain_visual_observations()
             effects = dict(scratch.side_effects)
             routes = [p for p in getattr(self.ctx, "skill_routes", ()) if p.capability == name and p.skill_id]
-            if routes and inner_ok:
-                effects.setdefault("skill_version_ids", [p.skill_id for p in routes])
-                effects.setdefault("applied_parameters", {"routes": [dict(p.fields) for p in routes]})
+            if routes:
+                effects["skill_shown"] = sorted(set(effects.get("skill_shown", ())) |
+                                                {p.skill_id for p in routes})
             if not side_effect_free:
                 sent = sorted(set(self.ctx.sent_msg_ids_in_turn) - sent_before)
                 if sent:
@@ -2240,14 +2257,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     # State-dependent mutations (e.g. dossier update -> remove_field -> same update) must invalidate prior cached mutations!
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(f"__raw__:{k_old}", None)
-        if not is_failed and not live_avatar:
+        if not is_failed and not live_avatar and name != "work_plan":
             self.ctx.tool_cache[key] = out
             if len(raw_out) > len(out):
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out
             if side_effect_free:
                 self.ctx.tool_cache[f"__ro__:{key}"] = "1"
                 self.ctx.observation_cache[key] = tuple(o.observation_id for o in observations)
-        elif (name not in ("browser", "manage_operational_skill") and not side_effect_free and not out.startswith("СТОП —")
+        elif (is_failed and name not in ("browser", "manage_operational_skill") and not side_effect_free and not out.startswith("СТОП —")
               and effects.get("status") not in ("partial", "uncertain") and not effects.get("receipt_ids")):
             out += "\n[статус действия: не выполнено]"
         outcome = ToolOutcome(

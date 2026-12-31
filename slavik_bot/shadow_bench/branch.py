@@ -178,6 +178,9 @@ class ShadowBranch:
         trimmed_mem = 0
         seeded_msg_ids: list[int] = []
         try:
+            # Host paths in a copied DB do not grant access to the live workspace.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_artifacts'").fetchone():
+                conn.execute("UPDATE work_artifacts SET root=''")
             # Ensure target chat exists in the shadow DB (for synthetic/offline tests or brand-new chats)
             row_c = conn.execute("SELECT chat_id, title FROM chats WHERE chat_id=?", (int(chat_id),)).fetchone()
             if not row_c:

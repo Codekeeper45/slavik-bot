@@ -277,7 +277,7 @@ async def test_9296_migration_caller_master_finalizer_and_no_quote_credit(eng):
 async def test_projections(eng, cap, consumer):
     await store(eng, cap, capability=cap)
     resolve = eng.skill_resolver.resolve
-    (p,) = await resolve(CID, UID, consumer)
+    (p,) = await resolve(CID, UID, consumer, topic_id=7)
     assert p.consumer == consumer and p.fields["текст"] == "в баблах"
     assert ("в баблах" in render(await resolve(CID, UID))) == (
         cap in ("send_voice", "dialogue_format", "python_repl")
@@ -329,7 +329,7 @@ async def test_window_ingress_coalescing_bridge_restart_edit_and_dedup(eng):
     for mid, text in enumerate(("Не так", "В баблах", "Все страницы"), 13):
         await window.ingress(await live(eng, mid, text), text)
     for consumer in ("caller_llm", "art_prompt_master", "background_worker", "sandbox_sdk"):
-        bridge = await eng.skill_resolver.resolve(CID, UID, consumer)
+        bridge = await eng.skill_resolver.resolve(CID, UID, consumer, topic_id=7)
         assert [p.fields["text"] for p in bridge] == ["Не так", "В баблах", "Все страницы"]
         assert {d["operation_id"] for d in bridge[0].fields["deliveries"]} == {
             "op-art",
@@ -395,7 +395,7 @@ async def test_reply_scope_inflight_repeat_failure_and_expiry(eng):
     await window.restore()
     await window.ingress(await live(eng, 13, "Медленнее", OTHER), "Медленнее", 11)
     await asyncio.wait_for(started.wait(), 1)
-    assert not list(window.pending(CID, UID))
+    assert not list(window.pending(CID, 7, UID))
     assert [d["operation_id"] for d in calls[0]["events"][0]["deliveries"]] == ["op-tts"]
     await window.ingress(await live(eng, 14, "Все страницы"), "Все страницы", 10)
     assert len(window.tasks) == 1
@@ -406,10 +406,10 @@ async def test_reply_scope_inflight_repeat_failure_and_expiry(eng):
     await window.ingress(await live(eng, 15, "Имена"), "Имена")
     await flush(window)
     assert "Имена" in render(
-        await eng.skill_resolver.resolve(CID, UID, "caller_llm", capability="send_voice")
+        await eng.skill_resolver.resolve(CID, UID, "caller_llm", topic_id=7, capability="send_voice")
     )
     now += 181
-    assert not list(window.pending(CID, UID)) and not window.by_requester and not window.by_delivery
+    assert not list(window.pending(CID, 7, UID)) and not window.by_requester and not window.by_delivery
     await window.restore()
     assert not window.by_source
 
@@ -425,7 +425,7 @@ async def test_window_erasure_while_model_in_flight(eng):
     await window.restore()
     await window.ingress(await live(eng, 13, "Все страницы"), "Все страницы")
     await flush(window)
-    assert not window.by_delivery and not list(window.pending(CID, UID))
+    assert not window.by_delivery and not list(window.pending(CID, 7, UID))
     assert not await one(eng.conn, "SELECT 1 FROM operational_skills")
 
 

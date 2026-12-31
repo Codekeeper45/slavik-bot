@@ -153,6 +153,15 @@ class ProjectRuntime:
         self.children = {}
         self.child_ids = set()
 
+    async def load_work_state(self):
+        # Source topic may differ from the delivery target, including on restart.
+        from .work_projection import load_work_state
+        work = await load_work_state(self.store.db, self.context)
+        if plan := self.facts.get("work_plan_ref"):
+            work.plans = {k: v for k, v in work.plans.items() if k == plan}
+            work.batches = {k: v for k, v in work.batches.items() if k in self.facts["batch_refs"]}
+        return work
+
     def track_child(self, job, task):
         self.children[job.job_id] = (job, task)
         self.child_ids.add(job.job_id)
@@ -249,7 +258,7 @@ class ProjectRuntime:
         self.heartbeat_task = asyncio.create_task(self._heartbeat(asyncio.current_task()))
         row = await self.store.get(j.job_id)
         self.facts = json.loads(row["checkpoint_json"]) or dict(
-            version=2, goal=j.task, origin=[j.chat_id, j.msg_id], completed_steps=[], pending_calls=[],
+            version=3, goal=j.task, origin=[j.chat_id, j.msg_id], completed_steps=[], pending_calls=[],
             children=[], artifact_refs=[], workspace_revision=0, runtime_state_required=j.runtime_state_required)
         if restored and self.sandbox:
             await self.sandbox.reset_project(j.job_id)
@@ -269,12 +278,12 @@ class ProjectRuntime:
         self.facts.setdefault("children", [])
         self.facts.setdefault("completed_steps", [])
         self.facts.setdefault("workspace_revision", 0)
-        self.facts.update(version=2, session_generation=self.fence.lease_generation,
+        self.facts.update(version=3, session_generation=self.fence.lease_generation,
                           resume_mode="replan" if restored else "new")
         j.child_art_job_ids = list(self.facts["children"])
         confirmed = json.loads(row["delivery_json"]).get("confirmed", {})
         j.sent_msg_ids = list(dict.fromkeys(mid for ids in confirmed.values() for mid in ids))
-        self.facts["delivery_intents"] = list(confirmed)
+        self.facts["delivery_intents"] = list(dict.fromkeys([*self.facts.get("delivery_intents", ()), *confirmed]))
         j.version = row["requested_revision"]
         j.notes = [dict(n, is_author=n["author_id"] == j.sender_id, read=False)
                    for n in json.loads(row["notes_json"])]
@@ -307,7 +316,7 @@ class ProjectRuntime:
             intent = ("final-" if self.final_text else "send-") + uuid.uuid4().hex
             fence = self.fence
             for state in ("prepared", "sending"):
-                if not await self.store.delivery_intent(fence, intent, state):
+                if not await self.store.delivery_intent(fence, intent, state, artifacts=delivery_artifacts.get()):
                     row = await self.store.get(fence.project_id)
                     if row and row["requested_revision"] > row["applied_revision"]:
                         raise Replan()
@@ -478,6 +487,11 @@ class OperationController:
         if kind == "art" and not jid and art_jid:
             jid = art_jid
         store = getattr(manager, "store", None)
+        if "handoff" in args:
+            if action != "start" or kind != "project" or manager is None:
+                return dict(ok=False, error="invalid_handoff_target")
+            from .project_handoff import start_handoff
+            return await start_handoff(ctx, manager, args)
         if kind != "project" and not getattr(ctx, "bg_tasks_enabled", False):
             return dict(ok=False, error="unavailable")
         if kind == "analysis":

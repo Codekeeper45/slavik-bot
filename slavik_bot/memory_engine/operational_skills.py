@@ -379,6 +379,7 @@ class SkillResolver:
         requester_id,
         consumer="caller_llm",
         *,
+        topic_id=0,
         use_prompt_master=True,
         capability=None,
         task_family=None,
@@ -422,7 +423,7 @@ class SkillResolver:
             )
         window = getattr(self.engine, "outcome_window", None)
         if window:
-            for facts in window.pending(chat_id, requester_id):
+            for facts in window.pending(chat_id, topic_id, requester_id):
                 result.append(
                     SkillProjection(0, 0, "pending", "feedback", "", consumer, MappingProxyType(facts))
                 )
@@ -457,15 +458,11 @@ async def project(ctx, consumer, **kwargs):
     e = getattr(ctx, "memory_engine", None) or getattr(getattr(ctx, "db", None), "memory_engine", None)
     if not hasattr(e, "skill_resolver"):
         return ()
-    projections = await e.skill_resolver.resolve(ctx.chat_id, ctx.sender_id, consumer, **kwargs)
+    projections = await e.skill_resolver.resolve(ctx.chat_id, ctx.sender_id, consumer, topic_id=getattr(ctx, "thread_id", 0) or 0, **kwargs)
     if consumer in STUDIOS.values() and projections:
         from ..harness import record_call_effect
 
-        record_call_effect("skill_version_ids", [p.skill_id for p in projections if p.skill_id])
-        record_call_effect(
-            "applied_parameters",
-            {"consumer": consumer, "defaults": [dict(p.fields) for p in projections if p.skill_id]},
-        )
+        record_call_effect("skill_shown", [p.skill_id for p in projections if p.skill_id])
     return projections
 
 

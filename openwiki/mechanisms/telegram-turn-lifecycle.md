@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T09:16:47.624Z
+    at: 2026-12-31T13:16:51.983Z
 sources:
   - id: openwiki-source-f8b29e48a94c1298bd0aa689
     resource: repo://scripts/restart_guard.py
@@ -21,22 +21,26 @@ sources:
     resource: repo://slavik_bot/agent_loop.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
-  - id: openwiki-source-63c4977fd540243b21a63b19
-    resource: repo://slavik_bot/art_pipeline.py
+  - id: openwiki-source-2365acb85802c42426f64ad3
+    resource: repo://slavik_bot/art_qa.py
+  - id: openwiki-source-db64028135e4ca703ddf1bc9
+    resource: repo://slavik_bot/art_run_stages.py
   - id: openwiki-source-db86aa7217494ed65a80064f
     resource: repo://slavik_bot/background_tasks.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
-  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
-    resource: repo://slavik_bot/db.py
+  - id: openwiki-source-f43d4f9cb9f48ed2a271d3ea
+    resource: repo://slavik_bot/db_messages.py
   - id: openwiki-source-87fcf91706835f3f4393ae2d
     resource: repo://slavik_bot/dm_bridge.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
     resource: repo://slavik_bot/forum_delivery.py
+  - id: openwiki-source-1e363b4b117e01c310d34333
+    resource: repo://slavik_bot/harness.py
   - id: openwiki-source-cfae25a978c2e119c6290357
     resource: repo://slavik_bot/llm_base.py
   - id: openwiki-source-e1ea0690d48544640a1c53a8
@@ -65,6 +69,8 @@ sources:
     resource: repo://slavik_bot/tg_core.py
   - id: openwiki-source-bb2fa7d0596062cc6700d27f
     resource: repo://slavik_bot/tg_media.py
+  - id: openwiki-source-30b3aaff85a4b8d876d3c00d
+    resource: repo://slavik_bot/tg_series.py
   - id: openwiki-source-03a432a28c6e74b1fc8594d5
     resource: repo://slavik_bot/tg_triggers.py
   - id: openwiki-source-fa3ca4fafceac0daf184c75a
@@ -103,9 +109,11 @@ sources:
     resource: repo://tests/_source_sets.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
+  - id: openwiki-source-cc4ae8193e58df62410ff28a
+    resource: repo://tests/test_v410_w0_w11_batch_and_ledger.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
+generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -116,6 +124,14 @@ generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
 
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
+
+## Факты раунда и подтверждения доставки (v41, W1.1)
+
+После выполнения пачки `AgentLoop._commit` передаёт в `TurnLedger.record_round` все вызовы в порядке модели. `CallFact` хранит статус отдельного вызова и подтверждённые ID. `RoundFacts` сохраняет их вместе. Если исполнитель уже записал `ToolOutcome`, его эффекты повторно не учитываются. При ошибке JSON, внешнем таймауте или пропуске запуска цикл заполняет пробел в журнале.
+
+Пример из `tests/test_v410_w0_w11_batch_and_ledger.py` — в одном раунде голос доставлен, арт принят в очередь, поиск завершён. Сводка сохраняет все три факта при перестановке вызовов. Флаг `allow_empty` разрешает пустой ответ на уровне транспорта.
+
+Ошибка второго файла совместима с квитанцией первого. Она остаётся видимой при `partial` и `uncertain`. В журнале артефактов только положительный `msg_id` означает доставку. Для отправленных и подготовленных файлов отдельно приводятся общее число и последние восемь записей. Для [пакета RPC](./tools-sandbox-and-skills.md) есть отдельный журнал операций. [Метрики кэша](./observability-exams-and-ai-reviewer.md) относятся к шагам модели.
 
 ## Инициативное ЛС из группы в v40.0
 
@@ -160,7 +176,7 @@ flowchart TD
 
 При разборе ответа проверь, что именно прочитала модель. Сводка чата показывает пропущенные диапазоны и границы первой дочитки. В [архиве](./tools-sandbox-and-skills.md) параметр `video` в кавычках ограничивает поиск фразой в заголовке. Для больших ZIP и 7z Славик может прочитать каталог по началу и концу файла. Это даёт имена файлов без проверки их содержимого.
 
-В цепочке [правок](./visual-refs-art-and-safety.md) стрелка ведёт от первой ссылки на исходник к результату. Для новой композиции `generate_art` принимает `composition` со значением `glm`, `muse` или `solo`. При правке изображения этап поиска идеи пропускается. Для GIF можно вызвать `send_sticker(kind="gif", preview=true)`, сверить описание и отправить выбранный `doc_id`.
+В цепочке [правок](./visual-refs-art-and-safety.md) стрелка ведёт от первой ссылки на исходник к результату. Для новой композиции `generate_art` принимает `composition` со значением `glm`, `muse` или `solo`. При правке изображения или в режиме solo этап поиска идеи пропускается. Проверка правки учитывает явную оценку сохранности соседних объектов. Для GIF можно вызвать `send_sticker(kind="gif", preview=true)`, сверить описание и отправить выбранный `doc_id`.
 
 ## Проверка хода в v32.1
 
@@ -283,6 +299,8 @@ sequenceDiagram
                 BOT->>LLM: Запросить идею Muse через style_consult
             end
             BOT->>TOOL: AgentLoop, до шести параллельных чтений [tools_ms, sandbox_boot_ms]
+            TOOL-->>BOT: Результаты и подтверждённые отправки
+            BOT->>BOT: TurnLedger.record_round и сводка всей пачки
         end
     end
     BOT->>BOT: Grounding retry + [SILENT] (read-only vs mutating) + 4-слойная валидация #msg_id + text_integrity

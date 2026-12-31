@@ -121,7 +121,7 @@ async def test_project_store_attach_sources_and_checkpoint_v2(db):
         "selected_artifacts": ["/workspace/app.zip"],
         "visual_facts": [{"label": "hero", "overflow_x": False}],
     }))
-    assert cp["version"] == 2
+    assert cp["version"] == 3
     assert cp["research_ref"] == "R-10"
     assert await store.commit_checkpoint(fence, {
         "goal": "ok",

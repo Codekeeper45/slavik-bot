@@ -24,6 +24,7 @@ class ArtDirector(ArtCore):
         order_text: str,
         no_refs: bool = False,
         requester_id: int = 0,
+        topic_id: Optional[int] = None,
         requester_preferences: Optional[dict[str, Any]] = None,
         requester_name: str = "",
     ) -> tuple[str, list[str], list[str]]:
@@ -82,7 +83,7 @@ class ArtDirector(ArtCore):
                     recent.append(f"{str(plan.get('idea') or '')[:140]} → {str(plan['style'])[:120]}")
         except Exception:
             pass
-        defaults = await self._art_defaults(chat_id, requester_id, True)
+        defaults = await self._art_defaults(chat_id, requester_id, True, topic_id=topic_id)
         return "\n".join(canon_parts), recent[:4], [defaults] if defaults else []
 
     async def run_prompt_master(

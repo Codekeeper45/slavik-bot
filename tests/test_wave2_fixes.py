@@ -162,7 +162,7 @@ def test_3_turn_meta_soft_budget_and_live_chat_update_nudge():
         allow_progress_updates=True, progress_sent=True, sent_media=False, sent_texts=False,
         progress_nudged=True, budget_time_nudged=False,
     )
-    assert "уже шаг 12/" in meta12
+    assert "шаг 12/" in meta12 and "прошло 90с" in meta12
 
     # Ensure SLAVIK_DEEP_PROMPT core sharp personality was NOT watered down and AUTONOMOUS_SKILLS_RULES mentions chat_update
     assert "Рентген людей и логики" in SLAVIK_DEEP_PROMPT

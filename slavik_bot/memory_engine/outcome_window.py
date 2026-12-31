@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+import json
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -13,6 +15,7 @@ from .schema import source_revision
 
 log = logging.getLogger(__name__)
 TTL = 180
+DIRECT_TTL = 600
 SPEC = (
     "Рабочий формат — объект capability ("
     + ", ".join(CAPABILITIES)
@@ -35,10 +38,24 @@ class Delivery:
     kind: str
     ts: float
     turn_id: str
+    delivery_group_id: str = ""
+    delivery_revision: int = 1
+    verified: bool | None = None
+
+    @property
+    def ambient_until(self):
+        return self.ts + TTL
+
+    @property
+    def direct_until(self):
+        return self.ts + (DIRECT_TTL if self.verified is True else TTL)
 
     def fact(self):
         return {
             "operation_id": self.operation_id,
+            "delivery_group_id": self.delivery_group_id,
+            "delivery_revision": self.delivery_revision,
+            "verified": self.verified,
             "delivery_kind": self.kind,
             "delivered_msg_id": self.msg_id,
             "source_msg_id": self.source_msg_id,
@@ -87,7 +104,7 @@ class OutcomeWindow:
             FROM delivery_receipts d LEFT JOIN messages m
             ON m.chat_id=d.source_chat_id AND m.msg_id=d.source_msg_id
             WHERE d.ts>? AND d.requester_id>0 AND d.verified IS NOT 0"""
-        params = [self.clock() - TTL]
+        params = [self.clock() - DIRECT_TTL]
         if cid is not None:
             sql += " AND d.chat_id=? AND d.msg_id IN (SELECT value FROM json_each(?))"
             params.extend((cid, encode(list(ids or ()))))
@@ -104,16 +121,21 @@ class OutcomeWindow:
                     r["source_msg_id"] if r["source_chat_id"] in (0, r["chat_id"]) else 0,
                     r["delivery_kind"] or "dialogue",
                     r["ts"],
-                    r["turn_id"],
+                    r["turn_id"], r["delivery_group_id"] or "", r["delivery_revision"],
+                    None if r["verified"] is None else bool(r["verified"]),
                 )
             )
         if cid is None:
+            async with self.engine.db._write_lock:
+                await self.engine.conn.execute("""UPDATE outcome_candidates SET state='invalidated'
+                    WHERE state IN ('observed','pending_extraction') AND expires_at<=?""", (self.clock(),))
+                await self.engine.conn.commit()
             # Also reattach earlier corrections for edits after a restart.
             rows = await self.engine.ro_conn.execute(
                 """SELECT v.chat_id,v.msg_id,s.source_operation_id
                 FROM memory_evidence v JOIN operational_skills s USING(item_version_id)
                 WHERE s.created_at>? AND v.msg_id>0""",
-                (self.clock() - TTL,),
+                (self.clock() - DIRECT_TTL,),
             )
             index = defaultdict(set)
             for key, d in self.by_delivery.items():
@@ -125,24 +147,25 @@ class OutcomeWindow:
     def open(self, d):
         self.expire()
         key = d.chat_id, d.msg_id
-        if d.ts + TTL <= self.clock():
-            return
         if key in self.by_delivery:
             previous = self.by_delivery[key]
             if previous == d:
                 return
-            old_key = previous.chat_id, previous.thread_id, previous.requester_id
-            self.by_requester[old_key].discard(key)
-            if not self.by_requester[old_key]:
-                del self.by_requester[old_key]
+            self._remove(key)
+        if d.verified is False or d.direct_until <= self.clock():
+            return
         self.by_delivery[key] = d
         self.by_requester[d.chat_id, d.thread_id, d.requester_id].add(key)
         if d.source_msg_id:
             self.by_source[d.chat_id, d.source_msg_id].add(key)
-        self.next_expiry = min(self.next_expiry, d.ts + TTL)
+        self.next_expiry = min(self.next_expiry, d.direct_until)
 
     def _remove(self, key):
         self.by_delivery.pop(key, None)
+        for events in self.pending_events.values():
+            for mid, ev in list(events.items()):
+                if key in ev["keys"]:
+                    del events[mid]
         for index in (self.by_requester, self.by_source):
             for k, keys in list(index.items()):
                 keys.discard(key)
@@ -165,21 +188,23 @@ class OutcomeWindow:
             return
         self.next_expiry = float("inf")
         for key, d in list(self.by_delivery.items()):
-            if d.ts + TTL <= now:
+            if d.direct_until <= now:
                 self._remove(key)
             else:
-                self.next_expiry = min(self.next_expiry, d.ts + TTL)
+                self.next_expiry = min(self.next_expiry, d.direct_until)
         for key, events in list(self.pending_events.items()):
             for mid, ev in list(events.items()):
-                if not any(k in self.by_delivery for k in ev["keys"]):
+                if ev["expires"] <= now or not any(k in self.by_delivery for k in ev["keys"]):
                     del events[mid]
             if not events:
                 self.pending_events.pop(key, None)
+            else:
+                self.next_expiry = min(self.next_expiry, *(ev["expires"] for ev in events.values()))
 
-    def pending(self, cid, uid):
+    def pending(self, cid, topic_id, uid):
         self.expire()
-        for (chat, _, requester), events in self.pending_events.items():
-            if (cid, uid) == (chat, requester):
+        for (chat, topic, requester), events in self.pending_events.items():
+            if (cid, topic_id, uid) == (chat, topic, requester):
                 for ev in events.values():
                     if ev["author"] == uid:
                         yield {
@@ -206,41 +231,75 @@ class OutcomeWindow:
         self.expire()
         if author <= 0:
             return False
+        direct = (cid, reply_to) in self.by_delivery
         if edited:
             keys = self.by_source.get((cid, mid))
-        elif (cid, reply_to) in self.by_delivery:
+        elif direct:
             keys = {(cid, reply_to)}
         else:
             keys = self.by_requester.get((cid, thread, author))
-        if not keys:
+        now = self.clock()
+        deliveries = {k: self.by_delivery[k] for k in sorted(keys or ()) if k in self.by_delivery
+                      and self.by_delivery[k].thread_id == thread
+                      and now < (self.by_delivery[k].direct_until if direct
+                                 else self.by_delivery[k].ambient_until)}
+        if not deliveries:
             return False
-        keys = tuple(sorted(keys))
+        from ..work_sources import inherit, link
+        from ..project_store import ProjectStore
         e = self.engine
-        async with e.db._write_lock:
-            if not all(k in self.by_delivery for k in keys):
+        candidates = {}
+        async with ProjectStore(e.db).write() as conn:
+            actual = await source_revision(conn, cid, mid, now)
+            if actual != rev or not await one(conn, """SELECT 1 FROM memory_source_state
+                WHERE chat_id=? AND msg_id=? AND speaker_user_id=? AND outcome_rev<?
+                AND thread_id=? AND availability!='erased'""", cid, mid, author, rev, thread):
                 return False
-            actual = await source_revision(e.conn, cid, mid, self.clock())
-            cur = await e.conn.execute(
-                """UPDATE memory_source_state SET outcome_rev=? WHERE chat_id=?
-                AND msg_id=? AND content_rev=? AND speaker_user_id=? AND outcome_rev<? AND availability!='erased'""",
-                (rev, cid, mid, rev, author, rev),
-            )
-            await e.conn.commit()
-            if rev != actual or not cur.rowcount or any(k not in self.by_delivery for k in keys):
-                return False
-            self.by_source[cid, mid].update(keys)
-            d = self.by_delivery[keys[0]]
+            await conn.execute("""UPDATE outcome_candidates SET state='invalidated' WHERE
+                state IN ('observed','pending_extraction') AND (expires_at<=? OR
+                (chat_id=? AND msg_id=? AND content_rev<?))""", (now, cid, mid, rev))
+            for d in deliveries.values():
+                if self.by_delivery.get((cid, d.msg_id)) != d:
+                    continue
+                expires = d.direct_until if direct else d.ambient_until
+                candidate = uuid.uuid4().hex
+                cur = await conn.execute("""INSERT OR IGNORE INTO outcome_candidates
+                    VALUES(?,?,?,?,?,?,?,?,'observed',?)""",
+                    (candidate, cid, thread, mid, rev, d.operation_id, d.delivery_group_id, d.delivery_revision, expires))
+                if cur.rowcount:
+                    candidates[candidate] = (d.operation_id, expires)
+                    await link(conn, "candidate", candidate, [(cid, mid, rev, author),
+                        (cid, d.source_msg_id, 0, d.requester_id)])
+                    await inherit(conn, "candidate", candidate, "project", d.operation_id)
+        if candidates and all(self.by_delivery.get(k) == d for k, d in deliveries.items()):
+            self.by_source[cid, mid].update(deliveries)
+            d = next(iter(deliveries.values()))
             key = cid, d.thread_id, d.requester_id
-            self.pending_events[key][mid] = {
-                "msg_id": mid,
-                "author": author,
-                "text": text,
-                "rev": rev,
-                "keys": keys,
-            }
+            expires = max(exp for op, exp in candidates.values())
+            self.next_expiry = min(self.next_expiry, expires)
+            self.pending_events[key][mid] = dict(msg_id=mid, author=author, text=text, rev=rev,
+                keys=tuple(deliveries), deliveries=deliveries, candidates=candidates, expires=expires)
             if key not in self.tasks:
                 self.tasks[key] = asyncio.create_task(self._drain(key))
-        return True
+            return True
+        return False
+
+    async def _transition(self, batch, state, matched=()):
+        from ..project_store import ProjectStore
+        now = self.clock()
+        async with ProjectStore(self.engine.db).write() as conn:
+            for mid, ev in batch.items():
+                for candidate, (op, expires) in ev["candidates"].items():
+                    target = "matched" if (op, mid) in matched else state
+                    if expires <= now or not any(self.by_delivery.get(k) == d and d.operation_id == op
+                                                 for k, d in ev["deliveries"].items()):
+                        target = "invalidated"
+                    cur = await conn.execute("""UPDATE outcome_candidates SET state=? WHERE candidate_id=?
+                        AND state IN ('observed','pending_extraction')""", (target, candidate))
+                    if cur.rowcount and target == "matched":
+                        await conn.execute("""UPDATE memory_source_state SET outcome_rev=content_rev
+                            WHERE chat_id=? AND msg_id=? AND content_rev=? AND availability!='erased'""",
+                            (next(iter(ev["deliveries"]))[0], mid, ev["rev"]))
 
     async def _coalesce(self):
         await asyncio.sleep(self.delay)
@@ -249,13 +308,20 @@ class OutcomeWindow:
         try:
             while self.pending_events.get(key):
                 await self._coalesce()
+                before = dict(self.pending_events.get(key, {}))
                 self.expire()
                 batch = dict(self.pending_events.get(key, {}))
+                expired = {m: ev for m, ev in before.items() if m not in batch}
+                if expired:
+                    await self._transition(expired, "invalidated")
                 if not batch:
                     break
                 try:
-                    await self._extract(key, batch)
+                    await self._transition(batch, "pending_extraction")
+                    matched = await self._extract(key, batch)
+                    await self._transition(batch, "unrelated", matched or ())
                 except Exception:
+                    await self._transition(batch, "failed")
                     log.warning("Outcome extraction unavailable chat=%s", key[0], exc_info=True)
                     if batch == self.pending_events.get(key):
                         break  # pending bridge remains available until expiry or new input
@@ -278,7 +344,7 @@ class OutcomeWindow:
             facts = []
             for k in ev["keys"]:
                 d = self.by_delivery.get(k)
-                if d:
+                if d and d == ev["deliveries"][k]:
                     ops[d.operation_id] = d
                     facts.append(d.fact())
             events.append(
@@ -299,20 +365,38 @@ class OutcomeWindow:
                 if row:
                     inputs[d.operation_id] = row[0]
                     originals[d.operation_id] = (d.source_msg_id, row[1])
+        operational = []
+        for op, d in ops.items():
+            plans = await e.ro_conn.execute_fetchall("""SELECT plan_json,plan_id FROM work_plans
+                WHERE chat_id=? AND topic_id=? AND actor_id=? AND (project_id=? OR origin_turn_id=?)""",
+                (cid, thread, uid, op, d.turn_id))
+            items = [i for p in plans for i in json.loads(p[0])["items"]]
+            batches = await e.ro_conn.execute_fetchall("""SELECT json_extract(manifest_json,'$.summary')
+                FROM work_batches WHERE plan_id IN (SELECT value FROM json_each(?))""",
+                (encode([p[1] for p in plans]),))
+            coverage = [json.loads(r[0]) for r in batches]
+            delivered = [v for v in self.by_delivery.values() if
+                         (v.chat_id,v.thread_id,v.requester_id,v.operation_id) == (cid,thread,uid,op)]
+            operational.append(dict(operation_id=op, capabilities=sorted({v.kind for v in delivered}),
+                declared_items=len(items), model_done_items=sum(i["status"] == "done" for i in items),
+                batch=dict(requested=sum(b["expected"] for b in coverage),
+                           completed=sum(b["completed"] for b in coverage),
+                           failed=sum(len(b["failed"]) for b in coverage)),
+                delivered=[dict(kind=v.kind,msg_id=v.msg_id,verified=v.verified) for v in delivered]))
         model = await self.memory.get_aux_model(cid)
         with await self.memory._history_scope(cid):
             res = await self.memory.llm.chat_complete(
                 [
                     {
                         "role": "system",
-                        "content": SPEC + " Задача — оценка обратной связи по доставкам. "
+                        "content": SPEC + " Технические сбои и незавершённые пункты не являются предпочтениями. Задача — оценка обратной связи по доставкам. "
                         'JSON {"skills":[{"operation_id":"...","msg_ids":[1],"capability":"...",'
                         '"task_family":"...","routing":{},"execution":{}}]}. При отсутствии устойчивой поправки skills пуст. '
                         "Связь с доставкой и номера реплик автора определяются по смыслу. Чужие ответы — только контекст.",
                     },
                     {
                         "role": "user",
-                        "content": encode({"requester_id": uid, "orders": inputs, "events": events}),
+                        "content": encode({"requester_id": uid, "orders": inputs, "events": events, "operations": operational}),
                     },
                 ],
                 model=model,
@@ -326,6 +410,7 @@ class OutcomeWindow:
         self.expire()
         if not await e.epochs_unchanged(cid, epochs):
             return
+        matched = set()
         for skill in obj["skills"]:
             if not isinstance(skill, dict) or not isinstance(skill.get("operation_id"), str):
                 continue
@@ -337,10 +422,11 @@ class OutcomeWindow:
                 or not mids
                 or not all(
                     type(m) is int
-                    and m in batch
+                    and m in batch and any(op == d.operation_id and expiry > self.clock()
+                                           for op, expiry in batch[m]["candidates"].values())
                     and batch[m]["author"] == uid
                     and any(
-                        self.by_delivery.get(k) and self.by_delivery[k].operation_id == d.operation_id
+                        self.by_delivery.get(k) == batch[m]["deliveries"][k] and self.by_delivery[k].operation_id == d.operation_id
                         for k in batch[m]["keys"]
                     )
                     for m in mids
@@ -352,7 +438,7 @@ class OutcomeWindow:
                 original, revision = originals[d.operation_id]
                 sources.setdefault(original, revision)
             mid = mids[-1]
-            await save_observation(
+            saved = await save_observation(
                 e,
                 cid,
                 uid,
@@ -364,6 +450,10 @@ class OutcomeWindow:
                 operation=d.operation_id,
                 rev=sources[mid],
             )
+
+            if saved and saved.get("ok"):
+                matched.update((d.operation_id, m) for m in mids)
+        return matched
 
     async def close(self):
         tasks = list(self.tasks.values())

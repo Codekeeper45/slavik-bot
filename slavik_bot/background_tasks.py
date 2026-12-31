@@ -366,6 +366,8 @@ def _tool_timeout_sec(fn: str, args: dict[str, Any]) -> float:
         return 420.0
     if fn == "generate_music":
         return 240.0
+    if fn == "inspect_video":
+        return 210.0
     return 150.0
 
 
@@ -588,6 +590,12 @@ async def _finalize_scoped(
     allowed_fin_names = {str((t.get("function") or {}).get("name") or "") for t in finalize_tools}
 
     ctx_parts: list[str] = []
+    from .work_projection import context_work_facts
+    source = getattr(executor, "ctx", None)
+    if (getattr(source, "chat_id", None), getattr(source, "sender_id", None)) == (chat_id, sender_id):
+        work_facts = context_work_facts(source)
+        if work_facts:
+            ctx_parts.append(work_facts)
     if is_slavik_family_persona(persona):
         ctx_parts.append(self_core_for(db).strip())
     if summary_row.get("rolling_summary"):
@@ -1040,11 +1048,13 @@ class BackgroundTaskManager:
         self.controller = OperationController(self)
         self.governor = getattr(getattr(bot, "sandbox", None), "governor", None) or ResourceGovernor()
         self.store = None
+        self._recover_transfers = True
         if getattr(bot, "db", None) is not None:
             self.bind(bot.db)
 
     def bind(self, db):
         self.store = ProjectStore(db)
+        self._recover_transfers = True
         db.project_manager = self
 
     async def record_origin_reply(self, job_id: str, msg_ids: Sequence[int], text: str) -> None:
@@ -1096,6 +1106,10 @@ class BackgroundTaskManager:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def recover(self):
+        if self._recover_transfers:
+            from .project_handoff import recover_transfers
+            await recover_transfers(self.store, getattr(self.bot, "sandbox", None))
+            self._recover_transfers = False
         for row in await self.store.recover():
             if self.active_jobs_count() >= MAX_BG_TASKS_GLOBAL:
                 break
@@ -1114,7 +1128,7 @@ class BackgroundTaskManager:
         from .tools import ToolContext
         from .turn_context import Target
         from .tool_domains import browser, browser_agent, toster_archive
-        from .tool_domains.schemas import TOOL_SCHEMAS, REVERSE_IMAGE_SEARCH, MANAGE_OPERATIONAL_SKILL
+        from .tool_domains.schemas import TOOL_SCHEMAS, REVERSE_IMAGE_SEARCH, MANAGE_OPERATIONAL_SKILL, WORK_PLAN
         from . import music_studio
 
         bot, pid = self.bot, row["project_id"]
@@ -1138,6 +1152,7 @@ class BackgroundTaskManager:
         allowed = bool(chat.get("allow_sandbox", 1)) and (ctx.is_owner or not chat.get("sandbox_owner_only"))
         ctx.bg_turn_tools = [t for t in TOOL_SCHEMAS if allowed or
                              t["function"]["name"] not in ("python_repl", "video_director")]
+        ctx.bg_turn_tools.append(WORK_PLAN)
         if ctx.memory_engine:
             ctx.bg_turn_tools.append(MANAGE_OPERATIONAL_SKILL)
         if ctx.browser_enabled:
@@ -1419,8 +1434,8 @@ class BackgroundTaskManager:
     def _worker_tools(self, src_ctx: Any) -> list[dict[str, Any]]:
         src_tools = list(getattr(src_ctx, "bg_turn_tools", None) or [])
         if not src_tools:
-            from .tool_domains.schemas import TOOL_SCHEMAS
-            src_tools = list(TOOL_SCHEMAS)
+            from .tool_domains.schemas import TOOL_SCHEMAS, WORK_PLAN
+            src_tools = [*TOOL_SCHEMAS, WORK_PLAN]
             if bool(getattr(src_ctx, "is_dm", False)) and (
                 getattr(src_ctx, "shared_groups", None) or getattr(src_ctx, "is_owner_verified", False)
             ):
@@ -1677,7 +1692,7 @@ class BackgroundTaskManager:
         if db is not None and hasattr(db, "get_setting"):
             try:
                 raw_eff = str(await db.get_setting("reasoning_effort", "medium") or "").strip().lower()
-                if raw_eff in ("low", "medium", "high"):
+                if raw_eff in ("auto", "none", "minimal", "low", "medium", "high"):
                     effort = raw_eff
             except Exception:
                 pass
@@ -1876,11 +1891,42 @@ class BackgroundTaskManager:
         if worker_defaults:
             user_parts.append(worker_defaults)
         runtime = job.runtime
+        from .work_projection import context_work_facts, load_work_state
+        if runtime:
+            bg_ctx.work_state = await runtime.load_work_state()
+        else:
+            bg_ctx.work_state = await load_work_state(bg_ctx.db, bg_ctx)
+        work_facts = context_work_facts(bg_ctx)
+        if work_facts:
+            user_parts.append(work_facts)
+        if bg_ctx.sandbox is not None and any(
+            (t.get("function") or {}).get("name") == "python_repl" for t in worker_tools
+        ):
+            _get_env_bg = getattr(bg_ctx.sandbox, "get_env_status_text", None)
+            if callable(_get_env_bg):
+                try:
+                    from .sandbox_repl import scope_for as _bg_scope_for
+                    _ta_extra_bg = ""
+                    if bg_ctx.db is not None and hasattr(bg_ctx.db, "get_setting"):
+                        _ta_extra_bg = str(await bg_ctx.db.get_setting("toster_archive_chats", "") or "")
+                    _bg_sbx_txt = _get_env_bg(
+                        _bg_scope_for(bg_ctx),
+                        is_owner=bg_ctx.is_owner,
+                        max_turn_sec=MAX_BG_WALL_SEC,
+                        chat=chat,
+                        settings=bg_ctx.settings,
+                        extra_archive_chats=_ta_extra_bg,
+                        output_target=bg_ctx.output_target,
+                    )
+                    if _bg_sbx_txt:
+                        user_parts.append("### СРЕДА ПЕСОЧНИЦЫ (python_repl)\n" + _bg_sbx_txt)
+                except Exception:
+                    pass
         if runtime and runtime.registry:
             user_parts.append("Сборка проекта. Студии и файловые send_* сохраняют материалы локально. "
                               "Python читает и пишет /artifacts и /workspace. Доставка в Telegram доступна "
                               "на завершающем ходе. В инвентаре могут быть и исходники, и готовые результаты.")
-        if runtime and (runtime.facts["completed_steps"] or runtime.facts["resume_mode"] == "replan"):
+        if runtime and (runtime.facts.get("handoff_ref") or runtime.facts["completed_steps"] or runtime.facts["resume_mode"] == "replan"):
             user_parts.append("Состояние проекта: " + json.dumps(runtime.facts, ensure_ascii=False))
             for note in job.notes:
                 note["read"] = False
@@ -2071,6 +2117,15 @@ class BackgroundTaskManager:
             )
             if runtime and runtime.registry:
                 tail += "\nФайлы проекта " + json.dumps(runtime.registry.overview(), ensure_ascii=False)
+            if bg_ctx.ledger.rounds and bg_ctx.ledger.rounds[-1].workspace:
+                from .workspace_inventory import WorkspaceInventory
+                _ws_line = WorkspaceInventory.describe(bg_ctx.ledger.rounds[-1].workspace)
+                if _ws_line:
+                    tail += "\n" + _ws_line
+            from .work_projection import context_work_facts
+            work_facts = context_work_facts(bg_ctx)
+            if work_facts:
+                tail += "\n" + work_facts
             return tail
 
         worker_hooks = LoopHooks(
@@ -2169,12 +2224,14 @@ class BackgroundTaskManager:
 
             job.current_tool = "thinking"
             try:
+                from .llm_base import consume_step_effort
+                step_effort = consume_step_effort(bg_ctx, effort, step, getattr(bg_ctx.settings, "default_reasoning_effort", "medium"))
                 res = await worker_loop.complete(
                     wait_s=min(240.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
                     model=model,
                     tools=allow_tools,
                     temperature=0.7,
-                    reasoning_effort=effort,
+                    reasoning_effort=step_effort,
                     max_tokens=BG_MAX_OUTPUT_TOKENS,
                     session_key=f"bg_task_{job.chat_id}_{job.job_id}",
                     allow_empty=False,
@@ -2197,7 +2254,7 @@ class BackgroundTaskManager:
                     model=model,
                     multimodal=worker_turn,
                     temperature=0.7,
-                    reasoning_effort=effort,
+                    reasoning_effort=step_effort,
                     max_tokens=BG_MAX_OUTPUT_TOKENS,
                     session_key=f"bg_task_{job.chat_id}_{job.job_id}",
                     timeout=min(180.0, max(30.0, MAX_BG_WALL_SEC - (time.monotonic() - t0))),

@@ -438,10 +438,12 @@ def augment_tools_for_dm(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]
         elif tname in _DM_SOURCE_CHAT_SCHEMA_TOOLS:
             props.setdefault("source_chat_id", {"type": "integer", "description": "ID общей группы (<0) для чтения вложения/сообщения в ЛС"})
         elif tname in _DM_ART_SCHEMA_TOOLS:
-            props.setdefault("source_chat_id", {"type": "integer", "description": "ID общей группы (<0) для ref_msg_ids и аватаров участников"})
+            props.setdefault("source_chat_id", {"type": "integer", "description": "Группа (<0) для голых ref_msg_ids. Свой арт из ЛС остаётся в ЛС. Для точного выбора — ref_msg_sources."})
+            props["participant_chat_id"] = {"type": "integer", "maximum": -1,
+                "description": "Общая группа для аватаров participant_names. Не меняет чат ref_msg_ids."}
             props.setdefault(
                 "ref_msg_sources",
-                {"type": "array", "items": {"type": "string"}, "description": "Рефы из разных общих групп в формате 'chat_id:msg_id'"},
+                {"type": "array", "items": {"type": "string"}, "description": "Явные источники: dm:msg_id, текущий dm_chat_id:msg_id или group_chat_id:msg_id"},
             )
         out.append(tc)
     return out

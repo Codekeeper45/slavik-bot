@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ..sandbox_repl import scope_for
+from ..sandbox_repl import MAX_RPC_PER_EXEC, scope_for
 from ..project_artifacts import ProjectTarget, target_for
 from ..art_pipeline import ArtRenderService
 
@@ -156,6 +156,42 @@ def _visual_entity_evidence(entities, lines):
     return anchors
 
 
+async def _art_sources(ctx, args, raw_ids):
+    """Resolve each message independently of the participant lookup scope."""
+    here = int(ctx.chat_id)
+    dm = getattr(ctx, "is_dm", False)
+    allowed = []
+    if dm:
+        from ..dm_bridge import resolve_dm_allowed_chat_map
+        allowed = list(await resolve_dm_allowed_chat_map(ctx))
+    default = int(args.get("source_chat_id") or here)
+    group = int(args.get("participant_chat_id") or 0)
+    if default != here and default not in allowed or group and (group >= 0 or group not in allowed):
+        raise ValueError("Нет доступа к общей группе.")
+    mapping = {}
+    for value in raw_ids:
+        prefix, sep, number = str(value).strip().rpartition(":")
+        mid = int(number.strip().lstrip("#"))
+        if mid <= 0:
+            raise ValueError("Некорректный ID референса.")
+        if sep:
+            src = here if dm and prefix.lower() == "dm" else int(prefix)
+        else:
+            src = default
+            if dm and src != here and await ctx.db.get_art_generation(here, mid):
+                src = here
+        if src != here and src not in allowed:
+            raise ValueError(f"Доступ к референсу из чата {src} запрещён.")
+        if mid in mapping and mapping[mid] != src:
+            raise ValueError("Одинаковый ID указан для разных чатов.")
+        mapping[mid] = src
+    return list(mapping), mapping, allowed, group
+
+
+def _ref_label(chat, mid):
+    return f"dm#{mid}" if chat > 0 else f"chat:{chat}#{mid}"
+
+
 class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
@@ -173,6 +209,14 @@ class ToolDispatchMixin:
                 c.destination_error = False
                 record_call_effect("delivery_target", json.loads(destination))
                 return destination
+            if name == "work_plan":
+                from .work_plan import execute_tool
+                result = await execute_tool(c, args)
+                if result["ok"]:
+                    record_call_effect("work_plan", {k: result[k] for k in ("plan_id", "revision", "state")})
+                else:
+                    set_call_ok(False)
+                return json.dumps(result, ensure_ascii=False)
             if name == "analysis_job":
                 from ..analysis_jobs import command
                 report = await command(c, args)
@@ -195,7 +239,7 @@ class ToolDispatchMixin:
                     set_call_ok(False)
                 if parsed_bg.get("job_id"):
                     record_call_effect("bg_task", {k: parsed_bg.get(k) for k in ("job_id", "status", "focus")})
-                    if str(args.get("action") or "").strip().lower() == "start" and parsed_bg.get("status") == "running":
+                    if str(args.get("action") or "").strip().lower() == "start" and parsed_bg.get("status") in ("running", "accepted"):
                         record_call_effect("status", "queued")
                         _jid_started = str(parsed_bg["job_id"])
                         if _jid_started not in c.started_bg_job_ids:
@@ -688,18 +732,43 @@ class ToolDispatchMixin:
                 c.last_repl_code = code[:24000]
                 c.repl_code_history.append(code[:8000])
                 _sent_before = len(c.sent_files_log_in_turn)
+                from ..capabilities import sdk_availability
                 from ..memory_engine.operational_skills import project
+                from ..workspace_inventory import WorkspaceInventory
+
                 sdk = await project(c, "sandbox_sdk")
                 preferences = [{"task_family": p.task_family, **dict(p.fields)} for p in sdk]
-                record_call_effect("skill_version_ids", [p.skill_id for p in sdk if p.skill_id])
-                record_call_effect("applied_parameters", {"preferences": [
-                    pref for pref, p in zip(preferences, sdk) if p.skill_id]})
+                record_call_effect("skill_shown", [p.skill_id for p in sdk if p.skill_id])
+                _ta_extra_py = ""
+                if getattr(c, "db", None) is not None and hasattr(c.db, "get_setting"):
+                    try:
+                        _ta_extra_py = str(await c.db.get_setting("toster_archive_chats", "") or "")
+                    except Exception:
+                        _ta_extra_py = ""
+                _sc_py = scope_for(c)
+                _is_proj_py = (
+                    getattr(_sc_py, "mode", "") == "project"
+                    or isinstance(getattr(c, "output_target", None), ProjectTarget)
+                )
+                _avail_py = sdk_availability(
+                    chat=c.chat,
+                    chat_id=c.chat_id,
+                    settings=c.settings,
+                    is_owner=c.is_owner,
+                    extra_archive_chats=_ta_extra_py,
+                )
+                _ws_loc_fn = getattr(c.sandbox, "workspace_location", None)
+                _ws_loc = _ws_loc_fn(_sc_py, is_owner=c.is_owner) if callable(_ws_loc_fn) else None
+                work_fence = getattr(c.db, "_work_fence", 0)
+                _ws_before = await asyncio.to_thread(WorkspaceInventory.snapshot, _ws_loc) if _ws_loc else None
                 res = await c.sandbox.execute(
-                    chat_id=scope_for(c),
+                    chat_id=_sc_py,
                     **(c.project_runtime.sandbox_options() if getattr(c, "project_runtime", None) else {}),
                     code=code,
                     context={
                         "preferences": preferences,
+                        "sdk_availability": _avail_py,
+                        "scope_mode": "project" if _is_proj_py else "interactive",
                         "chat_id": c.chat_id,
                         "chat_title": c.chat.get("title") or str(c.chat_id),
                         "sender_id": c.sender_id,
@@ -710,6 +779,17 @@ class ToolDispatchMixin:
                     rpc_handler=self._sandbox_rpc,
                     is_owner=c.is_owner,
                 )
+                if _ws_loc is not None:
+                    _ws_after = await asyncio.to_thread(WorkspaceInventory.snapshot, _ws_loc)
+                    _ws_diff = await asyncio.to_thread(
+                        WorkspaceInventory.diff, _ws_before, _ws_after
+                    )
+                    if _ws_diff.changed or _ws_diff.available:
+                        inventory = _ws_diff.to_dict()
+                        if not _is_proj_py and hasattr(c.db, "_write_lock"):
+                            from ..work_sources import register_changes
+                            inventory["artifact_ids"] = await register_changes(c, _ws_loc, _ws_diff, work_fence)
+                        record_call_effect("workspace_diff", inventory)
                 await c.db.log_audit(
                     "python_repl",
                     chat_id=c.chat_id,
@@ -733,7 +813,7 @@ class ToolDispatchMixin:
                     )
                 _sub_ledger = res.get("sub_rpc_ledger") if isinstance(res.get("sub_rpc_ledger"), list) else []
                 if _sub_ledger:
-                    record_call_effect("sub_rpc_ledger", _sub_ledger[:40])
+                    record_call_effect("sub_rpc_ledger", _sub_ledger[:MAX_RPC_PER_EXEC])
                 raw_parts = []
                 if res.get("stdout"):
                     raw_parts.append(f"STDOUT:\n{res['stdout'][:220000]}")
@@ -844,18 +924,8 @@ class ToolDispatchMixin:
                 p_raw: list[str] = []
                 ref_msg_ids_clean: list[int] = []
                 ref_msg_chat_map: dict[int, int] = {}
-                allowed_ref_cids: list[int] = []
-                art_src_cid = int(c.chat_id)
-                if getattr(c, "is_dm", False):
-                    from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied, resolve_dm_allowed_chat_map
-                    dm_allowed_map = await resolve_dm_allowed_chat_map(c)
-                    allowed_ref_cids = list(dm_allowed_map.keys())
-                    if args.get("source_chat_id") is not None and str(args.get("source_chat_id")).strip() != "":
-                        ok_sc, den_sc, am_sc = await authorize_dm_target_chats(c, source_chat_id=args.get("source_chat_id"))
-                        if not ok_sc:
-                            set_call_ok(False)
-                            return format_dm_access_denied(den_sc or [args.get("source_chat_id")], am_sc)
-                        art_src_cid = ok_sc[0]
+                allowed_ref_cids = []
+                participant_chat = 0
                 include_sender_av_arg = False
                 ref_notes = str(args.get("ref_notes") or "").strip()[:1400]
                 edit_mode_arg = bool(args.get("edit_mode", False))
@@ -886,27 +956,11 @@ class ToolDispatchMixin:
                             media_ids.append(int(xs))
                     ref_urls = [str(u).strip() for u in raw_urls if str(u).strip().startswith(("http://", "https://"))]
                     p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()]
-                    for x in raw_msg_ids:
-                        xs = str(x).strip()
-                        if ":" in xs:
-                            c_part, m_part = xs.split(":", 1)
-                            m_clean = m_part.strip().lstrip("#")
-                            if m_clean.isdigit() and c_part.strip().lstrip("-").isdigit():
-                                src_x = int(c_part.strip())
-                                mid_x = int(m_clean)
-                                if src_x != int(c.chat_id):
-                                    if not getattr(c, "is_dm", False) or src_x not in allowed_ref_cids:
-                                        set_call_ok(False)
-                                        return f"Ошибка: доступ к референсу из чата {src_x} запрещён."
-                                ref_msg_ids_clean.append(mid_x)
-                                ref_msg_chat_map[mid_x] = src_x
-                        else:
-                            m_clean = xs.lstrip("#")
-                            if m_clean.isdigit():
-                                mid_x = int(m_clean)
-                                ref_msg_ids_clean.append(mid_x)
-                                if art_src_cid != int(c.chat_id):
-                                    ref_msg_chat_map[mid_x] = art_src_cid
+                    try:
+                        ref_msg_ids_clean, ref_msg_chat_map, allowed_ref_cids, participant_chat = await _art_sources(c, args, raw_msg_ids)
+                    except (TypeError, ValueError) as exc:
+                        set_call_ok(False)
+                        return f"Ошибка: {exc}"
                     for key, selected, raw_in in (
                         ("ref_msg_ids", ref_msg_ids_clean, raw_msg_ids),
                         ("ref_media_ids", media_ids, raw_mids),
@@ -940,6 +994,8 @@ class ToolDispatchMixin:
                         **({"project_id": target.project_id} if project_art else {}),
                         chat_id=c.chat_id, user_id=c.sender_id, raw_request=prompt, participant_names=p_raw,
                         inputs=inputs, edit_box=edit_box, pack=pack, size=size,
+                        ref_msg_chat_map={str(k): v for k, v in ref_msg_chat_map.items()},
+                        participant_chat_id=participant_chat,
                         ref_msg_ids=ref_msg_ids_clean, ref_media_ids=media_ids, ref_urls=ref_urls,
                     )
                     if twin is not None:
@@ -954,7 +1010,7 @@ class ToolDispatchMixin:
                 ))
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ ({c.sender_name}): {format_quota_denial_reason(q)}"
-                refs_planned = ([f"фото #{mid}" for mid in ref_msg_ids_clean]
+                refs_planned = ([_ref_label(ref_msg_chat_map.get(mid, c.chat_id), mid) for mid in ref_msg_ids_clean]
                                 + [f"сейф#{mid}" for mid in media_ids]
                                 + [f"веб-реф ({url[:45]})" for url in ref_urls]
                                 + [f"аватар {e['name']}" for e in inputs]
@@ -991,6 +1047,7 @@ class ToolDispatchMixin:
                     refs_planned=refs_planned, inputs=inputs, pack=pack, size=size,
                     edit_box=edit_box, mask_bytes=mask_bytes,
                     ref_msg_chat_map=(ref_msg_chat_map or None),
+                    participant_chat_id=participant_chat,
                     allowed_ref_chat_ids=(allowed_ref_cids or None),
                     use_prompt_master=True,
                     as_sticker=as_sticker,
@@ -1045,18 +1102,6 @@ class ToolDispatchMixin:
                 raw_msg_src_s = list(args.get("ref_msg_sources") or [])
                 if raw_msg_src_s:
                     raw_msg_s = list(raw_msg_s) + [s for s in raw_msg_src_s if s not in raw_msg_s]
-                stk_ref_chat_map: dict[int, int] = {}
-                stk_allowed_cids: list[int] = []
-                stk_src_cid = int(c.chat_id)
-                if getattr(c, "is_dm", False):
-                    from ..dm_bridge import authorize_dm_target_chats, format_dm_access_denied, resolve_dm_allowed_chat_map
-                    stk_allowed_cids = list((await resolve_dm_allowed_chat_map(c)).keys())
-                    if args.get("source_chat_id") is not None and str(args.get("source_chat_id")).strip() != "":
-                        ok_sc_s, den_sc_s, am_sc_s = await authorize_dm_target_chats(c, source_chat_id=args.get("source_chat_id"))
-                        if not ok_sc_s:
-                            set_call_ok(False)
-                            return format_dm_access_denied(den_sc_s or [args.get("source_chat_id")], am_sc_s)
-                        stk_src_cid = ok_sc_s[0]
                 if len(raw_msg_s) > 2 or len(raw_mids_s) > 2 or len(raw_urls_s) > 2:
                     return "Ошибка: для стикеров можно передать не больше 2 элементов в каждом из списков ref_msg_ids/ref_media_ids/ref_urls."
                 media_ids: list[int] = []
@@ -1066,27 +1111,11 @@ class ToolDispatchMixin:
                         media_ids.append(int(xs))
                 ref_urls = [str(u).strip() for u in raw_urls_s if str(u).strip().startswith(("http://", "https://"))]
                 p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
-                ref_msg_ids_s: list[int] = []
-                for x in raw_msg_s:
-                    xs = str(x).strip()
-                    if ":" in xs:
-                        c_part, m_part = xs.split(":", 1)
-                        m_clean = m_part.strip().lstrip("#")
-                        if m_clean.isdigit() and c_part.strip().lstrip("-").isdigit():
-                            src_x = int(c_part.strip())
-                            mid_x = int(m_clean)
-                            if src_x != int(c.chat_id) and (not getattr(c, "is_dm", False) or src_x not in stk_allowed_cids):
-                                set_call_ok(False)
-                                return f"Ошибка: доступ к референсу из чата {src_x} запрещён."
-                            ref_msg_ids_s.append(mid_x)
-                            stk_ref_chat_map[mid_x] = src_x
-                    else:
-                        m_clean = xs.lstrip("#")
-                        if m_clean.isdigit():
-                            mid_x = int(m_clean)
-                            ref_msg_ids_s.append(mid_x)
-                            if stk_src_cid != int(c.chat_id):
-                                stk_ref_chat_map[mid_x] = stk_src_cid
+                try:
+                    ref_msg_ids_s, stk_ref_chat_map, stk_allowed_cids, participant_chat = await _art_sources(c, args, raw_msg_s)
+                except (TypeError, ValueError) as exc:
+                    set_call_ok(False)
+                    return f"Ошибка: {exc}"
                 for key, selected, raw_in in (
                     ("ref_msg_ids", ref_msg_ids_s, raw_msg_s),
                     ("ref_media_ids", media_ids, raw_mids_s),
@@ -1121,6 +1150,7 @@ class ToolDispatchMixin:
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
                     thread_id=int(c.delivery_topic or 0),
                     ref_msg_chat_map=(stk_ref_chat_map or None),
+                    participant_chat_id=participant_chat,
                     allowed_ref_chat_ids=(stk_allowed_cids or None),
                 )
                 if getattr(c.quotas, "refund_art", None) is not None and getattr(q, "charged", ""):
@@ -1133,7 +1163,8 @@ class ToolDispatchMixin:
                 if isinstance(renderer.target, ProjectTarget):
                     return await renderer.project_result(c, job)
                 return (
-                    f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
+                    (", ".join(_ref_label(src, mid) for mid, src in stk_ref_chat_map.items()) + " " if stk_ref_chat_map else "")
+                    + f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу."
                 )
 

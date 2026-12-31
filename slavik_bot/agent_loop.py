@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
+from .harness import TurnLedger, capture_call_effects
 from .multimodal_turn import native_for_model
 
 
@@ -51,6 +52,7 @@ class ToolCall:
     exc: BaseException | None = None
     handle: str = ""
     duplicate: bool = False
+    started: bool = False
     extra: dict = field(default_factory=dict)
 
     @property
@@ -152,9 +154,14 @@ class AgentLoop:
         call = ToolCall(wire, str(fn.get("name") or ""), fn.get("arguments", "{}"), {})
         try:
             raw = call.raw_args
-            parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
-            call.args = parsed if isinstance(parsed, dict) else {}
+            parsed = json.loads(raw or "{}") if isinstance(raw, str) else raw
+            if not isinstance(parsed, dict):
+                call.error = f"Ошибка: аргументы {call.name} — требуется объект JSON."
+                call.extra["error_code"] = "invalid_arguments"
+            else:
+                call.args = parsed
         except json.JSONDecodeError as exc:
+            call.extra["error_code"] = "invalid_json"
             call.error = f"Ошибка: аргументы {call.name} — невалидный JSON ({exc.msg})."
         hooks.prepare(call)
         return call
@@ -174,6 +181,8 @@ class AgentLoop:
                 await self.run_batch(batch, hooks)
             elif not await hooks.run_batch(batch, [c for later in batches[i + 1:] for c in later]):
                 for call in [c for later in batches[i:] for c in later]:
+                    if call.started:
+                        continue
                     call.display = call.raw = self.cfg.not_started
                     call.status = "not_started"
                 return
@@ -182,7 +191,7 @@ class AgentLoop:
         unique, twins = {}, []
         for i, call in enumerate(batch):
             key = i
-            if self.cfg.dedupe_in_batch:
+            if self.cfg.dedupe_in_batch and not call.error:
                 key = f"{call.name}:{json.dumps(call.args, ensure_ascii=False, sort_keys=True, default=str)}"
             if key in unique:
                 twins.append((call, unique[key]))
@@ -193,10 +202,11 @@ class AgentLoop:
                                     return_exceptions=self.cfg.isolate_cancel and len(batch) > 1)
         for call, exc in zip(todo, done):
             if isinstance(exc, BaseException):
-                call.exc, call.ok, call.status = exc, False, "failed"
+                call.exc, call.ok = exc, False
+                call.status = "interrupted" if isinstance(exc, asyncio.CancelledError) else "failed"
                 call.display = call.raw = hooks.failure(call, exc)
         for call, twin in twins:
-            call.display, call.raw, call.ok, call.status = twin.display, twin.raw, twin.ok, twin.status
+            call.display, call.raw, call.ok, call.status = twin.display, twin.raw, twin.ok, "replayed"
             call.ms, call.parallel = twin.ms, twin.parallel
 
     async def run_one(self, call, hooks, *, parallel=1):
@@ -207,9 +217,11 @@ class AgentLoop:
         started = time.monotonic()
         try:
             async with (self._sem if parallel > 1 and self._sem else nullcontext()):
+                call.started = True
                 work = hooks.execute(call) if hooks.execute else self.executor.execute_outcome(
                     call.name, call.args, call_id=call.id)
-                out = await asyncio.wait_for(work, timeout=call.timeout_s)
+                with capture_call_effects(call.id, call.effects):
+                    out = await asyncio.wait_for(work, timeout=call.timeout_s)
             call.outcome = out
             if isinstance(out, str):
                 call.display = call.raw = out
@@ -220,6 +232,10 @@ class AgentLoop:
                 call.ok, call.status = bool(getattr(out, "ok", True)), getattr(out, "status", "completed")
                 call.observations = tuple(getattr(out, "observations", ()) or ())
                 call.effects = dict(getattr(out, "side_effects", None) or {})
+        except asyncio.CancelledError as exc:
+            call.exc, call.status = exc, "interrupted"
+            call.ms = int((time.monotonic() - started) * 1000)
+            raise
         except Exception as exc:
             call.exc, call.ok = exc, False
             call.status = "uncertain" if isinstance(exc, asyncio.TimeoutError) and not call.read_only else "failed"
@@ -234,6 +250,9 @@ class AgentLoop:
             call.duplicate = bool(call.signature) and call.signature in self._seen
             self._seen.add(call.signature)
             self.result.steps.append(StepRecord(round_index, call, pt, ct))
+        ledger = getattr(self.ctx, "ledger", None)
+        if isinstance(ledger, TurnLedger):
+            ledger.record_round(round_index, calls)
         tail = hooks.suffix(calls)
         for i, call in enumerate(calls):
             full = call.raw if len(call.raw) >= len(call.display) else call.display

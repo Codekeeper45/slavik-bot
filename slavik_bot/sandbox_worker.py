@@ -27,10 +27,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
+    from . import capabilities as _cap_reg
     from .sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient, install_font_fallback
     from .sandbox_project import ProjectCheckMixin
     from .sandbox_audio_mashup import SandboxAudioMashupMixin
 except ImportError:  # standalone container execution: python3 /app/sandbox_worker.py
+    import capabilities as _cap_reg  # type: ignore[no-redef]
     from sandbox_video_helpers import SandboxVideoHelpersMixin, TavilySandboxClient, install_font_fallback  # type: ignore[no-redef]
     from sandbox_project import ProjectCheckMixin
     from sandbox_audio_mashup import SandboxAudioMashupMixin  # type: ignore[no-redef]
@@ -39,6 +41,7 @@ WORKSPACE = Path("/workspace")
 SKILLS_DIR = Path("/skills")
 STDOUT_CAP = 12000
 STDERR_CAP = 4000
+PROTOCOL_LINE_LIMIT = 8 * 1024 * 1024  # standalone worker, matches sandbox_repl
 
 
 def _setup_protocol_channel() -> tuple[Any, Any]:
@@ -107,6 +110,8 @@ _ACTIVE_EXEC_TOKENS: set[str] = set()
 _ACTIVE_EXEC_THREAD_ID: int = 0
 _EXEC_STATE_LOCK = threading.Lock()
 _CURRENT_IS_OWNER: bool = False
+_CURRENT_SDK_AVAILABILITY: Optional[dict[str, bool]] = None
+_CURRENT_SCOPE_MODE: str = "interactive"
 _RPC_LOCK = threading.Lock()
 
 
@@ -179,48 +184,77 @@ def _rpc_call(method: str, **kwargs: Any) -> Any:
                 return msg.get("result")
 
 
-def _rpc_batch(calls: list[dict[str, Any]], *, max_concurrency: int = 6) -> list[dict[str, Any]]:
-    """Invoke multiple host-side capabilities in a single batch RPC frame (parallel-safe reads run concurrently on host)."""
+def _batch_error(index: int, status: str, reason: str) -> dict:
+    return dict(ok=False, operation_ok=False, transport_ok=False, status=status,
+                error=f"calls[{index}]: {reason}")
+
+
+def _batch_frame(frame: dict) -> list[dict]:
+    _send(frame)
+    while True:
+        line = PROTO_IN.readline()
+        if not line:
+            raise EOFError("Host RPC channel closed")
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("type") != "rpc_batch_res" or msg.get("req_id") != frame["req_id"]:
+            continue
+        if not msg.get("ok"):
+            raise RuntimeError(msg.get("error") or "RPC batch failed")
+        res = msg.get("results")
+        return res if isinstance(res, list) else []
+
+
+def _batch_item(item: Any) -> dict:
+    if isinstance(item, dict) and item.get("method"):
+        return {"method": str(item["method"]), "args": dict(item.get("args") or {})}
+    if isinstance(item, (tuple, list)) and item:
+        args = item[1] if len(item) >= 2 else {}
+        if isinstance(args, dict):
+            return {"method": str(item[0]), "args": args}
+    raise ValueError("некорректный элемент батча")
+
+
+def _rpc_batch(calls: list, *, max_concurrency: int = 6) -> list[dict[str, Any]]:
+    """Split only at the stdio frame limit. The host owns the budget across frames."""
     tok = _require_active_exec_token()
-    req_id = uuid.uuid4().hex[:10]
-    norm_calls: list[dict[str, Any]] = []
-    for item in calls:
-        if isinstance(item, dict) and item.get("method"):
-            norm_calls.append({"method": str(item["method"]), "args": dict(item.get("args") or {})})
-        elif isinstance(item, (tuple, list)) and len(item) >= 1:
-            m = str(item[0])
-            a = dict(item[1]) if len(item) >= 2 and isinstance(item[1], dict) else {}
-            norm_calls.append({"method": m, "args": a})
-        else:
-            raise ValueError("Каждый элемент api.batch должен быть (method, kwargs_dict) или api.defer.<method>(...)")
-    if not norm_calls:
-        return []
+    concurrency = max(1, min(6, int(max_concurrency if max_concurrency is not None else 6)))
+    results = []
     with _RPC_LOCK:
-        _send(
-            {
-                "type": "rpc_batch",
-                "exec_id": tok,
-                "req_id": req_id,
-                "calls": norm_calls,
-                "max_concurrency": max(1, min(6, int(max_concurrency or 6))),
-            }
-        )
-        while True:
-            line = PROTO_IN.readline()
-            if not line:
-                raise RuntimeError("Host RPC channel closed")
-            line = line.strip()
-            if not line:
+        while len(results) < len(calls):
+            start = len(results)
+            frame = dict(type="rpc_batch", exec_id=tok, req_id=uuid.uuid4().hex[:10], calls=[],
+                         offset=start, max_concurrency=concurrency)
+            size = len(json.dumps(frame, ensure_ascii=False).encode()) + 1
+            for i in range(start, len(calls)):
+                try:
+                    item = _batch_item(calls[i])
+                    size += len(json.dumps(item, ensure_ascii=False, default=str).encode()) + (2 if i > start else 0)
+                    if size > PROTOCOL_LINE_LIMIT:
+                        raise ValueError("превышен размер строки RPC")
+                except (TypeError, ValueError, RecursionError) as exc:
+                    if i == start:
+                        results.append(_batch_error(i, "not_started", str(exc)))
+                    break
+                frame["calls"].append(item)
+            if not frame["calls"]:
                 continue
+            end = start + len(frame["calls"])
             try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("type") == "rpc_batch_res" and msg.get("req_id") == req_id:
-                if not msg.get("ok"):
-                    raise RuntimeError(msg.get("error") or "RPC batch failed")
-                res = msg.get("results")
-                return list(res) if isinstance(res, list) else []
+                rows = _batch_frame(frame)
+            except (EOFError, OSError) as exc:
+                # The in-flight frame might have committed mutations. Never resend it.
+                results.extend(_batch_error(i, "uncertain" if i < end else "not_started", str(exc))
+                               for i in range(start, len(calls)))
+                break
+            for j in range(end - start):
+                if j < len(rows) and isinstance(rows[j], dict):
+                    results.append(rows[j])
+                else:
+                    results.append(_batch_error(start+j, "uncertain", "отсутствует результат RPC"))
+    return results
 
 
 class _DeferProxy:
@@ -254,10 +288,27 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         return _rpc_call(str(method), **kwargs)
 
     def batch(self, calls: list[Any], *, max_concurrency: int = 6) -> list[dict[str, Any]]:
-        """Execute multiple RPC calls in one round-trip; pure read-only calls run concurrently on the host (up to 6).
+        """Execute multiple RPC calls in input order; pure read-only calls run concurrently on the host (up to 6).
         Accepts tuples `(method, kwargs_dict)` or `api.defer.<method>(...)` objects.
-        Returns a list of `{"ok": bool, "result": ..., "error": ...}` in input order."""
+        Returns one row per input: ok, transport_ok, operation_ok, status, result/error."""
         return _rpc_batch(list(calls or []), max_concurrency=max_concurrency)
+
+    def batch_create(self, items, title="", plan_id=""):
+        """Start a 1-based manifest. Returns a dict with batch_id and revision."""
+        return _rpc_call("batch_create", items=list(items), title=title, plan_id=plan_id)
+
+    def batch_record(self, batch_id, item_id, status, output_refs=None, metrics=None, error_code=None):
+        """Record one attempt. completed / failed are reports, file sizes are measured by the host."""
+        return _rpc_call("batch_record", batch_id=batch_id, item_id=item_id, status=status,
+                         output_refs=output_refs, metrics=metrics, error_code=error_code)
+
+    def batch_record_many(self, batch_id, records):
+        """One atomic RPC for a sequence of dicts with item_id, status and optional output_refs/metrics/error_code."""
+        return _rpc_call("batch_record_many", batch_id=batch_id, records=list(records))
+
+    def batch_status(self, batch_id):
+        """Read all indexed records and recheck /workspace files on the host."""
+        return _rpc_call("batch_status", batch_id=batch_id)
 
     # --- AI & Generation ---
     def generate_image(
@@ -2186,79 +2237,82 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
     # Video & Audio Studio SDK methods live in SandboxVideoHelpersMixin (sandbox_video_helpers.py).
 
     def help_api(self, topic: str = "") -> str:
-        """Inspect available sandbox helpers. Pass a function name or keyword (e.g. help_api('ocr_boxes') or help_api('font')) for exact signature & docstring."""
+        """Inspect available sandbox helpers. Pass a function name or keyword (e.g. help_api('ocr_boxes') or help_api('audio_stats')) for exact signature & docstring."""
         import inspect as _inspect
 
+        eff_avail = _CURRENT_SDK_AVAILABILITY
+        eff_scope = (_CURRENT_SCOPE_MODE or "interactive").strip().lower()
         q = str(topic or "").strip().lower()
         if q:
             matches: list[str] = []
             for name in sorted(dir(self)):
                 if name.startswith("_"):
                     continue
+                spec = _cap_reg.resolve_capability(name)
+                if spec is not None and ("python" not in spec.transports or not _cap_reg.is_capability_available(spec, eff_avail)):
+                    continue
                 fn = getattr(self, name, None)
                 if not callable(fn):
                     continue
                 doc = (_inspect.getdoc(fn) or "").strip()
                 if q == name.lower() or q in name.lower() or q in doc.lower():
-                    try:
-                        sig = str(_inspect.signature(fn))
-                    except Exception:
-                        sig = "(...)"
-                    matches.append(f"{name}{sig}\n  {doc}")
+                    if spec is not None and spec.signature:
+                        sig_line = spec.signature
+                        if spec.returns:
+                            sig_line += " -> {" + ", ".join(spec.returns) + "}"
+                    else:
+                        try:
+                            sig_line = f"{name}{_inspect.signature(fn)}"
+                        except Exception:
+                            sig_line = f"{name}(...)"
+                    matches.append(f"{sig_line}\n  {doc}")
             if matches:
                 return "\n\n".join(matches[:12])
             return f"Метод '{topic}' не найден. Вызови help_api() для общего списка или env_info() для списка библиотек/шрифтов."
+
+        sdk_catalog = _cap_reg.render_python_sdk_catalog(
+            availability=eff_avail,
+            scope=eff_scope,
+            detail="full",
+        )
+        ta_ok = bool(eff_avail.get("toster_archive", False)) if eff_avail is not None else False
+        art_ok = bool(eff_avail.get("allow_art", True)) if eff_avail is not None else True
+        voice_ok = bool(eff_avail.get("allow_voice", True)) if eff_avail is not None else True
+        stickers_ok = bool(eff_avail.get("allow_stickers", True)) if eff_avail is not None else True
+
         methods = [
+            sdk_catalog,
             "=== ПРАВИЛО ЧИСТОГО ХАРНЕСА: НИЧТО не отправляется в чат само! ===",
             "save_image(fig_or_img, filename='') / show(...) — ТОЛЬКО локальное сохранение в /workspace (НЕ шлёт в Telegram!).",
-            "check_project(path,commands=[['python','-m','pytest','-q']]) проверяет дерево или ZIP, синтаксис Python, импорты и запускает заданные проверки в песочнице. По умолчанию без запуска.",
-            "package_files(paths, output='') -> пакует файлы/папки в проверенный ZIP в корне /workspace (sha256, archive_verified) · inspect_artifact(path) -> факты по ZIP/картинке/видео/PDF/HTML/SVG/коду · look(path,crop=None,label='',pin=False) / observe → img#N · render_preview(path, output='', viewport=None, pages=None, full_page=False, observe=False, actions=None, wait_ms=None) -> PNG-превью для SVG/PDF/HTML(изолированный headless-браузер без сети с JS + console_errors/page_errors/overflow_x/missing_local_assets -> фолбэк WeasyPrint)/видео/GIF.",
-            "Отправка в чат — строго явные: send_photo(path, caption='', replace_msg_id=0) / send_album(paths, caption='') [2..10 фото/видео одним сообщением] / send_file(path, caption='', filename='', as_gif=False, replace_msg_id=0) / send_voice(text) / send_sticker(doc_id) / send_sticker_file(path).",
-            "=== Компьютерное зрение, OCR, шрифты и визуальная проверка (внутри Python!) ===",
-            "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) -> точные bbox слов {text, x, y, w, h, conf} за 0.2с!",
-            "inpaint_region(img_or_path, boxes=[(x,y,w,h)], radius=3, method='telea') -> OpenCV бесшовное удаление текста с сохранением фона!",
-            "find_fonts(query='', style='', cyrillic=True) -> поиск установленных кириллических шрифтов (Liberation/Noto/PT/Roboto/DejaVu/Anton)!",
-            "draw_grid(img_or_path, step=50) -> координатная сетка · make_contact_sheet(paths, cols=3) -> пронумерованный лист [1..9] для 1-шаговой проверки.",
-            "inspect_image(path_or_msg_id, question=...) / vision(path_or_msg_id, question=...) -> визуальный осмотр картинки из /workspace или #msg_id прямо из Python!",
-            "ocr_vlm(path_or_msg_id, hint='') / inspect_pdf(path_or_msg_id, question='') -> нейросетевой OCR (стилизованный шрифт/мемы/стикеры) и нативный разбор PDF/сканов/таблиц через Meta Muse Ember!",
-            "env_info() -> все установленные Python-библиотеки (cv2, PIL, scipy, skimage, pytesseract, fitz, cairosvg, weasyprint, pydub, reportlab, pandas, seaborn...), CLI-утилиты и шрифты.",
-            "=== AI & Web (SSRF-safe) ===",
-            "generate_image(prompt, refs=None, use_prompt_master=True) -> возвращает локальный путь /workspace/... (НЕ шлёт сам!)",
-            "llm(prompt, model='') / transcribe_audio(path_or_msg_id) / clean_plot_label(name, max_len=32)",
-            "media_index(url_or_msg_id) → media_status(key) → media_find(key, query) → media_clip(key, start, end): моменты из стримов/длинных видео (скилл stream_moments)",
-            "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / tavily.* / web_digest_link(url)",
-            "web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / web_inspect_image(url) / fetch_url(url) / fetch_file(url, filename='', referer='') [алиас download_file — скачать ЛЮБОЙ публичный файл до 48МБ в /workspace → send_file(path)]",
-            "=== Чат, история, медиа и стикерпаки (только CHAT_ID) ===",
-            "compare_records(rows, entity=..., feature=...) -> сравнение групп по периодам с источниками, пробелами и противоречиями",
-            "chat_sql(sql, params=None, limit=200) -> мгновенный SELECT по всей локальной истории chat_messages (~10мс вместо chat_recent!) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7) -> живые курсы с UTC-меткой!",
-            "chat_topics() / chat_oldest() / chat_recent(limit=200) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
-            "=== Видео-студия FFmpeg, музыка под бит, скачивание, зрение видео, озвучка и арты в /workspace (read_skill('video_studio')) ===",
-            "download_media(source, filename='', start_sec=0, end_sec=0, max_height=720, audio_only=False) — YouTube (download_ranges!), TikTok, X, Instagram, SoundCloud, #msg_id, vault:ID",
-            "search_music(query, limit=6, source='youtube'|'soundcloud') / download_audio(query_or_url, filename='', start_sec=0, end_sec=0) — поиск и скачивание ЛЮБОЙ музыки, треков, ремиксов и edit audio прямо в /workspace!",
-            "detect_beats(audio_path, start_sec=0, end_sec=0) -> BPM, точный таймкод главного дропа drop_sec, beats, strong_beats и suggested_cuts!",
-            "make_edit_clip(src, dst, duration, motion='zoom_punch'|'shake_hit'|'whip_pan_left'|'whip_pan_right'|'dramatic_push'|'slow_zoom_out'|'pulse_beat', color_grade='yandere_crimson'|'bw_crimson'|'dark_anime'|'cyber_neon'|'warm_vintage', flash_in=True, flash_color='white'|'crimson', rgb_split=True, text='...') — динамичный 30fps клип из фото ИЛИ видео!",
-            "build_beat_edit(scenes, audio_path, dst, audio_start=0, voiceover_path='', voiceover_start=0) — сборщик эпичного TikTok/AMV-эдита под бит за 1 вызов!",
-            "build_sentence_mashup(clips, dst, backing_audio_path='', backing_start=0, word_gap=0.10, phrase_pause=0.30, crossfade_ms=40, audio_glue=True) — плавный музыкальный sentence-mixing мешап с паузами, кроссфейдами, ВИДИМЫМИ переходами и караоке!",
-            "search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst, gap_sec=0.22) / dub_video(src_video, lines, dst, mode='duck'|'replace', burn_subs=True) — поиск голосов Fish Audio s3-pro-free (включая каст персонажей нейрошоу Тостера!) и многоголосая озвучка/дубляж видео!",
-            "kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, observe=False, **args) / kimo_reset() — внешний Rust MCP-видеоредактор Kimo (550+ команд: многослойный таймлайн, кейфреймы, частицы, цветокор, титры, рендер кадра для самопроверки)!",
-            "fetch_archive_words(text='', speaker='', lines=[{speaker, text}], fresh=False) → готовые прослушанные клипы КАЖДОГО слова из архива Тостера (недостающие — на живом видеофоне персонажа; fresh=True — другие моменты) · load_mashup_clips(msg_id=0) — загрузить *_clips.json прошлого ролика для быстрой правки · mark_bad_archive_clip(video_id, start_sec, speaker, reason='') — запомнить битый/чужой клип в bad_speakers.json · verify_mashup_speakers(clips) · trim_to_words(path, text, dst='') · build_song_mashup(clips, song_path, dst, lyrics=None, minus_path='', melody=True, beat_zoom=True) · fetch_synced_lyrics(title, artist) · verify_mashup(path, expected_text)",
-            "youtube_find_windows(url, query) / toster_archive_query(action='search'|'find'|'words'|'sql'|'read'|'videos'|'schema', ...) — поиск реплик и точных таймкодов отдельных слов @TosterScriptTwo с video_id/start_sec/end_sec",
-            "inspect_video(target, question='', start_sec=0, end_sec=0) — нативный просмотр видео+аудио в динамике (Meta Muse Ember) + речь (STT)",
-            "extract_frames(video_path, timestamps=None, count=6, contact_sheet=True, observe=False) — нарезка кадров + контакт-лист с таймкодами для inspect_image/ocr_boxes",
-            "generate_art_to_file(prompt, participant_names=[], pack=auto|exact|pairs|triples, size=WxH, edit_box=[x1,y1,x2,y2], mask_path=..., observe=False, review=auto|always|off, filename='', refs=..., ref_msg_ids=..., ref_media_ids=..., ref_urls=..., ref_notes='', aspect_ratio='') / generate_arts_to_files(items=[{prompt, filename, ...}], concurrency=3) [1..6 артов параллельно за 1 RPC!] / tts_to_file(text, filename='', voice_id='') — прямо в /workspace без спама в чат!",
-            "probe_media / preflight_verify_media / ffmpeg_run / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio(..., mode='replace'|'mix'|'duck') / make_video_sticker / convert_media",
-            "send_video(path, caption='', as_circle=False, as_gif=False, as_document=False, codec='h264', spoiler=False) — стриминг MP4+thumb, кружок, GIF, WebM-стикер или точный контейнер (.mkv/.webm/.mov)",
-            "download_chat_media(msg_id, filename='', offset=0, length=0) / list_avatars(user_ref='sender',limit=12,cursor='') / download_avatar(user_ref='sender',index=0,ref='',filename='') / download_avatars(refs) / make_ref_board(refs,labels=None,layout='row',tile_px=0,output='') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
-            "make_sticker_webp(src_path, ...) / video_to_gif(src_path, ...) / video_to_webm_sticker(src_path, ...) — все локальные в /workspace!",
-            "=== Память, Медиа-сейф, Скиллы и действия ===",
-            "save_media(source, title, tags, note) / list_media(query='') / send_saved_media(media_id, caption='')",
-            "reply_to_message(...) / send_message(...) / edit_my_message(...) / delete_my_message(...) / react(msg_id, emoji) / send_poll(...) / send_dice(...)",
-            "list_skills() / read_skill(name) / get_tool_result('res#N') / propose_skill(...) / help_api('имя_функции')",
-            "=== Параллельный батч и расширенные RPC-возможности (Sandbox v2) ===",
-            "api.batch([api.defer.web_search(query='...'), api.defer.chat_search(query='...')], max_concurrency=6) — истинно параллельное выполнение read-only RPC за 1 round-trip!",
-            "dossier(action='read'|'list'|'update'|'link', ...) / reverse_image_search(source_msg_id=..., file_path=..., frame_secs=[...], providers=['saucenao','ascii2d','yandex']) / identify_audio(target) / video_search(query) / chat_analytics(...) / style_consult(mode='theory'|'world', facts='...')",
-            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 80 RPC/запуск, до 4 отправок медиа за ход. НИКОГДА не делай glob('/**', recursive=True) по корню / (вешает контейнер на 90с!) — ищи только в /workspace и /skills.",
+            "stage_media(source, filename='') — подготовка входного медиа из сообщения чата ({'kind':'message','msg_id':...} / '#9259'), сейфа ({'kind':'vault','media_id':...} / 'vault:ID') или аватара ({'kind':'avatar','user':...,'index':0} / 'A-1') в /workspace с sha256, mime, source и probe.",
+            "audio_stats(paths, pitch=False) — физические метрики аудио (decoded, duration_sec, sample_rate, channels, rms_dbfs, peak_dbfs, clipped_samples, silence.ratio при -55 dBFS, и YIN pitch.median_hz / voiced_fraction при pitch=True).",
+            "check_project(path, commands=[['python','-m','pytest','-q']]) проверяет дерево или ZIP, синтаксис Python, импорты и запускает заданные проверки в песочнице. По умолчанию без запуска.",
+            "package_files(paths, output='') -> пакует файлы/папки в проверенный ZIP в корне /workspace (sha256, archive_verified) · inspect_artifact(path) -> факты по ZIP/картинке/видео/PDF/HTML/SVG/коду · look(path, crop=None, label='', pin=False) / observe → img#N · render_preview(path, output='', viewport=None, pages=None, full_page=False, observe=False, actions=None, wait_ms=None) -> PNG-превью для SVG/PDF/HTML/видео/GIF.",
+            "=== Компьютерное зрение, OCR, шрифты и локальные утилиты ===",
+            "ocr_boxes(img_or_path, lang='rus+eng', min_conf=25) · inpaint_region(img_or_path, boxes=[(x,y,w,h)]) · find_fonts(query='', style='', cyrillic=True) · draw_grid(img_or_path, step=50) · make_contact_sheet(paths, cols=3) · clean_plot_label(name, max_len=32) · env_info()",
+            "inspect_image(path_or_msg_id, question=...) / vision(...) · ocr_vlm(target, hint='') · inspect_pdf(target, question='')",
+            "=== Чат, история, веб и аналитика (только CHAT_ID) ===",
+            "compare_records(rows, entity=..., feature=...) · chat_sql(sql, params=None, limit=200) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7)",
+            "chat_topics() / chat_oldest() / chat_recent(limit=100) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
+            "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / fetch_url(url) / fetch_file(url, filename='', referer='')",
+            "=== Видео и аудио локальный монтаж (read_skill('video_studio')) ===",
+            "probe_media(path) / audio_stats(paths, pitch=False) / preflight_verify_media(path) / ffmpeg_run(args) / extract_frames(video_path, ...) / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio / make_video_sticker / convert_media",
+            "detect_beats(audio_path) / make_edit_clip(...) / build_beat_edit(...) / build_sentence_mashup(...) / kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, observe=False, **args)",
         ]
+        if voice_ok:
+            methods.append("tts_to_file(text, filename='', voice_id='') / search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst) / dub_video(src_video, lines, dst)")
+        if art_ok:
+            methods.append("generate_art_to_file(prompt, filename='', refs=None, ...) / generate_arts_to_files(items, concurrency=3)")
+        if ta_ok:
+            methods.append("toster_archive_query(action='search'|'find'|'words'|'sql'|'read'|'videos'|'games'|'compare'|'schema', ...) / fetch_archive_words(text='', speaker='', lines=[...], fresh=False)")
+        if stickers_ok:
+            methods.append("make_sticker_webp(src_path, ...) / video_to_webm_sticker(src_path, ...) / send_sticker(doc_id) / send_sticker_file(path)")
+        methods.extend([
+            "=== Серии 1..N и параллельные RPC ===",
+            "api.batch_create(items, title='', plan_id='') → batch_id; api.batch_record(batch_id, item_id, status, output_refs=None, metrics=None, error_code=None); api.batch_record_many(batch_id, records); api.batch_status(batch_id).",
+            "api.batch([api.defer.web_search(query='...'), api.defer.chat_search(query='...')], max_concurrency=6) — параллельное выполнение read-only RPC с гарантией len(results) == len(calls).",
+            "Лимиты: 1024 МБ RAM, 2 CPU, 250 МБ /workspace, до 80 RPC/запуск, до 4 отправок медиа за ход. Ищи файлы внутри /workspace и /skills, без glob('/**', recursive=True).",
+        ])
         return "Available sandbox capabilities:\n- " + "\n- ".join(methods)
 
 
@@ -2351,13 +2405,13 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "compare_records", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "fetch_file", "download_file", "download_media", "search_music", "download_audio", "detect_beats",
+            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "fetch_file", "download_file", "stage_media", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",
             "mark_bad_archive_clip", "verify_mashup_speakers", "load_mashup_clips",
             "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "dub_video",
             "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
             "inspect_video", "youtube_find_windows",
-            "generate_art_to_file", "generate_arts_to_files", "tts_to_file", "toster_archive_query", "probe_media",
+            "generate_art_to_file", "generate_arts_to_files", "tts_to_file", "toster_archive_query", "probe_media", "audio_stats",
             "preflight_verify_media", "ffmpeg_run", "extract_frames", "trim_media", "ken_burns_clip",
             "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
             "make_video_sticker", "convert_media",
@@ -2367,6 +2421,7 @@ def main() -> None:
             "make_contact_sheet", "make_ref_board", "list_avatars", "download_avatar", "download_avatars", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
             "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",
+            "batch_create", "batch_record", "batch_record_many", "batch_status",
             "call", "batch", "dossier", "reverse_image_search", "identify_audio", "video_search", "chat_analytics", "style_consult",
         )
         if k in ns
@@ -2410,11 +2465,14 @@ def main() -> None:
         if req.get("type") != "exec":
             continue
 
-        global _CURRENT_IS_OWNER, _ACTIVE_EXEC_THREAD_ID
+        global _CURRENT_IS_OWNER, _CURRENT_SDK_AVAILABILITY, _CURRENT_SCOPE_MODE, _ACTIVE_EXEC_THREAD_ID
         exec_id = str(req.get("id", "0"))
         code = str(req.get("code", ""))
         ctx = req.get("context") or {}
         _CURRENT_IS_OWNER = bool(ctx.get("is_owner", False))
+        raw_avail = ctx.get("sdk_availability")
+        _CURRENT_SDK_AVAILABILITY = {str(k): bool(v) for k, v in raw_avail.items()} if isinstance(raw_avail, dict) else None
+        _CURRENT_SCOPE_MODE = "project" if str(ctx.get("scope_mode") or "").strip().lower() == "project" else "interactive"
         with _EXEC_STATE_LOCK:
             _ACTIVE_EXEC_TOKENS.add(exec_id)
             _ACTIVE_EXEC_THREAD_ID = threading.get_ident()

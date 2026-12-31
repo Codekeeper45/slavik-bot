@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 from .turn_state import TurnState
+from .tool_domains.schemas import WORK_PLAN
+from .work_projection import context_work_facts
+from .work_state import BATCH_METHODS
+from .harness import TurnLedger
+from .sandbox_repl import scope_for
 from .tg_base import (
     Any,
     MAX_TOOL_STEPS,
@@ -9,7 +14,6 @@ from .tg_base import (
     TOOL_SCHEMAS,
     ToolExecutor,
     asyncio,
-    choose_adaptive_reasoning_effort,
     edit_draft,
     emit_event,
     format_post_tool_director_note,
@@ -26,6 +30,18 @@ from .analysis_jobs import JOB
 from . import flight
 
 
+def _main_suffix(ledger: TurnLedger, sent_ids=()) -> str:
+    """Project the committed round plus confirmed receipt IDs across this turn."""
+    if not ledger.rounds:
+        return ""
+    ids = set(sent_ids)
+    ids.update(a["msg_id"] for a in ledger.artifacts)
+    for batch in ledger.rounds:
+        for fact in batch.calls:
+            ids.update(fact.receipt_ids)
+    return ledger.rounds[-1].format_suffix(ids)
+
+
 async def run_turn_loop(self, ts: TurnState) -> None:
 
     ts.final_text = ""
@@ -40,6 +56,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
     ts.python_runs: list[dict[str, Any]] = []
     ts.reasoning_parts: list[str] = []
     tool_msg_handles: dict[int, str] = {}
+    work_handles: set[str] = set()
     ts.err_txt = ""
     ts.suppressed_reason = ""
     ts.sent_receipts: list[dict[str, Any]] = []
@@ -63,6 +80,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
         if not _hidden_tools
         else [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") not in _hidden_tools]
     )
+    turn_tools = [*turn_tools, WORK_PLAN]
     if ts.tctx.memory_engine is not None:
         from .tool_domains.schemas import MANAGE_OPERATIONAL_SKILL
         turn_tools = [*turn_tools, MANAGE_OPERATIONAL_SKILL]
@@ -140,7 +158,6 @@ async def run_turn_loop(self, ts: TurnState) -> None:
 
     def _main_prepare(call) -> None:
         if call.error:
-            call.error = call.error + " Повтори вызов с корректным JSON."
             return
         call.read_only = ToolExecutor.is_read_only_call(call.name, call.args)
         _is_archive_scan_poll = (
@@ -154,14 +171,19 @@ async def run_turn_loop(self, ts: TurnState) -> None:
             call.signature = normalize_tool_signature(call.name, call.args)
 
     def _main_timeout(call) -> float:
-        base_to = 600.0 if call.name == "video_director" else (420.0 if call.name == "python_repl" else 150.0)
+        # Large Telegram videos need up to 115s for download before visual analysis.
+        base_to = (210.0 if call.name == "inspect_video" else
+                   600.0 if call.name == "video_director" else
+                   420.0 if call.name == "python_repl" else 150.0)
         if call.name == "toster_archive" and str(call.args.get("action") or "").lower() in ("mashup", "scan"):
             base_to = 420.0      # words + build + ear check + send in one call; scan waits 240 s of its reading
         rem_wall = MAX_TURN_WALL_SEC - (time.monotonic() - turn_t0)
         return max(8.0, min(base_to, rem_wall + 12.0))
 
     def _main_execute(call):
-        call.extra["sent_before"] = set(ts.tctx.sent_msg_ids_in_turn)
+        if not call.read_only:
+            call.extra["sent_before"] = set(ts.tctx.sent_msg_ids_in_turn)
+            call.extra["artifact_start"] = len(ts.tctx.ledger.artifacts)
         return ts.executor.execute_outcome(call.name, call.args, call_id=call.id)
 
     def _main_failure(call, exc: BaseException) -> str:
@@ -171,7 +193,15 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
                 if callable(_get_env_st):
                     try:
-                        _env_after = _get_env_st(ts.chat_id, is_owner=ts.eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
+                        _env_after = _get_env_st(
+                            scope_for(ts.tctx),
+                            is_owner=ts.eff_is_owner,
+                            max_turn_sec=MAX_TURN_WALL_SEC,
+                            chat=ts.chat,
+                            settings=self.settings,
+                            extra_archive_chats=_ta_extra_turn,
+                            output_target=ts.tctx.output_target,
+                        )
                         out_val += f"\n[СРЕДА КОНТЕЙНЕРА: ⚠️ контейнер перезапущен (переменные RAM сброшены, файлы /workspace сохранены) | {_env_after}]"
                     except Exception:
                         pass
@@ -183,11 +213,17 @@ async def run_turn_loop(self, ts: TurnState) -> None:
 
     async def _main_on_done(call) -> None:
         finding = None
+        if not call.read_only and "sent_before" in call.extra:
+            sent = set(ts.tctx.sent_msg_ids_in_turn) - call.extra["sent_before"]
+            artifacts = ts.tctx.ledger.artifacts[call.extra["artifact_start"]:]
+            media = [a["msg_id"] for a in artifacts if a["msg_id"] > 0]
+            if call.exc and media:
+                call.effects.setdefault("sent_media_ids", []).extend(media)
+            sent.update(media)
+            call.extra["sent_ids"] = sorted(mid for mid in sent if mid > 0)
         if call.exc is None:
             finding = call.effects.get("finding")
             if not call.read_only:
-                sent_before = call.extra.get("sent_before") or set()
-                call.extra["sent_ids"] = sorted(set(ts.tctx.sent_msg_ids_in_turn) - sent_before)
                 _fn_dst = str(call.name or "")
                 _pa_dst = call.args if isinstance(call.args, dict) else {}
                 if _fn_dst == "reply_to_message":
@@ -218,6 +254,10 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 call.display += "\n[" + info + "]"
             except Exception as err:
                 log.debug("Research unavailable: %s", type(err).__name__)
+        if call.read_only and call.name not in ("work_plan", "get_tool_result"):
+            full = call.raw or call.display or ""
+            ts.tctx.bg_turn_findings.append(dict(tool=call.name, args=str(call.raw_args)[:280],
+                ok=bool(call.ok), handle=call.handle, content=full[:6000], full_len=len(full)))
         flight.record(
             "tool." + call.name,
             dict(
@@ -295,7 +335,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 except (asyncio.CancelledError, Exception):
                     pass
 
-    def _main_suffix(calls) -> str:
+    def _step_suffix(calls) -> str:
         nonlocal progress_nudged, budget_time_nudged
         _elapsed_turn = time.monotonic() - turn_t0
         _rem_turn = MAX_TURN_WALL_SEC - _elapsed_turn
@@ -313,16 +353,10 @@ async def run_turn_loop(self, ts: TurnState) -> None:
             budget_time_nudged=budget_time_nudged,
         )
         tail = _meta_suffix or ""
-        last_c = calls[-1]
-        _dlv_all = sorted(set(int(x) for x in (ts.tctx.sent_msg_ids_in_turn or ()) if int(x or 0) > 0))
-        if last_c.extra.get("sent_ids") and last_c.name != "chat_update":
-            tail += (
-                "\n[TurnLedger: в этом ходе уже доставлены в чат сообщения "
-                + str(_dlv_all or last_c.extra["sent_ids"])
-                + "; повторная отправка того же содержания не требуется]"
-            )
-        elif last_c.status == "queued":
-            tail += "\n[TurnLedger: фоновая операция принята в очередь]"
+        tail += _main_suffix(ts.tctx.ledger, ts.tctx.sent_msg_ids_in_turn)
+        work_facts = context_work_facts(ts.tctx)
+        if work_facts:
+            tail += "\n" + work_facts
         _search_tools_set = ("web_search", "web_image_search", "web_research", "chat_search", "chat_ant_search", "hybrid_search")
         _search_calls_so_far = sum(
             1 for st_s in ts.trace_steps if str(st_s.get("tool") or "") in _search_tools_set
@@ -338,7 +372,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
         execute=_main_execute,
         on_done=_main_on_done,
         busy=_main_typing_busy,
-        suffix=_main_suffix,
+        suffix=_step_suffix,
     )
 
     try:
@@ -366,8 +400,9 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 })
             main_loop.compact()
 
-            step_effort = choose_adaptive_reasoning_effort(
-                ts.effort, default_effort=self.settings.default_reasoning_effort,
+            from .llm_base import consume_step_effort
+            step_effort = consume_step_effort(
+                ts.tctx, ts.effort, step, self.settings.default_reasoning_effort, allow_resume=True,
             )
             ts.last_effort_chosen = step_effort
             # Join at the model boundary, independent of which tool ended the
@@ -426,9 +461,10 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 self._historical_voice.update(director_ok=bool(ts._sc_delivery_stage))
             if ts.llm_rounds == 0 and ts.first_llm_started_ms == 0:
                 ts.first_llm_started_ms = max(0, int((time.monotonic() - ts._pre_t0) * 1000))
+            step_tools = None if last_step else turn_tools
             res = await main_loop.complete(
                 model=ts.model,
-                tools=None if last_step else turn_tools,
+                tools=step_tools,
                 tool_choice="auto",
                 temperature=ts.temp,
                 reasoning_effort=step_effort,
@@ -460,6 +496,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
             ts.total_ms += res["latency_ms"]
             ts.llm_rounds += 1
 
+            cache_metrics = ts.tctx.ledger.record_llm_step(ts.static_sys, step_tools, res)
             tcalls = res.get("tool_calls") or []
             step_reasoning = str(res.get("reasoning") or "").strip()
             if step_reasoning:
@@ -479,6 +516,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                     "cached_tokens": res.get("cached_tokens_opt") if res.get("cached_tokens_reported") else None,
                     "cached_tokens_reported": bool(res.get("cached_tokens_reported", False)),
                     "prefix_hash": ts.tctx.ledger.prefix_hash,
+                    **cache_metrics,
                     "completion_tokens": res["completion_tokens"],
                     "finish_reason": str(res.get("finish_reason") or ""),
                     "tool_calls": [((tc.get("function") or {}).get("name", "")) for tc in tcalls],
@@ -629,6 +667,7 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                                 model=ts.model, tools=None, temperature=ts.temp, reasoning_effort="low",
                                 max_tokens=3072, session_key=f"chat_{ts.chat_id}", allow_empty=False,
                             )
+                            ts.tctx.ledger.record_llm_step(ts.static_sys, None, res_pol)
                             ts.total_pt += int(res_pol.get("prompt_tokens") or 0)
                             ts.total_cat += int(res_pol.get("cached_tokens") or 0)
                             ts.total_ct += int(res_pol.get("completion_tokens") or 0)
@@ -683,12 +722,22 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                     ts.tool_errors_count += 1
                 if call.duplicate:
                     ts.duplicate_tool_calls += 1
+                # turn_traces feeds chat-wide recent actions and recall(my_trace).
+                # Keep work payloads in the scoped store and the current turn only.
+                work_call = fn == "work_plan" or any(
+                    rpc.get("method") in BATCH_METHODS for rpc in call.effects.get("sub_rpc_ledger", ())
+                )
+                if fn == "get_tool_result":
+                    handle = str(call.args.get("handle") or call.args.get("ref_key") or "")
+                    work_call |= handle in work_handles
+                if work_call and call.handle:
+                    work_handles.add(call.handle)
                 if fn == "python_repl":
                     _sb_fx = call.effects.get("sandbox_timing") if isinstance(call.effects, dict) else None
                     if isinstance(_sb_fx, dict):
                         ts.sandbox_boot_ms_total += max(0, int(_sb_fx.get("boot_ms") or 0))
                     py_code = str(call.args.get("code") or "")
-                    if py_code.strip():
+                    if py_code.strip() and not work_call:
                         ts.python_runs.append({
                             "code": py_code[:4000],
                             "ok": tc_ok,
@@ -698,14 +747,18 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 ts.trace_steps.append({
                     "step": step + 1,
                     "tool": fn,
-                    "args": str(call.raw_args)[:600],
-                    "args_obj": call.args if isinstance(call.args, dict) else {},
-                    "out": clean_out_tr,
+                    "args": "" if work_call else str(call.raw_args)[:600],
+                    "args_obj": call.args if not work_call and isinstance(call.args, dict) else {},
+                    "out": "" if work_call else clean_out_tr,
                     "ms": call.ms,
                     "ok": tc_ok,
                     "status": call.status,
                     "dup": call.duplicate,
                     "parallel_batch": call.parallel,
+                    "skill_shown": call.effects.get("skill_shown", []),
+                    "skill_applied": (call.effects.get("skill_version_ids", [])
+                                      if tc_ok and fn != "manage_operational_skill"
+                                      and call.effects.get("applied_parameters") else []),
                     "sent_ids": call.extra.get("sent_ids", []),
                     "operation_id": call.id,
                     "default_destination": call.extra.get("destination"),
@@ -716,15 +769,6 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 store_full = raw_s if len(raw_s) >= len(out_s) else out_s
                 if call.handle:
                     flight.record("tool_result", dict(handle=call.handle, tool=fn, length=len(store_full)))
-                if ToolExecutor.is_read_only_call(fn, call.args if isinstance(call.args, dict) else None):
-                    ts.tctx.bg_turn_findings.append({
-                        "tool": fn,
-                        "args": str(call.raw_args)[:280],
-                        "ok": bool(tc_ok),
-                        "handle": call.handle,
-                        "content": store_full[:6000],
-                        "full_len": len(store_full),
-                    })
             # v4.9+: No robotic auto_heartbeat — Slavik writes live chat_update himself in his own voice.
         self.diag.record_ok()
     except Exception as e:

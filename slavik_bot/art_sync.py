@@ -27,6 +27,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         user_id: int,
         user_name: str,
         raw_request: str,
+        topic_id: Optional[int] = None,
         extra_ref_paths: Optional[list[Path]] = None,
         ref_msg_ids: Optional[list[int]] = None,
         ref_media_ids: Optional[list[int]] = None,
@@ -58,7 +59,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                 chat=chat,
                 user_id=user_id,
                 user_name=user_name,
-                raw_request=raw_request,
+                raw_request=raw_request, topic_id=topic_id,
                 extra_ref_paths=extra_ref_paths,
                 ref_msg_ids=ref_msg_ids,
                 ref_media_ids=ref_media_ids,
@@ -80,6 +81,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         user_id: int,
         user_name: str,
         raw_request: str,
+        topic_id: Optional[int] = None,
         extra_ref_paths: Optional[list[Path]] = None,
         ref_msg_ids: Optional[list[int]] = None,
         ref_media_ids: Optional[list[int]] = None,
@@ -139,12 +141,12 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                 ref_context=ref_ctx, ref_notes=ref_notes_clean, edit_mode=edit_mode,
                 ref_images=ref_images, ref_image_labels=ref_labels,
                 order_context=_sync_prefs_note,
-                lessons=[await self._art_defaults(chat_id, user_id, True)],
+                lessons=[await self._art_defaults(chat_id, user_id, True, topic_id=topic_id)],
                 dossier_context=_sync_dossier_ctx,
             )
         else:
             style_prefix = await self.db.get_setting("art_style_prefix", "")
-            defaults = await self._art_defaults(chat_id, user_id, False)
+            defaults = await self._art_defaults(chat_id, user_id, False, topic_id=topic_id)
             plan = {"prompt": "\n".join(filter(None, (style_prefix, defaults, raw_request))), "include_sender_avatar": False, "participant_names": [], "fandom_queries": [], "web_ref_query": "", "checklist": []}
         cropped_slots_sync = await refs.apply_direction(plan, edit_mode)
         if report is not None:

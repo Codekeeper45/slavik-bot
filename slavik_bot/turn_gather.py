@@ -458,7 +458,22 @@ async def run_turn_gather(self, ts: TurnState) -> None:
         _get_env_st = getattr(self.sandbox, "get_env_status_text", None)
         if callable(_get_env_st):
             try:
-                ts.sbx_status = _get_env_st(ts.chat_id, is_owner=ts.eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
+                _ta_extra_sbx = ""
+                if getattr(self, "db", None) is not None and hasattr(self.db, "get_setting"):
+                    _ta_extra_sbx = str(await self.db.get_setting("toster_archive_chats", "") or "")
+                ts.sbx_status = _get_env_st(
+                    ts.chat_id,
+                    is_owner=ts.eff_is_owner,
+                    max_turn_sec=MAX_TURN_WALL_SEC,
+                    chat=ts.chat,
+                    settings=self.settings,
+                    extra_archive_chats=_ta_extra_sbx,
+                )
+            except TypeError:
+                try:
+                    ts.sbx_status = _get_env_st(ts.chat_id, is_owner=ts.eff_is_owner, max_turn_sec=MAX_TURN_WALL_SEC)
+                except Exception:
+                    ts.sbx_status = ""
             except Exception:
                 ts.sbx_status = ""
     if ts._is_slavik_persona and _self_entries_hits:

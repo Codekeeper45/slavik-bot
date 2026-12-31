@@ -924,7 +924,7 @@ class ArtReferences(ArtOriginals):
     async def _assemble_references(
         self, client, chat_id, user_id, user_name, *, ref_msg_ids, ref_media_ids, ref_urls, extra_ref_paths,
         participant_names, include_sender_avatar, edit_mode, ref_notes_clean, allow_nsfw,
-        inputs=(), ref_msg_chat_map=None, allowed_chat_ids=(),
+        inputs=(), ref_msg_chat_map=None, allowed_chat_ids=(), participant_chat_id=0,
     ):
         """Materialize selected sources in logical order before direction, cropping or route packing."""
         from . import art_pipeline as _facade
@@ -1055,7 +1055,7 @@ class ArtReferences(ArtOriginals):
                     dir_s = _slot_directive(slot_n, own_art=bool(art_gen_m))
                     ref_images.append((raw_m, sniffed))
                     slots.append(slot_n)
-                    ref_sources.append(f"сообщ.#{int(mid)}")
+                    ref_sources.append(f"dm#{mid}" if _src_cid_m > 0 else f"chat:{_src_cid_m}#{mid}")
                     ref_entries.append({
                         "kind": "chat_msg",
                         "msg_id": int(mid),
@@ -1157,7 +1157,7 @@ class ArtReferences(ArtOriginals):
         names = list(dict.fromkeys(str(p).strip() for p in (participant_names or []) if str(p).strip()))
         for pn in (["sender"] if include_sender_avatar else []) + names:
             who = ((user_id, user_name, "") if pn == "sender" else
-                   await self._resolve_participant_across_chats(client, chat_id, pn, allowed_chat_ids))
+                   await self._resolve_participant_across_chats(client, participant_chat_id or chat_id, pn, () if participant_chat_id else allowed_chat_ids))
             if not who:
                 unresolved.append(pn)
                 continue

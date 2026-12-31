@@ -392,7 +392,12 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
     if ts._queue_wait_ms > 600_000:
         ts._queue_wait_ms = 0
     from .memory_engine.operational_skills import render as render_routes
-    skill_routes = await self.memory_engine.skill_resolver.resolve(ts.chat_id, ts.sender_id)
+    skill_routes = await self.memory_engine.skill_resolver.resolve(ts.chat_id, ts.sender_id, topic_id=ts.thread_id or 0)
+    from .work_projection import load_work_state, render_work_facts
+    work_state = await load_work_state(self.db, ts)
+    work_facts = render_work_facts(work_state, work_state.scope, reply_to_id=ts.reply_to_id)
+    if work_facts:
+        ts.dyn_ctx += "\n\n" + work_facts
     assembled = assemble_chat_messages(
         static_sys=ts.static_sys,
         dyn_ctx=ts.dyn_ctx,
@@ -535,6 +540,7 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
         affect_pins=tuple(ts.appraisal.pins) if ts.appraisal else (),
         appraisal_stop=bool(ts.affect.stop),
         turn_advisor_mode=str(getattr(ts.affect, "advisor_mode", "none") or ts._helium_advisor_mode or "none"),
+        work_state=work_state,
         pending_advisor_task=(None if ts._helium_advisor_joined else ts._helium_advisor_task),
         pending_advisor_mode=str(ts._helium_advisor_mode or "none"),
         client=self.client,

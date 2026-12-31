@@ -281,7 +281,10 @@ def safe_write_workspace(path: Path, data: bytes, *, root: Optional[Path] = None
 
 def _msg_file_size(msg) -> int:
     try:
-        return int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+        sz = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+        if sz > 0:
+            return sz
+        return int(msg_mime_and_size(msg)[1] or 0)
     except Exception:
         return 0
 

@@ -1157,10 +1157,37 @@ PROJECT_CONTROL = _schema(
         "job_id": {"type": "string"}, "art_job_id": {"type": "string"},
         "task": {"type": "string"}, "note": {"type": "string"},
         "expected_step_id": {"type": "string"},
+        "handoff": {"type": "object", "additionalProperties": False,
+                    "description": "Передача плана при start. В проект копируются только перечисленные A-id.",
+                    "required": ["plan_id", "expected_revision"],
+                    "properties": {"plan_id": {"type": "string"}, "expected_revision": {"type": "integer"},
+                                   **{k: {"type": "array", "items": {"type": "string"}}
+                                      for k in ("artifact_refs", "batch_refs", "research_refs")}}},
         "runtime_state_required": {"type": "boolean", "description": "Нужны переменные IPython между шагами."},
         "delivery_timing": {"type": "string", "enum": ["after_current_step", "interrupt_current_step"]},
         "focus": {"type": "string", "enum": ["auto", "archive", "video", "music", "sandbox", "research"]},
         "deliverables": {"type": "array", "items": {"type": "string"}},
         "limit": {"type": "integer"}, "since": {"type": "string"}, "until": {"type": "string"},
         "url": {"type": "string"},
+    }, ["action"])
+
+# Stable dynamic capability, independent of the presence of a plan.
+from ..work_state import EFFORTS, ITEM_STATES, PLAN_STATES
+
+WORK_PLAN = _schema(
+    "work_plan",
+    "Временный план автора в этой теме. Изменения по plan_id и expected_revision. "
+    "items — patch по id. done — заявленный статус. Серии в Python: "
+    "api.batch_create(items,title='',plan_id=''), batch_record, batch_record_many, batch_status.",
+    {
+        "action": {"type": "string", "enum": ["create", "read", "update", "suspend", "resume", "close"]},
+        "plan_id": {"type": "string"}, "expected_revision": {"type": "integer"},
+        "goal": {"type": "string"}, "state": {"type": "string", "enum": list(PLAN_STATES)},
+        "items": {"type": "array", "items": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string"}, "title": {"type": "string"},
+            "status": {"type": "string", "enum": list(ITEM_STATES)}, "expected_count": {"type": "integer"},
+            "refs": {"type": "array", "items": {"type": "string"}},
+        }}},
+        "next_reasoning_effort": {"type": "string", "enum": list(EFFORTS)},
+        "resume_effort": {"type": "string", "enum": list(EFFORTS)},
     }, ["action"])

@@ -79,11 +79,14 @@ async def forget_user(
         now = time.time()
         g_ep, c_ep = await engine._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
         from ..avatar_catalog import forget_user as forget_avatars
-        forget_avatars(cid, uid)
-
+        from .. import work_sources
         await engine.conn.execute(
             "DELETE FROM research_steps WHERE actor=? AND (?=0 OR chat_id=?)", (uid, cid, cid))
         await engine.conn.execute("DELETE FROM dm_turns WHERE target_uid=?", (uid,))
+        work_origins = await engine.conn.execute_fetchall("""SELECT DISTINCT source_chat_id,source_msg_id
+            FROM work_sources WHERE subject_id=? AND (?=0 OR source_chat_id=?) AND source_msg_id>0""",
+            (uid,cid,cid))
+        revoked, work_files = await work_sources.erase_locked(engine.conn, cid, uid)
 
         # Purge derived analysis too. A summary cannot be safely split back into individual authors.
         from ..analysis_jobs import erase_user_locked
@@ -113,8 +116,9 @@ async def forget_user(
                        AND src.msg_id=json_extract(o.value,'$[1]')
                    WHERE src.speaker_user_id=? AND (?=0 OR src.chat_id=?))
                RETURNING project_id""", (now, cid, cid, uid, str(uid), uid, uid, cid, cid))).fetchall()
-        project_ids = [r[0] for r in projects]
+        project_ids = sorted({r[0] for r in projects} | {v for k, v in revoked if k == "project"})
         for pid in project_ids:
+            await work_sources.erase_project_locked(engine.conn, pid)
             await engine.conn.execute("DELETE FROM delivery_receipts WHERE operation_id=?", (pid,))
             await engine.conn.execute("DELETE FROM project_runs WHERE project_id=?", (pid,))
             prefix = str(engine.db.path.parent / "sandbox" / "projects" / pid / "artifacts") + "/"
@@ -409,6 +413,16 @@ async def forget_user(
         if registry:
             operations = list(dict.fromkeys([*operations, *project_ids]))
         await engine.conn.commit()
+        forget_avatars(cid, uid)
+        work_sources.invalidate(engine.db, revoked)
+        from ..media_cache import forget_media
+        erased_media = {tuple(r) for r in work_origins}
+        erased_media.update((chat, mid) for chat, mids in user_msg_ids_by_chat.items() for mid in mids)
+        forget_media(erased_media)
+        manager = getattr(engine.db, "project_manager", None)
+        art = getattr(getattr(manager, "bot", None), "art", None)
+        for key in erased_media:
+            getattr(art, "_ref_bytes_cache", {}).pop(key, None)
         if window := getattr(engine, "outcome_window", None):
             window.forget(cid, uid, project_ids=project_ids)
         engine._fence_rev += 1
@@ -430,6 +444,9 @@ async def forget_user(
     receipt["file_cleanup_errors"] = await asyncio.to_thread(
         _remove_private_files, engine.db.path.parent, paths, originals
     ) if paths or originals else 0
+    sandbox = getattr(getattr(manager, "bot", None), "sandbox", None)
+    sandbox_root = getattr(sandbox, "root_dir", engine.db.path.parent / "sandbox")
+    receipt["file_cleanup_errors"] += await asyncio.to_thread(work_sources.remove_files, work_files, sandbox_root)
     from ..project_store import safe_id
     receipt["erased_projects"] = len(project_ids)
     for pid in project_ids:

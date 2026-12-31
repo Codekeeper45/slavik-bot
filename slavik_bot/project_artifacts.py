@@ -111,7 +111,10 @@ def _kind(mime):
 class ArtifactRegistry:
     def __init__(self, target: ProjectTarget, refs=()):
         self.target = target
-        self._refs = {r["sha256"]: dict(r) for r in refs if r.get("sha256")}
+        # A digest describes bytes. A separate output path can have another role
+        # or its own receipt, even if the material happens to be byte-identical.
+        self._refs = {r["container_path"]: dict(r) for r in refs
+                      if isinstance(r, dict) and r.get("container_path") and r.get("sha256")}
         self._cache = {}
         self._lock = asyncio.Lock()
         self.revoked = False
@@ -149,7 +152,7 @@ class ArtifactRegistry:
             raise ValueError("Expected regular file")
         key = (st.st_ino, st.st_ctime_ns, st.st_size)
         cached = self._cache.get(container)
-        if cached and cached[0] == key and cached[1] in self._refs:
+        if cached and cached[0] == key and container in self._refs:
             digest = cached[1]
         else:
             with os.fdopen(os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -157,20 +160,18 @@ class ArtifactRegistry:
                         f"/proc/self/fd/{stream.fileno()}").resolve() != fp:
                     raise ValueError("Project file changed during scan")
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if digest not in self._refs:
+                if self._refs.get(container, {}).get("sha256") != digest:
                     mime = mime or mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
                     stream.seek(0)
                     details = _media_info(stream, mime)
                     mime = details.pop("mime", None) or mime
-                    self._refs[digest] = dict(
-                        artifact_id=digest[:24], producer=producer, kind=_kind(mime), mime=mime,
+                    self._refs[container] = dict(container_path=container, rel_path=rel,
+                        artifact_id="A-" + uuid.uuid4().hex, producer=producer, kind=_kind(mime), mime=mime,
                         bytes=st.st_size, sha256=digest, step_id=self.target.step_id,
                         created_at=st.st_mtime, source_refs=list(source_refs), delivered=False,
                         delivered_intent_id="", delivered_msg_ids=[], **details)
             self._cache[container] = key, digest
-        ref = self._refs[digest]
-        if "container_path" not in ref or self._cache.get(ref["container_path"], (None, None))[1] != digest:
-            ref.update(container_path=container, rel_path=rel)
+        ref = self._refs[container]
         if producer != "python_repl" and ref["producer"] == "python_repl":
             ref.update(producer=producer, step_id=self.target.step_id)
         ref.update({k: v for k, v in metadata.items() if k in (
@@ -188,7 +189,7 @@ class ArtifactRegistry:
         return self.register_file(fp, producer=producer, **metadata)
 
     def scan(self, producer="python_repl"):
-        seen = {}
+        seen = set()
         previous = set(self._refs)
         for root in (self.target.artifacts_dir, self.target.workspace_dir):
             for folder, dirs, files in os.walk(root, followlinks=False):
@@ -200,18 +201,12 @@ class ArtifactRegistry:
                         continue
                     try:
                         ref = self.register_file(fp)
-                        if ref["sha256"] not in previous:
+                        if ref["container_path"] not in previous:
                             ref["producer"] = producer
                     except (OSError, ValueError, RuntimeError):
                         continue
-                    digest = ref["sha256"]
-                    container = "/" + ("artifacts" if root == self.target.artifacts_dir else "workspace")
-                    seen.setdefault(digest, []).append(f"{container}/{fp.relative_to(root)}")
-        for digest, paths in seen.items():
-            ref = self._refs[digest]
-            if ref["container_path"] not in paths:
-                ref.update(container_path=paths[0], rel_path=paths[0].split("/", 2)[2])
-        self._refs = {d: self._refs[d] for d in seen}
+                    seen.add(ref["container_path"])
+        self._refs = {path: ref for path, ref in self._refs.items() if path in seen}
         return self.refs
 
 

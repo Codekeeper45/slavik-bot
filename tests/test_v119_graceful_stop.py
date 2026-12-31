@@ -17,10 +17,12 @@ def test_sigterm_lets_shutdown_code_run():
 
         async def main():
             server = _Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="off"))
+            # Signal handling and graceful shutdown do not require a TCP listener.
+            # Keep the real server lifecycle even in a sandbox denying bind().
             loop = asyncio.get_running_loop()
             loop.call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
             try:
-                await server.serve()
+                await server.serve(sockets=[])
             finally:
                 await asyncio.sleep(0.2)          # shutdown work (the art drain) awaits after serve()
                 print("FINALLY_RAN", flush=True)

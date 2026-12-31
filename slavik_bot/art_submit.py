@@ -199,6 +199,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
         album_slot: int = -1,
         ask: Optional[dict[str, Any]] = None,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
+        participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         render_service: Optional[ArtRenderService] = None,
     ) -> ArtJob:
@@ -255,6 +256,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
                 album=album if not as_sticker else None,
                 album_slot=int(album_slot),
                 ref_msg_chat_map=dict(ref_msg_chat_map or {}),
+                participant_chat_id=participant_chat_id,
                 allowed_ref_chat_ids=list(allowed_ref_chat_ids or []),
             )
         )
@@ -274,6 +276,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
                 "user_name": str(user_name or ""),
                 "raw_request": str(raw_request or ""),
                 "direct_prompt": str(direct_prompt or ""),
+                "participant_chat_id": participant_chat_id,
                 "participant_names": list(participant_names or []),
                 "include_sender_avatar": bool(include_sender_avatar),
                 "ref_msg_ids": list(ref_msg_ids or []),
@@ -331,6 +334,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
         custom_pack_title: str = "",
         thread_id: int = 0,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
+        participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         render_service: Optional[ArtRenderService] = None,
     ) -> ArtJob:
@@ -378,6 +382,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
                 custom_pack_title=(custom_pack_title or "").strip()[:60],
                 thread_id=int(thread_id or 0),
                 ref_msg_chat_map=dict(ref_msg_chat_map or {}),
+                participant_chat_id=participant_chat_id,
                 allowed_ref_chat_ids=list(allowed_ref_chat_ids or []),
             )
         )
@@ -398,11 +403,14 @@ class ArtSubmit(ArtRunner, ArtStickers):
                 "raw_request": str(raw_request or ""),
                 "count": int(n),
                 "emotions": list(emotions or []),
+                "participant_chat_id": participant_chat_id,
                 "participant_names": list(participant_names or []),
                 "include_sender_avatar": bool(include_sender_avatar),
                 "ref_msg_ids": list(ref_msg_ids or []),
                 "ref_media_ids": list(ref_media_ids or []),
                 "ref_urls": list(ref_urls or []),
+                "ref_msg_chat_map": {str(k): int(v) for k, v in (ref_msg_chat_map or {}).items()},
+                "allowed_ref_chat_ids": list(allowed_ref_chat_ids or []),
                 "custom_pack_title": (custom_pack_title or "").strip()[:60],
                 "thread_id": int(thread_id or 0),
             },
@@ -532,11 +540,14 @@ class ArtSubmit(ArtRunner, ArtStickers):
                         raw_request=str(sp.get("raw_request") or ""),
                         count=int(sp.get("count") or 4),
                         emotions=list(sp.get("emotions") or []),
+                        participant_chat_id=int(sp.get("participant_chat_id") or 0),
                         participant_names=list(sp.get("participant_names") or []),
                         include_sender_avatar=bool(sp.get("include_sender_avatar", False)),
                         ref_msg_ids=[int(x) for x in (sp.get("ref_msg_ids") or []) if str(x).isdigit()],
                         ref_media_ids=[int(x) for x in (sp.get("ref_media_ids") or []) if str(x).isdigit()],
                         ref_urls=list(sp.get("ref_urls") or []),
+                        ref_msg_chat_map={int(k): int(v) for k, v in (sp.get("ref_msg_chat_map") or {}).items()},
+                        allowed_ref_chat_ids=list(sp.get("allowed_ref_chat_ids") or []),
                         custom_pack_title=str(sp.get("custom_pack_title") or ""),
                         thread_id=int(sp.get("thread_id") or 0),
                     )
@@ -551,6 +562,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
                         user_name=str(sp.get("user_name") or ""),
                         raw_request=str(sp.get("raw_request") or ""),
                         direct_prompt=str(sp.get("direct_prompt") or ""),
+                        participant_chat_id=int(sp.get("participant_chat_id") or 0),
                         participant_names=list(sp.get("participant_names") or []),
                         include_sender_avatar=bool(sp.get("include_sender_avatar", False)),
                         ref_msg_ids=[int(x) for x in (sp.get("ref_msg_ids") or []) if str(x).isdigit()],

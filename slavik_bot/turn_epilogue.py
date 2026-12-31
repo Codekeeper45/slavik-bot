@@ -15,6 +15,30 @@ from .tg_base import (
 from . import flight
 
 
+async def bind_work_proposals(ts):
+    from .work_state import WorkScope
+    from .work_store import WorkStore
+
+    ctx = ts.tctx
+    work = getattr(ctx, "work_state", None)
+    if not work or not work.proposals or work.scope != WorkScope.of(ctx):
+        return
+    mid = 0
+    if int(ts.delivery_thread or 0) == work.scope.topic_id:
+        mid = next((int(r["msg_id"]) for r in reversed(ts.sent_receipts) if int(r.get("msg_id") or 0) > 0), 0)
+    if not mid:
+        for candidate in reversed(ctx.sent_msg_ids_in_turn):
+            if candidate > 0:
+                msg = await ctx.db.get_message_by_id(ctx.chat_id, candidate)
+                if msg and msg.get("is_bot") and int(msg.get("thread_id") or 0) == work.scope.topic_id:
+                    mid = candidate
+                    break
+    if mid:
+        store = WorkStore(ctx.db, work.scope)
+        for pid, revision in work.proposals.items():
+            await store.bind_proposal(pid, revision, mid)
+
+
 async def run_turn_epilogue(self, ts: TurnState) -> None:
 
     # v6.0 Verified-Use Feedback & Phase 4 Association Cooldown (strictly AFTER delivery!)
@@ -127,6 +151,10 @@ async def run_turn_epilogue(self, ts: TurnState) -> None:
         )
     )
     if all_sent_ids:
+        try:
+            await bind_work_proposals(ts)
+        except Exception:
+            log.exception("Failed to bind work proposal to sent message")
         self._register_bot_turn(
             chat_id=ts.chat_id,
             bot_msg_ids=all_sent_ids,

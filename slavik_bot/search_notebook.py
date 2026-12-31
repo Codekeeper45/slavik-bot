@@ -1198,6 +1198,11 @@ async def research_history(ctx, ref="", offset=0, query=""):
     scope = _research_scope(ctx)
     params = (*scope, time.time() - 48 * 3600)
     sql = "FROM research_steps WHERE chat_id=? AND topic=? AND actor=? AND ts>?"
+    runtime = getattr(ctx, "project_runtime", None)
+    if runtime and runtime.facts.get("research_refs"):
+        for boundary in runtime.facts["research_refs"]:
+            sql += " AND (rid!=? OR id<=? OR turn=?)"
+            params += (int(boundary["ref"][2:]), boundary["through_step_id"], ctx.turn_id)
     if ref:
         rid = int(ref.removeprefix("R-"))
         sql = "SELECT msg_id, turn, ts, data " + sql + " AND rid=? ORDER BY id LIMIT 13 OFFSET ?"
@@ -1261,12 +1266,22 @@ async def research_step(ctx, name, args, raw, status, *, ref="", finding=None,
             raise ValueError("Это исследование недоступно")
         seen = {s for row in history for s in json.loads(row[0])["sources"]}
         entry["new"] = sum(s not in seen for s in entry["sources"])
-        await ctx.db.conn.execute(
+        cursor = await ctx.db.conn.execute(
             """INSERT INTO research_steps(chat_id,topic,actor,rid,msg_id,turn,ts,data)
                VALUES(?,?,?,?,?,?,?,?)""",
             (*scope, ctx.msg_id, current_turn_id() or "", now, json.dumps(entry, ensure_ascii=False)),
         )
-        await ctx.db.conn.commit()
+        from .work_sources import context_sources, link
+        try:
+            origins = list(context_sources(ctx))
+            for token in sources:
+                if token.startswith(("#", '"msg_id"', '"message_id"')):
+                    origins.append((cid, int(token.split(":")[-1].lstrip("#")), 0, 0))
+            await link(ctx.db.conn, "research", str(cursor.lastrowid), origins)
+            await ctx.db.conn.commit()
+        except BaseException:
+            await ctx.db.conn.rollback()
+            raise
     ctx.research_id = rid
     record("research.step", {"ref": f"R-{rid}", **entry})
     return f"R-{rid} · новых ссылок и ID {entry['new']} из {len(sources)}"

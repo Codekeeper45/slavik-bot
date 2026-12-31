@@ -146,7 +146,8 @@ async def test_voice_music_and_edit(project, audio):
     assert voice["sha256"] == hashlib.sha256(audio[0]).hexdigest()
     assert voice["path"].endswith(".ogg")
     tts = await ex._sandbox_rpc("tts_to_file", dict(text="Проверка"))
-    assert tts["artifact_id"] == voice["artifact_id"]
+    assert tts["sha256"] == voice["sha256"]
+    assert (tts["artifact_id"] == voice["artifact_id"]) == (tts["path"] == voice["path"])
     track = json.loads(await ex.execute("generate_music", dict(prompt="Лёгкая мелодия", title="Рассвет")))
     assert track["title"] == "Рассвет" and track["path"].endswith(".mp3")
     assert track["duration_sec"] > 0 and track["track_id"]
@@ -182,7 +183,9 @@ async def test_inventory_and_finalizer_nested_paths(project, tmp_path):
     book = c.sandbox.resolve_workspace_path(target.scope, "/workspace/out/book.pdf", for_write=True)
     book.parent.mkdir()
     book.write_bytes(b"%PDF-1.7\n")
-    assert len(reg.scan()) == 3
+    assert len(reg.scan()) == 4
+    copy = reg.register_file("/artifacts/panels/copy.png")
+    assert copy["sha256"] == p1["sha256"] and copy["artifact_id"] != p1["artifact_id"]
     assert {r["kind"] for r in reg.refs} == {"pdf", "image"}
     paths = [p1["container_path"], p2["container_path"]]
     for method, args in [("send_album", dict(paths=paths)), ("send_file", dict(path="/workspace/out/book.pdf")),

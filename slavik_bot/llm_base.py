@@ -584,6 +584,31 @@ def choose_adaptive_reasoning_effort(
     return (default if default not in ("", "auto") else "medium") if cfg in ("", "auto") else cfg
 
 
+def choose_step_effort(configured, *, default_effort="medium", step=0,
+                       next_reasoning_effort="", resume_effort=""):
+    if str(configured or "").strip().lower() not in ("", "auto"):
+        return choose_adaptive_reasoning_effort(configured)
+    requested = next_reasoning_effort or (resume_effort if step == 0 else "")
+    if requested in ("low", "medium", "high"):
+        return requested
+    return choose_adaptive_reasoning_effort(configured, default_effort=default_effort)
+
+
+def consume_step_effort(ctx, configured, step, default_effort="medium", *, allow_resume=False):
+    from .work_state import WorkScope
+    work = getattr(ctx, "work_state", None)
+    requested = resume = ""
+    if work and work.scope == WorkScope.of(ctx):
+        requested, work.next_effort = work.next_effort, ""
+        if allow_resume and step == 0 and ctx.reply_to_id:
+            resume = next((p["resume_effort"] for p in work.plans.values()
+                           if p["state"] == "awaiting_confirmation"
+                           and p["actor_id"] == ctx.sender_id
+                           and p["proposal_msg_id"] == ctx.reply_to_id), "")
+    return choose_step_effort(configured, default_effort=default_effort, step=step,
+                              next_reasoning_effort=requested, resume_effort=resume)
+
+
 def _cliproxy_session_id(session_key: str) -> str:
     if not session_key:
         return "ses_slavik_global"

@@ -19,8 +19,10 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-30T14:48:55.888Z
+    at: 2026-12-31T13:16:51.983Z
 sources:
+  - id: openwiki-source-fbd7d35a87bbdc08a3c27cb6
+    resource: repo://slavik_bot/agent_loop.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-f15d02602bb91f630e852bf9
@@ -61,8 +63,6 @@ sources:
     resource: repo://slavik_bot/social_media.py
   - id: openwiki-source-dfd9270c3c67733eef9cdb15
     resource: repo://slavik_bot/stream_moments.py
-  - id: openwiki-source-6073f7d77755812a5dc07983
-    resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-8c544461a81ca9bd1807198a
     resource: repo://slavik_bot/tool_domains/analytics.py
   - id: openwiki-source-b1e02c88ce3f9431c2fc51c5
@@ -93,6 +93,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-4d15b67b693d1461968c638a
     resource: repo://slavik_bot/tool_domains/web_suite.py
+  - id: openwiki-source-36a5b2ad03575cedd8ee0f08
+    resource: repo://slavik_bot/turn_loop.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-c6b16d56f0d0fd0a20840f26
@@ -103,7 +105,9 @@ sources:
     resource: repo://tests/test_universal_investigation.py
   - id: openwiki-source-b585ceaaa495a00cfb569ca2
     resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
-generated: { by: "codex", at: "2026-12-30T14:48:55.888Z" }
+  - id: openwiki-source-cc4ae8193e58df62410ff28a
+    resource: repo://tests/test_v410_w0_w11_batch_and_ledger.py
+generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
 ---
 
 # Агентные инструменты (56), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -116,6 +120,26 @@ generated: { by: "codex", at: "2026-12-30T14:48:55.888Z" }
 Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 
 ---
+
+## Пакетные RPC в Python (v41, W1.1)
+
+`python_repl` входит в 56 базовых инструментов. `api.batch` принимает пары из имени и аргументов либо объекты `api.defer`. В ответе остаётся одна позиция на каждый запрос в исходном порядке. Большой пакет делится по размеру строки протокола, с сохранением индексов от нуля. У всех частей и одиночных RPC общий лимит 80 запусков за исполнение.
+
+```mermaid
+flowchart LR
+    API["api.batch"] --> HOST["Общий бюджет и hard_deadline"]
+    HOST --> R["Соседние безопасные чтения, от 1 до 6 одновременно"]
+    HOST --> W["Мутация после завершения предыдущей группы"]
+    HOST --> N["Нет бюджета до старта — not_started"]
+    R --> L["sub_rpc_ledger"]
+    W --> L
+    L --> OUT["Результаты по входным индексам"]
+    N --> OUT
+```
+
+Если обработчик вернул `{"ok": false, "error": "boom"}`, канал отработал успешно. В этом случае `transport_ok=true`, а `operation_ok` и `ok` ложны. Поле `result` сохраняет ответ, `error` содержит причину. В журнале остаются до 80 начатых операций. Таймаут начатой мутации отмечается как `uncertain`. При исчерпании времени до запуска в ответе остаётся `not_started` с индексом.
+
+[Сводка раунда](./telegram-turn-lifecycle.md) учитывает квитанции даже при ошибке исполнения. [Телеметрия](./observability-exams-and-ai-reviewer.md) измеряет набор инструментов на шаге модели. В `tests/test_v410_w0_w11_batch_and_ledger.py` проверяются порядок записей, лимит RPC, ошибки канала и прикладные отказы.
 
 ## Проекты v39.0, волна 4A
 
@@ -277,6 +301,8 @@ flowchart LR
 Тяжёлая индексация длинных стримов вынесена в хостовый `StreamMoments` (`media_index`, `media_status`, `media_find`, `media_clip`): SSRF-защита (`assert_public_url`), белый список `ALLOWED_YTDLP_EXTRACTORS`, изоляция `source_key` по `chat_id`, кэш `MAX_CACHE_BYTES = 800 МБ` / `24 ч`, лимит `30 мин` для не-владельцев (`8 ч` для Embro).
 
 ---
+
+Перед отправкой через `send_file` воркер проверяет SVG и кадры видео в `_check_artifact`.
 
 ## 5. `SandboxWarmPool` и безопасный Docker REPL (`sandbox_repl.py`, `sandbox_bridge.py`, `sandbox_worker.py`)
 

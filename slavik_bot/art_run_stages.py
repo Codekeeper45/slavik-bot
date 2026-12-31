@@ -63,7 +63,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         ref_media_ids=run.ref_media_ids, ref_urls=run.ref_urls, extra_ref_paths=run.extra_ref_paths,
         participant_names=run.participant_names, include_sender_avatar=run.include_sender_avatar,
         edit_mode=run.edit_mode, ref_notes_clean=run.ref_notes_clean, allow_nsfw=run.allow_nsfw,
-        inputs=run.inputs if not run.no_refs else (), ref_msg_chat_map=run._ref_cmap, allowed_chat_ids=run._allowed_rcids,
+        inputs=run.inputs if not run.no_refs else (), ref_msg_chat_map=run._ref_cmap, allowed_chat_ids=run._allowed_rcids, participant_chat_id=run.participant_chat_id,
     )
     run.ref_images, run.ref_labels, run.gen_ref_labels = refs.images, refs.labels, refs.gen_labels
     run.ref_entries, run.slots, run.ref_sources = refs.entries, refs.slots, refs.sources
@@ -152,7 +152,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
             allow_nsfw=run.allow_nsfw,
             order_text=f"{(run.job.ask or {}).get('text') or ''}\n{run.job.raw_request}",
             no_refs=bool(run.no_refs),
-            requester_id=run.job.user_id,
+            requester_id=run.job.user_id, topic_id=run.thread_id or 0,
             requester_preferences=req_prefs,
             requester_name=str(req_art_prefs_bundle.get("display_name") or run.job.user_name or ""),
         )
@@ -175,7 +175,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         )
     else:
         style_prefix = await self.db.get_setting("art_style_prefix", "")
-        defaults = await self._art_defaults(run.job.chat_id, run.job.user_id, False)
+        defaults = await self._art_defaults(run.job.chat_id, run.job.user_id, False, topic_id=run.thread_id or 0)
         p_txt = "\n".join(filter(None, (defaults, run.direct_prompt or run.job.raw_request)))
         run.plan = {"prompt": f"{style_prefix}\n{p_txt}".strip() if style_prefix else p_txt}
 

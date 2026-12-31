@@ -203,7 +203,8 @@ def rewind_continuity(conn, cid, mid, ts, *, all_chats=False):
 def rewind_sources(conn: sqlite3.Connection, cid: int, mid: int, ts: float | None, *, all_chats=False):
     """Run after cutting messages. Older shadow seeds can lack any of these tables."""
     for table in ("emotion_state", "entity_dossiers", "entity_relations", "delivery_receipts",
-                  "memory_source_state", "operational_skills", "project_runs", "memory_snapshots"):
+                  "memory_source_state", "operational_skills", "project_runs", "work_plans", "work_batches", "outcome_candidates", "work_sources",
+                  "work_artifacts", "work_deliveries", "project_handoffs", "memory_snapshots"):
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if not cols or (table == "operational_skills" and "item_version_id" in cols):
             continue

@@ -617,7 +617,7 @@ class TgCore:
             if (step == 0 and (used_heavy or elapsed_sec >= 5.0)) or step >= 1:
                 progress_nudged = True
                 notes.append(
-                    f"progress_sent=false, elapsed={int(max(0, elapsed_sec))}s, chat_update доступен для промежуточного статуса при продолжении (если ответ готов — БЕЗ chat_update)"
+                    f"progress_sent=false, elapsed={int(max(0, elapsed_sec))}s, chat_update доступен для промежуточного статуса"
                 )
 
         if not notes:

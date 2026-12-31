@@ -47,6 +47,11 @@ async def test_2_llm_synthesize_fish_s21_pro_free_native_opus():
     s = Settings(fish_audio_api_key="fake-fish-key", fish_audio_model="s2.1-pro-free", google_genai_api_keys=())
     llm = LLMClient(s)
     captured = {}
+    # Use a decodable native Opus sample. A short placeholder triggers the
+    # truncated-response safeguard and accidentally calls an external provider.
+    import subprocess
+    fixture = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+        "anullsrc=r=48000:cl=mono", "-t", "0.1", "-c:a", "libopus", "-f", "ogg", "pipe:1"])
 
     async def _fake_post(url, *, headers=None, json=None, timeout=None):
         captured["url"] = url
@@ -54,7 +59,7 @@ async def test_2_llm_synthesize_fish_s21_pro_free_native_opus():
         captured["json"] = dict(json or {})
         return types.SimpleNamespace(
             status_code=200,
-            content=b"OggS\x00\x02FAKE_OPUS_PAYLOAD",
+            content=fixture,
             raise_for_status=lambda: None,
         )
 
@@ -65,7 +70,7 @@ async def test_2_llm_synthesize_fish_s21_pro_free_native_opus():
             provider="fish",
             voice="f7f78502700846d0b26a4188d2ffb0d8",
         )
-        assert ogg.startswith(b"OggS")
+        assert ogg == fixture and ogg.startswith(b"OggS")
         assert captured["url"] == "https://api.fish.audio/v1/tts"
         assert captured["headers"].get("model") == "s2.1-pro-free"
         assert captured["json"]["format"] == "opus"

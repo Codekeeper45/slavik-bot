@@ -40,6 +40,7 @@ CHECKPOINT_FIELDS = frozenset((
     "version", "goal", "origin", "applied_revision", "completed_steps", "pending_calls",
     "children", "artifact_refs", "delivery_intents", "workspace_revision", "session_generation",
     "resume_mode", "runtime_state_required",
+    "work_plan_ref", "work_revision", "handoff_ref", "batch_refs", "research_refs",
     "research_ref", "visual_refs", "selected_artifacts", "visual_facts",
 ))
 
@@ -61,7 +62,9 @@ def checkpoint_json(facts):
     if facts.keys() - CHECKPOINT_FIELDS:
         raise ValueError("Unknown checkpoint field")
     verify(facts)
-    return encode({"version": 2, **facts})
+    if facts.get("version", 3) not in (2, 3):
+        raise ValueError("Unsupported checkpoint")
+    return encode({**facts, "version": 3})
 
 
 async def attach_project_sources(runtime, *, subjects=(), origins=()):
@@ -73,14 +76,14 @@ async def attach_project_sources(runtime, *, subjects=(), origins=()):
 
 async def attach_project_messages(ctx, messages):
     runtime = getattr(ctx, "project_runtime", None)
-    if runtime is None:
-        return
     subjects, origins = set(), set()
     for msg in messages:
         if isinstance(msg, dict):
             mid, uid, rev = msg.get("msg_id"), msg.get("sender_id"), msg.get("content_rev")
         else:
             mid, uid, rev = getattr(msg, "id", None), getattr(msg, "sender_id", None), None
+        if hasattr(ctx, "work_origins") and (mid or uid):
+            ctx.work_origins.add((ctx.chat_id, int(mid or 0), int(rev or 0), int(uid or 0)))
         if uid:
             subjects.add(int(uid))
         if mid:
@@ -154,7 +157,13 @@ class ProjectStore:
                 return False
             scope = json.loads(row["privacy_scope_json"])
             await self._extend_scope(conn, row["chat_id"], scope, subjects, origins)
+            await self.index_sources(conn, fence.project_id, row["chat_id"], subjects, origins)
             return await self._cas(conn, fence, "privacy_scope_json=?", (encode(scope),))
+
+    async def index_sources(self, conn, pid, chat_id, subjects, origins):
+        from .work_sources import link
+        await link(conn, "project", pid, [(chat_id, 0, 0, int(u)) for u in subjects if u] +
+                   [(o[0], o[1], o[2] if len(o) > 2 else 0, 0) for o in origins])
 
     async def create_run(self, chat_id, requester_id, *, project_id=None, thread_id=0,
                          trigger_msg_id=0, root_op_id="", spec=None, subjects=(), origins=()):
@@ -165,6 +174,7 @@ class ProjectStore:
                 refs.append((chat_id, trigger_msg_id, 0))
             privacy = {"subjects": {}, "origins": []}
             await self._extend_scope(conn, chat_id, privacy, [requester_id, *subjects], refs)
+            await self.index_sources(conn, pid, chat_id, [requester_id, *subjects], refs)
             now = self.clock()
             await conn.execute(
                 """INSERT INTO project_runs(project_id,chat_id,thread_id,requester_id,trigger_msg_id,
@@ -256,6 +266,18 @@ class ProjectStore:
                                (step_id,), "AND requested_revision=applied_revision"):
                 return replace(fence, active_step_id=step_id, active_attempt=fence.active_attempt+1)
 
+    async def _index_artifacts(self, conn, row, facts):
+        from .work_sources import inherit
+        topic = json.loads(row["spec_json"]).get("source_topic", row["thread_id"])
+        for ref in facts.get("artifact_refs", []):
+            if not isinstance(ref, dict) or not ref.get("artifact_id") or not ref.get("sha256"):
+                continue
+            cur = await conn.execute("INSERT OR IGNORE INTO work_artifacts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (ref["artifact_id"], row["chat_id"], topic, row["requester_id"], row["project_id"], "",
+                 ref["container_path"], ref["sha256"], ref["bytes"], ref.get("role","output"), self.clock()))
+            if cur.rowcount:
+                await inherit(conn, "artifact", ref["artifact_id"], "project", row["project_id"])
+
     async def commit_checkpoint(self, fence, facts):
         async with self.write() as conn:
             row = await self.get(fence.project_id)
@@ -265,9 +287,12 @@ class ProjectStore:
             if not row["applied_revision"] <= rev <= row["requested_revision"]:
                 return False
             seq = max((n["note_seq"] for n in json.loads(row["notes_json"]) if n["version"] <= rev), default=0)
-            return await self._cas(conn, fence, """checkpoint_json=?,checkpoint_revision=checkpoint_revision+1,
+            updated = await self._cas(conn, fence, """checkpoint_json=?,checkpoint_revision=checkpoint_revision+1,
                 applied_revision=?,last_consumed_note_seq=?,artifacts_json=?""",
                 (checkpoint_json(facts), rev, seq, encode({"refs": facts.get("artifact_refs", [])})))
+            if updated:
+                await self._index_artifacts(conn, row, facts)
+            return updated
 
     async def commit_step_result(self, fence, result, *, facts=None):
         if not fence.active_step_id:
@@ -280,9 +305,12 @@ class ProjectStore:
             facts.setdefault("completed_steps", []).append(dict(result, step_id=fence.active_step_id,
                                                                  attempt=fence.active_attempt))
             facts.setdefault("pending_calls", [])
-            return await self._cas(conn, fence, """checkpoint_json=?,checkpoint_revision=checkpoint_revision+1,
+            updated = await self._cas(conn, fence, """checkpoint_json=?,checkpoint_revision=checkpoint_revision+1,
                 artifacts_json=?,active_step_id=''""",
                 (checkpoint_json(facts), encode({"refs": facts.get("artifact_refs", [])})))
+            if updated:
+                await self._index_artifacts(conn, row, facts)
+            return updated
 
     async def request_cancel(self, project_id):
         async with self.write() as conn:
@@ -339,6 +367,10 @@ class ProjectStore:
                 return False
             delivery = json.loads(row["delivery_json"])
             previous = delivery.get("delivery_intent", {})
+            if state == "prepared" and await conn.execute_fetchall(
+                    "SELECT 1 FROM work_deliveries WHERE intent_id=? AND (project_id!=? OR status!='failed')",
+                    (intent_id, fence.project_id)):
+                return False
             if previous.get("state") == "sending" and previous["id"] != intent_id:
                 return False
             current = previous.get("state") if previous.get("id") == intent_id else None
@@ -347,22 +379,40 @@ class ProjectStore:
             scope = json.loads(row["privacy_scope_json"])
             if scope["subjects"] != await self._epochs(row["chat_id"], scope["subjects"]):
                 return False
+            if state in ("prepared", "sending") and await conn.execute_fetchall("""
+                SELECT 1 FROM work_sources w JOIN memory_source_state s
+                  ON s.chat_id=w.source_chat_id AND s.msg_id=w.source_msg_id
+                WHERE w.object_type='project' AND w.object_id=? AND s.availability='erased' LIMIT 1""",
+                (fence.project_id,)):
+                return False
             if state in ("prepared", "sending") and row["requested_revision"] > row["applied_revision"]:
                 return False
             delivery["delivery_intent"] = dict(id=intent_id, state=state, revision=row["applied_revision"])
             if state == "confirmed":
-                if not msg_ids:
+                if not msg_ids or not all(type(m) is int and m > 0 for m in msg_ids):
                     raise ValueError("Missing Telegram receipt")
                 delivery.setdefault("confirmed", {})[intent_id] = list(msg_ids)
             updated = await self._cas(conn, fence, "delivery_json=?,state=?",
                                       (encode(delivery), "uncertain" if state == "uncertain" else row["state"]))
+            if updated:
+                if state == "prepared":
+                    await conn.execute("""INSERT INTO work_deliveries VALUES(?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(intent_id) DO UPDATE SET status='prepared',updated_at=excluded.updated_at
+                        WHERE work_deliveries.project_id=excluded.project_id AND work_deliveries.status='failed'""",
+                        (intent_id, fence.project_id, row["chat_id"], row["thread_id"],
+                         "media" if artifacts else "text", encode([a["artifact_id"] for a in artifacts]),
+                         state, "[]", self.clock()))
+                else:
+                    await conn.execute("""UPDATE work_deliveries SET status=?,msg_ids=?,updated_at=?
+                        WHERE intent_id=? AND project_id=?""",
+                        (state, encode(list(msg_ids)), self.clock(), intent_id, fence.project_id))
             if updated and state == "confirmed":
                 if artifacts:
-                    hashes = {a["sha256"] for a in artifacts}
+                    selected = {a["artifact_id"] for a in artifacts}
                     facts = json.loads(row["checkpoint_json"])
                     refs = facts.get("artifact_refs", [])
                     for ref in refs:
-                        if ref["sha256"] in hashes:
+                        if ref["artifact_id"] in selected:
                             ref.update(delivered=True, delivered_intent_id=intent_id,
                                        delivered_msg_ids=list(msg_ids))
                     await conn.execute("""UPDATE project_runs SET checkpoint_json=?,artifacts_json=?,
@@ -384,6 +434,9 @@ class ProjectStore:
                    delivery_json=json_set(delivery_json,'$.delivery_intent.state','uncertain')
                    WHERE lease_until<=? AND json_extract(delivery_json,'$.delivery_intent.state')='sending'
                    AND cancel_requested_at IS NULL""", (now, now))
+            await conn.execute("""UPDATE work_deliveries SET status='uncertain',updated_at=?
+                WHERE status='sending' AND project_id IN (SELECT project_id FROM project_runs WHERE state='uncertain')""",
+                (now,))
             # Confirmed final text is already in Telegram even if the worker died
             # between recording its receipt and marking the project complete.
             await conn.execute(

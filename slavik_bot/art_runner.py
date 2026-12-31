@@ -93,6 +93,7 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
         album: Any = None,
         album_slot: int = -1,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
+        participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         effective_allow_nsfw: Optional[bool] = None,
         render_service: Optional[ArtRenderService] = None,
@@ -119,7 +120,7 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
             sticker_emoji=sticker_emoji, thread_id=thread_id, ref_notes=ref_notes, edit_mode=edit_mode,
             no_refs=no_refs, aspect_ratio=aspect_ratio, inputs=inputs, pack=pack, size=size,
             edit_box=edit_box, mask_path=mask_path, album=album, album_slot=album_slot,
-            ref_msg_chat_map=ref_msg_chat_map, allowed_ref_chat_ids=allowed_ref_chat_ids,
+            ref_msg_chat_map=ref_msg_chat_map, participant_chat_id=participant_chat_id, allowed_ref_chat_ids=allowed_ref_chat_ids,
             effective_allow_nsfw=effective_allow_nsfw, render_service=render_service,
         )
         run.album_note = ""

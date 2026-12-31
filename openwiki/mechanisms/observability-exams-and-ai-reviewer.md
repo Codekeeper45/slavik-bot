@@ -14,7 +14,7 @@ tags:
   - ai-reviewer
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-30T13:33:27.808Z
+    at: 2026-12-31T13:16:51.983Z
 sources:
   - id: openwiki-source-927eaccff3bc027aa54a7618
     resource: repo://scripts/replay_history.py
@@ -26,14 +26,18 @@ sources:
     resource: repo://scripts/voice_exam.py
   - id: openwiki-source-483f588e5f424fc9865733e2
     resource: repo://slavik_bot/benchmark_suite.py
-  - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
-    resource: repo://slavik_bot/db.py
+  - id: openwiki-source-98471008d4625dac7af1950f
+    resource: repo://slavik_bot/db_usage.py
   - id: openwiki-source-10618a45252c66df7d6f04e2
     resource: repo://slavik_bot/diagnostics.py
   - id: openwiki-source-2eb541d46bb544ba6f513638
     resource: repo://slavik_bot/evolution_scoring.py
   - id: openwiki-source-83494e55345253327c7f048d
     resource: repo://slavik_bot/flight.py
+  - id: openwiki-source-1e363b4b117e01c310d34333
+    resource: repo://slavik_bot/harness.py
+  - id: openwiki-source-e1ea0690d48544640a1c53a8
+    resource: repo://slavik_bot/llm_chat.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
     resource: repo://slavik_bot/main.py
   - id: openwiki-source-d7f4de37015be62d8e76a0fe
@@ -58,9 +62,11 @@ sources:
     resource: repo://slavik_bot/telemetry_analytics.py
   - id: openwiki-source-19974d201beaa2d963c6e1d7
     resource: repo://slavik_bot/telemetry.py
-  - id: openwiki-source-39ceae106b8ff1e1fb227118
-    resource: repo://tests/test_v390_wave1_sources_receipts_privacy.py
-generated: { by: "codex", at: "2026-12-30T13:33:27.808Z" }
+  - id: openwiki-source-36a5b2ad03575cedd8ee0f08
+    resource: repo://slavik_bot/turn_loop.py
+  - id: openwiki-source-cc4ae8193e58df62410ff28a
+    resource: repo://tests/test_v410_w0_w11_batch_and_ledger.py
+generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
 ---
 
 # Наблюдаемость, 6-фазный Waterfall, Экзамен (21 проверка), Shadow Bench и ИИ-Оценщик
@@ -103,6 +109,8 @@ flowchart LR
 
 В панели «Телеметрия» можно открыть ссылку Telegram, номер хода с решёткой или turn_id. Слева история чата из базы на момент просмотра, справа сохранённые запросы и видимые ответы моделей. Метка «Вне окна» относится к хвосту диалога. Источник мог попасть в запрос через память или инструмент. Для старого хода без снимков точное содержимое запроса неизвестно.
 
+Снимки контекста и квитанции доставки записываются в разные таблицы. Для зачёта использованного воспоминания фоновый разбор сверяет цитату с доставленной репликой.
+
 Очередь записывает сжатые фрагменты с дедупликацией. Подробные снимки группы хранятся до 14 дней, в личных сообщениях новые снимки не содержат переписку. При нехватке диска или превышении порога 1 ГиБ старые подробности сокращаются. Статистика и ручные оценки имеют срок 180 дней. Сроки относятся к телеметрии, у рабочей памяти чата свой жизненный цикл.
 
 ИИ-оценку запускает владелец вручную. Для выгрузки служит команда `python scripts/ai_review_cli.py export --scenes`. Диапазон ограничивают `--after` (не включительно) и `--through` (включительно). При отправке отчёта через submit передают `reviewed_ids` или обе границы и точное число рассмотренных ходов. Отдельная оценка сцены не закрывает остальные ходы. Реакции, время и доставка служат свидетельствами, оценку качества выставляет экзаменатор.
@@ -124,6 +132,7 @@ flowchart LR
 ```mermaid
 flowchart TB
     TURN["Живой ход Славика (telemetry_scope + 6-фазный тайминг)"] --> TEL["SlavikTelemetry (gzip JSONL + ring 1500 + journald)"]
+    TURN --> LEDGER["TurnLedger.record_llm_step"] -->|llm_call| TEL
     TURN --> DIAG["DiagnosticsMonitor (turn_traces + phases_json + DM алерты)"]
     LLM["LLMClient._dispatch_usage()"] --> USAGE[("model_usage_log (токены, кэш, ₽/$)")]
     TURN --> ANOM["evaluate_turn_anomalies() (+ unbatched_serial_calls + batching_efficiency_pct)"]
@@ -148,6 +157,14 @@ flowchart TB
 ```
 
 ---
+
+## Кэш основного хода и схемы инструментов (v41, W0)
+
+В событии `llm_call` поле `static_sys_hash` обозначает статический промпт, а `prefix_hash` по-прежнему относится к собранному префиксу. `toolset_hash` учитывает порядок и форму схем после преобразования для провайдера. `wire_toolset_chars` измеряет длину JSON с `ensure_ascii=False` в символах. Без инструментов размер равен нулю. Совпадение хешей само по себе не подтверждает попадание в кэш.
+
+Для текущего шага остаются `prompt_tokens`, `cached_tokens` и признак `cached_tokens_reported`. По [ходу](./telegram-turn-lifecycle.md) накапливаются `input_tokens` и `turn_cached_tokens`. Доля `cache_hit_ratio` равна отношению сумм. Если хотя бы для одного шага с входными токенами нет данных о кэше, `cache_usage_complete=false` и доля неизвестна. При нулевом знаменателе доля также неизвестна.
+
+[Статический каталог](./tools-sandbox-and-skills.md) проверяется отдельно. В `tests/test_v410_w0_w11_batch_and_ledger.py` закреплены 56 схем до 30 464 символов, базовый Славик NSFW до 15 678 символов без стикеров и 16 персон в двух режимах до 18 500 символов с 12 стикерами.
 
 ## Слой 1: Сквозная телеметрия и 6-фазный Waterfall (`telemetry.py`, `db.py`, `diagnostics.py`)
 

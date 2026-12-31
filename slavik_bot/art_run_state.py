@@ -41,6 +41,7 @@ class ArtRun:
     album: Any = None
     album_slot: int = -1
     ref_msg_chat_map: Optional[dict[int, int]] = None
+    participant_chat_id: int = 0
     allowed_ref_chat_ids: Optional[list[int]] = None
     effective_allow_nsfw: Optional[bool] = None
     render_service: Optional[ArtRenderService] = None

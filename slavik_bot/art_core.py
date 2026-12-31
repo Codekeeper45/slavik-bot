@@ -124,14 +124,14 @@ class ArtCore:
     def list_jobs(self, limit: int = 25) -> list[dict[str, Any]]:
         return [j.to_dict() for j in reversed(self.jobs[-limit:])]
 
-    async def _art_defaults(self, chat_id, uid, master):
+    async def _art_defaults(self, chat_id, uid, master, *, topic_id=None):
         from .memory_engine.operational_skills import render
         engine = getattr(self, "memory_engine", None) or getattr(self.db, "memory_engine", None)
         if not engine or not hasattr(engine, "skill_resolver"):
             return ""
         return render(await engine.skill_resolver.resolve(
             chat_id, uid, "art_prompt_master" if master else "caller_llm",
-            use_prompt_master=master, capability="generate_art"))
+            use_prompt_master=master, topic_id=topic_id, capability="generate_art"))
 
     async def _image_model_for(self, job: Any, chat: dict[str, Any]) -> str:
         """The chat's own image model, otherwise the global one. A spent limit is a refusal, never another model."""

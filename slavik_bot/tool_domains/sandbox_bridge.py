@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from ..sandbox_repl import scope_for
-from ..project_store import attach_project_messages
+from ..project_store import attach_project_messages, attach_project_sources
 from ..project_artifacts import ProjectTarget, registry_for, staged, target_for
 from ..art_pipeline import ArtRenderService
 
@@ -27,6 +27,221 @@ from ..video_studio import (
     prepare_telegram_video,
     search_music_tracks,
 )
+
+
+def _parse_stage_source(raw: Any) -> dict[str, Any]:
+    if type(raw) is int:
+        if raw <= 0:
+            raise ValueError("invalid_msg_id")
+        return {"kind": "message", "msg_id": raw}
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError("invalid_stage_source")
+        if s.isdigit() or (s.startswith("#") and s[1:].isdigit()):
+            mid = int(s.lstrip("#"))
+            if mid <= 0:
+                raise ValueError("invalid_msg_id")
+            return {"kind": "message", "msg_id": mid}
+        if s.lower().startswith("vault:"):
+            tail = s.split(":", 1)[1].strip()
+            if not tail.isdigit() or int(tail) <= 0:
+                raise ValueError("invalid_media_id")
+            return {"kind": "vault", "media_id": int(tail)}
+        if s.startswith(("avatar:", "A-")):
+            return {"kind": "avatar", "ref": s}
+        raise ValueError("invalid_stage_source")
+    if isinstance(raw, dict):
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind not in ("message", "vault", "avatar"):
+            raise ValueError("invalid_stage_source")
+        return dict(raw, kind=kind)
+    raise ValueError("invalid_stage_source")
+
+
+def _stage_bytes_fd_safe(ws_root: Path, rel_filename: str, raw: bytes) -> tuple[str, str]:
+    clean = str(rel_filename or "").strip().removeprefix("/workspace/")
+    if not clean or clean.startswith("/") or "\x00" in clean or "\\" in clean:
+        raise ValueError("invalid_stage_filename")
+    raw_parts = [p for p in clean.split("/") if p]
+    if not raw_parts or len(raw_parts) > 4 or any(p in (".", "..") for p in raw_parts):
+        raise ValueError("invalid_stage_filename")
+    parts = [_safe_fname(p, "") for p in raw_parts]
+    if any(not p for p in parts):
+        raise ValueError("invalid_stage_filename")
+
+    if ws_root.exists() or ws_root.is_symlink():
+        st_root = os.lstat(ws_root)
+        if not stat.S_ISDIR(st_root.st_mode):
+            raise ValueError("symlink_workspace_root")
+    else:
+        ws_root.mkdir(parents=True, exist_ok=True)
+        try:
+            ws_root.chmod(0o777)
+        except OSError:
+            pass
+
+    root_real = ws_root.resolve(strict=True)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(ws_root, dir_flags)
+    try:
+        for seg in parts[:-1]:
+            try:
+                st_seg = os.stat(seg, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISDIR(st_seg.st_mode):
+                    raise ValueError("symlink_or_file_in_stage_path")
+            except FileNotFoundError:
+                os.mkdir(seg, 0o777, dir_fd=fd)
+            child = os.open(seg, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+
+        leaf = parts[-1]
+        try:
+            st_leaf = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(st_leaf.st_mode):
+                raise ValueError("symlink_or_dir_target_refused")
+        except FileNotFoundError:
+            pass
+
+        tmp_leaf = f".tmp_stg_{uuid.uuid4().hex[:12]}"
+        w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        wfd = os.open(tmp_leaf, w_flags, 0o644, dir_fd=fd)
+        try:
+            proc_fd = Path(f"/proc/self/fd/{wfd}")
+            if proc_fd.exists():
+                real_target = proc_fd.resolve()
+                if real_target != root_real and root_real not in real_target.parents:
+                    raise ValueError("stage_target_escapes_workspace")
+            view = memoryview(raw)
+            while view:
+                written = os.write(wfd, view)
+                view = view[written:]
+        except BaseException:
+            os.close(wfd)
+            try:
+                os.unlink(tmp_leaf, dir_fd=fd)
+            except OSError:
+                pass
+            raise
+        os.close(wfd)
+        try:
+            os.replace(tmp_leaf, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_leaf, dir_fd=fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+    rel_norm = "/".join(parts)
+    return f"/workspace/{rel_norm}", rel_norm
+
+
+def _sniff_staged_mime(raw: bytes, filename: str, mime_hint: str = "") -> str:
+    _, sniffed = sniff_media_kind(raw, mime_hint=mime_hint)
+    if sniffed and sniffed != "application/octet-stream":
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+            return "audio/wav"
+        return sniffed
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return "audio/wav"
+    if raw[:4] == b"OggS":
+        return "audio/ogg"
+    if raw[:4] == b"fLaC":
+        return "audio/flac"
+    if raw[:3] == b"ID3":
+        return "audio/mpeg"
+    guessed = mimetypes.guess_type(filename)[0]
+    if mime_hint and mime_hint != "application/octet-stream":
+        return mime_hint
+    return guessed or "application/octet-stream"
+
+
+def _probe_staged_fd_safe(ws_root: Path, rel_path: str, raw: bytes, mime: str) -> dict[str, Any]:
+    probe: dict[str, Any] = {
+        "duration_sec": 0.0,
+        "sample_rate": 0,
+        "channels": 0,
+        "width": 0,
+        "height": 0,
+    }
+    if mime.startswith("image/") and mime != "image/gif":
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(raw)) as im:
+                probe["width"], probe["height"] = int(im.width), int(im.height)
+        except Exception:
+            pass
+        return probe
+
+    if not (mime.startswith(("audio/", "video/")) or mime == "image/gif"):
+        return probe
+
+    parts = [p for p in rel_path.split("/") if p]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(ws_root, dir_flags)
+    rfd = -1
+    try:
+        for seg in parts[:-1]:
+            child = os.open(seg, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        rfd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode):
+            return probe
+        import shutil as _shutil
+        import subprocess as _sp
+
+        fp_bin = _shutil.which("ffprobe") or "/usr/bin/ffprobe"
+        with os.fdopen(os.dup(rfd), "rb") as stream:
+            res = _sp.run(
+                [
+                    fp_bin, "-v", "error", "-protocol_whitelist", "pipe,fd",
+                    "-show_entries", "format=duration:stream=codec_type,width,height,duration,sample_rate,channels",
+                    "-of", "json", "fd:",
+                ],
+                stdin=stream,
+                stdout=_sp.PIPE,
+                stderr=_sp.DEVNULL,
+                timeout=12,
+            )
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout.decode("utf-8", errors="replace") or "{}")
+            streams = data.get("streams") or []
+            v_st = next((s for s in streams if s.get("codec_type") == "video"), None)
+            a_st = next((s for s in streams if s.get("codec_type") == "audio"), None)
+            fmt = data.get("format") or {}
+            dur_raw = fmt.get("duration") or (v_st or {}).get("duration") or (a_st or {}).get("duration") or 0.0
+            try:
+                probe["duration_sec"] = round(float(dur_raw or 0.0), 3)
+            except (TypeError, ValueError):
+                probe["duration_sec"] = 0.0
+            if v_st:
+                probe["width"] = int(v_st.get("width") or 0)
+                probe["height"] = int(v_st.get("height") or 0)
+            if a_st:
+                try:
+                    probe["sample_rate"] = int(a_st.get("sample_rate") or 0)
+                except (TypeError, ValueError):
+                    probe["sample_rate"] = 0
+                try:
+                    probe["channels"] = int(a_st.get("channels") or 0)
+                except (TypeError, ValueError):
+                    probe["channels"] = 0
+    except Exception:
+        pass
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+        os.close(fd)
+    return probe
 
 
 def validate_preview_actions(actions: Optional[Sequence[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -123,6 +338,172 @@ class SandboxBridgeMixin:
         safe_write_workspace(dest, raw, root=self._ws_root())
         return f"/workspace/{dest.name}"
 
+    async def _do_stage_media(self, args: dict[str, Any]) -> dict[str, Any]:
+        c = self.ctx
+        if getattr(c, "sandbox", None) is None:
+            raise RuntimeError("sandbox_unavailable")
+        fence = getattr(c.db, "_work_fence", 0)
+        if not c.chat.get("allow_sandbox", 1) or c.chat.get("sandbox_owner_only") and not c.is_owner:
+            raise PermissionError("sandbox_unavailable")
+        spec = _parse_stage_source(args.get("source"))
+        self._consume_rpc_budget("local_media", non_owner_max=24, owner_max=40)
+        kind = spec["kind"]
+        raw = b""
+        ext = "bin"
+        mime_hint = ""
+        default_name = ""
+        source_meta: dict[str, Any] = {"kind": kind}
+
+        if kind == "message":
+            if "chat_id" in spec and int(spec["chat_id"] or 0) != int(c.chat_id):
+                raise PermissionError("cross_chat_forbidden")
+            mid = int(spec.get("msg_id") or spec.get("message_id") or 0)
+            if mid <= 0:
+                raise ValueError("invalid_msg_id")
+            content_rev: Optional[int] = None
+            sender_uid = 0
+            if getattr(c, "db", None) is not None:
+                reader = getattr(c.db, "ro_conn", None) or getattr(c.db, "conn", None)
+                if reader is not None:
+                    rows = await reader.execute_fetchall(
+                        """SELECT speaker_user_id, content_rev, availability FROM memory_source_state
+                           WHERE chat_id=? AND msg_id=?
+                           UNION ALL
+                           SELECT sender_id, content_rev, 'available' FROM messages
+                           WHERE chat_id=? AND msg_id=? LIMIT 1""",
+                        (int(c.chat_id), mid, int(c.chat_id), mid),
+                    )
+                    if rows:
+                        if rows[0][2] == "erased":
+                            raise PermissionError("source_erased")
+                        sender_uid = int(rows[0][0] or 0)
+                        if rows[0][1] is not None:
+                            content_rev = int(rows[0][1])
+                elif hasattr(c.db, "get_message_by_id"):
+                    db_row = await c.db.get_message_by_id(c.chat_id, mid)
+                    if db_row:
+                        sender_uid = int(db_row.get("sender_id") or 0)
+                        if db_row.get("content_rev") is not None:
+                            content_rev = int(db_row["content_rev"])
+            if c.client is None:
+                raise RuntimeError("telegram_client_unavailable")
+            msg = await c.client.get_messages(c.chat_id, ids=mid)
+            if not msg or not getattr(msg, "media", None):
+                raise ValueError(f"В сообщении #{mid} нет медиа")
+            if not sender_uid and getattr(msg, "sender_id", None):
+                sender_uid = int(msg.sender_id)
+            _, ext_m, mime_hint = await self._detect_media_meta(msg)
+            ext = _safe_fname(ext_m, "bin")[:8].lstrip(".") or "bin"
+            raw = await self._download_msg_media(msg, max_bytes=55_000_000)
+            if content_rev is not None or sender_uid:
+                await attach_project_messages(
+                    c, [{"msg_id": mid, "sender_id": sender_uid, "content_rev": content_rev or 1}]
+                )
+            c.verified_msg_ids.add(mid)
+            record_call_effect("read_refs", [f"msg:{mid}"])
+            source_meta = {"kind": "message", "chat_id": int(c.chat_id), "msg_id": mid}
+            if content_rev is not None:
+                source_meta["content_rev"] = content_rev
+            if sender_uid:
+                source_meta["subject_id"] = sender_uid
+            default_name = f"msg_{mid}.{ext}"
+
+        elif kind == "vault":
+            vid = int(spec.get("media_id") or 0)
+            if vid <= 0:
+                raise ValueError("invalid_media_id")
+            item = await self._get_visible_media(vid)
+            if not item:
+                raise PermissionError(f"Медиа vault:{vid} недоступно в этом чате")
+            fp_raw = str(item.get("file_path") or "").strip()
+            if not fp_raw:
+                raise ValueError(f"Медиа vault:{vid} не найдено на диске")
+            src_fp = Path(fp_raw)
+            if src_fp.is_symlink() or not src_fp.is_file():
+                raise PermissionError(f"Медиа vault:{vid} недоступно")
+            raw = await asyncio.to_thread(safe_read_workspace, src_fp, 55_000_000)
+            ext = _safe_fname(src_fp.suffix.lstrip("."), "bin")[:8] or "bin"
+            mime_hint = str(item.get("mime_type") or "")
+            item_cid = int(item.get("chat_id") or c.chat_id)
+            added_by = int(item.get("added_by") or 0)
+            src_mid = int(item.get("source_msg_id") or 0)
+            if getattr(c, "project_runtime", None) is not None and (added_by or src_mid):
+                await attach_project_sources(
+                    c.project_runtime,
+                    subjects=([added_by] if added_by else ()),
+                    origins=([(item_cid, src_mid, 0)] if src_mid else ()),
+                )
+            c.discovered_vault_ids.add(vid)
+            record_call_effect("read_refs", [f"vault:{vid}"])
+            source_meta = {"kind": "vault", "media_id": vid, "chat_id": item_cid, "subject_id": added_by}
+            if src_mid:
+                source_meta["source_msg_id"] = src_mid
+            default_name = f"vault_{vid}.{ext}"
+
+        elif kind == "avatar":
+            from ..avatar_catalog import catalog_for
+
+            catalog = catalog_for(self)
+            ref_s = str(spec.get("ref") or "").strip()
+            user_val = spec.get("user") if spec.get("user") is not None else (spec.get("user_ref") or "sender")
+            user_s = str(user_val).strip() or "sender"
+            idx = int(spec.get("index") or 0)
+            if ref_s:
+                addr = ref_s
+            elif user_s.startswith(("avatar:", "A-")):
+                addr = user_s
+            else:
+                addr = f"avatar:{user_s}/{idx}"
+            uid, photo_id, raw, mime_hint, meta = await catalog.resolve(addr)
+            ext = "png" if "png" in (mime_hint or "") else ("webp" if "webp" in (mime_hint or "") else "jpg")
+            eff_ref = str(meta.get("ref") or ref_s or addr)
+            record_call_effect("read_refs", [eff_ref])
+            source_meta = {
+                "kind": "avatar",
+                "subject_id": int(uid),
+                "photo_id": photo_id,
+                "index": int(meta.get("index", idx)),
+                "ref": eff_ref,
+            }
+            default_name = f"avatar_{uid}_{photo_id or 'all'}.{ext}"
+
+        if not raw:
+            raise ValueError("empty_media")
+        req_name = str(args.get("filename") or spec.get("filename") or "").strip()
+        target_rel = req_name or default_name
+        if not Path(target_rel).suffix:
+            target_rel = f"{target_rel}.{ext}"
+
+        location = getattr(c.sandbox, "workspace_location", None)
+        ws_root = location(scope_for(c), is_owner=c.is_owner) if location else self._ws_root()
+        writing = asyncio.create_task(asyncio.to_thread(_stage_bytes_fd_safe, ws_root, target_rel, raw))
+        digest = hashlib.sha256(raw).hexdigest()
+        from ..work_sources import register, remove_files
+        source = (source_meta.get("chat_id", c.chat_id),
+                  source_meta.get("msg_id", source_meta.get("source_msg_id", 0)),
+                  source_meta.get("content_rev", 0), source_meta.get("subject_id", 0))
+        try:
+            ws_path, rel_norm = await asyncio.shield(writing)
+            eff_mime = _sniff_staged_mime(raw, rel_norm, mime_hint=mime_hint)
+            probe = await asyncio.to_thread(_probe_staged_fd_safe, ws_root, rel_norm, raw, eff_mime)
+            aid = await register(c, ws_root, ws_path, digest, len(raw), role="source", sources=[source], fence=fence)
+        except BaseException:
+            await asyncio.gather(writing, return_exceptions=True)
+            if not writing.cancelled() and not writing.exception():
+                await asyncio.to_thread(remove_files, [(ws_root, writing.result()[0], digest)])
+            raise
+        c.work_origins.add(source)
+        return {
+            "artifact_id": aid,
+            "ok": True,
+            "path": ws_path,
+            "mime": eff_mime,
+            "bytes": len(raw),
+            "sha256": digest,
+            "source": source_meta,
+            "probe": probe,
+        }
+
 
     async def _sandbox_rpc(self, method: str, args: dict[str, Any], *,
                            browser_file: tuple[Path, bytes] | None = None) -> Any:
@@ -137,6 +518,14 @@ class SandboxBridgeMixin:
             if update:
                 raise RuntimeError("Отправка отложена. Уточнение автора — " + update)
         from ..multimodal_turn import observe
+        from ..work_state import BATCH_METHODS
+        if method in BATCH_METHODS:
+            from ..batch_manifest import batch_rpc
+            location = getattr(c.sandbox, "workspace_location", None)
+            root = location(scope_for(c), is_owner=c.is_owner) if location else self._ws_root()
+            return await batch_rpc(c, method, args, root)
+        if method == "stage_media":
+            return await self._do_stage_media(args)
         if method in ("look", "observe"):
             path = str(args.get("path") or "")
             from ..avatar_catalog import catalog_for
@@ -441,7 +830,7 @@ class SandboxBridgeMixin:
             try:
                 img_bytes, mime = await ArtRenderService(c, target_for(c)).render(
                     report=art_report, client=c.client, chat=c.chat, user_id=c.sender_id, user_name=c.sender_name,
-                    raw_request=prompt, **await self._art_inputs(args),
+                    raw_request=prompt, topic_id=c.thread_id or 0, **await self._art_inputs(args),
                 )
             except BaseException:
                 if hasattr(c.quotas, "refund_art"):
@@ -548,7 +937,7 @@ class SandboxBridgeMixin:
                                 chat=c.chat,
                                 user_id=c.sender_id,
                                 user_name=c.sender_name,
-                                raw_request=entry["prompt"],
+                                raw_request=entry["prompt"], topic_id=c.thread_id or 0,
                                 **await self._art_inputs(entry["args"]),
                             )
                         if project_output:

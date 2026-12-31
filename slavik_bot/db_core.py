@@ -149,7 +149,9 @@ class DbCore:
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         from .analysis_jobs import SCHEMA as analysis_schema
         from .flight import SCHEMA as flight_schema
-        await self.conn.executescript(SCHEMA_SQL + analysis_schema + flight_schema)
+        from .work_store import SCHEMA as work_schema
+        from .work_sources import SCHEMA as source_schema
+        await self.conn.executescript(SCHEMA_SQL + analysis_schema + flight_schema + work_schema + source_schema)
         await self.conn.execute("PRAGMA busy_timeout = 30000")
         await self._apply_migrations()
         mode = await self.get_setting("slavik_v35_mode")

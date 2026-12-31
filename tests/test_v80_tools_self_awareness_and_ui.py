@@ -124,7 +124,7 @@ def test_3_turn_meta_no_forced_chat_update_and_voice_polish():
         budget_time_nudged=False,
     )
     assert pn is True and "chat_update" in meta
-    assert "БЕЗ chat_update" in meta
+    assert "progress_sent=false" in meta and "БЕЗ chat_update" not in meta
     assert not hasattr(SlavikUserbot, "_polish_slavik_voice")
 
 

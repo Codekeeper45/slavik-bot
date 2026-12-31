@@ -1,6 +1,7 @@
 """LLMClient layer: LLMChat (extracted from llm.py in v40.5 W3)."""
 from __future__ import annotations
 
+from .harness import toolset_metrics
 from .llm_base import (
     Any,
     CHAT_FALLBACK_BUDGET_SEC,
@@ -994,6 +995,7 @@ class LLMChat(LLMDecisions):
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
                     "prompt_tokens": _pt_v,
+                    "wire_toolset": toolset_metrics(payload.get("tools")),
                     "cached_tokens": _cat_v,
                     "cached_tokens_opt": _ct_opt,
                     "cached_tokens_reported": _ct_opt is not None,
