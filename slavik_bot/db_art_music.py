@@ -1,0 +1,341 @@
+"""Database layer: DbArtMusic."""
+from __future__ import annotations
+
+from .db_base import (
+    Any,
+    Optional,
+    Sequence,
+    is_bot_generated_media_item,
+    is_bot_generated_message,
+    json,
+    time,
+)
+from .db_vault import DbVault
+
+
+class DbArtMusic(DbVault):
+    # ---- v9.6.8: Generated Art Metadata & Live Message Reactions ----
+    @staticmethod
+    def _dumps_bounded_list(items: Sequence[Any], max_chars: int, *, drop_oldest: bool = False) -> str:
+        """Serialize a JSON array guaranteeing valid JSON <= max_chars (never slices mid-JSON!)."""
+        lst = list(items or [])
+        while lst:
+            raw = json.dumps(lst, ensure_ascii=False, default=str)
+            if len(raw) <= max_chars:
+                return raw
+            if drop_oldest:
+                lst.pop(0)
+            else:
+                lst.pop()
+        return "[]"
+
+    async def save_art_generation(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int,
+        job_id: str = "",
+        kind: str = "photo",
+        model: str = "",
+        edit_mode: bool = False,
+        raw_request: str = "",
+        scene_prompt: str = "",
+        ref_notes: str = "",
+        refs: Optional[Sequence[Any]] = None,
+        participants: Optional[Sequence[str]] = None,
+        qa_verdict: str = "",
+        plan: Optional[dict[str, Any]] = None,
+        source_msg_id: int = 0,
+        parent_art_msg_id: int = 0,
+        chain_spec: Optional[Sequence[str]] = None,
+        created_at_origin: float = 0.0,
+    ) -> bool:
+        if int(msg_id or 0) <= 0:
+            return False
+        from .flight import is_origin_erased_locked
+        eff_source_mid = int(source_msg_id or 0)
+        if not eff_source_mid and isinstance(plan, dict):
+            raw_ask = str(plan.get("ask_msg_id") or "").strip()
+            if raw_ask.lstrip("-").isdigit():
+                eff_source_mid = int(raw_ask)
+        eff_parent_mid = int(parent_art_msg_id or 0)
+        refs_s = json.dumps(list(refs or []), ensure_ascii=False, default=str)
+        plan_s = json.dumps(
+            {str(k)[:32]: v if isinstance(v, (int, float, bool)) or k in ("board_ids", "edit_box") else str(v)[:1200]
+             for k, v in dict(plan or {}).items() if v is not None and str(v).strip()}, ensure_ascii=False
+        )
+        parts_s = json.dumps([str(p) for p in participants or [] if str(p).strip()], ensure_ascii=False)
+        chain_s = self._dumps_bounded_list(
+            [str(x).strip()[:240] for x in (chain_spec or []) if str(x).strip()], 3000, drop_oldest=False
+        )
+        async with self._write_lock:
+            if await is_origin_erased_locked(
+                self.conn, int(chat_id), [int(msg_id), eff_source_mid], created_at=float(created_at_origin or 0.0)
+            ):
+                return False
+            await self.conn.execute(
+                """
+                INSERT INTO art_generations(
+                    chat_id, msg_id, job_id, kind, model, edit_mode,
+                    raw_request, scene_prompt, ref_notes, refs_json,
+                    participants_json, qa_verdict, created_at, plan_json,
+                    source_msg_id, chain_spec_json, parent_art_msg_id
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+                    job_id=excluded.job_id,
+                    kind=excluded.kind,
+                    model=excluded.model,
+                    edit_mode=excluded.edit_mode,
+                    raw_request=excluded.raw_request,
+                    scene_prompt=excluded.scene_prompt,
+                    ref_notes=excluded.ref_notes,
+                    refs_json=excluded.refs_json,
+                    participants_json=excluded.participants_json,
+                    qa_verdict=excluded.qa_verdict,
+                    plan_json=excluded.plan_json,
+                    source_msg_id=excluded.source_msg_id,
+                    chain_spec_json=excluded.chain_spec_json,
+                    parent_art_msg_id=CASE WHEN excluded.parent_art_msg_id > 0 THEN excluded.parent_art_msg_id ELSE art_generations.parent_art_msg_id END
+                """,
+                (
+                    int(chat_id),
+                    int(msg_id),
+                    str(job_id or "")[:64],
+                    str(kind or "photo")[:32],
+                    str(model or "")[:80],
+                    1 if edit_mode else 0,
+                    str(raw_request or "")[:4000],
+                    str(scene_prompt or "")[:6000],
+                    str(ref_notes or "")[:1200],
+                    refs_s,
+                    parts_s,
+                    str(qa_verdict or "")[:160],
+                    time.time(),
+                    plan_s,
+                    eff_source_mid,
+                    chain_s,
+                    eff_parent_mid,
+                ),
+            )
+            await self.conn.commit()
+            return True
+
+    def _hydrate_art_gen(self, row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["refs"] = json.loads(d.get("refs_json") or "[]")
+        except Exception:
+            d["refs"] = []
+        try:
+            d["participants"] = json.loads(d.get("participants_json") or "[]")
+        except Exception:
+            d["participants"] = []
+        d["edit_mode"] = bool(d.get("edit_mode"))
+        try:
+            plan_d = json.loads(d.get("plan_json") or "{}")
+            d["plan"] = plan_d if isinstance(plan_d, dict) else {}
+        except Exception:
+            d["plan"] = {}
+        try:
+            cs = json.loads(d.get("chain_spec_json") or "[]")
+            d["chain_spec"] = cs if isinstance(cs, list) else []
+        except Exception:
+            d["chain_spec"] = []
+        return d
+
+    async def get_art_generation(self, chat_id: int, msg_id: int) -> Optional[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM art_generations WHERE chat_id = ? AND msg_id = ?",
+            (int(chat_id), int(msg_id)),
+        )
+        row = await cur.fetchone()
+        return self._hydrate_art_gen(row) if row else None
+
+    async def list_recent_art_generations(self, chat_id: int, limit: int = 4) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM art_generations WHERE chat_id = ? ORDER BY msg_id DESC LIMIT ?",
+            (int(chat_id), max(1, min(40, int(limit or 4)))),
+        )
+        rows = [self._hydrate_art_gen(r) for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
+
+    # ---- v29.5: Google Lyria 4 Music Studio Tracks & Multi-Turn Chains ----
+    @staticmethod
+    def _hydrate_music_track(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            msgs = json.loads(d.get("messages_json") or "[]")
+            d["messages"] = msgs if isinstance(msgs, list) else []
+        except Exception:
+            d["messages"] = []
+        return d
+
+    async def save_music_track(
+        self,
+        *,
+        chat_id: int,
+        msg_id: int = 0,
+        user_id: int = 0,
+        parent_track_id: int = 0,
+        turn_number: int = 1,
+        model: str = "openrouter/google/lyria-4",
+        mode: str = "generate",
+        title: str = "",
+        prompt: str = "",
+        song_plan: str = "",
+        audio_path: str = "",
+        mime_type: str = "audio/mpeg",
+        duration_sec: float = 0.0,
+        ref_summary: str = "",
+        messages: Optional[Sequence[dict[str, Any]]] = None,
+        cost_usd: float = 0.1,
+    ) -> int:
+        msgs_json = json.dumps(list(messages or ()), ensure_ascii=False, default=str)
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """INSERT INTO music_tracks
+                   (chat_id, msg_id, user_id, parent_track_id, turn_number, model, mode,
+                    title, prompt, song_plan, audio_path, mime_type, duration_sec,
+                    ref_summary, messages_json, cost_usd, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    int(chat_id),
+                    int(msg_id or 0),
+                    int(user_id or 0),
+                    int(parent_track_id or 0),
+                    max(1, int(turn_number or 1)),
+                    str(model or "openrouter/google/lyria-4")[:80],
+                    str(mode or "generate")[:48],
+                    str(title or "")[:140],
+                    str(prompt or "")[:1600],
+                    str(song_plan or "")[:8000],
+                    str(audio_path or "")[:500],
+                    str(mime_type or "audio/mpeg")[:48],
+                    round(float(duration_sec or 0.0), 2),
+                    str(ref_summary or "")[:240],
+                    msgs_json,
+                    round(float(cost_usd or 0.0), 6),
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def get_music_track(
+        self, chat_id: int, *, track_id: int = 0, msg_id: int = 0
+    ) -> Optional[dict[str, Any]]:
+        if track_id and int(track_id) > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM music_tracks WHERE chat_id = ? AND id = ?",
+                (int(chat_id), int(track_id)),
+            )
+        elif msg_id and int(msg_id) > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM music_tracks WHERE chat_id = ? AND msg_id = ? ORDER BY id DESC LIMIT 1",
+                (int(chat_id), int(msg_id)),
+            )
+        else:
+            return None
+        row = await cur.fetchone()
+        return self._hydrate_music_track(row) if row else None
+
+    async def list_recent_music_tracks(self, chat_id: int, limit: int = 6) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM music_tracks WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (int(chat_id), max(1, min(30, int(limit or 6)))),
+        )
+        rows = [self._hydrate_music_track(r) for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
+
+    async def count_music_tracks_since(
+        self, chat_id: int, since_ts: float, *, user_id: int = 0
+    ) -> int:
+        if user_id and int(user_id) > 0:
+            cur = await self.ro_conn.execute(
+                "SELECT COUNT(*) FROM music_tracks WHERE chat_id = ? AND user_id = ? AND created_at >= ?",
+                (int(chat_id), int(user_id), float(since_ts)),
+            )
+        else:
+            cur = await self.ro_conn.execute(
+                "SELECT COUNT(*) FROM music_tracks WHERE chat_id = ? AND created_at >= ?",
+                (int(chat_id), float(since_ts)),
+            )
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
+    async def attach_art_originals(self, chat_id: int, gens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Trace each generated picture back to the sources that were not drawn by Slavik himself.
+
+        A chain of follow-ups (art -> art -> art) keeps only its nearest parent in `refs`, so the original is
+        several hops away. `gen["originals"]` = [{"art", "notes", "refs"}], nearest picture first.
+        """
+        cid = int(chat_id)
+        for gen in gens or []:
+            groups: list[dict[str, Any]] = []
+            seen = {int(gen.get("msg_id") or 0)}
+            queue = [gen]
+            while queue and len(seen) <= 12:
+                cur = queue.pop(0)
+                found: list[dict[str, Any]] = []
+                for ref in cur.get("refs") or []:
+                    if not isinstance(ref, dict):
+                        continue
+                    kind = str(ref.get("kind") or "")
+                    parent = 0
+                    if kind == "chat_msg":
+                        parent = int(ref.get("msg_id") or 0)
+                        if parent and not await self.get_art_generation(cid, parent):
+                            if not is_bot_generated_message(await self.get_message_by_id(cid, parent)):
+                                found.append(ref)
+                            continue
+                    elif kind == "vault":
+                        item = await self.get_media_item_for_chat(int(ref.get("media_id") or 0), cid)
+                        if item and not is_bot_generated_media_item(item):
+                            found.append(ref)
+                            continue
+                        parent = int((item or {}).get("source_msg_id") or 0)
+                    elif kind in ("web_url", "avatar"):
+                        found.append(ref)
+                    if parent and parent not in seen:
+                        seen.add(parent)
+                        older = await self.get_art_generation(cid, parent)
+                        if older:
+                            queue.append(older)
+                if found:
+                    groups.append({"art": int(cur.get("msg_id") or 0), "notes": str(cur.get("ref_notes") or ""), "refs": found})
+            gen["originals"] = groups
+        return gens
+
+    async def resolve_known_user_name(self, chat_id: int, user_id: int) -> str:
+        """Fast 0-RPC lookup of a participant's display name from local SQLite messages."""
+        uid = int(user_id or 0)
+        if uid <= 0:
+            return ""
+        cur = await self.ro_conn.execute(
+            """
+            SELECT sender_name, sender_username FROM messages
+            WHERE chat_id = ? AND sender_id = ? AND sender_name != ''
+            ORDER BY ts DESC LIMIT 1
+            """,
+            (int(chat_id), uid),
+        )
+        row = await cur.fetchone()
+        if not row:
+            cur = await self.ro_conn.execute(
+                """
+                SELECT sender_name, sender_username FROM messages
+                WHERE sender_id = ? AND sender_name != ''
+                ORDER BY ts DESC LIMIT 1
+                """,
+                (uid,),
+            )
+            row = await cur.fetchone()
+        if not row:
+            return ""
+        sn = str(row["sender_name"] or "").strip()
+        if sn and sn != str(uid):
+            return sn[:42]
+        un = str(row["sender_username"] or "").strip()
+        return f"@{un}" if un else ""
