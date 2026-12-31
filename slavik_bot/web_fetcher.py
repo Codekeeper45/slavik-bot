@@ -535,6 +535,8 @@ async def download_gallery_items(
         except ImportError:
             return {"ok": False, "error": "gallery-dl не установлен на хосте"}
 
+    from .netguard import default_ua_for_url
+
     td = Path(tempfile.mkdtemp(prefix="slavik_gdl_"))
     cmd = (
         [sys.executable, "-m", "gallery_dl"] if use_module else [gdl_bin]
@@ -543,6 +545,7 @@ async def download_gallery_items(
         "--no-part",
         "--range", f"1-{lim}",
         "--filesize-max", f"{max(1, max_bytes_per_file // 1_048_576)}M",
+        "-o", f"user-agent={default_ua_for_url(raw)}",
         "-D", str(td),
         raw,
     ]

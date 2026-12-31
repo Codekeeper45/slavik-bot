@@ -547,19 +547,21 @@ async def download_external_media(
 
 
 async def _search_wikimedia_audio(query: str, *, limit: int = 6) -> dict[str, Any]:
-    """Fast (~0.4s) Wikimedia Commons audio search via official MediaWiki API (public domain / CC music & SFX)."""
+    """Fast (~0.4s) Wikimedia Commons audio search via lightweight MediaWiki API (public domain / CC music & SFX)."""
     from urllib.parse import quote
 
-    q_s = f"{query} filetype:audio"
+    sr_lim = max(15, min(40, limit * 5))
     api_url = (
         "https://commons.wikimedia.org/w/api.php?action=query&list=search&srnamespace=6"
-        f"&srsearch={quote(q_s)}&srlimit={max(1, min(12, limit))}&format=json"
+        f"&srsearch={quote(str(query or '').strip())}&srlimit={sr_lim}&format=json"
     )
     try:
         r = await safe_get(api_url, max_bytes=512_000, timeout=12.0)
         if not r.is_success:
             return {"ok": False, "source": "wikimedia", "query": query, "count": 0, "results": [], "error": f"HTTP {r.status_code}"}
         data = json.loads(r.text() or "{}")
+        if data.get("error"):
+            return {"ok": False, "source": "wikimedia", "query": query, "count": 0, "results": [], "error": str((data["error"] or {}).get("code") or "api_error")}
         hits = ((data.get("query") or {}).get("search") or [])
         out: list[dict[str, Any]] = []
         for h in hits:
