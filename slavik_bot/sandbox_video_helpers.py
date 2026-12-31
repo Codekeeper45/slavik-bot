@@ -155,10 +155,14 @@ class SandboxVideoHelpersMixin:
         use_prompt_master: bool = True,
         aspect_ratio: str = "",
         observe: bool = False,
+        participant_names=None, pack="auto", size="", edit_box=None, mask_path="", review="auto",
+        include_sender_avatar=False,
     ) -> dict[str, Any]:
         """Generate custom art (with full refs + visual self-check) straight into /workspace WITHOUT spamming chat."""
         return self._rpc_invoke(
             "generate_art_to_file",
+            participant_names=list(participant_names or []), pack=pack, size=size, edit_box=edit_box,
+            mask_path=mask_path, review=review, include_sender_avatar=include_sender_avatar,
             prompt=str(prompt or ""),
             filename=str(filename or ""),
             refs=list(refs or []),

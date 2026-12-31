@@ -525,7 +525,7 @@ _DM_KINDS = ["auto", "photo", "voice", "audio", "video", "video_note", "gif", "d
 SEND_DM_SCHEMA = schema(
     "send_dm",
     "ЛС участнику группы (sender/@имя/ID). Текст, пересылки или файлы. reason приватен. "
-    "src: msg:#id, vault:id, ws:path, img#N, avatar:@имя.",
+    "src: msg:#id, vault:id, ws:path, img#N, avatar:@имя[/N|/all], A-N.",
     {
         "user": {"type": "string"}, "reason": {"type": "string"}, "text": {"type": "string"},
         "forward_msg_ids": {"type": "array", "maxItems": 10, "items": {"type": "integer"}},
@@ -909,13 +909,23 @@ async def _resolve_dm_media(executor, src: str) -> _DMMedia:
             mid = (await _vault_item(c, origin))["source_msg_id"]
         return _DMMedia(store.read(src), f"{src}{mimetypes.guess_extension(frame.mime)}", frame.mime,
                         "photo", source_mid=mid)
-    if src.startswith("avatar:"):
-        user, _, index = src[7:].partition("/")
-        if not user or index not in ("", "0"):
-            raise _DMError("avatar_unavailable")
-        member = await _verified_member(c, await _member_id(executor, user))
-        data = await c.client.download_profile_photo(member, file=bytes)
-        return _DMMedia(data, "avatar.jpg", "image/jpeg", "photo")
+    if src.startswith(("avatar:", "A-")):
+        from .avatar_catalog import AvatarUnavailable, catalog_for
+        try:
+            uid, _, data, mime, _ = await catalog_for(executor).resolve(src)
+        except AvatarUnavailable as exc:
+            # Current-photo-only adapters do not expose Telegram's profile history API.
+            if exc.fact["reason"] != "history_unsupported" or "/" in src or not src.startswith("avatar:"):
+                raise _DMError("avatar_unavailable") from exc
+            uid = await _member_id(executor, src[7:])
+            member = await _verified_member(c, uid)
+            if getattr(getattr(member, "photo", None), "has_video", False):
+                raise _DMError("avatar_unavailable")
+            data = await c.client.download_profile_photo(member, file=bytes)
+            mime = "image/jpeg"
+        else:
+            await _verified_member(c, uid)
+        return _DMMedia(data, "avatar.jpg", mime, "photo")
     raise _DMError("invalid_source")
 
 

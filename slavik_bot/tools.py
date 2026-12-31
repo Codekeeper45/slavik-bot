@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from .multimodal_turn import drain_visual_observations
 from .sandbox_repl import scope_for
 from .project_artifacts import OutputTarget, TelegramTarget, ProjectTarget, target_for, stage_bytes, delivery_artifacts
@@ -151,6 +153,7 @@ class ToolContext:
     artifact_registry: Any = None
     staged_videos: list[dict] = field(default_factory=list)
     observation_store: Any = None
+    avatar_catalog: Any = None
     native_vision_active: bool = False
     round_index: int = 0
     observation_cache: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -527,6 +530,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         sub_ctx = _copy.copy(self.ctx)
         sub_ctx.origin_is_dm = bool(self.ctx.effective_origin_is_dm)
         sub_ctx.chat_id = int(target_cid)
+        sub_ctx.avatar_catalog = None
         sub_ctx.chat = dict(target_chat or {"chat_id": int(target_cid)})
         sub_ctx.thread_id = 0
         sub_ctx.is_dm = False
@@ -2148,7 +2152,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             key += f"@{self.ctx.target}"
         if side_effect_free and self.ctx.native_vision_active:
             key += "@native_vision"
-        cached = None if is_repeatable_interactive else self.ctx.tool_cache.get(key)
+        # A previous turn-tool result cannot attest that Telegram still exposes a pinned photo.
+        live_avatar = ((name == "chat_info" and _act_l == "avatars") or
+                       (name == "chat_inspect_image" and str(args.get("file_path", "")).startswith(("avatar:", "A-"))))
+        cached = None if is_repeatable_interactive or live_avatar else self.ctx.tool_cache.get(key)
         cached_frames = ()
         if cached is not None and side_effect_free and self.ctx.native_vision_active:
             try:
@@ -2230,7 +2237,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     # State-dependent mutations (e.g. dossier update -> remove_field -> same update) must invalidate prior cached mutations!
                     self.ctx.tool_cache.pop(k_old, None)
                     self.ctx.tool_cache.pop(f"__raw__:{k_old}", None)
-        if not is_failed:
+        if not is_failed and not live_avatar:
             self.ctx.tool_cache[key] = out
             if len(raw_out) > len(out):
                 self.ctx.tool_cache[f"__raw__:{key}"] = raw_out

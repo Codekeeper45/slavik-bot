@@ -1415,7 +1415,10 @@ class RefEngine:
 
         # 3. Parallel Vision Contact-Sheet Sweep across ALL downloaded stickers (20 tiles/sheet, NEVER stop at first match!)
         sheet_hits: list[dict[str, Any]] = []
-        if all_stickers and self.llm is not None and hasattr(self.llm, "vision_describe"):
+        sticker_sheets = {}
+        from .multimodal_turn import native, observe
+        has_vision = self.llm is not None and hasattr(self.llm, "vision_describe")
+        if all_stickers and (has_vision or native(observation_context)):
             sem_v = asyncio.Semaphore(6)
             batch_size = 20
             batches = [all_stickers[i : i + batch_size] for i in range(0, len(all_stickers), batch_size)]
@@ -1436,13 +1439,21 @@ class RefEngine:
                             v_batch.append({**st, "_bytes": raw})
                     if not blobs:
                         return b"", [], []
-                    sb, vnums = build_contact_sheet_bytes(
-                        blobs, cols=4, thumb_size=280, max_tiles=20, start_index=1, quality=88
-                    )
+                    if len(blobs) == 1:
+                        sb, vnums = build_contact_sheet_bytes(blobs, cols=1, thumb_size=280)
+                    else:
+                        from .reference_boards import contact_sheet
+                        sb, sheet = contact_sheet(blobs, ids=[f"[{i+1}]" for i in range(len(blobs))])
+                        vnums = [i+1 for i, tile in enumerate(sheet["tiles"]) if not tile.get("decode_error")]
                     return sb, vnums, v_batch
 
                 sheet_bytes, valid_nums, valid_batch = await asyncio.to_thread(_load_and_build, batch)
                 if not sheet_bytes or not valid_nums:
+                    return []
+                if native(observation_context):
+                    sticker_sheets[batch_idx] = await observe(
+                        observation_context, sheet_bytes, f"sheet:stickers/{batch_idx}", label=q)
+                if not has_vision:
                     return []
                 badge_desc = (
                     f"[{valid_nums[0]}]..[{valid_nums[-1]}]"
@@ -1609,7 +1620,6 @@ class RefEngine:
         sheet_bytes_final = judged.get("sheet_bytes") or b""
         comparison = None
         if sheet_bytes_final and observation_context is not None:
-            from .multimodal_turn import observe
             comparison = await observe(observation_context, sheet_bytes_final, "sheet:finalists", label=q)
 
         # 5. Deterministically copy ALL verified exact_matches + comparison sheet into `/workspace/found_refs/` (or isolated per-call subdir)!
@@ -1714,6 +1724,7 @@ class RefEngine:
             "caption_traps_caught": caption_traps,
             "comparison_sheet_path": comparison_ws_path,
             **({"comparison": comparison} if comparison else {}),
+            **({"sticker_sheets": [sticker_sheets[i] for i in sorted(sticker_sheets)]} if sticker_sheets else {}),
         }
 
 

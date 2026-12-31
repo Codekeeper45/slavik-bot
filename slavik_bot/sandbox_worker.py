@@ -639,9 +639,19 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         window = {"offset": int(offset), "length": int(length)} if offset or length else {}
         return str(_rpc_call("download_chat_media", msg_id=int(msg_id), filename=filename, **window))
 
-    def download_avatar(self, user_ref: str | int = "sender", filename: str = "") -> str:
-        """Download Telegram avatar of 'sender', @username, or user_id into /workspace."""
-        return str(_rpc_call("download_avatar", user_ref=user_ref, filename=filename))
+    def list_avatars(self, user_ref="sender", limit=12, cursor=""):
+        return _rpc_call("list_avatars", user_ref=user_ref, limit=limit, cursor=cursor)
+
+    def download_avatar(self, user_ref="sender", index=0, ref="", filename="") -> str:
+        if isinstance(index, str) and not index.isdecimal() and not filename and not ref:
+            filename, index = index, 0  # legacy positional filename
+        return _rpc_call("download_avatar", user_ref=user_ref, index=index, ref=ref, filename=filename)
+
+    def download_avatars(self, refs):
+        return _rpc_call("download_avatars", refs=list(refs))
+
+    def make_ref_board(self, refs, labels=None, layout="row", tile_px=0, output=""):
+        return _rpc_call("make_ref_board", refs=list(refs), labels=labels, layout=layout, tile_px=tile_px, output=output)
 
     @staticmethod
     def _preflight_image_check(path: str) -> Optional[str]:
@@ -2235,10 +2245,10 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "youtube_find_windows(url, query) / toster_archive_query(action='search'|'find'|'words'|'sql'|'read'|'videos'|'schema', ...) — поиск реплик и точных таймкодов отдельных слов @TosterScriptTwo с video_id/start_sec/end_sec",
             "inspect_video(target, question='', start_sec=0, end_sec=0) — нативный просмотр видео+аудио в динамике (Meta Muse Ember) + речь (STT)",
             "extract_frames(video_path, timestamps=None, count=6, contact_sheet=True) — нарезка кадров + контакт-лист с таймкодами для inspect_image/ocr_boxes",
-            "generate_art_to_file(prompt, observe=False, filename='', refs=..., ref_msg_ids=..., ref_media_ids=..., ref_urls=..., ref_notes='', aspect_ratio='') / generate_arts_to_files(items=[{prompt, filename, ...}], concurrency=3) [1..6 артов параллельно за 1 RPC!] / tts_to_file(text, filename='', voice_id='') — прямо в /workspace без спама в чат!",
+            "generate_art_to_file(prompt, participant_names=[], pack=auto|exact|pairs|triples, size=WxH, edit_box=[x1,y1,x2,y2], mask_path=..., observe=False, review=auto|always|off, filename='', refs=..., ref_msg_ids=..., ref_media_ids=..., ref_urls=..., ref_notes='', aspect_ratio='') / generate_arts_to_files(items=[{prompt, filename, ...}], concurrency=3) [1..6 артов параллельно за 1 RPC!] / tts_to_file(text, filename='', voice_id='') — прямо в /workspace без спама в чат!",
             "probe_media / preflight_verify_media / ffmpeg_run / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio(..., mode='replace'|'mix'|'duck') / make_video_sticker / convert_media",
             "send_video(path, caption='', as_circle=False, as_gif=False, as_document=False, codec='h264', spoiler=False) — стриминг MP4+thumb, кружок, GIF, WebM-стикер или точный контейнер (.mkv/.webm/.mov)",
-            "download_chat_media(msg_id, filename='', offset=0, length=0) / download_avatar(user_ref='sender') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
+            "download_chat_media(msg_id, filename='', offset=0, length=0) / list_avatars(user_ref='sender',limit=12,cursor='') / download_avatar(user_ref='sender',index=0,ref='',filename='') / download_avatars(refs) / make_ref_board(refs,labels=None,layout='row',tile_px=0,output='') / list_chat_sticker_packs() / download_sticker_pack(short_name, limit=60)",
             "make_sticker_webp(src_path, ...) / video_to_gif(src_path, ...) / video_to_webm_sticker(src_path, ...) — все локальные в /workspace!",
             "=== Память, Медиа-сейф, Скиллы и действия ===",
             "save_media(source, title, tags, note) / list_media(query='') / send_saved_media(media_id, caption='')",
@@ -2354,7 +2364,7 @@ def main() -> None:
             "inspect_image", "vision", "ocr_vlm", "inspect_pdf", "click_bot_button", "help_api", "env_info", "ocr_boxes", "scan_images_ocr",
             "draw_grid", "find_fonts", "inpaint_region", "compose_layers", "visual_metrics", "workspace_manifest",
             "save_obj_mesh", "verify_mesh_obj",
-            "make_contact_sheet", "list_chat_sticker_packs",
+            "make_contact_sheet", "make_ref_board", "list_avatars", "download_avatar", "download_avatars", "list_chat_sticker_packs",
             "download_sticker_pack", "list_artifacts", "load_artifact_code",
             "send_dice", "edit_my_message", "media_index", "media_status", "media_find", "media_clip", "video_to_meme",
             "call", "batch", "dossier", "reverse_image_search", "identify_audio", "video_search", "chat_analytics", "style_consult",

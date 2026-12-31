@@ -4,6 +4,7 @@ from ..sandbox_repl import scope_for
 from ..project_artifacts import ProjectTarget, registry_for, staged, target_for
 from ..art_pipeline import ArtRenderService
 
+import asyncio
 import tempfile
 import urllib.parse
 
@@ -26,6 +27,54 @@ from ..video_studio import (
 
 
 class SandboxBridgeMixin:
+    async def _art_inputs(self, args):
+        """Snapshot only caller-visible inputs. Keep mixed file/portrait lists in caller order."""
+        from ..avatar_catalog import art_avatar
+        inputs = []
+        for value in args.get("refs") or []:
+            ref = str(value)
+            if ref.startswith(("A-", "avatar:")):
+                inputs.append(await art_avatar(self, ref))
+            elif ref.isdecimal() or ref.startswith("vault:"):
+                mid = int(ref.removeprefix("vault:"))
+                item = await self._get_visible_media(mid)
+                if not item or not Path(item["file_path"]).is_file():
+                    raise ValueError(f"unavailable: vault:{mid}")
+                data = await asyncio.to_thread(Path(item["file_path"]).read_bytes)
+                inputs.append(dict(kind="vault", media_id=mid, name=f"vault:{mid}", data=data))
+            elif ref.startswith("img#"):
+                store = getattr(self.ctx, "observation_store", None)
+                if store is None:
+                    raise ValueError(f"unavailable: {ref}")
+                inputs.append(dict(kind="file", name=ref, data=store.read(ref)))
+            else:
+                path, data = await asyncio.to_thread(self._read_ws_file, ref.removeprefix("ws:"))
+                inputs.append(dict(kind="file", name=path.name, data=data))
+        mids = [int(x) for x in args.get("ref_msg_ids") or []]
+        vids = [int(x) for x in args.get("ref_media_ids") or []]
+        urls = [str(u).strip() for u in args.get("ref_urls") or []]
+        if any(i <= 0 for i in mids + vids) or any(not u.startswith(("http://", "https://")) for u in urls):
+            raise ValueError("invalid reference")
+        mask = args.get("mask_path")
+        mask_bytes = self._read_ws_file(str(mask).removeprefix("ws:"))[1] if mask else None
+        names = list(args.get("participant_names") or [])
+        if "replied" in names:
+            uid, _, _ = await self._resolve_user("replied")
+            names = [str(uid) if pn == "replied" else pn for pn in names]
+        return dict(inputs=inputs, participant_names=names, include_sender_avatar=bool(args.get("include_sender_avatar")),
+                    ref_msg_ids=mids, ref_media_ids=vids, ref_urls=urls, ref_notes=str(args.get("ref_notes") or ""),
+                    edit_mode=bool(args.get("edit_mode")), use_prompt_master=bool(args.get("use_prompt_master", True)),
+                    aspect_ratio=str(args.get("aspect_ratio") or ""), size=str(args.get("size") or ""),
+                    edit_box=args.get("edit_box"), mask_bytes=mask_bytes,
+                    pack=args.get("pack") or "auto", review=args.get("review") or "auto")
+
+    def _write_ref(self, filename, raw):
+        c = self.ctx
+        dest = c.sandbox.resolve_workspace_path(scope_for(c), filename, is_owner=c.is_owner, for_write=True)
+        safe_write_workspace(dest, raw, root=self._ws_root())
+        return f"/workspace/{dest.name}"
+
+
     async def _sandbox_rpc(self, method: str, args: dict[str, Any], *,
                            browser_file: tuple[Path, bytes] | None = None) -> Any:
         """Capability bridge. Every call is scoped to THIS chat_id / workspace and goes through the same
@@ -41,8 +90,14 @@ class SandboxBridgeMixin:
         from ..multimodal_turn import observe
         if method in ("look", "observe"):
             path = str(args.get("path") or "")
-            _, raw = await asyncio.to_thread(self._read_ws_file, path)
-            return await observe(c, raw, "ws:" + path, crop=args.get("crop"),
+            from ..avatar_catalog import catalog_for
+            if path.startswith(("avatar:", "A-")):
+                _, _, raw, _, _ = await catalog_for(self).resolve(path)
+                source = path
+            else:
+                _, raw = await asyncio.to_thread(self._read_ws_file, path.removeprefix("ws:"))
+                source = "ws:" + path.removeprefix("ws:")
+            return await observe(c, raw, source, crop=args.get("crop"),
                                  label=str(args.get("label") or ""), pin=bool(args.get("pin")))
         project_output = isinstance(getattr(c, "output_target", None), ProjectTarget)
         if project_output and method in ("send_photo", "send_video", "send_file", "send_album", "send_sticker_file"):
@@ -332,38 +387,11 @@ class SandboxBridgeMixin:
                 lambda: c.quotas.check_and_consume(c.chat_id, c.quota_user_id, kind="art", is_dm=c.is_dm))
             if not q.allowed:
                 raise RuntimeError(format_quota_denial_reason(q) or "Лимит картинок исчерпан")
-            ref_paths: list[Path] = []
-            tmp_refs: list[Path] = []
-            for rf in (args.get("refs") or [])[:4]:
-                if isinstance(rf, int) or (isinstance(rf, str) and rf.isdigit()):
-                    item = await self._get_visible_media(int(rf))
-                    if item and Path(item["file_path"]).is_file():
-                        ref_paths.append(Path(item["file_path"]))
-                else:
-                    try:
-                        p, data = self._read_ws_file(str(rf))
-                    except Exception:
-                        continue
-                    # Host-private copy: the art job never touches a sandbox-controlled path again
-                    c.settings.cache_dir.mkdir(parents=True, exist_ok=True)
-                    tmp = c.settings.cache_dir / f"ref_{uuid.uuid4().hex[:10]}{_safe_fname(p.suffix.lower(), '')[:6]}"
-                    tmp.write_bytes(data)
-                    tmp_refs.append(tmp)
-                    ref_paths.append(tmp)
-            ref_msg_ids = [int(x) for x in (args.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
-            ref_media_ids = [int(x) for x in (args.get("ref_media_ids") or []) if str(x).isdigit()][:6]
-            ref_urls = [str(u).strip() for u in (args.get("ref_urls") or []) if str(u).strip().startswith(("http://", "https://"))][:4]
             art_report: dict[str, Any] = {}
             try:
-                for key, loaded in (("refs", ref_paths), ("ref_msg_ids", ref_msg_ids),
-                                    ("ref_media_ids", ref_media_ids), ("ref_urls", ref_urls)):
-                    if len(loaded) != len(args.get(key) or []):
-                        raise ValueError(f"Список {key} неполон, позиции референсов не изменены")
                 img_bytes, mime = await ArtRenderService(c, target_for(c)).render(
                     report=art_report, client=c.client, chat=c.chat, user_id=c.sender_id, user_name=c.sender_name,
-                    raw_request=prompt, extra_ref_paths=ref_paths, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
-                    ref_urls=ref_urls, ref_notes=str(args.get("ref_notes") or ""), edit_mode=bool(args.get("edit_mode", False)),
-                    use_prompt_master=bool(args.get("use_prompt_master", True)), aspect_ratio=str(args.get("aspect_ratio") or ""),
+                    raw_request=prompt, **await self._art_inputs(args),
                 )
             except BaseException:
                 if hasattr(c.quotas, "refund_art"):
@@ -372,9 +400,6 @@ class SandboxBridgeMixin:
                     except Exception:
                         pass
                 raise
-            finally:
-                for p in tmp_refs:
-                    p.unlink(missing_ok=True)
             if project_output:
                 result = await ArtRenderService(c, c.output_target).save(
                     img_bytes, mime, filename=_safe_fname(args.get("filename"), ""))
@@ -388,7 +413,7 @@ class SandboxBridgeMixin:
             safe_write_workspace(dest, img_bytes, root=self._ws_root())
             remark = " ".join(filter(None, (art_report.get("missing_refs"), art_report.get("self_check"))))
             if method == "generate_art_to_file":
-                out_g = {"ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
+                out_g = {**art_report, "ok": True, "path": f"/workspace/{dest.name}", "mime": mime, "size_bytes": len(img_bytes)}
                 if args.get("observe"):
                     out_g["observation"] = await observe(c, img_bytes, "ws:" + out_g["path"])
                 return dict(out_g, self_check=remark) if remark else out_g
@@ -412,62 +437,8 @@ class SandboxBridgeMixin:
                 if not isinstance(raw_it, dict) or not str(raw_it.get("prompt") or "").strip():
                     prepared.append({"index": idx_it, "error": "Пустой промпт"})
                     continue
-                ref_paths: list[Path] = []
-                tmp_refs: list[Path] = []
-                raw_refs = list(raw_it.get("refs") or [])[:4]
-                for rf in raw_refs:
-                    if isinstance(rf, int) or (isinstance(rf, str) and rf.isdigit()):
-                        item_m = await self._get_visible_media(int(rf))
-                        if item_m and Path(item_m["file_path"]).is_file():
-                            ref_paths.append(Path(item_m["file_path"]))
-                    else:
-                        try:
-                            p_rf, data_rf = self._read_ws_file(str(rf))
-                        except Exception:
-                            continue
-                        c.settings.cache_dir.mkdir(parents=True, exist_ok=True)
-                        tmp_rf = c.settings.cache_dir / f"ref_{uuid.uuid4().hex[:10]}{_safe_fname(p_rf.suffix.lower(), '')[:6]}"
-                        tmp_rf.write_bytes(data_rf)
-                        tmp_refs.append(tmp_rf)
-                        ref_paths.append(tmp_rf)
-                ref_msg_ids = [int(x) for x in (raw_it.get("ref_msg_ids") or []) if str(x).isdigit()][:6]
-                ref_media_ids = [int(x) for x in (raw_it.get("ref_media_ids") or []) if str(x).isdigit()][:6]
-                ref_urls = [
-                    str(u).strip() for u in (raw_it.get("ref_urls") or [])
-                    if str(u).strip().startswith(("http://", "https://"))
-                ][:4]
-                incomplete = next(
-                    (
-                        key
-                        for key, loaded in (
-                            ("refs", ref_paths),
-                            ("ref_msg_ids", ref_msg_ids),
-                            ("ref_media_ids", ref_media_ids),
-                            ("ref_urls", ref_urls),
-                        )
-                        if len(loaded) != len(raw_it.get(key) or [])
-                    ),
-                    "",
-                )
-                if incomplete:
-                    for p_t in tmp_refs:
-                        p_t.unlink(missing_ok=True)
-                    prepared.append({"index": idx_it, "error": f"Список {incomplete} неполон, позиции референсов не изменены"})
-                    continue
-                prepared.append({
-                    "index": idx_it,
-                    "prompt": str(raw_it.get("prompt") or "").strip(),
-                    "filename": str(raw_it.get("filename") or ""),
-                    "ref_paths": ref_paths,
-                    "tmp_refs": tmp_refs,
-                    "ref_msg_ids": ref_msg_ids,
-                    "ref_media_ids": ref_media_ids,
-                    "ref_urls": ref_urls,
-                    "ref_notes": str(raw_it.get("ref_notes") or ""),
-                    "edit_mode": bool(raw_it.get("edit_mode", False)),
-                    "use_prompt_master": bool(raw_it.get("use_prompt_master", True)),
-                    "aspect_ratio": str(raw_it.get("aspect_ratio") or ""),
-                })
+                prepared.append(dict(index=idx_it, prompt=str(raw_it["prompt"]).strip(),
+                                     filename=str(raw_it.get("filename") or ""), args=raw_it))
 
             # Deduplicate identical requested filenames inside the same batch so outputs never overwrite each other.
             used_fnames: set[str] = set()
@@ -505,8 +476,6 @@ class SandboxBridgeMixin:
                             )
                     q_it = await consume_art_when_ready(_consume)
                     if not q_it.allowed:
-                        for p_t in entry.get("tmp_refs") or ():
-                            p_t.unlink(missing_ok=True)
                         entry["error"] = format_quota_denial_reason(q_it) or "Лимит картинок исчерпан"
                     else:
                         entry["quota"] = q_it
@@ -530,19 +499,14 @@ class SandboxBridgeMixin:
                                 user_id=c.sender_id,
                                 user_name=c.sender_name,
                                 raw_request=entry["prompt"],
-                                extra_ref_paths=entry["ref_paths"],
-                                ref_msg_ids=entry["ref_msg_ids"],
-                                ref_media_ids=entry["ref_media_ids"],
-                                ref_urls=entry["ref_urls"],
-                                ref_notes=entry["ref_notes"],
-                                edit_mode=entry["edit_mode"],
-                                use_prompt_master=entry["use_prompt_master"],
-                                aspect_ratio=entry["aspect_ratio"],
+                                **await self._art_inputs(entry["args"]),
                             )
                         if project_output:
                             result = await ArtRenderService(c, c.output_target).save(
                                 img_bytes, mime, filename=_safe_fname(entry["filename"], ""))
                             entry["_done_or_refunded"] = True
+                            if entry["args"].get("observe"):
+                                result["observation"] = await observe(c, img_bytes, "ws:" + result["path"])
                             return dict(result, index=idx_it, size_bytes=len(img_bytes), **art_report)
                         ext = "png" if "png" in mime else "jpg"
                         fname = _safe_fname(entry["filename"], f"gen_{idx_it + 1}_{uuid.uuid4().hex[:8]}.{ext}")
@@ -557,6 +521,9 @@ class SandboxBridgeMixin:
                             "mime": mime,
                             "size_bytes": len(img_bytes),
                         }
+                        out_i.update(art_report)
+                        if entry["args"].get("observe"):
+                            out_i["observation"] = await observe(c, img_bytes, "ws:" + out_i["path"])
                         if remark:
                             out_i["self_check"] = remark
                         return out_i
@@ -583,9 +550,6 @@ class SandboxBridgeMixin:
                             "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                             "quota_refunded": refunded,
                         }
-                    finally:
-                        for p_t in entry.get("tmp_refs") or ():
-                            p_t.unlink(missing_ok=True)
 
                 results = list(await asyncio.gather(*(_run_item(e) for e in prepared)))
             except BaseException:
@@ -597,8 +561,6 @@ class SandboxBridgeMixin:
                             await asyncio.shield(c.quotas.refund_art(c.chat_id, c.quota_user_id, entry["quota"]))
                         except Exception:
                             pass
-                    for p_t in entry.get("tmp_refs") or ():
-                        p_t.unlink(missing_ok=True)
                 raise
             succeeded = sum(1 for r in results if r.get("ok"))
             return {
@@ -1024,17 +986,34 @@ class SandboxBridgeMixin:
             safe_write_workspace(dest, raw, root=self._ws_root())
             return f"/workspace/{dest.name}"
 
-        if method == "download_avatar":
-            uref = args.get("user_ref", "sender")
-            uid, _, _ = await self._resolve_user(uref)
-            buf = io.BytesIO()
-            res = await c.client.download_profile_photo(uid, file=buf)
-            if not res or not buf.getvalue():
-                raise RuntimeError(f"У пользователя {uid} нет доступной аватарки")
-            fname = _safe_fname(args.get("filename"), f"avatar_{uid}.jpg")
-            dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
-            safe_write_workspace(dest, buf.getvalue(), root=self._ws_root())
-            return f"/workspace/{dest.name}"
+        if method in ("list_avatars", "download_avatar", "download_avatars", "make_ref_board"):
+            from ..avatar_catalog import catalog_for
+            from ..reference_boards import reference_board
+            catalog = catalog_for(self)
+            user = str(args.get("user_ref") or "sender")
+            if method == "list_avatars":
+                return await catalog.list_avatars(user, args.get("limit", 12), args.get("cursor", ""))
+            if method == "make_ref_board":
+                refs = args.get("refs") or []
+                if len(refs) not in (2, 3):
+                    raise ValueError("reference_board: 2 or 3 images")
+                images = []
+                for ref in refs:
+                    if ref.startswith(("avatar:", "A-")):
+                        images.append((await catalog.resolve(ref))[2])
+                    elif ref.startswith("img#"):
+                        images.append(c.observation_store.read(ref))
+                    else:
+                        images.append(self._read_ws_file(ref.removeprefix("ws:"))[1])
+                raw, meta = await asyncio.to_thread(reference_board, images, args.get("labels"),
+                                                    layout=args.get("layout", "row"), tile_px=args.get("tile_px"))
+                path = self._write_ref(_safe_fname(args.get("output"), f"board_{uuid.uuid4().hex[:8]}.jpg"), raw)
+                return dict(meta, path=path)
+            if method == "download_avatars":
+                return [await self._sandbox_rpc("download_avatar", {"ref": ref}) for ref in args["refs"]]
+            addr = args.get("ref") or (user if user.startswith(("avatar:", "A-")) else f"avatar:{user}/{args.get('index', 0)}")
+            uid, pid, data, _, _ = await catalog.resolve(addr)
+            return self._write_ref(_safe_fname(args.get("filename"), f"avatar_{uid}_{pid or 'all'}.jpg"), data)
 
         if method == "send_video" or (
             method == "send_file"

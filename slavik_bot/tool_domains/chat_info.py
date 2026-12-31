@@ -488,10 +488,31 @@ async def exec_chat_info(
     action: str = "info",
     chat_query: str = "",
     query: str = "",
-    limit: int = 100,
+    limit: int | None = None,
+    cursor: str = "",
 ) -> str:
     c = executor.ctx
     act = str(action or "info").strip().lower()
+    if act == "avatars":
+        from ..avatar_catalog import AvatarUnavailable, catalog_for
+        from ..multimodal_turn import native, observe
+        if chat_query and str(chat_query) != str(c.chat_id):
+            return json.dumps({"error": "avatar_scope_mismatch"})
+        try:
+            page, raw = await catalog_for(executor).page(query or "sender", limit or 12, cursor, sheet=True)
+        except AvatarUnavailable as exc:
+            return json.dumps(exc.fact)
+        if raw:
+            if native(c):
+                page["sheet"] = await observe(c, raw, f"avatar:{page['subject_user_id']}/all",
+                                              label=", ".join(item["ref"] for item in page["items"]))
+            elif c.llm is not None:
+                from ..image_utils import _sniff_raw_image_mime
+                page["summary"] = await c.llm.vision_describe(
+                    raw, mime_type=_sniff_raw_image_mime(raw), allow_nsfw=bool((c.chat or {}).get("allow_nsfw")),
+                    prompt="Содержимое аватаров по номерам на листе.")
+        return json.dumps(page, ensure_ascii=False)
+    limit = limit or 100
     if act in ("commands", "capabilities", "help", "guide"):
         from ..commands import render_commands_for_agent
         return render_commands_for_agent(c.chat, is_owner=bool(c.is_owner), is_dm=(int(c.chat_id) > 0))

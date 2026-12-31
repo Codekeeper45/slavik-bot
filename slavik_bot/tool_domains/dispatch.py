@@ -5,9 +5,10 @@ from ..project_artifacts import ProjectTarget, target_for
 from ..art_pipeline import ArtRenderService
 
 import functools
+import json
 
 from ._shared import *  # noqa: F401,F403
-from .batch_helpers import MAX_ART_PARTICIPANTS
+from ..avatar_catalog import art_avatar
 
 
 def _art_quota_warning(c: Any, cap_a: int, why_a: str) -> str:
@@ -826,25 +827,23 @@ class ToolDispatchMixin:
                 ref_notes = str(args.get("ref_notes") or "").strip()[:1400]
                 edit_mode_arg = bool(args.get("edit_mode", False))
 
+                inputs = []
+                pack = str(args.get("pack") or "auto")
+                size = str(args.get("size") or "")
+                mask = str(args.get("mask_path") or "")
+                edit_box = args.get("edit_box")
+                if (mask or edit_box is not None) and (not edit_mode_arg or no_refs_arg or (mask and edit_box is not None)):
+                    return "Ошибка: маска требует edit_mode и один из mask_path, edit_box."
+                mask_bytes = self._read_ws_file(mask.removeprefix("ws:"))[1] if mask else None
                 if not no_refs_arg:
+                    for ref in args.get("refs") or []:
+                        inputs.append(await art_avatar(self, str(ref)))
                     raw_mids = list(args.get("ref_media_ids") or [])
                     raw_urls = list(args.get("ref_urls") or [])
                     raw_msg_ids = list(args.get("ref_msg_ids") or [])
                     raw_msg_sources = list(args.get("ref_msg_sources") or [])
                     if raw_msg_sources:
                         raw_msg_ids = list(raw_msg_ids) + [s for s in raw_msg_sources if s not in raw_msg_ids]
-                    if len(raw_msg_ids) > 6:
-                        return "Ошибка: в ref_msg_ids можно передать не больше 6 сообщений."
-                    if len(raw_mids) > 6:
-                        return "Ошибка: в ref_media_ids можно передать не больше 6 файлов из сейфа."
-                    if len(raw_urls) > 4:
-                        return "Ошибка: в ref_urls можно передать не больше 4 ссылок."
-                    if len(raw_msg_ids) + len(raw_mids) + len(raw_urls) > 6:
-                        return (
-                            f"Ошибка: всего передано {len(raw_msg_ids) + len(raw_mids) + len(raw_urls)} явных рефов "
-                            "(ref_msg_ids + ref_media_ids + ref_urls), но генератор принимает максимум 6 картинок. "
-                            "Оставь до 6 лучших оригиналов (включая нужные веб-рефы), чтобы важные рефы не выпали."
-                        )
                     for x in raw_mids:
                         xs = str(x).strip().lstrip("#")
                         if xs.isdigit():
@@ -853,7 +852,7 @@ class ToolDispatchMixin:
                                 return f"Ошибка: референс из сейфа #{xs} недоступен. Заказ не запущен."
                             media_ids.append(int(xs))
                     ref_urls = [str(u).strip() for u in raw_urls if str(u).strip().startswith(("http://", "https://"))]
-                    p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:MAX_ART_PARTICIPANTS]
+                    p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()]
                     for x in raw_msg_ids:
                         xs = str(x).strip()
                         if ":" in xs:
@@ -886,7 +885,7 @@ class ToolDispatchMixin:
 
                     # Respect the AI's explicit edit_mode boolean (ZERO keyword-regex overrides and ZERO self-art blocking gates!).
                     # If edit_mode=True and NO explicit visual ref was supplied while replying to visual media, auto-carry that replied image.
-                    if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean and not media_ids and not ref_urls:
+                    if edit_mode_arg and c.reply_to_id and not ref_msg_ids_clean and not media_ids and not ref_urls and not inputs:
                         try:
                             r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
                             if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
@@ -896,31 +895,18 @@ class ToolDispatchMixin:
 
                 eff_edit_mode = edit_mode_arg and not no_refs_arg
 
-                resolved_names: list[str] = []
-                unresolved_names: list[str] = []
-                _av_search_cids = list(dict.fromkeys([art_src_cid, int(c.chat_id), *allowed_ref_cids[:12]]))
-                for pn in p_raw:
-                    hit = None
-                    for scid in _av_search_cids:
-                        try:
-                            hit = await c.art.resolve_participant_in_chat(c.client, scid, pn)
-                            if hit:
-                                break
-                        except Exception:
-                            continue
-                    if hit:
-                        if hit[1] not in resolved_names:
-                            resolved_names.append(hit[1])
-                    else:
-                        unresolved_names.append(pn)
+                if "replied" in p_raw:
+                    uid, _, _ = await self._resolve_user("replied")
+                    p_raw = [str(uid) if pn == "replied" else pn for pn in p_raw]
                 # The same call repeated word for word while the order is still being drawn is a slip, not a second picture
                 # (several pictures planned in one turn are fine).
                 target = target_for(c)
                 project_art = isinstance(target, ProjectTarget)
-                if c.art_jobs_spawned_in_turn == 0 and hasattr(c.art, "running_twin"):
+                if not mask and c.art_jobs_spawned_in_turn == 0 and hasattr(c.art, "running_twin"):
                     twin = c.art.running_twin(
                         **({"project_id": target.project_id} if project_art else {}),
-                        chat_id=c.chat_id, user_id=c.sender_id, raw_request=prompt, participant_names=resolved_names,
+                        chat_id=c.chat_id, user_id=c.sender_id, raw_request=prompt, participant_names=p_raw,
+                        inputs=inputs, edit_box=edit_box, pack=pack, size=size,
                         ref_msg_ids=ref_msg_ids_clean, ref_media_ids=media_ids, ref_urls=ref_urls,
                     )
                     if twin is not None:
@@ -935,19 +921,12 @@ class ToolDispatchMixin:
                 ))
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ ({c.sender_name}): {format_quota_denial_reason(q)}"
-                # Same slot layout the art pipeline applies, so the reply names exactly what the generator gets.
-                from .batch_helpers import layout_ref_slots_multi
-                _explicit = ([f"фото #{rmid}" for rmid in ref_msg_ids_clean] + [f"сейф#{mid_v}" for mid_v in media_ids]
-                             + [f"веб-реф ({ru[:45]})" for ru in ref_urls])
-                _avs = ([c.sender_name] if include_sender_av_arg else []) + [
-                    rn for rn in resolved_names if not (include_sender_av_arg and rn == c.sender_name)
-                ]
-                _ex_used, _av_single, _av_sheets, _dropped = layout_ref_slots_multi(_explicit, _avs)
-                refs_planned: list[str] = list(_ex_used) + [f"аватар {rn}" for rn in _av_single]
-                for _si, _sh in enumerate(_av_sheets, 1):
-                    _tag = f" #{_si}/{len(_av_sheets)}" if len(_av_sheets) > 1 else ""
-                    refs_planned.append(f"аватары сеткой{_tag}: {', '.join(_sh)}")
-                refs_planned += [f"НЕ влез: {x if x.startswith(('фото', 'сейф', 'веб')) else 'аватар ' + x}" for x in _dropped]
+                refs_planned = ([f"фото #{mid}" for mid in ref_msg_ids_clean]
+                                + [f"сейф#{mid}" for mid in media_ids]
+                                + [f"веб-реф ({url[:45]})" for url in ref_urls]
+                                + [f"аватар {e['name']}" for e in inputs]
+                                + ([f"аватар {c.sender_name}"] if include_sender_av_arg else [])
+                                + [f"аватар {name}" for name in p_raw])
                 as_sticker = bool(args.get("as_sticker", False))
                 st_emoji = str(args.get("sticker_emoji") or "😎").strip()[:4] or "😎"
                 as_sticker_req = bool(args.get("as_sticker", False))
@@ -971,12 +950,13 @@ class ToolDispatchMixin:
                     user_id=c.sender_id,
                     user_name=c.sender_name,
                     raw_request=prompt,
-                    participant_names=resolved_names,
+                    participant_names=p_raw,
                     include_sender_avatar=include_sender_av_arg,
                     ref_msg_ids=ref_msg_ids_clean,
                     ref_media_ids=media_ids,
                     ref_urls=ref_urls,
-                    refs_planned=refs_planned,
+                    refs_planned=refs_planned, inputs=inputs, pack=pack, size=size,
+                    edit_box=edit_box, mask_bytes=mask_bytes,
                     ref_msg_chat_map=(ref_msg_chat_map or None),
                     allowed_ref_chat_ids=(allowed_ref_cids or None),
                     use_prompt_master=True,
@@ -1005,7 +985,6 @@ class ToolDispatchMixin:
                     if refs_planned
                     else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото")
                 )
-                miss_note = f" | не найдены в чате: [{', '.join(unresolved_names)}]" if unresolved_names else ""
                 fmt_note = " [формат: настоящий Telegram-стикер 512x512 WebP]" if as_sticker else ""
                 mode_note = " | edit_mode=True" if eff_edit_mode else ""
                 prm_echo = f" | запрос: «{prompt[:140]}»"
@@ -1017,7 +996,7 @@ class ToolDispatchMixin:
                 record_call_effect("status", "queued")
                 record_call_effect("art_job", job.job_id)
                 return (
-                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{miss_note}{prm_echo}.{batch_note} "
+                    f"Фоновое задание #{job.job_id} запущено{fmt_note}{mode_note}{refs_note}{prm_echo}.{batch_note} "
                     f"job_id={job.job_id} status=queued progress_sent={c.progress_sent_in_turn}"
                 )
 
@@ -1350,6 +1329,7 @@ class ToolDispatchMixin:
                                 **({"observation_context": c} if native(c) else {}),
                             )
                             d_lines = list(ent_lines)
+                            d_lines.extend(json.dumps(frame, ensure_ascii=False) for frame in deep_res.get("sticker_sheets", ()))
                             sp_desc = ", ".join(
                                 f"{p['short_name']} («{p['title']}», {p['downloaded']}/{p['total_in_pack']} шт.)"
                                 for p in (deep_res.get("scanned_packs") or [])
@@ -1895,7 +1875,7 @@ class ToolDispatchMixin:
                     action=str(args.get("action") or "info"),
                     chat_query=str(args.get("chat_query") or ""),
                     query=str(args.get("query") or ""),
-                    limit=int(args.get("limit") or 100),
+                    limit=int(args.get("limit") or 0) or None, cursor=str(args.get("cursor") or ""),
                 )
                 return wrap_untrusted("данные о чатах и участниках из Telegram", out_ci)
 

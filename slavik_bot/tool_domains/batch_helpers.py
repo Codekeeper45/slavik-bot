@@ -1,5 +1,5 @@
 """v9.6 Batch Tool Helpers:
-  - build_labeled_contact_sheet(): merges 2..6 images into 1 crisp numbered PIL sheet for 1-call Vision inspection
+  - build_labeled_contact_sheet(): merges 2..24 images into 1 crisp numbered PIL sheet for 1-call Vision inspection
   - resolve_lyrics_for_voice(): server-side lyrics resolver for `send_voice(lyrics_query=...)` so OpenAI-family
     models (gpt-6.1-terra) never hit output-token copyright refusal when asked to sing a real song!
 """
@@ -62,8 +62,11 @@ def build_labeled_contact_sheet(
     cell_size: tuple[int, int] = (460, 460),
     max_cols: int = 3,
 ) -> Optional[bytes]:
-    """Compose 2..6 labeled images into a single clean JPEG contact sheet (~35ms) for 1-shot VLM inspection."""
-    items = [(str(lbl), raw) for lbl, raw in labeled_images if raw][:6]
+    """Compose 2..24 labeled images into a single clean JPEG contact sheet (~35ms) for 1-shot VLM inspection."""
+    items = [(str(lbl), raw) for lbl, raw in labeled_images if raw]
+    if len(items) > 6:
+        from ..reference_boards import contact_sheet
+        return contact_sheet([raw for _, raw in items], ids=[label for label, _ in items])[0]
     if not items:
         return None
     n = len(items)
@@ -530,12 +533,12 @@ def format_art_refs_caption(
     lines = [f"📎 {b_open}Референсы:{b_close}"]
     used = len(lines[0])
 
-    def _append_section(title: str, items: list[str], cap: int) -> None:
+    def _append_section(title: str, items: list[str]) -> None:
         nonlocal used
         if not items:
             return
         prefix = f"• {b_open}{title}:{b_close} "
-        capped = items[:cap]
+        capped = items
         chosen: list[str] = []
         for idx_it, it in enumerate(capped):
             rem_after = len(capped) - idx_it - 1
@@ -564,10 +567,10 @@ def format_art_refs_caption(
             lines.append(line_out)
             used += 1 + len(line_out)
 
-    _append_section("Из чата", chat_items, 6)
-    _append_section("Из интернета", web_items, 6)
-    _append_section("Аватарки", avatar_items, MAX_ART_PARTICIPANTS)
-    _append_section("Прочее", other_items, 4)
+    _append_section("Из чата", chat_items)
+    _append_section("Из интернета", web_items)
+    _append_section("Аватарки", avatar_items)
+    _append_section("Прочее", other_items)
 
     return "\n".join(lines)
 
@@ -613,7 +616,7 @@ def format_art_generation_meta(
     edit_lbl = " [правка существующего арта]" if gen.get("edit_mode") else ""
     raw_refs = gen.get("refs") or []
     ref_parts = [s for s in (format_art_Entry_short(x) for x in raw_refs) if s]
-    refs_s = ", ".join(ref_parts[:16]) if ref_parts else "без рефов (с нуля)"
+    refs_s = ", ".join(ref_parts) if ref_parts else "без рефов (с нуля)"
     req_s = re.sub(r"\s+", " ", str(gen.get("raw_request") or "")).strip()[:max_req]
     prm_s = re.sub(r"\s+", " ", str(gen.get("scene_prompt") or "")).strip()[:max_prompt]
     notes_s = re.sub(r"\s+", " ", str(gen.get("ref_notes") or "")).strip()[:240]
@@ -671,7 +674,7 @@ def format_art_originals(gens: Any) -> str:
                 args[key].append(val)
         if not args:
             continue
-        call = ", ".join(f"{k}={json.dumps(v[:6], ensure_ascii=False)}" for k, v in args.items())
+        call = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
         notes = re.sub(r"\s+", " ", row["grp"]["notes"]).strip()[:170]
         who = ", ".join(f"#{m}" for m in dict.fromkeys(row["for"]))
         lines.append(f"• для {who}: {call}" + (f" («{notes}»)" if notes else ""))
@@ -775,11 +778,12 @@ def stamp_avatar_reference_banner(img_bytes: bytes, label_text: str, *, orig_mim
         return img_bytes, _sniff_raw_mime(img_bytes, orig_mime or "image/jpeg")
 
 
-REF_IMAGE_SLOTS = 6          # images one generation call takes
+# Legacy layout API only. Live renderers use ReferencePlan and the negotiated route.
+REF_IMAGE_SLOTS = 6
 MAX_CAST_AVATARS = 12        # max avatars one cast-sheet image holds when only 1 slot is free
 AVATARS_PER_SHEET = 6        # preferred max avatars per 416px cast sheet for crisp face fidelity
 MAX_CAST_SHEETS = 3          # up to 3 cast sheets across free slots -> 18 crisp avatars, 0 MB disk
-MAX_ART_PARTICIPANTS = 18    # chat members one art can carry across single slots + cast sheets
+MAX_ART_PARTICIPANTS = MAX_CAST_SHEETS * AVATARS_PER_SHEET
 
 
 def layout_ref_slots(explicit: Sequence[str], avatars: Sequence[str], cap: int = REF_IMAGE_SLOTS

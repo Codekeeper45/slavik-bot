@@ -6615,13 +6615,12 @@ class Database:
             if raw_ask.lstrip("-").isdigit():
                 eff_source_mid = int(raw_ask)
         eff_parent_mid = int(parent_art_msg_id or 0)
-        refs_s = self._dumps_bounded_list(list(refs or []), 8000, drop_oldest=False)
+        refs_s = json.dumps(list(refs or []), ensure_ascii=False, default=str)
         plan_s = json.dumps(
-            {str(k)[:24]: str(v)[:1200] for k, v in dict(plan or {}).items() if str(v or "").strip()}, ensure_ascii=False
-        )[:6000]
-        parts_s = self._dumps_bounded_list(
-            [str(p) for p in (participants or []) if str(p).strip()], 2000, drop_oldest=False
+            {str(k)[:32]: v if isinstance(v, (int, float, bool)) or k in ("board_ids", "edit_box") else str(v)[:1200]
+             for k, v in dict(plan or {}).items() if v is not None and str(v).strip()}, ensure_ascii=False
         )
+        parts_s = json.dumps([str(p) for p in participants or [] if str(p).strip()], ensure_ascii=False)
         chain_s = self._dumps_bounded_list(
             [str(x).strip()[:240] for x in (chain_spec or []) if str(x).strip()], 3000, drop_oldest=False
         )

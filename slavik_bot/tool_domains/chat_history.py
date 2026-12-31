@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from ..chat_scan import ScanReport
 from ..multimodal_turn import inspect_pixels, pixel_view
 
@@ -1651,6 +1653,12 @@ class ChatHistoryMixin:
             if not v_loaded:
                 return f"В медиа-сейфе этого чата не найден файл media_id={int(media_id)}."
             raw, mime, anim_meta = v_loaded
+        elif ref.startswith(("avatar:", "A-")):
+            from ..avatar_catalog import AvatarUnavailable, catalog_for
+            try:
+                _, _, raw, mime, _ = await catalog_for(self).resolve(ref)
+            except AvatarUnavailable as exc:
+                return json.dumps(exc.fact)
         elif ref.startswith("img#"):
             store = self.ctx.observation_store
             previous = store.get(ref) if store else None
@@ -1762,7 +1770,7 @@ class ChatHistoryMixin:
             describe = view == "both"
         else:
             source = f"msg:#{mid_inspected}" if mid_inspected else (f"vault:{media_id}" if media_id else f"ws:{ref}")
-            fact, describe = await inspect_pixels(self.ctx, view, raw, ref if previous else source,
+            fact, describe = await inspect_pixels(self.ctx, view, raw, ref if previous or ref.startswith(("avatar:", "A-")) else source,
                                                   crop=crop, cropped=True)
         desc = ""
         if describe:

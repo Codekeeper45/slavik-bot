@@ -63,6 +63,9 @@ _SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("llm", frozenset({"read", "external_llm"}), parallel_safe=True, quota_kind="llm"),
     # File / art generation (resource-heavy / quota-mutating -> ordered unless specialized batch)
     CapabilitySpec("download_chat_media", frozenset({"read"}), parallel_safe=True),
+    CapabilitySpec("list_avatars", frozenset({"read"}), parallel_safe=True, transports=frozenset({"python"})),
+    CapabilitySpec("download_avatars", frozenset({"read"}), parallel_safe=True, transports=frozenset({"python"})),
+    CapabilitySpec("make_ref_board", frozenset({"local"}), parallel_safe=False, transports=frozenset({"python"})),
     CapabilitySpec("download_avatar", frozenset({"read"}), parallel_safe=True),
     CapabilitySpec("fetch_file", frozenset({"read"}), parallel_safe=True),
     CapabilitySpec("download_file", frozenset({"read"}), parallel_safe=True),

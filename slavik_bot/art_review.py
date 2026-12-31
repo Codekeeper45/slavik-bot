@@ -166,7 +166,7 @@ async def ask_slavik_about_art(
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
         if ref_parts:
             content.append({"type": "text", "text": "Исходные референсы заказа (для сравнения сходства):"})
-            for r_lbl, r_part in ref_parts[:6]:
+            for r_lbl, r_part in ref_parts:
                 if r_lbl:
                     content.append({"type": "text", "text": str(r_lbl)[:240]})
                 if r_part:

@@ -370,7 +370,12 @@ def _normalize_aspect_ratio(aspect_ratio: str) -> str:
     return aliases.get(ar, "")
 
 
-def _aspect_ratio_to_openai_size(aspect_ratio: str, *, edit_mode: bool = False) -> str:
+def _aspect_ratio_to_openai_size(aspect_ratio: str, *, edit_mode: bool = False, size: str = "") -> str:
+    value = (size or "").strip().lower()
+    if value:
+        if value != "auto" and not re.fullmatch(r"[1-9]\d*x[1-9]\d*", value):
+            raise ValueError("size: auto or WIDTHxHEIGHT")
+        return value
     ar = _normalize_aspect_ratio(aspect_ratio)
     if ar in ("16:9", "3:2", "4:3"):
         return "1536x1024"

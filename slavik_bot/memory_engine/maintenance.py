@@ -78,6 +78,8 @@ async def forget_user(
     async with engine.db._write_lock:
         now = time.time()
         g_ep, c_ep = await engine._bump_memory_epoch_locked(chat_id, uid, all_chats=all_chats, now=now)
+        from ..avatar_catalog import forget_user as forget_avatars
+        forget_avatars(cid, uid)
 
         await engine.conn.execute("DELETE FROM dm_turns WHERE target_uid=?", (uid,))
 

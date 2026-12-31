@@ -1288,7 +1288,11 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
         refs = (gen or {}).get("refs") or []
         if not 0 <= n < len(refs) or not bot.client or not bot.authorized:
             raise HTTPException(status_code=404, detail="Not found")
-        got = await bot.art.load_recorded_ref(bot.client, chat_id, refs[n])
+        from .avatar_catalog import AvatarUnavailable
+        try:
+            got = await bot.art.load_recorded_ref(bot.client, chat_id, refs[n])
+        except AvatarUnavailable as exc:
+            raise HTTPException(status_code=404, detail=exc.fact) from exc
         if not got or not str(got[1]).startswith("image/") or "svg" in str(got[1]):
             raise HTTPException(status_code=404, detail="Not found")
         return Response(got[0], media_type=got[1], headers={"Content-Security-Policy": "default-src 'none'; sandbox"})

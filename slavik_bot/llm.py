@@ -273,6 +273,7 @@ FALLBACK_VISION_MODELS = (
     "opencode-go/qwen4-max",
 )
 
+from .reference_plan import CapacityExceeded, ReferencePlan, image_profile
 from .image_utils import (
     FALLBACK_REF_IMAGE_MODELS,
     FALLBACK_TEXT_IMAGE_MODELS,
@@ -6141,8 +6142,16 @@ class LLMClient:
         complexity: str = "",
         edit_mode: bool = False,
         transparent_bg: bool = False,
+        reference_plan: Optional[ReferencePlan] = None,
+        size: str = "",
+        mask_bytes: Optional[bytes] = None,
+        edit_box: Optional[Sequence[float]] = None,
         meta_out: Optional[dict[str, Any]] = None,
     ) -> tuple[bytes, str]:
+        if reference_plan is not None:
+            edit_mode = edit_mode or reference_plan.edit_mode
+            if edit_mode and not reference_plan.edit_mode:
+                reference_plan = ReferencePlan(reference_plan.items, edit_mode=True, pack=reference_plan.pack)
         mdl = (model or self.settings.default_image_model or "gpt-image-2.6").strip()
         # Embro v36.7 routing: creative new scenes run on GPT Image 2 (`gpt-image-2` / `custom/gpt-image-2`),
         # while explicit image edits (`edit_mode=True`) promote GPT Image 2 -> `gpt-image-2.6` (with ikhdev fallback).
@@ -6152,7 +6161,8 @@ class LLMClient:
         safe_prompt = prompt.strip()
         t0_img = time.monotonic()
         norm_ar = _normalize_aspect_ratio(aspect_ratio)
-        oa_size = _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode)
+        from .reference_boards import aligned_edit_mask
+        oa_size = _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode, size=size)
         qual_val = (quality or "high").strip().lower()
         if qual_val not in ("low", "medium", "high", "xhigh", "max", "auto"):
             qual_val = "high"
@@ -6163,23 +6173,65 @@ class LLMClient:
         if comp_val not in ("low", "medium", "high"):
             comp_val = ""
 
-        # Pre-normalize up to 6 reference images (EXIF transpose, clean MIME/ext, bounded size)
-        norm_refs: list[tuple[bytes, str, str]] = []
-        for raw_bytes, mime in (ref_images or [])[:6]:
-            if not raw_bytes:
-                continue
-            norm_refs.append(await asyncio.to_thread(_normalize_ref_image, raw_bytes, mime or "image/jpeg"))
+        plan = reference_plan or ReferencePlan.from_images(ref_images or [], edit_mode=edit_mode)
+        if (mask_bytes is not None or edit_box is not None) and not (edit_mode and plan.items):
+            raise ValueError("mask requires edit_mode and a base image")
+        if mask_bytes is not None and edit_box is not None:
+            raise ValueError("mask and edit_box are mutually exclusive")
+        norm_refs = []
+        packed_meta = {}
+        packed_prompt = safe_prompt
+        route_mask = None
+        mask_applied = False
+        actual_size = ""
+        prepared_layout = None
+        img_aup_checked = False
+
+        async def _prepare(cand):
+            nonlocal norm_refs, packed_meta, packed_prompt, route_mask, prepared_layout, img_aup_checked
+            if cand.startswith("muse/"):
+                endpoint, wire = "muse", cand
+            else:
+                endpoint, _, wire = self._resolve_endpoint(cand, session_key="art_gen")
+            profile = image_profile(endpoint, wire)
+            layout_key = (profile.max_inputs, profile.max_payload_bytes)
+            if prepared_layout == layout_key:
+                return
+            prepared_layout = None
+            physical, packed_prompt, packed_meta = await asyncio.to_thread(plan.render, profile, safe_prompt)
+            norm_refs = []
+            for raw, mime in physical:
+                if not raw:
+                    raise ValueError("unavailable: empty reference")
+                norm_refs.append(await asyncio.to_thread(_normalize_ref_image, raw, mime))
+            route_mask = None
+            if edit_box is not None or mask_bytes is not None:
+                route_mask = await asyncio.to_thread(aligned_edit_mask, physical[0][0], norm_refs[0][0], edit_box, mask_bytes)
+            payload_bytes = sum(len(raw) for raw, _, _ in norm_refs) + len(route_mask or b"")
+            if payload_bytes > profile.max_payload_bytes:
+                raise CapacityExceeded(profile, payload_bytes, profile.max_payload_bytes, "bytes")
+            prepared_layout = layout_key
+            img_aup_checked = False
 
         def _record_meta(actual_model: str, *, used_refs: bool, degraded_no_refs: bool = False) -> None:
             if isinstance(meta_out, dict):
+                meta_out.update(packed_meta, mask_applied=mask_applied, size=actual_size)
                 meta_out["actual_model"] = str(actual_model or mdl)
                 meta_out["used_refs"] = bool(used_refs)
                 meta_out["degraded_no_refs"] = bool(degraded_no_refs)
 
         if mdl.startswith("muse/"):
-            res_m = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
+            await _prepare(mdl)
+            res_m = await self._generate_image_muse(packed_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
             _record_meta(mdl, used_refs=bool(norm_refs))
             return res_m
+
+        def _rejected_field(response, body):
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, dict) and error.get("param"):
+                return str(error["param"]).lower()
+            fields = re.findall("[a-z]+", (response.text or "").lower())
+            return next((name for name in fields if name in ("mask", "size")), None)
 
         def _is_retryable_status(code: int) -> bool:
             return code in (500, 502, 503, 504)
@@ -6189,7 +6241,7 @@ class LLMClient:
             if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
                 return None
             content: list[dict[str, Any]] = [{"type": "text", "text": prm}]
-            for rb, rm, _rext in refs_n[:6]:
+            for rb, rm, _rext in refs_n:
                 b64 = base64.b64encode(rb).decode("ascii")
                 content.append({"type": "image_url", "image_url": {"url": f"data:{rm};base64,{b64}"}})
             body: dict[str, Any] = {
@@ -6262,10 +6314,12 @@ class LLMClient:
                     break
             return None
 
-        async def _call_openai_edits(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]]) -> Optional[tuple[bytes, str]]:
+        async def _call_openai_edits(cand_mdl: str, prm: str, refs_n: list[tuple[bytes, str, str]],
+                                     mask_bytes: Optional[bytes] = None) -> Optional[tuple[bytes, str]]:
             base_url, headers, wire_mdl = self._resolve_endpoint(cand_mdl, session_key="art_gen")
             if base_url == GOOGLE_OPENAI_URL and not headers.get("Authorization"):
                 return None
+            nonlocal mask_applied, actual_size
             hdr_auth = {k: v for k, v in headers.items() if k.lower() != "content-type"}
             mdl_low = cand_mdl.lower()
             is_gpt_img = "gpt-image" in mdl_low
@@ -6289,16 +6343,18 @@ class LLMClient:
                     form_data["background"] = "transparent"
                     form_data["output_format"] = "png"
             strip_stage = 0
-            for attempt in range(3):
+            for attempt in range(5):
                 files = [
                     ("image[]", (f"ref_{idx}.{rext}", rb, rm))
-                    for idx, (rb, rm, rext) in enumerate(refs_n[:6])
+                    for idx, (rb, rm, rext) in enumerate(refs_n)
                 ]
+                if mask_bytes is not None:
+                    files.append(("mask", ("mask.png", mask_bytes, "image/png")))
                 try:
                     r_ed = await self._provider_post(
                         f"{base_url}/images/edits",
                         headers=hdr_auth,
-                        data=form_data,
+                        data=dict(form_data),
                         files=files,
                         timeout=httpx.Timeout(180.0, connect=15.0),
                     )
@@ -6320,6 +6376,14 @@ class LLMClient:
                         raise ImageModelSafetyRefusal(
                             f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
                         )
+                    if r_ed.status_code == 400:
+                        rejected = _rejected_field(r_ed, r_ed_j)
+                        if mask_bytes is not None and rejected == "mask":
+                            mask_bytes = None
+                            continue
+                        if "size" in form_data and rejected == "size":
+                            form_data.pop("size")
+                            continue
                     if r_ed.status_code == 400 and len(form_data) > 3:
                         # Surgical HTTP 400 fallback: drop newer/model-specific params first while preserving size/quality/background!
                         if strip_stage == 0 and any(k in form_data for k in ("complexity", "input_fidelity", "moderation")):
@@ -6337,6 +6401,8 @@ class LLMClient:
                     if r_ed.is_success and isinstance(r_ed_j, dict):
                         out = await self._extract_images_api(r_ed_j)
                         if out:
+                            mask_applied = mask_bytes is not None
+                            actual_size = form_data.get("size", "")
                             self._dispatch_usage(
                                 subsystem="art", model=cand_mdl,
                                 images_count=1,
@@ -6371,6 +6437,7 @@ class LLMClient:
             mdl_low = cand_mdl.lower()
             is_gpt_img = "gpt-image" in mdl_low
             is_gpt_img_26 = "gpt-image-2.6" in mdl_low
+            nonlocal actual_size
             payload: dict[str, Any] = {"model": wire_mdl, "prompt": prm, "n": 1}
             if oa_size and oa_size != "auto":
                 payload["size"] = oa_size
@@ -6386,12 +6453,12 @@ class LLMClient:
                     payload["background"] = "transparent"
                     payload["output_format"] = "png"
             strip_stage = 0
-            for attempt in range(3):
+            for attempt in range(5):
                 try:
                     r2 = await self._provider_post(
                         f"{base_url}/images/generations",
                         headers=headers,
-                        json=payload,
+                        json=dict(payload),
                         timeout=httpx.Timeout(180.0, connect=15.0),
                     )
                     r2_j: Optional[dict[str, Any]] = None
@@ -6414,6 +6481,9 @@ class LLMClient:
                                 f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
                             )
                         return None
+                    if r2.status_code == 400 and "size" in payload and _rejected_field(r2, r2_j) == "size":
+                        payload.pop("size")
+                        continue
                     if r2.status_code == 400 and len(payload) > 3:
                         if strip_stage == 0 and any(k in payload for k in ("complexity", "moderation")):
                             strip_stage = 1
@@ -6429,6 +6499,7 @@ class LLMClient:
                     if r2.is_success and isinstance(r2_j, dict):
                         out = await self._extract_images_api(r2_j)
                         if out:
+                            actual_size = payload.get("size", "")
                             self._dispatch_usage(
                                 subsystem="art", model=cand_mdl,
                                 images_count=1,
@@ -6457,7 +6528,6 @@ class LLMClient:
             return None
 
         has_custom = bool(self.custom_base_url and self.custom_api_key)
-        img_aup_checked = False
         img_aup_reason = ""
         img_aup_logged = False
 
@@ -6472,7 +6542,7 @@ class LLMClient:
                 img_aup_reason = await self._ihkdev_aup_risk_reason(
                     [],
                     allow_nsfw_hint=allow_nsfw,
-                    prompt_text=safe_prompt,
+                    prompt_text=packed_prompt,
                     inline_images=[(rb, rm) for rb, rm, _ in norm_refs],
                 )
                 img_aup_checked = True
@@ -6483,6 +6553,7 @@ class LLMClient:
                 allow_nsfw=(allow_nsfw or img_aup_reason == "chat_allow_nsfw"),
                 is_image_gen=True,
             )
+            im_options = [m for m in im_options if "gemini" not in m.lower() and not m.startswith("muse/")]
             sub_im = _insert_substitutes(candidates, idx, im_options)
             if not img_aup_logged:
                 img_aup_logged = True
@@ -6502,7 +6573,8 @@ class LLMClient:
             return False
 
         tried_ref_models: set[str] = set()
-        if norm_refs:
+        if plan.items:
+            capacity_error = None
             raw_ref_cands = [mdl] + [m for m in FALLBACK_REF_IMAGE_MODELS if m != mdl]
             ref_cands = list(self._order_candidates_by_cooldown(raw_ref_cands))
             idx_rc = 0
@@ -6512,25 +6584,36 @@ class LLMClient:
                 low_c = cand.lower()
                 if low_c.startswith(CUSTOM_PREFIX) and not has_custom:
                     continue
+                try:
+                    await _prepare(cand)
+                except CapacityExceeded as exc:
+                    if meta_out is not None:
+                        meta_out.setdefault("capacity_errors", []).append(exc.fact)
+                    if cand == mdl:
+                        raise
+                    capacity_error = exc
+                    continue
                 if not await _img_strict_allowed(cand, ref_cands, idx_rc):
                     continue
                 if cand.startswith("muse/"):
-                    res = await self._generate_image_muse(safe_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
+                    res = await self._generate_image_muse(packed_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
                     _record_meta(cand, used_refs=True)
                     return res
                 if "gemini" in low_c:
                     tried_ref_models.add(cand)
-                    res = await _call_gemini_image(cand, safe_prompt, norm_refs)
+                    res = await _call_gemini_image(cand, packed_prompt, norm_refs)
                     if res:
                         _record_meta(cand, used_refs=True)
                         return res
-                elif "gpt-image" in low_c:
+                else:
                     tried_ref_models.add(cand)
-                    res = await _call_openai_edits(cand, safe_prompt, norm_refs)
+                    res = await _call_openai_edits(cand, packed_prompt, norm_refs, route_mask)
                     if res:
                         _record_meta(cand, used_refs=True)
                         return res
 
+            if capacity_error:
+                raise capacity_error
             # NEVER silently destroy an explicit edit by dropping the base image and falling back to text-to-image!
             if edit_mode:
                 self._dispatch_usage(
@@ -6540,9 +6623,11 @@ class LLMClient:
                 )
                 raise RuntimeError("Не удалось отредактировать картинку: все модели редактирования с рефами сейчас недоступны")
 
+            if reference_plan is not None:
+                raise RuntimeError("reference_models_unavailable")
             # Non-edit scene where ALL ref-capable models failed: enrich text prompt cleanly via vision before text-to-image fallback
             ref_descs = []
-            for idx, (rb, rm, _rext) in enumerate(norm_refs[:3], 1):
+            for idx, (rb, rm, _rext) in enumerate(norm_refs, 1):
                 try:
                     d = await self.vision_describe(
                         rb, mime_type=rm,
@@ -6557,6 +6642,8 @@ class LLMClient:
                 img_aup_checked = img_aup_logged = False
                 safe_prompt = safe_prompt + "\nReference appearances:\n" + "\n".join(ref_descs)
 
+        packed_prompt = safe_prompt
+        packed_meta = dict(logical_refs_submitted=0, physical_inputs=0)
         raw_txt_cands = [mdl] + [m for m in FALLBACK_TEXT_IMAGE_MODELS if m != mdl]
         txt_cands = list(self._order_candidates_by_cooldown(raw_txt_cands))
         idx_tc = 0
@@ -6652,7 +6739,7 @@ class LLMClient:
                         form_data["size"] = eff_ar
                     files = [
                         ("image", (f"ref_{idx}.{rext or 'jpg'}", rb, rm or "image/jpeg"))
-                        for idx, (rb, rm, rext) in enumerate(refs[:MUSE_IMAGE_MAX_REFS], 1)
+                        for idx, (rb, rm, rext) in enumerate(refs, 1)
                     ]
                     r = await self._muse_post(MUSE_IMAGE_SPEC,
                         f"{s.muse_image_base_url}/images/edits",
@@ -6673,7 +6760,7 @@ class LLMClient:
                     if refs:
                         body["image"] = [
                             f"data:{rm};base64,{base64.b64encode(rb).decode('ascii')}"
-                            for rb, rm, _ in refs[:MUSE_IMAGE_MAX_REFS]
+                            for rb, rm, _ in refs
                         ]
                     r = await self._muse_post(MUSE_IMAGE_SPEC,
                         f"{s.muse_image_base_url}/images/generations",

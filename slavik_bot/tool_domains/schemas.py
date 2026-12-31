@@ -67,6 +67,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "include_sender_avatar": {"type": "boolean", "description": "Ава автора (не твой!), если сам в кадре."},
                     "ref_msg_ids": {"type": "array", "items": {"type": "integer"}},
                     "ref_media_ids": {"type": "array", "items": {"type": "integer"}, "description": "media_id сейфа."},
+                    "refs": {"type": "array", "items": {"type": "string"}, "description": "avatar:bot|sender|replied|@nick[/N|/all], A-N"},
+                    "pack": {"type": "string", "enum": ["auto", "exact", "pairs", "triples"]},
+                    "size": {"type": "string", "description": "auto|WxH"},
+                    "edit_box": {"type": "array", "items": {"type": "number"}, "description": "x1,y1,x2,y2 (0..1|px)"},
+                    "mask_path": {"type": "string"},
                     "ref_urls": {"type": "array", "items": {"type": "string"}},
                     "ref_notes": {"type": "string", "description": "Роли рефов (TAKE/IGNORE); при правке — что и где менять."},
                     "no_refs": {"type": "boolean"},
@@ -386,10 +391,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["info", "members", "admins", "user", "my_chats"]},
+                    "action": {"type": "string", "enum": ["info", "members", "admins", "user", "my_chats", "avatars"]},
+                    "cursor": {"type": "string"},
                     "chat_query": {"type": "string", "description": "Название/@nick/id."},
                     "query": {"type": "string", "description": "Поиск/@nick/user."},
-                    "limit": {"type": "integer", "default": 100},
+                    "limit": {"type": "integer"},
                 },
             },
         },
@@ -486,7 +492,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_inspect_image",
-            "description": "КОГДА: 1–6 фото/GIF/видео (3 кадра), file_path=/workspace или img#N, crop=[x,y,w,h] (0..1|px).",
+            "description": "КОГДА: 1–6 фото/GIF/видео (3 кадра), file_path=/workspace|img#N|avatar:@nick[/N|/all]|A-N, crop=[x,y,w,h] (0..1|px).",
             "parameters": {
                 "type": "object",
                 "properties": {
