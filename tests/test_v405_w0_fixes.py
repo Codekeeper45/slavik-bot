@@ -424,10 +424,18 @@ async def test_opus_bug3_and_bug4_proactive_and_browser_json_and_all_calls_answe
     assert "json.JSONDecodeError" in ps_src
     ba_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "tool_domains" / "browser_agent.py").read_text("utf-8")
     assert "json.JSONDecodeError" in ba_src
-    # Bug #2: background_tasks preserves uncut raw_out behind res#N
-    bg_src = (Path(__file__).resolve().parent.parent / "slavik_bot" / "background_tasks.py").read_text("utf-8")
-    assert 'item["raw_out"] = str(getattr(out, "raw_out", "") or out.display_out)' in bg_src
-    assert "full_out = raw_full if len(raw_full) >= len(out_str) else out_str" in bg_src
+    # Bug #2: AgentLoop (used by worker & main) preserves uncut raw_out behind res#N
+    from slavik_bot.agent_loop import AgentLoop, LoopConfig, LoopHooks
+    fake_raw = "X" * 50_000
+    fake_disp = "X" * 3_000
+    fake_ex = types.SimpleNamespace(
+        execute_outcome=AsyncMock(return_value=ToolOutcome(tool="web_extract", call_id="c1", ok=True, raw_out=fake_raw, display_out=fake_disp))
+    )
+    fake_ctx = types.SimpleNamespace(tool_results={}, ledger=TurnLedger(turn_id="bg_raw"), round_index=0, native_vision_active=False)
+    loop = AgentLoop(None, fake_ex, None, [], fake_ctx, {}, LoopConfig(store_over=2000))
+    hooks = LoopHooks(prepare=lambda c: None, timeout=lambda c: 10.0, failure=lambda c, e: str(e))
+    calls = await loop.run_tools(0, {"content": "", "tool_calls": [{"id": "c1", "function": {"name": "web_extract", "arguments": "{}"}}]}, hooks)
+    assert calls[0].handle == "res#1" and len(fake_ctx.tool_results["res#1"]) == 50_000
     # P0-3: art_delivered synchronizes ok with receipt.ok
     from tests._source_sets import read_source_set
     ap_src = read_source_set("art_pipeline")

@@ -357,31 +357,6 @@ def _norm_task_key(task: str) -> str:
     return re.sub(r"\s+", " ", (task or "").strip().casefold())[:400]
 
 
-def _compact_tool_messages(
-    messages: list[dict[str, Any]],
-    max_chars: int = MAX_BG_CONTEXT_CHARS,
-    handle_map: Optional[dict[int, str]] = None,
-) -> None:
-    """Trim old tool outputs in place only when total context exceeds max_chars, keeping res#N pointers."""
-    total = sum(len(str(m.get("content") or "")) for m in messages)
-    if total <= max_chars or len(messages) <= BG_COMPACT_KEEP_TAIL + 2:
-        return
-    cutoff = len(messages) - BG_COMPACT_KEEP_TAIL
-    for i in range(2, cutoff):
-        m = messages[i]
-        if m.get("role") != "tool":
-            continue
-        c = str(m.get("content") or "")
-        if len(c) <= 1800:
-            continue
-        rk = (handle_map or {}).get(i, "")
-        rk_hint = f"; полный вывод в {rk} -> get_tool_result(handle='{rk}')" if rk else ""
-        m["content"] = c[:1000] + f"\n...[сжато {len(c) - 1400} симв. старого вывода{rk_hint}]...\n" + c[-400:]
-        total = sum(len(str(x.get("content") or "")) for x in messages)
-        if total <= max_chars:
-            break
-
-
 def _tool_timeout_sec(fn: str, args: dict[str, Any]) -> float:
     if fn == "video_director":
         return 600.0
@@ -760,32 +735,101 @@ async def _finalize_scoped(
     out_text = ""
 
     fin_turn = MultimodalTurn(ObservationStore()) if fin_active else None
-    fin_handles = {}
     try:
+        from .agent_loop import AgentLoop, LoopConfig, LoopHooks
+
         if fin_turn:
             fin_turn.bind_context(fin_ctx, eff_chat, mdl)
         _raw_fin_temp = eff_chat.get("temperature_override")
         if _raw_fin_temp is None:
             _raw_fin_temp = persona.get("temperature")
         fin_temp = float(_raw_fin_temp) if _raw_fin_temp is not None else 0.8
+        fin_loop = AgentLoop(
+            bot.llm,
+            executor,
+            fin_turn,
+            messages,
+            fin_ctx,
+            eff_chat,
+            LoopConfig(parallel="serial", parallel_limit=None, store_over=None, assistant_message="rebuilt"),
+        )
+
+        def _fin_prepare(call) -> None:
+            if not call.error and call.name not in allowed_fin_names:
+                call.error = f"Инструмент {call.name} недоступен на завершающем ходе."
+
+        def _fin_timeout(call) -> float:
+            if call.name == "deliver_workspace_media":
+                return 90.0
+            if call.name == "deliver_browser_artifact":
+                return 60.0
+            return 45.0
+
+        def _fin_execute(call):
+            if call.name == "deliver_workspace_media":
+                return _exec_deliver_workspace_media(executor, call.args)
+            if call.name == "deliver_browser_artifact":
+                return _exec_deliver_browser_artifact(executor, call.args)
+            return executor.execute_outcome(call.name, call.args, call_id=call.id)
+
+        def _fin_failure(call, exc: BaseException) -> str:
+            if call.name in ("deliver_workspace_media", "deliver_browser_artifact"):
+                return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}, ensure_ascii=False)
+            return f"Ошибка инструмента {call.name}: {type(exc).__name__}: {str(exc)[:180]}"
+
+        async def _fin_on_done(call) -> None:
+            nonlocal sent_media_now
+            if call.exc is not None:
+                return
+            if call.name == "deliver_workspace_media":
+                try:
+                    parsed_w = json.loads(call.display)
+                    if parsed_w.get("ok"):
+                        sent_media_now = True
+                        for k_id in ("sent_msg_id", "msg_id"):
+                            if parsed_w.get(k_id):
+                                sent_ids_now.append(int(parsed_w[k_id]))
+                        for m_id in (parsed_w.get("sent_msg_ids") or []):
+                            if m_id:
+                                sent_ids_now.append(int(m_id))
+                except Exception as we:
+                    call.display = call.raw = json.dumps({"ok": False, "error": f"{type(we).__name__}: {str(we)[:180]}"}, ensure_ascii=False)
+                    call.ok, call.status = False, "failed"
+            elif call.name == "deliver_browser_artifact":
+                try:
+                    parsed_b = json.loads(call.display)
+                    if parsed_b.get("sent") or parsed_b.get("sent_msg_id"):
+                        sent_media_now = True
+                        if parsed_b.get("sent_msg_id"):
+                            sent_ids_now.append(int(parsed_b["sent_msg_id"]))
+                        if call.args.get("artifact"):
+                            sent_arts_now.append(str(call.args["artifact"]))
+                except Exception as be:
+                    call.display = call.raw = json.dumps({"ok": False, "error": f"{type(be).__name__}: {str(be)[:180]}"}, ensure_ascii=False)
+                    call.ok, call.status = False, "failed"
+            elif call.ok and call.name in ("send_web_image", "send_sticker", "media_vault", "send_voice"):
+                sent_media_now = True
+
+        fin_hooks = LoopHooks(
+            prepare=_fin_prepare,
+            timeout=_fin_timeout,
+            failure=_fin_failure,
+            execute=_fin_execute,
+            on_done=_fin_on_done,
+        )
+
         for step_f in range(max_steps):
-            if fin_turn:
-                fin_turn.compact(messages, fin_handles, getattr(fin_ctx, "tool_results", {}))
+            fin_loop.compact()
             use_tools = finalize_tools if (finalize_tools and step_f < max_steps - 1) else None
-            res = await asyncio.wait_for(
-                bot.llm.chat_complete(
-                    messages,
-                    model=mdl,
-                    use_responses=bool(fin_turn),
-                    multimodal_turn=fin_turn,
-                    tools=use_tools,
-                    temperature=fin_temp,
-                    reasoning_effort=effort,
-                    max_tokens=BG_MAX_OUTPUT_TOKENS,
-                    session_key=f"finalize_{work_kind}_{chat_id}",
-                    allow_empty=bool(already_sent_media or sent_media_now),
-                ),
-                timeout=180.0,
+            res = await fin_loop.complete(
+                wait_s=180.0,
+                model=mdl,
+                tools=use_tools,
+                temperature=fin_temp,
+                reasoning_effort=effort,
+                max_tokens=BG_MAX_OUTPUT_TOKENS,
+                session_key=f"finalize_{work_kind}_{chat_id}",
+                allow_empty=bool(already_sent_media or sent_media_now),
             )
             content = str(res.get("content") or "").strip()
             tcalls = (res.get("tool_calls") or []) if use_tools else []
@@ -805,74 +849,7 @@ async def _finalize_scoped(
                 )
                 break
 
-            if fin_turn:
-                fin_turn.add_output(res)
-                fin_ctx.round_index = step_f
-                fin_ctx.native_vision_active = native_for_model(eff_chat, res.get("model") or mdl)
-            messages.append({
-                "role": "assistant",
-                "content": content or None,
-                "tool_calls": tcalls,
-            })
-            for tc in tcalls:
-                frames = ()
-                fn = str((tc.get("function") or {}).get("name") or "")
-                raw_a = (tc.get("function") or {}).get("arguments", "{}")
-                try:
-                    pa = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a or {})
-                    pa = pa if isinstance(pa, dict) else {}
-                except json.JSONDecodeError as je:
-                    pa = {}
-                    tc_out = f"Ошибка: аргументы {fn} — невалидный JSON ({je.msg})."
-                else:
-                    if fn not in allowed_fin_names:
-                        tc_out = f"Инструмент {fn} недоступен на завершающем ходе."
-                    elif fn == "deliver_workspace_media":
-                        try:
-                            tc_out = await asyncio.wait_for(_exec_deliver_workspace_media(executor, pa), timeout=90.0)
-                            parsed_w = json.loads(tc_out)
-                            if parsed_w.get("ok"):
-                                sent_media_now = True
-                                for k_id in ("sent_msg_id", "msg_id"):
-                                    if parsed_w.get(k_id):
-                                        sent_ids_now.append(int(parsed_w[k_id]))
-                                for m_id in (parsed_w.get("sent_msg_ids") or []):
-                                    if m_id:
-                                        sent_ids_now.append(int(m_id))
-                        except Exception as we:
-                            tc_out = json.dumps({"ok": False, "error": f"{type(we).__name__}: {str(we)[:180]}"}, ensure_ascii=False)
-                    elif fn == "deliver_browser_artifact":
-                        try:
-                            tc_out = await asyncio.wait_for(_exec_deliver_browser_artifact(executor, pa), timeout=60.0)
-                            parsed_b = json.loads(tc_out)
-                            if parsed_b.get("sent") or parsed_b.get("sent_msg_id"):
-                                sent_media_now = True
-                                if parsed_b.get("sent_msg_id"):
-                                    sent_ids_now.append(int(parsed_b["sent_msg_id"]))
-                                if pa.get("artifact"):
-                                    sent_arts_now.append(str(pa["artifact"]))
-                        except Exception as be:
-                            tc_out = json.dumps({"ok": False, "error": f"{type(be).__name__}: {str(be)[:180]}"}, ensure_ascii=False)
-                    else:
-                        try:
-                            oc = await asyncio.wait_for(
-                                executor.execute_outcome(fn, pa, call_id=tc.get("id", "")),
-                                timeout=45.0,
-                            )
-                            frames = getattr(oc, "observations", ())
-                            tc_out = oc.display_out
-                            if oc.ok and fn in ("send_web_image", "send_sticker", "media_vault", "send_voice"):
-                                sent_media_now = True
-                        except Exception as te:
-                            tc_out = f"Ошибка инструмента {fn}: {type(te).__name__}: {str(te)[:180]}"
-                if fin_turn:
-                    fin_turn.add_tool(tc.get("id", ""), step_f, frames)
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc.get("id", ""),
-                    "name": fn,
-                    "content": tc_out,
-                })
+            await fin_loop.run_tools(step_f, res, fin_hooks)
     except Exception as exc:
         log.warning("slavik_finalize_work_reply fallback (%s chat=%s): %s", work_kind, chat_id, exc)
         return "" if pend_arts else raw
@@ -1967,8 +1944,6 @@ class BackgroundTaskManager:
         timed_out = False
         budget_notice_sent = False
         worker_tool_errors: list[str] = []
-        ro_sem = asyncio.Semaphore(10)
-        tool_msg_handles: dict[int, str] = {}
         allowed_tool_names = {
             str((t.get("function") or {}).get("name") or "")
             for t in worker_tools
@@ -1998,8 +1973,118 @@ class BackgroundTaskManager:
                 "Если от другого участника — оцени, совместимо ли оно с просьбой автора заказа (чужой заказ без согласия автора не ломай)."
             )
 
+        from .agent_loop import AgentLoop, LoopConfig, LoopHooks, LoopStop
+
+        worker_loop = AgentLoop(
+            bg_ctx.llm,
+            executor,
+            worker_turn,
+            messages,
+            bg_ctx,
+            chat,
+            LoopConfig(parallel="runs", parallel_limit=10, store_over=2000, assistant_message="rebuilt"),
+        )
+        cur_step = 0
+
+        def _w_prepare(call) -> None:
+            if call.name in _FORBIDDEN_WORKER_TOOLS or call.name not in allowed_tool_names:
+                call.error = f"Инструмент {call.name} недоступен в этой фоновой задаче."
+            if not call.error:
+                call.read_only = ToolExecutor.is_read_only_call(call.name, call.args)
+                act = str(call.args.get("action") or "").strip()
+                call.extra["label"] = f"{call.name}({act})" if act else call.name
+
+        def _w_timeout(call) -> float:
+            tool_label = call.extra.get("label") or call.name
+            job.current_tool = tool_label
+            job.tools_run.append(tool_label)
+            rem = MAX_BG_WALL_SEC - (time.monotonic() - t0)
+            return max(10.0, min(_tool_timeout_sec(call.name, call.args), rem + 15.0))
+
+        def _w_failure(call, exc: BaseException) -> str:
+            tool_label = call.extra.get("label") or call.name
+            if isinstance(exc, asyncio.TimeoutError):
+                worker_tool_errors.append(f"шаг {cur_step + 1}: {tool_label} -> timeout({int(call.timeout_s)}s)")
+                return f"Таймаут инструмента {call.name} ({int(call.timeout_s)}с)."
+            worker_tool_errors.append(f"шаг {cur_step + 1}: {tool_label} -> {type(exc).__name__}")
+            return f"Ошибка инструмента {call.name}: {type(exc).__name__}: {str(exc)[:180]}"
+
+        async def _w_on_done(call) -> None:
+            if call.exc is not None:
+                return
+            tool_label = call.extra.get("label") or call.name
+            if runtime:
+                from .search_notebook import RESEARCH_TOOLS, research_step
+                if call.observations:
+                    refs = runtime.facts.setdefault("visual_refs", [])
+                    for frame in call.observations:
+                        ref = {"ref": frame.observation_id, "source": flight.fact_text(frame.source_ref)}
+                        if ref not in refs:
+                            refs.append(ref)
+                if call.name in RESEARCH_TOOLS and not bg_ctx.is_shadow:
+                    try:
+                        await research_step(
+                            bg_ctx, call.name, call.args, call.raw, call.status,
+                            kind="observation" if call.observations else "",
+                            visual_refs=[v for f in call.observations for v in (f.observation_id, f.source_ref)])
+                        runtime.facts["research_ref"] = f"R-{bg_ctx.research_id}"
+                    except Exception as err:
+                        log.debug("Project research unavailable: %s", type(err).__name__)
+            if not call.ok:
+                worker_tool_errors.append(f"шаг {cur_step + 1}: {tool_label} -> error")
+
+        async def _w_run_batch(batch, later) -> bool:
+            if job.status == "cancelled":
+                raise LoopStop()
+            if any(not n["read"] for n in job.notes):
+                return False
+            if runtime:
+                items = [{"tc": c.wire, "fn": c.name, "parsed_args": c.args, "_call": c} for c in batch]
+                res_slots: list[Optional[str]] = [None] * len(batch)
+                pending = [c.id for c in later]
+
+                async def _rt_exec(item: dict[str, Any], *, use_sem: bool = False) -> str:
+                    c = item["_call"]
+                    await worker_loop.run_one(c, worker_hooks, parallel=len(batch) if use_sem else 1)
+                    return c.display
+
+                try:
+                    await runtime.group(items, _rt_exec, res_slots, 0, pending, bg_ctx)
+                except Replan:
+                    return False
+                for c, slot in zip(batch, res_slots):
+                    if slot is not None and slot != c.display:
+                        c.display = slot
+                        if len(slot) > len(c.raw):
+                            c.raw = slot
+            else:
+                await worker_loop.run_batch(batch, worker_hooks)
+                for aid in bg_ctx.spawned_art_job_ids:
+                    if aid not in job.child_art_job_ids:
+                        job.child_art_job_ids.append(aid)
+            return True
+
+        def _w_suffix(calls) -> str:
+            _w_elapsed = int(max(0.0, time.monotonic() - t0))
+            tail = (
+                f"\n[бюджет воркера: шаг {cur_step + 1}/{MAX_BG_STEPS}, прошло {_w_elapsed}с/{int(MAX_BG_WALL_SEC)}с, ошибок инструментов: {len(worker_tool_errors)}]"
+            )
+            if runtime and runtime.registry:
+                tail += "\nФайлы проекта " + json.dumps(runtime.registry.overview(), ensure_ascii=False)
+            return tail
+
+        worker_hooks = LoopHooks(
+            prepare=_w_prepare,
+            timeout=_w_timeout,
+            failure=_w_failure,
+            on_done=_w_on_done,
+            run_batch=_w_run_batch,
+            suffix=_w_suffix,
+        )
+
         # One extra, final read of a clarification arriving during the last inference.
         for step in range(MAX_BG_STEPS + 2):
+            cur_step = step
             if job.status == "cancelled":
                 return
             if step > MAX_BG_STEPS:
@@ -2051,7 +2136,7 @@ class BackgroundTaskManager:
                         ),
                     })
 
-            worker_turn.compact(messages, tool_msg_handles, bg_ctx.tool_results)
+            worker_loop.compact()
             job.steps_used = step + 1
             allow_tools = worker_tools if (step < MAX_BG_STEPS and elapsed < MAX_BG_WALL_SEC - 20.0) else None
 
@@ -2084,20 +2169,15 @@ class BackgroundTaskManager:
 
             job.current_tool = "thinking"
             try:
-                res = await asyncio.wait_for(
-                    bg_ctx.llm.chat_complete(
-                        messages,
-                        model=model,
-                        use_responses=True,
-                        multimodal_turn=worker_turn,
-                        tools=allow_tools,
-                        temperature=0.7,
-                        reasoning_effort=effort,
-                        max_tokens=BG_MAX_OUTPUT_TOKENS,
-                        session_key=f"bg_task_{job.chat_id}_{job.job_id}",
-                        allow_empty=False,
-                    ),
-                    timeout=min(240.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
+                res = await worker_loop.complete(
+                    wait_s=min(240.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
+                    model=model,
+                    tools=allow_tools,
+                    temperature=0.7,
+                    reasoning_effort=effort,
+                    max_tokens=BG_MAX_OUTPUT_TOKENS,
+                    session_key=f"bg_task_{job.chat_id}_{job.job_id}",
+                    allow_empty=False,
                 )
             except asyncio.TimeoutError:
                 timed_out = True
@@ -2124,148 +2204,13 @@ class BackgroundTaskManager:
                 )
                 break
 
-            messages.append({
-                "role": "assistant",
-                "content": content or None,
-                "tool_calls": tcalls,
-            })
-
-            worker_turn.add_output(res)
-            bg_ctx.round_index = step
-            bg_ctx.native_vision_active = native_for_model(chat, res.get("model") or model)
-            prepared: list[dict[str, Any]] = []
-            for tc in tcalls:
-                fn = str((tc.get("function") or {}).get("name") or "")
-                raw_args = (tc.get("function") or {}).get("arguments", "{}")
-                parse_err = ""
-                parsed_args: dict[str, Any] = {}
-                try:
-                    pa = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
-                    parsed_args = pa if isinstance(pa, dict) else {}
-                except json.JSONDecodeError as e:
-                    parse_err = f"Ошибка: аргументы {fn} — невалидный JSON ({e.msg})."
-                if fn in _FORBIDDEN_WORKER_TOOLS or fn not in allowed_tool_names:
-                    parse_err = f"Инструмент {fn} недоступен в этой фоновой задаче."
-                prepared.append({
-                    "tc": tc,
-                    "fn": fn,
-                    "parsed_args": parsed_args,
-                    "parse_err": parse_err,
-                    "read_only": (not parse_err) and ToolExecutor.is_read_only_call(fn, parsed_args),
-                })
-
-            async def _exec_one(item: dict[str, Any], *, use_sem: bool = False) -> str:
-                if item["parse_err"]:
-                    return item["parse_err"]
-                fn = item["fn"]
-                pa = item["parsed_args"]
-                act = str(pa.get("action") or "").strip()
-                tool_label = f"{fn}({act})" if act else fn
-                job.current_tool = tool_label
-                job.tools_run.append(tool_label)
-                rem = MAX_BG_WALL_SEC - (time.monotonic() - t0)
-                to_sec = max(10.0, min(_tool_timeout_sec(fn, pa), rem + 15.0))
-                try:
-                    if use_sem:
-                        async with ro_sem:
-                            out = await asyncio.wait_for(
-                                executor.execute_outcome(fn, pa, call_id=item["tc"].get("id", "")),
-                                timeout=to_sec,
-                            )
-                    else:
-                        out = await asyncio.wait_for(
-                            executor.execute_outcome(fn, pa, call_id=item["tc"].get("id", "")),
-                            timeout=to_sec,
-                        )
-                    frames = getattr(out, "observations", ())
-                    item["observations"] = frames
-                    item["raw_out"] = str(getattr(out, "raw_out", "") or out.display_out)
-                    if runtime:
-                        from .search_notebook import RESEARCH_TOOLS, research_step
-                        if frames:
-                            refs = runtime.facts.setdefault("visual_refs", [])
-                            for frame in frames:
-                                ref = {"ref": frame.observation_id, "source": flight.fact_text(frame.source_ref)}
-                                if ref not in refs:
-                                    refs.append(ref)
-                        if fn in RESEARCH_TOOLS and not bg_ctx.is_shadow:
-                            try:
-                                await research_step(
-                                    bg_ctx, fn, pa, out.raw_out, out.status,
-                                    kind="observation" if frames else "",
-                                    visual_refs=[v for f in frames for v in (f.observation_id, f.source_ref)])
-                                runtime.facts["research_ref"] = f"R-{bg_ctx.research_id}"
-                            except Exception as err:
-                                log.debug("Project research unavailable: %s", type(err).__name__)
-                    if not out.ok:
-                        worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> error")
-                    return out.display_out
-                except asyncio.TimeoutError:
-                    worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> timeout({int(to_sec)}s)")
-                    return f"Таймаут инструмента {fn} ({int(to_sec)}с)."
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> {type(exc).__name__}")
-                    return f"Ошибка инструмента {fn}: {type(exc).__name__}: {str(exc)[:180]}"
-
-            # Execute consecutive read-only calls in parallel, mutating calls sequentially
-            results: list[Optional[str]] = [None] * len(prepared)
-            idx = 0
-            while idx < len(prepared):
-                if job.status == "cancelled":
-                    return
-                j = idx + 1
-                if prepared[idx]["read_only"]:
-                    while j < len(prepared) and prepared[j]["read_only"]:
-                        j += 1
-                batch = prepared[idx:j]
-                try:
-                    if any(not n["read"] for n in job.notes):
-                        raise Replan()
-                    if runtime:
-                        pending = [item["tc"]["id"] for item in prepared[j:]]
-                        await runtime.group(batch, _exec_one, results, idx, pending, bg_ctx)
-                    else:
-                        results[idx:j] = await asyncio.gather(*(
-                            _exec_one(item, use_sem=len(batch) > 1) for item in batch))
-                        for aid in bg_ctx.spawned_art_job_ids:
-                            if aid not in job.child_art_job_ids:
-                                job.child_art_job_ids.append(aid)
-                except Replan:
-                    for k in range(idx, len(results)):
-                        results[k] = '{"status":"not_started","reason":"new_revision"}'
-                    break
-                idx = j
+            try:
+                await worker_loop.run_tools(step, res, worker_hooks)
+            except LoopStop:
+                return
             if runtime:
                 runtime.facts["pending_calls"] = []
                 await runtime.apply_revision(revision)
-
-            for idx_out, (item, out_str) in enumerate(zip(prepared, results)):
-                worker_turn.add_tool(item["tc"]["id"], step, item.get("observations", ()))
-                msg_idx = len(messages)
-                raw_full = str(item.get("raw_out") or "")
-                full_out = raw_full if len(raw_full) >= len(out_str) else out_str
-                if len(full_out) > 2000:
-                    rk = f"res#{len(bg_ctx.tool_results) + 1}"
-                    bg_ctx.tool_results[rk] = full_out
-                    bg_ctx.ledger.res_handles[rk] = item["fn"]
-                    tool_msg_handles[msg_idx] = rk
-                eff_out_str = out_str
-                if idx_out == len(prepared) - 1:
-                    _w_elapsed = int(max(0.0, time.monotonic() - t0))
-                    eff_out_str = (
-                        out_str
-                        + f"\n[бюджет воркера: шаг {step + 1}/{MAX_BG_STEPS}, прошло {_w_elapsed}с/{int(MAX_BG_WALL_SEC)}с, ошибок инструментов: {len(worker_tool_errors)}]"
-                    )
-                    if runtime and runtime.registry:
-                        eff_out_str += "\nФайлы проекта " + json.dumps(runtime.registry.overview(), ensure_ascii=False)
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": item["tc"].get("id", ""),
-                    "name": item["fn"],
-                    "content": eff_out_str,
-                })
 
         job.current_tool = ""
         if job.status == "cancelled":
