@@ -51,6 +51,10 @@ class ArtReferences(ArtOriginals):
         appearance: str = "",
         verify_canon: bool = False,
         ref_type: str = "any",
+        shared_pool: Optional[dict[str, Any]] = None,
+        max_score_candidates: int = 48,
+        skip_live_tg_recent: bool = False,
+        anchor_vault_ids: Sequence[int] = (),
     ) -> list[dict[str, Any]]:
         """Visual Reference Hunter (strictly scoped to THIS chat_id!):
         Searches across the ENTIRE chat history by name AND/OR appearance (Cyrillic->Latin translit + vector recall).
@@ -72,8 +76,9 @@ class ArtReferences(ArtOriginals):
         seen_msg_ids: set[int] = set()
         sh_low = (sender_hint or "").strip().lstrip("@").lower()
 
-        def _total_cands() -> int:
-            return len(orig_candidates) + len(gen_candidates)
+        anchor_ids = dict.fromkeys(int(v) for v in anchor_vault_ids if int(v) > 0)
+        anchor_order = {vid: i for i, vid in enumerate(anchor_ids)} if rt != "fanart" else {}
+        score_cap = max(12, min(96, int(max_score_candidates or 48)))
 
         def _push_cand(cand: dict[str, Any]) -> None:
             if cand.get("is_self_generated"):
@@ -101,7 +106,7 @@ class ArtReferences(ArtOriginals):
             if src_mid > 0:
                 seen_msg_ids.add(src_mid)
             src_tag = (
-                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки; в новую сцену бери оригинал)"
+                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика"
                 if is_self_gen
                 else f"ОРИГИНАЛ {mk} | от: {v.get('sender_name') or '?'}"
             )
@@ -120,11 +125,12 @@ class ArtReferences(ArtOriginals):
             _push_cand({
                 "source": "vault",
                 "vault_id": vid,
+                "is_anchor": vid in anchor_order,
                 "msg_id": src_mid,
                 "file_path": fp,
                 "mime_type": v.get("mime_type") or "image/jpeg",
                 "is_self_generated": is_self_gen,
-                "label": desc[:480],
+                "label": ("[КАНОН-ЯКОРЬ] " if vid in anchor_ids else "") + desc[:480],
                 "search_text": search_text,
             })
 
@@ -144,7 +150,7 @@ class ArtReferences(ArtOriginals):
                 return
             seen_msg_ids.add(mid)
             src_tag = (
-                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика (для правки; в новую сцену бери оригинал)"
+                "🖌️ СВОЙ ПРОШЛЫЙ АРТ Славика"
                 if is_self_gen
                 else f"ОРИГИНАЛ {mt} | от: {m.get('sender_name') or '?'} (@{m.get('sender_username') or ''})"
             )
@@ -153,7 +159,7 @@ class ArtReferences(ArtOriginals):
             desc = (
                 f"[ЧАТ #{mid} | {src_tag}] "
                 + (f"подпись: {txt_s} | " if txt_s else "")
-                + (f"ЧТО НА КАРТИНКЕ: {md_clean}" if md_clean else "(описания нет — при сомнении осмотри через chat_inspect_image)")
+                + (f"ЧТО НА КАРТИНКЕ: {md_clean}" if md_clean else "(описания нет)")
             ).strip()
             search_text = f"{txt_s} {md_clean} {m.get('sender_name') or ''} {m.get('sender_username') or ''}".strip()
             _push_cand({
@@ -164,198 +170,173 @@ class ArtReferences(ArtOriginals):
                 "search_text": search_text,
             })
 
-        # Include the actual Telegram anchor even when its caption has no matching words.
-        if getattr(self.db, "conn", None) is not None:
-            from .visual_identity import sightings, brief
+        async def _read(label, fetch, *args, **kwargs):
             try:
-                for sight in await sightings(self.db, chat_id, query=q, limit=6):
-                    row = await self.db.get_message_by_id(chat_id, sight["msg_id"])
-                    if row:
-                        _add_db_msg_row(dict(row, media_desc=brief([sight]) + " " + (row.get("media_desc") or "")))
+                return (await fetch(*args, **kwargs)) or []
             except Exception as exc:
-                log.debug("visual anchors unavailable: %s", exc)
-        # 1a. PRIORITY: Query + appearance matched Media Vault strictly for THIS chat (no 120-row cutoff!)
-        try:
-            q_vault = await self.db.search_media_vault(
-                search_combo, limit=30, chat_id=chat_id,
-                exclude_generated=(not include_self_generated), strict_chat_id=True,
+                log.debug("Ref hunter %s unavailable: %s", label, exc)
+                return []
+
+        async def _vault_rows(ids):
+            rows = await asyncio.gather(*(
+                _read("vault item", self.db.get_media_item_for_chat, vid, chat_id)
+                for vid in dict.fromkeys(ids) if vid > 0
+            ))
+            return [v for v in rows if v and int(v.get("chat_id") or 0) in (chat_id, 0)]
+
+        async def _sighting_rows():
+            if getattr(self.db, "conn", None) is None:
+                return []
+            from .visual_identity import sightings, brief
+            seen = await sightings(self.db, chat_id, query=q, limit=6)
+            rows = await asyncio.gather(*(
+                _read("sighting", self.db.get_message_by_id, chat_id, sight["msg_id"]) for sight in seen
+            ))
+            return [dict(row, media_desc=brief([sight]) + " " + (row.get("media_desc") or ""))
+                    for sight, row in zip(seen, rows) if row]
+
+        async def _vector_rows():
+            if not hasattr(self.vec_mem, "hybrid_search"):
+                return []
+            res = await self.vec_mem.hybrid_search(chat_id, search_combo, kinds=["vault"], limit=15, use_rerank=False)
+            return await _vault_rows(int(h.get("ref_id") or 0) for h in (res.get("hits") or []))
+
+        async def _search_vault(text, n):
+            if not text:
+                return []
+            return await self.db.search_media_vault(
+                text, limit=n, chat_id=chat_id, exclude_generated=not include_self_generated, strict_chat_id=True,
             )
-            for v in q_vault:
-                _add_vault_row(v)
-            if app_s and app_s.lower() != q.lower():
-                a_vault = await self.db.search_media_vault(
-                    app_s, limit=20, chat_id=chat_id,
-                    exclude_generated=(not include_self_generated), strict_chat_id=True,
-                )
-                for v in a_vault:
-                    _add_vault_row(v)
-        except Exception as e:
-            log.debug("Ref hunter query vault scan skipped: %s", e)
 
-        # 1b. PRIORITY: Semantic vector hits across historical vault items in this chat
-        if self.vec_mem is not None and hasattr(self.vec_mem, "hybrid_search"):
-            try:
-                vh_res = await self.vec_mem.hybrid_search(chat_id, search_combo, kinds=["vault"], limit=15, use_rerank=False)
-                for hit in (vh_res.get("hits") or [] if isinstance(vh_res, dict) else []):
-                    rid = int(hit.get("ref_id") or 0)
-                    if rid > 0 and rid not in seen_vault_ids:
-                        v_row = await self.db.get_media_item_for_chat(rid, chat_id)
-                        if v_row and int(v_row.get("chat_id") or 0) in (int(chat_id), 0):
-                            _add_vault_row(v_row)
-            except Exception as e:
-                log.debug("Ref hunter vec vault scan skipped: %s", e)
-
-        # 1c. PRIORITY: Query + appearance matched historical DB visual messages
-        try:
-            q_msgs = await self.db.search_media_messages_for_chat(
-                chat_id, search_combo, limit=25, exclude_bot=(not include_self_generated)
+        async def _search_db(text, n):
+            if not text:
+                return []
+            return await self.db.search_media_messages_for_chat(
+                chat_id, text, limit=n, exclude_bot=not include_self_generated,
             )
-            for m in q_msgs:
-                _add_db_msg_row(m)
-            if app_s and app_s.lower() != q.lower():
-                a_msgs = await self.db.search_media_messages_for_chat(
-                    chat_id, app_s, limit=15, exclude_bot=(not include_self_generated)
-                )
-                for m in a_msgs:
-                    _add_db_msg_row(m)
-        except Exception as e:
-            log.debug("Ref hunter query DB media scan skipped: %s", e)
 
-        # 1d. PRIORITY: Live Telegram historical search for query tokens (catches older photos not yet in DB!)
-        if client is not None and _total_cands() < 84:
-            try:
-                _tg_stop = {"нарисуй", "сделай", "стикер", "фото", "картинка", "образ", "персонаж"}
-                raw_tg = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q) if w.lower() not in _tg_stop]
-                q_toks: list[str] = []
-                for w in raw_tg[:2]:
-                    q_toks.append(w)
-                    wl = ru_to_lat(w)
-                    if wl and wl.lower() != w.lower() and len(wl) >= 3 and len(q_toks) < 3:
-                        q_toks.append(wl)
-                for tok in q_toks[:3]:
-                    async for m in client.iter_messages(chat_id, search=tok, limit=12):
-                        if not m or not m.media or int(m.id) in seen_msg_ids:
-                            continue
-                        is_self_tg = is_bot_generated_message(m)
-                        if is_self_tg and not include_self_generated:
-                            continue
-                        is_ph = isinstance(m.media, MessageMediaPhoto)
-                        is_st = False
-                        st_info = ""
-                        if isinstance(m.media, MessageMediaDocument) and m.media.document:
-                            attrs = m.media.document.attributes or []
-                            st_attr = next((a for a in attrs if isinstance(a, DocumentAttributeSticker)), None)
-                            if st_attr:
-                                is_st = True
-                                ss = getattr(st_attr, "stickerset", None)
-                                ss_id = getattr(ss, "short_name", "") or getattr(ss, "id", "")
-                                st_info = f"стикер {getattr(st_attr, 'alt', '')} pack={ss_id}"
-                        if not is_ph and not is_st:
-                            continue
-                        if media_kind == "sticker" and not is_st:
-                            continue
-                        if media_kind == "photo" and not is_ph:
-                            continue
-                        snd = await m.get_sender()
-                        sn = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() if snd else ""
-                        su = getattr(snd, "username", "") or "" if snd else ""
-                        if sh_low and sh_low not in f"{sn} {su}".lower():
-                            continue
-                        seen_msg_ids.add(int(m.id))
-                        kind_s = "стикер" if is_st else "фото"
-                        src_tag = "🖌️ СВОЙ ПРОШЛЫЙ АРТ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
-                        raw_t = re.sub(r"\s+", " ", str(m.raw_text or "")).strip()[:160]
-                        desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {raw_t}".strip()
-                        _push_cand({
-                            "source": "msg",
-                            "msg_id": int(m.id),
-                            "tg_msg": m,
-                            "is_self_generated": is_self_tg,
-                            "label": desc[:480],
-                            "search_text": f"{st_info} {raw_t} {sn} {su}".strip(),
-                        })
-            except Exception as e:
-                log.debug("Ref hunter live TG search skipped: %s", e)
+        async def _search_tg(tok):
+            return [m async for m in client.iter_messages(chat_id, search=tok, limit=12)]
 
-        # 2. Recent per-chat Visual Gallery (only fill remaining budget up to 96)
-        if len(orig_candidates) < 76:
-            try:
-                v_rows = await self.db.list_chat_media_only(
-                    chat_id, limit=50, exclude_generated=(not include_self_generated)
-                )
-                for v in v_rows:
-                    _add_vault_row(v)
-            except Exception as e:
-                log.debug("Ref hunter vault scan skipped: %s", e)
+        async def _add_tg(m):
+            if not m or not m.media or int(m.id) in seen_msg_ids:
+                return
+            is_self_tg = is_bot_generated_message(m)
+            if is_self_tg and not include_self_generated:
+                return
+            is_ph = isinstance(m.media, MessageMediaPhoto)
+            is_st = False
+            st_info = ""
+            if isinstance(m.media, MessageMediaDocument) and m.media.document:
+                attrs = m.media.document.attributes or []
+                st_attr = next((a for a in attrs if isinstance(a, DocumentAttributeSticker)), None)
+                if st_attr:
+                    is_st = True
+                    ss = getattr(st_attr, "stickerset", None)
+                    ss_id = getattr(ss, "short_name", "") or getattr(ss, "id", "")
+                    st_info = f"стикер {getattr(st_attr, 'alt', '')} pack={ss_id}"
+            if not is_ph and not is_st:
+                return
+            if media_kind == "sticker" and not is_st:
+                return
+            if media_kind == "photo" and not is_ph:
+                return
+            snd = getattr(m, "sender", None)
+            if snd is None:
+                snd = await m.get_sender()
+            sn = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() if snd else ""
+            su = getattr(snd, "username", "") or "" if snd else ""
+            if sh_low and sh_low not in f"{sn} {su}".lower():
+                return
+            seen_msg_ids.add(int(m.id))
+            kind_s = "стикер" if is_st else "фото"
+            src_tag = "🖌️ СВОЙ ПРОШЛЫЙ АРТ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
+            raw_t = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:160]
+            desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {raw_t}".strip()
+            _push_cand({
+                "source": "msg",
+                "msg_id": int(m.id),
+                "tg_msg": m,
+                "is_self_generated": is_self_tg,
+                "label": desc[:480],
+                "search_text": f"{st_info} {raw_t} {sn} {su}".strip(),
+            })
 
-        # 3. Recent stored visual messages in DB strictly for THIS chat_id
-        if len(orig_candidates) < 84:
-            try:
-                m_rows = await self.db.list_media_messages_for_chat(
-                    chat_id, limit=50, exclude_bot=(not include_self_generated)
-                )
-                for m in m_rows:
-                    _add_db_msg_row(m)
-            except Exception as e:
-                log.debug("Ref hunter DB media scan skipped: %s", e)
+        async def _add_telegram_rows(rows):
+            for msg in rows or ():
+                try:
+                    await _add_tg(msg)
+                except Exception as exc:
+                    log.debug("Ref hunter TG message unavailable: %s", exc)
 
-        # 4. Live Telegram recent stickers & photos ONLY if candidate budget still has room (<92)
-        if client is not None and _total_cands() < 92:
-            try:
-                tg_msgs = await client.get_messages(chat_id, limit=60)
-                for m in (tg_msgs or []):
-                    if _total_cands() >= 96:
-                        break
-                    if not m or not m.media or int(m.id) in seen_msg_ids:
-                        continue
-                    is_self_tg = is_bot_generated_message(m)
-                    if is_self_tg and not include_self_generated:
-                        continue
-                    is_ph = isinstance(m.media, MessageMediaPhoto)
-                    is_st = False
-                    st_info = ""
-                    if isinstance(m.media, MessageMediaDocument) and m.media.document:
-                        attrs = m.media.document.attributes or []
-                        st_attr = next((a for a in attrs if isinstance(a, DocumentAttributeSticker)), None)
-                        if st_attr:
-                            is_st = True
-                            ss = getattr(st_attr, "stickerset", None)
-                            ss_id = getattr(ss, "short_name", "") or getattr(ss, "id", "")
-                            st_info = f"стикер {getattr(st_attr, 'alt', '')} pack={ss_id}"
-                    if not is_ph and not is_st:
-                        continue
-                    if media_kind == "sticker" and not is_st:
-                        continue
-                    if media_kind == "photo" and not is_ph:
-                        continue
-                    snd = await m.get_sender()
-                    sn = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() if snd else ""
-                    su = getattr(snd, "username", "") or "" if snd else ""
-                    if sh_low and sh_low not in f"{sn} {su}".lower():
-                        continue
-                    seen_msg_ids.add(int(m.id))
-                    kind_s = "стикер" if is_st else "фото"
-                    src_tag = "🖌️ СВОЙ ПРОШЛЫЙ АРТ" if is_self_tg else f"ОРИГИНАЛ {kind_s} | от: {sn or '?'} (@{su})"
-                    raw_t = re.sub(r"\s+", " ", str(m.raw_text or "")).strip()[:160]
-                    desc = f"[ЧАТ #{m.id} | {src_tag}] {st_info} {raw_t}".strip()
-                    _push_cand({
-                        "source": "msg",
-                        "msg_id": int(m.id),
-                        "tg_msg": m,
-                        "is_self_generated": is_self_tg,
-                        "label": desc[:480],
-                        "search_text": f"{st_info} {raw_t} {sn} {su}".strip(),
-                    })
-            except Exception as e:
-                log.debug("Ref hunter live TG scan skipped: %s", e)
+        tokens = {}
+        if client is not None:
+            stop = {"нарисуй", "сделай", "стикер", "фото", "картинка", "образ", "персонаж"}
+            for word in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", q):
+                if word.lower() in stop:
+                    continue
+                for token in (word, ru_to_lat(word)):
+                    if token and len(token) >= 3:
+                        tokens.setdefault(token.casefold(), token)
+                if len(tokens) >= 3:
+                    break
 
-        # Originals first (up to 76 slots reserved so bot-generated arts never crowd out historical originals!)
-        orig_slice = orig_candidates[:76]
-        gen_slice = gen_candidates[: max(0, 96 - len(orig_slice))]
-        candidates = orig_slice + gen_slice
-        if len(candidates) < 96 and len(orig_candidates) > 76:
-            candidates.extend(orig_candidates[76 : 96 - len(gen_slice)])
-        candidates = candidates[:96]
+        # Gather concurrently but merge in source order, independent of RPC completion order.
+        extra_query = app_s if app_s.casefold() != q.casefold() else ""
+        anchors, sights, vault, vectors, messages, extra_v, extra_m, *live = await asyncio.gather(
+            _read("anchors", _vault_rows, anchor_ids),
+            _read("sightings", _sighting_rows),
+            _read("vault", _search_vault, search_combo, 30),
+            _read("vectors", _vector_rows),
+            _read("messages", _search_db, search_combo, 25),
+            _read("appearance vault", _search_vault, extra_query, 20),
+            _read("appearance messages", _search_db, extra_query, 15),
+            *(_read("TG search", _search_tg, tok) for tok in list(tokens.values())[:3]),
+        )
+        for row in anchors:
+            _add_vault_row(row)
+        for row in sights:
+            _add_db_msg_row(row)
+        for rows in (vault, extra_v, vectors):
+            for row in rows:
+                _add_vault_row(row)
+        for rows in (messages, extra_m):
+            for row in rows:
+                _add_db_msg_row(row)
+        for rows in live:
+            await _add_telegram_rows(rows)
+
+        targeted_orig_count = len(orig_candidates)
+        if targeted_orig_count < max(16, int(limit) * 4):
+            pool = shared_pool if shared_pool is not None else {}
+            lock = pool.setdefault("_lock", asyncio.Lock())
+            async with lock:
+                # Never reuse another chat's rows, even if a caller recycles its dictionary.
+                if pool.setdefault("_chat_id", chat_id) != chat_id:
+                    pool = pool.setdefault("_other_chats", {}).setdefault(chat_id, {})
+                missing = {
+                    "recent_vault": lambda: self.db.list_chat_media_only(
+                        chat_id, limit=50, exclude_generated=not include_self_generated),
+                    "recent_db_msgs": lambda: self.db.list_media_messages_for_chat(
+                        chat_id, limit=50, exclude_bot=not include_self_generated),
+                }
+                reads = {key: _read(key, fetch) for key, fetch in missing.items() if key not in pool}
+                pool.update(zip(reads, await asyncio.gather(*reads.values())))
+            for row in pool["recent_vault"]:
+                _add_vault_row(row)
+            for row in pool["recent_db_msgs"]:
+                _add_db_msg_row(row)
+            if client is not None and not skip_live_tg_recent and len(orig_candidates) < score_cap:
+                async with lock:
+                    if "recent_tg_msgs" not in pool:
+                        pool["recent_tg_msgs"] = await _read(
+                            "recent TG", lambda: client.get_messages(chat_id, limit=60),
+                        )
+                await _add_telegram_rows(pool["recent_tg_msgs"])
+
+        reserve = max(score_cap - 8, int(score_cap * 0.8))
+        generated = gen_candidates[:score_cap - min(len(orig_candidates), reserve)]
+        candidates = orig_candidates[:score_cap - len(generated)] + generated
         if not candidates:
             return []
 
@@ -408,8 +389,9 @@ class ArtReferences(ArtOriginals):
                 )
                 decision_succeeded = True
                 for idx_c, prob in scored:
-                    if prob >= min_prob:
-                        ranked.append((candidates[idx_c], float(prob)))
+                    cand = candidates[idx_c]
+                    if prob >= min_prob or (cand.get("is_anchor") and prob >= min_prob - 0.1):
+                        ranked.append((cand, float(prob)))
             except Exception as e:
                 log.debug("Gemini Decision ref scoring fallback: %s", e)
 
@@ -432,10 +414,13 @@ class ArtReferences(ArtOriginals):
             for c in candidates:
                 low_l = str(c.get("search_text") or c["label"]).lower().replace("ё", "е")
                 hits = sum(1 for vs in tok_sets if any(v in low_l for v in vs))
-                if hits > 0:
+                if hits > 0 or c.get("is_anchor"):
                     ranked.append((c, min(0.95, 0.30 + 0.12 * hits)))
             ranked.sort(key=lambda x: (x[1], 0 if x[0].get("is_self_generated") else 1), reverse=True)
 
+        # Preserve the actual probability, even when a registry anchor takes priority.
+        if anchor_order:
+            ranked.sort(key=lambda pair: anchor_order.get(pair[0].get("vault_id"), len(anchor_order)))
         lim_n = max(1, min(8, int(limit)))
         # When verify_canon=True, inspect a wider pool (up to 8 tiles) BEFORE slicing to lim_n so text-rank #4 canon isn't missed!
         pool_n = max(lim_n, min(8, lim_n * 2)) if verify_canon else lim_n
@@ -444,11 +429,10 @@ class ArtReferences(ArtOriginals):
         gen_ranked = [x for x in ranked if x[0].get("is_self_generated")]
         if orig_ranked:
             max_gen = 0 if rt == "canon" else min(1, max(0, pool_n - len(orig_ranked)) + (1 if gen_ranked and gen_ranked[0][1] > orig_ranked[0][1] + 0.05 else 0))
-            if max_gen > 0 and len(orig_ranked) >= pool_n:
+            if max_gen > 0 and len(orig_ranked) >= pool_n and not orig_ranked[pool_n - 1][0].get("is_anchor"):
                 selected_ranked = orig_ranked[: pool_n - 1] + gen_ranked[:1]
             else:
                 selected_ranked = (orig_ranked[:pool_n] + gen_ranked[: max(0, pool_n - len(orig_ranked))])[:pool_n]
-            selected_ranked.sort(key=lambda x: (0 if x[0].get("is_self_generated") else 1, x[1]), reverse=True)
         else:
             selected_ranked = ranked[:pool_n]
         need_bytes = bool(download or verify_canon)
@@ -577,7 +561,7 @@ class ArtReferences(ArtOriginals):
                     elif vd in ("WRONG_CHARACTER", "WRONG_TEXT"):
                         badge = "[❌ ДРУГОЙ ПЕРСОНАЖ/НЕ ПО ТЕМЕ]"
                     else:
-                        badge = "[ℹ️ ПРОВЕРЬ ГЛАЗАМИ]"
+                        badge = "[ℹ️ СОВПАДЕНИЕ НЕ ПОДТВЕРЖДЕНО]"
                     note_s = f" (глазами: {sn})" if sn else ""
                     item["label"] = f"{badge}{note_s} | {item['label']}"
                 results.sort(

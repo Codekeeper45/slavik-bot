@@ -7,7 +7,14 @@ from ..art_pipeline import ArtRenderService
 import functools
 import json
 
-from ._shared import *  # noqa: F401,F403
+from ._shared import (
+    Any, DEFAULT_FISH_VOICE_ID, Optional, Path, SandboxManager, TZ_LOCAL, asyncio,
+    build_tg_msg_url, datetime, digest_link, download_best_visual, emit_event, fish_voice_label,
+    io, is_animated_video_msg, is_bot_generated_media_item, is_bot_generated_message,
+    is_fish_voice_id, is_gemini_voice, log, normalize_owner_name, public_error, re,
+    record_call_effect, resolve_gemini_voice, search_gemini_voices, set_call_ok,
+    set_call_raw_out, strip_quote_tags, time, uuid, wrap_untrusted,
+)
 from ..avatar_catalog import art_avatar
 
 
@@ -93,7 +100,7 @@ async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[s
         return f"{denied_note}[Чат: «{t_title}» (chat_id={tcid})]\n{out_one}"
 
     # Multi-chat synthesis across up to 8 authorized shared groups (bounded concurrency)
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(5)
 
     async def _run_one_group(tcid: int) -> tuple[int, str, str]:
         t_chat = (await c.db.get_chat(tcid) if c.db is not None else None) or {
@@ -126,9 +133,35 @@ async def _dispatch_dm_shared_group_scope(executor: Any, name: str, args: dict[s
     return "\n\n".join(parts)
 
 
+def _visual_entity_evidence(entities, lines):
+    """Keep registry facts, source observations and their vault IDs together."""
+    from ..visual_identity import brief
+
+    anchors = []
+    per_entity = 2 if len(entities) >= 3 else 4
+    for entity in entities:
+        if not entity:
+            continue
+        ids = entity.get("anchor_media_ids") or []
+        observations = entity.get("observations") or []
+        anchors.extend(ids)
+        if ids or entity.get("must_have") or not observations:
+            lines.append(
+                f"★ VISUAL ENTITY [{entity['namespace']}] «{entity['name']}»: "
+                f"anchor_media_ids={ids} | must_have: {entity['must_have'] or '—'} | "
+                f"not_to_confuse_with: {entity['not_to_confuse_with'] or '—'}"
+            )
+        if observations:
+            lines.append(brief(observations[:per_entity]))
+    return anchors
+
+
 class ToolDispatchMixin:
     async def _execute_inner(self, name: str, args: dict[str, Any]) -> str:
         c = self.ctx
+        dm_fanout = bool(args.get("_dm_fanout"))
+        if "_dm_fanout" in args:
+            args = {k: v for k, v in args.items() if k != "_dm_fanout"}
         try:
             dm_scoped_out = await _dispatch_dm_shared_group_scope(self, name, args)
             if dm_scoped_out is not None:
@@ -1135,6 +1168,8 @@ class ToolDispatchMixin:
                     q_ref = q_items[0][0]
                 on_img_txt = str(args.get("on_image_text") or "").strip()
                 app_ref = str(args.get("appearance") or "").strip()
+                if len(q_items) == 1 and q_items[0][0] == q_ref:
+                    app_ref = q_items[0][1] or app_ref
                 v_canon = bool(args.get("verify_canon", False))
                 prec = str(args.get("precision") or "strict").strip().lower()
                 # AI decides ref_type explicitly (default "any" — auto-promote to "canon" when prefer_canon=True)
@@ -1155,9 +1190,18 @@ class ToolDispatchMixin:
                 # run independent searches in parallel (never poison all entities with one shared appearance string!).
                 if len(q_items) >= 2 and not (on_img_txt or exp_packs or mk_f == "sticker"):
                     per_lim = max(2, min(5, lim_f))
+                    shared_pool = {"_lock": asyncio.Lock()}
+                    entities_all = None
+                    if c.ref_engine is not None and hasattr(c.ref_engine, "list_visual_entities"):
+                        try:
+                            entities_all = await c.ref_engine.list_visual_entities(c.chat_id)
+                        except Exception as exc:
+                            log.debug("Visual registry unavailable: %s", exc)
+                            entities_all = []
 
                     async def _search_one_entity(sub_q: str, sub_app: str) -> tuple[str, list[str], list[dict[str, Any]]]:
                         e_lines: list[str] = []
+                        anchors = []
                         if sub_q.strip().lstrip("@").lower() in ("славик", "славика", "slavik", "slavik_sweet", "себя"):
                             _sp_raw = await c.db.get_setting("bot_self_profile_json", "") if c.db else ""
                             _av_d = ""
@@ -1176,28 +1220,22 @@ class ToolDispatchMixin:
                             try:
                                 _multi_fn = getattr(c.ref_engine, "resolve_visual_entities", None)
                                 if callable(_multi_fn):
-                                    ents_s = await _multi_fn(c.chat_id, sub_q, prefer_canon=prefer_canon_arg, max_entities=6)
+                                    ents_s = await _multi_fn(
+                                        c.chat_id, sub_q, prefer_canon=prefer_canon_arg, max_entities=6,
+                                        appearance=sub_app, preloaded_entities=entities_all,
+                                    )
                                 else:
                                     _one = await c.ref_engine.resolve_visual_entity(c.chat_id, sub_q, prefer_canon=prefer_canon_arg)
                                     ents_s = [_one] if _one else []
-                                per_obs = 2 if len(ents_s) >= 3 else 4
-                                for ent_s in ents_s:
-                                    if ent_s and ent_s.get("observations"):
-                                        from ..visual_identity import brief
-                                        e_lines.append(brief(ent_s["observations"][:per_obs]))
-                                    elif ent_s:
-                                        e_lines.append(
-                                            f"★ VISUAL ENTITY [{ent_s['namespace']}] «{ent_s['name']}»: "
-                                            f"anchor_media_ids={ent_s['anchor_media_ids']} | must_have: {ent_s['must_have'] or '—'} | "
-                                            f"НЕ ПУТАТЬ: {ent_s['not_to_confuse_with'] or '—'}"
-                                        )
-                            except Exception:
-                                pass
+                                anchors = _visual_entity_evidence(ents_s, e_lines)
+                            except Exception as exc:
+                                log.debug("Visual entity resolution unavailable: %s", exc)
                         sub_hits = await c.art.find_chat_visual_refs(
                             c.client, c.chat_id, sub_q,
                             sender_hint=snd_f, media_kind=mk_f, limit=per_lim, download=False,
                             min_prob=0.35, include_self_generated=inc_self,
                             appearance=sub_app, verify_canon=v_canon, ref_type=ref_type_arg,
+                            shared_pool=shared_pool, max_score_candidates=32, anchor_vault_ids=anchors,
                         )
                         if args.get("topic_ids"):
                             thits_s = await self._do_chat_search(
@@ -1276,6 +1314,7 @@ class ToolDispatchMixin:
 
                 # 1. Ref Engine: Visual Entity Registry + Deep One-Call Multi-Pack & Photo Pixel Search
                 ent_lines: list[str] = []
+                anchor_ids = []
                 if q_ref.strip().lstrip("@").lower() in ("славик", "славика", "slavik", "slavik_sweet", "себя"):
                     _sp_raw1 = await c.db.get_setting("bot_self_profile_json", "") if c.db else ""
                     _av_d1 = ""
@@ -1295,21 +1334,13 @@ class ToolDispatchMixin:
                         prefer_canon = prefer_canon_arg
                         _multi_fn1 = getattr(c.ref_engine, "resolve_visual_entities", None)
                         if callable(_multi_fn1):
-                            ents1 = await _multi_fn1(c.chat_id, q_ref, prefer_canon=prefer_canon, max_entities=6)
+                            ents1 = await _multi_fn1(
+                                c.chat_id, q_ref, prefer_canon=prefer_canon, max_entities=6, appearance=app_ref,
+                            )
                         else:
                             _one1 = await c.ref_engine.resolve_visual_entity(c.chat_id, q_ref, prefer_canon=prefer_canon)
                             ents1 = [_one1] if _one1 else []
-                        per_obs1 = 2 if len(ents1) >= 3 else 4
-                        for ent in ents1:
-                            if ent and ent.get("observations"):
-                                from ..visual_identity import brief
-                                ent_lines.append(brief(ent["observations"][:per_obs1]))
-                            elif ent:
-                                ent_lines.append(
-                                    f"★ VISUAL ENTITY [{ent['namespace']}] «{ent['name']}»: "
-                                    f"anchor_media_ids={ent['anchor_media_ids']} | must_have: {ent['must_have'] or '—'} | "
-                                    f"НЕ ПУТАТЬ: {ent['not_to_confuse_with'] or '—'}"
-                                )
+                        anchor_ids = _visual_entity_evidence(ents1, ent_lines)
                         need_deep_pixel_scan = bool(on_img_txt or exp_packs or mk_f == "sticker")
                         if need_deep_pixel_scan:
                             ws_dir = c.sandbox.workspace_for(scope_for(c), is_owner=c.is_owner) if getattr(c, "sandbox", None) else None
@@ -1385,7 +1416,8 @@ class ToolDispatchMixin:
                 hits = await c.art.find_chat_visual_refs(
                     c.client, c.chat_id, q_ref, sender_hint=snd_f, media_kind=mk_f, limit=lim_f, download=False,
                     min_prob=0.35, include_self_generated=inc_self, appearance=app_ref, verify_canon=v_canon,
-                    ref_type=ref_type_arg,
+                    ref_type=ref_type_arg, anchor_vault_ids=anchor_ids,
+                    max_score_candidates=24 if dm_fanout else 48, skip_live_tg_recent=dm_fanout,
                 )
                 if args.get("topic_ids"):
                     thits = await self._do_chat_search(
@@ -1412,6 +1444,7 @@ class ToolDispatchMixin:
                         if dm_am:
                             fan_args = dict(args)
                             fan_args["chat_ids"] = list(dm_am.keys())[:6]
+                            fan_args["_dm_fanout"] = True
                             fan_out = await _dispatch_dm_shared_group_scope(self, "find_chat_references", fan_args)
                             if fan_out:
                                 return fan_out

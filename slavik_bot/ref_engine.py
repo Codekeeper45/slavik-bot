@@ -25,6 +25,7 @@ from typing import Any, Optional, Sequence
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .memory import ru_to_lat
+from .memory_engine.associations import _stem
 from .memory_engine.engine import _fts_content_terms, _scope_token
 from .telemetry import emit_event
 
@@ -32,7 +33,7 @@ log = logging.getLogger("slavik.ref_engine")
 
 
 def _norm_txt(s: str) -> str:
-    return re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9]+", " ", (s or "").lower().replace("ё", "е")).strip()
+    return re.sub(r"[\W_]+", " ", (s or "").lower().replace("ё", "е")).strip()
 
 
 def _parse_tile_num(val: Any) -> int:
@@ -250,7 +251,7 @@ def _entity_name_matches_query(name: str, q_words: list[str], qnorm: str) -> boo
     if not nn:
         return False
     # Exact token / phrase match with word boundaries (never substring-collide "кот" in "который"!)
-    if re.search(rf"(?<![a-zа-яё0-9]){re.escape(nn)}(?![a-zа-яё0-9])", qnorm):
+    if re.search(rf"(?<!\w){re.escape(nn)}(?!\w)", qnorm):
         return True
     parts = nn.split()
     if len(parts) == 1:
@@ -270,6 +271,34 @@ def _entity_name_matches_query(name: str, q_words: list[str], qnorm: str) -> boo
         if len(st) >= 3:
             return any(qw.startswith(st) and abs(len(qw) - len(p0)) <= 3 for qw in q_words)
     return False
+
+
+_TRAIT_STOP = {_stem(w) for w in (
+    "шарик персонаж картинка фото стикер реф референс найди покажи цвет образ внешность "
+    "нарисуй герой портрет изображение для как это или где что тот эта под над без при "
+    "персонажи найдите показать найти покажите рефы такой которая его она они мне очень "
+    "the and with image photo sticker character"
+).split()}
+
+
+def _trait_stems(text: str) -> set[str]:
+    return {_stem(w) for w in _norm_txt(text).split() if len(w) >= 3 and w.isalpha()} - _TRAIT_STOP
+
+
+def _entity_traits(ent: dict[str, Any]) -> set[str]:
+    return _trait_stems(f"{ent.get('must_have') or ''} {ent.get('aliases') or ''}")
+
+
+def _entity_names(ent: dict[str, Any]) -> list[str]:
+    return [ent["name"], ent["slug"]] + [a.strip() for a in (ent.get("aliases") or "").split(",") if a.strip()]
+
+
+def _decode_anchors(raw: str) -> list[int]:
+    try:
+        ids = json.loads(raw or "[]")
+        return [int(v) for v in ids if str(v).isdigit() and int(v) > 0] if isinstance(ids, list) else []
+    except (ValueError, TypeError):
+        return []
 
 
 class RefEngine:
@@ -341,6 +370,7 @@ class RefEngine:
         )
         out = []
         seen_keys: set[tuple[str, str]] = set()
+        seen_names: set[tuple[str, str]] = set()
         for r in await cur.fetchall():
             d = dict(r)
             sl = str(d.get("slug") or "")
@@ -350,15 +380,22 @@ class RefEngine:
             # while keeping global public_canon available for explicit prefer_canon=True queries!
             if key in seen_keys and int(d.get("chat_id") or 0) != cid:
                 continue
+            # Distinct people can share a display name. Preserve the resolver's ambiguity guard.
+            name_key = (ns, _norm_txt(d["name"]))
+            if ns != "real_person" and name_key in seen_names:
+                continue
             seen_keys.add(key)
+            seen_names.add(name_key)
             d["is_federated"] = int(d.get("chat_id") or 0) not in (0, cid)
-            try:
-                d["anchor_media_ids"] = json.loads(d.get("anchor_media_ids") or "[]")
-            except Exception:
-                d["anchor_media_ids"] = []
+            d["anchor_media_ids"] = _decode_anchors(d.get("anchor_media_ids"))
             out.append(d)
         from .visual_identity import cards
-        out.extend(await cards(self.db, cid))
+        for learned in await cards(self.db, cid):
+            name_key = (learned["namespace"], _norm_txt(learned["name"]))
+            if learned["namespace"] != "real_person" and name_key in seen_names:
+                continue
+            seen_names.add(name_key)
+            out.append(learned)
         return out
 
     async def delete_visual_entity(self, chat_id: int, slug: str) -> None:
@@ -380,19 +417,25 @@ class RefEngine:
         *,
         prefer_canon: bool = False,
         max_entities: int = 8,
+        appearance: str = "",
+        include_trait_matches: bool = True,
+        preloaded_entities: Optional[list[dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
         """Match ALL distinct registered/learned Visual Entities named in `query` (case-inflection aware),
         so multi-character queries like 'Гемини Гемма Клод Мистраль' never silently drop 3 of 4 characters."""
-        entities = await self.list_visual_entities(chat_id)
+        entities = preloaded_entities if preloaded_entities is not None else await self.list_visual_entities(chat_id)
         qnorm = _norm_txt(query)
-        if not qnorm:
+        appearance = appearance.strip()
+        if not qnorm and not appearance:
             return []
         q_words = qnorm.split()
         matches: list[tuple[int, int, dict[str, Any]]] = []
+        unmatched = []
         for ent in entities:
-            names = [ent["name"], ent["slug"]] + [a.strip() for a in str(ent.get("aliases") or "").split(",") if a.strip()]
+            names = _entity_names(ent)
             matched = any(_entity_name_matches_query(n, q_words, qnorm) for n in names)
             if not matched:
+                unmatched.append(ent)
                 continue
             prio = 3 if _norm_txt(ent["name"]) == qnorm else 0
             if prefer_canon and ent["namespace"] == "public_canon":
@@ -408,7 +451,19 @@ class RefEngine:
                     if idx >= 0 and idx < pos:
                         pos = idx
             matches.append((prio, -pos, ent))
-        if not matches:
+        matches.sort(key=lambda x: (-x[0], -x[1]))
+        ordered = [ent for _, _, ent in matches]
+        if include_trait_matches and (appearance or not ordered):
+            target = _trait_stems(appearance or query)
+            traits = []
+            for ent in unmatched:
+                features = _entity_traits(ent)
+                count = len(target & features)
+                if count:
+                    traits.append((count, count / len(target | features), ent))
+            traits.sort(key=lambda x: (-x[0], -x[1]))
+            ordered.extend(ent for _, _, ent in traits)
+        if not ordered:
             emit_event(
                 "ref_entity_resolve",
                 chat_id=int(chat_id),
@@ -417,16 +472,15 @@ class RefEngine:
                 data={"query": query[:160], "prefer_canon": prefer_canon, "matched": False},
             )
             return []
-        matches.sort(key=lambda x: (-x[0], -x[1]))
         # Guard ambiguous same-display-name real_person collisions
         real_by_name: dict[str, set[str]] = {}
-        for _, _, d in matches:
+        for d in ordered:
             if d.get("namespace") == "real_person":
                 real_by_name.setdefault(_norm_txt(str(d.get("name") or "")), set()).add(str(d.get("slug") or ""))
         chosen: list[dict[str, Any]] = []
         seen_names: set[str] = set()
         seen_slugs: set[str] = set()
-        for _, _, d in matches:
+        for d in ordered:
             sl = str(d.get("slug") or "")
             nm = _norm_txt(str(d.get("name") or ""))
             if d.get("namespace") == "real_person" and len(real_by_name.get(nm, ())) > 1:

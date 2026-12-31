@@ -1,7 +1,6 @@
 """Chat-local visual memory. One observation per source and subject, no image copies."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -281,7 +280,24 @@ async def command(c, args):
     admin = bool(getattr(c, "is_owner_verified", False))
     if act == "looks":
         rows = await sightings(c.db, c.chat_id, query=query, subject=c.sender_id if not query else 0)
-        return {"ok": True, "sources": rows, "chat_id": c.chat_id}
+        from .ref_engine import (
+            _decode_anchors, _entity_name_matches_query, _entity_names, _entity_traits, _norm_txt, _trait_stems,
+        )
+        cur = await c.db.conn.execute(
+            """SELECT slug, name, aliases, namespace, anchor_media_ids, must_have, not_to_confuse_with
+               FROM visual_entities WHERE chat_id = ? ORDER BY name ASC""", (c.chat_id,))
+        entities = []
+        all_names = query.casefold() in ("", "*", "all", "все", "список", "каталог")
+        norm = _norm_txt(query)
+        words = norm.split()
+        traits = _trait_stems(query)
+        for row in await cur.fetchall():
+            ent = dict(row)
+            if (all_names or any(_entity_name_matches_query(n, words, norm) for n in _entity_names(ent))
+                    or traits & _entity_traits(ent)):
+                ent["anchor_media_ids"] = _decode_anchors(ent["anchor_media_ids"])
+                entities.append(ent)
+        return {"ok": True, "sources": rows, "entities": entities, "chat_id": c.chat_id}
     if mid < 1:
         return {"ok": False, "error": "Нужен message_id фото или стикера в этом чате"}
     if act == "similar":
