@@ -582,3 +582,51 @@ async def test_unshackling_p2s_and_constitution_purity():
     base_sys = persona.build_static_system_prompt(persona.DEFAULT_PERSONAS[0], {"allow_nsfw": 1}, [])
     assert len(base_sys) <= 15678
     assert len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False)) <= 30464
+
+
+# --- v41.4: Diligence, Step>=1 Auto High Effort & Non-Empty chat_search Coverage Facts ---
+
+
+def test_v414_auto_effort_elevates_after_tool_history_and_honors_explicit_plan():
+    from slavik_bot.llm_base import choose_step_effort
+    from slavik_bot.tool_domains.schemas import WORK_PLAN
+
+    # Casual step=0 chat stays snappy "medium"
+    assert choose_step_effort("auto", step=0, has_tool_history=False) == "medium"
+    # Once AI invokes tools (step>=1 + has_tool_history=True), "auto" elevates to "high"
+    assert choose_step_effort("auto", step=1, has_tool_history=True) == "high"
+    # Explicit work_plan effort ("low") still wins over auto step>=1 elevation
+    assert choose_step_effort("auto", step=1, next_reasoning_effort="low", has_tool_history=True) == "low"
+    # Fixed override ("medium") is strictly respected
+    assert choose_step_effort("medium", step=1, has_tool_history=True) == "medium"
+    # Schemas expose full arsenal accurately
+    ws = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "web_search")
+    assert ws["function"]["parameters"]["properties"]["read_top"]["maximum"] == 10
+    hs = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "hybrid_search")
+    assert "смысл" in hs["function"]["description"].lower()
+    assert "next_reasoning_effort='high'" in WORK_PLAN["function"]["description"]
+
+
+@pytest.mark.asyncio
+async def test_v414_non_empty_chat_search_exposes_cache_coverage_facts(db):
+    cid = -1001953788663
+    await db.upsert_chat(cid, "Мафия от Светы")
+    await db.save_message(
+        chat_id=cid, msg_id=315449, sender_id=1, sender_name="User1", sender_username="u1",
+        reply_to_msg_id=None, text="первое в кэше", media_type="", media_desc="", is_bot=False, ts=1000.0,
+    )
+    await db.save_message(
+        chat_id=cid, msg_id=333080, sender_id=2, sender_name="Drang", sender_username="drang",
+        reply_to_msg_id=None, text="Очередной кросспол", media_type="", media_desc="", is_bot=False, ts=2000.0,
+    )
+    ctx = ToolContext(
+        client=None, db=db, llm=None, memory=None, quotas=None, sender=None, art=None, fish=None, sandbox=None,
+        settings=Settings(owner_id=10), chat={"chat_id": cid, "title": "Мафия от Светы", "allow_tg_links": 0},
+        chat_id=cid, msg_id=333164, sender_id=10, sender_name="Embro", sender_username="Embir1",
+        is_dm=False,
+    )
+    ex = ToolExecutor(ctx)
+    out = await ex.execute("chat_search", {"query": "кросспол"})
+    assert "Охват: локальный кэш SQLite #315449..#333080" in out
+    assert "#1..#315448 не в локальном кэше" in out
+    assert "буквальный поиск" in out

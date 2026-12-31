@@ -433,7 +433,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_search",
-            "description": "КОГДА: Точный поиск TG до #1, ≤5 queries, sender, даты.",
+            "description": "КОГДА: Буквальный поиск в кэше (deep=true→TG #1), ≤5 queries, sender, даты.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -555,7 +555,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "chat_ant_search",
-            "description": "КОГДА: Скан ≤6000, criteria ≤8, глубже before_id.",
+            "description": "КОГДА: TG-скан ≤6000 глубже кэша, criteria ≤8, before_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -595,7 +595,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "hybrid_search",
-            "description": "КОГДА: FTS5+вектор чата, памяти, сейфа.",
+            "description": "КОГДА: Смысл+синонимы (FTS5+вектор): чат, память, сейф.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -801,7 +801,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
-                    "read_top": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "read_top": {"type": "integer", "minimum": 1, "maximum": 10},
                     "platform": {"type": "string", "enum": ["web", "youtube", "x", "instagram", "tiktok", "reddit", "github", "telegram"]},
                     "mode": {"type": "string", "enum": ["fast", "multi"]},
                     "providers": {"type": "array", "items": {"type": "string"}},
@@ -820,7 +820,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": "КОГДА: Текст и метаданные 1–10 URL, include_images.",
+            "description": "КОГДА: Текст 1–10 URL (JS/Blood), include_images.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1044,10 +1044,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "sql": {"type": "string", "description": "SELECT/WITH."},
-                    "period": {"type": "string", "description": "today|yesterday|last_24h|last_3d|last_7d|last_30d"},
-                    "date_from": {"type": "string", "description": "YYYY-MM-DD[ HH:MM]"},
+                    "period": {"type": "string", "description": "today|last_24h|3d|7d|30d"},
+                    "date_from": {"type": "string", "description": "YYYY-MM-DD"},
                     "date_to": {"type": "string"},
-                    "params": {"type": "array", "items": {"type": "string"}, "description": "`?`."},
+                    "params": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer", "default": 100},
                 },
                 "required": ["sql"],
@@ -1176,7 +1176,8 @@ from ..work_state import EFFORTS, ITEM_STATES, PLAN_STATES
 
 WORK_PLAN = _schema(
     "work_plan",
-    "Составной заказ, серия 1..N или проверка гипотез. Изменения по plan_id и expected_revision, items — patch по id. "
+    "Составной заказ, серия 1..N, расследование или проверка гипотез. Поднимает глубину рассуждений (next_reasoning_effort='high', "
+    "держится на шагах плана) и передаётся в фон. Изменения по plan_id и expected_revision, items — patch по id. "
     "complete/cancel без ID для единственного активного плана. Серии в Python: api.batch_create, batch_record_many, batch_status.",
     {
         "action": {"type": "string", "enum": ["create", "read", "update", "suspend", "resume", "close", "complete", "cancel"]},

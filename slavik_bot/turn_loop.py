@@ -416,7 +416,8 @@ async def run_turn_loop(self, ts: TurnState) -> None:
 
             from .llm_base import consume_step_effort
             step_effort = consume_step_effort(
-                ts.tctx, ts.effort, step, self.settings.default_reasoning_effort, allow_resume=True,
+                ts.tctx, ts.effort, step, self.settings.default_reasoning_effort,
+                allow_resume=True, has_tool_history=bool(ts.tool_names),
             )
             ts.last_effort_chosen = step_effort
             # Join at the model boundary, independent of which tool ended the

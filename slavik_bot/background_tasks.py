@@ -2211,7 +2211,10 @@ class BackgroundTaskManager:
             job.current_tool = "thinking"
             try:
                 from .llm_base import consume_step_effort
-                step_effort = consume_step_effort(bg_ctx, effort, step, getattr(bg_ctx.settings, "default_reasoning_effort", "auto"), allow_resume=True)
+                step_effort = consume_step_effort(
+                    bg_ctx, effort, step, getattr(bg_ctx.settings, "default_reasoning_effort", "auto"),
+                    allow_resume=True, has_tool_history=bool(worker_loop.result.steps),
+                )
                 res = await worker_loop.complete(
                     wait_s=min(240.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
                     model=model,

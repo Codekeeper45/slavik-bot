@@ -384,6 +384,17 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
         )
         link_hdr = f"(Ссылки на сообщения этого чата: [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
         hdr_bits: list[str] = []
+        if cached_min is not None and cache.get("cache_newest_msg_id") is not None:
+            match_mode = "regex" if bool(args.get("regex", False)) else "буквальный"
+            if is_deep:
+                cov_line = f"🗂 Охват: глубокий поиск TG + кэш ({cache.get('cached_messages', 0)} в кэше, {match_mode} поиск)."
+            else:
+                uncached_note = f"; сообщения #1..#{cached_min - 1} не в локальном кэше" if int(cached_min) > 1 else ""
+                cov_line = (
+                    f"🗂 Охват: локальный кэш SQLite #{cached_min}..#{cache['cache_newest_msg_id']} "
+                    f"({cache.get('cached_messages', 0)} сообщ., {match_mode} поиск без синонимов/памяти{uncached_note})."
+                )
+            hdr_bits.append(cov_line)
         res_snd = (stats or {}).get("resolved_sender")
         if isinstance(res_snd, dict) and res_snd.get("user_id"):
             rs_un = f" (@{res_snd['username']})" if res_snd.get("username") else ""
