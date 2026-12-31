@@ -8,7 +8,7 @@ tags:
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T09:16:47.624Z
+    at: 2026-12-31T09:33:03.570Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -16,6 +16,12 @@ sources:
     resource: repo://slavik_bot/art_pipeline.py
   - id: openwiki-source-32cf1170afa2fb5ffe3038a6
     resource: repo://slavik_bot/art_review.py
+  - id: openwiki-source-db64028135e4ca703ddf1bc9
+    resource: repo://slavik_bot/art_run_stages.py
+  - id: openwiki-source-3ea3df107e81086c9d17bbd7
+    resource: repo://slavik_bot/art_runner.py
+  - id: openwiki-source-33c2f10c4635f473656fa411
+    resource: repo://slavik_bot/art_sync.py
   - id: openwiki-source-e7d4af7b634e890f2638c8ed
     resource: repo://slavik_bot/chat_learner.py
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
@@ -68,7 +74,7 @@ sources:
     resource: repo://slavik_bot/turn_recall.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
+generated: { by: "antigravity", at: "2026-12-31T09:33:03.570Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -104,7 +110,7 @@ flowchart TB
         LLM["LLMClient (llm.py) и общая сессия LLMCore"]
         MEM["Память 3.0 (memory_engine/*, memory.py, vector_memory.py, living_engine.py)"]
         TOOLS["ToolExecutor (tools.py, tool_domains/*, browser.py, browser_agent.py, free_web_search.py, sandbox_repl.py)"]
-        VIS["Визуальный контур (ref_engine.py, art_pipeline.py, art_evidence.py, art_lessons.py, album_batch.py, media_gate.py)"]
+        VIS["Визуальный контур (ref_engine.py, art_pipeline.py + art_base/art_* слои, art_evidence.py, art_lessons.py, album_batch.py, media_gate.py)"]
         QUOTA["QuotaManager (quotas.py)"]
         OBS["Наблюдаемость и оценка (telemetry.py, flight.py, scenes.py, pricing.py, benchmark_suite.py, shadow_bench/*)"]
         WEBUI["Slavik Control Panel (web_panel.py, providers_health.py, panel/routers/*, web_ui.html, static/panel/*)"]
@@ -161,7 +167,7 @@ flowchart TB
 | 3 | **LLM-шлюз, дуэт GPT ↔ GLM, Video Director и голос** | `llm.py`, `llm_base.py`, `llm_core.py`, [слои клиента](../mechanisms/llm-models-and-voice.md), `style_coach.py`, `video_director.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Маршрутизирует вызовы между OpenCode Go (`glm-5.3-flash`, `glm-5.4`, `deepseek-v4.1-flash`, `gemini-decision-1`, `gemini-embedding-2`), CliProxy (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-image-2.6`), OpenRouter (`meta/muse-ember-1.1:free`, `scaledown/classify-1`, STT `word_times`), произвольным `custom/*` провайдером, Google GenAI и Fish Audio. Ведёт стиль Славика (`@HuntYourMind+`) на входе, в `style_consult` и в пост-туловом проходе. | Используется ботом, памятью, браузер-субагентом, визуальным контуром и экзаменами. | Сбой роутинга или KV-кэша ломает ответы и биллинг; см. [Маршрутизация моделей и голос Славика](../mechanisms/llm-models-and-voice.md). |
 | 4 | **Память 3.0 и гибридный поиск** | `memory_engine/*`, `memory.py`, `vector_memory.py`, `living_engine.py`, `chat_learner.py` | Хранит долговременные факты, портреты людей, ассоциативный граф, локальный FTS5 и векторные эмбеддинги (`gemini-embedding-2` с гейтом шума `is_worth_msg_embedding`, 30-секундным микро-батчингом и 1-часовым кэшем запросов), поддерживает федерацию между чатами и ночной Сон. | Читается перед каждым ходом (System 1 ≤50 мс) и обновляется в фоне (System 2). | Изменения схемы или `dyn_ctx` влияют на качество всех ответов, KV-кэш и расход API; см. [Память 3.0, граф, «Послевкусие» и визуальная память](../mechanisms/memory-3-and-graph.md). |
 | 5 | **Инструменты, бесплатный веб-поиск, Camofox + DeepSeek `browser_agent` и песочница** | `tools.py`, `tool_domains/*` (вкл. `schemas.py`, `dispatch.py`, `web_dispatch.py`, `browser.py`, `browser_agent.py`, `browser_files.py`, `sandbox_bridge.py`, `toster_archive.py`), `free_web_search.py`, `sandbox_repl.py`, `sandbox_worker.py`, `video_director.py`, `stream_moments.py`, `skills_forge.py`, `games.py`, `clocktower/*`, `deploy/browser/*` | Даёт Славику 54 базовых инструмента (бюджет `TOOL_SCHEMAS < 31 100` симв.) + динамически подключаемые `toster_archive`, `browser` (Camofox) и автономный многошаговый `browser_agent` на DeepSeek (синхронный и фоновый режимы с пробуждением в чат), бесплатный веб-поиск без ключей (`free_web_search.py`), видео-режиссёр и Docker-песочницу Python. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `BrowserAgentManager` хранит фоновые браузер-задачи и доставляет итог голосом Славика. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`; см. [Инструменты, браузер-субагент, видео-режиссёр, Docker-песочница и навыки](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
-| 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `art_evidence.py`, `art_lessons.py`, `art_review.py`, `image_utils.py`, `album_batch.py`, `media_gate.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы, ведёт визуальную память концептов (`art_evidence.py`) и опциональные ночные уроки (`art_lessons.py`), генерирует арты с lock стиля/плана и геометрией рук, проверяет хиральность кистей в Visual QA и собирает альбомы через `TurnAlbum`. | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели; см. [Визуальный контур: референсы, арты и безопасность медиа](../mechanisms/visual-refs-art-and-safety.md). |
+| 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py` (фасад), `art_base.py`, слои `art_core..art_submit`, `art_run_state.py`, `art_run_stages.py`, `art_evidence.py`, `art_lessons.py`, `art_review.py`, `image_utils.py`, `album_batch.py`, `media_gate.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы, ведёт визуальную память концептов (`art_evidence.py`) и опциональные ночные уроки (`art_lessons.py`), генерирует арты по 7 этапам (`art_run_stages.py` + `ArtRun`) с lock стиля/плана и геометрией рук, проверяет хиральность кистей в Visual QA и собирает альбомы через `TurnAlbum`. | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели; см. [Визуальный контур: референсы, арты и безопасность медиа](../mechanisms/visual-refs-art-and-safety.md). |
 | 7 | **Квоты, управление активностью и анти-абьюз** | `quotas.py`, `_do_be_quieter` в `tools.py`, кэши в `tg_client.py` | Ограничивает расход сообщений и артов по 5-часовым и суточным окнам (`skip_cooldown` внутри батча артов одного хода при сохранении суточных лимитов), регулирует `context_ai` и гасит флуд. | Проверяется до запуска LLM/арта, редактируется из веб-панели. | Сбой логики квот блокирует чат или снимает лимиты; см. [Квоты, тарифы и защита от флуда](../mechanisms/quotas-and-antiabuse.md). |
 | 8 | **Наблюдаемость, Flight/Scenes, Shadow Bench и ИИ-Оценщик** | `telemetry.py`, `flight.py`, `scenes.py`, `pricing.py`, `telemetry_analytics.py`, `benchmark_suite.py`, `shadow_bench/*`, `diagnostics.py`, `scripts/*` | Пишет структурированные события в JSONL и SQLite, прогоняет изолированные теневые ветки и экзамены на копии БД без отправки в Telegram. | Подключена к `LLMClient`, `SlavikUserbot`, `MemoryEngine`, `panel/routers/telemetry.py`. | См. [Наблюдаемость, 6-фазный Waterfall, Экзамен 20/20, Shadow Bench и ИИ-Оценщик](../mechanisms/observability-exams-and-ai-reviewer.md). |
 | 9 | **Веб-панель управления и здоровье провайдеров** | `web_panel.py`, `providers_health.py`, `panel/*` (8 роутеров), `web_ui.html`, `static/panel/*` | Единый интерфейс оператора (Embro) поверх Tailscale: все 35 глобальные настройки, по-чатовые квоты/тарифы/режимы, статус Camofox и фоновых задач `browser_agent`, консоль игр, инспектор Памяти 3.0 и виджет здоровья провайдеров (`/api/v2/providers/health`). | Обращается напрямую к `Database`, `SlavikUserbot`, `LLMClient`, `MemoryEngine` и `CliProxy` через `PanelContext`. | Секреты (`cliproxy_management_password`, `custom_llm_api_key`) фильтруются через `SECRET_SETTINGS`; см. [Веб-панель управления и REST API](../reference/web-panel-and-api.md). |

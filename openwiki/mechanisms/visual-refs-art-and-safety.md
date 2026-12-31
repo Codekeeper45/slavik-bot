@@ -13,16 +13,34 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T09:16:47.624Z
+    at: 2026-12-31T09:33:03.570Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
+  - id: openwiki-source-20f98711fe512d90bf7a9bc2
+    resource: repo://slavik_bot/art_base.py
+  - id: openwiki-source-fd685ed37d15658837fb9ba7
+    resource: repo://slavik_bot/art_director.py
   - id: openwiki-source-73ed4738415567742ecde264
     resource: repo://slavik_bot/art_evidence.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
+  - id: openwiki-source-2365acb85802c42426f64ad3
+    resource: repo://slavik_bot/art_qa.py
+  - id: openwiki-source-3d2ac01b706c47f821ecf350
+    resource: repo://slavik_bot/art_references.py
   - id: openwiki-source-32cf1170afa2fb5ffe3038a6
     resource: repo://slavik_bot/art_review.py
+  - id: openwiki-source-db64028135e4ca703ddf1bc9
+    resource: repo://slavik_bot/art_run_stages.py
+  - id: openwiki-source-9b613fc2feaea997c9b64335
+    resource: repo://slavik_bot/art_run_state.py
+  - id: openwiki-source-3ea3df107e81086c9d17bbd7
+    resource: repo://slavik_bot/art_runner.py
+  - id: openwiki-source-5c74030922f0e3cb3234ac1f
+    resource: repo://slavik_bot/art_stickers.py
+  - id: openwiki-source-6eb8a7ac13f25e41428f8ce2
+    resource: repo://slavik_bot/art_submit.py
   - id: openwiki-source-483f588e5f424fc9865733e2
     resource: repo://slavik_bot/benchmark_suite.py
   - id: openwiki-source-cfae25a978c2e119c6290357
@@ -47,7 +65,7 @@ sources:
     resource: repo://slavik_bot/visual_fragments.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
-generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
+generated: { by: "antigravity", at: "2026-12-31T09:33:03.570Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -80,7 +98,7 @@ sequenceDiagram
     participant TOOL as ToolExecutor (generate_art / refs)
     participant REF as RefEngine 2.0 (ref_engine.py)
     participant Q as QuotaManager
-    participant ART as ArtPipeline (art_pipeline.py)
+    participant ART as ArtPipeline (art_pipeline.py + art_* слои)
     participant LLM as LLMClient (LLMImages и LLMVision)
     participant GATE as MediaEgressGate (media_gate.py)
     participant PACK as SlavikStickerPackManager (@Stickers)
@@ -149,25 +167,28 @@ sequenceDiagram
 
 ---
 
-## Генерация артов, мульти-арт `TurnAlbum` и Visual QA (`art_pipeline.py`, `album_batch.py`)
+## Генерация артов, мульти-арт `TurnAlbum` и Visual QA (`art_pipeline.py`, слои `art_base` / `art_core..art_submit`, `art_run_stages.py`, `album_batch.py`)
 
-### Основные этапы `ArtPipeline._run_job()` (`art_pipeline.py`)
-1. **Сбор контекста, раскладка участников, изоляция `community`-лора и Prompt Master (`run_prompt_master`, `art_pipeline.py#L2316-L2636`):**
+### Модульная структура `ArtPipeline` (v40.5 W4)
+`slavik_bot/art_pipeline.py` — тонкий фасад (13 строк), реэкспортирующий все публичные и приватные символы из `art_base.py` и собирающий `class ArtPipeline(ArtSubmit, ArtSync)` поверх 9 плоских наследуемых слоёв: `art_core.py` (`ArtCore`), `art_originals.py` (`ArtOriginals`), `art_references.py` (`ArtReferences`), `art_director.py` (`ArtDirector` — содержит `run_prompt_master`), `art_qa.py` (`ArtQa`), `art_runner.py` (`ArtRunner` — 99-строчный оркестратор `_run_job`), `art_stickers.py` (`ArtStickers`), `art_sync.py` (`ArtSync`) и `art_submit.py` (`ArtSubmit`). Семь этапов `_run_job` вынесены в `slavik_bot/art_run_stages.py` с типизированным состоянием `ArtRun` (`slavik_bot/art_run_state.py`, `slots=True, repr=False`).
+
+### Основные этапы `ArtPipeline._run_job()` (`art_runner.py`, `art_run_stages.py`)
+1. **Сбор контекста, раскладка участников, изоляция `community`-лора и Prompt Master (`run_prompt_master`, `art_director.py#L88-L397`):**
    - При `no_refs=True` все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`.
    - При сборке референсов `ReferencePlan.layout` учитывает возможности выбранного маршрута. В старом интерфейсе раскладки `MAX_ART_PARTICIPANTS` вычисляется как три листа по шесть аватарок.
-   - **Style / Framing Lock (`art_pipeline.py#L2525-L2530`):** при продолжении серии по референсу или запросе «в стиле рефа» Prompt Master строго сохраняет плотность рендера, освещение, глубину теней, толщину линий и естественную крупность плана референса (не упрощает до плоского мультяшного контура и не отодвигает камеру в далёкий полный рост, если человек этого не просил).
-   - **Точная геометрия рук и контактов (`art_pipeline.py#L2531-L2537`):** для каждой видимой руки указываются `left`/`right`, непрерывная линия рукав → запястье → ладонь/тыльная сторона и сторона большого пальца; при ведении под руку/объятии согласуются расположение героев слева/справа в кадре и порядок перекрытия рук (кто спереди, кто сзади).
-   - Роли приложенных референсов передаются явно через `REFERENCE INDEX` (`EDIT MODE` vs `NEW SCENE`, `art_pipeline.py#L4049-L4051`), а все запросы лора внутри `ArtPipeline` используют строго `kind="community"`.
-2. **Генерация (Ст. 6 Конституции), Visual QA с хиральностью кистей, `in_place` ремонт и поздние уточнения (`art_pipeline.py#L1601-L1710`, `#L2425-L2500`):**
+   - **Style / Framing Lock (`art_director.py#L225-L234`):** при продолжении серии по референсу или запросе «в стиле рефа» Prompt Master строго сохраняет плотность рендера, освещение, глубину теней, толщину линий и естественную крупность плана референса (не упрощает до плоского мультяшного контура и не отодвигает камеру в далёкий полный рост, если человек этого не просил).
+   - **Точная геометрия рук и контактов (`art_director.py#L235-L244`):** для каждой видимой руки указываются `left`/`right`, непрерывная линия рукав → запястье → ладонь/тыльная сторона и сторона большого пальца; при ведении под руку/объятии согласуются расположение героев слева/справа в кадре и порядок перекрытия рук (кто спереди, кто сзади).
+   - Роли приложенных референсов передаются явно через `REFERENCE INDEX` (`EDIT MODE` vs `NEW SCENE`, `art_run_stages.py#L240-L265`), а все запросы лора внутри `ArtPipeline` используют строго `kind="community"`.
+2. **Генерация (Ст. 6 Конституции), Visual QA с хиральностью кистей, `in_place` ремонт и поздние уточнения (`art_qa.py`, `art_run_stages.py`, `art_submit.py`):**
    - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
-   - **`visual_qa_check()` (`art_pipeline.py#L2805-L2814`):** прослеживает обе руки каждого героя, считает пальцы и отдельно проверяет **хиральность кисти** (правильная сторона большого пальца, отсутствие «левой кисти на правой руке» или вывернутого запястья) как `severity="critical"`.
-   - При замечаниях `ask_slavik_about_art()` (`art_review.py`) получает картинку, исходный заказ и миниатюры рефов; при выборе перерисовки поддерживаются `repair_mode="in_place"` (точечная правка поверх первого кадра в `edit_mode=True` с сохранением композиции/стиля) и полная перерисовка (`redraw`). Пропуск повторной проверки (`qa_skipped`) фиксируется как `verified=None` в `art_evidence.variant()` и не засчитывается как успешная проверка.
-   - Поздние уточнения во время генерации обрабатываются через `attach_clarification_to_active_job()` и `_drain_late_clarifications()` без ложного перехвата новых независимых заказов (`is_fresh_standalone_order`).
+   - **`visual_qa_check()` (`art_qa.py#L130-L150`):** прослеживает обе руки каждого героя, считает пальцы и отдельно проверяет **хиральность кисти** (правильная сторона большого пальца, отсутствие «левой кисти на правой руке» или вывернутого запястья) как `severity="critical"`.
+   - При замечаниях `ask_slavik_about_art()` (`art_review.py`) получает картинку, исходный заказ и миниатюры рефов (`art_run_stages.py#L430-L470`); при выборе перерисовки поддерживаются `repair_mode="in_place"` (точечная правка поверх первого кадра в `edit_mode=True` с сохранением композиции/стиля) и полная перерисовка (`redraw`). Пропуск повторной проверки (`qa_skipped`) фиксируется как `verified=None` в `art_evidence.variant()` (`art_run_stages.py#L620-L645`) и не засчитывается как успешная проверка.
+   - Поздние уточнения во время генерации обрабатываются через `attach_clarification_to_active_job()` (`art_submit.py#L80-L145`) и `_drain_late_clarifications()` без ложного перехвата новых независимых заказов (`is_fresh_standalone_order`).
    - Визуальная память концептов (`art_evidence.py`, настройка `art_concepts_enabled`) и опциональные ночные уроки артов (`art_lessons.py`, `/слартопыт` и настройка `art_lessons_enabled` в веб-панели) сохраняют и учитывают опыт удачных/неудачных работ.
 3. **Единый альбом на ход — `TurnAlbum` (`slavik_bot/album_batch.py#L46-L206`):**
    - До 6 вызовов `generate_art` и последующие `send_web_image` в одном ходе резервируют слоты в `TurnAlbum` и уходят одним нативным Telegram-альбомом в порядке вызовов.
    - Переходы состояния слотов `"ready" → "sending"` и проверка `flushed` полностью защищены `self._lock` (исключена гонка double-send между `fulfil()` и `_straggler_timer()`), а сетевая отправка идёт вне блокировки.
-4. **Обработка стикеров, устойчивость и телеметрия (`art_pipeline.py#L1973`, `#L2568`):** `convert_image_to_sticker_webp()` с проверкой периметра, `slice_sticker_sheet()` 2×2/3×2, `drain_active_jobs()` / `resume_interrupted_jobs()`, `generate_sync()` выровнен с `_run_job()`, а трейсы `art_delivered` / `sticker_set_delivered` помечаются `trigger_kind="art_bg"` и `bot_version=get_bot_version()`.
+4. **Обработка стикеров, устойчивость и телеметрия (`art_stickers.py`, `art_submit.py`, `art_sync.py`, `art_run_stages.py`):** `convert_image_to_sticker_webp()` с проверкой периметра, `slice_sticker_sheet()` 2×2/3×2, `drain_active_jobs()` / `resume_interrupted_jobs()`, `generate_sync()` выровнен с `_run_job()`, а трейсы `art_delivered` / `sticker_set_delivered` помечаются `trigger_kind="art_bg"` и `bot_version=get_bot_version()`.
 
 ### Известная регрессия: Toster `#744472` (`EXPLICIT REFERENCE USAGE DIRECTIVES`)
 Сценарий `art_regression_744472` в `benchmark_suite.py` проверяет, что заголовок `EXPLICIT REFERENCE USAGE DIRECTIVES` проходит `is_nsfw_prompt`. Эта функция из `llm_base.py` используется при проверке веб-запросов. В [клиенте моделей](./llm-models-and-voice.md) за генерацию отвечает `LLMImages.generate_image` со встроенным фильтром модели. Для проверки загруженного медиа есть отдельный метод `LLMSafety.check_image_safety`.
@@ -180,7 +201,7 @@ sequenceDiagram
 - **Два пака:** статический (`Стикеры Славика`, перекат в `#2`, `#3` при достижении `MAX_STICKERS_PER_PACK = 118` из лимита 120) и видео-пак (`Видео-стикеры Славика`, перекат при `MAX_VIDEO_STICKERS_PER_PACK = 48` из 50).
 - **Подготовка (`prepare_sticker_png_for_bot`):** строго `<=512×512` RGBA (одна сторона ровно `512`) и `<=500 КБ` (PNG или fallback WebP).
 - **Строгий diff против `before_ids`:** после загрузки перечитывает `GetStickerSetRequest` и берёт только реально добавленный документ (`added_only[-1]`), сохраняет его `InputDocument` в локальную таблицу стикеров — благодаря этому стикер отправляется в чат как кликабельная часть пака («Добавить стикерпак»).
-- **Защита публичного пака от 18+:** при `allow_nsfw=True` сгенерированные стикеры отправляются **отдельным WebP-файлом** и **не добавляются** в публичный стикерпак Славика (`art_pipeline.py:1669, 2202`).
+- **Защита публичного пака от 18+:** при `allow_nsfw=True` сгенерированные стикеры отправляются **отдельным WebP-файлом** и **не добавляются** в публичный стикерпак Славика (`art_run_stages.py#L740-L756`, `art_stickers.py#L295-L320`).
 
 ---
 
@@ -219,7 +240,7 @@ sequenceDiagram
 - Для генерации артов (`ArtPipeline` и `visual_qa_check`) в соответствии со Ст. 6 Конституции локальные NSFW-фильтры сняты в пользу встроенных фильтров самой модели-генератора, при этом в `allow_nsfw=True` чатах стикеры по-прежнему не добавляются в публичный стикерпак Славика.
 
 ### Наблюдения и техдолг
-- `slavik_bot/art_pipeline.py` (`2 986` строк) совмещает Prompt Master, сбор референсов, генерацию, Visual QA (вкл. полноту групповых портретов и in-flight уточнения), интеграцию с `TurnAlbum`, стикерпаки и синхронный мост для песочницы.
+- После модульного разреза `v40.5 W4` монолит `slavik_bot/art_pipeline.py` (5 869 строк) разбит на 13-строчный фасад, `art_base.py`, 9 плоских наследуемых слоёв (`art_core..art_submit`) и 7 этапов `_run_job` в `art_run_stages.py` с состоянием `ArtRun` (`art_run_state.py`), без изменения поведения и контрактов.
 
 ### Рекомендации
 - Регулярно следить в телеметрии за счётчиком `caption_traps_caught` в `ref_deep_search` и событиями `art_safety_block`: они показывают, сколько ложных референсов отбил RefEngine 2.0 и как отрабатывает пиксельный фильтр в обоих режимах.
