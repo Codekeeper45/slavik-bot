@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T05:30:07.315Z
+    at: 2026-12-31T09:16:47.624Z
 sources:
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
@@ -28,6 +28,24 @@ sources:
     resource: repo://slavik_bot/emotion_engine.py
   - id: openwiki-source-f37d3e1735d871ff717d80f8
     resource: repo://slavik_bot/gemini_tts.py
+  - id: openwiki-source-cfae25a978c2e119c6290357
+    resource: repo://slavik_bot/llm_base.py
+  - id: openwiki-source-e1ea0690d48544640a1c53a8
+    resource: repo://slavik_bot/llm_chat.py
+  - id: openwiki-source-ae7a1d3ab74f6854bb6cb5c3
+    resource: repo://slavik_bot/llm_core.py
+  - id: openwiki-source-f53ee152d09007072150e327
+    resource: repo://slavik_bot/llm_decisions.py
+  - id: openwiki-source-7c2f25df23fe6398142f3354
+    resource: repo://slavik_bot/llm_embeddings.py
+  - id: openwiki-source-ecb8082a81e0afec2f4f5586
+    resource: repo://slavik_bot/llm_images.py
+  - id: openwiki-source-3c91b4c5e8df0d3907db7106
+    resource: repo://slavik_bot/llm_safety.py
+  - id: openwiki-source-6713baa9cc1bab1cef630248
+    resource: repo://slavik_bot/llm_speech.py
+  - id: openwiki-source-200fa3800b61f379d7ce6422
+    resource: repo://slavik_bot/llm_vision.py
   - id: openwiki-source-0b68bf9afe47fbec950a92df
     resource: repo://slavik_bot/llm.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
@@ -38,17 +56,19 @@ sources:
     resource: repo://slavik_bot/providers_health.py
   - id: openwiki-source-aff942a1f1a815aa6626d740
     resource: repo://slavik_bot/style_coach.py
-  - id: openwiki-source-6073f7d77755812a5dc07983
-    resource: repo://slavik_bot/tg_client.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-36a5b2ad03575cedd8ee0f08
+    resource: repo://slavik_bot/turn_loop.py
+  - id: openwiki-source-0efd4295fe2d3d21764eb093
+    resource: repo://slavik_bot/turn_prompt.py
   - id: openwiki-source-d0f29927376f194a06f778a4
     resource: repo://slavik_bot/video_director.py
   - id: openwiki-source-7b8a0521bbaeb17f4b602b37
     resource: repo://tests/test_peak8.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
-generated: { by: "codex", at: "2026-12-31T05:30:07.315Z" }
+generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -78,6 +98,32 @@ flowchart LR
 
 ---
 
+## Как устроен клиент после v40.5 W3
+
+Импорты остаются в `slavik_bot.llm`. Фасад собирает `LLMClient` и экспортирует общие имена из `llm_base.__all__`, включая приватные функции. Стрелка на схеме ведёт от класса к его базе.
+
+```mermaid
+flowchart TD
+    C[LLMClient] --> I[LLMImages]
+    C --> S[LLMSafety]
+    C --> T[LLMSpeech]
+    C --> E[LLMEmbeddings]
+    I --> V[LLMVision]
+    S --> V
+    V --> A[LLMAudioIn]
+    A --> H[LLMChat]
+    H --> D[LLMDecisions]
+    D --> K[LLMCore]
+    T --> K
+    E --> K
+```
+
+`LLMCore` создаёт HTTP-клиент и выбирает адрес провайдера. В `llm_chat.py` проверка IHKDEV вызывает Google Decisions. Если оценка фрагментов через Decisions не удалась, `score_chat_chunks` может передать пакет в `_score_batch_llm_fallback`, который вызывает `chat_complete`. Поэтому обе функции оценки находятся в слое чата.
+
+Текущую паузу `_OPENCODE_429_UNTIL` слои читают и обновляют через фасад. Там же во время вызова берутся `emit_event`, `FALLBACK_REF_IMAGE_MODELS` и `FALLBACK_TEXT_IMAGE_MODELS`. Подмена этих имён в тестах действует и на уже созданный клиент.
+
+`LLMSafety.check_image_safety` проверяет до четырёх кадров, исключает подпись и разделяет кэш по SHA-256 и режиму 18+. Когда проверки недоступны, метод возвращает `safe=False`. Генерация в `LLMImages` использует встроенный фильтр модели.
+
 ## Карта маршрутизации запросов
 
 ```mermaid
@@ -87,9 +133,10 @@ flowchart LR
     CLIENT -->|"prefix opencode-go/*"| OG["OpenCode Go (GLM 5.3 Flash, GLM 5.4, DeepSeek v4.1 Flash)"]
     CLIENT -->|"prefix openrouter/*"| OR["OpenRouter (meta/muse-ember-1.1:free, scaledown/classify-1, STT word_times)"]
     CLIENT -->|"prefix custom/*"| CUS["OpenAI-совместимый провайдер (URL + ключ из .env / SQLite)"]
-    CLIENT -->|"прочие модели (gpt-*, gemini-*)"| CP["Local CliProxy (127.0.0.1:8317/v1)"]
+    CLIENT -->|"gemini-* без выбранного провайдера"| GCHAT["Google GenAI"]
+    CLIENT -->|"прочие модели"| CP["Local CliProxy (127.0.0.1:8317/v1)"]
     CLIENT -->|"decision_evaluate / score_chat_chunks / image safety"| S1["SystemOne (gemini-decision-1) + ScaleDown Classify-1 (NSFW/fallback)"]
-    CLIENT -->|"embed_texts (768d)"| EMB["OpenCode Go Embeddings (gemini-embedding-2)"]
+    CLIENT -->|"embed_texts (768d)"| EMB["Google → OpenCode Go (gemini-embedding-2)"]
 
     CLIENT -->|"STT primary (Google keys)"| GG_STT["Google GenAI Direct STT (sem=2, escalating 429 cooldown)"]
     GG_STT -.->|"fallback (без bad_audio_models)"| CP_AUD["CliProxy input_audio (circuit-breaker 30м)"]
@@ -110,17 +157,17 @@ flowchart LR
 
 | Подсистема | Метод / модуль | Модель по умолчанию | Провайдер и эндпоинт | Цепочка отказоустойчивости |
 | :--- | :--- | :--- | :--- | :--- |
-| Основной чат и оркестрация тулов | `LLMClient.chat_complete()` | `opencode-go/deepseek-v4.1-flash` (в проде на Kubik: `gpt-6.1-terra`) | OpenCode Go / CliProxy / `custom/*` | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
+| Основной чат и оркестрация тулов | `LLMClient.chat_complete()` | `Settings.default_chat_model` | OpenCode Go / CliProxy / `custom/*` | `FALLBACK_CHAT_MODELS` в рамках бюджета `CHAT_FALLBACK_BUDGET_SEC = 150s` |
 | Стиль на входе и редактура | `generate_style_coach_hint`, `edit_draft` | `custom/deepseek-v4.1-flash-1017` | Модель коуча из настроек | Доступные резервы в пределах времени шага |
 | Мультимодальный советник | `generate_multimodal_advisor_advice` | `custom/gemini-4-helium` | IHKDEV | Neon → Astra → резервы по типу входа |
 | Автономный браузер-субагент | `run_browser_subagent()` (`browser_agent.py`) | `opencode-go/deepseek-v4.1-flash` (`browser_agent_model`) | OpenCode Go поверх Camofox (`127.0.0.1:9381`) | `allow_fallback=True`, авто-закрытие своих вкладок в `finally` |
 | Видео | `video_describe` | `Settings.default_video_model` | Предел по умолчанию 12 МБ, звук включён | Контактный лист кадров и `vision_describe` |
 | Видео-режиссёр (монтаж) | `run_video_director()` (`video_director.py`) | `gpt-6.2-sol` (`video_director_effort="medium"`) | Local CliProxy (`video_director_model` и `video_director_effort` в панели) | До 18 раундов в рамках бюджета с авто-QA глазами и ушами |
 | Классификация | `decision_evaluate` | Зависит от задачи | Google, OpenCode Go, custom, ScaleDown | Бюджет и доступность определяют резерв |
-| Семантические эмбеддинги | `embed_texts()` (`llm.py#L648`) | `opencode-go/gemini-embedding-2` (768d) | OpenCode Go Embeddings | Без подмены модели ради совместимости векторного индекса |
-| Распознавание речи (STT) | `word_times()` / `hear_clip()` / `transcribe_audio()` (`llm.py#L2833-L3135`) | Прямой Google GenAI (`Semaphore(2)`, эскалируемый 429-кулдаун) + OpenRouter STT | Google GenAI → CliProxy (`_audio_proxy_bad_models`) → OpenRouter (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`) | Трёхуровневый каскад с биллингом через `_dispatch_usage` |
-| Генерация и правка артов | `generate_image()` (`llm.py#L3138`) | `gpt-image-2.6` | CliProxy (`/images/edits`, `/images/generations`, `/chat/completions`) | По Ст. 6 Конституции действует встроенный фильтр самой модели |
-| Синтез речи (TTS) | `synthesize_voice_ogg()` (`llm.py#L3631`) | `fish` (`s3-pro-free`) | Fish Audio (20 верифицированных голосов ТостерСкрипт + многоголосие) | `Fish s3-pro-free → Fish s2.1-pro-free → GeminiTTSClient → edge-tts` |
+| Семантические эмбеддинги | `embed_texts()` (`llm_embeddings.py`) | `gemini-embedding-2` (768d) | Google → OpenCode Go | Без подмены модели ради совместимости векторного индекса |
+| Распознавание речи (STT) | `word_times()` / `hear_clip()` / `transcribe_audio()` (`llm_audio_in.py`) | Прямой Google GenAI (`Semaphore(2)`, эскалируемый 429-кулдаун) + OpenRouter STT | Google GenAI → CliProxy (`_audio_proxy_bad_models`) → OpenRouter (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`) | Трёхуровневый каскад с биллингом через `_dispatch_usage` |
+| Генерация и правка артов | `generate_image()` (`llm_images.py`) | `gpt-image-2.6` | CliProxy (`/images/edits`, `/images/generations`, `/chat/completions`) | По Ст. 6 Конституции действует встроенный фильтр самой модели |
+| Синтез речи (TTS) | `synthesize_voice_ogg()` (`llm_speech.py`) | `fish` (`s3-pro-free`) | Fish Audio (20 верифицированных голосов ТостерСкрипт + многоголосие) | `Fish s3-pro-free → Fish s2.1-pro-free → GeminiTTSClient → edge-tts` |
 
 ---
 
@@ -159,15 +206,15 @@ flowchart TD
 
 ## Произвольный OpenAI-совместимый провайдер (`custom/*`)
 
-- `LLMClient.configure_custom_provider(base_url, api_key, models)` (`slavik_bot/llm.py#L477`) подключает любой OpenAI-совместимый эндпоинт (vLLM, Ollama, LM Studio, DeepSeek, OpenRouter и др.) из `.env` (`CUSTOM_LLM_*`) или live-настроек SQLite в веб-панели.
+- `LLMClient.configure_custom_provider(base_url, api_key, models)` (`slavik_bot/llm_core.py`) подключает любой OpenAI-совместимый эндпоинт (vLLM, Ollama, LM Studio, DeepSeek, OpenRouter и др.) из `.env` (`CUSTOM_LLM_*`) или live-настроек SQLite в веб-панели.
 - Его модели появляются в каталоге панели с префиксом `custom/<имя>`, а ключ (`custom_llm_api_key`) хранится в SQLite и фильтруется из ответов панели через `SECRET_SETTINGS`.
 
 ---
 
 ## Голосовой контур: Fish Audio `s3-pro-free`, 20 голосов ТостерСкрипт и отказоустойчивый STT
 
-- **STT (`word_times`, `hear_clip`, `transcribe_audio`, `llm.py#L2833-L3135`):** прямой Google GenAI под `Semaphore(2)` с кэшем мёртвых пар `_gemini_dead_km` и эскалируемым 429-кулдауном (`120 → 360 → 1080 → 1800 с`) → резерв CliProxy `input_audio` (кэш `_audio_proxy_bad_models` и 30-мин circuit-breaker) → OpenRouter `word_times` (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`).
-- **Fish Audio `s3-pro-free` (`config.py#L53`, `fish_voice.py#L33-L122`, `llm.py#L3631`):** 48 kHz Opus, 20 верифицированных голосов `TOSTERSCRIPT_FISH_VOICES`, блок-лист `UNVOICED_TOSTER_CHARACTERS` (`is_unvoiced_toster_character()`) против тихой подмены неозвученных персонажей и многоголосая склейка диалогов `speakers=[...]`.
+- **STT (`word_times`, `hear_clip`, `transcribe_audio`, `llm_audio_in.py`):** прямой Google GenAI под `Semaphore(2)` с кэшем мёртвых пар `_gemini_dead_km` и эскалируемым 429-кулдауном (`120 → 360 → 1080 → 1800 с`) → резерв CliProxy `input_audio` (кэш `_audio_proxy_bad_models` и 30-мин circuit-breaker) → OpenRouter `word_times` (`fish-audio/transcribe-2-pro:free`, `elevenlabs/scribe-v2`).
+- **Fish Audio `s3-pro-free` (`config.py#L53`, `fish_voice.py#L33-L122`, `llm_speech.py`):** 48 kHz Opus, 20 верифицированных голосов `TOSTERSCRIPT_FISH_VOICES`, блок-лист `UNVOICED_TOSTER_CHARACTERS` (`is_unvoiced_toster_character()`) против тихой подмены неозвученных персонажей и многоголосая склейка диалогов `speakers=[...]`.
 
 ---
 

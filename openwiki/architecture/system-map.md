@@ -8,7 +8,7 @@ tags:
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-31T09:16:47.624Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -32,6 +32,12 @@ sources:
     resource: repo://slavik_bot/history_sync.py
   - id: openwiki-source-c15e99b82227778eb0da2241
     resource: repo://slavik_bot/knowledge_base.py
+  - id: openwiki-source-e1ea0690d48544640a1c53a8
+    resource: repo://slavik_bot/llm_chat.py
+  - id: openwiki-source-ae7a1d3ab74f6854bb6cb5c3
+    resource: repo://slavik_bot/llm_core.py
+  - id: openwiki-source-f53ee152d09007072150e327
+    resource: repo://slavik_bot/llm_decisions.py
   - id: openwiki-source-0b68bf9afe47fbec950a92df
     resource: repo://slavik_bot/llm.py
   - id: openwiki-source-9ca2e5239d29a1df97a4f3bc
@@ -52,9 +58,17 @@ sources:
     resource: repo://slavik_bot/tool_domains/chat_history_digest.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-d2fee580b7705edc07a28094
+    resource: repo://slavik_bot/tools.py
+  - id: openwiki-source-7650c3e1f2f5c0f16127e1ef
+    resource: repo://slavik_bot/turn_gather.py
+  - id: openwiki-source-36a5b2ad03575cedd8ee0f08
+    resource: repo://slavik_bot/turn_loop.py
+  - id: openwiki-source-679a9230afdee75b2ad91a44
+    resource: repo://slavik_bot/turn_recall.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -87,7 +101,7 @@ flowchart TB
         MAIN["main.py (запуск, _Server SIGTERM, maintenance_loop)"]
         BOT["SlavikUserbot (tg_client.py, context_enrichment.py, history_sync.py)"]
         SEND["Доставка (burst_sender.py, forum_delivery.py, media_outbox.py)"]
-        LLM["LLMClient (llm.py, style_coach.py, video_director.py, gemini_tts.py, fish_voice.py)"]
+        LLM["LLMClient (llm.py) и общая сессия LLMCore"]
         MEM["Память 3.0 (memory_engine/*, memory.py, vector_memory.py, living_engine.py)"]
         TOOLS["ToolExecutor (tools.py, tool_domains/*, browser.py, browser_agent.py, free_web_search.py, sandbox_repl.py)"]
         VIS["Визуальный контур (ref_engine.py, art_pipeline.py, art_evidence.py, art_lessons.py, album_batch.py, media_gate.py)"]
@@ -144,7 +158,7 @@ flowchart TB
 |---|---|---|---|---|---|
 | 1 | **Точка входа и жизненный цикл** | `slavik_bot/main.py`, `slavik_bot/config.py`, `scripts/restart_guard.py` | Собирает единый `asyncio`-процесс: инициализирует телеметрию, SQLite, `LLMClient` (включая `custom_llm_*` из БД), `SlavikUserbot`, `FastAPI/Uvicorn` (подкласс `_Server`, не перебрасывающий `SIGTERM` до `finally`) и `maintenance_loop`. | Создаёт и соединяет все верхнеуровневые объекты; гарантирует штатный `bot.stop()` и сохранение незавершённых артов. | Ошибка в `main.py` или `Settings` ломает старт сервиса и панели, а обход `_Server` обрывает незавершённые ходы при рестарте. |
 | 2 | **Telegram-ядро, обогащение и доставка** | `tg_client.py`, `burst_sender.py`, `forum_delivery.py`, `media_outbox.py`, `commands.py`, `context_enrichment.py`, `history_sync.py`, `typos.py`, `harness.py` | Слушает живые чаты через `Telethon`, дозагружает пробелы истории (`history_sync`), доставляет ответы через `AntiBanSender` с сохранением тем форума (`forum_delivery.py`), верификацией доставки и очередью отложенных рендеров `media_outbox.py`. | Вызывает квоты, память, дуэт LLM, инструменты, визуальный контур и телеметрию. | Центральный узел системы; см. [Жизненный цикл хода в Telegram](../mechanisms/telegram-turn-lifecycle.md). |
-| 3 | **LLM-шлюз, дуэт GPT ↔ GLM, Video Director и голос** | `llm.py`, `style_coach.py`, `video_director.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Маршрутизирует вызовы между OpenCode Go (`glm-5.3-flash`, `glm-5.4`, `deepseek-v4.1-flash`, `gemini-decision-1`, `gemini-embedding-2`), CliProxy (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-image-2.6`), OpenRouter (`meta/muse-ember-1.1:free`, `scaledown/classify-1`, STT `word_times`), произвольным `custom/*` провайдером, Google GenAI и Fish Audio. Ведёт стиль Славика (`@HuntYourMind+`) на входе, в `style_consult` и в пост-туловом проходе. | Используется ботом, памятью, браузер-субагентом, визуальным контуром и экзаменами. | Сбой роутинга или KV-кэша ломает ответы и биллинг; см. [Маршрутизация моделей и голос Славика](../mechanisms/llm-models-and-voice.md). |
+| 3 | **LLM-шлюз, дуэт GPT ↔ GLM, Video Director и голос** | `llm.py`, `llm_base.py`, `llm_core.py`, [слои клиента](../mechanisms/llm-models-and-voice.md), `style_coach.py`, `video_director.py`, `gemini_tts.py`, `fish_voice.py`, `persona.py`, `prompt_assembler.py` | Маршрутизирует вызовы между OpenCode Go (`glm-5.3-flash`, `glm-5.4`, `deepseek-v4.1-flash`, `gemini-decision-1`, `gemini-embedding-2`), CliProxy (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-image-2.6`), OpenRouter (`meta/muse-ember-1.1:free`, `scaledown/classify-1`, STT `word_times`), произвольным `custom/*` провайдером, Google GenAI и Fish Audio. Ведёт стиль Славика (`@HuntYourMind+`) на входе, в `style_consult` и в пост-туловом проходе. | Используется ботом, памятью, браузер-субагентом, визуальным контуром и экзаменами. | Сбой роутинга или KV-кэша ломает ответы и биллинг; см. [Маршрутизация моделей и голос Славика](../mechanisms/llm-models-and-voice.md). |
 | 4 | **Память 3.0 и гибридный поиск** | `memory_engine/*`, `memory.py`, `vector_memory.py`, `living_engine.py`, `chat_learner.py` | Хранит долговременные факты, портреты людей, ассоциативный граф, локальный FTS5 и векторные эмбеддинги (`gemini-embedding-2` с гейтом шума `is_worth_msg_embedding`, 30-секундным микро-батчингом и 1-часовым кэшем запросов), поддерживает федерацию между чатами и ночной Сон. | Читается перед каждым ходом (System 1 ≤50 мс) и обновляется в фоне (System 2). | Изменения схемы или `dyn_ctx` влияют на качество всех ответов, KV-кэш и расход API; см. [Память 3.0, граф, «Послевкусие» и визуальная память](../mechanisms/memory-3-and-graph.md). |
 | 5 | **Инструменты, бесплатный веб-поиск, Camofox + DeepSeek `browser_agent` и песочница** | `tools.py`, `tool_domains/*` (вкл. `schemas.py`, `dispatch.py`, `web_dispatch.py`, `browser.py`, `browser_agent.py`, `browser_files.py`, `sandbox_bridge.py`, `toster_archive.py`), `free_web_search.py`, `sandbox_repl.py`, `sandbox_worker.py`, `video_director.py`, `stream_moments.py`, `skills_forge.py`, `games.py`, `clocktower/*`, `deploy/browser/*` | Даёт Славику 54 базовых инструмента (бюджет `TOOL_SCHEMAS < 31 100` симв.) + динамически подключаемые `toster_archive`, `browser` (Camofox) и автономный многошаговый `browser_agent` на DeepSeek (синхронный и фоновый режимы с пробуждением в чат), бесплатный веб-поиск без ключей (`free_web_search.py`), видео-режиссёр и Docker-песочницу Python. | Вызывается из цикла `_generate_and_send_reply` через `ToolExecutor`; `BrowserAgentManager` хранит фоновые браузер-задачи и доставляет итог голосом Славика. | Контракты фасада проверяются AST-тестом `test_h1_static_ast_signatures`; см. [Инструменты, браузер-субагент, видео-режиссёр, Docker-песочница и навыки](../mechanisms/tools-sandbox-and-skills.md) и [Чат-игры, ведущий и движок «Башня»](../mechanisms/chat-games-and-clocktower.md). |
 | 6 | **Визуальный контур, TurnAlbum и медиа-безопасность** | `ref_engine.py`, `art_pipeline.py`, `art_evidence.py`, `art_lessons.py`, `art_review.py`, `image_utils.py`, `album_batch.py`, `media_gate.py`, `sticker_pack.py` | Ищет и пиксельно проверяет референсы, ведёт визуальную память концептов (`art_evidence.py`) и опциональные ночные уроки (`art_lessons.py`), генерирует арты с lock стиля/плана и геометрией рук, проверяет хиральность кистей в Visual QA и собирает альбомы через `TurnAlbum`. | Работает с `media_vault`, `LLMClient`, `QuotaManager` и `AntiBanSender`. | По Ст. 6 Конституции генерация артов опирается на фильтры самой модели; см. [Визуальный контур: референсы, арты и безопасность медиа](../mechanisms/visual-refs-art-and-safety.md). |
@@ -183,7 +197,8 @@ sequenceDiagram
 
 ### Как компоненты соединяются внутри `SlavikUserbot.__init__`
 
-При создании `SlavikUserbot` (`slavik_bot/tg_client.py#L216-L270`) инстанцируются и связываются все доменные менеджеры:
+Бот и панель получают один экземпляр `LLMClient`. Его слои используют общий HTTP-клиент из `llm_core.py`. В `SlavikUserbot.__init__` подключаются менеджеры подсистем.
+
 - `LLMClient` получает универсальный коллбэк учёта вызовов `self.llm.set_usage_callback(self._on_llm_usage)` для записи в `model_usage_log`.
 - `HybridVectorMemory` инициализируется с `enable_micro_batch=True, batch_delay_sec=30.0` и передаётся в `MemoryEngine`, `MemoryManager` и `ArtPipeline`.
 - `MemoryEngine` передаётся в `RefEngine` и `MemoryManager`; `MemeLifecycleTracker` и `OpenLoopCallbackTracker` подключаются для отслеживания жизненного цикла мемов и открытых веток.
@@ -201,8 +216,8 @@ sequenceDiagram
 | Telegram и инструменты | Наличие поля `new_text` выбирает правку. Пустая правка не может привести к удалению. Оба действия используют общую проверку прав. Историческая разметка применяется только при совпадении с текущим текстом. |
 | Память и поиск | Для разных людей, чатов, чисел и отрицаний сохраняются отдельные факты. Очистка запроса оставляет короткие номера и URL. При задержке гибридного поиска можно использовать готовую лексическую выдачу. После мутации старое чтение не может заново наполнить кэш лора. |
 | История и исследования | Дайджест различает объём выборки, успешно обработанные сообщения и уникальные сообщения с видимыми ссылками в результате. Оборванная выжимка помечается частичной. Автоматическое изучение термина допускает общий охват только при явном `is_universal_knowledge=true`. |
-| Изображения | Если исходник №1 недоступен, правка прекращается. Для остальных загруженных картинок сохраняются номера слотов. Полный заказ включает слова пользователя и текущую версию поручения. После провала визуальной проверки недоступность решения о картинке не даёт разрешения на отправку. |
-| Модели и диагностика | Для Gemini Chat клиент подбирает официальный ключ без действующей паузы. Массовое чтение `chat_digest` и `chat_scan` исключает Terra даже из основной позиции. Пауза ScaleDown при HTTP 402 восстанавливается из настроек. Сбой помощника и доставка уведомления учитываются отдельно. |
+| Изображения | Если исходник №1 недоступен, правка прекращается. Для остальных загруженных картинок сохраняются номера слотов. Полный заказ включает слова пользователя и текущую версию поручения. Если рецензент недоступен, конвейер передаёт готовое изображение дальше без перерисовки. Факт доставки проверяется отдельно. |
+| Модели и диагностика | Без подходящего префикса провайдера для `gemini-*` клиент выбирает официальный ключ Google. Массовое чтение `chat_digest` и `chat_scan` исключает Terra даже из основной позиции. Пауза ScaleDown при HTTP 402 восстанавливается из настроек. Сбой помощника и доставка уведомления учитываются отдельно. |
 
 Проверки описаны в [справочнике оператора](../reference/config-deployment-and-tests.md). Реализация и перечень граничных случаев собраны в `tests/test_v341_astra_fixes.py`.
 

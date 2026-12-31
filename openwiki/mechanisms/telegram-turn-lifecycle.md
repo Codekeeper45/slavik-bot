@@ -13,10 +13,12 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T05:30:07.315Z
+    at: 2026-12-31T09:16:47.624Z
 sources:
   - id: openwiki-source-f8b29e48a94c1298bd0aa689
     resource: repo://scripts/restart_guard.py
+  - id: openwiki-source-fbd7d35a87bbdc08a3c27cb6
+    resource: repo://slavik_bot/agent_loop.py
   - id: openwiki-source-60ede288c6c6d8cf5ee7aca3
     resource: repo://slavik_bot/analysis_jobs.py
   - id: openwiki-source-63c4977fd540243b21a63b19
@@ -35,6 +37,10 @@ sources:
     resource: repo://slavik_bot/flight.py
   - id: openwiki-source-5bee1ba0f0dcc9b898593168
     resource: repo://slavik_bot/forum_delivery.py
+  - id: openwiki-source-cfae25a978c2e119c6290357
+    resource: repo://slavik_bot/llm_base.py
+  - id: openwiki-source-e1ea0690d48544640a1c53a8
+    resource: repo://slavik_bot/llm_chat.py
   - id: openwiki-source-928b3413b1382dde03f80175
     resource: repo://slavik_bot/media_outbox.py
   - id: openwiki-source-b0f4d8584bf8306e6a57cbf7
@@ -55,6 +61,12 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-6073f7d77755812a5dc07983
     resource: repo://slavik_bot/tg_client.py
+  - id: openwiki-source-e8c633518ddab69277d0fff5
+    resource: repo://slavik_bot/tg_core.py
+  - id: openwiki-source-bb2fa7d0596062cc6700d27f
+    resource: repo://slavik_bot/tg_media.py
+  - id: openwiki-source-03a432a28c6e74b1fc8594d5
+    resource: repo://slavik_bot/tg_triggers.py
   - id: openwiki-source-fa3ca4fafceac0daf184c75a
     resource: repo://slavik_bot/tool_domains/archive_scan.py
   - id: openwiki-source-c0dfc5d1a2de1905e89ac3fd
@@ -75,15 +87,25 @@ sources:
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
     resource: repo://slavik_bot/turn_context.py
-  - id: openwiki-source-a5db67fc5abfe6cc8e4ada55
-    resource: repo://tests/test_browser.py
-  - id: openwiki-source-299b8dc67fe754676c3813d6
-    resource: repo://tests/test_forum_delivery.py
+  - id: openwiki-source-e7e76bef5eae0971e741916f
+    resource: repo://slavik_bot/turn_delivery.py
+  - id: openwiki-source-1dbdbb521e5abe1bfcf3cf99
+    resource: repo://slavik_bot/turn_epilogue.py
+  - id: openwiki-source-7650c3e1f2f5c0f16127e1ef
+    resource: repo://slavik_bot/turn_gather.py
+  - id: openwiki-source-36a5b2ad03575cedd8ee0f08
+    resource: repo://slavik_bot/turn_loop.py
+  - id: openwiki-source-0efd4295fe2d3d21764eb093
+    resource: repo://slavik_bot/turn_prompt.py
+  - id: openwiki-source-679a9230afdee75b2ad91a44
+    resource: repo://slavik_bot/turn_recall.py
+  - id: openwiki-source-87fea9755426fa8dc4708820
+    resource: repo://tests/_source_sets.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-31T05:30:07.315Z" }
+generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -235,7 +257,7 @@ sequenceDiagram
     participant Q as QuotaManager (quotas.py)
     participant MEM as MemoryEngine (RO WAL System 1)
     participant ASM as PromptAssembler
-    participant LLM as LLMClient (Adaptive Effort + KV-Cache)
+    participant LLM as LLMClient (llm_chat.py)
     participant TOOL as ToolExecutor + WarmPool
     participant SEND as AntiBanSender (HTML + tg://user?id=)
     participant OBS as 6-Phase Waterfall + Diagnostics
@@ -260,7 +282,7 @@ sequenceDiagram
             opt По выбору модели в группе
                 BOT->>LLM: Запросить идею Muse через style_consult
             end
-            BOT->>TOOL: ro_sem=Semaphore(6) parallel / mutating seq + WarmPool O(1) swap [tools_ms, sandbox_boot_ms]
+            BOT->>TOOL: AgentLoop, до шести параллельных чтений [tools_ms, sandbox_boot_ms]
         end
     end
     BOT->>BOT: Grounding retry + [SILENT] (read-only vs mutating) + 4-слойная валидация #msg_id + text_integrity
@@ -279,7 +301,7 @@ sequenceDiagram
    - В `_decide_context_reply()` (`tg_client.py#L2177-L2505`) перехватывается `DecisionProviderCooldownError` и логируется отдельно как `decision="provider_cooldown"` (а сетевые сбои как `decision="provider_error"`), а `db.get_behavior_summary()` (`db.py#L3730-L3755`) выводит `decisions.context_ai_health`, где `effective_reply_rate_pct` считается строго по `reply / (reply + skip)` без смешивания отказов провайдера с осмысленной тишиной.
    - `build_reply_thread_and_artifact_block()` (`context_threads.py#L173-L258`) разворачивает до 3 уровней предков в `reply_block` и автоматически прикрепляет блок `### ИСТОРИЯ ТВОЕГО АРТЕФАКТА (#mid)` (исходный запрос, `edit_mode`, модель, рефы, `qa_verdict`), когда пользователь отвечает на собственный сгенерированный арт Славика (`art_generations`), и **не срабатывает** на чужие картинки (контрольный кейс `#2098–2109`).
 2. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
-2. **Адаптивный `reasoning_effort` и KV-Cache Affinity (`llm.py#L108-L165`, `#L935-L968`):** `choose_adaptive_reasoning_effort()` при `reasoning_effort="auto"` направляет короткие разговорные реплики на `none`/`low`, а сложные и кодовые шаги — на `medium`; для CliProxy передаётся `prompt_cache_key` с безопасным 400-retry.
+2. **Усилие рассуждения и кэш запроса.** При `auto` функция `choose_adaptive_reasoning_effort` в `llm_base.py` берёт заданное значение по умолчанию независимо от текста. Если оно пустое или равно `auto`, используется `medium`. Слой [LLMChat](./llm-models-and-voice.md) добавляет `prompt_cache_key` для запросов сессии к CliProxy и может повторить запрос без этого поля после HTTP 400.
 3. **Предпрогрев `SandboxWarmPool`, `media_outbox` и System 1 (`tg_client.py#L506-L582`), Idle-Gated Sleep Cycle и ночной «Сон»:** при старте `SlavikUserbot.start()` включает `_prefer_bg_cold_dense = True` и запускает фоновый прогрев `memory_engine.warm_active_chats(limit=8)`, при авторизации (`_on_authorized`) поднимает standby-контейнер песочницы и фоновый тикер отложенной доставки медиа `run_outbox_ticker(self)` (`media_outbox.py`), а планировщик `proactive_scheduler.run_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет консолидацию памяти и запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
 4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
 5. **Метка ручных сообщений владельца (`tg_client.py#L1254-L1285`, `prompt_assembler.py#L133`):** сообщения, отправленные вручную Embro с аккаунта Славика, помечаются как `Embro (с аккаунта Славика)` и сохраняют эту метку во всех форматтерах (`PromptAssembler`, `memory.py`, `style_coach.py`) без затирания в обычный `Embro`.
@@ -302,7 +324,7 @@ sequenceDiagram
    - `assemble_chat_messages()` держит байт-стабильный `static_sys` + `stable_world_block` + шагающее окно диалога в начале и выносит всё изменчивое в финальный пользовательский хвост (`dyn_ctx`) с явным разделением спикеров и свободой живой формы. В `v11.0` (`prompt_assembler.py#L145-L165`) при реплае через ≥2 промежуточных сообщения параллельной беседы автоматически встраивается сниппет цели `[ответ на #rid от Автор: «...»]`, чтобы основная модель не путала ветки.
    - Доступ к режимам интеллектуального совета `style_consult` сохраняется при отключении голосового StyleCoach.
 3. **Агентный цикл, Runtime Harness и протокол вклинивания `v11.2–v11.9` (`tg_client.py#L1409-L1480`, `#L4270-L4565`, `harness.py`):**
-   - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 900.0`** (поднято в `v11.7` под тяжёлые видеомонтажи), `ro_sem = asyncio.Semaphore(6)` (read-only параллельно, мутирующие последовательно), внешний таймаут `600.0` для `video_director`, `420.0` для `python_repl` и `150.0` для остальных инструментов.
+   - Бюджеты неприкосновенны: **`MAX_TOOL_STEPS = 50`**, **`MAX_TURN_WALL_SEC = 900.0`** (поднято в `v11.7` под тяжёлые видеомонтажи), `parallel_limit=6` (read-only параллельно, мутирующие последовательно), внешний таймаут `600.0` для `video_director`, `420.0` для `python_repl` и `150.0` для остальных инструментов.
    - `TurnLedger`, `BeforeToolRegistry`, неразрушающее сжатие `res#N` и grounding retry (`_detect_ungrounded_claim`).
    - **Протокол вклинивания Decision-1 (`_context_ai_check_missing`, `tg_client.py#L1401-L1446`, `v11.2`):** помимо `[SILENT]`, инлайн-реакций и выразительных тулов (`CONTEXT_EXPRESSIVE_TOOLS` + `CONTEXT_RECON_TOOLS`), самодостаточные пересланные посты каналов (`[переслано из канала ...`) и живые шутки/реплики на реальных ходах (`trigger_text != ""`) без непроверенных фактических догадок (`_CONTEXT_FACT_GUESS_RE`) проходят сразу с **1-го раунда** (устраняя 2× расход токенов и ложное сворачивание удачных шуток в `[SILENT]`); при срабатывании на фактической догадке подсказка просит перепроверить факт, не подталкивая к `[SILENT]`.
    - **Точность статусов запуска арта (`tool_domains/dispatch.py#L504-L508`, `v11.2`):** при планировании списка референсов `refs_planned` в `generate_art` отправитель исключается из `resolved_names` только если уже добавлен через `include_sender_avatar=True` — благодаря этому просьба «нарисуй меня» с `participant_names=[sender_name]` корректно отражает `[аватар <имя>]` вместо ложного «Рефов нет».
@@ -319,7 +341,7 @@ sequenceDiagram
    - В `slavik_bot/persona.py#L276` (`AUTONOMOUS_SKILLS_RULES`) добавлена умная маршрутизация видеомонтажа: простая фраза или диалог персонажа Тостера идёт напрямую в быстрый `toster_archive(action="mashup")` (~1 мин, с авто-QA спикеров), а эдиты под музыку, песни, Kimo, дубляж и точечные правки — в субагента `video_director`.
 
 > [!WARNING]
-> В `tests/test_v78_perf_and_timeouts.py#L33-L52` проверяется буквальный исходный код `SlavikUserbot._generate_and_send_reply` (`ro_sem = asyncio.Semaphore(6)`, `420.0 if item["fn"] == "python_repl" else 150.0`, `600.0 if item["fn"] == "video_director"`, `MAX_TURN_WALL_SEC == 900.0`, отсутствие `_match_skill_hint`), а `tests/test_audit_fixes.py::test_h1_static_ast_signatures` валидирует все `self.*` и кросс-модульные атрибуты.
+> Тест `tests/test_v78_perf_and_timeouts.py` читает объединённые исходники хода через `read_source_set("turn")`. Он проверяет `parallel_limit=6`, таймауты Python и видеорежиссёра, общий бюджет и отсутствие метода `_match_skill_hint`.
 
 ---
 

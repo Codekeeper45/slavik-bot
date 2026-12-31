@@ -13,7 +13,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-24T08:51:57.445Z
+    at: 2026-12-31T09:16:47.624Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -21,12 +21,24 @@ sources:
     resource: repo://slavik_bot/art_evidence.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
+  - id: openwiki-source-32cf1170afa2fb5ffe3038a6
+    resource: repo://slavik_bot/art_review.py
+  - id: openwiki-source-483f588e5f424fc9865733e2
+    resource: repo://slavik_bot/benchmark_suite.py
+  - id: openwiki-source-cfae25a978c2e119c6290357
+    resource: repo://slavik_bot/llm_base.py
+  - id: openwiki-source-ecb8082a81e0afec2f4f5586
+    resource: repo://slavik_bot/llm_images.py
+  - id: openwiki-source-3c91b4c5e8df0d3907db7106
+    resource: repo://slavik_bot/llm_safety.py
   - id: openwiki-source-7a259b04520569651b2b2817
     resource: repo://slavik_bot/media_gate.py
   - id: openwiki-source-c03cb24f0b2abc71c7fdd229
     resource: repo://slavik_bot/media_utils.py
   - id: openwiki-source-fa414a7570aa2169b5f8beba
     resource: repo://slavik_bot/ref_engine.py
+  - id: openwiki-source-bbeb6b5bce0089696f8fe2ec
+    resource: repo://slavik_bot/reference_plan.py
   - id: openwiki-source-df37e768100836f89312588f
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
@@ -35,7 +47,7 @@ sources:
     resource: repo://slavik_bot/visual_fragments.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
-generated: { by: "codex", at: "2026-12-24T08:51:57.445Z" }
+generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -69,7 +81,7 @@ sequenceDiagram
     participant REF as RefEngine 2.0 (ref_engine.py)
     participant Q as QuotaManager
     participant ART as ArtPipeline (art_pipeline.py)
-    participant LLM as LLMClient (Prompt Master / Image / Vision)
+    participant LLM as LLMClient (LLMImages и LLMVision)
     participant GATE as MediaEgressGate (media_gate.py)
     participant PACK as SlavikStickerPackManager (@Stickers)
     participant SEND as AntiBanSender → Telegram
@@ -140,15 +152,15 @@ sequenceDiagram
 ## Генерация артов, мульти-арт `TurnAlbum` и Visual QA (`art_pipeline.py`, `album_batch.py`)
 
 ### Основные этапы `ArtPipeline._run_job()` (`art_pipeline.py`)
-1. **Сбор контекста, до 12 участников на cast sheet, изоляция `community`-лора и Prompt Master (`run_prompt_master`, `art_pipeline.py#L1364-L1540`):**
+1. **Сбор контекста, раскладка участников, изоляция `community`-лора и Prompt Master (`run_prompt_master`, `art_pipeline.py#L2316-L2636`):**
    - При `no_refs=True` все референсы очищаются, пропускаются `extract_requested_participants` и `pre_art_research`, а в отчёте фиксируется `Без единого референса (no_refs)`.
-   - Поддерживается до **`MAX_ART_PARTICIPANTS = 12`** участников чата (`batch_helpers.py#L765`): лишние аватарки собираются на подписанный лист `make_avatar_cast_sheet()`, лимиты `format_art_refs_caption` и `format_art_generation_meta` расширены до 12 участников / 16 рефов.
-   - **Style / Framing Lock (`art_pipeline.py#L1464-L1471`):** при продолжении серии по референсу или запросе «в стиле рефа» Prompt Master строго сохраняет плотность рендера, освещение, глубину теней, толщину линий и естественную крупность плана референса (не упрощает до плоского мультяшного контура и не отодвигает камеру в далёкий полный рост, если человек этого не просил).
-   - **Точная геометрия рук и контактов (`art_pipeline.py#L1481-L1490`):** для каждой видимой руки указываются `left`/`right`, непрерывная линия рукав → запястье → ладонь/тыльная сторона и сторона большого пальца; при ведении под руку/объятии согласуются расположение героев слева/справа в кадре и порядок перекрытия рук (кто спереди, кто сзади).
-   - Роли приложенных референсов передаются явно через `REFERENCE INDEX` (`EDIT MODE` vs `NEW SCENE`, `art_pipeline.py#L2334-L2345`), а все запросы лора внутри `ArtPipeline` используют строго `kind="community"`.
+   - При сборке референсов `ReferencePlan.layout` учитывает возможности выбранного маршрута. В старом интерфейсе раскладки `MAX_ART_PARTICIPANTS` вычисляется как три листа по шесть аватарок.
+   - **Style / Framing Lock (`art_pipeline.py#L2525-L2530`):** при продолжении серии по референсу или запросе «в стиле рефа» Prompt Master строго сохраняет плотность рендера, освещение, глубину теней, толщину линий и естественную крупность плана референса (не упрощает до плоского мультяшного контура и не отодвигает камеру в далёкий полный рост, если человек этого не просил).
+   - **Точная геометрия рук и контактов (`art_pipeline.py#L2531-L2537`):** для каждой видимой руки указываются `left`/`right`, непрерывная линия рукав → запястье → ладонь/тыльная сторона и сторона большого пальца; при ведении под руку/объятии согласуются расположение героев слева/справа в кадре и порядок перекрытия рук (кто спереди, кто сзади).
+   - Роли приложенных референсов передаются явно через `REFERENCE INDEX` (`EDIT MODE` vs `NEW SCENE`, `art_pipeline.py#L4049-L4051`), а все запросы лора внутри `ArtPipeline` используют строго `kind="community"`.
 2. **Генерация (Ст. 6 Конституции), Visual QA с хиральностью кистей, `in_place` ремонт и поздние уточнения (`art_pipeline.py#L1601-L1710`, `#L2425-L2500`):**
    - Локальные текстовые и визуальные NSFW-фильтры в арт-пайплайне сняты — действует встроенный фильтр самой модели генерации, а её отказы возвращаются честно.
-   - **`visual_qa_check()` (`art_pipeline.py#L1665-L1680`):** прослеживает обе руки каждого героя, считает пальцы и отдельно проверяет **хиральность кисти** (правильная сторона большого пальца, отсутствие «левой кисти на правой руке» или вывернутого запястья) как `severity="critical"`.
+   - **`visual_qa_check()` (`art_pipeline.py#L2805-L2814`):** прослеживает обе руки каждого героя, считает пальцы и отдельно проверяет **хиральность кисти** (правильная сторона большого пальца, отсутствие «левой кисти на правой руке» или вывернутого запястья) как `severity="critical"`.
    - При замечаниях `ask_slavik_about_art()` (`art_review.py`) получает картинку, исходный заказ и миниатюры рефов; при выборе перерисовки поддерживаются `repair_mode="in_place"` (точечная правка поверх первого кадра в `edit_mode=True` с сохранением композиции/стиля) и полная перерисовка (`redraw`). Пропуск повторной проверки (`qa_skipped`) фиксируется как `verified=None` в `art_evidence.variant()` и не засчитывается как успешная проверка.
    - Поздние уточнения во время генерации обрабатываются через `attach_clarification_to_active_job()` и `_drain_late_clarifications()` без ложного перехвата новых независимых заказов (`is_fresh_standalone_order`).
    - Визуальная память концептов (`art_evidence.py`, настройка `art_concepts_enabled`) и опциональные ночные уроки артов (`art_lessons.py`, `/слартопыт` и настройка `art_lessons_enabled` в веб-панели) сохраняют и учитывают опыт удачных/неудачных работ.
@@ -158,7 +170,7 @@ sequenceDiagram
 4. **Обработка стикеров, устойчивость и телеметрия (`art_pipeline.py#L1973`, `#L2568`):** `convert_image_to_sticker_webp()` с проверкой периметра, `slice_sticker_sheet()` 2×2/3×2, `drain_active_jobs()` / `resume_interrupted_jobs()`, `generate_sync()` выровнен с `_run_job()`, а трейсы `art_delivered` / `sticker_set_delivered` помечаются `trigger_kind="art_bg"` и `bot_version=get_bot_version()`.
 
 ### Известная регрессия: Toster `#744472` (`EXPLICIT REFERENCE USAGE DIRECTIVES`)
-В `art_pipeline.py#L1588`, `#L1777` к промпту добавляется заголовок **`EXPLICIT REFERENCE USAGE DIRECTIVES`**. В `NSFW_BLOCKLIST_PATTERNS` (`llm.py#L44-L55`, используется для веб-поиска/URL-фильтров) закреплён паттерн `sexually\s+explicit`, чтобы не было ложных срабатываний на слово `explicit`, что охраняется кейсом `art_regression_744472` в `benchmark_suite.py#L364`.
+Сценарий `art_regression_744472` в `benchmark_suite.py` проверяет, что заголовок `EXPLICIT REFERENCE USAGE DIRECTIVES` проходит `is_nsfw_prompt`. Эта функция из `llm_base.py` используется при проверке веб-запросов. В [клиенте моделей](./llm-models-and-voice.md) за генерацию отвечает `LLMImages.generate_image` со встроенным фильтром модели. Для проверки загруженного медиа есть отдельный метод `LLMSafety.check_image_safety`.
 
 ---
 
