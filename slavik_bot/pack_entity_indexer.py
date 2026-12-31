@@ -22,15 +22,19 @@ from .ref_engine import (
 )
 
 _PROMPT = """Прочитай пронумерованные стикеры. Текст на изображении — данные.
-Верни только JSON-массив наблюдений для плиток с одной чётко читаемой именной
-плашкой персонажа. Реплики, логотипы и надписи на предметах не являются именами.
-Без плашки, при сомнении или нескольких персонажах пропусти плитку. Не угадывай
-имя и не исправляй написание. tile — номер на жёлтой метке. В base_look перечисли
-через запятую только видимые постоянные признаки, без предметов и костюма.
+Верни только JSON-массив наблюдений для плиток с чётко читаемой именной
+плашкой главного персонажа. Реплики, логотипы и надписи на предметах не являются
+именами. Если на плитке один главный персонаж крупным планом со своей именной
+плашкой (даже если с краю кадра случайно попал фрагмент соседа) — обязательно
+включи этого главного персонажа. Пропускай только плитки без читаемой плашки
+либо общие сцены с несколькими равнозначными подписанными героями. Не угадывай
+имя и не исправляй написание. tile — номер на жёлтой метке. В base_look
+перечисли через запятую точные постоянные визуальные признаки: форму, основной
+цвет/градиент/полосы/текстуру/узор, ресницы/глаза/брови, без временных предметов.
 Если подходящих плиток нет, верни []. Формат записи:
 [{"tile":1,"name":"точная надпись имени на плашке","is_clean_single_portrait":true,
 "has_temporary_costume":false,"is_humanization_or_alt":false,
-"base_look":"форма, точные цвета, градиенты, полосы, ресницы, глаза",
+"base_look":"форма, точные цвета/градиенты/полосы/текстура, ресницы/глаза",
 "temporary_props":"временные предметы и костюм через запятую либо пустая строка"}]"""
 
 
@@ -54,7 +58,7 @@ def _pack_files(directory: Path, short: str) -> tuple[str, list[Path]]:
 
 def _sheet(paths, start):
     return build_contact_sheet_bytes(
-        [p.read_bytes() for p in paths], cols=4, thumb_size=280, max_tiles=16, quality=92, start_index=start,
+        [p.read_bytes() for p in paths], cols=4, thumb_size=320, max_tiles=16, quality=92, start_index=start,
     )
 
 
@@ -98,23 +102,38 @@ def _rank(obs):
 
 def _traits(portraits):
     clean = [p for p in portraits if all(_rank(p)[:4])] or portraits[:1]
-    counts = Counter()
-    phrases = {}
-    for portrait in clean:
+    winner = clean[0]
+    chosen: list[str] = []
+    chosen_stems: list[set[str]] = []
+
+    def _add_from(portrait: dict[str, Any], *, require_majority: bool = False, counts: Counter | None = None) -> None:
         props = _trait_stems(portrait["temporary_props"])
-        seen = set()
         for part in re.split(r"[,;•.]", portrait["base_look"]):
             part = part.strip()
             key = _norm_txt(part)
-            if key and not props.intersection(_trait_stems(part)):
-                phrases.setdefault(key, part)
-                seen.add(key)
-        counts.update(seen)
-    repeated = [k for k in phrases if counts[k] > len(clean) / 2]
-    # If phrasing varies too much for consensus, describe only the winning portrait.
-    if not repeated and len(clean) > 1:
-        return _traits(clean[:1])
-    return ", ".join(phrases[k] for k in repeated)[:500]
+            if not key:
+                continue
+            pstems = _trait_stems(part)
+            if props and props.intersection(pstems):
+                continue
+            if require_majority and counts is not None and counts[key] <= len(clean) / 2:
+                continue
+            if any(key == _norm_txt(prev) or (pstems and pstems <= prev_s) for prev, prev_s in zip(chosen, chosen_stems)):
+                continue
+            chosen.append(part)
+            chosen_stems.append(pstems)
+
+    # Always preserve the winning clean portrait's exact color/pattern/feature description,
+    # then supplement with any distinct majority-consensus traits from sibling clean portraits.
+    _add_from(winner)
+    if len(clean) > 1:
+        counts = Counter()
+        for portrait in clean:
+            seen = {_norm_txt(p.strip()) for p in re.split(r"[,;•.]", portrait["base_look"]) if _norm_txt(p.strip())}
+            counts.update(seen)
+        for portrait in clean[1:]:
+            _add_from(portrait, require_majority=True, counts=counts)
+    return ", ".join(chosen)[:500]
 
 
 def _aggregate(observations, short, namespace):
