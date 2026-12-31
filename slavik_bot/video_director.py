@@ -466,10 +466,60 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         data={"model": director_model, "effort": director_effort, "mode": mode, "deliver": deliver, "brief": brief[:220]},
     )
 
+    from .agent_loop import AgentLoop, LoopConfig, LoopHooks
+    from .flight import fact_text, record
+    from .tools import ToolExecutor
+
     prev_in_dir = getattr(ctx, "_in_video_director", False)
     setattr(ctx, "_in_video_director", True)
     vturn = MultimodalTurn(ObservationStore())
-    handles, results = {}, getattr(ctx, "tool_results", {})
+    loop = AgentLoop(
+        ctx.llm,
+        executor,
+        vturn,
+        messages,
+        ctx,
+        ctx.chat,
+        LoopConfig(parallel="all_or_none", parallel_limit=None, store_over=None, assistant_message="raw"),
+    )
+
+    def _dir_prepare(call) -> None:
+        if not call.error and call.name not in DIRECTOR_ALLOWED_TOOLS:
+            call.error = f"Инструмент `{call.name}` недоступен внутри субагента video_director."
+        if not call.error:
+            call.read_only = (call.name in DIRECTOR_READONLY_TOOLS) and ToolExecutor.is_read_only_call(call.name, call.args)
+
+    def _dir_timeout(call) -> float:
+        raw_rem = deadline - time.monotonic()
+        is_final_render = (
+            call.name == "python_repl"
+            and any(
+                k in str(call.raw_args)
+                for k in ("build_sentence_mashup", "build_song_mashup", "build_beat_edit", "dub_video", "ffmpeg", "send_video")
+            )
+        )
+        if call.name == "inspect_video":
+            return min(75.0, max(25.0, raw_rem))
+        return min(240.0, max(150.0 if is_final_render else 20.0, raw_rem))
+
+    def _dir_execute(call):
+        tools_used.append(call.name)
+        if hasattr(executor, "execute_outcome"):
+            return executor.execute_outcome(call.name, call.args, call_id=call.id)
+        return executor.execute(call.name, call.args)
+
+    def _dir_failure(call, exc: BaseException) -> str:
+        if isinstance(exc, asyncio.TimeoutError):
+            return f"Ошибка инструмента {call.name}: превышен таймаут шага субагента ({int(call.timeout_s)}с)."
+        return f"Ошибка инструмента {call.name}: {type(exc).__name__}: {str(exc)[:300]}"
+
+    dir_hooks = LoopHooks(
+        prepare=_dir_prepare,
+        timeout=_dir_timeout,
+        failure=_dir_failure,
+        execute=_dir_execute,
+    )
+
     try:
       vturn.bind_context(ctx, ctx.chat, director_model)
       for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
@@ -489,13 +539,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                            "build_sentence_mashup), и отправь send_video. Неидеальный ролик лучше никакого.",
             })
         rounds_done = r_idx
-        vturn.compact(messages, handles, results)
+        loop.compact()
         try:
-            res = await ctx.llm.chat_complete(
-                messages,
+            res = await loop.complete(
                 tools=sub_tools,
-                use_responses=True,
-                multimodal_turn=vturn,
                 model=director_model,
                 temperature=0.35,
                 reasoning_effort=director_effort,
@@ -512,10 +559,6 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
         raw_msg = res.get("raw_message") or {"role": "assistant", "content": res.get("content") or ""}
         tcs = res.get("tool_calls") or []
         content = str(res.get("content") or "").strip()
-        sub_pt += int(res.get("prompt_tokens") or 0)
-        sub_cat += int(res.get("cached_tokens") or 0)
-        sub_ct += int(res.get("completion_tokens") or 0)
-        sub_rt += int(res.get("reasoning_tokens") or 0)
 
         if not tcs:
             delivered_now = _delivered_now() or has_video()
@@ -537,84 +580,14 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             final_report = content
             break
 
-        vturn.add_output(res)
-        ctx.round_index = r_idx
-        ctx.native_vision_active = native_for_model(ctx.chat, res.get("model") or director_model)
-        messages.append(dict(raw_msg, tool_calls=tcs))
-        frames_by_call = {}
-
-        # Partition read-only tools (parallel) vs mutating tools like python_repl (sequential)
-        async def _run_one_tc(tc: dict[str, Any]) -> tuple[dict[str, Any], str]:
-            fn_obj = tc.get("function") or {}
-            tname = str(fn_obj.get("name") or "").strip()
-            raw_arg_s = fn_obj.get("arguments") or "{}"
-            try:
-                targs = json.loads(raw_arg_s) if isinstance(raw_arg_s, str) and raw_arg_s.strip() else (dict(raw_arg_s) if isinstance(raw_arg_s, dict) else {})
-                if not isinstance(targs, dict):
-                    targs = {}
-            except json.JSONDecodeError as exc:
-                return tc, f"Ошибка: аргументы {tname} — невалидный JSON ({exc.msg})."
-            if tname not in DIRECTOR_ALLOWED_TOOLS:
-                return tc, f"Инструмент `{tname}` недоступен внутри субагента video_director."
-            tools_used.append(tname)
-            try:
-                raw_rem = deadline - time.monotonic()
-                is_final_render = (
-                    tname == "python_repl"
-                    and any(
-                        k in str(raw_arg_s)
-                        for k in ("build_sentence_mashup", "build_song_mashup", "build_beat_edit", "dub_video", "ffmpeg", "send_video")
-                    )
-                )
-                if tname == "inspect_video":
-                    tc_budget = min(75.0, max(25.0, raw_rem))
-                else:
-                    tc_budget = min(240.0, max(150.0 if is_final_render else 20.0, raw_rem))
-                if hasattr(executor, "execute_outcome"):
-                    outcome = await asyncio.wait_for(
-                        executor.execute_outcome(tname, targs, call_id=tc["id"]), timeout=tc_budget)
-                    frames_by_call[tc["id"]] = outcome.observations
-                    out_str = outcome.display_out
-                else:
-                    out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
-            except asyncio.TimeoutError:
-                out_str = f"Ошибка инструмента {tname}: превышен таймаут шага субагента ({int(tc_budget)}с)."
-            except Exception as exc:
-                out_str = f"Ошибка инструмента {tname}: {type(exc).__name__}: {str(exc)[:300]}"
-            return tc, str(out_str or "")
-
-        def _tc_is_ro(tc_item: dict[str, Any]) -> bool:
-            fn_d = tc_item.get("function") or {}
-            tn = str(fn_d.get("name") or "")
-            if tn not in DIRECTOR_READONLY_TOOLS:
-                return False
-            raw_a = fn_d.get("arguments") or "{}"
-            try:
-                ta_args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (dict(raw_a) if isinstance(raw_a, dict) else {})
-                if not isinstance(ta_args, dict):
-                    ta_args = {}
-            except Exception:
-                return False
-            from .tools import ToolExecutor
-            return ToolExecutor.is_read_only_call(tn, ta_args)
-
-        all_ro = all(_tc_is_ro(tc) for tc in tcs)
-        if all_ro and len(tcs) > 1:
-            tc_results = list(await asyncio.gather(*(_run_one_tc(tc) for tc in tcs)))
-        else:
-            tc_results = []
-            for tc in tcs:
-                tc_results.append(await _run_one_tc(tc))
-
-        for tc, out_str in tc_results:
-            tname = str((tc.get("function") or {}).get("name") or "")
-            from .flight import fact_text, record
-            cid = str(tc.get("id") or f"vdir_{r_idx}")
-            vturn.add_tool(cid, r_idx, frames_by_call.get(cid, ()))
+        calls = await loop.run_tools(r_idx, res, dir_hooks)
+        for call in calls:
+            tname = call.name
+            out_str = call.display
             record("video.step", dict(name=tname, output=fact_text(out_str), round=rounds_done))
             if tname == "python_repl":
                 did_repl = True
-                tc_args_s = str((tc.get("function") or {}).get("arguments") or "")
+                tc_args_s = str(call.raw_args or "")
                 # If inspect_video / verify_mashup / verify_mashup_speakers ran inside python_repl output, capture factual QA too
                 if (
                     "[ВИДЕО:" in out_str
@@ -631,9 +604,11 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             elif tname == "inspect_video":
                 qa_checked_after_repl = any(line.startswith("[ВИДЕО:") for line in out_str.splitlines())
                 last_qa_snippet = out_str.strip()[-900:] if qa_checked_after_repl else ""
-
-            messages.append({"role": "tool", "tool_call_id": cid, "name": tname, "content": out_str})
     finally:
+        sub_pt = loop.result.prompt_tokens
+        sub_cat = loop.result.cached_tokens
+        sub_ct = loop.result.completion_tokens
+        sub_rt = loop.result.reasoning_tokens
         vturn.close()
         setattr(ctx, "_in_video_director", prev_in_dir)
 
