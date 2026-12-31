@@ -14,9 +14,9 @@ docker run -d --name "${NAME:-slavik-blood-browser}" --network slavik-web --rest
     --user "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs /tmp:rw,noexec,nosuid,size=128m \
     --memory "${MEMORY:-1536m}" --cpus "${CPUS:-2.5}" --pids-limit 256 \
-    --log-opt max-size=5m --log-opt max-file=2 -p "127.0.0.1:${PORT:-9382}:9382" \
+    --log-opt max-size=5m --log-opt max-file=2 -p "127.0.0.1:${PORT:-9382}:9222" \
     --mount "type=bind,src=$dir/token,dst=/run/token,readonly" \
     "${IMAGE:-ghcr.io/context-dot-dev/blood-browser:0.1.14}" \
-    serve --host 0.0.0.0 --port 9382 --workers "${WORKERS:-5}" --in-flight "${IN_FLIGHT:-10}" \
+    serve --host 0.0.0.0 --port 9222 --workers "${WORKERS:-5}" --in-flight "${IN_FLIGHT:-10}" \
     --warm-workers --memory-mb "${WORKER_MEM_MB:-256}" --max-pages 150 --timeout-ms 18000 \
     --block-private-networks --token-file /run/token
