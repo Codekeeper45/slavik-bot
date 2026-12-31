@@ -86,6 +86,7 @@ class ToolContext:
     discovered_vault_ids: set[int] = field(default_factory=set)
     work_state: Any = None
     turn_effort: str = ""
+    dm_msgs_since_proposal: dict[int, int] = field(default_factory=dict)
     work_origins: set = field(default_factory=set)
     ledger: TurnLedger = field(default_factory=TurnLedger)
     before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)

@@ -100,7 +100,9 @@ class LLMImages(LLMVision):
             else:
                 endpoint, _, wire = self._resolve_endpoint(cand, session_key="art_gen")
             profile = image_profile(endpoint, wire)
-            layout_key = (profile.max_inputs, profile.max_payload_bytes)
+            if (edit_box is not None or mask_bytes is not None) and not profile.supports_mask:
+                raise ValueError(f"mask_unsupported:{cand}")
+            layout_key = (profile.max_inputs, profile.max_payload_bytes, profile.supports_mask)
             if prepared_layout == layout_key:
                 return
             prepared_layout = None
@@ -489,6 +491,9 @@ class LLMImages(LLMVision):
         tried_ref_models: set[str] = set()
         if plan.items:
             capacity_error = None
+            mask_unsupported_only = True
+            non_capacity_failed = False
+            needs_mask = edit_box is not None or mask_bytes is not None
             raw_ref_cands = [mdl] + [m for m in _facade.FALLBACK_REF_IMAGE_MODELS if m != mdl]
             ref_cands = list(self._order_candidates_by_cooldown(raw_ref_cands))
             idx_rc = 0
@@ -501,33 +506,49 @@ class LLMImages(LLMVision):
                 try:
                     await _prepare(cand)
                 except CapacityExceeded as exc:
+                    mask_unsupported_only = False
                     if meta_out is not None:
                         meta_out.setdefault("capacity_errors", []).append(exc.fact)
                     if cand == mdl:
                         raise
                     capacity_error = exc
                     continue
+                except ValueError as exc:
+                    if str(exc).startswith("mask_unsupported:"):
+                        if meta_out is not None:
+                            meta_out.setdefault("mask_skipped_models", []).append(cand)
+                        continue
+                    raise
+                mask_unsupported_only = False
                 if not await _img_strict_allowed(cand, ref_cands, idx_rc):
                     continue
                 if cand.startswith("muse/"):
+                    if needs_mask:
+                        continue
                     res = await self._generate_image_muse(packed_prompt, norm_refs, norm_ar, t0_img, edit_mode=edit_mode)
                     _record_meta(cand, used_refs=True)
                     return res
                 if "gemini" in low_c:
+                    if needs_mask:
+                        continue
                     tried_ref_models.add(cand)
                     res = await _call_gemini_image(cand, packed_prompt, norm_refs)
                     if res:
                         _record_meta(cand, used_refs=True)
                         return res
+                    non_capacity_failed = True
                 else:
                     tried_ref_models.add(cand)
                     res = await _call_openai_edits(cand, packed_prompt, norm_refs, route_mask)
                     if res:
                         _record_meta(cand, used_refs=True)
                         return res
+                    non_capacity_failed = True
 
-            if capacity_error:
+            if capacity_error and not non_capacity_failed:
                 raise capacity_error
+            if needs_mask and mask_unsupported_only:
+                raise RuntimeError("mask_edit_models_unavailable")
             # NEVER silently destroy an explicit edit by dropping the base image and falling back to text-to-image!
             if edit_mode:
                 self._dispatch_usage(

@@ -576,9 +576,7 @@ class LLMChat(LLMDecisions):
                     kind = "provider_402" if mdl_spec.startswith(CUSTOM_PREFIX) and self.health.remaining("custom") else "all_providers_cooled"
                     last_err = DecisionProviderCooldownError(kind, retry_after_s=self._cooldown_remaining(mdl_spec))
                 continue
-            use_native_api = bool(
-                use_responses and not turn.responses_disabled and mdl_spec.startswith("gpt-6")
-            )
+            use_native_api = bool(use_responses and mdl_spec.startswith("gpt-6"))
             route_messages = turn.chat_messages(messages) if turn and not use_native_api else messages
             # Lazy per-candidate IHKDEV AUP check: 0ms / 0 API calls when non-strict routes (e.g. CLIProxy Terra) answer!
             if is_ihkdev_strict_model(mdl_spec):
@@ -627,6 +625,10 @@ class LLMChat(LLMDecisions):
                 log.warning("LLM fallback budget exhausted after %d candidates", cur_idx)
                 break
             base_url, headers, wire_model = self._resolve_endpoint(mdl_spec, session_key=session_key)
+            route_key = (base_url, wire_model)
+            if use_native_api and turn and turn.is_responses_disabled(route_key):
+                use_native_api = False
+                route_messages = turn.chat_messages(messages)
             if base_url == self.settings.openrouter_base_url:
                 or_rem = float(getattr(self, "_openrouter_402_until", 0.0) or 0.0) - time.monotonic()
                 if or_rem > 0.0:
@@ -691,14 +693,14 @@ class LLMChat(LLMDecisions):
 
                 if use_native_api:
                     chat_payload = payload
-                    payload = _responses_payload(chat_payload, turn, mdl_spec)
+                    payload = _responses_payload(chat_payload, turn, mdl_spec, route_key=route_key)
                     r = await post_request(payload)
                     if r.status_code == 400 and "prompt_cache_key" in payload and "prompt_cache_key" in r.text.lower():
-                        turn.cache_key_disabled = True
+                        turn.disable_cache_key(route_key)
                         payload = {k: v for k, v in payload.items() if k != "prompt_cache_key"}
                         r = await post_request(payload)
                     if r.status_code in (404, 405, 501):
-                        turn.responses_disabled = True
+                        turn.disable_responses(route_key)
                         use_native_api = False
                         endpoint = "chat/completions"
                         payload = dict(chat_payload, messages=turn.chat_messages(eff_msgs))
@@ -763,8 +765,10 @@ class LLMChat(LLMDecisions):
                     payload = _strip_payload_images(payload)
                     r = await post_request(payload)
                 if r.status_code >= 400:
-                    # Gateway errors can echo opaque input fields or data URLs.
-                    error_text = f"HTTP {r.status_code}" if use_native_api or _payload_has_images(payload) else r.text
+                    # Gateway errors can echo opaque input fields or data URLs; classify cooldowns on raw text,
+                    # but keep redacted error_text for logs and telemetry events.
+                    raw_error_text = r.text or ""
+                    error_text = f"HTTP {r.status_code}" if use_native_api or _payload_has_images(payload) else raw_error_text
                     # Any upstream error (incl. 401/404 "model not found"/500) -> next candidate instead of
                     # aborting the whole fallback chain.
                     if r.status_code == 402 and base_url == self.settings.openrouter_base_url:
@@ -772,7 +776,7 @@ class LLMChat(LLMDecisions):
                             float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
                             time.monotonic() + 3600.0,
                         )
-                    self._mark_model_cooldown(mdl_spec, r.status_code, error_text[:3000])
+                    self._mark_model_cooldown(mdl_spec, r.status_code, raw_error_text[:3000])
                     log.warning("Model %s unavailable (%s: %s), trying fallback...", mdl_spec, r.status_code, error_text[:160])
                     if idx < len(candidates):
                         _facade.emit_event(

@@ -152,18 +152,24 @@ async def render_markdown_batch(
         results = await asyncio.gather(*(render(u) for u in unique), return_exceptions=True)
     pages, failed = [], []
     for url, result in zip(unique, results):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
         if isinstance(result, BaseException):
             failed.append({"url": url, "error": type(result).__name__})
         elif result["ok"]:
             pages.append(result)
         else:
-            failed.append({"url": url, "error": result["error"]})
+            entry = {"url": result.get("url") or url, "requested_url": url, "error": result["error"]}
+            if result.get("needs_stealth_fallback"):
+                entry["needs_stealth_fallback"] = True
+            failed.append(entry)
     return {"pages": pages, "failed": failed, "backend": "blood_browser"}
 
 
 async def extract_links(
     url: str, *, timeout_ms: int = 12000, same_host_only: bool = True, limit: int = 40,
 ) -> dict[str, Any]:
+    from urllib.parse import urljoin
     data = await _job("links", url, timeout_ms=timeout_ms, block_assets=True)
     if data.get("error"):
         return {"ok": False, "urls": [], "links": [], "error": data["error"]}
@@ -172,21 +178,29 @@ async def extract_links(
         rows = rows.get("links", [])
     if not isinstance(rows, list):
         return {"ok": False, "urls": [], "links": [], "error": "invalid_envelope"}
-    host = urlparse(url).hostname
+    final_url = str(data.get("url") or url)
+    req_host = (urlparse(url).hostname or "").lower()
+    final_host = (urlparse(final_url).hostname or "").lower()
+    allowed_hosts = {h for h in (req_host, final_host) if h}
+    base_bare = {h.removeprefix("www.") for h in allowed_hosts}
     links = {}
     for row in rows:
         if len(links) >= limit:
             break
         item = row if isinstance(row, dict) else {"href": row}
-        target = str(item.get("href") or item.get("url") or "").strip().split("#", 1)[0]
+        raw_target = str(item.get("href") or item.get("url") or "").strip()
+        if not raw_target or raw_target.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
         try:
+            target = urljoin(final_url, raw_target).split("#", 1)[0]
             parsed = urlparse(target)
         except ValueError:
             continue
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             continue
-        if same_host_only and parsed.hostname != host:
+        thost = parsed.hostname.lower()
+        if same_host_only and thost not in allowed_hosts and thost.removeprefix("www.") not in base_bare:
             continue
         key = "href" if item.get("href") else "url"
         links.setdefault(target, {**item, key: target})
-    return {"ok": True, "urls": list(links), "links": list(links.values())}
+    return {"ok": True, "url": final_url, "urls": list(links), "links": list(links.values())}

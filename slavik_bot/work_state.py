@@ -10,6 +10,7 @@ ITEM_STATES = ("pending", "in_progress", "done", "blocked", "cancelled")
 EFFORTS = ("", "low", "medium", "high")
 WORK_TTL = 24 * 3600
 ACTIVE_IDLE_TTL = 900
+ACTIVE_ITEMS_IDLE_TTL = 3600
 BATCH_METHODS = frozenset(("batch_create", "batch_record", "batch_record_many", "batch_status"))
 
 
@@ -52,11 +53,11 @@ class WorkState:
             return
         self.plans[pid] = plan
         if written:
-            if plan["state"] == "active":
+            if plan["state"] in ("active", "delegated"):
                 self.effort_plan_id = pid
-            elif plan["state"] != "delegated" and self.effort_plan_id == pid:
+            elif self.effort_plan_id == pid:
                 self.effort_plan_id = ""
-            if self.next_plan_id == pid and plan["state"] != "active":
+            if self.next_plan_id == pid and plan["state"] not in ("active", "delegated"):
                 self.next_effort = self.next_plan_id = ""
             self.proposals.pop(pid, None)
             if plan["state"] == "awaiting_confirmation":
@@ -107,9 +108,15 @@ def patch_items(original, patches):
     return list(items.values())
 
 
+def plan_idle_ttl(plan) -> int:
+    if plan.get("state") != "active":
+        return WORK_TTL
+    return ACTIVE_ITEMS_IDLE_TTL if plan.get("items") else ACTIVE_IDLE_TTL
+
+
 def plan_live(plan, now):
     return ((plan.get("expires_at") is None or plan["expires_at"] > now)
-            and (plan["state"] != "active" or plan["updated_at"] > now - ACTIVE_IDLE_TTL))
+            and (plan["state"] != "active" or plan["updated_at"] > now - plan_idle_ttl(plan)))
 
 
 def plan_patch(args, previous=None):

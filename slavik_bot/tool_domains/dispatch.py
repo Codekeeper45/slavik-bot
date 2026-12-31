@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ..sandbox_repl import MAX_RPC_PER_EXEC, scope_for
+from ..sandbox_repl import MAX_RPC_PER_EXEC, MAX_RPC_PER_EXEC_OWNER, scope_for
 from ..project_artifacts import ProjectTarget, target_for
 from ..art_pipeline import ArtRenderService
 
@@ -625,8 +625,9 @@ class ToolDispatchMixin:
                 if off >= len(full_val):
                     return f"[{rk}: конец, всего {len(full_val)} символов]"
                 chunk = full_val[off : off + lim]
-                hdr = f"[{rk} {c.ledger.res_handles.get(rk, '')}: символы {off}..{min(len(full_val), off + lim)} из {len(full_val)}]\n"
-                more = f"\n…(чтобы прочитать дальше, вызови get_tool_result(handle='{rk}', offset={off + lim}) или query='...')" if (off + lim) < len(full_val) else ""
+                end_off = min(len(full_val), off + lim)
+                hdr = f"[{rk} {c.ledger.res_handles.get(rk, '')}: символы {off}..{end_off} из {len(full_val)}]\n"
+                more = f"\n[handle={rk} offset={off}..{end_off}/{len(full_val)} next_offset={end_off} has_more=true]" if end_off < len(full_val) else ""
                 return hdr + chunk + more
 
             if name == "voice_settings":
@@ -808,7 +809,7 @@ class ToolDispatchMixin:
                     )
                 _sub_ledger = res.get("sub_rpc_ledger") if isinstance(res.get("sub_rpc_ledger"), list) else []
                 if _sub_ledger:
-                    record_call_effect("sub_rpc_ledger", _sub_ledger[:MAX_RPC_PER_EXEC])
+                    record_call_effect("sub_rpc_ledger", _sub_ledger[:MAX_RPC_PER_EXEC_OWNER])
                 raw_parts = []
                 if res.get("stdout"):
                     raw_parts.append(f"STDOUT:\n{res['stdout'][:220000]}")
@@ -819,9 +820,6 @@ class ToolDispatchMixin:
                 if raw_parts:
                     full_raw = "\n".join(raw_parts)
                     set_call_raw_out(full_raw)
-                    if len(full_raw) > 5500 and isinstance(getattr(c, "tool_results", None), dict):
-                        rk_py = f"res#{len(c.tool_results) + 1}"
-                        c.tool_results[rk_py] = full_raw
                 parts = []
                 if res.get("stdout"):
                     parts.append(f"STDOUT:\n{res['stdout'][:6000]}")

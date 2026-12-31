@@ -1076,6 +1076,22 @@ def _dm_receipt(delivered, failed, *, unanswered_turns=None, **facts):
                       ensure_ascii=False)
 
 
+_NON_DOWNLOADABLE_MEDIA_TYPES = frozenset((
+    "MessageMediaEmpty", "MessageMediaWebPage", "MessageMediaGeo", "MessageMediaGeoLive",
+    "MessageMediaContact", "MessageMediaVenue", "MessageMediaPoll", "MessageMediaDice",
+    "MessageMediaGame", "MessageMediaUnsupported", "MessageMediaGiveaway",
+    "MessageMediaGiveawayResults", "MessageMediaStory",
+))
+
+
+def _has_downloadable_media(msg) -> bool:
+    if any(getattr(msg, k, None) for k in ("file", "photo", "document", "video", "sticker",
+                                           "voice", "video_note", "gif", "audio")):
+        return True
+    media = getattr(msg, "media", None)
+    return media is not None and type(media).__name__ not in _NON_DOWNLOADABLE_MEDIA_TYPES
+
+
 def _message_revision(msg):
     return (getattr(msg, "edit_date", None), getattr(msg, "sender_id", None),
             getattr(getattr(msg, "document", None), "id", None),
@@ -1204,8 +1220,7 @@ async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
                         raise _DMError("noforwards")
                     msg = await _group_message(c, mid)
                     revision = _message_revision(msg)
-                    if any(getattr(msg, k, None) for k in ("media", "file", "photo", "document", "video", "sticker",
-                                                          "voice", "video_note", "gif", "audio")):
+                    if _has_downloadable_media(msg):
                         media = await _message_media(c, msg)
                         await _check_dm_media(c, uid, media, "auto", allow)
                         if revision != _message_revision(await _group_message(c, mid)):

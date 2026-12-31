@@ -61,8 +61,14 @@ def render_work_facts(state: WorkState | None, scope: WorkScope, detail="compact
     if not lines:
         return ""
     text = f"Работа автора {scope.actor_id} topic={scope.topic_id}\n" + "\n".join(lines)
-    if detail == "compact" and len(text) > 2200:
-        return text[:2200] + f"… [превью, планов={len(plans)}, серий={len(batches)}]"
+    if detail == "compact" and len(text) > 4000:
+        batch_lines = [_batch_line(b) for b in sorted(batches, key=lambda b: -b["updated_at"])]
+        tail_batches = ("\n" + "\n".join(batch_lines)) if batch_lines else ""
+        head_budget = max(1200, 4000 - len(tail_batches))
+        head = text[:head_budget]
+        missing_batches = [bl for bl in batch_lines if bl not in head]
+        extra = ("\n" + "\n".join(missing_batches)) if missing_batches else ""
+        return head + f"… [превью, планов={len(plans)}, серий={len(batches)}]" + extra
     return text
 
 

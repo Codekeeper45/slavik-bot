@@ -521,7 +521,7 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     )
 
     try:
-      vturn.bind_context(ctx, ctx.chat, director_model)
+      vturn.bind_context(ctx, ctx.chat, director_model, isolate_ledger=True)
       for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
         rem = deadline - time.monotonic()
         if deliver and (_delivered_now() or has_video()) and rem <= 30.0:
@@ -534,9 +534,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             nudged_render = True
             messages.append({
                 "role": "user",
-                "content": f"ВРЕМЯ: осталось ~{int(rem)} с. Больше ничего не ищи и не генерируй. ПРЯМО СЕЙЧАС одним "
-                           "python_repl собери ролик из того, что уже лежит в /workspace (build_beat_edit / "
-                           "build_sentence_mashup), и отправь send_video. Неидеальный ролик лучше никакого.",
+                "content": (
+                    f"[facts] remaining_sec={int(rem)} round={r_idx}/{DIRECTOR_MAX_ROUNDS} "
+                    f"rendered_video={bool(has_video())} delivered={bool(_delivered_now())} deliver_requested={bool(deliver)}"
+                ),
             })
         rounds_done = r_idx
         loop.compact()
@@ -562,19 +563,17 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
         if not tcs:
             delivered_now = _delivered_now() or has_video()
-            # Enforce one mandatory QA/delivery nudge if the Director built media in REPL but skipped QA/send_video
+            # Surface factual post-REPL verification/delivery state once if media was built without QA/delivery
             if did_repl and not nudged_qa and (not qa_checked_after_repl or (deliver and not delivered_now)):
                 nudged_qa = True
                 messages.append(raw_msg)
-                missing_steps: list[str] = []
-                if not qa_checked_after_repl:
-                    missing_steps.append("обязательно проверь готовый файл через inspect_video (глазами И по расшифровке речи!)")
-                if deliver and not delivered_now:
-                    missing_steps.append("отправь лучший готовый файл через send_video('/workspace/...') — даже неидеальный, "
-                                         "результат нужен всегда")
                 messages.append({
                     "role": "user",
-                    "content": "СТОП — не завершай раньше времени: " + " и ".join(missing_steps) + ", после чего дай краткий финальный отчёт.",
+                    "content": (
+                        f"[facts] round={r_idx}/{DIRECTOR_MAX_ROUNDS} remaining_sec={int(max(0.0, deadline - time.monotonic()))} "
+                        f"did_repl=true inspect_video_after_repl={bool(qa_checked_after_repl)} "
+                        f"deliver_requested={bool(deliver)} delivered={bool(delivered_now)}"
+                    ),
                 })
                 continue
             final_report = content

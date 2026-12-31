@@ -70,8 +70,16 @@ class BatchManifest:
                 raise ValueError("invalid_metrics")
             if error is not None and not isinstance(error, str):
                 raise ValueError("invalid_error_code")
-            item.update(status=status, attempt=item["attempt"] + 1, metrics=metrics or {},
-                        output_refs=refs([] if outputs is None else outputs), error_code=error)
+            patch = dict(status=status, attempt=item["attempt"] + 1)
+            if "metrics" in record and metrics is not None:
+                patch["metrics"] = metrics
+            if "output_refs" in record and outputs is not None:
+                patch["output_refs"] = refs(outputs)
+            if "error_code" in record:
+                patch["error_code"] = error
+            elif status == "completed":
+                patch["error_code"] = None
+            item.update(patch)
 
     def observe(self, root: Path, artifacts_dir: Path | None = None):
         files, missing = {}, []

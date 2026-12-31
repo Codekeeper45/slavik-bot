@@ -100,7 +100,10 @@ class AvatarCatalog:
             me = await self.client.get_me()
             return int(me.id), getattr(me, "first_name", "") or "Славик", getattr(me, "username", "") or ""
         if self.resolver:
-            return await self.resolver(user, strict_identity=user not in ("sender", "replied"))
+            try:
+                return await self.resolver(user, strict_identity=user not in ("sender", "replied"))
+            except (ValueError, LookupError) as exc:
+                raise AvatarUnavailable("unresolved") from exc
         if user.isdecimal() and int(user) > 0:
             return int(user), user, ""
         raise AvatarUnavailable("unresolved")

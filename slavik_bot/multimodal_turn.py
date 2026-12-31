@@ -231,6 +231,10 @@ def text_chars(messages) -> int:
     return total
 
 
+VISUAL_MAX_ACTIVE_FRAMES = 16
+VISUAL_MAX_ACTIVE_BYTES = 6 * 1024 * 1024
+
+
 class MultimodalTurn:
     """Sidecar to the append-only chat transcript, keyed by protocol call_id."""
 
@@ -240,16 +244,67 @@ class MultimodalTurn:
         self.observations: dict[str, tuple[VisualObservation, ...]] = {}
         self.raw: dict[str, tuple[str, list[dict]]] = {}
         self.rejected: set[str | tuple[str, str]] = set()
-        self.responses_disabled = False
-        self.cache_key_disabled = False
+        self._responses_disabled_all = False
+        self._cache_key_disabled_all = False
+        self.responses_disabled_routes: set[tuple[str, str]] = set()
+        self.cache_key_disabled_routes: set[tuple[str, str]] = set()
         self._restore = None
 
-    def bind_context(self, ctx, chat, model):
-        """Isolate a nested turn, including cached img# handles and the caller's capture."""
+    @property
+    def responses_disabled(self) -> bool:
+        return bool(self._responses_disabled_all or self.responses_disabled_routes)
+
+    @responses_disabled.setter
+    def responses_disabled(self, value: bool) -> None:
+        self._responses_disabled_all = bool(value)
+        if not value:
+            self.responses_disabled_routes.clear()
+
+    def is_responses_disabled(self, route_key: tuple[str, str] | None = None) -> bool:
+        if self._responses_disabled_all:
+            return True
+        if route_key is None:
+            return bool(self.responses_disabled_routes)
+        return route_key in self.responses_disabled_routes
+
+    def disable_responses(self, route_key: tuple[str, str] | None = None) -> None:
+        if route_key is None:
+            self._responses_disabled_all = True
+        else:
+            self.responses_disabled_routes.add(route_key)
+
+    @property
+    def cache_key_disabled(self) -> bool:
+        return bool(self._cache_key_disabled_all or self.cache_key_disabled_routes)
+
+    @cache_key_disabled.setter
+    def cache_key_disabled(self, value: bool) -> None:
+        self._cache_key_disabled_all = bool(value)
+        if not value:
+            self.cache_key_disabled_routes.clear()
+
+    def is_cache_key_disabled(self, route_key: tuple[str, str] | None = None) -> bool:
+        if self._cache_key_disabled_all:
+            return True
+        if route_key is None:
+            return bool(self.cache_key_disabled_routes)
+        return route_key in self.cache_key_disabled_routes
+
+    def disable_cache_key(self, route_key: tuple[str, str] | None = None) -> None:
+        if route_key is None:
+            self._cache_key_disabled_all = True
+        else:
+            self.cache_key_disabled_routes.add(route_key)
+
+    def bind_context(self, ctx, chat, model, *, isolate_ledger: bool = False):
+        """Isolate a nested turn, including cached img# handles, capture, and optionally ledger."""
         fields = dict(observation_store=self.store, observation_cache={}, round_index=0,
                       native_vision_active=native_for_model(chat, model))
         if hasattr(ctx, "tool_cache"):
             fields["tool_cache"] = {}
+        if isolate_ledger and hasattr(ctx, "ledger"):
+            from .harness import TurnLedger
+            fields["ledger"] = TurnLedger()
         previous = {k: getattr(ctx, k) for k in fields if hasattr(ctx, k)}
         token = _capture.set(None)
 
@@ -271,16 +326,51 @@ class MultimodalTurn:
         if items and calls:
             self.raw[calls[0]["id"]] = (result["model"], items)
 
+    def _evict_frames_before(self, last: int) -> bool:
+        changed = False
+        self.store.evict_old_rounds(last)
+        for cid, frames in list(self.observations.items()):
+            if self.rounds.get(cid, last) < last - 1:
+                updated = []
+                for f in frames:
+                    stored = self.store.get(f.observation_id)
+                    if (stored and stored.pinned) or f.pinned:
+                        updated.append(f)
+                    else:
+                        if not f.evicted:
+                            changed = True
+                        updated.append(replace(f, evicted=True))
+                self.observations[cid] = tuple(updated)
+        return changed
+
+    def evict_visual_if_needed(self, last_round: int | None = None) -> bool:
+        active_ids: dict[str, int] = {}
+        for frames in self.observations.values():
+            for f in frames:
+                if f.evicted:
+                    continue
+                stored = self.store.get(f.observation_id)
+                if stored and not stored.evicted:
+                    active_ids[f.observation_id] = stored.byte_size
+                else:
+                    active_ids[f.observation_id] = f.byte_size
+        if len(active_ids) <= VISUAL_MAX_ACTIVE_FRAMES and sum(active_ids.values()) <= VISUAL_MAX_ACTIVE_BYTES:
+            return False
+        last = last_round if last_round is not None else max(self.rounds.values(), default=0)
+        return self._evict_frames_before(last)
+
     def add_tool(self, call_id: str, round_index: int, observations=()):
         self.rounds[call_id] = round_index
         if observations:
             self.observations[call_id] = tuple(observations)
+            self.evict_visual_if_needed(round_index)
 
     def compact(self, messages, handles, results) -> bool:
+        last = max(self.rounds.values(), default=0)
+        visual_evicted = self.evict_visual_if_needed(last)
         total = text_chars(messages)
         if total < 260_000:
-            return False
-        last = max(self.rounds.values(), default=0)
+            return visual_evicted
         for i, m in enumerate(messages):
             if total <= 150_000:
                 break
@@ -300,12 +390,7 @@ class MultimodalTurn:
                 results[handle] = text
             m["content"] = text[:260] + f"\n[Полный вывод: {handle}, {len(results[handle])} симв.]\n" + text[-120:]
             total -= len(text) - len(m["content"])
-        self.store.evict_old_rounds(last)
-        for cid, frames in self.observations.items():
-            if self.rounds[cid] < last - 1:
-                self.observations[cid] = tuple(
-                    f if self.store.get(f.observation_id).pinned else replace(f, evicted=True) for f in frames
-                )
+        self._evict_frames_before(last)
         return True
 
     def _parts(self, cid, responses):

@@ -376,7 +376,11 @@ class TgCore:
             thread_id=self._extract_thread_id(event.message) if hasattr(self, "_extract_thread_id") else 0,
         )
         self._remember_ingress(receipt)
-        await self.outcome_window.ingress(receipt, text, real_reply_to_msg_id(event.message))
+        if getattr(self, "outcome_window", None):
+            try:
+                await self.outcome_window.ingress(receipt, text, real_reply_to_msg_id(event.message))
+            except Exception as exc:
+                log.debug("owner outcome_window.ingress skipped chat=%s msg=%s: %s", chat_id, mid, exc)
         emit_event("owner_via_account", chat_id=chat_id, msg_id=mid, echo_info=False, data={"preview": text[:120]})
 
     async def _resolve_write_block_until(self, chat_id: int, fallback_sec: float = 900.0) -> float:

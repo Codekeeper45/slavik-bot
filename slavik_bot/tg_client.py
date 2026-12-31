@@ -1133,7 +1133,10 @@ class SlavikUserbot(TgSeries, TgMedia, TgSync, TgReactions, TgTriggers):
         )
         self._remember_ingress(receipt)
         if not is_scoped_game_dm and (window := getattr(self, "outcome_window", None)):
-            await window.ingress(receipt, stored_text, reply_to_id)
+            try:
+                await window.ingress(receipt, stored_text, reply_to_id)
+            except Exception as exc:
+                log.debug("outcome_window.ingress skipped chat=%s msg=%s: %s", chat_id, event.id, exc)
         if stored_text and hasattr(self, "associations") and not is_scoped_game_dm:
             try:
                 self.associations.observe_message(chat_id, stored_text, sender_name=sender_name)
@@ -1801,11 +1804,19 @@ class SlavikUserbot(TgSeries, TgMedia, TgSync, TgReactions, TgTriggers):
             trigger_completed_mono=trigger_completed_mono,
             chat_lock_acquired_mono=chat_lock_acquired_mono,
         )
-        await run_turn_prelude(self, ts)
-        await run_turn_gather(self, ts)
-        await run_turn_recall(self, ts)
-        await run_turn_prompt(self, ts)
-        await run_turn_loop(self, ts)
-        await run_turn_delivery(self, ts)
-        await run_turn_epilogue(self, ts)
+        try:
+            await run_turn_prelude(self, ts)
+            await run_turn_gather(self, ts)
+            await run_turn_recall(self, ts)
+            await run_turn_prompt(self, ts)
+            await run_turn_loop(self, ts)
+            await run_turn_delivery(self, ts)
+            await run_turn_epilogue(self, ts)
+        finally:
+            ts.cancel_pre_turn_tasks()
+            if getattr(ts, "turn", None) is not None:
+                try:
+                    ts.turn.close()
+                except Exception:
+                    pass
 

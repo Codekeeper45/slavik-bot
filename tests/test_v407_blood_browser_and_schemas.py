@@ -148,7 +148,7 @@ async def test_bounded_batch(monkeypatch, cap, peak):
     assert high == peak and len(clients) == 1 and next(iter(clients)).is_closed
     assert result["backend"] == "blood_browser"
     assert [p["url"] for p in result["pages"]] == urls[:2] + urls[3:]
-    assert result["failed"] == [{"url": urls[2], "error": "http_403"}]
+    assert result["failed"] == [{"url": urls[2], "requested_url": urls[2], "error": "http_403", "needs_stealth_fallback": True}]
 
 
 async def test_links(monkeypatch):
@@ -360,11 +360,11 @@ async def test_disabled_sidecar_and_search_read_cap(web, monkeypatch):
     monkeypatch.setattr(suite, "free_web_extract", external)
     assert (await web._do_web_extract([BASE]))["pages"][0]["content"] == "ok"
     render.assert_not_awaited()
-    urls = [f"{BASE}/{i}" for i in range(10)]
+    urls = [f"{BASE}/{i}" for i in range(15)]
     fetch = AsyncMock(return_value={"text": "document"})
     monkeypatch.setattr(suite.web_documents, "fetch_document", fetch)
-    docs = await web._read_search_documents([{"results": [{"url": url} for url in urls]}], 10)
-    assert len(docs) == fetch.await_count == 5
+    docs = await web._read_search_documents([{"results": [{"url": url} for url in urls]}], 15)
+    assert len(docs) == fetch.await_count == suite.WEB_READ_TOP_MAX == 10
 
 
 async def test_map_search_after_render_failure(web, monkeypatch):

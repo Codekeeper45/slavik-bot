@@ -509,16 +509,24 @@ async def _exec_self_state(executor: Any) -> str:
     settings = getattr(c, "settings", None)
     default_chat_mdl = str(getattr(settings, "default_chat_model", "") or "gpt-6.1-terra")
     configured_mdl = str(db_chat.get("model_override") or "").strip()
-    configured_effort = str(getattr(settings, "default_reasoning_effort", "") or "medium")
+    chat_effort_override = str(
+        db_chat.get("reasoning_effort")
+        or db_chat.get("reasoning_effort_override")
+        or (c.chat or {}).get("reasoning_effort")
+        or (c.chat or {}).get("reasoning_effort_override")
+        or ""
+    ).strip()
+    configured_effort = chat_effort_override or str(getattr(settings, "default_reasoning_effort", "") or "auto")
     image_mdl = str(getattr(settings, "default_image_model", "") or "gpt-image-2.6")
     vdir_mdl = str(getattr(settings, "default_video_director_model", "") or "gpt-6.2-sol")
     if c.db is not None and hasattr(c.db, "get_setting"):
         try:
             if not configured_mdl:
                 configured_mdl = str(await c.db.get_setting("chat_model", default_chat_mdl) or "").strip()
-            eff_db = str(await c.db.get_setting("reasoning_effort", configured_effort) or "").strip()
-            if eff_db:
-                configured_effort = eff_db
+            if not chat_effort_override:
+                eff_db = str(await c.db.get_setting("reasoning_effort", configured_effort) or "").strip()
+                if eff_db:
+                    configured_effort = eff_db
             img_db = str(await c.db.get_setting("image_model", image_mdl) or "").strip()
             if img_db:
                 image_mdl = img_db
@@ -567,7 +575,11 @@ async def _exec_self_state(executor: Any) -> str:
     bg_list: list[dict[str, Any]] = []
     bg_mgr = getattr(c, "bg_tasks", None)
     if bg_mgr is not None:
-        for job in list(getattr(bg_mgr, "jobs", None) or ()):
+        raw_jobs = getattr(bg_mgr, "_jobs", None)
+        if raw_jobs is None:
+            raw_jobs = getattr(bg_mgr, "jobs", None)
+        job_iter = list(raw_jobs.values()) if isinstance(raw_jobs, dict) else list(raw_jobs or ())
+        for job in job_iter:
             if int(getattr(job, "chat_id", 0) or 0) == cid and str(getattr(job, "status", "")) not in ("done", "cancelled", "failed", "timeout"):
                 bg_list.append({
                     "job_id": str(getattr(job, "job_id", "")),

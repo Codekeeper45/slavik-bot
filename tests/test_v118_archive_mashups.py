@@ -245,7 +245,7 @@ async def test_video_director_always_delivers_when_time_runs_out(monkeypatch):
     assert "ВИДЕО УЖЕ ОТПРАВЛЕНО" in out
     assert "кончилось время" in out and "запасной ролик" in out
     assert "без текстового резюме" not in out
-    assert any("ВРЕМЯ: осталось" in str(m.get("content")) for m in seen[-1])     # the render-now nudge came first
+    assert any("remaining_sec=" in str(m.get("content")) for m in seen[-1])     # factual remaining-time state came first
     fb = codes[-1]
     compile(fb, "fallback", "exec")
     assert "build_beat_edit" in fb and "send_video" in fb

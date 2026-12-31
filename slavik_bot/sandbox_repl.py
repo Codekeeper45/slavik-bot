@@ -36,6 +36,8 @@ RPC_EXTRA_BUDGET_SEC = 540.0  # RPC time (art/video/TTS/web/TG history) is not "
 IDLE_TTL_SEC = 7200.0  # 2 hours warm persistence (eliminates frequent cold Docker starts)
 REAP_INTERVAL_SEC = 300.0
 MAX_RPC_PER_EXEC = 80
+MAX_RPC_PER_EXEC_OWNER = 160
+BATCH_PARALLEL_MAX = 10
 WORKSPACE_MAX_BYTES = 250 * 1024 * 1024
 WORKSPACE_MAX_FILES = 500
 MAX_FILE_BYTES = 100 * 1024 * 1024  # RLIMIT_FSIZE inside the container
@@ -51,13 +53,14 @@ class _ExecRPC:
     """One admission budget and ordered log for single and batched RPC frames."""
     handler: Callable[[str, dict[str, Any]], Awaitable[Any]]
     hard_deadline: float
+    rpc_limit: int = MAX_RPC_PER_EXEC
     ledger: list[dict[str, Any]] = field(default_factory=list)
 
     async def invoke(self, method: str, args: dict, index: int | None = None) -> dict:
         started = time.monotonic()
         label = f"calls[{index}]" if index is not None else "RPC"
-        if len(self.ledger) >= MAX_RPC_PER_EXEC:
-            return _rpc_failure("not_started", f"{label}: исчерпан лимит RPC ({MAX_RPC_PER_EXEC})")
+        if len(self.ledger) >= self.rpc_limit:
+            return _rpc_failure("not_started", f"{label}: исчерпан лимит RPC ({self.rpc_limit})")
         if started >= self.hard_deadline:
             return _rpc_failure("not_started", f"{label}: истёк hard_deadline")
         # Reserve only after acquiring a read slot. Completion order cannot reorder the ledger.
@@ -89,7 +92,7 @@ class _ExecRPC:
     async def batch(self, calls: list, max_concurrency: int, offset: int = 0) -> list[dict]:
         from .capabilities import is_parallel_safe_rpc
 
-        sem = asyncio.Semaphore(max(1, min(6, max_concurrency)))
+        sem = asyncio.Semaphore(max(1, min(BATCH_PARALLEL_MAX, max_concurrency)))
         results: list[dict] = [{} for _ in calls]
         reads = []
 
@@ -107,9 +110,9 @@ class _ExecRPC:
                 results[index] = _rpc_failure("not_started", f"calls[{offset + index}]: некорректный элемент батча")
                 continue
             method, args = str(item["method"]), item.get("args", {})
-            if len(self.ledger) < MAX_RPC_PER_EXEC and is_parallel_safe_rpc(method, args):
+            if len(self.ledger) < self.rpc_limit and is_parallel_safe_rpc(method, args):
                 reads.append((index, method, args))
-                if len(self.ledger) + len(reads) == MAX_RPC_PER_EXEC:
+                if len(self.ledger) + len(reads) == self.rpc_limit:
                     await flush()
             else:
                 await flush()
@@ -803,7 +806,8 @@ class SandboxManager:
         t_start = time.monotonic()
         deadline = t_start + timeout_sec  # "CPU" deadline, extended by time spent inside host RPCs
         hard_deadline = t_start + timeout_sec + RPC_EXTRA_BUDGET_SEC
-        rpc = _ExecRPC(rpc_handler, hard_deadline)
+        eff_rpc_limit = MAX_RPC_PER_EXEC_OWNER if sess.is_owner else MAX_RPC_PER_EXEC
+        rpc = _ExecRPC(rpc_handler, hard_deadline, rpc_limit=eff_rpc_limit)
         rpc_wall_sec = 0.0
         pending_batch = None
         noise: list[str] = []
@@ -933,7 +937,7 @@ class SandboxManager:
                         "ws_files": ws_files,
                         "ws_files_limit": WORKSPACE_MAX_FILES,
                         "rpc_used": len(rpc.ledger),
-                        "rpc_limit": MAX_RPC_PER_EXEC,
+                        "rpc_limit": eff_rpc_limit,
                         "exec_sec": round(total_spent, 2),
                         "cpu_sec": round(cpu_spent, 2),
                         "cpu_limit_sec": int(timeout_sec),
@@ -1010,7 +1014,7 @@ class SandboxManager:
                     "ws_files": ws_files,
                     "ws_files_limit": WORKSPACE_MAX_FILES,
                     "rpc_used": len(rpc.ledger),
-                    "rpc_limit": MAX_RPC_PER_EXEC,
+                    "rpc_limit": eff_rpc_limit,
                     "exec_sec": round(spent, 2),
                     "cpu_sec": round(max(0.0, spent - rpc_wall_sec), 2),
                     "cpu_limit_sec": int(timeout_sec),
@@ -1193,16 +1197,17 @@ class SandboxManager:
             is_owner=is_owner,
             extra_archive_chats=extra_archive_chats,
         )
+        eff_rpc_limit = MAX_RPC_PER_EXEC_OWNER if is_owner else MAX_RPC_PER_EXEC
         sdk_block = render_python_sdk_catalog(
             availability=avail,
             scope="project" if is_project else "interactive",
             detail="compact",
-            rpc_limit=MAX_RPC_PER_EXEC,
-            batch_parallel=6,
+            rpc_limit=eff_rpc_limit,
+            batch_parallel=BATCH_PARALLEL_MAX,
         )
         budgets = (
             f"лимиты шага: CPU {int(DEFAULT_EXEC_TIMEOUT_SEC)}с + RPC {int(RPC_EXTRA_BUDGET_SEC)}с "
-            f"(до 420с/вызов, {MAX_RPC_PER_EXEC} RPC), ход {int(max_turn_sec)}с; прямой сети в контейнере нет, "
+            f"(до 420с/вызов, {eff_rpc_limit} RPC), ход {int(max_turn_sec)}с; прямой сети в контейнере нет, "
             f"но интернет и скачивание работают через SDK-RPC: download_audio(запрос/URL), fetch_file(url), download_media(url), web_search/fetch_url → send_file(path)"
         )
         if sess and sess.alive:

@@ -259,8 +259,11 @@ class AgentLoop:
             if self.cfg.store_over is not None and len(full) > self.cfg.store_over and call.name not in self.cfg.store_skip:
                 call.handle = f"res#{len(self.results) + 1}"
                 self.results[call.handle] = full
-                self.ctx.ledger.res_handles[call.handle] = call.name
+                if isinstance(ledger, TurnLedger):
+                    ledger.res_handles[call.handle] = call.name
                 self.handles[len(self.messages)] = call.handle
+                if call.name == "python_repl" and len(full) > len(call.display) and call.handle not in call.display:
+                    call.display = f"{call.display}\n[полный вывод: {call.handle}, {len(full)} симв.]"
             if self.turn:
                 self.turn.add_tool(call.id, round_index, call.observations)
             message = {"role": "tool", "tool_call_id": call.id}

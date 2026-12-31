@@ -171,9 +171,8 @@ class QuotaSnapshot:
         }
         if self.expires_at and not (hide_owner and self.is_owner_unlimited):
             user_d["expires_date"] = datetime.fromtimestamp(self.expires_at, TZ_LOCAL).strftime("%Y-%m-%d")
-        if self.is_owner_unlimited:
-            if not hide_owner:
-                user_d["unlimited"] = True
+        if self.is_owner_unlimited and not hide_owner:
+            user_d["unlimited"] = True
         else:
             user_d.update({
                 "msg": {"used": self.msg_used, "cap": self.msg_cap, "remaining": self.msg_remaining},

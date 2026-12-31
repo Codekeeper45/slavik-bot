@@ -342,7 +342,7 @@ async def test_telegram_domains_and_read_top_failure_isolation(executor, monkeyp
     assert result["documents"][1]["error"] == "TimeoutError"
     assert result["documents"][2]["text"].startswith("Report")
     assert all(row["url"].startswith("https://t.me/") for row in result["results"])
-    assert "read_top" in await executor.execute("web_search", {"query": "q", "read_top": 6})
+    assert "read_top" in await executor.execute("web_search", {"query": "q", "read_top": suite.WEB_READ_TOP_MAX + 1})
     assert index.await_count == 1
 
 

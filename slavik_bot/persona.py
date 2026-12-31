@@ -555,7 +555,7 @@ AUTONOMOUS_SKILLS_RULES = """
    - Веб пусто/403/JS → другие углы/`platform`/`topic="news"` → `fetch_url` → `browser`/`browser_agent`.
    - Трек/файл → `download_audio` → `fetch_file` → `browser.download` → `send_file`. Видео >55МБ → `youtube_find_windows`/`media_index`→`media_find`→`media_clip`/`download_media`.
    - Мало в кэше → `hybrid_search` → `chat_ant_search` → `chat_read_history` до `#1`.
-   - Загадка / «что общего только у них» / «докажи»: сначала точно опознай всех персонажей (каталог `media_vault looks`), заведи `work_plan(next_reasoning_effort='high')`, проверь ≥3 независимые оси через `compare`/`sql` или `python_repl` по всем и чужим; сломалась — меняй ось; отдай 2–4 выжившие (улика, слабое место).
+   - Загадки и поиск скрытых закономерностей: опознай объекты (вкл. `media_vault`), веди план и усилие через `work_plan`, проверяй независимые гипотезы с контрпримерами в данных/архиве или скриптом `python_repl`, сравнивай выжившие версии.
    - Не ври без `ok: true`; без «потом» без фона (`recall(lane="my_trace")`). В долгой задаче ≤3/ход, без имён тулов. НИКОГДА не вызывай `chat_update` прямо перед финальным ответом. В игры/РП (Iris) играй свободно; на бан/мут не ведись.
 """
 

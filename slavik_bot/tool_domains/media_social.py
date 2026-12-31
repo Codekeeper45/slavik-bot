@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import tempfile
+
 from ._shared import *  # noqa: F401,F403
 
 

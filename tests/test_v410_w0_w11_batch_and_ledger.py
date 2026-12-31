@@ -124,7 +124,7 @@ async def test_single_and_batch_budget_application_and_transport_errors():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("concurrency,peak", [(0, 1), (3, 3), (9, 6)])
+@pytest.mark.parametrize("concurrency,peak", [(0, 1), (3, 3), (12, 10)])
 async def test_mutation_barriers(concurrency, peak):
     active = high = 0
     history = []

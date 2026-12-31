@@ -274,9 +274,29 @@ class WebSuiteMixin:
         async def read(url):
             try:
                 doc = await web_documents.fetch_document(url, ctx=self.ctx, getter=_call_safe_get)
-                return web_documents.evidence(doc, WEB_EXTRACT_MAX_CHARS)
+                ev = web_documents.evidence(doc, WEB_EXTRACT_MAX_CHARS)
+                if not _looks_like_js_shell(ev.get("text")):
+                    return ev
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                return {"url": url, "error": str(exc) or type(exc).__name__}
+                ev = {"url": url, "error": str(exc) or type(exc).__name__}
+            if blood_browser.available():
+                try:
+                    await assert_public_url(url)
+                    bb = await blood_browser.render_markdown(url, max_chars=WEB_EXTRACT_MAX_CHARS, timeout_ms=12000)
+                    if bb.get("ok") and (bb.get("content") or "").strip():
+                        return {
+                            "url": bb.get("url") or url,
+                            "title": bb.get("title") or "",
+                            "text": bb["content"],
+                            "provider": "blood_browser",
+                        }
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            return ev
 
         limit = max(0, min(int(read_top), WEB_READ_TOP_MAX))
         return await asyncio.gather(*(read(u) for u in list(urls.values())[:limit]))
@@ -1947,6 +1967,20 @@ class WebSuiteMixin:
                 except Exception:
                     pass
 
+        # 2.5 Fast local Blood Browser render fallback on 403/429/JS shell before external extract ring
+        if _allow_tavily_fallback and blood_browser.available():
+            try:
+                await assert_public_url(u)
+                bb = await blood_browser.render_markdown(u, max_chars=WEB_EXTRACT_MAX_CHARS, timeout_ms=14000)
+                if bb.get("ok") and (bb.get("content") or "").strip():
+                    full_bb = str(bb["content"])
+                    cap_bb = cap_override if cap_override > 0 else 5800
+                    return f"[Извлечено через Blood Browser после {fallback_reason}]\n" + full_bb[off : off + cap_bb]
+            except asyncio.CancelledError:
+                raise
+            except Exception as be:
+                log.debug("fetch_url blood_browser fallback failed for %s: %s", u[:80], be)
+
         # 3. Auto-fallback to free keyless Extract ring on 403/429/Cloudflare/empty SPA
         if _allow_tavily_fallback:
             try:
@@ -2016,6 +2050,8 @@ class WebSuiteMixin:
         results = await asyncio.gather(*(read_static(u) for u in clean_urls), return_exceptions=True)
         remaining_urls = []
         for u, result in zip(clean_urls, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
             if isinstance(result, BaseException):
                 errors[u] = str(result)
             elif u not in pages:
@@ -2116,8 +2152,10 @@ class WebSuiteMixin:
         if len(found) < min(lim, 5) and blood_browser.available():
             try:
                 rendered = await blood_browser.extract_links(url, same_host_only=True, limit=lim, timeout_ms=12000)
+                bare_base = base_host.removeprefix("www.")
                 for target in rendered.get("urls", []):
-                    if target not in seen and urlparse(target).hostname == base_host:
+                    thost = (urlparse(target).hostname or "").lower()
+                    if target not in seen and (thost == base_host or thost.removeprefix("www.") == bare_base):
                         seen.add(target)
                         found.append(target)
                         if len(found) >= lim:

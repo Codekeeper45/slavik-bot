@@ -7,7 +7,7 @@ import uuid
 
 from .project_store import ProjectStore
 from .work_sources import index_work, inherit, track
-from .work_state import ACTIVE_IDLE_TTL, WORK_TTL, WorkScope, WorkState, plan_patch
+from .work_state import ACTIVE_IDLE_TTL, ACTIVE_ITEMS_IDLE_TTL, WORK_TTL, WorkScope, WorkState, plan_idle_ttl, plan_patch
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_plans (
@@ -26,7 +26,11 @@ CREATE INDEX IF NOT EXISTS idx_work_batch_scope ON work_batches(chat_id,topic_id
 """
 
 _SCOPE = "chat_id=? AND topic_id=? AND actor_id=?"
-_PLAN = _SCOPE + " AND privacy_scope_json=? AND (expires_at IS NULL OR expires_at>?) AND (state!='active' OR updated_at>?)"
+_PLAN = (
+    _SCOPE
+    + " AND privacy_scope_json=? AND (expires_at IS NULL OR expires_at>?)"
+    + " AND (state!='active' OR updated_at>(CASE WHEN COALESCE(json_array_length(plan_json,'$.items'),0)>0 THEN ? ELSE ? END))"
+)
 _BATCH = _SCOPE + f""" AND ((plan_id='' AND updated_at>?) OR plan_id IN
     (SELECT plan_id FROM work_plans WHERE {_PLAN}))"""
 
@@ -66,7 +70,7 @@ class WorkStore:
         self.db, self.scope = db, scope
 
     def plan_params(self, now):
-        return (*self.scope.key, self.scope.privacy, now, now - ACTIVE_IDLE_TTL)
+        return (*self.scope.key, self.scope.privacy, now, now - ACTIVE_ITEMS_IDLE_TTL, now - ACTIVE_IDLE_TTL)
 
     def batch_params(self, now):
         return (*self.scope.key, now - WORK_TTL, *self.plan_params(now))
@@ -111,20 +115,28 @@ class WorkStore:
             raise ValueError("unexpected_create_revision_or_id")
         closing = args["action"] == "close"
         pid = args.get("plan_id")
+        runtime = getattr(ctx, "project_runtime", None)
+        runtime_pid = getattr(getattr(runtime, "fence", None), "project_id", None) if runtime else None
         implicit = closing and "plan_id" not in args
         if implicit:
-            rows = await self.db.ro_conn.execute_fetchall(
-                f"SELECT * FROM work_plans WHERE {_PLAN} AND state='active' LIMIT 2",
-                self.plan_params(time.time()))
+            if runtime_pid:
+                rows = await self.db.ro_conn.execute_fetchall(
+                    f"SELECT * FROM work_plans WHERE {_PLAN} AND state='delegated' AND project_id=? LIMIT 2",
+                    (*self.plan_params(time.time()), runtime_pid))
+            else:
+                rows = await self.db.ro_conn.execute_fetchall(
+                    f"SELECT * FROM work_plans WHERE {_PLAN} AND state='active' LIMIT 2",
+                    self.plan_params(time.time()))
             if len(rows) != 1:
                 raise ValueError("ambiguous_plan" if rows else "plan_not_found")
             old = unpack(rows[0])
         else:
             old = None if create else await self.read(pid)
         if old:
-            runtime = getattr(ctx, "project_runtime", None)
-            if old["project_id"] and old["project_id"] != getattr(getattr(runtime, "fence", None), "project_id", None):
-                raise ValueError("plan_delegated")
+            is_delegated = bool(old.get("project_id")) or old.get("state") == "delegated"
+            if is_delegated:
+                if not runtime_pid or (old.get("project_id") and old["project_id"] != runtime_pid):
+                    raise ValueError("plan_delegated")
             rev = args.get("expected_revision", old["revision"] if closing else None)
             if type(rev) is not int or rev != old["revision"]:
                 raise ValueError(f"revision_conflict current_revision={old['revision']}")
@@ -143,15 +155,21 @@ class WorkStore:
                 raise ValueError("work_ref_not_found")
         packed = encode(dict(goal=data["goal"], items=data["items"], plan_effort=data["plan_effort"]))
         pid = old["plan_id"] if old else "W-" + uuid.uuid4().hex[:16]
+        new_work_revision = None
         async with ProjectStore(self.db).write() as conn:
             now = time.time()
             if implicit:
-                matches = await conn.execute_fetchall(
-                    f"SELECT plan_id FROM work_plans WHERE {_PLAN} AND state='active' LIMIT 2",
-                    self.plan_params(now))
+                if runtime_pid:
+                    matches = await conn.execute_fetchall(
+                        f"SELECT plan_id FROM work_plans WHERE {_PLAN} AND state='delegated' AND project_id=? LIMIT 2",
+                        (*self.plan_params(now), runtime_pid))
+                else:
+                    matches = await conn.execute_fetchall(
+                        f"SELECT plan_id FROM work_plans WHERE {_PLAN} AND state='active' LIMIT 2",
+                        self.plan_params(now))
                 if len(matches) != 1 or matches[0][0] != pid:
                     raise ValueError("ambiguous_plan" if len(matches) > 1 else "revision_conflict")
-            ttl = ACTIVE_IDLE_TTL if data["state"] == "active" else WORK_TTL
+            ttl = plan_idle_ttl(data)
             fields = (data["state"], packed, data["next_reasoning_effort"], data["resume_effort"], now, now + ttl)
             if create:
                 cursor = await conn.execute(
@@ -170,13 +188,14 @@ class WorkStore:
             await cursor.close()
             if not row:
                 raise ValueError("revision_conflict")
-            runtime = getattr(ctx, "project_runtime", None)
             if runtime and old and old["project_id"]:
                 if not await runtime.store._cas(conn, runtime.fence, "heartbeat_at=?", (now,)):
                     raise ValueError("inactive_project")
-                runtime.facts["work_revision"] = row["revision"]
+                new_work_revision = row["revision"]
             refs = [ref for item in data["items"] for ref in item.get("refs", ())]
             await index_work(conn, ctx, "plan", pid, self.scope, refs)
+        if runtime and new_work_revision is not None:
+            runtime.facts["work_revision"] = new_work_revision
         return unpack(row)
 
     async def bind_proposal(self, pid, revision, mid):

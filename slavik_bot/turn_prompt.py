@@ -395,6 +395,19 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
     skill_routes = await self.memory_engine.skill_resolver.resolve(ts.chat_id, ts.sender_id, topic_id=ts.thread_id or 0)
     from .work_projection import load_work_state, render_work_facts
     work_state = await load_work_state(self.db, ts)
+    dm_msgs_since_proposal: dict[int, int] = {}
+    if ts.is_dm and int(ts.msg_id or 0) > 0 and getattr(self.db, "ro_conn", None) is not None:
+        for _p in work_state.plans.values():
+            _pmid = int(_p.get("proposal_msg_id") or 0)
+            if _p.get("state") == "awaiting_confirmation" and _pmid > 0 and _pmid < int(ts.msg_id):
+                try:
+                    _row = await (await self.db.ro_conn.execute(
+                        "SELECT COUNT(*) FROM messages WHERE chat_id=? AND msg_id>? AND msg_id<?",
+                        (int(ts.chat_id), _pmid, int(ts.msg_id)),
+                    )).fetchone()
+                    dm_msgs_since_proposal[_pmid] = int(_row[0] if _row else 0)
+                except Exception:
+                    pass
     work_facts = render_work_facts(work_state, work_state.scope, reply_to_id=ts.reply_to_id)
     if work_facts:
         ts.dyn_ctx += "\n\n" + work_facts
@@ -541,7 +554,7 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
         affect_pins=tuple(ts.appraisal.pins) if ts.appraisal else (),
         appraisal_stop=bool(ts.affect.stop),
         turn_advisor_mode=str(getattr(ts.affect, "advisor_mode", "none") or ts._helium_advisor_mode or "none"),
-        work_state=work_state, turn_effort=ts.effort,
+        work_state=work_state, turn_effort=ts.effort, dm_msgs_since_proposal=dm_msgs_since_proposal,
         pending_advisor_task=(None if ts._helium_advisor_joined else ts._helium_advisor_task),
         pending_advisor_mode=str(ts._helium_advisor_mode or "none"),
         client=self.client,

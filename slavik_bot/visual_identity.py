@@ -283,7 +283,8 @@ async def command(c, args):
         from .ref_engine import (
             _decode_anchors, _entity_name_matches_query, _entity_names, _entity_traits, _norm_txt, _trait_stems,
         )
-        cur = await c.db.conn.execute(
+        reader = getattr(c.db, "ro_conn", None) or c.db.conn
+        cur = await reader.execute(
             """SELECT slug, name, aliases, namespace, anchor_media_ids, must_have, not_to_confuse_with
                FROM visual_entities WHERE chat_id = ? ORDER BY name ASC""", (c.chat_id,))
         entities = []

@@ -33,7 +33,7 @@ TERRA = "gpt-6.1-terra"
 FLASH = "opencode-go/glm-5.3-flash"
 
 
-def _responses_payload(chat, turn, model):
+def _responses_payload(chat, turn, model, *, route_key=None):
     payload = {
         "model": chat["model"],
         "input": turn.responses_input(chat["messages"], model),
@@ -42,7 +42,11 @@ def _responses_payload(chat, turn, model):
         "include": ["reasoning.encrypted_content"],
         "max_output_tokens": chat["max_tokens"],
     }
-    if not turn.cache_key_disabled and "prompt_cache_key" in chat:
+    cache_disabled = (
+        turn.is_cache_key_disabled(route_key) if route_key is not None and hasattr(turn, "is_cache_key_disabled")
+        else bool(turn.cache_key_disabled)
+    )
+    if not cache_disabled and "prompt_cache_key" in chat:
         payload["prompt_cache_key"] = chat["prompt_cache_key"]
     if chat.get("tools"):
         payload["tools"] = [
@@ -619,11 +623,18 @@ def consume_step_effort(ctx, configured, step, default_effort="medium", *, allow
             elif getattr(ctx, "is_dm", False) and int(getattr(ctx, "msg_id", 0) or 0) > 0:
                 now = time.time()
                 cur_mid = int(ctx.msg_id)
+                dm_counts = getattr(ctx, "dm_msgs_since_proposal", None)
+                def _dm_within_window(p: dict) -> bool:
+                    pmid = int(p.get("proposal_msg_id") or 0)
+                    if pmid <= 0 or cur_mid <= pmid:
+                        return False
+                    if isinstance(dm_counts, dict) and pmid in dm_counts:
+                        return 0 <= int(dm_counts[pmid]) <= 4
+                    return 0 < cur_mid - pmid <= 4
                 resume = next((p["resume_effort"] for p in sorted(work.plans.values(), key=lambda x: -float(x.get("updated_at") or 0))
                                if p["state"] == "awaiting_confirmation" and plan_live(p, time.time())
                                and p["actor_id"] == ctx.sender_id
-                               and int(p.get("proposal_msg_id") or 0) > 0
-                               and 0 < cur_mid - int(p["proposal_msg_id"]) <= 4
+                               and _dm_within_window(p)
                                and (now - float(p.get("updated_at") or 0)) <= 600.0), "")
     return choose_step_effort(configured, default_effort=default_effort, step=step,
                               next_reasoning_effort=requested, resume_effort=resume)

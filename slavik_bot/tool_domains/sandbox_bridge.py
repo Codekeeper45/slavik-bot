@@ -12,6 +12,7 @@ import tempfile
 import urllib.parse
 
 from ._shared import *  # noqa: F401,F403
+from ._shared import _SAFE_FNAME_RE
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 from ..forum_delivery import send_in_topic
 from ..media_gate import sniff_media_kind
@@ -292,15 +293,27 @@ def validate_preview_actions(actions: Optional[Sequence[dict[str, Any]]]) -> lis
 
 def _tts_filename(raw, workspace_only, project):
     base = Path(str(raw or "")).name
-    name = _safe_fname(base, f"vo_{uuid.uuid4().hex[:12]}.ogg")
-    if not Path(name).suffix:
-        name += ".ogg"
-    if base.startswith("."):
-        name = "." + name
-    if project and workspace_only and not name.startswith(("tmp_", ".")):
+    is_dot = base.startswith(".")
+    if is_dot:
+        prefix, body = ".", base[1:]
+    elif project and workspace_only and not base.startswith("tmp_"):
         # Project scans include ordinary workspace files.
-        name = "tmp_" + name
-    return name
+        prefix, body = "tmp_", base
+    else:
+        prefix, body = "", base
+    sanitized = _SAFE_FNAME_RE.sub("_", body).lstrip(".")
+    if not sanitized:
+        return f"{prefix}vo_{uuid.uuid4().hex[:12]}.ogg"
+    suffix = Path(sanitized).suffix
+    if not suffix or len(suffix) > 10:
+        stem, suffix = sanitized, ".ogg"
+    else:
+        stem = sanitized[:-len(suffix)] or f"vo_{uuid.uuid4().hex[:12]}"
+    max_stem = max(8, 80 - len(prefix) - len(suffix))
+    if len(stem) > max_stem:
+        tag = hashlib.sha1(sanitized.encode("utf-8")).hexdigest()[:6]
+        stem = f"{stem[:max(1, max_stem - 7)]}_{tag}"
+    return f"{prefix}{stem}{suffix}"
 
 
 def _voice_result(message, receipt):
@@ -596,7 +609,7 @@ class SandboxBridgeMixin:
                 c.staged_videos.extend(r for r in results if r["kind"] == "video")
             return results[0] if len(results) == 1 else dict(results[0], artifacts=results)
         if method == "web_search":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_web_search(
                 str(args.get("query") or ""),
                 topic=str(args.get("topic") or "general"),
@@ -613,7 +626,7 @@ class SandboxBridgeMixin:
                 read_top=int(args.get("read_top") or 0),
             )
         if method == "web_image_search":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_web_image_search(
                 str(args.get("query") or ""),
                 max_results=int(args.get("max_results") or 6),
@@ -647,7 +660,7 @@ class SandboxBridgeMixin:
                 note=str(args.get("note") or ""),
             )
         if method == "web_extract":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_web_extract(
                 args.get("urls") or [],
                 extract_depth=str(args.get("extract_depth") or "basic"),
@@ -655,7 +668,7 @@ class SandboxBridgeMixin:
                 include_images=bool(args.get("include_images", False)),
             )
         if method == "web_crawl":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_web_crawl(
                 str(args.get("url") or ""),
                 str(args.get("instructions") or ""),
@@ -663,7 +676,7 @@ class SandboxBridgeMixin:
                 limit=int(args.get("limit") or WEB_CRAWL_MAX_PAGES),
             )
         if method == "web_map":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_web_map(
                 str(args.get("url") or ""),
                 instructions=str(args.get("instructions") or ""),
@@ -671,13 +684,13 @@ class SandboxBridgeMixin:
                 limit=int(args.get("limit") or WEB_MAP_MAX_URLS),
             )
         if method == "tavily_api":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_tavily_api(
                 str(args.get("endpoint") or ""),
                 args.get("payload") if isinstance(args.get("payload"), dict) else {},
             )
         if method == "fetch_url":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_fetch_url(str(args.get("url") or ""))
 
         if method == "chat_topics":
@@ -721,7 +734,7 @@ class SandboxBridgeMixin:
                 after=int(args.get("after") or 8),
             )
         if method == "chat_semantic_search":
-            self._consume_rpc_budget("semantic", non_owner_max=2)
+            self._consume_rpc_budget("semantic", non_owner_max=6, owner_max=16)
             scan = await self._do_chat_ant_search(
                 str(args.get("query") or ""),
                 int(args.get("limit") or 2000),
@@ -742,12 +755,12 @@ class SandboxBridgeMixin:
             return await click_message_button(c, message_id=int(args.get("message_id") or 0), button_text=str(args.get("button_text") or ""), row=int(args.get("row") if args.get("row") is not None else -1), col=int(args.get("col") if args.get("col") is not None else -1))
 
         if method == "vision":
-            self._consume_rpc_budget("vision", non_owner_max=5)
+            self._consume_rpc_budget("vision", non_owner_max=10, owner_max=20)
             return await self._do_inspect_image(args.get("target"), str(args.get("question") or ""),
                                                 view=str(args.get("view") or "describe"))
 
         if method == "render_html_browser":
-            self._consume_rpc_budget("vision", non_owner_max=8, owner_max=20)
+            self._consume_rpc_budget("vision", non_owner_max=10, owner_max=20)
             return await self._do_render_html_browser(
                 path=str(args.get("path") or ""),
                 output=str(args.get("output") or ""),
@@ -759,7 +772,7 @@ class SandboxBridgeMixin:
             )
 
         if method == "ocr_vlm":
-            self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
+            self._consume_rpc_budget("vision", non_owner_max=10, owner_max=20)
             tgt = args.get("target")
             raw_b, mime_o = b"", "image/jpeg"
             mid_o = 0
@@ -791,7 +804,7 @@ class SandboxBridgeMixin:
             )
 
         if method == "inspect_pdf":
-            self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
+            self._consume_rpc_budget("vision", non_owner_max=10, owner_max=20)
             tgt_p = args.get("target")
             raw_p, fname_p = b"", "document.pdf"
             mid_p = 0
@@ -837,7 +850,7 @@ class SandboxBridgeMixin:
             return loc_txt or str(pdf_res.get("error") or "Не удалось разобрать PDF.")
 
         if method == "llm":
-            self._consume_rpc_budget("llm", non_owner_max=5)
+            self._consume_rpc_budget("llm", non_owner_max=8, owner_max=20)
             # Never honor arbitrary model selection from sandbox code (defense-in-depth cost/privilege control)
             mdl = c.chat.get("aux_model_override") or await c.db.get_setting(
                 "aux_model", c.settings.default_aux_model
@@ -1069,7 +1082,10 @@ class SandboxBridgeMixin:
                 reserved.add(name)
                 async with sem:
                     try:
-                        row = await self._sandbox_rpc("tts_to_file", dict(item, filename=name, workspace_only=workspace))
+                        row = await self._sandbox_rpc(
+                            "tts_to_file",
+                            dict(item, filename=name, workspace_only=workspace, _canonical_filename=True),
+                        )
                     except Exception as exc:
                         row = dict(ok=False, error=public_error(exc), error_type=type(exc).__name__)
                     return dict(row, index=index)
@@ -1133,7 +1149,8 @@ class SandboxBridgeMixin:
             if not ogg or (explicit_v and actual != voice):
                 return dict(facts, ok=False, error="voice_mismatch" if ogg else "empty_audio")
             workspace = bool(args.get("workspace_only"))
-            fname = _tts_filename(args.get("filename"), workspace, project_output)
+            raw_fn = args.get("filename")
+            fname = str(raw_fn) if args.get("_canonical_filename") and raw_fn else _tts_filename(raw_fn, workspace, project_output)
             if project_output and not workspace and not fname.startswith(("tmp_", ".")):
                 staged_voice = await service.save(ogg, provider, actual, fname)
                 return {**staged_voice, **facts}
@@ -1156,7 +1173,7 @@ class SandboxBridgeMixin:
             if is_local_src:
                 self._consume_rpc_budget("local_media", non_owner_max=24, owner_max=40)
             else:
-                self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+                self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             s0 = max(0.0, float(args.get("start_sec") or 0.0))
             e0 = max(0.0, float(args.get("end_sec") or 0.0))
             max_h = int(args.get("max_height") or 720)
@@ -1241,7 +1258,7 @@ class SandboxBridgeMixin:
             }
 
         if method == "search_music":
-            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await search_music_tracks(
                 str(args.get("query") or ""),
                 limit=int(args.get("limit") or 6),
@@ -1250,7 +1267,7 @@ class SandboxBridgeMixin:
             )
 
         if method == "download_audio":
-            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             q_or_u = str(args.get("query_or_url") or args.get("source") or args.get("query") or "").strip()
             if not q_or_u:
                 raise ValueError("Укажи query_or_url (ссылку YouTube/SoundCloud/TikTok/IG/X/MP3 или поисковый запрос трека)")
@@ -1292,7 +1309,7 @@ class SandboxBridgeMixin:
             }
 
         if method == "inspect_video":
-            self._consume_rpc_budget("vision", non_owner_max=6, owner_max=15)
+            self._consume_rpc_budget("vision", non_owner_max=10, owner_max=20)
             return await self._do_inspect_video(
                 message_id=int(args.get("message_id") or 0),
                 url=str(args.get("url") or "").strip(),
@@ -1304,7 +1321,7 @@ class SandboxBridgeMixin:
             )
 
         if method == "youtube_find_windows":
-            self._consume_rpc_budget("web", non_owner_max=6, owner_max=15)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await find_youtube_timecode_windows(
                 str(args.get("url") or ""),
                 str(args.get("query") or ""),
@@ -1313,7 +1330,7 @@ class SandboxBridgeMixin:
             )
 
         if method == "fetch_synced_lyrics":
-            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             from ..archive_clips import fetch_synced_lyrics
             return await fetch_synced_lyrics(str(args.get("title") or ""), str(args.get("artist") or ""))
 
@@ -1337,7 +1354,7 @@ class SandboxBridgeMixin:
 
         if method == "fetch_archive_words":
             # One RPC for a whole phrase/dialogue (not one download_media per word: those cap at 8 a turn)
-            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             from .toster_archive import TosterArchive, chat_allowed as _ta_ok
             from ..archive_clips import make_hooks, prepare_word_clips
 
@@ -2560,7 +2577,7 @@ class SandboxBridgeMixin:
             }
 
         if method in ("fetch_file", "download_file"):
-            self._consume_rpc_budget("web", non_owner_max=6, owner_max=15)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             url = str(args.get("url") or "").strip()
             if not url.startswith(("http://", "https://")):
                 raise ValueError("Укажи корректный http/https URL файла")
@@ -2638,7 +2655,7 @@ class SandboxBridgeMixin:
                 raise RuntimeError("нарезатор моментов недоступен")
             aud_mdl = c.chat.get("audio_model_override") or c.settings.default_audio_model
             if method == "media_index":
-                self._consume_rpc_budget("media_index", non_owner_max=1, owner_max=3)
+                self._consume_rpc_budget("media_index", non_owner_max=3, owner_max=8)
                 running = sum(1 for t in sm._tasks.values() if not t.done())
                 if running >= 2:
                     raise RuntimeError("уже идут 2 индексации, дождись их (media_status)")
@@ -2670,7 +2687,7 @@ class SandboxBridgeMixin:
                     key, str(args.get("query") or ""), top=int(args.get("top") or 3),
                     chat_id=c.chat_id, audio_model=aud_mdl,
                 )
-            self._consume_rpc_budget("media_clip", non_owner_max=2, owner_max=6)
+            self._consume_rpc_budget("media_clip", non_owner_max=6, owner_max=16)
             fname = _safe_fname(args.get("filename"), f"clip_{uuid.uuid4().hex[:6]}.mp4")
             if not fname.endswith(".mp4"):
                 fname += ".mp4"
@@ -2790,7 +2807,7 @@ class SandboxBridgeMixin:
             )
 
         if method == "web_digest_link":
-            self._consume_rpc_budget("web", non_owner_max=8, owner_max=20)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             aux_mdl = c.chat.get("aux_model_override") or await c.db.get_setting("aux_model", c.settings.default_aux_model)
             return await digest_link(
                 c.llm,
@@ -2866,7 +2883,7 @@ class SandboxBridgeMixin:
                 return {"ok": True, "raw": str(raw_d or "")}
 
         if method == "reverse_image_search":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             return await self._do_reverse_image_search(
                 source_msg_id=int(args.get("source_msg_id") or 0),
                 media_id=int(args.get("media_id") or 0),
@@ -2903,7 +2920,7 @@ class SandboxBridgeMixin:
             return await identify_audio_track(raw_a)
 
         if method == "video_search":
-            self._consume_rpc_budget("web", non_owner_max=10)
+            self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             from ..media_identify import search_videos_ytdlp
 
             return await search_videos_ytdlp(
@@ -2916,7 +2933,7 @@ class SandboxBridgeMixin:
             return await self._execute_inner("chat_analytics", args)
 
         if method == "style_consult":
-            self._consume_rpc_budget("llm", non_owner_max=5)
+            self._consume_rpc_budget("llm", non_owner_max=8, owner_max=20)
             return await self._execute_inner("style_consult", args)
 
         if method == "get_dossier":

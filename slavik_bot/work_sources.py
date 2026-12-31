@@ -126,8 +126,9 @@ def regular_file(root, path):
     parts = path.removeprefix("/workspace/").split("/")
     if any(p in ("", ".", "..") for p in parts):
         raise ValueError("invalid_artifact_path")
+    canonical_root = Path(root).resolve(strict=True)
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    fd = os.open(root, flags)
+    fd = os.open(canonical_root, flags)
     try:
         for part in parts[:-1]:
             child = os.open(part, flags, dir_fd=fd)
@@ -136,7 +137,7 @@ def regular_file(root, path):
         with os.fdopen(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (
-                    Path(f"/proc/self/fd/{stream.fileno()}").resolve() != Path(root).absolute().joinpath(*parts)):
+                    Path(f"/proc/self/fd/{stream.fileno()}").resolve() != canonical_root.joinpath(*parts)):
                 raise ValueError("unsafe_artifact")
             yield stream, fd, parts[-1]
     finally:
@@ -150,11 +151,17 @@ def fingerprint(root, path):
 
 def remove_files(files, sandbox_root=None):
     errors = 0
+    sb_resolved = Path(sandbox_root).resolve() if sandbox_root is not None else None
     for root, path, digest in files:
         # A restored or Shadow DB can contain paths from a different installation.
-        if sandbox_root is not None and (Path(root).parent.absolute() != Path(sandbox_root).absolute()
-                                         or not Path(root).name.startswith("chat_")):
-            continue
+        if sb_resolved is not None:
+            root_path = Path(root)
+            try:
+                root_parent = root_path.resolve().parent
+            except OSError:
+                root_parent = root_path.parent.resolve()
+            if root_parent != sb_resolved or not root_path.name.startswith("chat_"):
+                continue
         try:
             with regular_file(root, path) as (stream, fd, name):
                 if hashlib.file_digest(stream, "sha256").hexdigest() == digest and os.path.samestat(
@@ -216,12 +223,18 @@ async def erase_locked(conn, cid, uid):
         "SELECT batch_id FROM work_batches WHERE plan_id" + inside, (ids("plan"),)))
     objects.update(("project", r[0]) for r in await conn.execute_fetchall(
         "SELECT project_id FROM project_handoffs WHERE plan_id" + inside, (ids("plan"),)))
+    objects.update(("project", r[0]) for r in await conn.execute_fetchall(
+        "SELECT project_id FROM project_handoffs WHERE actor_id=? AND (?=0 OR chat_id=?)", (uid, cid, cid)))
     files = await conn.execute_fetchall(
         "SELECT root,path,sha256 FROM work_artifacts WHERE root!='' AND artifact_id" + inside, (ids("artifact"),))
     for table, kind, key in (("work_plans","plan","plan_id"), ("work_batches","batch","batch_id"),
                              ("work_artifacts","artifact","artifact_id"), ("research_steps","research","id"),
                              ("outcome_candidates","candidate","candidate_id")):
         await conn.execute(f"DELETE FROM {table} WHERE {key}" + inside, (ids(kind),))
+    await conn.execute(
+        "DELETE FROM project_handoffs WHERE (actor_id=? AND (?=0 OR chat_id=?)) OR plan_id" + inside,
+        (uid, cid, cid, ids("plan")),
+    )
     await conn.executemany("DELETE FROM work_sources WHERE object_type=? AND object_id=?", objects)
     return objects, files
 
