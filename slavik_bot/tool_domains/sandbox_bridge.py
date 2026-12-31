@@ -290,6 +290,46 @@ def validate_preview_actions(actions: Optional[Sequence[dict[str, Any]]]) -> lis
     return result
 
 
+def _tts_filename(raw, workspace_only, project):
+    base = Path(str(raw or "")).name
+    name = _safe_fname(base, f"vo_{uuid.uuid4().hex[:12]}.ogg")
+    if not Path(name).suffix:
+        name += ".ogg"
+    if base.startswith("."):
+        name = "." + name
+    if project and workspace_only and not name.startswith(("tmp_", ".")):
+        # Project scans include ordinary workspace files.
+        name = "tmp_" + name
+    return name
+
+
+def _voice_result(message, receipt):
+    data = {}
+    if isinstance(message, dict):
+        data = message
+        message = json.dumps(message, ensure_ascii=False)
+    elif isinstance(message, str) and message.lstrip().startswith("{"):
+        try:
+            data = json.loads(message)
+        except ValueError:
+            pass
+    text = str(message or "")
+    data.update(receipt)
+    if data.get("ok") is False:
+        status = "failed"
+    elif data.get("status") in ("queued", "staged", "delivered"):
+        status = data["status"]
+    elif data.get("artifact_id") and data.get("path"):
+        status = "staged"
+    elif text.startswith(("Голосовое доставлено в чат", "Голосовое отправлено")):
+        status = "delivered"
+    elif text.startswith("Длинное/многоголосое голосовое запущено в фоне"):
+        status = "queued"
+    else:
+        status = "failed"
+    return dict(data, ok=status != "failed", status=status, message=text, result=text)
+
+
 class SandboxBridgeMixin:
     async def _art_inputs(self, args):
         """Snapshot only caller-visible inputs. Keep mixed file/portrait lists in caller order."""
@@ -523,7 +563,9 @@ class SandboxBridgeMixin:
             from ..batch_manifest import batch_rpc
             location = getattr(c.sandbox, "workspace_location", None)
             root = location(scope_for(c), is_owner=c.is_owner) if location else self._ws_root()
-            return await batch_rpc(c, method, args, root)
+            target = getattr(c, "output_target", None)
+            artifacts = target.artifacts_dir if isinstance(target, ProjectTarget) else None
+            return await batch_rpc(c, method, args, root, artifacts)
         if method == "stage_media":
             return await self._do_stage_media(args)
         if method in ("look", "observe"):
@@ -1009,53 +1051,69 @@ class SandboxBridgeMixin:
                 "results": results,
             }
 
+        if method == "tts_to_files":
+            items = args.get("items")
+            if not isinstance(items, list) or not items:
+                raise ValueError("invalid_tts_items")
+            limit = max(1, min(4, int(args.get("concurrency", 3))))
+            sem = asyncio.Semaphore(limit)
+            reserved = set()
+
+            async def render_item(index, item):
+                if not isinstance(item, dict):
+                    return dict(ok=False, index=index, error="invalid_tts_item")
+                workspace = bool(args.get("workspace_only") or item.get("workspace_only"))
+                name = _tts_filename(item.get("filename"), workspace, project_output)
+                if name in reserved:
+                    return dict(ok=False, index=index, error="duplicate_filename", filename=name)
+                reserved.add(name)
+                async with sem:
+                    try:
+                        row = await self._sandbox_rpc("tts_to_file", dict(item, filename=name, workspace_only=workspace))
+                    except Exception as exc:
+                        row = dict(ok=False, error=public_error(exc), error_type=type(exc).__name__)
+                    return dict(row, index=index)
+
+            results = await asyncio.gather(*(render_item(i, item) for i, item in enumerate(items)))
+            succeeded = sum(bool(r.get("ok")) for r in results)
+            return dict(ok=succeeded == len(items), succeeded=succeeded, failed=len(items) - succeeded,
+                        concurrency=limit, results=results)
+
         if method == "tts_to_file":
             if not c.chat.get("allow_voice", 1):
                 raise RuntimeError("Озвучка отключена в этом чате")
             txt = str(args.get("text") or "").strip()
             if not txt:
                 raise ValueError("Пустой текст для tts_to_file")
-            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_fish_voice_id, is_unvoiced_toster_character, resolve_fish_character_voice
+            self._consume_rpc_budget("tts", non_owner_max=24, owner_max=96)
+            from ..fish_voice import DEFAULT_FISH_VOICE_ID, is_unvoiced_toster_character, lookup_fish_voice
             from ..gemini_tts import is_gemini_voice, resolve_gemini_voice
             from ..video_meme import probe_video_info
 
             explicit_v = str(args.get("voice_id") or "").strip()
-            # Resolve verified Neuroshow character names ('Гемини', 'Гемма', 'Клод', 'Тостер'...) BEFORE live Fish search!
-            if explicit_v and not is_fish_voice_id(explicit_v) and not is_gemini_voice(explicit_v):
-                _cast_id = resolve_fish_character_voice(explicit_v)
-                if _cast_id:
-                    explicit_v = _cast_id
-                elif is_unvoiced_toster_character(explicit_v):
-                    return {
-                        "ok": False,
-                        "no_verified_voice": True,
-                        "error": (
-                            f"У персонажа «{explicit_v}» нет верифицированного голоса на Fish Audio — "
-                            "чужим голосом не подменяю. Используй реальные слова персонажа из архива "
-                            "или передай явный hex voice_id из search_voices()."
-                        ),
-                    }
+            if is_unvoiced_toster_character(explicit_v):
+                return dict(ok=False, no_verified_voice=True, error="no_verified_voice", requested_voice=explicit_v)
             chat_v = str(c.chat.get("voice_override") or "").split("|", 1)[0].strip()
             p_voice = str((c.persona or {}).get("voice_id") or "").strip()
             global_prov = (await c.db.get_setting("tts_provider", c.settings.default_tts_provider) or "fish").strip().lower()
             global_voice = (await c.db.get_setting("tts_voice", c.settings.default_tts_voice) or DEFAULT_FISH_VOICE_ID).strip()
             raw_v = explicit_v or chat_v or p_voice or global_voice
-            fish_ok = bool(c.fish and getattr(c.fish, "available", False))
-            if is_fish_voice_id(raw_v) and fish_ok:
-                prov, voice = "fish", raw_v
-            elif is_gemini_voice(raw_v) and c.llm.gemini_tts.available:
-                prov, voice = "gemini", resolve_gemini_voice(raw_v, default="Puck")["name"]
-            elif fish_ok and (global_prov == "fish" or explicit_v):
+            fish_ok = bool(getattr(c.fish, "available", False))
+            gemini_ok = bool(getattr(getattr(c.llm, "gemini_tts", None), "available", False))
+            if raw_v.startswith(("ru-", "kk-", "uk-", "en-")):
+                prov, voice = "edge", raw_v
+            elif is_gemini_voice(raw_v) and gemini_ok:
+                prov, voice = "gemini", resolve_gemini_voice(raw_v)["name"]
+            elif explicit_v or fish_ok and global_prov == "fish":
                 prov = "fish"
-                if explicit_v and not is_fish_voice_id(explicit_v):
-                    hits = await c.fish.search(query=explicit_v, language="ru", limit=3)
-                    voice = hits[0]["voice_id"] if hits else (global_voice if is_fish_voice_id(global_voice) else DEFAULT_FISH_VOICE_ID)
-                else:
-                    voice = global_voice if is_fish_voice_id(global_voice) else DEFAULT_FISH_VOICE_ID
-            elif c.llm.gemini_tts.available:
-                prov, voice = "gemini", resolve_gemini_voice(raw_v, default="Puck")["name"]
+                voice = await lookup_fish_voice(raw_v, c.fish)
+                if explicit_v and not voice:
+                    return dict(ok=False, error="voice_not_found", requested_voice=explicit_v, catalog_hits=0)
+                voice = voice or DEFAULT_FISH_VOICE_ID
+            elif gemini_ok:
+                prov, voice = "gemini", resolve_gemini_voice(raw_v)["name"]
             else:
-                prov, voice = global_prov or "edge", raw_v or DEFAULT_FISH_VOICE_ID
+                prov, voice = global_prov or "edge", raw_v
             from ..tools import VoiceRenderService
             service = VoiceRenderService(c, target_for(c))
             ogg, tts_meta = await service.render(
@@ -1067,22 +1125,25 @@ class SandboxBridgeMixin:
                 pace=str(args.get("pace") or ""),
                 accent=str(args.get("accent") or ""),
             )
-            fname = _safe_fname(args.get("filename"), f"vo_{uuid.uuid4().hex[:8]}.ogg")
-            if not Path(fname).suffix:
-                fname += ".ogg"
-            if project_output:
-                return await service.save(ogg, tts_meta.get("provider") or prov, tts_meta.get("voice") or voice, fname)
+            provider = tts_meta.get("provider") or prov
+            actual = tts_meta.get("voice") or voice
+            model = tts_meta.get("model") or (c.settings.fish_audio_model if provider == "fish" else provider)
+            facts = dict(provider=provider, voice=actual, voice_id=actual, resolved_voice_id=actual,
+                         model=model, requested_voice=explicit_v)
+            if not ogg or (explicit_v and actual != voice):
+                return dict(facts, ok=False, error="voice_mismatch" if ogg else "empty_audio")
+            workspace = bool(args.get("workspace_only"))
+            fname = _tts_filename(args.get("filename"), workspace, project_output)
+            if project_output and not workspace and not fname.startswith(("tmp_", ".")):
+                staged_voice = await service.save(ogg, provider, actual, fname)
+                return {**staged_voice, **facts}
             dest = c.sandbox.resolve_workspace_path(scope_for(c), fname, is_owner=c.is_owner, for_write=True)
             safe_write_workspace(dest, ogg, root=self._ws_root())
             info_a = await probe_video_info(dest)
-            return {
-                "ok": True,
-                "path": f"/workspace/{dest.name}",
-                "duration": round(float(info_a.get("duration") or 0.0), 2),
-                "size_bytes": len(ogg),
-                "provider": tts_meta.get("provider") or prov,
-                "voice": tts_meta.get("voice") or voice,
-            }
+            duration = info_a.get("duration")
+            return dict(facts, ok=True, path=f"/workspace/{dest.name}", bytes=len(ogg), size_bytes=len(ogg),
+                        sha256=hashlib.sha256(ogg).hexdigest(), duration_sec=duration,
+                        duration=round(float(duration or 0), 2))
 
         if method == "download_media":
             src = args.get("source")
@@ -1606,15 +1667,9 @@ class SandboxBridgeMixin:
             is_voice = bool(args.get("voice_note", False))
             if is_voice and not c.chat.get("allow_voice", 1):
                 raise RuntimeError("Голосовые выключены в этом чате")
-            # Validate voice_note bytes strictly (audio-only containers: Ogg Opus/Vorbis without video, MP3, FLAC, RIFF..WAVE — NEVER RIFF..AVI/WEBP!)
-            is_real_audio = is_voice and (
-                (data[:4] == b"OggS" and b"theora" not in data[:512].lower() and b"\x80theora" not in data[:512])
-                or data[:3] == b"ID3"
-                or data[:4] == b"fLaC"
-                or (data[:4] == b"RIFF" and data[8:12] == b"WAVE")
-            )
-            if is_voice and not is_real_audio:
-                is_voice = False
+            voice_requested = is_voice
+            is_voice = (voice_requested and data.startswith(b"OggS") and b"OpusHead" in data[:512]
+                        and b"theora" not in data[:512].lower())
             f_sha = hashlib.sha256(data).hexdigest()
             if f_sha in c.sent_file_hashes_in_turn:
                 return {
@@ -1776,8 +1831,8 @@ class SandboxBridgeMixin:
                         "error": f"В этом чате Telegram запретил отправку данного типа медиа ({type(send_err).__name__}). Ответь текстом.",
                     }
                 raise
-            if browser_file and not sent_id:
-                return {"ok": False, "error": "Telegram не вернул ID. Перед повтором проверь историю чата."}
+            if not sent_id:
+                return {"ok": False, "error": "missing_telegram_message_id"}
             self._record_media_send()
             mtype = "voice" if is_voice else ("gif" if is_gif_video else ("photo" if method == "send_photo" else "document"))
             if img_mime and mtype == "document" and not force_original:
@@ -1866,6 +1921,11 @@ class SandboxBridgeMixin:
                 except Exception:
                     pass
             out_send: dict[str, Any] = {"ok": True, "sent_msg_id": sent_id, "caption_sent": bool(cap)}
+            if method == "send_file":
+                audio = fp.suffix.lower() in AUDIO_EXTS and not force_original and not is_gif_video
+                out_send["delivered_as"] = "voice_note" if is_voice else "audio" if audio else mtype
+                if voice_requested and not is_voice:
+                    out_send["voice_note_fallback_reason"] = "not_ogg_opus"
             if _replace_mid > 0:
                 out_send["replaced_msg_id"] = int(sent_id)
             return out_send
@@ -1961,6 +2021,7 @@ class SandboxBridgeMixin:
             return {"ok": False, "error": "RefEngine unavailable"}
 
         if method == "send_voice":
+            receipt = {}
             out_sv = await self._do_send_voice(
                 str(args.get("text") or ""),
                 str(args.get("voice_id") or ""),
@@ -1969,11 +2030,9 @@ class SandboxBridgeMixin:
                 pace=str(args.get("pace") or ""),
                 accent=str(args.get("accent") or ""),
                 speakers=args.get("speakers") if isinstance(args.get("speakers"), list) else None,
+                receipt=receipt,
             )
-            if project_output:
-                return json.loads(out_sv)
-            ok_sv = str(out_sv or "").startswith("Голосовое отправлено")
-            return {"ok": ok_sv, "result": out_sv}
+            return _voice_result(out_sv, receipt)
 
         if method == "send_sticker":
             return {"result": await self._send_sticker_by_id(

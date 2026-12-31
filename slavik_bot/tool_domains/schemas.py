@@ -1176,12 +1176,10 @@ from ..work_state import EFFORTS, ITEM_STATES, PLAN_STATES
 
 WORK_PLAN = _schema(
     "work_plan",
-    "КОГДА: составной/многошаговый заказ, серия 1..N, загадка/проверка нескольких гипотез или предложенный план "
-    "(state='awaiting_confirmation' + resume_effort='high'). Через next_reasoning_effort='high' повышай глубину "
-    "размышления на следующем шаге (когда режим auto). Изменения по plan_id и expected_revision; items — patch по id. "
-    "Серии в Python: api.batch_create(items,title='',plan_id=''), batch_record_many, batch_status.",
+    "Составной заказ, серия 1..N или проверка гипотез. Изменения по plan_id и expected_revision, items — patch по id. "
+    "complete/cancel без ID для единственного активного плана. Серии в Python: api.batch_create, batch_record_many, batch_status.",
     {
-        "action": {"type": "string", "enum": ["create", "read", "update", "suspend", "resume", "close"]},
+        "action": {"type": "string", "enum": ["create", "read", "update", "suspend", "resume", "close", "complete", "cancel"]},
         "plan_id": {"type": "string"}, "expected_revision": {"type": "integer"},
         "goal": {"type": "string"}, "state": {"type": "string", "enum": list(PLAN_STATES)},
         "items": {"type": "array", "items": {"type": "object", "required": ["id"], "properties": {
@@ -1189,6 +1187,7 @@ WORK_PLAN = _schema(
             "status": {"type": "string", "enum": list(ITEM_STATES)}, "expected_count": {"type": "integer"},
             "refs": {"type": "array", "items": {"type": "string"}},
         }}},
-        "next_reasoning_effort": {"type": "string", "enum": list(EFFORTS), "description": "Глубина мышления следующего шага (high — сложный анализ/загадка)."},
+        "next_reasoning_effort": {"type": "string", "enum": list(EFFORTS), "description": "В auto действует до конца активного плана в этом ходе или однократно (once)."},
+        "effort_scope": {"type": "string", "enum": ["plan", "once"]},
         "resume_effort": {"type": "string", "enum": list(EFFORTS), "description": "Глубина шага 0 при продолжении плана в следующем ходе."},
     }, ["action"])

@@ -218,7 +218,7 @@ def test_r25_13_send_voice_records_explicit_delivery_status():
             res = await ex._do_send_voice("Привет проверка", voice_id="a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4")
         finally:
             end_call_scratch(tok)
-        assert "Голосовое отправлено" in res
+        assert res.startswith("Голосовое доставлено в чат")
         assert "msg_id=#819900" in res
         assert scratch.ok is True
         assert scratch.side_effects.get("delivery_status") == "delivered"

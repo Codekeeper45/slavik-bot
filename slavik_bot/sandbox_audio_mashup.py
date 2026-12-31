@@ -10,6 +10,7 @@ Extracted from sandbox_video_helpers.py to keep every module cleanly under 2,000
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import re
 import shutil
 import subprocess
@@ -817,49 +818,47 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         def_gap = max(0.0, min(2.0, float(gap_sec or 0.0)))
         sr = 48000
 
-        with tempfile.TemporaryDirectory(prefix="mvoice_") as td:
+        with tempfile.TemporaryDirectory(prefix="mvoice_") as td, ExitStack() as cleanup:
             td_p = Path(td)
             placed: list[tuple[Any, float, float, dict[str, Any]]] = []
             cursor = 0.0
 
-            for idx, item in enumerate(lines[:24]):
-                if not isinstance(item, dict):
-                    continue
-                txt = str(item.get("text") or "").strip()
-                if not txt:
-                    continue
+            requests = []
+            batch_id = uuid.uuid4().hex[:12]
+            for idx, raw in enumerate(lines[:24]):
+                item = raw if isinstance(raw, dict) else {}
+                filename = f"tmp_mv_{batch_id}_{idx:02d}.ogg"
+                cleanup.callback(self._ws_resolve(filename).unlink, missing_ok=True)
+                requests.append(dict(
+                    text=str(item.get("text") or "").strip(), filename=filename,
+                    voice_id=str(item.get("voice_id") or item.get("voice") or item.get("speaker") or item.get("name") or ""),
+                    **{key: str(item.get(key) or "") for key in ("style", "scene", "pace", "accent")},
+                ))
+            batch = self.tts_to_files(requests, concurrency=4, workspace_only=True)
+            results = batch["results"]
+            counts = dict(total_lines=len(lines), synthesized_lines=batch["succeeded"],
+                          truncated_lines=len(lines) - len(requests))
+            if not batch["ok"] or len(results) != len(requests):
+                return dict(counts, ok=False, error="line_synthesis_failed", results=results)
+            for idx, res_tts in enumerate(results):
+                item = lines[idx]
+                txt = requests[idx]["text"]
                 spk = str(item.get("speaker") or item.get("name") or f"Speaker{idx + 1}").strip()
-                vid = str(item.get("voice_id") or item.get("voice") or spk).strip()
-                fn_tmp = f"tmp_mv_{idx:02d}.ogg"
-                res_tts = self.tts_to_file(
-                    text=txt,
-                    filename=fn_tmp,
-                    voice_id=vid,
-                    style=str(item.get("style") or ""),
-                    scene=str(item.get("scene") or ""),
-                    pace=str(item.get("pace") or ""),
-                    accent=str(item.get("accent") or ""),
-                )
-                if not res_tts.get("ok") or not res_tts.get("path"):
-                    return {"ok": False, "error": f"Сбой озвучки реплики #{idx + 1} ({spk}): {res_tts.get('error') or 'ошибка TTS'}"}
+                vid = requests[idx]["voice_id"]
                 src_p = self._ws_resolve(res_tts["path"])
                 raw_wav = td_p / f"line_{idx:02d}.wav"
                 rr_dec = self.ffmpeg_run(
                     ["-i", str(src_p), "-vn", "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(raw_wav)],
                     timeout=30,
                 )
-                try:
-                    src_p.unlink(missing_ok=True)
-                except OSError:
-                    pass
                 if not rr_dec["ok"] or not raw_wav.is_file():
-                    return {"ok": False, "error": f"Сбой декодирования реплики #{idx + 1} ({spk})."}
+                    return dict(counts, ok=False, error="line_decode_failed", index=idx, results=results)
 
                 with _wave.open(str(raw_wav), "rb") as wf:
                     raw_bytes = wf.readframes(wf.getnframes())
                 pcm = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32).reshape(-1, 2) / 32768.0
                 if pcm.shape[0] < int(sr * 0.05):
-                    continue
+                    return dict(counts, ok=False, error="short_clip", index=idx, results=results)
 
                 # Trim leading/trailing dead codec silence while keeping a 25ms natural cushion
                 env = np.max(np.abs(pcm), axis=1)
@@ -895,7 +894,9 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
                 cursor = en_t + max(0.0, pa)
                 placed.append((pcm, st_t, en_t, {
                     "speaker": spk,
-                    "voice_id": str(res_tts.get("voice") or vid),
+                    "voice_id": str(res_tts.get("resolved_voice_id") or res_tts.get("voice") or vid),
+                    "provider": res_tts.get("provider"),
+                    "sha256": res_tts.get("sha256"),
                     "model": str(res_tts.get("model") or ""),
                     "text": txt,
                     "start_sec": round(st_t, 2),
@@ -943,6 +944,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         return {
             "ok": True,
             "path": str(d_p),
+            **counts,
             "lines_count": len(placed),
             "duration": round(float(info_out.get("duration") or total_dur), 2),
             "elapsed_sec": round(time.monotonic() - t0, 2),
@@ -972,7 +974,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
 
         with tempfile.TemporaryDirectory(prefix="dub_") as td:
             td_p = Path(td)
-            mv_path = self._ws_resolve("tmp_dub_voices.ogg")
+            mv_path = self._ws_resolve(f"tmp_dub_{uuid.uuid4().hex}.ogg")
             mv = self.build_multivoice_track(lines, mv_path, gap_sec=gap_sec, normalize=True)
             if not mv.get("ok"):
                 return mv
@@ -1035,6 +1037,7 @@ class SandboxAudioMashupMixin(SandboxVideoHelpersMixin):
         return {
             "ok": True,
             "path": str(d_p),
+            **{k: mv[k] for k in ("total_lines", "synthesized_lines", "truncated_lines")},
             "lines_count": mv.get("lines_count", 0),
             "timeline": mv.get("timeline", []),
             "elapsed_sec": round(time.monotonic() - t0, 2),

@@ -1134,10 +1134,12 @@ class SandboxManager:
                 bits.append(f"cgCPU {float(res['cgroup_cpu_sec']):.1f}с")
             bits.append(f"PIDs {pids_c}/{pids_l}")
             bits.append(f"/tmp {tmp_u:.0f}/{tmp_l} МБ")
-            if mem_pct >= 75.0:
-                warns.append("RAM >75% — удали тяжёлые переменные (del ...; gc.collect()) или сбрось на /workspace")
+            pressure = "high" if mem_pct >= 90 else "elevated" if mem_pct >= 75 else "normal"
+            bits.append(f"ram_used_mb={mem_u} ram_limit_mb={mem_lim} ram_pct={mem_pct} ram_pressure={pressure}")
+            if mem_pct > 75:
+                warns.append("RAM >75%")
             if tmp_l > 0 and (tmp_u / tmp_l) >= 0.75:
-                warns.append("/tmp >75% — почисти временные файлы в /tmp")
+                warns.append("/tmp ≥75%")
 
         bits.append(f"/workspace {ws_used:.1f}/{ws_lim} МБ ({ws_files}/{ws_flim} файлов)")
         bits.append(f"шаг {exec_s:.1f}с (CPU {cpu_s:.1f}/{cpu_l}с, RPC {rpc_u}/{rpc_l} за {rpc_ws:.1f}/{rpc_bl}с)")
@@ -1147,7 +1149,7 @@ class SandboxManager:
         if heavy and not res.get("reset"):
             bits.append("крупные var: " + ", ".join(str(x) for x in heavy[:4]))
         if (ws_lim > 0 and (ws_used / ws_lim) >= 0.75) or ws_files >= int(ws_flim * 0.8):
-            warns.append("/workspace >75% — удали ненужные файлы")
+            warns.append("workspace_pressure=elevated")
 
         out = "[СРЕДА КОНТЕЙНЕРА: " + " | ".join(bits) + "]"
         if warns:

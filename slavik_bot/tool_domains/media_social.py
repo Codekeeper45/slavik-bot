@@ -341,31 +341,12 @@ class MediaSocialMixin:
 
         # Hard guard: NEVER reply to Slavik's OWN message!
         if target_id and await _is_bot_msg(target_id):
-            recent_cands = await c.db.get_recent_messages(c.chat_id, limit=40)
-            cand_lines = []
-            for mr in reversed(recent_cands):
-                if mr.get("is_bot") or int(mr.get("msg_id") or 0) == int(c.msg_id):
-                    continue
-                sid_c = int(mr.get("sender_id") or 0)
-                sn_c = "Админ чата [анонимный]" if sid_c == 0 else (mr.get("sender_name") or str(sid_c))
-                cand_lines.append(f"#{mr['msg_id']} от {sn_c}: {(mr.get('text') or '[медиа]')[:60]}")
-                if len(cand_lines) >= 5:
-                    break
-            hint = (" Недавние сообщения других участников/админов:\n" + "\n".join(cand_lines)) if cand_lines else ""
-            return {
-                "ok": False,
-                "error": (
-                    f"ОТКАЗ: сообщение #{target_id} принадлежит тебе самому (Славику) — нельзя реплаить на самого себя! "
-                    "Выбери #msg_id нужного участника или вызови reply_to_message(target_user='админ', text=...). "
-                    + hint
-                ),
-            }
+            return dict(ok=False, error="self_reply_forbidden", target_msg_id=target_id,
+                        reply_count=c.reply_calls_in_turn, reply_limit=3)
 
         if c.reply_calls_in_turn >= 3:
-            return {
-                "ok": False,
-                "error": "СТОП: лимит точечных реплаев за один ход (3) исчерпан — не засыпай чат серией реплаев, объедини оставшееся в один итоговый ответ!",
-            }
+            return dict(ok=False, error="reply_limit_reached", target_msg_id=target_id,
+                        reply_count=c.reply_calls_in_turn, reply_limit=3)
 
         if target_id and not c.is_owner:
             row_ig = await c.db.get_message_by_id(c.chat_id, int(target_id))

@@ -42,6 +42,20 @@ def _main_suffix(ledger: TurnLedger, sent_ids=()) -> str:
     return ledger.rounds[-1].format_suffix(ids)
 
 
+def _is_duplicate(call):
+    duplicate = getattr(call, "duplicate", None)
+    return duplicate if duplicate is not None else "уже выполнен в этом ходе" in call.display
+
+
+def _record_python_run(ts, call):
+    timing = call.effects.get("sandbox_timing")
+    if isinstance(timing, dict):
+        ts.sandbox_boot_ms_total += max(0, int(timing.get("boot_ms") or 0))
+    code = str(call.args.get("code") or "")
+    if code.strip():
+        ts.python_runs.append(dict(code=code[:4000], ok=call.ok, out_preview=call.display[:400]))
+
+
 async def run_turn_loop(self, ts: TurnState) -> None:
 
     ts.final_text = ""
@@ -711,7 +725,8 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                 out_s = call.display
                 raw_s = call.raw
                 tc_ok = call.ok
-                if "уже выполнен в этом ходе" in out_s:
+                duplicate = _is_duplicate(call)
+                if duplicate:
                     consec_dups += 1
                 else:
                     consec_dups = 0
@@ -720,40 +735,31 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                     ts.ok_tool_names.add(fn)
                 else:
                     ts.tool_errors_count += 1
-                if call.duplicate:
+                if duplicate:
                     ts.duplicate_tool_calls += 1
                 # turn_traces feeds chat-wide recent actions and recall(my_trace).
                 # Keep work payloads in the scoped store and the current turn only.
-                work_call = fn == "work_plan" or any(
+                private_trace = fn == "work_plan" or any(
                     rpc.get("method") in BATCH_METHODS for rpc in call.effects.get("sub_rpc_ledger", ())
                 )
                 if fn == "get_tool_result":
                     handle = str(call.args.get("handle") or call.args.get("ref_key") or "")
-                    work_call |= handle in work_handles
-                if work_call and call.handle:
+                    private_trace |= handle in work_handles
+                if private_trace and call.handle:
                     work_handles.add(call.handle)
                 if fn == "python_repl":
-                    _sb_fx = call.effects.get("sandbox_timing") if isinstance(call.effects, dict) else None
-                    if isinstance(_sb_fx, dict):
-                        ts.sandbox_boot_ms_total += max(0, int(_sb_fx.get("boot_ms") or 0))
-                    py_code = str(call.args.get("code") or "")
-                    if py_code.strip() and not work_call:
-                        ts.python_runs.append({
-                            "code": py_code[:4000],
-                            "ok": tc_ok,
-                            "out_preview": out_s[:400],
-                        })
+                    _record_python_run(ts, call)
                 clean_out_tr = re.sub(r"⟦[^⟧]*⟧\s*", "", out_s or "").replace("\n", " ").strip()[:350]
                 ts.trace_steps.append({
                     "step": step + 1,
                     "tool": fn,
-                    "args": "" if work_call else str(call.raw_args)[:600],
-                    "args_obj": call.args if not work_call and isinstance(call.args, dict) else {},
-                    "out": "" if work_call else clean_out_tr,
+                    "args": "" if private_trace else str(call.raw_args)[:600],
+                    "args_obj": call.args if not private_trace and isinstance(call.args, dict) else {},
+                    "out": "" if private_trace else clean_out_tr,
                     "ms": call.ms,
                     "ok": tc_ok,
                     "status": call.status,
-                    "dup": call.duplicate,
+                    "dup": duplicate,
                     "parallel_batch": call.parallel,
                     "skill_shown": call.effects.get("skill_shown", []),
                     "skill_applied": (call.effects.get("skill_version_ids", [])

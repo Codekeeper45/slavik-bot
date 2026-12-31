@@ -7,7 +7,7 @@ import uuid
 
 from .project_store import ProjectStore
 from .work_sources import index_work, inherit, track
-from .work_state import WORK_TTL, WorkScope, WorkState, plan_patch
+from .work_state import ACTIVE_IDLE_TTL, WORK_TTL, WorkScope, WorkState, plan_patch
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_plans (
@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_work_batch_scope ON work_batches(chat_id,topic_id
 """
 
 _SCOPE = "chat_id=? AND topic_id=? AND actor_id=?"
-_PLAN = _SCOPE + " AND privacy_scope_json=? AND (expires_at IS NULL OR expires_at>?)"
+_PLAN = _SCOPE + " AND privacy_scope_json=? AND (expires_at IS NULL OR expires_at>?) AND (state!='active' OR updated_at>?)"
 _BATCH = _SCOPE + f""" AND ((plan_id='' AND updated_at>?) OR plan_id IN
     (SELECT plan_id FROM work_plans WHERE {_PLAN}))"""
 
@@ -39,6 +39,7 @@ def unpack(row):
     plan = dict(row)
     plan.pop("privacy_scope_json")
     plan.update(json.loads(plan.pop("plan_json")))
+    plan.setdefault("plan_effort", "")
     return plan
 
 
@@ -65,7 +66,7 @@ class WorkStore:
         self.db, self.scope = db, scope
 
     def plan_params(self, now):
-        return (*self.scope.key, self.scope.privacy, now)
+        return (*self.scope.key, self.scope.privacy, now, now - ACTIVE_IDLE_TTL)
 
     def batch_params(self, now):
         return (*self.scope.key, now - WORK_TTL, *self.plan_params(now))
@@ -108,12 +109,23 @@ class WorkStore:
         create = args["action"] == "create"
         if create and ("plan_id" in args or "expected_revision" in args):
             raise ValueError("unexpected_create_revision_or_id")
-        old = None if create else await self.read(args.get("plan_id"))
+        closing = args["action"] == "close"
+        pid = args.get("plan_id")
+        implicit = closing and "plan_id" not in args
+        if implicit:
+            rows = await self.db.ro_conn.execute_fetchall(
+                f"SELECT * FROM work_plans WHERE {_PLAN} AND state='active' LIMIT 2",
+                self.plan_params(time.time()))
+            if len(rows) != 1:
+                raise ValueError("ambiguous_plan" if rows else "plan_not_found")
+            old = unpack(rows[0])
+        else:
+            old = None if create else await self.read(pid)
         if old:
             runtime = getattr(ctx, "project_runtime", None)
             if old["project_id"] and old["project_id"] != getattr(getattr(runtime, "fence", None), "project_id", None):
                 raise ValueError("plan_delegated")
-            rev = args.get("expected_revision")
+            rev = args.get("expected_revision", old["revision"] if closing else None)
             if type(rev) is not int or rev != old["revision"]:
                 raise ValueError(f"revision_conflict current_revision={old['revision']}")
         data = plan_patch(args, old)
@@ -129,11 +141,18 @@ class WorkStore:
                 (encode(list(work_refs)), *self.batch_params(now), *self.plan_params(now)))
             if len(found) != len(work_refs):
                 raise ValueError("work_ref_not_found")
-        packed = encode(dict(goal=data["goal"], items=data["items"]))
+        packed = encode(dict(goal=data["goal"], items=data["items"], plan_effort=data["plan_effort"]))
         pid = old["plan_id"] if old else "W-" + uuid.uuid4().hex[:16]
         async with ProjectStore(self.db).write() as conn:
             now = time.time()
-            fields = (data["state"], packed, data["next_reasoning_effort"], data["resume_effort"], now, now + WORK_TTL)
+            if implicit:
+                matches = await conn.execute_fetchall(
+                    f"SELECT plan_id FROM work_plans WHERE {_PLAN} AND state='active' LIMIT 2",
+                    self.plan_params(now))
+                if len(matches) != 1 or matches[0][0] != pid:
+                    raise ValueError("ambiguous_plan" if len(matches) > 1 else "revision_conflict")
+            ttl = ACTIVE_IDLE_TTL if data["state"] == "active" else WORK_TTL
+            fields = (data["state"], packed, data["next_reasoning_effort"], data["resume_effort"], now, now + ttl)
             if create:
                 cursor = await conn.execute(
                     """INSERT INTO work_plans(plan_id,chat_id,topic_id,actor_id,origin_turn_id,origin_msg_id,

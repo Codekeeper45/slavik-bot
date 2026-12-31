@@ -17,7 +17,7 @@ from .work_store import WorkStore
 def _file_size(root, path):
     # Walk relative to open directories. A concurrent rename/symlink swap must
     # never make the host stat a file outside the container's workspace.
-    parts = path.removeprefix("/workspace/").split("/")
+    parts = path.split("/")
     if any(p in ("", ".", "..") for p in parts):
         return None
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
@@ -73,13 +73,17 @@ class BatchManifest:
             item.update(status=status, attempt=item["attempt"] + 1, metrics=metrics or {},
                         output_refs=refs([] if outputs is None else outputs), error_code=error)
 
-    def observe(self, root: Path):
+    def observe(self, root: Path, artifacts_dir: Path | None = None):
         files, missing = {}, []
+        mounts = {"/workspace/": root}
+        if artifacts_dir is not None:
+            mounts["/artifacts/"] = artifacts_dir
         paths = dict.fromkeys(ref for item in self.items for ref in item["output_refs"]
-                              if ref.startswith("/workspace/"))
+                              if ref.startswith(tuple(mounts)))
         for path in paths:
             try:
-                size = _file_size(root, path)
+                mount = next(prefix for prefix in mounts if path.startswith(prefix))
+                size = _file_size(mounts[mount], path[len(mount):])
             except (OSError, ValueError):
                 size = None
             if size is None:
@@ -93,7 +97,7 @@ class BatchManifest:
         return summary, files, missing
 
 
-async def batch_rpc(ctx, method, args, workspace):
+async def batch_rpc(ctx, method, args, workspace, artifacts_dir=None):
     work = turn_work(ctx)
     store = WorkStore(ctx.db, work.scope)
     writing = method != "batch_status"
@@ -115,7 +119,7 @@ async def batch_rpc(ctx, method, args, workspace):
             batch.record_many(args.get("records"))
         elif writing:
             raise ValueError("unknown_batch_method")
-    summary, files, missing = await asyncio.to_thread(batch.observe, workspace)
+    summary, files, missing = await asyncio.to_thread(batch.observe, workspace, artifacts_dir)
     manifest = dict(title=batch.title, items=batch.items, summary=summary,
                     host_verified_files=files, missing_files=missing)
     if writing:

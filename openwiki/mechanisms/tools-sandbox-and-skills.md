@@ -19,7 +19,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T13:16:51.983Z
+    at: 2026-12-31T16:40:10.179Z
 sources:
   - id: openwiki-source-fbd7d35a87bbdc08a3c27cb6
     resource: repo://slavik_bot/agent_loop.py
@@ -29,8 +29,12 @@ sources:
     resource: repo://slavik_bot/archive_clips.py
   - id: openwiki-source-db86aa7217494ed65a80064f
     resource: repo://slavik_bot/background_tasks.py
+  - id: openwiki-source-d92c1e2a81087c893d101584
+    resource: repo://slavik_bot/batch_manifest.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
+  - id: openwiki-source-afa7315a266159e380591a0d
+    resource: repo://slavik_bot/capabilities.py
   - id: openwiki-source-c4565f3f9c047ed6f5cd77b7
     resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-b74b16f15cd5db7aad79119a
@@ -51,6 +55,8 @@ sources:
     resource: repo://slavik_bot/project_store.py
   - id: openwiki-source-2c2b3ad0227fec16537f913f
     resource: repo://slavik_bot/resource_governor.py
+  - id: openwiki-source-4ad56e07784d2492a9d306df
+    resource: repo://slavik_bot/sandbox_audio_mashup.py
   - id: openwiki-source-8372b41612c87ae7b7b48d22
     resource: repo://slavik_bot/sandbox_repl.py
   - id: openwiki-source-fd23a0d85dfac9153b640bcc
@@ -77,10 +83,14 @@ sources:
     resource: repo://slavik_bot/tool_domains/browser_agent.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
     resource: repo://slavik_bot/tool_domains/chat_history_digest.py
+  - id: openwiki-source-c685f0d87c0d861ff3e94aec
+    resource: repo://slavik_bot/tool_domains/chat_history_dispatch.py
   - id: openwiki-source-b682f18ea0656935c64dd889
     resource: repo://slavik_bot/tool_domains/chat_info.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-afe5088e7b1a5023eeb23ac8
+    resource: repo://slavik_bot/tool_domains/media_social.py
   - id: openwiki-source-6bbdc3fa820fa766b14341f8
     resource: repo://slavik_bot/tool_domains/primitives.py
   - id: openwiki-source-5991afdf43173334a9887ae8
@@ -93,6 +103,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
   - id: openwiki-source-4d15b67b693d1461968c638a
     resource: repo://slavik_bot/tool_domains/web_suite.py
+  - id: openwiki-source-d2fee580b7705edc07a28094
+    resource: repo://slavik_bot/tools.py
   - id: openwiki-source-36a5b2ad03575cedd8ee0f08
     resource: repo://slavik_bot/turn_loop.py
   - id: openwiki-source-d0f29927376f194a06f778a4
@@ -103,11 +115,9 @@ sources:
     resource: repo://slavik_bot/word_splice.py
   - id: openwiki-source-542c033c61e265f6faa761ac
     resource: repo://tests/test_universal_investigation.py
-  - id: openwiki-source-b585ceaaa495a00cfb569ca2
-    resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
   - id: openwiki-source-cc4ae8193e58df62410ff28a
     resource: repo://tests/test_v410_w0_w11_batch_and_ledger.py
-generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
+generated: { by: "codex", at: "2026-12-31T16:40:10.179Z" }
 ---
 
 # Агентные инструменты (56), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -120,6 +130,25 @@ generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
 Terra выбирает действия и окончательный ответ. GLM Flash предлагает подачу, GLM 5.4 помогает с творческой задачей или догадкой.
 
 ---
+
+## Студия в Python (v41.2)
+
+Каталог Python на первом шаге и `help_api` используют одни и те же описания возможностей с учётом прав чата. Для `tts_to_files` параллелизм по умолчанию равен трём, максимум четырём. Каждый синтез расходует отдельную единицу бюджета TTS. Результаты сохраняют порядок входа и ошибки отдельных строк.
+
+```mermaid
+flowchart TD
+    D[dub_video] --> M[build_multivoice_track]
+    M --> B[tts_to_files]
+    B --> T[tts_to_file]
+    T --> W[Промежуточные файлы в /workspace]
+    T --> A[Результаты проекта в /artifacts]
+    W --> V[Проверка файла для BatchManifest]
+    A --> V
+```
+
+В проекте `workspace_only` и имена с префиксом `tmp_` или точкой оставляют клип в рабочем каталоге. Обычный прямой синтез сохраняет артефакт проекта. В манифесте оба корня проверяются через файловые дескрипторы. `send_voice` различает доставку, запуск фоновой работы, подготовку артефакта и ошибку. Для `send_file` с `voice_note` виден фактический тип отправки и причина смены формата.
+
+Результаты поиска истории и SQL отражают доступный охват кэша. Отказы в реплае содержат идентификатор цели и счётчик. Строка ресурсов показывает использование памяти и уровень нагрузки. Связанные разделы — [голоса](./llm-models-and-voice.md) и [жизненный цикл хода](./telegram-turn-lifecycle.md).
 
 ## Пакетные RPC в Python (v41, W1.1)
 

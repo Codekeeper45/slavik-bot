@@ -595,22 +595,32 @@ def choose_step_effort(configured, *, default_effort="medium", step=0,
 
 
 def consume_step_effort(ctx, configured, step, default_effort="medium", *, allow_resume=False):
-    from .work_state import WorkScope
+    from .work_state import WorkScope, plan_live
     work = getattr(ctx, "work_state", None)
     requested = resume = ""
     if work and work.scope == WorkScope.of(ctx):
         requested, work.next_effort = work.next_effort, ""
-        if allow_resume and step == 0:
-            if ctx.reply_to_id:
+        if work.next_plan_id:
+            pending = work.plans.get(work.next_plan_id)
+            if not pending or not plan_live(pending, time.time()):
+                requested = ""
+        work.next_plan_id = ""
+        plan = work.plans.get(work.effort_plan_id)
+        if plan and plan_live(plan, time.time()) and plan["state"] in ("active", "delegated"):
+            requested = requested or plan.get("plan_effort", "")
+            if allow_resume and step == 0 and plan["state"] == "delegated":
+                resume = plan["resume_effort"]
+        if allow_resume and step == 0 and not resume:
+            if getattr(ctx, "reply_to_id", None):
                 resume = next((p["resume_effort"] for p in work.plans.values()
-                               if p["state"] == "awaiting_confirmation"
+                               if p["state"] == "awaiting_confirmation" and plan_live(p, time.time())
                                and p["actor_id"] == ctx.sender_id
                                and p["proposal_msg_id"] == ctx.reply_to_id), "")
             elif getattr(ctx, "is_dm", False) and int(getattr(ctx, "msg_id", 0) or 0) > 0:
                 now = time.time()
                 cur_mid = int(ctx.msg_id)
                 resume = next((p["resume_effort"] for p in sorted(work.plans.values(), key=lambda x: -float(x.get("updated_at") or 0))
-                               if p["state"] == "awaiting_confirmation"
+                               if p["state"] == "awaiting_confirmation" and plan_live(p, time.time())
                                and p["actor_id"] == ctx.sender_id
                                and int(p.get("proposal_msg_id") or 0) > 0
                                and 0 < cur_mid - int(p["proposal_msg_id"]) <= 4

@@ -85,7 +85,7 @@ class Settings:
     default_music_model: str = os.getenv("DEFAULT_MUSIC_MODEL", "openrouter/google/lyria-4")
     default_tts_provider: str = "fish"  # fish | gemini | edge | grok
     default_tts_voice: str = "6ada82e315e648b6a30a2e2210844cbf"  # Fish Audio: Дерзкий Парень
-    default_reasoning_effort: str = "medium"
+    default_reasoning_effort: str = "auto"
     default_aliases: tuple[str, ...] = ("славик", "слава", "слав", "рейнхард", "slavik")
 
     # Anti-ban safety limits

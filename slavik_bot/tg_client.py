@@ -300,7 +300,7 @@ class SlavikUserbot(TgSeries, TgMedia, TgSync, TgReactions, TgTriggers):
             "art_repair_model": "",
             "tts_provider": self.settings.default_tts_provider,
             "tts_voice": self.settings.default_tts_voice,
-            "reasoning_effort": self.settings.default_reasoning_effort,
+            "reasoning_effort": self.settings.default_reasoning_effort or "auto",
             "trigger_aliases": ", ".join(self.settings.default_aliases),
             "art_style_prefix": "",
             "visual_qa_enabled": "1",

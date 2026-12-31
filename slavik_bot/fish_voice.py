@@ -101,6 +101,85 @@ def resolve_fish_character_voice(name_or_id: str) -> str:
     return ""
 
 
+def local_fish_voice(value: str) -> str:
+    """Catalog labels (with or without the descriptive suffix), cast aliases and IDs."""
+    name = value.strip().casefold()
+    for entry in CURATED_FISH_VOICES:
+        label = entry["label"].casefold()
+        if name in (label, label.partition(" (")[0]):
+            return entry["id"]
+    return resolve_fish_character_voice(value)
+
+
+async def lookup_fish_voice(value, catalog):
+    voice = local_fish_voice(value)
+    if voice or not value or is_unvoiced_toster_character(value):
+        return voice
+    if not getattr(catalog, "available", False):
+        return ""
+    for language in ("ru", ""):
+        hits = await catalog.search(query=value, language=language, limit=3)
+        if hits:
+            return hits[0]["voice_id"]
+    return ""
+
+
+async def resolve_dialogue(speakers, *, fish, fish_available, gemini_available):
+    """Validate the complete cast before accepting background work or calling a renderer."""
+    from .gemini_tts import is_gemini_voice, resolve_gemini_voice
+
+    cast, unresolved, providers = [], [], set()
+    names = set()
+    for i, item in enumerate(speakers):
+        sp = item if isinstance(item, dict) else {}
+        name = str(sp.get("name") or "").strip()
+        value = str(sp.get("voice") or sp.get("voice_id") or name).strip()
+        if not name or name.lower() in names:
+            unresolved.append(name or f"#{i + 1}")
+            continue
+        names.add(name.lower())
+        if is_gemini_voice(value):
+            provider = "gemini"
+            voice = resolve_gemini_voice(value)["name"] if gemini_available else ""
+        else:
+            provider = "fish"
+            voice = await lookup_fish_voice(value, fish) if fish_available else ""
+        if not voice:
+            unresolved.append(name)
+            continue
+        providers.add(provider)
+        cast.append(dict(name=name, voice=voice))
+    if unresolved or len(providers) != 1 or ("gemini" in providers and len(cast) != 2):
+        return dict(ok=False, error="unresolved_speakers" if unresolved else "unsupported_speaker_mix",
+                    unresolved_speakers=unresolved, resolved_speakers=[sp["name"] for sp in cast],
+                    max_gemini_speakers=2)
+    return dict(ok=True, provider=providers.pop(), speakers=cast)
+
+
+FISH_DIALOGUE_LIMIT = 14
+
+
+def fish_segments(text, voices):
+    segments = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        label, sep, speech = line.partition(":")
+        if sep and label.strip().lower() in voices:
+            segments.append((voices[label.strip().lower()], speech.strip()))
+        elif sep:
+            raise ValueError("unknown_speaker_label")
+        elif segments:
+            voice, previous = segments[-1]
+            segments[-1] = (voice, f"{previous} {line}")
+        else:
+            raise ValueError("missing_speaker_label")
+    if not segments or any(not speech for _, speech in segments):
+        raise ValueError("empty_speaker_line")
+    return segments
+
+
 def search_toster_cast_voices(query: str = "") -> list[dict[str, Any]]:
     """Return verified TosterScript Neuroshow Fish Audio voices matching `query` (or full cast if empty/fandom)."""
     q = re.sub(r"\s+", " ", (query or "").lower().replace("ё", "е")).strip()

@@ -505,19 +505,9 @@ async def _finalize_scoped(
             mdl = ""
     mdl = mdl or default_mdl
 
-    default_eff = str(getattr(settings, "default_reasoning_effort", "") or "medium")
-    effort = default_eff
-    if db is not None and hasattr(db, "get_setting"):
-        try:
-            raw_eff = str(await db.get_setting("reasoning_effort", default_eff) or "").strip().lower()
-            if raw_eff in ("none", "minimal", "low", "medium", "high"):
-                effort = raw_eff
-            elif raw_eff == "auto":
-                effort = "medium"
-        except Exception:
-            pass
-    if effort not in ("none", "minimal", "low", "medium", "high"):
-        effort = "medium"
+    from .llm_base import choose_step_effort
+    from .tool_domains.work_plan import configured_effort
+    effort = choose_step_effort(await configured_effort(db, settings, eff_chat))
 
     owner_id = int(getattr(settings, "owner_id", 0) or 0)
     static_sys = build_static_system_prompt(persona=persona, chat=eff_chat, stickers=stickers)
@@ -933,6 +923,7 @@ def _build_worker_system_prompt(
         "- Ты выполняешь фоновое поручение — чат не заблокирован и продолжает жить.\n"
         "- Доступно нативное зрение инструментов (`img#N`), журнал исследования `R-` и полный набор рабочих инструментов.\n"
         "- Факты статуса `toster_archive(action='scan')`: `state='running'` означает, что сканирование ещё идёт; `state='failed'` / `ok=false` закрывает только этот вызов, остальные инструменты (`compare`, `games`, `sql`, `search`, `find`, `web_search`, `chat_search`) остаются доступны.\n"
+        "- Для проверки гипотез можно собрать матрицу признаков и проверить контрпримеры.\n"
         "- Итоговый ответ пиши в живом естественном голосе Славика — без служебных ярлыков про фоновую задачу, субагента или названия внутренних инструментов.\n"
         "- Если готовый файл/ответ с полной подписью уже доставлен в чат в этом прогоне и отдельный текст не нужен — верни ровно `SILENT`.\n"
         "- Если упёрся в реальное ограничение или лимит — честно укажи фактический результат и причину остановки.\n"
@@ -1688,14 +1679,8 @@ class BackgroundTaskManager:
                 mdl = ""
         mdl = mdl or default_mdl
 
-        effort = "medium"
-        if db is not None and hasattr(db, "get_setting"):
-            try:
-                raw_eff = str(await db.get_setting("reasoning_effort", "medium") or "").strip().lower()
-                if raw_eff in ("auto", "none", "minimal", "low", "medium", "high"):
-                    effort = raw_eff
-            except Exception:
-                pass
+        from .tool_domains.work_plan import configured_effort
+        effort = await configured_effort(db, settings, chat)
         return mdl, effort
 
     async def _check_chat_allowed(self, ctx: Any, job: BackgroundTaskJob) -> Optional[dict[str, Any]]:
@@ -1789,6 +1774,7 @@ class BackgroundTaskManager:
         executor = ToolExecutor(bg_ctx)
         ws_before = {} if job.runtime else _snapshot_workspace(executor)
         model, effort = await self._resolve_model_and_effort(bg_ctx, chat)
+        bg_ctx.turn_effort = effort
 
         sys_prompt = _build_worker_system_prompt(
             bg_ctx.persona,
@@ -2225,7 +2211,7 @@ class BackgroundTaskManager:
             job.current_tool = "thinking"
             try:
                 from .llm_base import consume_step_effort
-                step_effort = consume_step_effort(bg_ctx, effort, step, getattr(bg_ctx.settings, "default_reasoning_effort", "medium"))
+                step_effort = consume_step_effort(bg_ctx, effort, step, getattr(bg_ctx.settings, "default_reasoning_effort", "auto"), allow_resume=True)
                 res = await worker_loop.complete(
                     wait_s=min(240.0, max(20.0, MAX_BG_WALL_SEC - elapsed + 10.0)),
                     model=model,

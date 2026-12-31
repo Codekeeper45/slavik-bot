@@ -9,6 +9,7 @@ CLOSED = ("completed", "cancelled")
 ITEM_STATES = ("pending", "in_progress", "done", "blocked", "cancelled")
 EFFORTS = ("", "low", "medium", "high")
 WORK_TTL = 24 * 3600
+ACTIVE_IDLE_TTL = 900
 BATCH_METHODS = frozenset(("batch_create", "batch_record", "batch_record_many", "batch_status"))
 
 
@@ -40,6 +41,8 @@ class WorkState:
     plans: dict[str, dict] = field(default_factory=dict)
     batches: dict[str, dict] = field(default_factory=dict)
     next_effort: str = ""
+    effort_plan_id: str = ""
+    next_plan_id: str = ""
     # Only proposals written by this turn may acquire its outgoing message ID.
     proposals: dict[str, int] = field(default_factory=dict)
 
@@ -49,6 +52,12 @@ class WorkState:
             return
         self.plans[pid] = plan
         if written:
+            if plan["state"] == "active":
+                self.effort_plan_id = pid
+            elif plan["state"] != "delegated" and self.effort_plan_id == pid:
+                self.effort_plan_id = ""
+            if self.next_plan_id == pid and plan["state"] != "active":
+                self.next_effort = self.next_plan_id = ""
             self.proposals.pop(pid, None)
             if plan["state"] == "awaiting_confirmation":
                 self.proposals[pid] = plan["revision"]
@@ -98,10 +107,15 @@ def patch_items(original, patches):
     return list(items.values())
 
 
+def plan_live(plan, now):
+    return ((plan.get("expires_at") is None or plan["expires_at"] > now)
+            and (plan["state"] != "active" or plan["updated_at"] > now - ACTIVE_IDLE_TTL))
+
+
 def plan_patch(args, previous=None):
     action = args["action"]
     if args.keys() - {"action", "plan_id", "expected_revision", "goal", "items", "state",
-                      "next_reasoning_effort", "resume_effort"}:
+                      "next_reasoning_effort", "resume_effort", "effort_scope"}:
         raise ValueError("unknown_plan_field")
     old = previous or {}
     if old.get("state") in CLOSED:
@@ -118,6 +132,14 @@ def plan_patch(args, previous=None):
     effort = {k: args.get(k, old.get(k, "")) for k in ("next_reasoning_effort", "resume_effort")}
     if any(v not in EFFORTS for v in effort.values()):
         raise ValueError("invalid_effort")
+    scope = args.get("effort_scope", "plan")
+    if scope not in ("once", "plan"):
+        raise ValueError("invalid_effort_scope")
+    effort["plan_effort"] = old.get("plan_effort", "")
+    if "next_reasoning_effort" in args and scope == "plan" and state in ("active", "delegated"):
+        effort["plan_effort"] = args["next_reasoning_effort"]
+    if state in CLOSED:
+        effort = dict.fromkeys(effort, "")
     items = patch_items(old.get("items", []), args.get("items", []))
     if not goal.strip() and not items:
         raise ValueError("empty_plan")

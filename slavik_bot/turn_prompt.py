@@ -461,7 +461,8 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
                    data={"msg_ids": ts.series_ids, "reply_to": ts.reply_anchor})
     ts.base_messages = list(ts.messages)
 
-    ts.effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
+    from .tool_domains.work_plan import configured_effort
+    ts.effort = await configured_effort(self.db, self.settings, ts.chat)
     ts.temp = float(ts.persona["temperature"]) if ts.persona.get("temperature") is not None else 0.85
 
     emit_event(
@@ -540,7 +541,7 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
         affect_pins=tuple(ts.appraisal.pins) if ts.appraisal else (),
         appraisal_stop=bool(ts.affect.stop),
         turn_advisor_mode=str(getattr(ts.affect, "advisor_mode", "none") or ts._helium_advisor_mode or "none"),
-        work_state=work_state,
+        work_state=work_state, turn_effort=ts.effort,
         pending_advisor_task=(None if ts._helium_advisor_joined else ts._helium_advisor_task),
         pending_advisor_mode=str(ts._helium_advisor_mode or "none"),
         client=self.client,

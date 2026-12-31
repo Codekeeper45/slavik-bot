@@ -566,13 +566,10 @@ class TosterArchive:
                                 "date_from": date_from, "date_to": date_to, "order": order},
                     "coverage": self._coverage(vids),
                 }
+                res.update(applied_filters=res["applied"], indexed_videos_count=res["coverage"]["videos_in_archive"],
+                           filtered_videos_count=len(filtered), eligible_videos_count=len(allowed))
                 if not allowed:
-                    res["results"] = []
-                    res["hint"] = (
-                        "видео найдены, но ещё не обработаны в архиве (action=videos покажет статус)"
-                        if filtered else "под фильтры video/date не попало ни одно видео (action=videos покажет список)"
-                    )
-                    return res
+                    return dict(res, results=[], matched_count=0)
 
                 # Lightweight passage time-bounds ONLY for allowed videos (no full text scan!)
                 al_list = sorted(allowed)
@@ -775,14 +772,13 @@ class TosterArchive:
                         if src_b == "host_no_bubble":
                             item["attribution_basis"] = "host_no_bubble"
                             item["attribution_confidence"] = "inferred"
-                            item["line_note"] = "без облака: приписано ведущему (проверяй контекст)"
+                            item["line_note"] = "без облака: приписано ведущему"
                         else:
                             item["attribution_basis"] = src_b or "speech_bubble"
                             item["attribution_confidence"] = "observed"
                     out.append(item)
                 res["results"] = out
-                if not out:
-                    res["hint"] = "ничего не нашлось: попробуй другие слова, без фильтров или action=videos"
+                res["matched_count"] = len(all_pids)
                 return res
             finally:
                 try:

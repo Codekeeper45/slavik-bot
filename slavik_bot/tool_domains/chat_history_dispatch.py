@@ -6,6 +6,7 @@ formatting, untrusted-data wrapping, thread-aware forum links, and cursor/covera
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -39,6 +40,17 @@ def _compact_time_windows(timestamps: list[float], *, gap_sec: float = 3600.0, m
     if len(spans) > max_windows:
         parts.append("…")
     return ", ".join(parts)
+
+
+async def cache_facts(ctx):
+    conn = getattr(ctx.db, "ro_conn", None)
+    if conn is None:
+        return {}
+    rows = await conn.execute_fetchall(
+        """SELECT COUNT(*) AS cached_messages, MIN(ts) AS oldest_cached_ts, MAX(ts) AS newest_cached_ts,
+                  MIN(msg_id) AS cache_oldest_msg_id, MAX(msg_id) AS cache_newest_msg_id
+           FROM messages WHERE chat_id=?""", (ctx.chat_id,))
+    return dict(rows[0])
 
 
 async def _empty_history_facts(
@@ -139,8 +151,6 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             body = f"[#{m.id} {dt_s}]{rep} {sname}{(' @'+suname) if suname else ''}{(' ['+med+']') if med else ''}: {(m.raw_text or '').strip()}"
             if link:
                 body += f"\nСсылка: {link}"
-            if med:
-                body += "\n(Если нужен сам оригинал картинки/файла, а ссылка недоступна — можешь переслать/отправить через media_vault или chat_inspect_image.)"
             return wrap_untrusted("сообщение из истории чата", body)
 
         lim = max(1, min(150, int(args.get("limit") or 30)))
@@ -217,10 +227,6 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             f"\n— Охват: уникальных сообщ.={uniq_n} ({lbl}), период: "
             f"{rows[0]['date_local']} (#{rows[0]['msg_id']}) … {rows[-1]['date_local']} (#{rows[-1]['msg_id']}) | {cursor_hint}."
         )
-        if mode == "oldest" and not after_id and not df and not snd_f:
-            footer += f" Это самые ранние доступные сообщения чата! Чтобы читать дальше вперёд — передай after_id={rows[-1]['msg_id']}."
-        elif not rev and len(rows) >= lim:
-            footer += f" Чтобы полистать ещё глубже в прошлое — передай before_id={rows[0]['msg_id']}."
         if snd_f and c.db is not None and getattr(c.db, "ro_conn", None) is not None:
             try:
                 _uid_cnt = None
@@ -316,11 +322,7 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             or args.get("date_from") or args.get("date_to") or args.get("period")
         )
         if not has_filter and (is_deep or is_exact):
-            return (
-                "Ошибка: chat_search вызван с deep=true/exact=true БЕЗ поискового запроса (query/queries пустые)! "
-                "Передай конкретные слова в query='...' или queries=['...'] (или используй count_mentions(query='...', topic_ids=['all']) для подсчёта упоминаний, "
-                "а chat_read_history — для чтения ленты без фильтра)."
-            )
+            return "Ошибка: chat_search вызван с deep=true/exact=true БЕЗ поискового запроса (query/queries пустые)."
         req_lim = max(1, min(250, int(args.get("limit") or (80 if (is_deep or is_timeline) else 40))))
         hits, stats = await executor._do_chat_search(
             query=str(args.get("query") or ""),
@@ -344,42 +346,29 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             timeline=is_timeline,
             _return_stats=True,
         )
+        stats = stats or {}
+        cache = await cache_facts(c)
+        oldest = stats.get("oldest_id") or (hits[0]["msg_id"] if hits else None)
+        cached_min = cache.get("cache_oldest_msg_id")
+        facts = dict(
+            matched_count=stats.get("total_matched", len(hits)), query=q_arg, queries=qs_arg,
+            sender=snd_arg, resolved_sender=stats.get("resolved_sender"),
+            cache_oldest_msg_id=cached_min, cache_newest_msg_id=cache.get("cache_newest_msg_id"),
+            cache_total_messages=cache.get("cached_messages"),
+            has_more_older=(cached_min < oldest if cached_min and oldest else None),
+            has_more_older_scope="cached_messages",
+            next_before_id=oldest,
+            scanned_window=dict(before_id=args.get("before_id"), min_id=args.get("min_id"),
+                                date_from=args.get("date_from"), date_to=args.get("date_to"),
+                                period=args.get("period"), hit_cap=stats.get("hit_cap"), returned=len(hits),
+                                oldest_match_id=oldest, newest_match_id=stats.get("newest_id") or None),
+        )
         if not hits:
-            unres = str((stats or {}).get("unresolved_sender") or "").strip()
-            if unres:
-                cands = list((stats or {}).get("sender_candidates") or [])
-                cand_s = (
-                    " Похожие участники в чате: "
-                    + ", ".join(
-                        f"{x['name']}" + (f" (@{x['username']})" if x.get("username") else "") + f" [id={x['user_id']}]"
-                        for x in cands[:5]
-                    )
-                    + " — повтори `chat_search` с точным `sender` или `user_id` из списка!"
-                    if cands
-                    else " Поищи упоминания этого имени БЕЗ `sender` (`chat_search(queries=[...], deep=True)`): автоподтяжка реплаев покажет его настоящий аккаунт/id!"
-                )
-                return f"⚠️ Автор «{unres}» не найден точно среди участников этого чата (поиск по автору не выполнился).{cand_s}"
-            bef_mc = int((stats or {}).get("total_before_min_chars") or 0)
-            if min_ch_arg > 0 and bef_mc > 0:
-                return (
-                    f"По фильтру min_chars={min_ch_arg} длинных сообщений не найдено (хотя коротких совпадений было {bef_mc}). "
-                    f"Повтори `chat_search` с меньшим `min_chars` (например, 80 или 0) или с `timeline=True`."
-                )
-            res_snd_empty = (stats or {}).get("resolved_sender")
-            if isinstance(res_snd_empty, dict) and res_snd_empty.get("user_id") and (q_arg or qs_arg):
-                rs_nm = str(res_snd_empty.get("name") or snd_arg)
-                q_disp = ", ".join(([q_arg] if q_arg else []) + qs_arg)[:90]
-                return (
-                    f"У автора «{rs_nm}» [id={res_snd_empty['user_id']}] точных совпадений по словам «{q_disp}» не нашлось. "
-                    f"Если ищешь его посты/разборы без привязки к буквальной фразе, вызови "
-                    f"`chat_search(sender='{rs_nm}', min_chars=180, timeline=True)` БЕЗ `query`/`queries` "
-                    "(или проверь по смыслу через `hybrid_search`)."
-                )
-            return (
-                "По этому запросу в ленте чата точных совпадений не найдено. "
-                "Если искал по смыслу, локальный мем, лор или медиа-сейф — проверь через `hybrid_search(query=...)` "
-                "(либо повтори `chat_search` с синонимами в `queries=[...]`, а если термин внешний — проверь через `web_search`)."
-            )
+            facts.update(min_chars=min_ch_arg, total_before_min_chars=stats.get("total_before_min_chars"),
+                         sender_candidates=stats.get("sender_candidates", []))
+            if stats.get("unresolved_sender"):
+                facts["error"] = f"⚠️ Автор «{stats['unresolved_sender']}» не найден точно среди участников чата."
+            return json.dumps(facts, ensure_ascii=False)
         from ..search_notebook import format_day_clusters_block, record_search_finding
 
         allow_links = bool(c.chat.get("allow_tg_links", 1))
@@ -393,7 +382,7 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             if allow_links
             else ""
         )
-        link_hdr = f"(Кликабельные ссылки на сообщения этого чата: пиши [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
+        link_hdr = f"(Ссылки на сообщения этого чата: [описание](#msg_id) или #msg_id — напр. {sample_link})\n" if sample_link else ""
         hdr_bits: list[str] = []
         res_snd = (stats or {}).get("resolved_sender")
         if isinstance(res_snd, dict) and res_snd.get("user_id"):
@@ -421,7 +410,7 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             hdr_bits.append(f"🔎 По каждому запросу: {bq_s}.")
         dropped_q = (stats or {}).get("dropped_queries") or []
         if dropped_q:
-            hdr_bits.append(f"⚠️ Превышен лимит 10 запросов за вызов — не искались: {', '.join(dropped_q[:10])} (запусти их отдельной пачкой!).")
+            hdr_bits.append(f"⚠️ Превышен лимит 10 запросов за вызов — не искались: {', '.join(dropped_q[:10])}.")
         clusters = list((stats or {}).get("day_clusters") or [])
         if clusters and (is_timeline or (res_snd and len(clusters) >= 2)):
             cl_blk = format_day_clusters_block(clusters)
@@ -488,11 +477,7 @@ async def dispatch_chat_history_tool(executor: Any, name: str, args: dict[str, A
             f"\n— Охват: {min_dt_all} (#{min_id_all}) … {max_dt_all} (#{max_id_all}), "
             f"показано уникальных={uniq_shown} из {total_all} | next_cursor: before_id={min_id_all}{f_tag}."
         )
-        if stats.get("hit_cap") or len(hits) >= req_lim:
-            footer += (
-                f" ⚠️ Достигнут потолок сканирования — в истории могут быть ещё БОЛЕЕ РАННИЕ сообщения! "
-                f"Чтобы докопаться ещё глубже, вызови chat_search(..., before_id={min_id_all}, deep=True)."
-            )
+        footer += "\n" + json.dumps(facts, ensure_ascii=False)
         return wrap_untrusted("поиск по чату", link_hdr + raw_out_body + footer)
 
     if name == "chat_read_context":

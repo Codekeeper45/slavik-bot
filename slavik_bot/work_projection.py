@@ -6,7 +6,7 @@ import logging
 import time
 from collections import Counter
 
-from .work_state import CLOSED, WORK_TTL, WorkScope, WorkState
+from .work_state import CLOSED, WORK_TTL, plan_live, WorkScope, WorkState
 from .work_store import WorkStore
 
 log = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ def render_work_facts(state: WorkState | None, scope: WorkScope, detail="compact
         return ""
     now = time.time()
     plans = {pid: p for pid, p in state.plans.items() if p["state"] not in CLOSED
-             and (p["expires_at"] is None or p["expires_at"] > now)}
+             and plan_live(p, now)}
     batches = [b for b in state.batches.values() if b["plan_id"] in plans or
                (not b["plan_id"] and b["updated_at"] > now - WORK_TTL)]
     lines = []
@@ -40,7 +40,9 @@ def render_work_facts(state: WorkState | None, scope: WorkScope, detail="compact
                                                     p["updated_at"]), reverse=True):
         counts = Counter(i["status"] for i in p["items"])
         line = (f'{p["plan_id"]} v{p["revision"]} state={p["state"]} '
-                f'age={max(0, int(now - p["updated_at"]))}s')
+                f'age={max(0, int(now - p["updated_at"]))}s '
+                f'age_sec={max(0, int(now - p.get("created_at", p["updated_at"])))} '
+                f'idle_sec={max(0, int(now - p["updated_at"]))}')
         if p["proposal_msg_id"]:
             line += f' proposal=#{p["proposal_msg_id"]}'
             if p["proposal_msg_id"] == reply_to_id:

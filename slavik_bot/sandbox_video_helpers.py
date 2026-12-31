@@ -210,8 +210,9 @@ class SandboxVideoHelpersMixin:
         scene: str = "",
         pace: str = "",
         accent: str = "",
+        workspace_only: bool = False,
     ) -> dict[str, Any]:
-        """Synthesize Slavik's voice (Fish Audio / Gemini TTS) straight into /workspace/.ogg WITHOUT spamming chat.
+        """Render to a project artifact or a workspace file.
         Returns {'ok': True, 'path': '/workspace/...', 'duration': float, ...}."""
         return self._rpc_invoke(
             "tts_to_file",
@@ -222,7 +223,15 @@ class SandboxVideoHelpersMixin:
             scene=str(scene or ""),
             pace=str(pace or ""),
             accent=str(accent or ""),
+            workspace_only=bool(workspace_only),
         )
+
+    def tts_to_files(self, items, concurrency=3, workspace_only=False):
+        """Standalone single-file adapters. The connected worker overrides this with a batch RPC."""
+        results = [self.tts_to_file(**dict(item, workspace_only=workspace_only or item.get("workspace_only", False)))
+                   for item in items]
+        succeeded = sum(bool(r.get("ok")) for r in results)
+        return dict(ok=succeeded == len(items), succeeded=succeeded, failed=len(items) - succeeded, results=results)
 
     def toster_archive_query(
         self,

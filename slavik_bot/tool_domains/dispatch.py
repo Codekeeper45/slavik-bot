@@ -339,7 +339,7 @@ class ToolDispatchMixin:
                 sc_on = str(await c.db.get_setting("style_coach_enabled", "0") or "0").strip() == "1"
                 # All 4 Gemini 4 Helium advisor modes (`world`, `intent`, `theory`, `creative`) stay ALWAYS available!
                 if mode_sc not in ("world", "intent", "theory", "creative") and not sc_on:
-                    return "ОТКАЗ: StyleCoach отключён в глобальных настройках Embro — формулируй сам."
+                    return "ОТКАЗ: StyleCoach отключён в глобальных настройках Embro."
                 facts_sc = str(args.get("facts") or "").strip()
                 draft_sc = str(args.get("draft") or "").strip()
                 goal_sc = str(args.get("goal") or args.get("question") or "").strip()
@@ -348,7 +348,7 @@ class ToolDispatchMixin:
                 fpath_sc = str(args.get("file_path") or "").strip()
                 has_media_arg = bool(msg_id_sc > 0 or media_id_sc > 0 or fpath_sc)
                 if not (facts_sc or draft_sc or goal_sc or has_media_arg):
-                    return "Ошибка: передай goal (вопрос / цель), facts, draft или медиа (message_id / media_id / file_path)."
+                    return "Ошибка: отсутствуют goal, facts, draft и медиа (message_id / media_id / file_path)."
                 if mode_sc == "muse":
                     if c.chat_id >= 0:
                         return "Совет Muse доступен в группах."
@@ -523,11 +523,9 @@ class ToolDispatchMixin:
                             consult_request=req_sc, extra_context=card,
                         )
                 if not res_sc.get("ok"):
-                    return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'}). Формулируй сам."
+                    return f"Ошибка: совет по подаче не получен ({res_sc.get('error') or 'нет ответа'})."
                 return (
-                    f"Совет и догадка второго слоя ({res_sc.get('model')}, градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс). "
-                    "Это внутренний совет — бери смелое решение/догадку и ПРОСТО ДЕЛАЙ сразу в этом ходе (без переспрашивания и без «подтверждения нет»), "
-                    "цифры/цитаты не выдумывай, в чат никогда не упоминай, что советовался.\n"
+                    f"Варианты подачи ({res_sc.get('model')}, градус {res_sc.get('intensity')}, {res_sc.get('latency_ms')} мс)\n"
                     + str(res_sc.get("hint") or "")
                 )
 
@@ -553,13 +551,10 @@ class ToolDispatchMixin:
                     params=args.get("params") if isinstance(args.get("params"), list) else None,
                     limit=int(args.get("limit") or 100),
                 )
-                if cov_sql is not None and isinstance(res_sql, dict):
-                    res_sql["coverage"] = cov_sql
-                elif isinstance(res_sql, dict):
-                    res_sql["coverage_hint"] = (
-                        "Это только локальный кэш. Нужен более ранний период — передай date_from (или period), "
-                        "недостающая история дозагрузится из Telegram автоматически. Пользователю работу не перекладывай."
-                    )
+                if isinstance(res_sql, dict):
+                    from .chat_history_dispatch import cache_facts
+                    res_sql["coverage"] = {**(cov_sql or {}), **await cache_facts(c),
+                                           "cache_complete": (cov_sql or {}).get("complete")}
                 return wrap_untrusted("результат chat_sql", json.dumps(res_sql, ensure_ascii=False, default=str))
 
             if name == "toster_archive" and str(args.get("action") or "").strip().lower() == "mashup":
@@ -641,7 +636,7 @@ class ToolDispatchMixin:
                 elif act == "select":
                     name = "fish_voice_select"
                 else:
-                    return "Неизвестное action для voice_settings (используй 'search' или 'select')."
+                    return json.dumps(dict(ok=False, error="invalid_action", actions=["search", "select"]))
             elif name == "media_vault":
                 act = str(args.get("action") or "").strip().lower()
                 if act in ("learn_look", "forget_look", "looks", "similar"):
@@ -1788,10 +1783,9 @@ class ToolDispatchMixin:
                         prefix_v = f"{txt_v} [pause] " if txt_v else ""
                         txt_v = f"{prefix_v}[singing] {fetched_lyr}"
                     else:
-                        return (
-                            f"Автопоиск не нашёл чистый куплет по запросу «{lyr_q}» (голосовое НЕ отправлено, чтобы не спеть мусор с сайта или голое вступление). "
-                            "Найди точный текст через web_search/web_extract и передай его явно в send_voice(text='[singing] ...')."
-                        )
+                        set_call_ok(False)
+                        return json.dumps(dict(ok=False, error="lyrics_not_found", reason="no_clean_text",
+                                               field="lyrics_query", query=lyr_q), ensure_ascii=False)
                 return await self._do_send_voice(
                     txt_v,
                     str(args.get("voice_id") or ""),
@@ -1811,12 +1805,7 @@ class ToolDispatchMixin:
                 lang_v = str(args.get("language") or "ru").strip()
                 prov_v = str(args.get("provider") or "").strip().lower()
                 q_low_v = q_v.lower()
-                # Never hijack a character search like "Gemini" (NeuroMafia character!) to Google Gemini TTS unless explicitly requested!
-                want_gemini = (
-                    prov_v == "gemini"
-                    or "gemini tts" in q_low_v
-                    or "резерв" in q_low_v
-                )
+                want_gemini = prov_v == "gemini"
                 toster_chat = _ta_chat_allowed(c.settings, int(c.chat_id))
                 all_cast = search_toster_cast_voices("")
                 cast_hits = search_toster_cast_voices(q_v) if (toster_chat or q_v) else []
@@ -1828,51 +1817,21 @@ class ToolDispatchMixin:
                     f_hits = await c.fish.search(query=q_v, language=lang_v, limit=12)
                     seen_vids = {h["voice_id"] for h in cast_hits}
                     merged_hits = list(cast_hits) + [h for h in f_hits if h["voice_id"] not in seen_vids]
-                    if merged_hits:
-                        q_toks_v = [t for t in re.findall(r"[a-zа-яё0-9]{3,}", q_v.lower()) if t not in ("голос", "озвучь", "voice", "tts", "на русском")]
-                        exact_cnt = 0
-                        tagged_lines: list[str] = []
-                        for it in merged_hits[:16]:
-                            langs = ",".join(it.get("languages") or []) or "?"
-                            desc = f" — {it['description'][:90]}" if it.get("description") else ""
-                            hay_v = f"{it.get('title', '')} {it.get('description', '')} {it.get('character', '')}".lower()
-                            if it.get("fandom") == "tosterscript":
-                                m_tier = "fandom_cast"
-                                exact_cnt += 1
-                            elif not q_toks_v:
-                                m_tier = "catalog"
-                            elif all(tk in hay_v for tk in q_toks_v):
-                                m_tier = "exact_match"
-                                exact_cnt += 1
-                            elif any(tk in hay_v for tk in q_toks_v):
-                                m_tier = "similar_match"
-                            else:
-                                m_tier = "search_result"
-                            tagged_lines.append(
-                                f"• [{m_tier}] voice_id={it['voice_id']} | {it['title']} [{langs}] ({it.get('uses', 0):,} исп.){desc}"
-                            )
-                        lines = [f"Каталог голосов Fish Audio ({c.settings.fish_audio_model}) по запросу «{q_v or 'топ RU'}» ({len(merged_hits[:16])} шт., точных совпадений: {exact_cnt}):"]
-                        if q_toks_v and exact_cnt == 0:
-                            lines.append(
-                                f"⚠️ ТОЧНОГО СОВПАДЕНИЯ для «{q_v}» в каталоге Fish Audio НЕТ (ниже только похожие/общие результаты). "
-                                "Если человек просил ИМЕННО этот конкретный голос — сначала честно сообщи, что его не удалось найти (и не отправляй тихую замену своим/чужим голосом без согласия). "
-                                "Если человек просил «подбери похожий» — можешь выбрать лучший из списка."
-                            )
-                        lines.extend(tagged_lines)
-                        lines.append("Передай нужный voice_id (или имя персонажа ТостерСкрипт!) в send_voice(voice_id=...) / speakers=[...] или voice_settings(action='select', voice_id=...).")
-                        return "\n".join(lines)
-                    return (
-                        f"В каталоге Fish Audio по запросу «{q_v}» голосов не нашлось (exact_match=0). "
-                        "Попробуй другой запрос (напр. по-английски / латиницей, language='all'). "
-                        "Если человек просил именно конкретный голос — честно сообщи, что его нет в каталоге, ДО отправки замены!"
-                    )
-                g_q = re.sub(r"\b(?:gemini(?:\s+tts)?|резерв\w*)\b", "", q_v, flags=re.I).strip()
-                g_hits = search_gemini_voices(g_q, limit=15)
-                lines = [f"Доступные голоса Gemini TTS (резерв, пул ключей: {len(c.llm.gemini_tts.keys)}):"]
-                for v in g_hits:
-                    g_lbl = "муж" if v["gender"] == "male" else "жен"
-                    lines.append(f"• {v['emoji']} {v['name']} ({g_lbl}, {v['pitch']}) — {v['personality']}")
-                return "\n".join(lines)
+                    candidates = []
+                    for hit in merged_hits:
+                        labels = {str(hit.get(k) or "").casefold() for k in ("title", "character", "voice_id")}
+                        exact = bool(q_v and q_v.casefold() in labels)
+                        candidates.append(dict(hit, match="exact" if exact else "similar" if q_v else "catalog"))
+                    return json.dumps(dict(provider="fish", query=q_v, language=lang_v,
+                                           model=c.settings.fish_audio_model, catalog_hits=len(f_hits),
+                                           exact_matches=sum(v["match"] == "exact" for v in candidates),
+                                           similar_matches=sum(v["match"] == "similar" for v in candidates),
+                                           candidates=candidates), ensure_ascii=False)
+                g_hits = search_gemini_voices(q_v, limit=15)
+                exact = sum(v["name"].casefold() == q_v.casefold() for v in g_hits)
+                return json.dumps(dict(provider="gemini", query=q_v, catalog_hits=len(g_hits),
+                                       exact_matches=exact, similar_matches=len(g_hits)-exact if q_v else 0,
+                                       candidates=g_hits), ensure_ascii=False)
 
             if name == "fish_voice_select":
                 if not c.is_owner and not c.is_dm:
@@ -1914,10 +1873,9 @@ class ToolDispatchMixin:
                         await c.db.update_chat(c.chat_id, voice_override=stored)
                         c.chat["voice_override"] = stored
                         return f"Голос чата переключён на Fish Audio: {picked['title']} ({picked['voice_id']})."
-                return (
-                    f"Ошибка: голос «{vid}» не найден в Fish Audio и не является голосом Gemini TTS — настройки чата НЕ изменены. "
-                    "Сначала найди точный 32-hex ID через voice_settings(action='search', query=...) или укажи имя голоса Gemini."
-                )
+                set_call_ok(False)
+                return json.dumps(dict(ok=False, error="voice_not_found", requested_voice=vid,
+                                       settings_changed=False, message="Настройки чата НЕ изменены."), ensure_ascii=False)
 
             # 5. DEEP CHAT SEARCH, FORUM TOPICS & INSPECTION (chat content = untrusted third-party text)
             if name == "chat_topics":

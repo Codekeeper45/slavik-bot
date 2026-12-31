@@ -85,6 +85,7 @@ class ToolContext:
     verified_msg_ids: set[int] = field(default_factory=set)
     discovered_vault_ids: set[int] = field(default_factory=set)
     work_state: Any = None
+    turn_effort: str = ""
     work_origins: set = field(default_factory=set)
     ledger: TurnLedger = field(default_factory=TurnLedger)
     before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)
@@ -1414,6 +1415,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         accent: str = "",
         speakers: Optional[list[dict[str, str]]] = None,
         lyrics_source_url: str = "",
+        receipt: Optional[dict] = None,
     ) -> str:
         c = self.ctx
         if not c.chat.get("allow_voice", 1):
@@ -1457,7 +1459,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             speakers = None
         if explicit_v:
             c.last_voice_id_in_turn = explicit_v
-        elif c.last_voice_id_in_turn:
+        elif not speakers and c.last_voice_id_in_turn:
             # Inherit the voice chosen earlier in THIS same turn (e.g. 2nd voice in "запиши пару голосовых женским голосом")
             explicit_v = c.last_voice_id_in_turn
         if not speakers:
@@ -1477,12 +1479,25 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         fish_ok = bool(c.fish and getattr(c.fish, "available", False))
         voice_display = raw_voice
 
-        if speakers and isinstance(speakers, list) and len(speakers) == 2 and c.llm.gemini_tts.available:
-            prov = "gemini"
-            voice = raw_voice or "Puck"
-        elif is_fish_voice_id(raw_voice) and fish_ok:
-            prov = "fish"
-            voice = raw_voice
+        from .fish_voice import FISH_DIALOGUE_LIMIT, fish_segments, local_fish_voice, lookup_fish_voice, resolve_dialogue
+        line_facts = {}
+        if speakers:
+            cast = await resolve_dialogue(speakers, fish=c.fish, fish_available=fish_ok,
+                                          gemini_available=c.llm.gemini_tts.available)
+            if not cast["ok"]:
+                set_call_ok(False)
+                return json.dumps(cast, ensure_ascii=False)
+            speakers, prov = cast["speakers"], cast["provider"]
+            voice = voice_display = f"multi({len(speakers)})"
+            if prov == "fish":
+                try:
+                    segments = fish_segments(txt, {sp["name"].lower(): sp["voice"] for sp in speakers})
+                except ValueError as exc:
+                    set_call_ok(False)
+                    return json.dumps(dict(ok=False, error=str(exc)))
+                line_facts = dict(total_lines=len(segments), truncated_lines=max(0, len(segments) - FISH_DIALOGUE_LIMIT))
+        elif fish_ok and (local_voice := local_fish_voice(raw_voice)):
+            prov, voice = "fish", local_voice
             voice_display = fish_voice_label(voice)
         elif raw_voice and raw_voice.startswith(("ru-", "kk-", "uk-", "en-")):
             prov = "edge"
@@ -1495,23 +1510,14 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         elif fish_ok and (global_prov == "fish" or p_prov == "fish" or bool(explicit_v)):
             prov = "fish"
             if explicit_v and not is_fish_voice_id(explicit_v):
-                # Smart auto-lookup in Fish Audio catalog when a character/voice name is passed directly
-                try:
-                    auto_hits = await c.fish.search(query=explicit_v, language="ru", limit=3)
-                    if not auto_hits:
-                        auto_hits = await c.fish.search(query=explicit_v, language="", limit=3)
-                except Exception:
-                    auto_hits = []
-                if auto_hits:
-                    voice = auto_hits[0]["voice_id"]
-                    voice_display = f"{auto_hits[0]['title']} ({voice[:8]}…)"
-                    c.last_voice_id_in_turn = voice
-                else:
-                    c.last_voice_id_in_turn = ""
-                    return (
-                        f"Голос «{explicit_v}» не найден в каталоге Fish Audio "
-                        f"(голосовое не отправлено, catalog_hits=0)."
-                    )
+                voice = await lookup_fish_voice(explicit_v, c.fish)
+                c.last_voice_id_in_turn = voice
+                if not voice:
+                    set_call_ok(False)
+                    if receipt is not None:
+                        receipt.update(error="voice_not_found", requested_voice=explicit_v, catalog_hits=0)
+                    return f"Голос «{explicit_v}» не найден в каталоге Fish Audio (голосовое НЕ отправлено, catalog_hits=0)."
+                voice_display = fish_voice_label(voice)
             elif is_fish_voice_id(raw_voice):
                 voice = raw_voice
                 voice_display = fish_voice_label(voice)
@@ -1526,6 +1532,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             prov = global_prov or "edge"
             voice = raw_voice or DEFAULT_FISH_VOICE_ID
 
+        spoken = "\n".join(t for _, t in segments[:FISH_DIALOGUE_LIMIT]) if line_facts else txt
         record_call_effect("skill_version_ids", sorted(applied))
         record_call_effect("applied_parameters", dict(voice_id=voice, provider=prov, style=eff_style,
                                                       scene=scene, pace=pace, accent=accent))
@@ -1541,7 +1548,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             and (len(txt) > 500 or bool(speakers))
         )
 
-        async def _synthesize_now() -> tuple[Optional[bytes], dict[str, str]]:
+        async def _synthesize_now() -> tuple[Optional[bytes], dict[str, Any]]:
             return await service.render(txt, provider=prov, voice=voice, style=eff_style,
                                         scene=scene, pace=pace, accent=accent, speakers=speakers)
 
@@ -1572,6 +1579,11 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     if not bg_ogg:
                         _ops_reg.update(_tts_op_id, status="failed", stage="empty_audio")
                         return
+                    if explicit_v and not speakers and bg_meta.get("voice", voice) != voice:
+                        _ops_reg.update(_tts_op_id, status="failed", stage="voice_mismatch")
+                        return
+                    if line_facts:
+                        line_facts.update(synthesized_lines=bg_meta.get("synthesized_lines"))
                     _ops_reg.update(_tts_op_id, stage="uploading")
                     bio_bg = io.BytesIO(bg_ogg)
                     bio_bg.name = "slavik_voice.ogg"
@@ -1579,12 +1591,15 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                         c.client, c.chat_id, bio_bg, reply_to=c.delivery_reply, voice_note=True,
                         action="record-audio", thread_id=c.delivery_topic,
                     )
+                    if not bg_sid:
+                        _ops_reg.update(_tts_op_id, status="failed", stage="missing_telegram_message_id")
+                        return
                     eff_p_bg = bg_meta.get("provider") or prov
                     eff_m_bg = bg_meta.get("model") or (c.settings.fish_audio_model if eff_p_bg == "fish" else eff_p_bg)
                     eff_v_bg = bg_meta.get("voice") or voice
                     await self._record_bot_media(
                         bg_sid, "voice",
-                        f"Голосовое ({eff_p_bg}/{eff_m_bg}, voice_id={eff_v_bg}): {txt[:400]}",
+                        f"Голосовое ({eff_p_bg}/{eff_m_bg}, voice_id={eff_v_bg}): {spoken[:400]}",
                     )
                     from .flight import save_receipts
                     async with c.db._write_lock:
@@ -1599,6 +1614,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     _ops_reg.update(
                         _tts_op_id, status="done", stage="delivered",
                         delivered_revision=1, delivered_msg_id=int(bg_sid or 0),
+                        meta_patch=line_facts,
                     )
                 except Exception as _bg_e:
                     log.warning("Async TTS job %s failed: %s", _tts_op_id, _bg_e)
@@ -1614,9 +1630,12 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 record_call_effect("delivery_status", "queued")
             except Exception:
                 pass
+            if receipt is not None:
+                receipt.update(status="queued", operation_id=_tts_op_id, **line_facts)
+            queued_lines = "".join(f" | {k}={v}" for k, v in line_facts.items())
             return (
                 f"Длинное/многоголосое голосовое запущено в фоне (op_id={_tts_op_id} | "
-                f"requested_voice={explicit_v or voice} | chars={len(txt)} | status=running)."
+                f"requested_voice={explicit_v or voice} | chars={len(txt)}{queued_lines} | status=running)."
             )
 
         if _ops_reg is not None:
@@ -1651,10 +1670,15 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                       actual=actual_voice, style=eff_style, pace=pace, accent=accent, scene=scene,
                       fallback=tts_meta.get("fallback"), audio_verified=None), ok=bool(ogg) and not conflict)
         if not ogg or (conflict and explicit_v):
-            raise ValueError(f"Синтез не отправлен. Запрошен {voice}, получен {actual_voice}, байт {len(ogg or b'')}. "
-                             "Без voice_id ответит доступный запасной голос.")
+            raise ValueError(f"Синтез не отправлен. Запрошен {voice}, получен {actual_voice}, байт {len(ogg or b'')}.")
+        if line_facts:
+            line_facts.update(synthesized_lines=tts_meta.get("synthesized_lines"))
+            record_call_effect("voice_lines", line_facts)
         if in_project:
             result = await service.save(ogg, tts_meta.get("provider") or prov, actual_voice)
+            result.update(line_facts, model=tts_meta.get("model") or prov)
+            if receipt is not None:
+                receipt.update(status="staged")
             record_call_effect("artifact_id", result["artifact_id"])
             return json.dumps(result, ensure_ascii=False)
         self._consume_media_send()
@@ -1663,6 +1687,11 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         sent_id = await c.sender.send_file_safe(
             c.client, c.chat_id, bio, reply_to=c.delivery_reply, voice_note=True, action="record-audio", thread_id=c.delivery_topic
         )
+        if not sent_id:
+            set_call_ok(False)
+            return json.dumps(dict(ok=False, error="missing_telegram_message_id"))
+        if receipt is not None:
+            receipt.update(status="delivered", sent_msg_id=sent_id, **line_facts)
         eff_prov = tts_meta.get("provider") or prov
         eff_model = tts_meta.get("model") or (c.settings.fish_audio_model if eff_prov == "fish" else eff_prov)
         eff_voice_id = tts_meta.get("voice") or voice
@@ -1673,7 +1702,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         style_tag = f" | стиль: {eff_style[:50]}" if eff_style else ""
         prov_tag = (f"Fish Audio {eff_model}" if eff_prov == "fish" else f"{eff_prov} ({eff_model})") + fb_tag
         src_tag = f" | источник: {lyrics_source_url[:90]}" if lyrics_source_url else ""
-        desc_txt = f"{txt[:500]}… [усечено, всего {len(txt)} симв.]" if len(txt) > 500 else txt
+        desc_txt = f"{spoken[:500]}… [усечено, всего {len(spoken)} симв.]" if len(spoken) > 500 else spoken
         # the id stays beside the display name: 11.12 a voice named only by its look could not be found again
         voice_tag = eff_voice_disp if str(eff_voice_disp) == str(eff_voice_id) else f"{eff_voice_disp}, voice_id={eff_voice_id}"
         await self._record_bot_media(sent_id, "voice", f"Голосовое ({prov_tag}, {voice_tag}{style_tag}{src_tag}): {desc_txt}")
@@ -1703,6 +1732,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             f"applied_voice={eff_voice_disp} ({eff_voice_id})",
             f"same_as_previous_voice={same_as_prev_voice}",
         ]
+        echo_bits.extend(f"{k}={v}" for k, v in line_facts.items())
         if eff_style:
             echo_bits.append(f"style={eff_style[:50]}")
         if scene:
@@ -1713,7 +1743,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             echo_bits.append(f"accent={accent[:30]}")
         if lyrics_source_url:
             echo_bits.append(f"lyrics_source={lyrics_source_url[:100]}")
-        spoken_echo = f"{txt[:600]}… [усечено, всего {len(txt)} симв.]" if len(txt) > 600 else txt
+        spoken_echo = f"{spoken[:600]}… [усечено, всего {len(spoken)} симв.]" if len(spoken) > 600 else spoken
         return (
             f"Голосовое доставлено в чат ({' | '.join(echo_bits)}).\n"
             f"Фактически озвученный текст: «{spoken_echo}»"

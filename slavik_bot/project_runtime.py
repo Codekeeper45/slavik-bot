@@ -158,6 +158,7 @@ class ProjectRuntime:
         from .work_projection import load_work_state
         work = await load_work_state(self.store.db, self.context)
         if plan := self.facts.get("work_plan_ref"):
+            work.effort_plan_id = plan
             work.plans = {k: v for k, v in work.plans.items() if k == plan}
             work.batches = {k: v for k, v in work.batches.items() if k in self.facts["batch_refs"]}
         return work

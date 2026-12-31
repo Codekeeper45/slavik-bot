@@ -821,6 +821,12 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             result["preflight"] = checked
         return result
 
+    def tts_to_files(self, items, concurrency=3, workspace_only=False):
+        """One host RPC per batch inside the sandbox."""
+        if not _ACTIVE_EXEC_THREAD_ID:
+            return super().tts_to_files(items, concurrency, workspace_only)
+        return self._rpc_invoke("tts_to_files", items=items, concurrency=concurrency, workspace_only=workspace_only)
+
     def send_voice(
         self,
         text: str,
@@ -2300,7 +2306,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "detect_beats(audio_path) / make_edit_clip(...) / build_beat_edit(...) / build_sentence_mashup(...) / kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, observe=False, **args)",
         ]
         if voice_ok:
-            methods.append("tts_to_file(text, filename='', voice_id='') / search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst) / dub_video(src_video, lines, dst)")
+            methods.append("tts_to_file(text, filename='', voice_id='') / tts_to_files(items, concurrency=3, workspace_only=False) / search_voices(query='', language='ru', limit=8) / build_multivoice_track(lines, dst) / dub_video(src_video, lines, dst)")
         if art_ok:
             methods.append("generate_art_to_file(prompt, filename='', refs=None, ...) / generate_arts_to_files(items, concurrency=3)")
         if ta_ok:
@@ -2411,7 +2417,7 @@ def main() -> None:
             "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "dub_video",
             "kimo_status", "kimo_tools", "kimo_describe", "kimo_call", "kimo_reset",
             "inspect_video", "youtube_find_windows",
-            "generate_art_to_file", "generate_arts_to_files", "tts_to_file", "toster_archive_query", "probe_media", "audio_stats",
+            "generate_art_to_file", "generate_arts_to_files", "tts_to_file", "tts_to_files", "toster_archive_query", "probe_media", "audio_stats",
             "preflight_verify_media", "ffmpeg_run", "extract_frames", "trim_media", "ken_burns_clip",
             "concat_videos", "stack_videos", "overlay_caption", "burn_subtitles", "mix_or_replace_audio",
             "make_video_sticker", "convert_media",

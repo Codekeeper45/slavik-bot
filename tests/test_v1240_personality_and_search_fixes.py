@@ -1,6 +1,6 @@
 """Comprehensive test suite for v12.4.1 (Constitution Art. 2 compliant):
 - Search 2.0 & Telethon technical fixes (Telethon TL/disconnect recovery, phonetic 'Родлоу'->'rodlaw',
-  empty-query author-timeline hint, local SQLite media_filter fallback, CJK EOS tail strip)
+  empty author search coverage, local SQLite media_filter fallback, CJK EOS tail strip)
 - Unified autobiography & objective personality state (self_note->self_evolution migration, dream NameError fix,
   pet_peeve/curiosity categories, MemeLifecycleTracker 48h decay,
   OpenLoopCallbackTracker 24h cooldown, RelationshipStage posture depth, Cross-domain curiosity associations,
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -132,7 +133,7 @@ async def test_telethon_tl_error_reconnect_and_batch_recovery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_chat_search_empty_sender_plus_query_gives_author_timeline_hint() -> None:
+async def test_chat_search_empty_sender_plus_query_gives_author_timeline_hint(tmp_path: Path) -> None:
     class _FakeExec:
         ctx = SimpleNamespace(chat={"allow_tg_links": 1}, chat_id=-1001, thread_id=0)
 
@@ -142,12 +143,22 @@ async def test_chat_search_empty_sender_plus_query_gives_author_timeline_hint() 
                 "total_before_min_chars": 0,
             }
 
-    out = await dispatch_chat_history_tool(
-        _FakeExec(), "chat_search", {"query": "Psikom", "sender": "Psikom", "deep": True}
-    )
+    db = Database(tmp_path / "search.db")
+    await db.connect()
+    try:
+        _FakeExec.ctx.db = db
+        out = await dispatch_chat_history_tool(
+            _FakeExec(), "chat_search", {"query": "Psikom", "sender": "Psikom", "deep": True}
+        )
+    finally:
+        await db.close()
     assert out is not None
-    assert "min_chars=180, timeline=True" in out
-    assert "БЕЗ `query`" in out
+    facts = json.loads(out)
+    assert facts["matched_count"] == facts["scanned_window"]["returned"] == 0
+    assert facts["sender"] == facts["query"] == "Psikom"
+    assert facts["resolved_sender"]["user_id"] == 42
+    assert facts["cache_total_messages"] == 0
+    assert "min_chars=180" not in out and "БЕЗ `query`" not in out
 
 
 @pytest.mark.asyncio

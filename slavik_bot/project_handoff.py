@@ -12,7 +12,7 @@ import uuid
 from .project_store import checkpoint_json, encode
 from .sandbox_repl import SandboxScope
 from .work_sources import context_sources, inherit, link, regular_file, fingerprint
-from .work_state import WorkScope, refs
+from .work_state import WORK_TTL, WorkScope, plan_live, refs
 from .work_store import unpack
 
 
@@ -82,6 +82,8 @@ async def _transfer(ctx, store, spec, request):
         if not found:
             raise ValueError("plan_not_found_or_revision_conflict")
         current = unpack(found[0])
+        if not plan_live(current, now):
+            raise ValueError("plan_not_found_or_revision_conflict")
         await link(conn, "project", pid, context_sources(ctx))
         await inherit(conn, "project", pid, "plan", plan)
         if artifacts and (not ctx.sandbox or not ctx.chat.get("allow_sandbox", 1)
@@ -145,8 +147,8 @@ async def _transfer(ctx, store, spec, request):
                     raise ValueError("batch_revision_conflict")
             now = time.time()
             updated = await conn.execute_fetchall("""UPDATE work_plans SET state='delegated',project_id=?,
-                revision=revision+1,updated_at=? WHERE chat_id=? AND topic_id=? AND actor_id=? AND plan_id=?
-                AND revision=? AND (expires_at IS NULL OR expires_at>?) RETURNING *""", (pid, now, *key, now))
+                revision=revision+1,updated_at=?,expires_at=? WHERE chat_id=? AND topic_id=? AND actor_id=? AND plan_id=?
+                AND revision=? AND (expires_at IS NULL OR expires_at>?) RETURNING *""", (pid, now, now + WORK_TTL, *key, now))
             if not updated:
                 raise ValueError("revision_conflict")
             privacy = dict(subjects={}, origins=[])

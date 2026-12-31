@@ -86,7 +86,7 @@ class LLMSpeech(LLMCore):
         pace: str = "",
         accent: str = "",
         speakers: Optional[list[dict[str, str]]] = None,
-        meta_out: Optional[dict[str, str]] = None,
+        meta_out: Optional[dict[str, Any]] = None,
     ) -> bytes:
         from .fish_voice import is_fish_voice_id
 
@@ -110,28 +110,30 @@ class LLMSpeech(LLMCore):
             vc = vc_raw
 
         # Resolve verified Fish character names (e.g. 'Гемини', 'Гемма', 'Клод', 'Тостер') directly to hex voice_id
-        from .fish_voice import resolve_fish_character_voice
+        from .fish_voice import local_fish_voice
         if vc and not is_fish_voice_id(vc) and not is_gemini_voice(vc) and not vc.startswith(("ru-", "kk-", "uk-", "en-")):
-            resolved_vc = resolve_fish_character_voice(vc)
+            resolved_vc = local_fish_voice(vc)
             if resolved_vc:
                 vc = resolved_vc
 
-        # Check whether multi-speaker `speakers` uses Fish Audio voices (hex IDs or Neuroshow character names).
-        # A 1-speaker list is NOT a dialogue — unwrap it into single-voice so meta_out keeps the real voice_id (never "multi(1)").
+        from .fish_voice import FISH_DIALOGUE_LIMIT, fish_segments, resolve_dialogue
         fish_speakers_map: dict[str, str] = {}
-        if speakers and self.settings.fish_audio_api_key:
-            for sp in speakers:
-                if not isinstance(sp, dict):
-                    continue
-                sp_name = str(sp.get("name") or "").strip()
-                sp_v = str(sp.get("voice") or sp.get("voice_id") or "").strip()
-                sp_vid = sp_v if is_fish_voice_id(sp_v) else resolve_fish_character_voice(sp_v or sp_name)
-                if sp_name and sp_vid:
-                    fish_speakers_map[sp_name.lower()] = sp_vid
+        if speakers:
+            result = await resolve_dialogue(
+                speakers, fish=getattr(self, "fish", None), fish_available=bool(self.settings.fish_audio_api_key),
+                gemini_available=self.gemini_tts.available)
+            if not result["ok"]:
+                if meta_out is not None:
+                    meta_out.update(result)
+                raise ValueError(result)
+            speakers = result["speakers"]
+            prov = result["provider"]
+            if prov == "fish":
+                fish_speakers_map = {sp["name"].lower(): sp["voice"] for sp in speakers}
         if len(fish_speakers_map) == 1:
             _only_sp_name, _only_sp_vid = next(iter(fish_speakers_map.items()))
-            if not is_fish_voice_id(vc):
-                vc = _only_sp_vid
+            vc = _only_sp_vid
+            speakers = None
             if _only_sp_name:
                 raw_txt = re.sub(rf"^(?:{re.escape(_only_sp_name)})\s*:\s*", "", raw_txt, flags=re.I | re.M).strip() or raw_txt
             fish_speakers_map.clear()
@@ -226,57 +228,60 @@ class LLMSpeech(LLMCore):
 
             # 1a. Multi-speaker Fish S3 Pro Free dialogue synthesis (splits "Speaker: text" lines & joins smoothly!)
             if fish_speakers_map:
-                try:
-                    segs: list[tuple[str, str]] = []
-                    for raw_ln in raw_txt.splitlines():
-                        ln = raw_ln.strip()
-                        if not ln:
-                            continue
-                        m_sp = re.match(r"^([^:\n]{1,36}):\s*(.+)$", ln)
-                        if m_sp:
-                            sp_k = m_sp.group(1).strip().lower()
-                            vid_l = fish_speakers_map.get(sp_k) or resolve_fish_character_voice(sp_k) or next(iter(fish_speakers_map.values()))
-                            segs.append((vid_l, m_sp.group(2).strip()))
-                        elif segs:
-                            segs[-1] = (segs[-1][0], f"{segs[-1][1]} {ln}")
-                        else:
-                            segs.append((next(iter(fish_speakers_map.values())), ln))
-                    if segs:
-                        used_fm = fish_model
-                        with tempfile.TemporaryDirectory(prefix="fish_multi_") as td_m:
-                            td_mp = Path(td_m)
-                            part_files: list[Path] = []
-                            for si, (svid, stxt) in enumerate(segs[:14]):
-                                audio_b, used_fm = await _call_fish_once(stxt, svid)
-                                pp = td_mp / f"p{si:02d}.ogg"
-                                pp.write_bytes(audio_b)
-                                part_files.append(pp)
-                            out_m = td_mp / "multi.ogg"
-                            if len(part_files) == 1 and part_files[0].read_bytes()[:4] == b"OggS":
-                                ogg_all = part_files[0].read_bytes()
-                            else:
-                                inp_args: list[str] = []
-                                f_parts: list[str] = []
-                                for pi, pf in enumerate(part_files):
-                                    inp_args += ["-i", str(pf)]
-                                    f_parts.append(f"[{pi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,apad=pad_dur=0.20[a{pi}]")
-                                cat_in = "".join(f"[a{pi}]" for pi in range(len(part_files)))
-                                fc_m = ";".join(f_parts) + f";{cat_in}concat=n={len(part_files)}:v=0:a=1,dynaudnorm=f=100:g=5:p=0.90[out]"
-                                cmd_m = [
-                                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                                    *inp_args, "-filter_complex", fc_m, "-map", "[out]",
-                                    "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", str(out_m),
-                                ]
-                                pm = await asyncio.create_subprocess_exec(*cmd_m, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                                await asyncio.wait_for(pm.wait(), timeout=60.0)
-                                ogg_all = out_m.read_bytes() if out_m.is_file() and out_m.stat().st_size > 256 else b""
-                            if ogg_all:
-                                if isinstance(meta_out, dict):
-                                    meta_out.update({"provider": "fish", "model": used_fm, "voice": f"multi({len(fish_speakers_map)})"})
-                                log.info("Fish Audio Multi-Voice TTS OK: model=%s speakers=%d lines=%d bytes=%d", used_fm, len(fish_speakers_map), len(part_files), len(ogg_all))
-                                return ogg_all
-                except Exception as e:
-                    log.warning("Fish Audio Multi-Voice TTS (%s) failed, falling back: %s", fish_model, e)
+                segs = fish_segments(raw_txt, fish_speakers_map)
+                sem = asyncio.Semaphore(4)
+
+                async def render_segment(vid, speech):
+                    async with sem:
+                        return await _call_fish_once(speech, vid)
+
+                parts = await asyncio.gather(*(render_segment(v, t) for v, t in segs[:FISH_DIALOGUE_LIMIT]),
+                                             return_exceptions=True)
+                if meta_out is not None:
+                    meta_out.update(total_lines=len(segs), synthesized_lines=sum(isinstance(p, tuple) for p in parts),
+                                    truncated_lines=len(segs) - len(parts))
+                for part in parts:
+                    if isinstance(part, BaseException):
+                        raise part
+                models = [model for _, model in parts]
+                with tempfile.TemporaryDirectory(prefix="fish_multi_") as td_m:
+                    td_mp = Path(td_m)
+                    part_files = []
+                    for si, (audio_b, _) in enumerate(parts):
+                        pp = td_mp / f"p{si:02d}.ogg"
+                        pp.write_bytes(audio_b)
+                        part_files.append(pp)
+                    out_m = td_mp / "multi.ogg"
+                    if len(part_files) == 1 and part_files[0].read_bytes()[:4] == b"OggS":
+                        ogg_all = part_files[0].read_bytes()
+                    else:
+                        inp_args: list[str] = []
+                        f_parts: list[str] = []
+                        for pi, pf in enumerate(part_files):
+                            inp_args += ["-i", str(pf)]
+                            f_parts.append(f"[{pi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,apad=pad_dur=0.20[a{pi}]")
+                        cat_in = "".join(f"[a{pi}]" for pi in range(len(part_files)))
+                        fc_m = ";".join(f_parts) + f";{cat_in}concat=n={len(part_files)}:v=0:a=1,dynaudnorm=f=100:g=5:p=0.90[out]"
+                        cmd_m = [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            *inp_args, "-filter_complex", fc_m, "-map", "[out]",
+                            "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", str(out_m),
+                        ]
+                        pm = await asyncio.create_subprocess_exec(*cmd_m, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                        try:
+                            if await asyncio.wait_for(pm.wait(), timeout=60.0):
+                                raise ValueError("multivoice_encoding_failed")
+                        finally:
+                            if pm.returncode is None:
+                                pm.kill()
+                                await pm.wait()
+                        ogg_all = out_m.read_bytes() if out_m.is_file() and out_m.stat().st_size > 256 else b""
+                if not ogg_all:
+                    raise ValueError("empty_multivoice_audio")
+                if meta_out is not None:
+                    meta_out.update(provider="fish", model=",".join(dict.fromkeys(models)), models=models,
+                                    voice=f"multi({len(fish_speakers_map)})")
+                return ogg_all
 
             # 1b. Single-voice Fish S3 Pro Free
             try:
@@ -311,6 +316,8 @@ class LLMSpeech(LLMCore):
                 log.info("Gemini TTS OK: model=%s voice=%s bytes=%d", mdl, v_lbl, len(ogg))
                 return ogg
             except Exception as e:
+                if speakers:
+                    raise
                 log.warning("Gemini TTS failed, falling back to backup TTS: %s", e)
 
         clean = re.sub(r"\[[^\]]{1,40}\]", " ", raw_txt)

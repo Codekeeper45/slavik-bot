@@ -1408,7 +1408,7 @@ print(f"TAVILY_SBX_OK search_n={len(r_s.get('results') or [])} extract_n={len(r_
         )
         ex41 = _TE38(tc41)
         self_rep = await ex41._do_reply_to_message(message_id=502, text="Сам себе реплай")
-        assert self_rep["ok"] is False and "нельзя реплаить на самого себя" in self_rep["error"] and "#501" in self_rep["error"], (
+        assert self_rep["ok"] is False and self_rep["error"] == "self_reply_forbidden" and self_rep["target_msg_id"] == 502, (
             f"Self-reply guard failed: {self_rep}"
         )
         adm_rep = await ex41._do_reply_to_message(target_user="админ", text="Отвечаю админу магазина!")

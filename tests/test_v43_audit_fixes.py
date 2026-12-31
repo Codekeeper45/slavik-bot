@@ -207,7 +207,7 @@ async def run_all() -> None:
             r_ok = json.loads(await ex_b.execute("reply_to_message", {"message_id": mid_o, "text": f"Ответ на {mid_o}"}))
             assert r_ok["ok"] is True, f"Valid reply #{mid_o} failed: {r_ok}"
         r_4th = json.loads((await ex_b.execute("reply_to_message", {"message_id": 504, "text": "Четвёртый реплай"})).splitlines()[0])
-        assert r_4th["ok"] is False and "лимит точечных реплаев" in r_4th["error"], f"4th reply not capped: {r_4th}"
+        assert r_4th["ok"] is False and r_4th["error"] == "reply_limit_reached" and r_4th["reply_count"] == r_4th["reply_limit"] == 3, f"4th reply not capped: {r_4th}"
 
         cu1 = await ex_b.execute("chat_update", {"text": "Рефы Геммы и Мистраля подтянул, ща рисую"})
         assert "отправлена" in cu1

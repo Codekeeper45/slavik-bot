@@ -200,15 +200,17 @@ async def test_8_record_bot_media_thread_and_vec_and_chat_search_hint() -> None:
             assert row is not None and int(row["thread_id"]) == 77, f"thread_id not saved: {row}"
             assert indexed and indexed[0]["thread_id"] == 77 and indexed[0]["msg_id"] == 505, f"vec_mem not indexed: {indexed}"
 
-            # chat_search 0-hit returns clean agentic hint (no hidden auto-mixing)
+            # chat_search 0-hit returns coverage facts (no hidden auto-mixing)
             async def _empty_search(**kw):
                 return [], {}
             ex._do_chat_search = _empty_search
             out_cs = await ex.execute("chat_search", {"query": "несуществующий_термин_xyz"})
-            assert "hybrid_search" in out_cs and "web_search" in out_cs, f"Expected agentic 0-hit hint: {out_cs}"
+            facts = json.loads(out_cs)
+            assert facts["matched_count"] == 0 and facts["cache_newest_msg_id"] == 505
+            assert "hybrid_search" not in out_cs and "web_search" not in out_cs
         finally:
             await db.close()
-    print("[PASS 8] _record_bot_media preserves thread_id + vec_mem; chat_search 0-hit returns clean agentic hint")
+    print("[PASS 8] _record_bot_media preserves thread_id + vec_mem; chat_search 0-hit returns coverage facts")
 
 
 async def test_9_passive_other_bot_logging_never_triggers() -> None:

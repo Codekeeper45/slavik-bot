@@ -13,7 +13,7 @@ tags:
   - media-outbox
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T13:16:51.983Z
+    at: 2026-12-31T16:40:10.179Z
 sources:
   - id: openwiki-source-f8b29e48a94c1298bd0aa689
     resource: repo://scripts/restart_guard.py
@@ -29,6 +29,8 @@ sources:
     resource: repo://slavik_bot/background_tasks.py
   - id: openwiki-source-741bfac34f4a47f4116717f8
     resource: repo://slavik_bot/burst_sender.py
+  - id: openwiki-source-0d397c96fd7841323d21bfac
+    resource: repo://slavik_bot/config.py
   - id: openwiki-source-197f34535dca6388944f0f21
     resource: repo://slavik_bot/context_threads.py
   - id: openwiki-source-f43d4f9cb9f48ed2a271d3ea
@@ -55,6 +57,10 @@ sources:
     resource: repo://slavik_bot/persona.py
   - id: openwiki-source-720aef2e1b56d594ea969112
     resource: repo://slavik_bot/proactive_scheduler.py
+  - id: openwiki-source-d80d53d8f649e42caaa489dd
+    resource: repo://slavik_bot/project_handoff.py
+  - id: openwiki-source-486eeefc357d351819967521
+    resource: repo://slavik_bot/project_runtime.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
   - id: openwiki-source-512de4c01c3489ab83e91663
@@ -89,6 +95,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/toster_archive.py
   - id: openwiki-source-91dfd3ab435dca4d3713e40c
     resource: repo://slavik_bot/tool_domains/web_dispatch.py
+  - id: openwiki-source-b3b7dc440ed76453e24852aa
+    resource: repo://slavik_bot/tool_domains/work_plan.py
   - id: openwiki-source-d2fee580b7705edc07a28094
     resource: repo://slavik_bot/tools.py
   - id: openwiki-source-434bc46948d6f4594d3788f7
@@ -105,6 +113,12 @@ sources:
     resource: repo://slavik_bot/turn_prompt.py
   - id: openwiki-source-679a9230afdee75b2ad91a44
     resource: repo://slavik_bot/turn_recall.py
+  - id: openwiki-source-cb4c7b470941c5dd3529e725
+    resource: repo://slavik_bot/work_projection.py
+  - id: openwiki-source-59dd0f0ef33669b767e29bf1
+    resource: repo://slavik_bot/work_state.py
+  - id: openwiki-source-d7df9616036eb63fa65ebe68
+    resource: repo://slavik_bot/work_store.py
   - id: openwiki-source-87fea9755426fa8dc4708820
     resource: repo://tests/_source_sets.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
@@ -113,7 +127,7 @@ sources:
     resource: repo://tests/test_v410_w0_w11_batch_and_ledger.py
   - id: openwiki-source-3e993daaf7d98d86822a2391
     resource: repo://tests/test_v78_perf_and_timeouts.py
-generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
+generated: { by: "codex", at: "2026-12-31T16:40:10.179Z" }
 ---
 
 # Жизненный цикл хода в Telegram, контекст и антибан-доставка
@@ -124,6 +138,14 @@ generated: { by: "codex", at: "2026-12-31T13:16:51.983Z" }
 
 
 Для диагностики одного хода свяжите идентификатор входного сообщения с темой, автором, трассой и фактическими ID исходящих сообщений. Принятый запрос на генерацию или анализ ещё не гарантирует доставку.
+
+## План работы и глубина рассуждения в v41.2
+
+В `work_plans` план принадлежит автору в конкретном чате и теме. Время с создания и с последнего изменения показано в секундах (`age_sec`, `idle_sec`). У активного плана срок с последней записи составляет 900 секунд, у `awaiting_confirmation`, `suspended` и `delegated` — сутки. При передаче [проекту](./tools-sandbox-and-skills.md) срок обновляется. Для `complete` и `cancel` без ID подходит только единственный активный план в этой области. Запись сравнивает ревизию, даже если вызывающая сторона её опустила.
+
+Режим по умолчанию — `auto`. Новая установка использует `medium` без явного выбора. Ручное значение сохраняет приоритет. Ответ `work_plan` сообщает `effort_mode` и `effort_applied`. Запрошенный уровень активного плана хранится в `plan_json` как `plan_effort`. В течение хода он действует до смены или завершения. Однократная настройка `effort_scope="once"` меняет один вызов. Обычная загрузка состояния в новом ходе не активирует прежний уровень. Для ответа на предложение действует `resume_effort` на шаге 0. При передаче в фон воркер восстанавливает выбранный план по `work_plan_ref`, а при отсутствии его уровня на первом шаге доступен `resume_effort`.
+
+Счётчик повторов опирается на `duplicate` вызова. Успешные и неуспешные запуски Python с BatchManifest доступны для разбора в SkillsForge. В общей трассе чата аргументы и текст таких запусков скрыты.
 
 ## Факты раунда и подтверждения доставки (v41, W1.1)
 
@@ -293,7 +315,7 @@ sequenceDiagram
     end
     BOT->>ASM: assemble_chat_messages(static_sys, stable_world, history, dyn_ctx)
     loop До MAX_TOOL_STEPS=50 / MAX_TURN_WALL_SEC=900s (video_director=600s, python_repl=420s)
-        BOT->>LLM: chat_complete(effort=choose_adaptive_reasoning_effort, prompt_cache_key) [llm_ms]
+        BOT->>LLM: chat_complete(effort=consume_step_effort, prompt_cache_key) [llm_ms]
         opt Есть tool_calls
             opt По выбору модели в группе
                 BOT->>LLM: Запросить идею Muse через style_consult
@@ -319,7 +341,7 @@ sequenceDiagram
    - В `_decide_context_reply()` (`tg_client.py#L2177-L2505`) перехватывается `DecisionProviderCooldownError` и логируется отдельно как `decision="provider_cooldown"` (а сетевые сбои как `decision="provider_error"`), а `db.get_behavior_summary()` (`db.py#L3730-L3755`) выводит `decisions.context_ai_health`, где `effective_reply_rate_pct` считается строго по `reply / (reply + skip)` без смешивания отказов провайдера с осмысленной тишиной.
    - `build_reply_thread_and_artifact_block()` (`context_threads.py#L173-L258`) разворачивает до 3 уровней предков в `reply_block` и автоматически прикрепляет блок `### ИСТОРИЯ ТВОЕГО АРТЕФАКТА (#mid)` (исходный запрос, `edit_mode`, модель, рефы, `qa_verdict`), когда пользователь отвечает на собственный сгенерированный арт Славика (`art_generations`), и **не срабатывает** на чужие картинки (контрольный кейс `#2098–2109`).
 2. **Dedicated Read-Only WAL SQLite Pool (`db.py`, `memory_engine/engine.py`):** `Database._ro_conn` и `MemoryEngine._own_ro_conn` снимают блокировку System 1 recall от фоновых записей (`p95 < 10мс` в тестах).
-2. **Усилие рассуждения и кэш запроса.** При `auto` функция `choose_adaptive_reasoning_effort` в `llm_base.py` берёт заданное значение по умолчанию независимо от текста. Если оно пустое или равно `auto`, используется `medium`. Слой [LLMChat](./llm-models-and-voice.md) добавляет `prompt_cache_key` для запросов сессии к CliProxy и может повторить запрос без этого поля после HTTP 400.
+2. **Усилие рассуждения и кэш запроса.** При `auto` без выбранного усилия шага или плана `choose_adaptive_reasoning_effort` берёт значение по умолчанию независимо от текста. Если оно пустое или равно `auto`, используется `medium`. Слой [LLMChat](./llm-models-and-voice.md) добавляет `prompt_cache_key` для запросов сессии к CliProxy и может повторить запрос без этого поля после HTTP 400.
 3. **Предпрогрев `SandboxWarmPool`, `media_outbox` и System 1 (`tg_client.py#L506-L582`), Idle-Gated Sleep Cycle и ночной «Сон»:** при старте `SlavikUserbot.start()` включает `_prefer_bg_cold_dense = True` и запускает фоновый прогрев `memory_engine.warm_active_chats(limit=8)`, при авторизации (`_on_authorized`) поднимает standby-контейнер песочницы и фоновый тикер отложенной доставки медиа `run_outbox_ticker(self)` (`media_outbox.py`), а планировщик `proactive_scheduler.run_idle_sleep_scheduler` (только когда 0 активных ходов ≥90с) выполняет консолидацию памяти и запускает `run_chat_dream()` (`memory_engine/dream.py`) **строго** для включённых чатов с `chats.dream_enabled == 1` (не чаще 1 раза в сутки).
 4. **Контекстное обогащение (`context_enrichment.py#L326-L420`) и on-demand STT:** `ContextEnrichmentEngine` подгружает контекст веток и реплаев, а если участник ответил на нерасшифрованное голосовое или видео-кружок (`video_note`), бот делает on-demand STT с очисткой старых метаданных без двойных префиксов (до 700 симв.).
 5. **Метка ручных сообщений владельца (`tg_client.py#L1254-L1285`, `prompt_assembler.py#L133`):** сообщения, отправленные вручную Embro с аккаунта Славика, помечаются как `Embro (с аккаунта Славика)` и сохраняют эту метку во всех форматтерах (`PromptAssembler`, `memory.py`, `style_coach.py`) без затирания в обычный `Embro`.

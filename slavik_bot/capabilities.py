@@ -157,9 +157,81 @@ _SPECS: tuple[CapabilitySpec, ...] = (
         parallel_safe=False,
         transports=_PY,
         category="studio",
-        signature="tts_to_file(text, filename='', voice_id='', style='', scene='', pace='', accent='')",
-        returns=("ok", "path", "duration", "size_bytes", "provider", "voice"),
+        signature="tts_to_file(text, filename='', voice_id='', style='', scene='', pace='', accent='', workspace_only=False)",
+        returns=("ok", "path", "duration_sec", "bytes", "provider", "resolved_voice_id", "model", "sha256"),
+        quota_kind="tts",
         availability_key="allow_voice",
+    ),
+    CapabilitySpec(
+        "tts_to_files", frozenset({"mutate", "external_llm"}), transports=_PY, category="studio",
+        availability_key="allow_voice", quota_kind="tts",
+        signature="tts_to_files(items, concurrency=3, workspace_only=False)",
+        returns=("ok", "succeeded", "failed", "results"),
+    ),
+    CapabilitySpec(
+        "build_multivoice_track", frozenset({"mutate", "external_llm"}), transports=_PY, category="studio",
+        availability_key="allow_voice", quota_kind="tts",
+        signature="build_multivoice_track(lines, dst, gap_sec=0.22, normalize=True)",
+        returns=("ok", "path", "timeline", "truncated_lines"),
+    ),
+    CapabilitySpec(
+        "dub_video", frozenset({"mutate", "external_llm"}), transports=_PY, category="studio",
+        availability_key="allow_voice", quota_kind="tts",
+        signature=(
+            "dub_video(src_video, lines, dst, mode='duck', orig_vol=0.14, voice_vol=1.45, burn_subs=True, "
+            "gap_sec=0.2)"
+        ),
+        returns=("ok", "path", "timeline", "truncated_lines"),
+    ),
+    CapabilitySpec(
+        "ffmpeg_run", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature="ffmpeg_run(args, timeout=180)",
+        returns=("ok", "returncode", "stderr_tail"),
+    ),
+    CapabilitySpec(
+        "mix_or_replace_audio", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature=(
+            "mix_or_replace_audio(video_path, audio_path, dst, mode='replace', video_vol=0.25, "
+            "audio_vol=1.0, loop_audio=False)"
+        ),
+        returns=("ok", "path"),
+    ),
+    CapabilitySpec(
+        "trim_media", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature="trim_media(src, dst, start_sec=0.0, end_sec=0.0, speed=1.0, mute=False)",
+        returns=("ok", "path"),
+    ),
+    CapabilitySpec(
+        "convert_media", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature="convert_media(src, dst, container='mkv')",
+        returns=("ok", "path"),
+    ),
+    CapabilitySpec(
+        "concat_videos", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature=(
+            "concat_videos(paths, dst, width=None, height=None, fps=30, xfade_sec=0.0, "
+            "normalize_audio=True)"
+        ),
+        returns=("ok", "path"),
+    ),
+    CapabilitySpec(
+        "detect_beats", frozenset({"local", "read"}), transports=_PY, category="studio",
+        signature="detect_beats(audio_path, start_sec=0.0, end_sec=0.0, min_gap=0.34, sensitivity=1.35)",
+        returns=("ok", "beats"),
+    ),
+    CapabilitySpec(
+        "build_song_mashup", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature=(
+            "build_song_mashup(clips, song_path, dst, lyrics=None, song_start=0.0, song_end=0.0, "
+            "minus_path='', karaoke_fallback=True, melody=False, grid=0.5, voice_db=-14.0, music_db=-20.0, "
+            "width=1280, height=720, show_lyric=True, show_source_badge=False, beat_zoom=True)"
+        ),
+        returns=("ok", "path"),
+    ),
+    CapabilitySpec(
+        "kimo_call", frozenset({"local", "mutate"}), transports=_PY, category="studio",
+        signature="kimo_call(tool, arguments=None, *, observe=False, **kwargs)",
+        returns=("ok", "result"),
     ),
     CapabilitySpec(
         "generate_art_to_file",
@@ -870,6 +942,7 @@ def sdk_availability(
         ta_ok = bool(toster_archive)
     return {
         "": True,
+        "workspace": bool(c.get("allow_sandbox", 1)) and (is_owner or not c.get("sandbox_owner_only")),
         "allow_art": bool(c.get("allow_art", 1)),
         "allow_voice": bool(c.get("allow_voice", 1)),
         "allow_stickers": bool(c.get("allow_stickers", 1)),
@@ -884,6 +957,8 @@ def is_capability_available(
 ) -> bool:
     if availability is None:
         return spec.availability_key not in ("toster_archive", "owner_only")
+    if spec.category == "studio" and not availability.get("workspace", True):
+        return False
     if spec.owner_only and not availability.get("owner_only", False):
         return False
     key = spec.availability_key

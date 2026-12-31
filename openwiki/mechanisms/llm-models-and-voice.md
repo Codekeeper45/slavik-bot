@@ -14,7 +14,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T09:16:47.624Z
+    at: 2026-12-31T16:40:10.179Z
 sources:
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
@@ -26,6 +26,8 @@ sources:
     resource: repo://slavik_bot/config.py
   - id: openwiki-source-1064d04439b23cf047f17fd5
     resource: repo://slavik_bot/emotion_engine.py
+  - id: openwiki-source-ff74a58a53d3af7ed07fe4aa
+    resource: repo://slavik_bot/fish_voice.py
   - id: openwiki-source-f37d3e1735d871ff717d80f8
     resource: repo://slavik_bot/gemini_tts.py
   - id: openwiki-source-cfae25a978c2e119c6290357
@@ -58,6 +60,8 @@ sources:
     resource: repo://slavik_bot/style_coach.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-d2fee580b7705edc07a28094
+    resource: repo://slavik_bot/tools.py
   - id: openwiki-source-36a5b2ad03575cedd8ee0f08
     resource: repo://slavik_bot/turn_loop.py
   - id: openwiki-source-0efd4295fe2d3d21764eb093
@@ -68,7 +72,7 @@ sources:
     resource: repo://tests/test_peak8.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
-generated: { by: "codex", at: "2026-12-31T09:16:47.624Z" }
+generated: { by: "codex", at: "2026-12-31T16:40:10.179Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -142,11 +146,15 @@ flowchart LR
     GG_STT -.->|"fallback (без bad_audio_models)"| CP_AUD["CliProxy input_audio (circuit-breaker 30м)"]
     CP_AUD -.->|"OpenRouter STT fallback"| OR_STT["OpenRouter word_times (fish transcribe-2-pro:free / elevenlabs/scribe-v2)"]
 
-    CLIENT -->|"TTS primary (fish + multi-voice)"| FISH["Fish Audio s3-pro-free (48kHz Opus + 20 голосов ТостерСкрипт)"]
+    CLIENT -->|"speakers"| CAST{"Все роли доступны?"}
+    CAST -->|"Нет или несовместимы"| FAIL["Отказ с данными о составе"]
+    CAST -->|"Fish, до четырёх запросов одновременно"| FISH
+    CAST -->|"Два голоса Gemini"| GTTS
+    CLIENT -->|"Один голос Fish"| FISH["Fish Audio s3-pro-free (48kHz Opus + 20 голосов ТостерСкрипт)"]
     FISH -.->|"auto-fallback"| FISH21["Fish Audio s2.1-pro-free"]
     CLIENT -->|"TTS gemini / fallback"| GTTS["GeminiTTSClient (30 голосов, ротация ключей)"]
     CLIENT -->|"TTS grok"| CP_TTS["CliProxy /audio/speech (grok-voice-tts-1.0)"]
-    GTTS -.->|"последний резерв"| EDGE["edge-tts + ffmpeg libopus"]
+    GTTS -.->|"резерв для одного голоса"| EDGE["edge-tts + ffmpeg libopus"]
 
     CLIENT -->|"каждый вызов"| METER["_dispatch_usage → model_usage_log"]
 ```
@@ -217,6 +225,12 @@ flowchart TD
 - **Fish Audio `s3-pro-free` (`config.py#L53`, `fish_voice.py#L33-L122`, `llm_speech.py`):** 48 kHz Opus, 20 верифицированных голосов `TOSTERSCRIPT_FISH_VOICES`, блок-лист `UNVOICED_TOSTER_CHARACTERS` (`is_unvoiced_toster_character()`) против тихой подмены неозвученных персонажей и многоголосая склейка диалогов `speakers=[...]`.
 
 ---
+
+### Многоголосый диалог в v41.2
+
+Перед постановкой в очередь `send_voice` проверяет состав. Для Fish подходят ID, имена из списков ТостерСкрипт и `CURATED_FISH_VOICES`, а также результаты поиска каталога. У Gemini должны быть две совместимые роли. При неполном или смешанном составе ответ содержит `resolved_speakers`, `unresolved_speakers` и `max_gemini_speakers`. Ошибка многоголосого синтеза завершает попытку без одноголосой озвучки сценария.
+
+В `llm_speech.py` до четырёх реплик Fish синтезируются одновременно. FFmpeg получает части в порядке сценария. Предел этого маршрута составляет 14 сегментов. Метаданные содержат число исходных, синтезированных и отсечённых сегментов (`total_lines`, `synthesized_lines`, `truncated_lines`). При постановке в очередь известны только исходное число и отсечение. У [монтажа в Python](./tools-sandbox-and-skills.md) отдельная граница в 24 строки.
 
 ## Связанные страницы
 - [Глобальная архитектура и карта подсистем Slavik Bot](../architecture/system-map.md)

@@ -246,8 +246,11 @@ async def test_w1_tool_honesty_voice_search_get_tool_result_toster_and_budget(tm
         )
         ex = ToolExecutor(ctx)
         out_v = await ex.execute("voice_settings", {"action": "search", "query": "Точный Редкий Голос"})
-        assert "similar_match" in out_v
-        assert "не подставляй" in out_v.lower() or "точного совпадения" in out_v.lower()
+        result = json.loads(out_v)
+        assert result["exact_matches"] == 0
+        assert result["similar_matches"] == result["catalog_hits"] == 1
+        assert result["candidates"][0]["match"] == "similar"
+        assert "не подставляй" not in out_v.lower()
 
         # 2. get_tool_result(query=...) jump-to-match
         ctx.tool_results["res_1"] = (

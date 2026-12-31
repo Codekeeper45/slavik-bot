@@ -615,7 +615,10 @@ async def test_7_lyrics_scoring_multilingual_and_send_voice_fail_closed(tmp_path
             return {"ok": False, "backend": "none", "results": []}
         with patch.object(_fws, "free_web_search", side_effect=_fake_empty_search):
             res_fail = await ex.execute("send_voice", {"text": "Окей, пою!", "lyrics_query": "unknown song xyz"})
-        assert "НЕ отправлено" in res_fail and len(sent_files) == 0
+        failure = json.loads(res_fail.splitlines()[0])
+        assert failure["ok"] is False and len(sent_files) == 0
+        assert failure["error"] == "lyrics_not_found" and failure["field"] == "lyrics_query"
+        assert failure["reason"] == "no_clean_text"
 
         # Long voice text includes truncation marker, thread_id=42, and actual fallback provider in echo!
         long_txt = "Привет друзья! " * 60

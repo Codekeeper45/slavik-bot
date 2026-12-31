@@ -805,7 +805,9 @@ class TgCore:
         msgs.append({"role": "user", "content": f"{dyn_ctx}\n\n{sender_name}: {prompt_text}"})
 
         mdl = model_override or await self.db.get_setting("chat_model", self.settings.default_chat_model)
-        effort = await self.db.get_setting("reasoning_effort", self.settings.default_reasoning_effort)
+        from .llm_base import choose_step_effort
+        from .tool_domains.work_plan import configured_effort
+        effort = choose_step_effort(await configured_effort(self.db, self.settings, fake_chat))
         res = await self.llm.chat_complete(
             msgs, model=mdl,
             temperature=(float(persona["temperature"]) if persona.get("temperature") is not None else 0.85),
