@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:adcddd2e7acac6f54170e84da98f11dc0d97f72c5b206ddbab9db4fcc4425808",
+  "pageVersion": "sha256:650a421a869c1317269b740a16dfa489c65248615c520372535fd8228f36da9a",
   "claims": [
     {
       "id": "claim_a7d25d5ed1fd43ae8ae0934b9a1752c6",
@@ -157,8 +157,8 @@
       "statement": "Повторное чтение лора проверяет версию после загрузки. Лексические совпадения доступны при таймауте гибридного поиска.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/db.py#L3477-L3492",
-          "version": "repo-lines-v1:sha256:230545f41a664b275d4d26f6765ff3f080223d452f85cc016851697bbf61a63b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1MDMyZTk2NGQwOTMyMzUxZTVkMTg1MjY5MjgxYjE3MWEzYTA5YjA4YjI4NmU2NjFlYTQ3MDMyM2M4MmViNGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyNGE2MWQwYTQwODZlOGIwM2YxMjU1NGI2MGQxOWI0NGM2OGUxNjVmYzA4MDZmMDY5MGI5ODJmZGVmOTM1NDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNmODU4YjkzNjgwNWNjMzYzYmVhYjU3MjQyZTA4ZjQ5MTQ2ZTQ4NmY5MjY4NjVkYTVjMTUwMmVhOTNjODA5MDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEwMGIzN2JiZjgzNzA0NDQxZDhjYmNlNzdmYmEyZDQxZjJhZThiMGU2NjE1OGRiODRiYzJjZTcyMTg3MmIzNzIifQ"
+          "resource": "repo://slavik_bot/db_lore.py#L29-L65",
+          "version": "repo-lines-v1:sha256:69df4b33e87dee5c523be688e6288c82da98c4959eb96f583585cbb6013fca64:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkwMjFhZGVjMDExYTE3MmJhOTA0ZTdiZjc1YzVmYmM5MzUyYzMwOGVlYTEzOWYzOWJiZmFhZGMyOWFhOWU0NDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1MGY1YWVhMDA2Y2Y3ZWU1Y2Q2YmVjZTRlYjdmNGZhNDVjNjY0NGNjYzIxN2ViN2NmMzFjYTYwMGFlZDI3Y2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNiZDU0Y2RiYmI1YjQ3M2U3MjE0ODdmZWNkOWU1MGYxMzZhNGI5MmViYTM0ZmE3ZjFjNmE4NjBlODA1MDY2ZmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcwMTc2YmRmNjNkY2RmMTdmZmI2ODA1ODc1N2Q1Mzk3ZTI5MTA5YjFkY2M3Y2U4NzUwZmYzOTc0ODk2ZDQ0ZDMifQ"
         },
         {
           "resource": "repo://slavik_bot/knowledge_base.py#L518-L535",
@@ -235,8 +235,8 @@
       "statement": "По умолчанию профиль v35 выключен. Для включённого профиля ход получает снимок эмоционального состояния при подготовке контекста.",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/db.py#L1179-L1182",
-          "version": "repo-lines-v1:sha256:9634fc1bbedf77cec744f411e59bb9745d25bdfe372c23663d07ea501459572d:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDNiNjBhY2FlNjM3OWE0OGU3ZTAyOGNiMDBlY2U3MDI1MjMyZTI2MGZiZDczMWMyMGY3OTJkM2VlYjEyNjJkZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzI0MDIzZDY4N2MyYTEzMjY1M2Y0MmI3ZjgyNTIxMGQ0MDc3ZGIyY2FiNjc0ZDAwZTU1MGQzZWI3MmE4ODdkNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTRiMzgzZDNmZDA1Yzk2MDA4ZmQ1MTlkNDg4Nzk0ZDJiYmE5YTYxMWU0ZWNiZWU1ZGM5NzFkNmEyNGVjMDY0OSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOWE1YjNlMTVkYjlmOTE5MTJmMGVkMjI0NGJkOGM2NTJmYWRmOTU5ZGY1ZjFiZDljOTBiM2FiYmUxNjFlZGJiYiJ9"
+          "resource": "repo://slavik_bot/db_core.py#L152-L162",
+          "version": "repo-lines-v1:sha256:db5c99cf51d2d9b5abfa5697e965d80d0aac08ab03490b78e95f8744588cdcfd:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjljOTEyNWZkZWYyZDdmMzUwNjYwYTU1NDZiZmM5NDNjNjE1MGRmYWY1MTI3MGVkODA1ZjJkODA4NGMzMmE0MzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUyZGE1M2VjYzQ4ZWQ4YjVlNjc3YmExMzBiYWRkM2QyZjliNjc1MTNjMjg1ZGYzMTk1MGIxMzg0M2M1NDliZTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjczMWY2N2RmOWIzNTUxNjM4NWRmNTQxZTdiZTcwMTRmNWJlOGEyNzRmZjhiY2E5ZjVkNjA2NjE4YWQzMWY1NjEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU5NjdkZGNhZmYxMGVjMmY0ZDdhNWU0ZDBiNGQzOGJmNDNjMjQ4ZGFlMGU3N2I1YTZhMmU5Mzc1MGYxMTQ1NDQifQ"
         },
         {
           "resource": "repo://slavik_bot/emotion_engine.py#L1346-L1359",
@@ -291,10 +291,24 @@
           "version": "repo-lines-v1:sha256:81fed8475d0ec980aa1d8835b72e52aabed2b085d0a84cd998faea50f198cea6:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgxMzNkMDY5MzczZjJmYjdhMjk3ZTZhOTczOGJmNzdjNjE3ODA1ZTA5ZGUyOGQ0NjFlNzY2YjcyYzFlZWMxM2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwY2IwMmYxZjcwYzJhMjg4MGJiMzY2MWRkYWZmODkwZDdkMDI3MGNmNmFlOTNmNjQzNzM3MjA1Yzk1ODJjNzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRlYjExZmNjZjk0NThjMDdhNThhNWYxOWI0MWQ3NWJkYjZjNWY1MGFmODA3ZTg2NzA1ODcyMWNkNGI2NDc0ZmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMwOTcxNzFlN2ZmNzBiNzMxOGM2OGM5YmMwY2JiYjQxYTZmOTA0OTMzZWQzNjE2MDQxZWY1NjBhZDIwMjhiNDkifQ"
         }
       ]
+    },
+    {
+      "id": "claim_1ebcb3a6fc43489d826c761fd64e0fd2",
+      "statement": "Database организован как тонкий фасад в db.py поверх db_schema.py, db_base.py и 16 плоских наследуемых слоёв (без подпакета db/).",
+      "evidence": [
+        {
+          "resource": "repo://slavik_bot/db.py#L1-L46",
+          "version": "repo-lines-v1:sha256:26446a83360db53369e7f2fcc7715f46e3bd39630097dafe946be6db58e34062:eyJzZWxlY3RlZExpbmVDb3VudCI6NDYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk1YjlhZjc4YjczNmU2MGNhNWVhYWNiODRiYmIwMzhiMTZjNWFhMTI5NjkyZGZjOTY4OWY3MTI5M2E1MDk2YTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBmMDg2OGQ4NjJlNTk2ZTFmYTBhMGE1ODc4YjA1MGVlYWZjNmUzNGQwZTE2MmJlMzhjNmFmM2IxY2JhY2U4ZmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://slavik_bot/db_schema.py#L1-L20",
+          "version": "repo-lines-v1:sha256:6c171ec16bd78887dd65694b8a5d17642b962ea40e2c8290618e5c8b7fa708a4:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI1NWI3YThmYzk0Mzc3YjhkYjdlYmU5ZDYzM2ExMGYyNThhNTA1MGQ2Mzk1MjM5MTk3MjkxYjU1NzlmNTgwZDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0M2NmYTdhMjUwYzhlMTc4N2NlNDE4NmE3YTEyOTdiOGRkYjMyOTQwZWU2ODM0OGQzYzQzZmJlZDU0M2MzOWEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImM5ZjE1MjI2OWJlZDM5M2RhMDU4YTlhYjNhYTM4MWZjYTY0ODVkNjNlOTdiNzhkNTM2NjNkOGRhYWQ0NDg1NDIifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-12-31T09:33:03.570Z"
+    "at": "2026-12-31T10:20:35.800Z"
   }
 }

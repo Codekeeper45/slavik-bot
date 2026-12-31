@@ -12,8 +12,24 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T05:30:07.315Z
+    at: 2026-12-31T10:20:35.800Z
 sources:
+  - id: openwiki-source-5f215a35b2e172c15e47709e
+    resource: repo://slavik_bot/db_base.py
+  - id: openwiki-source-1eb8023dd06821fcdced381a
+    resource: repo://slavik_bot/db_chats.py
+  - id: openwiki-source-252b243ba5222ff5ca8b8a1c
+    resource: repo://slavik_bot/db_core.py
+  - id: openwiki-source-4c5e0337e9fe13967cf231e2
+    resource: repo://slavik_bot/db_lore.py
+  - id: openwiki-source-f43d4f9cb9f48ed2a271d3ea
+    resource: repo://slavik_bot/db_messages.py
+  - id: openwiki-source-904ae15c41623060e91934ba
+    resource: repo://slavik_bot/db_quotas.py
+  - id: openwiki-source-c11bee1ab9dae3491ec1dfb7
+    resource: repo://slavik_bot/db_schema.py
+  - id: openwiki-source-cefd92b41a24bed21929f0c3
+    resource: repo://slavik_bot/db_vault.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-87fcf91706835f3f4393ae2d
@@ -44,7 +60,7 @@ sources:
     resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
-generated: { by: "codex", at: "2026-12-31T05:30:07.315Z" }
+generated: { by: "antigravity", at: "2026-12-31T10:20:35.800Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -58,9 +74,14 @@ generated: { by: "codex", at: "2026-12-31T05:30:07.315Z" }
 
 ---
 
-## Общая конфигурация SQLite (`slavik_bot/db.py:80-86, 614-625`)
+## Общая конфигурация SQLite и модульная структура `Database` (`db.py`, `db_schema.py`, `db_base.py`, `db_core..db_vectors`)
 
-При подключении `Database.connect()` настраивает соединение:
+После модульного разреза `v40.5 W5` класс `Database` организован как тонкий 46-строчный фасад в `slavik_bot/db.py` (`Database.__module__ == "slavik_bot.db"`, строго без подпакета `slavik_bot/db/` ради сохранения AST-стража `test_h1_static_ast_signatures`):
+- `slavik_bot/db_schema.py` — чистые `SCHEMA_SQL` и `MIGRATIONS` (байт-в-байт).
+- `slavik_bot/db_base.py` — общие хелперы, `IngressReceipt`, `_MESSAGE_UPSERT`, `_serialize_steps_json`, `_RollbackSafeWriteLock`.
+- 16 плоских наследуемых слоёв: `db_core.py`, `db_chats.py`, `db_messages.py`, `db_quotas.py`, `db_stickers.py`, `db_lore.py`, `db_solutions.py`, `db_vault.py`, `db_art_music.py`, `db_social.py`, `db_agenda.py`, `db_personas.py`, `db_vectors.py`, `db_games.py`, `db_traces.py`, `db_usage.py`.
+
+При подключении `Database.connect()` (`slavik_bot/db_core.py#L143-L238`) настраивает соединение:
 - `PRAGMA journal_mode = WAL` (одновременное чтение без блокировки записи)
 - `PRAGMA busy_timeout = 10000` (и `5000` в `SCHEMA_SQL`)
 - `PRAGMA synchronous = NORMAL`, `PRAGMA temp_store = MEMORY`, `PRAGMA cache_size = -8000` (~8 МБ)
@@ -284,7 +305,7 @@ flowchart TD
 - 100% runtime-методов записи `Database` и `StreamMoments` сериализуются через `self._write_lock`, а `export_chat_context()` создаёт приватные `.json.gz` бэкапы (`0600`) вне event loop через `asyncio.to_thread()`.
 
 ### Наблюдения и техдолг
-- `slavik_bot/db.py` объединяет DDL, миграции, чаты, квоты, медиа-сейф, векторы, игры, бэкапы и аналитику телеметрии.
+- После `v40.5 W5` монолит `slavik_bot/db.py` (7 703 строки) разбит на 46-строчный фасад, `db_schema.py`, `db_base.py` и 16 плоских наследуемых слоёв без создания подпакета `db/`, с полным сохранением `SCHEMA_SQL`, `MIGRATIONS`, `_RollbackSafeWriteLock` и порядка блокировок `_vec_lock → _write_lock`.
 
 ### Рекомендации
 - При добавлении нового поля в таблицу `chats` всегда проверять 4 точки синхронизации: `SCHEMA_SQL`, `MIGRATIONS`, `Database.update_chat().allowed` и `ChatUpdateReq` в `web_panel.py`.

@@ -8,7 +8,7 @@ tags:
   - lifecycle
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T09:33:03.570Z
+    at: 2026-12-31T10:20:35.800Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -28,6 +28,12 @@ sources:
     resource: repo://slavik_bot/clocktower/__init__.py
   - id: openwiki-source-0d397c96fd7841323d21bfac
     resource: repo://slavik_bot/config.py
+  - id: openwiki-source-252b243ba5222ff5ca8b8a1c
+    resource: repo://slavik_bot/db_core.py
+  - id: openwiki-source-4c5e0337e9fe13967cf231e2
+    resource: repo://slavik_bot/db_lore.py
+  - id: openwiki-source-c11bee1ab9dae3491ec1dfb7
+    resource: repo://slavik_bot/db_schema.py
   - id: openwiki-source-2cc2d0c7e0978fbfc81bad3a
     resource: repo://slavik_bot/db.py
   - id: openwiki-source-1064d04439b23cf047f17fd5
@@ -74,7 +80,7 @@ sources:
     resource: repo://slavik_bot/turn_recall.py
   - id: openwiki-source-d13c129048288b0b1d570c33
     resource: repo://slavik_bot/web_panel.py
-generated: { by: "antigravity", at: "2026-12-31T09:33:03.570Z" }
+generated: { by: "antigravity", at: "2026-12-31T10:20:35.800Z" }
 ---
 
 # Глобальная архитектура и карта подсистем
@@ -230,7 +236,7 @@ sequenceDiagram
 ## Подтверждённые факты, гипотезы и рекомендации
 
 ### Подтверждённые архитектурные решения (обоснованы кодом и `PRODUCT.md`)
-1. **Единый процесс + локальный SQLite (`data/slavik.db`):** в `main.py` и `db.py` бот, панель, полнотекстовый поиск FTS5, векторный индекс, индекс `StreamMoments` и вся телеметрия работают на одном локальном файле SQLite без Redis, Postgres и внешних очередей. Запись сериализуется через `asyncio.Lock` (`_write_lock`, `_vec_lock`).
+1. **Единый процесс + локальный SQLite (`data/slavik.db`):** в `main.py` и `db.py` (тонкий 46-строчный фасад `Database` поверх `db_schema.py`, `db_base.py` и 16 плоских наследуемых слоёв `db_core..db_vectors`, строго без пакета `db/`) бот, панель, полнотекстовый поиск FTS5, векторный индекс, индекс `StreamMoments` и вся телеметрия работают на одном локальном файле SQLite без Redis, Postgres и внешних очередей. Запись сериализуется через `asyncio.Lock` (`_write_lock`, `_vec_lock`).
 2. **Zero-bundler фронтенд для ARM64 (`Kubik`):** согласно `PRODUCT.md`, веб-панель состоит из `web_ui.html`, CSS-слоя `slavik_bot/static/panel/base.css` + `panel.css` и нативных ES-модулей в `slavik_bot/static/panel/`, без Node/Webpack-сборки на сервере.
 3. **Fail-closed защита веб-панели:** пустой `WEB_PANEL_TOKEN` полностью блокирует API (`401`), браузерная сессия хранит серверный отзываемый токен, `SECRET_SETTINGS` не отдаёт наружу ключи/пароли, `verify_same_origin()` в `panel/deps.py` отклоняет мутирующие cookie-запросы без валидного `Origin`/`Referer`.
 4. **Независимая живучесть и graceful SIGTERM при остановке:** подкласс `_Server(uvicorn.Server)` в `slavik_bot/main.py` перехватывает `SIGINT`/`SIGTERM` без повторного переброса, поэтому блок `finally` гарантированно отменяет `maintenance_loop`, вызывает `bot.stop()`, `llm.close()` и `db.close()`. Перед рестартом на Kubik запускается `scripts/restart_guard.py`.
