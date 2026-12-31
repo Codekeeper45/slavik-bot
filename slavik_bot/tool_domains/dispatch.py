@@ -1681,7 +1681,12 @@ class ToolDispatchMixin:
 
             if name == "check_my_quota":
                 target = args.get("target_user")
-                return await self._do_check_my_quota(target_user="sender" if target is None else str(target))
+                return await self._do_check_my_quota(
+                    target_user="sender" if target is None else str(target),
+                    view=str(args.get("view") or "user"),
+                    cursor=str(args.get("cursor") or ""),
+                    limit=int(args.get("limit") or 20),
+                )
 
             if name == "manage_self_settings":
                 res = await self._do_manage_self_settings(

@@ -951,6 +951,8 @@ class ChatHistoryMixin:
                 await hydrate_reply_parents(self.ctx.client, self.ctx.db, self.ctx.chat_id, results, max_parents=20)
             except Exception:
                 pass
+        from ..project_store import attach_project_messages
+        await attach_project_messages(self.ctx, results)
         if _return_stats:
             return results, search_stats
         return results
@@ -1209,11 +1211,27 @@ class ChatHistoryMixin:
             "samples": uniq_samples,
         }
 
-    async def _do_check_my_quota(self, target_user: str = "sender") -> str:
-        """Read-only quota inspector safe for ANY chat participant."""
+    async def _do_check_my_quota(
+        self,
+        target_user: str = "sender",
+        *,
+        view: str = "user",
+        cursor: str = "",
+        limit: int = 20,
+    ) -> str:
+        """Read-only quota inspector safe for ANY chat participant (`user`, `chat`, `roster`)."""
         c = self.ctx
         if c.quotas is None:
             return "Менеджер лимитов сейчас не инициализирован."
+        v = str(view or "user").strip().lower()
+        if v not in ("user", "chat", "roster"):
+            return json.dumps({"error": "invalid_view", "allowed": ["user", "chat", "roster"]}, ensure_ascii=False)
+        if v == "chat":
+            data = await c.quotas.get_chat_quota_summary(c.chat_id)
+            return json.dumps(data, ensure_ascii=False)
+        if v == "roster":
+            data = await c.quotas.get_chat_quota_roster(c.chat_id, cursor=str(cursor or ""), limit=int(limit or 20))
+            return json.dumps(data, ensure_ascii=False)
         tu = str(target_user if target_user is not None else "sender").strip()
         uid = c.sender_id
         dname = c.sender_name
@@ -1228,7 +1246,14 @@ class ChatHistoryMixin:
                 return "Ошибка: ambiguous — найдено несколько участников."
             except Exception:
                 return "Ошибка: unresolved — участник не найден."
-        return await c.quotas.format_user_status_plain(c.chat_id, uid, display_name=dname, include_chat_budget=True)
+        hide_owner = bool(int(c.chat_id) < 0 and not c.is_owner)
+        return await c.quotas.format_user_status_plain(
+            c.chat_id,
+            uid,
+            display_name=dname,
+            include_chat_budget=True,
+            hide_owner_label=hide_owner,
+        )
 
     async def _do_chat_read_context(
         self, msg_id: int, before: int = 8, after: int = 8, *, mode: str = "window"
@@ -1520,6 +1545,8 @@ class ChatHistoryMixin:
             else:
                 row_m["reply_to_sender"] = ""
             out.append(row_m)
+        from ..project_store import attach_project_messages
+        await attach_project_messages(self.ctx, out)
         return out
 
     async def _do_batch_inspect_chat_images(

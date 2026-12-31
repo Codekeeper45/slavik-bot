@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from .multimodal_turn import MultimodalTurn, ObservationStore, native_for_model
 from .harness import record_call_effect, set_call_ok
 from .telemetry import emit_event
 
@@ -423,8 +424,8 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
     except Exception:
         pass
 
-    from .memory_engine.operational_skills import project, render
-    director_defaults = render(await project(ctx, "video_director"))
+    from .memory_engine.operational_skills import project as project_skills, render
+    director_defaults = render(await project_skills(ctx, "video_director"))
     if director_defaults:
         user_parts.append(director_defaults)
     user_parts.append(f"\nТЗ:\n{brief}")
@@ -467,7 +468,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
     prev_in_dir = getattr(ctx, "_in_video_director", False)
     setattr(ctx, "_in_video_director", True)
+    vturn = MultimodalTurn(ObservationStore())
+    handles, results = {}, getattr(ctx, "tool_results", {})
     try:
+      vturn.bind_context(ctx, ctx.chat, director_model)
       for r_idx in range(1, DIRECTOR_MAX_ROUNDS + 1):
         rem = deadline - time.monotonic()
         if deliver and (_delivered_now() or has_video()) and rem <= 30.0:
@@ -485,10 +489,13 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                            "build_sentence_mashup), и отправь send_video. Неидеальный ролик лучше никакого.",
             })
         rounds_done = r_idx
+        vturn.compact(messages, handles, results)
         try:
             res = await ctx.llm.chat_complete(
                 messages,
                 tools=sub_tools,
+                use_responses=True,
+                multimodal_turn=vturn,
                 model=director_model,
                 temperature=0.35,
                 reasoning_effort=director_effort,
@@ -530,7 +537,11 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
             final_report = content
             break
 
-        messages.append(raw_msg)
+        vturn.add_output(res)
+        ctx.round_index = r_idx
+        ctx.native_vision_active = native_for_model(ctx.chat, res.get("model") or director_model)
+        messages.append(dict(raw_msg, tool_calls=tcs))
+        frames_by_call = {}
 
         # Partition read-only tools (parallel) vs mutating tools like python_repl (sequential)
         async def _run_one_tc(tc: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -557,7 +568,13 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                     tc_budget = min(75.0, max(25.0, raw_rem))
                 else:
                     tc_budget = min(240.0, max(150.0 if is_final_render else 20.0, raw_rem))
-                out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
+                if hasattr(executor, "execute_outcome"):
+                    outcome = await asyncio.wait_for(
+                        executor.execute_outcome(tname, targs, call_id=tc["id"]), timeout=tc_budget)
+                    frames_by_call[tc["id"]] = outcome.observations
+                    out_str = outcome.display_out
+                else:
+                    out_str = await asyncio.wait_for(executor.execute(tname, targs), timeout=tc_budget)
             except asyncio.TimeoutError:
                 out_str = f"Ошибка инструмента {tname}: превышен таймаут шага субагента ({int(tc_budget)}с)."
             except Exception as exc:
@@ -587,8 +604,10 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
 
         for tc, out_str in tc_results:
             tname = str((tc.get("function") or {}).get("name") or "")
-            from .flight import record
-            record("video.step",dict(name=tname,output=out_str,round=rounds_done))
+            from .flight import fact_text, record
+            cid = str(tc.get("id") or f"vdir_{r_idx}")
+            vturn.add_tool(cid, r_idx, frames_by_call.get(cid, ()))
+            record("video.step", dict(name=tname, output=fact_text(out_str), round=rounds_done))
             if tname == "python_repl":
                 did_repl = True
                 tc_args_s = str((tc.get("function") or {}).get("arguments") or "")
@@ -609,15 +628,9 @@ async def run_video_director(executor: Any, ctx: Any, args: dict[str, Any]) -> s
                 qa_checked_after_repl = any(line.startswith("[ВИДЕО:") for line in out_str.splitlines())
                 last_qa_snippet = out_str.strip()[-900:] if qa_checked_after_repl else ""
 
-            # Keep director context compact so multi-round renders stay sharp and under context limits
-            clipped = out_str if len(out_str) <= 9000 else (out_str[:6500] + "\n…[обрезано]…\n" + out_str[-1500:])
-            messages.append({
-                "role": "tool",
-                "tool_call_id": str(tc.get("id") or f"vdir_{r_idx}"),
-                "name": tname,
-                "content": clipped,
-            })
+            messages.append({"role": "tool", "tool_call_id": cid, "name": tname, "content": out_str})
     finally:
+        vturn.close()
         setattr(ctx, "_in_video_director", prev_in_dir)
 
     delivered_now = _delivered_now()

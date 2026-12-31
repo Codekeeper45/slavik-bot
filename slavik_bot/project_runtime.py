@@ -249,7 +249,7 @@ class ProjectRuntime:
         self.heartbeat_task = asyncio.create_task(self._heartbeat(asyncio.current_task()))
         row = await self.store.get(j.job_id)
         self.facts = json.loads(row["checkpoint_json"]) or dict(
-            version=1, goal=j.task, origin=[j.chat_id, j.msg_id], completed_steps=[], pending_calls=[],
+            version=2, goal=j.task, origin=[j.chat_id, j.msg_id], completed_steps=[], pending_calls=[],
             children=[], artifact_refs=[], workspace_revision=0, runtime_state_required=j.runtime_state_required)
         if restored and self.sandbox:
             await self.sandbox.reset_project(j.job_id)
@@ -269,7 +269,7 @@ class ProjectRuntime:
         self.facts.setdefault("children", [])
         self.facts.setdefault("completed_steps", [])
         self.facts.setdefault("workspace_revision", 0)
-        self.facts.update(session_generation=self.fence.lease_generation,
+        self.facts.update(version=2, session_generation=self.fence.lease_generation,
                           resume_mode="replan" if restored else "new")
         j.child_art_job_ids = list(self.facts["children"])
         confirmed = json.loads(row["delivery_json"]).get("confirmed", {})
@@ -396,7 +396,8 @@ class ProjectRuntime:
             for i in range(start, start+len(items)):
                 if results[i] is None:
                     results[i] = json.dumps({"status": "interrupted", "step_id": step_id})
-            summary = dict(calls=[dict(id=cid, tool=item["fn"], preview=results[start+i][:300],
+            from .flight import fact_text
+            summary = dict(calls=[dict(id=cid, tool=item["fn"], preview=fact_text(results[start+i])[:300],
                                        truncated=len(results[start+i]) > 300)
                                   for i, (cid, item) in enumerate(zip(ids, items))],
                            status="finished" if completed else "interrupted")

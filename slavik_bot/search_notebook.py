@@ -1179,13 +1179,16 @@ async def list_findings_for_dream(db: Any, chat_id: int, *, since_ts: float, lim
 RESEARCH_TOOLS = frozenset({
     "chat_search", "chat_read_context", "chat_ant_search", "get_chat_digest", "chat_read_history",
     "web_search", "web_extract", "web_crawl", "web_research", "fetch_url", "toster_archive", "browser_agent",
+    "chat_inspect_image", "web_inspect_image", "reverse_image_search", "find_chat_references", "browser", "python_repl",
 })
 
 
 def _research_scope(ctx):
-    if ctx.chat_id >= 0 or ctx.is_dm or not ctx.sender_id:
-        raise ValueError("История исследований доступна только автору в группе")
-    return ctx.chat_id, int(ctx.thread_id or 0), ctx.sender_id
+    cid, actor = int(ctx.chat_id or 0), int(ctx.sender_id or 0)
+    if not cid or actor <= 0:
+        raise ValueError("Нет чата или автора исследования")
+    topic = 0 if cid > 0 or getattr(ctx, "is_dm", False) else int(ctx.thread_id or 0)
+    return cid, topic, actor
 
 
 async def research_history(ctx, ref="", offset=0, query=""):
@@ -1212,29 +1215,42 @@ async def research_history(ctx, ref="", offset=0, query=""):
             "steps": [dict(r, data=json.loads(r["data"])) for r in items[:12]]}
 
 
-async def research_step(ctx, name, args, raw, status, *, ref="", finding=None):
+async def research_step(ctx, name, args, raw, status, *, ref="", finding=None,
+                        kind: str = "", visual_refs: Sequence[str] = (), artifacts: Sequence[str] = ()):
     import json
     import re
     import time
-    from .flight import clean, record
+    from .flight import clean, contains_private_payload, fact_text, record
     from .telemetry import current_turn_id
 
     cid, topic, actor = _research_scope(ctx)
+    if kind not in ("", "observation", "hypothesis", "finding", "refutation", "artifact"):
+        raise ValueError("Unknown research kind")
+
+    def refs(items):
+        return list(dict.fromkeys(v for v in items if isinstance(v, str) and v and
+                                  len(v) <= 500 and not contains_private_payload(v)))[:20]
+
+    visual = refs([*visual_refs, *re.findall(r"\bimg#\d+\b", raw)])
+    excerpt = fact_text(raw)[:400]
     rid = int(ref.removeprefix("R-")) if ref else (ctx.research_id or ctx.msg_id)
     scope = cid, topic, actor, rid
     now = time.time()
     sources = list(dict.fromkeys(re.findall(r'https?://[^\s"<>\]]+|F-\d+|#\d+|"(?:msg_id|message_id)"\s*:\s*\d+', raw)))
     source_count = len(sources)
     sources = [s[:300] for s in sources[:80]]
-    entry = clean(dict(finding=finding, goal=(ctx.trigger_text or "")[:380], tool=name, status=status,
-                       request={k: str(args[k])[:500] for k in (
+    entry = clean(dict(finding=finding, goal=fact_text(ctx.trigger_text or "")[:380], tool=name, status=status,
+                       kind=kind, visual_refs=visual, artifacts=refs(artifacts),
+                       request={k: fact_text(str(args[k]))[:500] for k in (
                            "query", "queries", "url", "urls", "action", "message_id", "task", "statement",
                            "before_id", "min_id", "offset", "video", "focus", "topic_ids", "date_from",
                            "date_to", "limit", "sender", "period", "deep", "exact", "media_filter",
                            "players", "mode", "message_ids", "before", "after") if k in args},
                        source_count=source_count, sources_clipped=source_count > len(sources),
                        result_chars=len(raw), excerpt_clipped=len(raw) > 400,
-                       sources=sources, evidence=raw[:400]))
+                       sources=[s for s in sources if not contains_private_payload(s)], evidence=excerpt))
+    if contains_private_payload(json.dumps(entry.get("finding"), ensure_ascii=False)):
+        entry["finding"] = None
     async with ctx.db._write_lock:
         async with ctx.db.conn.execute(
             """SELECT data FROM research_steps WHERE chat_id=? AND topic=? AND actor=? AND rid=? AND ts>?""",

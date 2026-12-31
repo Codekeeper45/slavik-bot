@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from . import flight
+from .multimodal_turn import MultimodalTurn, ObservationStore, native_for_model
 from .project_runtime import OperationController, ProjectRuntime, ProjectSender, Replan
 from .project_store import ProjectStore
 from .project_artifacts import TelegramTarget, delivery_artifacts
@@ -75,6 +76,7 @@ async def _continue_if_truncated(
     max_tokens: int,
     session_key: str,
     timeout: float,
+    multimodal: Optional[MultimodalTurn] = None,
 ) -> str:
     """Seamlessly continue an output that hit max_tokens so long reports/investigations never cut off mid-word."""
     acc = (first_content or "").strip()
@@ -99,6 +101,8 @@ async def _continue_if_truncated(
             nxt = await asyncio.wait_for(
                 llm.chat_complete(
                     cont_msgs,
+                    use_responses=bool(multimodal),
+                    multimodal_turn=multimodal,
                     model=model,
                     tools=None,
                     temperature=temperature,
@@ -585,6 +589,8 @@ async def _finalize_scoped(
             log.debug("finalize_work StyleCoach skipped: %s", sc_e)
 
     # Build permission-scoped delivery toolset for Slavik's finishing turn
+    fin_ctx = getattr(executor, "ctx", None)
+    fin_active = fin_ctx is not None and native_for_model(eff_chat, mdl)
     finalize_tools: list[dict[str, Any]] = []
     if allow_delivery_tools and executor is not None:
         if ws_files:
@@ -592,6 +598,9 @@ async def _finalize_scoped(
         if br_arts:
             finalize_tools.append(_DELIVER_BROWSER_ARTIFACT_SCHEMA)
         allowed_std: set[str] = {"send_web_image"}
+        if fin_active and any(Path(f["path"]).suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+                              or f.get("kind") in {"image", "photo"} for f in ws_files):
+            allowed_std.add("chat_inspect_image")
         if bool(eff_chat.get("allow_stickers", 1)):
             allowed_std.update({"send_sticker", "media_vault"})
         if bool(eff_chat.get("allow_voice", 1)):
@@ -750,17 +759,25 @@ async def _finalize_scoped(
     max_steps = MAX_FINALIZE_STEPS if finalize_tools else 1
     out_text = ""
 
+    fin_turn = MultimodalTurn(ObservationStore()) if fin_active else None
+    fin_handles = {}
     try:
+        if fin_turn:
+            fin_turn.bind_context(fin_ctx, eff_chat, mdl)
         _raw_fin_temp = eff_chat.get("temperature_override")
         if _raw_fin_temp is None:
             _raw_fin_temp = persona.get("temperature")
         fin_temp = float(_raw_fin_temp) if _raw_fin_temp is not None else 0.8
         for step_f in range(max_steps):
+            if fin_turn:
+                fin_turn.compact(messages, fin_handles, getattr(fin_ctx, "tool_results", {}))
             use_tools = finalize_tools if (finalize_tools and step_f < max_steps - 1) else None
             res = await asyncio.wait_for(
                 bot.llm.chat_complete(
                     messages,
                     model=mdl,
+                    use_responses=bool(fin_turn),
+                    multimodal_turn=fin_turn,
                     tools=use_tools,
                     temperature=fin_temp,
                     reasoning_effort=effort,
@@ -779,6 +796,7 @@ async def _finalize_scoped(
                     content,
                     res,
                     model=mdl,
+                    multimodal=fin_turn,
                     temperature=fin_temp,
                     reasoning_effort=effort,
                     max_tokens=BG_MAX_OUTPUT_TOKENS,
@@ -787,12 +805,17 @@ async def _finalize_scoped(
                 )
                 break
 
+            if fin_turn:
+                fin_turn.add_output(res)
+                fin_ctx.round_index = step_f
+                fin_ctx.native_vision_active = native_for_model(eff_chat, res.get("model") or mdl)
             messages.append({
                 "role": "assistant",
                 "content": content or None,
                 "tool_calls": tcalls,
             })
-            for tc in tcalls[:6]:
+            for tc in tcalls:
+                frames = ()
                 fn = str((tc.get("function") or {}).get("name") or "")
                 raw_a = (tc.get("function") or {}).get("arguments", "{}")
                 try:
@@ -836,11 +859,14 @@ async def _finalize_scoped(
                                 executor.execute_outcome(fn, pa, call_id=tc.get("id", "")),
                                 timeout=45.0,
                             )
+                            frames = getattr(oc, "observations", ())
                             tc_out = oc.display_out
                             if oc.ok and fn in ("send_web_image", "send_sticker", "media_vault", "send_voice"):
                                 sent_media_now = True
                         except Exception as te:
                             tc_out = f"Ошибка инструмента {fn}: {type(te).__name__}: {str(te)[:180]}"
+                if fin_turn:
+                    fin_turn.add_tool(tc.get("id", ""), step_f, frames)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", ""),
@@ -851,6 +877,8 @@ async def _finalize_scoped(
         log.warning("slavik_finalize_work_reply fallback (%s chat=%s): %s", work_kind, chat_id, exc)
         return "" if pend_arts else raw
     finally:
+        if fin_turn:
+            fin_turn.close()
         if executor is not None and getattr(getattr(executor, "ctx", None), "turn_album", None) is not None:
             try:
                 await executor.ctx.turn_album.seal()
@@ -1926,13 +1954,31 @@ class BackgroundTaskManager:
             {"role": "user", "content": "\n\n".join(user_parts)},
         ]
 
+        worker_turn = MultimodalTurn(ObservationStore())
+        try:
+            worker_turn.bind_context(bg_ctx, chat, model)
+            if runtime:
+                # Recovered references are historical. Never alias an old img# to different pixels.
+                worker_turn.store.ref_offset = len(runtime.facts.get("visual_refs", ()))
+                if runtime.facts.get("research_ref"):
+                    bg_ctx.research_id = int(runtime.facts["research_ref"].removeprefix("R-"))
+            await self._worker_loop(job, bg_ctx, executor, worker_turn, messages, worker_tools, model, effort,
+                                    ws_before, _resolve_origin_reply_text, advisor_task, advisor_mode,
+                                    advisor_joined_in_worker)
+        finally:
+            worker_turn.close()
+
+    async def _worker_loop(self, job, bg_ctx, executor, worker_turn, messages, worker_tools, model, effort,
+                           ws_before, _resolve_origin_reply_text, advisor_task, advisor_mode, advisor_joined_in_worker):
+        from .tools import ToolExecutor
+
+        runtime, chat = job.runtime, bg_ctx.chat
         t0 = time.monotonic()
         final_text = ""
         timed_out = False
         budget_notice_sent = False
         worker_tool_errors: list[str] = []
         ro_sem = asyncio.Semaphore(10)
-        res_counter = len(bg_ctx.tool_results)
         tool_msg_handles: dict[int, str] = {}
         allowed_tool_names = {
             str((t.get("function") or {}).get("name") or "")
@@ -2016,7 +2062,7 @@ class BackgroundTaskManager:
                         ),
                     })
 
-            _compact_tool_messages(messages, handle_map=tool_msg_handles)
+            worker_turn.compact(messages, tool_msg_handles, bg_ctx.tool_results)
             job.steps_used = step + 1
             allow_tools = worker_tools if (step < MAX_BG_STEPS and elapsed < MAX_BG_WALL_SEC - 20.0) else None
 
@@ -2053,6 +2099,8 @@ class BackgroundTaskManager:
                     bg_ctx.llm.chat_complete(
                         messages,
                         model=model,
+                        use_responses=True,
+                        multimodal_turn=worker_turn,
                         tools=allow_tools,
                         temperature=0.7,
                         reasoning_effort=effort,
@@ -2078,6 +2126,7 @@ class BackgroundTaskManager:
                     content,
                     res,
                     model=model,
+                    multimodal=worker_turn,
                     temperature=0.7,
                     reasoning_effort=effort,
                     max_tokens=BG_MAX_OUTPUT_TOKENS,
@@ -2092,6 +2141,9 @@ class BackgroundTaskManager:
                 "tool_calls": tcalls,
             })
 
+            worker_turn.add_output(res)
+            bg_ctx.round_index = step
+            bg_ctx.native_vision_active = native_for_model(chat, res.get("model") or model)
             prepared: list[dict[str, Any]] = []
             for tc in tcalls:
                 fn = str((tc.get("function") or {}).get("name") or "")
@@ -2136,6 +2188,25 @@ class BackgroundTaskManager:
                             executor.execute_outcome(fn, pa, call_id=item["tc"].get("id", "")),
                             timeout=to_sec,
                         )
+                    frames = getattr(out, "observations", ())
+                    item["observations"] = frames
+                    if runtime:
+                        from .search_notebook import RESEARCH_TOOLS, research_step
+                        if frames:
+                            refs = runtime.facts.setdefault("visual_refs", [])
+                            for frame in frames:
+                                ref = {"ref": frame.observation_id, "source": flight.fact_text(frame.source_ref)}
+                                if ref not in refs:
+                                    refs.append(ref)
+                        if fn in RESEARCH_TOOLS and not bg_ctx.is_shadow:
+                            try:
+                                await research_step(
+                                    bg_ctx, fn, pa, out.raw_out, out.status,
+                                    kind="observation" if frames else "",
+                                    visual_refs=[v for f in frames for v in (f.observation_id, f.source_ref)])
+                                runtime.facts["research_ref"] = f"R-{bg_ctx.research_id}"
+                            except Exception as err:
+                                log.debug("Project research unavailable: %s", type(err).__name__)
                     if not out.ok:
                         worker_tool_errors.append(f"шаг {step + 1}: {tool_label} -> error")
                     return out.display_out
@@ -2181,10 +2252,10 @@ class BackgroundTaskManager:
                 await runtime.apply_revision(revision)
 
             for idx_out, (item, out_str) in enumerate(zip(prepared, results)):
+                worker_turn.add_tool(item["tc"]["id"], step, item.get("observations", ()))
                 msg_idx = len(messages)
                 if len(out_str) > 2000:
-                    res_counter += 1
-                    rk = f"res#{res_counter}"
+                    rk = f"res#{len(bg_ctx.tool_results) + 1}"
                     bg_ctx.tool_results[rk] = out_str
                     bg_ctx.ledger.res_handles[rk] = item["fn"]
                     tool_msg_handles[msg_idx] = rk

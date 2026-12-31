@@ -7,7 +7,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 
-from .flight import save_receipts
+from .flight import contains_private_payload, save_receipts
 
 
 def encode(value):
@@ -40,16 +40,20 @@ CHECKPOINT_FIELDS = frozenset((
     "version", "goal", "origin", "applied_revision", "completed_steps", "pending_calls",
     "children", "artifact_refs", "delivery_intents", "workspace_revision", "session_generation",
     "resume_mode", "runtime_state_required",
+    "research_ref", "visual_refs", "selected_artifacts", "visual_facts",
 ))
 
 
 def checkpoint_json(facts):
     def verify(value):
         if isinstance(value, dict):
-            if value.keys() & {"is_owner", "is_owner_verified", "tool_context", "permissions"}:
+            if any(str(k).lower() in {"is_owner", "is_owner_verified", "tool_context", "permissions"}
+                   or contains_private_payload(str(k)) for k in value):
                 raise ValueError("Authority is not resumable")
             for child in value.values():
                 verify(child)
+        elif isinstance(value, str) and contains_private_payload(value):
+            raise ValueError("Private payload is not resumable")
         elif isinstance(value, (list, tuple)):
             for child in value:
                 verify(child)
@@ -57,7 +61,32 @@ def checkpoint_json(facts):
     if facts.keys() - CHECKPOINT_FIELDS:
         raise ValueError("Unknown checkpoint field")
     verify(facts)
-    return encode({"version": 1, **facts})
+    return encode({"version": 2, **facts})
+
+
+async def attach_project_sources(runtime, *, subjects=(), origins=()):
+    """A worker that lost its lease may no longer import personal materials."""
+    if runtime is not None and not await runtime.store.attach_sources(
+            runtime.fence, subjects=subjects, origins=origins):
+        raise RuntimeError("Inactive project lease")
+
+
+async def attach_project_messages(ctx, messages):
+    runtime = getattr(ctx, "project_runtime", None)
+    if runtime is None:
+        return
+    subjects, origins = set(), set()
+    for msg in messages:
+        if isinstance(msg, dict):
+            mid, uid, rev = msg.get("msg_id"), msg.get("sender_id"), msg.get("content_rev")
+        else:
+            mid, uid, rev = getattr(msg, "id", None), getattr(msg, "sender_id", None), None
+        if uid:
+            subjects.add(int(uid))
+        if mid:
+            origins.add((ctx.chat_id, int(mid), int(rev or 0)))
+    if subjects or origins:
+        await attach_project_sources(runtime, subjects=subjects, origins=sorted(origins))
 
 
 class ProjectStore:
@@ -93,27 +122,49 @@ class ProjectStore:
                 pairs[str(uid)][int(cid != 0)] = epoch
         return pairs
 
+    async def _extend_scope(self, conn, chat_id, scope, subjects, origins):
+        people = {int(uid) for uid in subjects if uid}
+        seen = {tuple(ref) for ref in scope["origins"]}
+        for origin in origins:
+            cid, mid, rev = map(int, (*origin, 0) if len(origin) == 2 else origin)
+            source = await (await conn.execute(
+                """SELECT speaker_user_id,content_rev,availability FROM memory_source_state
+                   WHERE chat_id=? AND msg_id=? UNION ALL
+                   SELECT sender_id,content_rev,'available' FROM messages WHERE chat_id=? AND msg_id=? LIMIT 1""",
+                (cid, mid, cid, mid))).fetchone()
+            if source:
+                if source[2] == "erased":
+                    raise ValueError("Erased project source")
+                if source[0]:
+                    people.add(source[0])
+            ref = (cid, mid, rev or (source[1] if source else 1))
+            if ref not in seen:
+                scope["origins"].append(list(ref))
+                seen.add(ref)
+        new = people.difference(map(int, scope["subjects"]))
+        if new:
+            scope["subjects"].update(await self._epochs(chat_id, new))
+
+    async def attach_sources(self, fence: Fence, *, subjects=(), origins=()) -> bool:
+        async with self.write() as conn:
+            row = await (await conn.execute(
+                f"SELECT chat_id,privacy_scope_json FROM project_runs WHERE {CAS}",
+                (*fence.params(), self.clock()))).fetchone()
+            if not row:
+                return False
+            scope = json.loads(row["privacy_scope_json"])
+            await self._extend_scope(conn, row["chat_id"], scope, subjects, origins)
+            return await self._cas(conn, fence, "privacy_scope_json=?", (encode(scope),))
+
     async def create_run(self, chat_id, requester_id, *, project_id=None, thread_id=0,
                          trigger_msg_id=0, root_op_id="", spec=None, subjects=(), origins=()):
         pid = safe_id(project_id or uuid.uuid4().hex)
         async with self.write() as conn:
-            people = {requester_id, *subjects}
-            refs = [list(map(int, ref)) for ref in origins]
-            if trigger_msg_id and not any(ref[:2] == [chat_id, trigger_msg_id] for ref in refs):
-                refs.append([chat_id, trigger_msg_id, 0])
-            for ref in refs:
-                cid, mid, rev = ref
-                source = await (await conn.execute(
-                    """SELECT speaker_user_id,content_rev,availability FROM memory_source_state
-                       WHERE chat_id=? AND msg_id=? UNION ALL
-                       SELECT sender_id,content_rev,'available' FROM messages WHERE chat_id=? AND msg_id=? LIMIT 1""",
-                    (cid, mid, cid, mid))).fetchone()
-                if source:
-                    if source[2] == "erased":
-                        raise ValueError("Erased project source")
-                    people.add(source[0])
-                ref[2] = rev or (source[1] if source else 1)
-            privacy = {"subjects": await self._epochs(chat_id, people), "origins": refs}
+            refs = list(origins)
+            if trigger_msg_id and not any(tuple(ref[:2]) == (chat_id, trigger_msg_id) for ref in refs):
+                refs.append((chat_id, trigger_msg_id, 0))
+            privacy = {"subjects": {}, "origins": []}
+            await self._extend_scope(conn, chat_id, privacy, [requester_id, *subjects], refs)
             now = self.clock()
             await conn.execute(
                 """INSERT INTO project_runs(project_id,chat_id,thread_id,requester_id,trigger_msg_id,

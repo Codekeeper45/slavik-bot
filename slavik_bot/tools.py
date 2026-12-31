@@ -635,6 +635,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         from .media_cache import download_media_cached
         from .media_utils import unwrap_story_media
 
+        from .project_store import attach_project_messages
+        await attach_project_messages(self.ctx, [msg])
         msg = await unwrap_story_media(self.ctx.client, msg)
         size = _msg_file_size(msg)
         if not thumb and size and size > max_bytes:
@@ -2155,7 +2157,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         # A previous turn-tool result cannot attest that Telegram still exposes a pinned photo.
         live_avatar = ((name == "chat_info" and _act_l == "avatars") or
                        (name == "chat_inspect_image" and str(args.get("file_path", "")).startswith(("avatar:", "A-"))))
-        cached = None if is_repeatable_interactive or live_avatar else self.ctx.tool_cache.get(key)
+        dynamic_state = name == "check_my_quota" or (name == "chat_info" and _act_l == "self")
+        cached = None if is_repeatable_interactive or live_avatar or dynamic_state else self.ctx.tool_cache.get(key)
         cached_frames = ()
         if cached is not None and side_effect_free and self.ctx.native_vision_active:
             try:

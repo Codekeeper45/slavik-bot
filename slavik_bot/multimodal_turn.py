@@ -112,6 +112,7 @@ class ObservationStore:
     def __init__(self, max_bytes: int = 32 * 1024 * 1024):
         self.max_bytes = max_bytes
         self.byte_size = 0
+        self.ref_offset = 0
         self._frames: dict[str, VisualObservation] = {}
         self._keys: dict[tuple, str] = {}
         self._data: dict[str, bytes] = {}
@@ -136,7 +137,7 @@ class ObservationStore:
         digest = hashlib.sha256(data).hexdigest()
         box = tuple(crop) if crop is not None else None
         key = (source_ref, digest, box)
-        ref = self._keys.get(key, f"img#{len(self._frames) + 1}")
+        ref = self._keys.get(key, f"img#{self.ref_offset + len(self._frames) + 1}")
         if ref not in self._data:
             if self.byte_size + len(data) > self.max_bytes:
                 for old in list(self._data):
@@ -181,6 +182,12 @@ class ObservationStore:
         self._data.clear()
         self._keys.clear()
         self.byte_size = 0
+
+
+def native_for_model(chat, model) -> bool:
+    from .dm_bridge import is_native_vision_enabled
+    from .llm import _model_supports_inline_images
+    return is_native_vision_enabled(chat) and _model_supports_inline_images(model)
 
 
 def native(ctx) -> bool:
@@ -235,6 +242,28 @@ class MultimodalTurn:
         self.rejected: set[str | tuple[str, str]] = set()
         self.responses_disabled = False
         self.cache_key_disabled = False
+        self._restore = None
+
+    def bind_context(self, ctx, chat, model):
+        """Isolate a nested turn, including cached img# handles and the caller's capture."""
+        fields = dict(observation_store=self.store, observation_cache={}, round_index=0,
+                      native_vision_active=native_for_model(chat, model))
+        if hasattr(ctx, "tool_cache"):
+            fields["tool_cache"] = {}
+        previous = {k: getattr(ctx, k) for k in fields if hasattr(ctx, k)}
+        token = _capture.set(None)
+
+        def restore():
+            _capture.reset(token)
+            for key in fields:
+                if key in previous:
+                    setattr(ctx, key, previous[key])
+                else:
+                    delattr(ctx, key)
+
+        self._restore = restore
+        for key, value in fields.items():
+            setattr(ctx, key, value)
 
     def add_output(self, result: dict):
         items = result.get("raw_output_items")
@@ -354,3 +383,6 @@ class MultimodalTurn:
         self.rejected.clear()
         self.observations.clear()
         self.store.close()
+        if self._restore:
+            self._restore()
+            self._restore = None

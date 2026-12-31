@@ -1696,24 +1696,42 @@ class CommandHandler:
             return True
 
         if cmd in ("слподписки", "slsubs"):
+            from .quotas import TIER_ORDER, TIER_SPECS
             subs = await self.db.list_subscriptions(chat_id)
             chat = await self.db.get_chat(chat_id) or {}
-            base_m = int(chat.get("user_daily_msg_limit") or 10)
-            base_a = int(chat.get("user_daily_art_limit") or 2)
+            is_dm_sub = int(chat_id) > 0 or str(chat.get("chat_type") or "") == "dm"
+            raw_m = chat.get("user_daily_msg_limit")
+            raw_a = chat.get("user_daily_art_limit")
             raw_mu = chat.get("user_daily_music_limit")
+            base_m = (24 if is_dm_sub else 10) if raw_m is None else max(0, int(raw_m))
+            base_a = (6 if is_dm_sub else 2) if raw_a is None else max(0, int(raw_a))
             base_mu = 1 if raw_mu is None else max(0, int(raw_mu))
+            tier_bits = [
+                f"<b>{k.upper()}</b> — x{TIER_SPECS[k]['msg_mult']} сообщ., x{TIER_SPECS[k]['art_mult']} арт."
+                for k in TIER_ORDER if k != "free"
+            ]
             lines = [
                 f"<b>Тарифы этого чата (база FREE: {base_m} сообщ., {base_a} арт., {base_mu} песн. Lyria):</b>",
-                "• <b>PLUS</b> — x3 сообщ., x2 арты · <b>PRO</b> — x6 / x4",
-                "• <b>PRO10</b> — x12 / x8 · <b>MAX</b> — x20 / x15 (песни Lyria — отдельный лимит, по умолчанию x1 всем)",
+                "• " + " · ".join(tier_bits[:2]),
+                "• " + " · ".join(tier_bits[2:]) + " (песни Lyria — отдельный лимит)",
             ]
-            active = [
-                s for s in subs
-                if s["tier"] != "free" or s["bonus_msg"] != 0 or s["bonus_art"] != 0 or int(s.get("bonus_music") or 0) != 0
-            ]
+            now_ts = time.time()
+            owner_uid = int(getattr(self.settings, "owner_id", 0) or 0)
+            limit_owner = bool(chat.get("limit_owner"))
+            active: list[tuple[dict[str, Any], str]] = []
+            for s in subs:
+                uid_s = int(s.get("user_id") or 0)
+                if not is_dm_sub and uid_s == owner_uid and not limit_owner:
+                    continue
+                exp = s.get("expires_at")
+                eff_t = str(s.get("tier") or "free")
+                if exp and float(exp) < now_ts:
+                    eff_t = "free"
+                if eff_t != "free" or int(s.get("bonus_msg") or 0) != 0 or int(s.get("bonus_art") or 0) != 0 or int(s.get("bonus_music") or 0) != 0:
+                    active.append((s, eff_t))
             if active:
                 lines.append("\n<b>Подписчики:</b>")
-                for s in active[:25]:
+                for s, eff_t in active[:25]:
                     who = s["display_name"] or (f"@{s['username']}" if s["username"] else str(s["user_id"]))
                     b_parts = []
                     if s["bonus_msg"]:
@@ -1723,7 +1741,7 @@ class CommandHandler:
                     if int(s.get("bonus_music") or 0):
                         b_parts.append(f"песни {int(s['bonus_music']):+d}")
                     b = f" ({', '.join(b_parts)})" if b_parts else ""
-                    lines.append(f"• {esc_html(who)}: <b>{esc_html(str(s['tier']).upper())}</b>{b}")
+                    lines.append(f"• {esc_html(who)}: <b>{esc_html(eff_t.upper())}</b>{b}")
             else:
                 lines.append("\nПока все участники на тарифе <b>FREE</b>")
             await reply_html("\n".join(lines))

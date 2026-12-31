@@ -482,6 +482,153 @@ async def _exec_user_profile(executor: Any, target_cid: int, target: str) -> str
     return "\n".join(lines)
 
 
+async def _exec_self_state(executor: Any) -> str:
+    """Factual runtime state snapshot for the current chat (zero secrets, URLs, raw errors, custom_note, or group OWNER)."""
+    c = executor.ctx
+    cid = int(c.chat_id)
+    is_dm = bool(c.is_dm or cid > 0)
+    db_chat: dict[str, Any] = dict(c.chat or {})
+    if c.db is not None and hasattr(c.db, "get_chat"):
+        try:
+            fresh = await c.db.get_chat(cid)
+            if fresh:
+                db_chat = dict(fresh)
+        except Exception:
+            pass
+
+    persona_id = str(db_chat.get("persona_id") or "slavik")
+    persona_name = persona_id
+    if c.db is not None and hasattr(c.db, "get_persona"):
+        try:
+            prow = await c.db.get_persona(persona_id)
+            if prow and prow.get("name"):
+                persona_name = str(prow["name"])
+        except Exception:
+            pass
+
+    settings = getattr(c, "settings", None)
+    default_chat_mdl = str(getattr(settings, "default_chat_model", "") or "gpt-6.1-terra")
+    configured_mdl = str(db_chat.get("model_override") or "").strip()
+    configured_effort = str(getattr(settings, "default_reasoning_effort", "") or "medium")
+    image_mdl = str(getattr(settings, "default_image_model", "") or "gpt-image-2.6")
+    vdir_mdl = str(getattr(settings, "default_video_director_model", "") or "gpt-6.2-sol")
+    if c.db is not None and hasattr(c.db, "get_setting"):
+        try:
+            if not configured_mdl:
+                configured_mdl = str(await c.db.get_setting("chat_model", default_chat_mdl) or "").strip()
+            eff_db = str(await c.db.get_setting("reasoning_effort", configured_effort) or "").strip()
+            if eff_db:
+                configured_effort = eff_db
+            img_db = str(await c.db.get_setting("image_model", image_mdl) or "").strip()
+            if img_db:
+                image_mdl = img_db
+            vd_db = str(await c.db.get_setting("video_director_model", vdir_mdl) or "").strip()
+            if vd_db:
+                vdir_mdl = vd_db
+        except Exception:
+            pass
+    configured_mdl = configured_mdl or default_chat_mdl
+
+    last_actual = ""
+    ro = getattr(c.db, "ro_conn", None) or getattr(c.db, "conn", None) if c.db is not None else None
+    if ro is not None:
+        try:
+            cur = await ro.execute(
+                "SELECT model FROM model_usage_log WHERE chat_id=? AND subsystem='main_llm' AND ok=1 AND model!='' ORDER BY id DESC LIMIT 1",
+                (cid,),
+            )
+            row = await cur.fetchone()
+            if row and row[0]:
+                last_actual = str(row[0])
+        except Exception:
+            pass
+
+    available: dict[str, dict[str, Any]] = {}
+    llm = getattr(c, "llm", None)
+    if llm is not None:
+        probe_models = list(dict.fromkeys(m for m in (configured_mdl, last_actual, image_mdl, vdir_mdl) if m))
+        for mspec in probe_models:
+            rem = 0.0
+            degraded = False
+            try:
+                if hasattr(llm, "_cooldown_remaining"):
+                    rem = float(llm._cooldown_remaining(mspec) or 0.0)
+                if hasattr(llm, "is_custom_model_degraded"):
+                    degraded = bool(llm.is_custom_model_degraded(mspec))
+            except Exception:
+                pass
+            if rem > 0.0:
+                available[mspec] = {"status": "cooldown", "cooldown_sec": int(round(rem))}
+            elif degraded:
+                available[mspec] = {"status": "degraded", "cooldown_sec": 0}
+            else:
+                available[mspec] = {"status": "ready", "cooldown_sec": 0}
+
+    bg_list: list[dict[str, Any]] = []
+    bg_mgr = getattr(c, "bg_tasks", None)
+    if bg_mgr is not None:
+        for job in list(getattr(bg_mgr, "jobs", None) or ()):
+            if int(getattr(job, "chat_id", 0) or 0) == cid and str(getattr(job, "status", "")) not in ("done", "cancelled", "failed", "timeout"):
+                bg_list.append({
+                    "job_id": str(getattr(job, "job_id", "")),
+                    "status": str(getattr(job, "status", "")),
+                    "focus": str(getattr(job, "focus", "")),
+                    "current_tool": str(getattr(job, "current_tool", "")),
+                })
+
+    art_list: list[dict[str, Any]] = []
+    art_mgr = getattr(c, "art", None)
+    if art_mgr is not None:
+        for aj in list(getattr(art_mgr, "jobs", None) or ()):
+            if int(getattr(aj, "chat_id", 0) or 0) == cid and str(getattr(aj, "status", "")) not in ("done", "cancelled", "failed", "error", "interrupted"):
+                art_list.append({
+                    "job_id": str(getattr(aj, "job_id", "")),
+                    "status": str(getattr(aj, "status", "")),
+                })
+
+    quota_block: dict[str, Any] = {}
+    if c.quotas is not None and hasattr(c.quotas, "evaluate_quota"):
+        try:
+            snap = await c.quotas.evaluate_quota(cid, int(c.sender_id or 0), is_dm=is_dm)
+            quota_block = snap.to_public_dict(hide_owner=(not is_dm))
+        except Exception:
+            quota_block = {}
+
+    payload = {
+        "chat_id": cid,
+        "chat_type": "dm" if is_dm else "group",
+        "persona": {"id": persona_id, "name": persona_name},
+        "models": {
+            "configured": configured_mdl,
+            "last_actual": last_actual,
+            "reasoning_effort": configured_effort,
+            "vision_native": bool(getattr(c, "native_vision_active", False)),
+            "image_model": image_mdl,
+            "video_director_model": vdir_mdl,
+            "available": available,
+        },
+        "capabilities": {
+            "enabled": bool(db_chat.get("enabled", 1)),
+            "allow_art": bool(db_chat.get("allow_art", 1)),
+            "allow_voice": bool(db_chat.get("allow_voice", 1)),
+            "allow_music": bool(db_chat.get("allow_music", 1)),
+            "allow_stickers": bool(db_chat.get("allow_stickers", 1)),
+            "allow_reactions": bool(db_chat.get("allow_reactions", 1)),
+            "allow_nsfw": bool(db_chat.get("allow_nsfw", 0)),
+            "allow_proactive": bool(db_chat.get("allow_proactive", 1)),
+            "allow_spontaneous": bool(db_chat.get("allow_spontaneous", 1)),
+        },
+        "active_ops": {
+            "background_tasks_count": len(bg_list),
+            "background_tasks": bg_list[:10],
+            "art_jobs_count": len(art_list),
+            "art_jobs": art_list[:10],
+        },
+        "quota": quota_block,
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
 async def exec_chat_info(
     executor: Any,
     *,
@@ -493,6 +640,8 @@ async def exec_chat_info(
 ) -> str:
     c = executor.ctx
     act = str(action or "info").strip().lower()
+    if act == "self":
+        return await _exec_self_state(executor)
     if act == "avatars":
         from ..avatar_catalog import AvatarUnavailable, catalog_for
         from ..multimodal_turn import native, observe

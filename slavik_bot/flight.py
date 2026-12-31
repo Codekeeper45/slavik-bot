@@ -74,6 +74,23 @@ _data = re.compile(r"data:[^,\s]{1,100};base64,[a-zA-Z0-9+/=]+")
 log = logging.getLogger(__name__)
 
 
+# Text facts may contain serialized tool output. Screen before truncating it.
+_private_payload = re.compile(
+    r"data:[^,\s]{0,100}?(?:image/|;base64)|"
+    r"\bencrypted_content\b|"
+    r"(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|/9j/4|R0lGOD(?:87a|89a)|UklGR)[A-Za-z0-9+/=]{6,}|"
+    r"(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{120,})(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{120,}={0,2}(?![A-Za-z0-9+/])",
+)
+
+
+def contains_private_payload(text: str) -> bool:
+    return bool(_private_payload.search(text))
+
+
+def fact_text(text: str) -> str:
+    return "[redacted]" if contains_private_payload(text) else text
+
+
 def clean(value):
     if isinstance(value, str):
         value = _data.sub(lambda m: digest(m[0].encode()), value)

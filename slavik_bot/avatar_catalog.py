@@ -59,7 +59,8 @@ def _static(photo):
 
 
 class AvatarCatalog:
-    def __init__(self, client, scope_chat_id, resolver=None, privacy_epoch=0):
+    def __init__(self, client, scope_chat_id, resolver=None, privacy_epoch=0, *, project_runtime=None):
+        self.project_runtime = project_runtime
         self.client = client
         self.scope_chat_id = int(scope_chat_id)
         self.resolver = resolver
@@ -106,6 +107,8 @@ class AvatarCatalog:
 
     async def _photos(self, uid, offset, count):
         global _cooldown
+        from .project_store import attach_project_sources
+        await attach_project_sources(self.project_runtime, subjects=(uid,))
         self._guard(uid)
         try:
             opts = dict(offset=offset, limit=count)
@@ -276,7 +279,8 @@ def catalog_for(executor):
     c = executor.ctx
     if getattr(c, "avatar_catalog", None) is None:
         epoch = getattr(getattr(c, "memory_engine", None), "get_memory_epoch", (0, 0))
-        c.avatar_catalog = AvatarCatalog(c.client, c.chat_id, executor._resolve_user, epoch)
+        c.avatar_catalog = AvatarCatalog(c.client, c.chat_id, executor._resolve_user, epoch,
+                                         project_runtime=getattr(c, "project_runtime", None))
     return c.avatar_catalog
 
 

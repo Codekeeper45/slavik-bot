@@ -73,6 +73,138 @@ def today_str() -> str:
     return datetime.now(TZ_LOCAL).strftime("%Y-%m-%d")
 
 
+@dataclass(frozen=True)
+class QuotaSnapshot:
+    """Single source of truth for user + chat quota state (read views and enforcement)."""
+    day: str
+    now: float
+    chat_id: int
+    user_id: int
+    is_dm: bool
+    strict_hard: bool
+    limit_owner: bool
+    is_owner_unlimited: bool
+    tier: str
+    effective_tier: str
+    tier_source: str
+    expires_at: Optional[float]
+    bonus_msg: int
+    bonus_art: int
+    bonus_music: int
+    dynamic_active: bool
+    active_users_5h: int
+    chat_budget_pct: int
+    allow_music: bool
+    silent_on_limit: bool
+    custom_stub: str
+    art_cooldown_sec: int
+    art_cooldown_remaining_sec: int
+    msg_used: int
+    msg_cap: int
+    msg_remaining: int
+    w5h_used: int
+    w5h_cap: int
+    w5h_remaining: int
+    art_used: int
+    art_cap: int
+    art_remaining: int
+    music_used: int
+    music_cap: int
+    music_remaining: int
+    chat_msg_used: int
+    chat_msg_cap: int
+    chat_msg_remaining: int
+    chat_art_used: int
+    chat_art_cap: int
+    chat_art_remaining: int
+    chat_music_used: int
+    chat_music_cap: int
+    chat_music_remaining: int
+    warned_chat: bool = False
+    warned_msg: bool = False
+    warned_art: bool = False
+    warned_music: bool = False
+    base_msg: int = 10
+    base_art: int = 2
+    base_music: int = 1
+
+    def blocked_reason(self, kind: str = "msg", *, skip_cooldown: bool = False) -> str:
+        if kind == "music" and not self.allow_music:
+            return "music_disabled"
+        if self.is_owner_unlimited:
+            if not self.strict_hard or self.is_dm:
+                return ""
+            if kind == "msg":
+                return "chat_daily_msg_limit" if (self.chat_msg_cap > 0 and self.chat_msg_used >= self.chat_msg_cap) else ""
+            if kind == "music":
+                return "chat_daily_music_limit" if (self.chat_music_cap > 0 and self.chat_music_used >= self.chat_music_cap) else ""
+            return "chat_daily_art_limit" if (self.chat_art_cap > 0 and self.chat_art_used >= self.chat_art_cap) else ""
+        if kind == "msg":
+            if not self.is_dm and self.chat_msg_cap > 0 and self.chat_msg_used >= self.chat_msg_cap:
+                return "chat_daily_msg_limit"
+            if self.msg_used >= self.msg_cap:
+                return "user_daily_msg_limit"
+            if self.w5h_used >= self.w5h_cap:
+                return "user_5h_msg_limit"
+            return ""
+        if kind == "music":
+            if not self.is_dm and self.chat_music_cap > 0 and self.chat_music_used >= self.chat_music_cap:
+                return "chat_daily_music_limit"
+            if self.music_used >= self.music_cap:
+                return "user_daily_music_limit"
+            return ""
+        if not skip_cooldown and not self.is_dm and self.art_cooldown_remaining_sec > 0:
+            return "chat_art_cooldown"
+        if not self.is_dm and self.chat_art_cap > 0 and self.chat_art_used >= self.chat_art_cap:
+            return "chat_daily_art_limit"
+        if self.art_used >= self.art_cap:
+            return "user_daily_art_limit"
+        return ""
+
+    def to_public_dict(self, *, hide_owner: bool = False) -> dict[str, Any]:
+        tier_val = "standard" if (hide_owner and self.is_owner_unlimited) else self.tier
+        eff_val = "standard" if (hide_owner and self.is_owner_unlimited) else self.effective_tier
+        user_d: dict[str, Any] = {
+            "tier": tier_val,
+            "effective_tier": eff_val,
+            "dynamic_active": self.dynamic_active,
+        }
+        if self.expires_at and not (hide_owner and self.is_owner_unlimited):
+            user_d["expires_date"] = datetime.fromtimestamp(self.expires_at, TZ_LOCAL).strftime("%Y-%m-%d")
+        if self.is_owner_unlimited:
+            if not hide_owner:
+                user_d["unlimited"] = True
+        else:
+            user_d.update({
+                "msg": {"used": self.msg_used, "cap": self.msg_cap, "remaining": self.msg_remaining},
+                "window_5h": {"used": self.w5h_used, "cap": self.w5h_cap, "remaining": self.w5h_remaining},
+                "art": {"used": self.art_used, "cap": self.art_cap, "remaining": self.art_remaining},
+                "music": (
+                    {"used": self.music_used, "cap": self.music_cap, "remaining": self.music_remaining}
+                    if self.allow_music
+                    else {"enabled": False}
+                ),
+            })
+        out: dict[str, Any] = {"day": self.day, "is_dm": self.is_dm, "user": user_d}
+        if not self.is_dm:
+            out["chat"] = {
+                "msg": {"used": self.chat_msg_used, "cap": self.chat_msg_cap, "remaining": self.chat_msg_remaining if self.chat_msg_cap > 0 else None},
+                "art": {"used": self.chat_art_used, "cap": self.chat_art_cap, "remaining": self.chat_art_remaining if self.chat_art_cap > 0 else None},
+                "music": (
+                    {"used": self.chat_music_used, "cap": self.chat_music_cap, "remaining": self.chat_music_remaining if self.chat_music_cap > 0 else None}
+                    if self.allow_music
+                    else {"enabled": False}
+                ),
+                "dynamic_active": self.dynamic_active,
+                "active_users_5h": self.active_users_5h,
+                "budget_pct": self.chat_budget_pct,
+                "art_cooldown_sec": self.art_cooldown_sec,
+                "art_cooldown_remaining_sec": self.art_cooldown_remaining_sec,
+                "strict_hard_limits": self.strict_hard,
+            }
+        return out
+
+
 @dataclass
 class QuotaDecision:
     allowed: bool
@@ -317,43 +449,133 @@ class QuotaManager:
         NEVER multiplied by split bubbles (`||`), inline stickers, or background art deliveries."""
         return None
 
+    async def evaluate_quota(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        is_dm: Optional[bool] = None,
+        now: Optional[float] = None,
+        day: Optional[str] = None,
+        chat: Optional[dict[str, Any]] = None,
+        cb: Optional[dict[str, Any]] = None,
+        dyn_state: Optional[tuple[bool, int, int]] = None,
+    ) -> QuotaSnapshot:
+        """Pure read-only single source of truth for user + chat quota state."""
+        eff_now = time.time() if now is None else float(now)
+        eff_day = today_str() if not day else str(day)
+        eff_chat = dict(chat) if chat is not None else (await self.db.get_chat(chat_id) or {})
+        eff_is_dm = (
+            bool(is_dm)
+            if is_dm is not None
+            else (int(chat_id) > 0 or str(eff_chat.get("chat_type") or "") == "dm")
+        )
+        strict_hard = (not eff_is_dm) and bool(eff_chat.get("strict_hard_limits"))
+        limit_owner = bool(eff_chat.get("limit_owner"))
+        silent = bool(eff_chat.get("silent_on_limit"))
+        allow_music = bool(int(eff_chat.get("allow_music", 1)))
+        custom_stub = str(eff_chat.get("limit_stub_text") or "").strip()
+        is_owner_unlimited = bool(user_id == self.owner_id and not limit_owner)
+
+        eff_cb = dict(cb) if cb is not None else await self.db.get_chat_budget_daily(eff_day, chat_id)
+        raw_cm = int(eff_chat.get("daily_msg_limit") or 0)
+        raw_ca = int(eff_chat.get("daily_art_limit") or 0)
+        raw_cmu = int(eff_chat.get("daily_music_limit") or 0)
+        chat_msg_cap = (raw_cm + int(eff_cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
+        chat_art_cap = (raw_ca + int(eff_cb.get("extra_art") or 0)) if raw_ca > 0 else 0
+        chat_music_cap = (raw_cmu + int(eff_cb.get("extra_music") or 0)) if raw_cmu > 0 else 0
+        chat_msg_used = int(eff_cb.get("msg_used") or 0)
+        chat_art_used = int(eff_cb.get("art_used") or 0)
+        chat_music_used = int(eff_cb.get("music_used") or 0)
+        chat_msg_rem = max(0, chat_msg_cap - chat_msg_used) if chat_msg_cap > 0 else 9999
+        chat_art_rem = max(0, chat_art_cap - chat_art_used) if chat_art_cap > 0 else 9999
+        chat_music_rem = max(0, chat_music_cap - chat_music_used) if chat_music_cap > 0 else 9999
+
+        cd_sec = int(eff_chat.get("art_cooldown_sec") or 0)
+        cd_rem = 0
+        if not eff_is_dm and cd_sec > 0 and eff_cb.get("last_art_ts"):
+            since_art = eff_now - float(eff_cb["last_art_ts"])
+            if since_art < cd_sec:
+                cd_rem = max(1, math.ceil(cd_sec - since_art))
+
+        raw_m = eff_chat.get("user_daily_msg_limit")
+        raw_a = eff_chat.get("user_daily_art_limit")
+        raw_mu = eff_chat.get("user_daily_music_limit")
+        base_msg = (24 if eff_is_dm else 10) if raw_m is None else max(0, int(raw_m))
+        base_art = (6 if eff_is_dm else 2) if raw_a is None else max(0, int(raw_a))
+        base_music = 1 if raw_mu is None else max(0, int(raw_mu))
+
+        if dyn_state is not None:
+            dyn_active, act_users, pct = dyn_state
+        else:
+            dyn_active, act_users, pct = await self.is_dynamic_throttle_active(eff_chat, eff_day, eff_now)
+
+        if is_owner_unlimited:
+            return QuotaSnapshot(
+                day=eff_day, now=eff_now, chat_id=int(chat_id), user_id=int(user_id),
+                is_dm=eff_is_dm, strict_hard=strict_hard, limit_owner=limit_owner,
+                is_owner_unlimited=True, tier="owner", effective_tier="owner",
+                tier_source="owner", expires_at=None, bonus_msg=9999, bonus_art=9999, bonus_music=9999,
+                dynamic_active=dyn_active, active_users_5h=act_users, chat_budget_pct=pct,
+                allow_music=allow_music, silent_on_limit=silent, custom_stub=custom_stub,
+                art_cooldown_sec=cd_sec, art_cooldown_remaining_sec=cd_rem,
+                msg_used=0, msg_cap=9999, msg_remaining=9999,
+                w5h_used=0, w5h_cap=9999, w5h_remaining=9999,
+                art_used=0, art_cap=9999, art_remaining=9999,
+                music_used=0, music_cap=9999, music_remaining=9999,
+                chat_msg_used=chat_msg_used, chat_msg_cap=chat_msg_cap, chat_msg_remaining=chat_msg_rem,
+                chat_art_used=chat_art_used, chat_art_cap=chat_art_cap, chat_art_remaining=chat_art_rem,
+                chat_music_used=chat_music_used, chat_music_cap=chat_music_cap, chat_music_remaining=chat_music_rem,
+                warned_chat=bool(eff_cb.get("warned_chat", 0)),
+                base_msg=base_msg, base_art=base_art, base_music=base_music,
+            )
+
+        tier, bonus_msg, bonus_art, exp, tier_src = await self.get_effective_tier_with_source(
+            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
+        )
+        bonus_music = await self.get_user_bonus_music(
+            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
+        )
+        eff_tier = "free" if ((not eff_is_dm) and (strict_hard or (dyn_active and tier != "free"))) else tier
+        d_cap, w_cap, a_cap = self.compute_user_caps(
+            eff_chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=eff_is_dm
+        )
+        mu_cap = self.compute_user_music_cap(eff_chat, tier, bonus_music, dyn_active)
+        usage = await self.db.get_user_daily_usage(eff_day, chat_id, user_id)
+        w5h_msg = await self.db.count_window_usage(chat_id, user_id, eff_now - 5 * 3600, "msg")
+        msg_used = int(usage.get("msg_used") or 0)
+        art_used = int(usage.get("art_used") or 0)
+        mu_used = int(usage.get("music_used") or 0)
+        return QuotaSnapshot(
+            day=eff_day, now=eff_now, chat_id=int(chat_id), user_id=int(user_id),
+            is_dm=eff_is_dm, strict_hard=strict_hard, limit_owner=limit_owner,
+            is_owner_unlimited=False, tier=tier, effective_tier=eff_tier,
+            tier_source=tier_src, expires_at=exp, bonus_msg=bonus_msg, bonus_art=bonus_art, bonus_music=bonus_music,
+            dynamic_active=dyn_active, active_users_5h=act_users, chat_budget_pct=pct,
+            allow_music=allow_music, silent_on_limit=silent, custom_stub=custom_stub,
+            art_cooldown_sec=cd_sec, art_cooldown_remaining_sec=cd_rem,
+            msg_used=msg_used, msg_cap=d_cap, msg_remaining=max(0, d_cap - msg_used),
+            w5h_used=w5h_msg, w5h_cap=w_cap, w5h_remaining=max(0, w_cap - w5h_msg),
+            art_used=art_used, art_cap=a_cap, art_remaining=max(0, a_cap - art_used),
+            music_used=mu_used, music_cap=mu_cap, music_remaining=max(0, mu_cap - mu_used),
+            chat_msg_used=chat_msg_used, chat_msg_cap=chat_msg_cap, chat_msg_remaining=chat_msg_rem,
+            chat_art_used=chat_art_used, chat_art_cap=chat_art_cap, chat_art_remaining=chat_art_rem,
+            chat_music_used=chat_music_used, chat_music_cap=chat_music_cap, chat_music_remaining=chat_music_rem,
+            warned_chat=bool(eff_cb.get("warned_chat", 0)),
+            warned_msg=bool(usage.get("warned_msg", 0)),
+            warned_art=bool(usage.get("warned_art", 0)),
+            warned_music=bool(usage.get("warned_music", 0)),
+            base_msg=base_msg, base_art=base_art, base_music=base_music,
+        )
+
     async def is_user_quota_exhausted(self, chat_id: int, user_id: int, *, is_dm: bool = False) -> tuple[bool, str]:
         """Read-only check whether a user's personal request quota (5h or daily) or chat daily quota is exhausted.
         Used to stop `context_ai` from bypassing a user's active rate limit right after `direct` blocked them."""
         if not user_id:
             return False, ""
-        chat = await self.db.get_chat(chat_id)
-        limit_owner = bool((chat or {}).get("limit_owner"))
-        if user_id == self.owner_id and not limit_owner:
-            if bool((chat or {}).get("strict_hard_limits")) and not is_dm:
-                day = today_str()
-                cb = await self.db.get_chat_budget_daily(day, chat_id)
-                raw_cm = int((chat or {}).get("daily_msg_limit") or 0)
-                cap_cm = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
-                if cap_cm > 0 and int(cb.get("msg_used") or 0) >= cap_cm:
-                    return True, "chat_daily_msg_limit"
-            return False, ""
-        day = today_str()
-        now = time.time()
-        tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
-            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
-        )
-        dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-        user_daily_cap, user_5h_cap, _ = self.compute_user_caps(
-            chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=(is_dm or int(chat_id) > 0)
-        )
-        usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-        w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
-        cb = await self.db.get_chat_budget_daily(day, chat_id)
-        raw_chat_msg = int((chat or {}).get("daily_msg_limit") or 0)
-        chat_msg_cap = (raw_chat_msg + int(cb.get("extra_msg") or 0)) if raw_chat_msg > 0 else 0
-        if not is_dm and chat_msg_cap > 0 and int(cb.get("msg_used") or 0) >= chat_msg_cap:
-            return True, "chat_daily_msg_limit"
-        if int(usage.get("msg_used") or 0) >= user_daily_cap:
-            return True, "user_daily_msg_limit"
-        if w5h_msg >= user_5h_cap:
-            return True, "user_5h_msg_limit"
-        return False, ""
+        snap = await self.evaluate_quota(chat_id, user_id, is_dm=(is_dm or int(chat_id) > 0))
+        reason = snap.blocked_reason("msg")
+        return bool(reason), reason
 
     async def check_and_consume(
         self,
@@ -410,110 +632,81 @@ class QuotaManager:
     async def _check_and_consume_locked(
         self, chat_id: int, user_id: int, kind: str, is_dm: bool, *, skip_cooldown: bool = False, display_name: str = "",
     ) -> QuotaDecision:
-        day = today_str()
-        now = time.time()
-        chat = await self.db.get_chat(chat_id)
-        strict_hard = bool((chat or {}).get("strict_hard_limits"))
-        limit_owner = bool((chat or {}).get("limit_owner"))
-        silent = bool((chat or {}).get("silent_on_limit"))
+        snap = await self.evaluate_quota(chat_id, user_id, is_dm=is_dm)
+        day, now = snap.day, snap.now
+        silent, custom_stub = snap.silent_on_limit, snap.custom_stub
+        strict_hard, dyn_active, tier = snap.strict_hard, snap.dynamic_active, snap.tier
+        reason = snap.blocked_reason(kind, skip_cooldown=skip_cooldown)
 
-        if kind == "music" and not int((chat or {}).get("allow_music", 1)):
+        if reason == "music_disabled":
             return QuotaDecision(
                 allowed=False,
                 should_warn=False,
                 warning_text="",
                 reason="music_disabled",
-                tier="owner" if (user_id == self.owner_id and not limit_owner) else "free",
+                tier="owner" if snap.is_owner_unlimited else tier,
                 detail="Генерация музыки Lyria 4 отключена в настройках этого чата.",
             )
 
-        if user_id == self.owner_id and not limit_owner:
+        if snap.is_owner_unlimited:
             if not strict_hard or is_dm:
                 return QuotaDecision(
                     allowed=True, tier="owner",
                     remaining_daily=9999, remaining_5h=9999, remaining_art=9999, remaining_music=9999,
                 )
-            # Strict-chat budget accounting even for owner: never exceed chat's hard daily cap!
-            cb_o = await self.db.get_chat_budget_daily(day, chat_id)
             if kind == "msg":
-                raw_cm = int((chat or {}).get("daily_msg_limit") or 0)
-                cap_cm = (raw_cm + int(cb_o["extra_msg"])) if raw_cm > 0 else 0
-                if cap_cm > 0 and cb_o["msg_used"] >= cap_cm:
-                    warn_o = (not silent) and (not bool(cb_o.get("warned_chat", 0)))
+                if reason == "chat_daily_msg_limit":
+                    warn_o = (not silent) and (not snap.warned_chat)
                     if warn_o:
                         await self.db.mark_chat_budget_warned(day, chat_id)
-                    custom_stub_o = ((chat or {}).get("limit_stub_text") or "").strip()
                     return QuotaDecision(
                         allowed=False,
                         should_warn=warn_o,
-                        warning_text="" if silent else (custom_stub_o or "Всё, общий дневной бюджет чата на сегодня выжгли, отдыхаю до завтра"),
+                        warning_text="" if silent else (custom_stub or "Всё, общий дневной бюджет чата на сегодня выжгли, отдыхаю до завтра"),
                         reason="chat_daily_msg_limit",
                         tier="owner",
                     )
                 await self.db.add_chat_budget_used(day, chat_id, delta_msg=1)
-                return QuotaDecision(allowed=True, tier="owner", remaining_daily=max(0, cap_cm - (cb_o["msg_used"] + 1)) if cap_cm else 9999, remaining_5h=9999, remaining_art=9999, remaining_music=9999)
+                return QuotaDecision(
+                    allowed=True, tier="owner",
+                    remaining_daily=max(0, snap.chat_msg_cap - (snap.chat_msg_used + 1)) if snap.chat_msg_cap else 9999,
+                    remaining_5h=9999, remaining_art=9999, remaining_music=9999,
+                )
             if kind == "music":
-                raw_cmu = int((chat or {}).get("daily_music_limit") or 0)
-                cap_cmu = (raw_cmu + int(cb_o.get("extra_music") or 0)) if raw_cmu > 0 else 0
-                mu_used_o = int(cb_o.get("music_used") or 0)
-                if cap_cmu > 0 and mu_used_o >= cap_cmu:
+                if reason == "chat_daily_music_limit":
                     return QuotaDecision(
                         allowed=False,
                         should_warn=False,
                         warning_text="",
                         reason="chat_daily_music_limit",
                         tier="owner",
-                        detail=f"исчерпан общий дневной лимит песен Lyria 4 чата ({mu_used_o}/{cap_cmu})",
+                        detail=f"исчерпан общий дневной лимит песен Lyria 4 чата ({snap.chat_music_used}/{snap.chat_music_cap})",
                     )
                 await self.db.add_chat_budget_used(day, chat_id, delta_music=1)
                 return QuotaDecision(
                     allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=9999,
-                    remaining_music=max(0, cap_cmu - (mu_used_o + 1)) if cap_cmu else 9999,
+                    remaining_music=max(0, snap.chat_music_cap - (snap.chat_music_used + 1)) if snap.chat_music_cap else 9999,
                     charged="chat", charged_day=day,
                 )
-            raw_ca = int((chat or {}).get("daily_art_limit") or 0)
-            cap_ca = (raw_ca + int(cb_o["extra_art"])) if raw_ca > 0 else 0
-            if cap_ca > 0 and cb_o["art_used"] >= cap_ca:
+            if reason == "chat_daily_art_limit":
                 return QuotaDecision(
                     allowed=False,
                     should_warn=False,
                     warning_text="",
                     reason="chat_daily_art_limit",
                     tier="owner",
-                    detail=f"исчерпан общий дневной лимит картинок чата ({cb_o['art_used']}/{cap_ca})",
+                    detail=f"исчерпан общий дневной лимит картинок чата ({snap.chat_art_used}/{snap.chat_art_cap})",
                 )
             await self.db.add_chat_budget_used(day, chat_id, delta_art=1)
-            return QuotaDecision(allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999, remaining_art=max(0, cap_ca - (cb_o["art_used"] + 1)) if cap_ca else 9999,
-                                 remaining_music=9999, charged="chat", charged_day=day)
-
-        tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
-            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
-        )
-        bonus_music = await self.get_user_bonus_music(
-            chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
-        )
-        dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-        user_daily_cap, user_5h_cap, user_art_cap = self.compute_user_caps(
-            chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm
-        )
-        user_music_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
-
-        usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-        w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
-        cb = await self.db.get_chat_budget_daily(day, chat_id)
-
-        raw_chat_msg = int((chat or {}).get("daily_msg_limit") or 0)
-        raw_chat_art = int((chat or {}).get("daily_art_limit") or 0)
-        raw_chat_music = int((chat or {}).get("daily_music_limit") or 0)
-        chat_msg_cap = (raw_chat_msg + int(cb["extra_msg"])) if raw_chat_msg > 0 else 0
-        chat_art_cap = (raw_chat_art + int(cb["extra_art"])) if raw_chat_art > 0 else 0
-        chat_music_cap = (raw_chat_music + int(cb.get("extra_music") or 0)) if raw_chat_music > 0 else 0
-        custom_stub = ((chat or {}).get("limit_stub_text") or "").strip()
+            return QuotaDecision(
+                allowed=True, tier="owner", remaining_daily=9999, remaining_5h=9999,
+                remaining_art=max(0, snap.chat_art_cap - (snap.chat_art_used + 1)) if snap.chat_art_cap else 9999,
+                remaining_music=9999, charged="chat", charged_day=day,
+            )
 
         if kind == "msg":
-            if not is_dm and chat_msg_cap > 0 and cb["msg_used"] >= chat_msg_cap:
-                # Announce chat-wide exhaustion at most ONCE per chat per day (never when silent_on_limit=1)
-                warn = (not silent) and (not bool(cb.get("warned_chat", 0)))
+            if reason == "chat_daily_msg_limit":
+                warn = (not silent) and (not snap.warned_chat)
                 if warn:
                     await self.db.mark_chat_budget_warned(day, chat_id)
                 return QuotaDecision(
@@ -524,15 +717,15 @@ class QuotaManager:
                     tier=tier,
                     dynamic_throttled=dyn_active,
                 )
-            if usage["msg_used"] >= user_daily_cap:
-                warn = (not silent) and (not bool(usage["warned_msg"]))
+            if reason == "user_daily_msg_limit":
+                warn = (not silent) and (not snap.warned_msg)
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
                 who_pref = f"{display_name.strip()[:32]}, у тебя " if display_name and display_name.strip() else "У тебя "
                 if is_dm:
-                    default_daily = f"{who_pref}кончился дневной лимит запросов в ЛС ({usage['msg_used']}/{user_daily_cap}) до 00:00 UTC+5. Лимит в ЛС отдельный — в группах твои лимиты не затронуты"
+                    default_daily = f"{who_pref}кончился дневной лимит запросов в ЛС ({snap.msg_used}/{snap.msg_cap}) до 00:00 UTC+5. Лимит в ЛС отдельный — в группах твои лимиты не затронуты"
                 else:
-                    default_daily = f"{who_pref}кончился личный дневной лимит запросов ({usage['msg_used']}/{user_daily_cap}) до 00:00 UTC+5. Остальных в чате это не касается"
+                    default_daily = f"{who_pref}кончился личный дневной лимит запросов ({snap.msg_used}/{snap.msg_cap}) до 00:00 UTC+5. Остальных в чате это не касается"
                 stub = "" if silent else (custom_stub or default_daily)
                 if stub and dyn_active and tier != "free" and not strict_hard:
                     stub += " (сейчас в чате пик активности, включён динамический лимит)"
@@ -544,8 +737,8 @@ class QuotaManager:
                     tier=tier,
                     dynamic_throttled=dyn_active,
                 )
-            if w5h_msg >= user_5h_cap:
-                warn = (not silent) and (not bool(usage["warned_msg"]))
+            if reason == "user_5h_msg_limit":
+                warn = (not silent) and (not snap.warned_msg)
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "msg")
                 eta_part = ""
@@ -566,9 +759,9 @@ class QuotaManager:
                         pass
                 who_pref = f"{display_name.strip()[:32]}, притормози немного: у тебя " if display_name and display_name.strip() else "Притормози немного: у тебя "
                 if is_dm:
-                    default_5h = f"{who_pref}выбит 5-часовой лимит запросов в ЛС ({w5h_msg}/{user_5h_cap}){eta_part}"
+                    default_5h = f"{who_pref}выбит 5-часовой лимит запросов в ЛС ({snap.w5h_used}/{snap.w5h_cap}){eta_part}"
                 else:
-                    default_5h = f"{who_pref}выбит личный 5-часовой лимит запросов ({w5h_msg}/{user_5h_cap}){eta_part}"
+                    default_5h = f"{who_pref}выбит личный 5-часовой лимит запросов ({snap.w5h_used}/{snap.w5h_cap}){eta_part}"
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
@@ -579,78 +772,71 @@ class QuotaManager:
                 )
 
             msg_id = await self.db.increment_usage(day, chat_id, user_id, "msg", now)
-            if usage.get("warned_msg"):
-                # The 5h window freed up again: re-arm the one-time warning for the next exhaustion
+            if snap.warned_msg:
                 await self.db.clear_user_warned(day, chat_id, user_id, "msg")
             return QuotaDecision(
                 allowed=True,
                 tier=tier,
                 dynamic_throttled=dyn_active,
                 msg_window_id=msg_id or 0, charged_day=day,
-                remaining_daily=max(0, user_daily_cap - (usage["msg_used"] + 1)),
-                remaining_5h=max(0, user_5h_cap - (w5h_msg + 1)),
-                remaining_art=max(0, user_art_cap - usage["art_used"]),
-                remaining_music=max(0, user_music_cap - int(usage.get("music_used") or 0)),
+                remaining_daily=max(0, snap.msg_cap - (snap.msg_used + 1)),
+                remaining_5h=max(0, snap.w5h_cap - (snap.w5h_used + 1)),
+                remaining_art=snap.art_remaining,
+                remaining_music=snap.music_remaining,
             )
 
         if kind == "music":
-            mu_chat_used = int(cb.get("music_used") or 0)
-            mu_user_used = int(usage.get("music_used") or 0)
-            if not is_dm and chat_music_cap > 0 and mu_chat_used >= chat_music_cap:
-                warn = (not silent) and (not bool(usage.get("warned_music")))
+            if reason == "chat_daily_music_limit":
+                warn = (not silent) and (not snap.warned_music)
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "music")
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
-                    warning_text="" if silent else f"Общий дневной лимит песен Lyria 4 по чату исчерпан ({mu_chat_used}/{chat_music_cap})",
+                    warning_text="" if silent else f"Общий дневной лимит песен Lyria 4 по чату исчерпан ({snap.chat_music_used}/{snap.chat_music_cap})",
                     reason="chat_daily_music_limit",
                     tier=tier,
-                    detail=f"общий дневной лимит песен Lyria 4 по чату исчерпан ({mu_chat_used}/{chat_music_cap})",
+                    detail=f"общий дневной лимит песен Lyria 4 по чату исчерпан ({snap.chat_music_used}/{snap.chat_music_cap})",
                 )
-            if mu_user_used >= user_music_cap:
-                warn = (not silent) and (not bool(usage.get("warned_music")))
+            if reason == "user_daily_music_limit":
+                warn = (not silent) and (not snap.warned_music)
                 if warn:
                     await self.db.mark_user_warned(day, chat_id, user_id, "music")
                 return QuotaDecision(
                     allowed=False,
                     should_warn=warn,
-                    warning_text="" if silent else f"Личный лимит песен Lyria 4 на сегодня исчерпан ({mu_user_used}/{user_music_cap} — каждому даётся по {user_music_cap} в день)",
+                    warning_text="" if silent else f"Личный лимит песен Lyria 4 на сегодня исчерпан ({snap.music_used}/{snap.music_cap} — каждому даётся по {snap.music_cap} в день)",
                     reason="user_daily_music_limit",
                     tier=tier,
-                    detail=f"личный дневной лимит песен Lyria 4 исчерпан ({mu_user_used}/{user_music_cap})",
+                    detail=f"личный дневной лимит песен Lyria 4 исчерпан ({snap.music_used}/{snap.music_cap})",
                 )
             await self.db.increment_usage(day, chat_id, user_id, "music", now)
             return QuotaDecision(
                 allowed=True,
                 tier=tier,
                 dynamic_throttled=dyn_active,
-                remaining_daily=max(0, user_daily_cap - usage["msg_used"]),
-                remaining_5h=max(0, user_5h_cap - w5h_msg),
-                remaining_art=max(0, user_art_cap - usage["art_used"]),
-                remaining_music=max(0, user_music_cap - (mu_user_used + 1)),
+                remaining_daily=snap.msg_remaining,
+                remaining_5h=snap.w5h_remaining,
+                remaining_art=snap.art_remaining,
+                remaining_music=max(0, snap.music_cap - (snap.music_used + 1)),
                 charged="user",
                 charged_day=day,
             )
 
         # kind == "art"
-        # 1. Per-chat art cooldown check (bypassed for follow-up items inside the SAME turn's multi-art album batch)
-        cd_sec = int((chat or {}).get("art_cooldown_sec") or 0)
-        if not skip_cooldown and not is_dm and cd_sec > 0 and cb.get("last_art_ts"):
-            since_art = now - float(cb["last_art_ts"])
-            if since_art < cd_sec:
-                rem = max(1, math.ceil(cd_sec - since_art))
-                return QuotaDecision(
-                    allowed=False,
-                    should_warn=not silent,
-                    warning_text="" if silent else f"Подожди {rem} сек, кулдаун на рисование в чате ещё тикает",
-                    reason="chat_art_cooldown",
-                    tier=tier,
-                    detail=f"кулдаун на рисование в чате: осталось {rem} сек",
-                    retry_after=rem,
-                )
-        if not is_dm and chat_art_cap > 0 and cb["art_used"] >= chat_art_cap:
-            warn = (not silent) and (not bool(usage["warned_art"]))
+        if reason == "chat_art_cooldown":
+            rem = snap.art_cooldown_remaining_sec
+            return QuotaDecision(
+                allowed=False,
+                should_warn=not silent,
+                warning_text="" if silent else f"Подожди {rem} сек, кулдаун на рисование в чате ещё тикает",
+                reason="chat_art_cooldown",
+                tier=tier,
+                detail=f"кулдаун на рисование в чате: осталось {rem} сек",
+                retry_after=rem,
+            )
+        if reason == "chat_daily_art_limit":
+            warn = (not silent) and (not snap.warned_art)
             if warn:
                 await self.db.mark_user_warned(day, chat_id, user_id, "art")
             return QuotaDecision(
@@ -659,10 +845,10 @@ class QuotaManager:
                 warning_text="" if silent else "Дневной лимит картинок по чату уже всё на сегодня",
                 reason="chat_daily_art_limit",
                 tier=tier,
-                detail=f"общий дневной лимит картинок по чату исчерпан ({cb['art_used']}/{chat_art_cap})",
+                detail=f"общий дневной лимит картинок по чату исчерпан ({snap.chat_art_used}/{snap.chat_art_cap})",
             )
-        if usage["art_used"] >= user_art_cap:
-            warn = (not silent) and (not bool(usage["warned_art"]))
+        if reason == "user_daily_art_limit":
+            warn = (not silent) and (not snap.warned_art)
             if warn:
                 await self.db.mark_user_warned(day, chat_id, user_id, "art")
             return QuotaDecision(
@@ -671,7 +857,7 @@ class QuotaManager:
                 warning_text="" if silent else "По картинкам у тебя лимит на сегодня кончился, завтра нарисую",
                 reason="user_daily_art_limit",
                 tier=tier,
-                detail=(f"личный дневной лимит картинок исчерпан у этого человека ({usage['art_used']}/{user_art_cap}); "
+                detail=(f"личный дневной лимит картинок исчерпан у этого человека ({snap.art_used}/{snap.art_cap}); "
                         "у остальных участников свои лимиты, этот на них не распространяется"),
             )
 
@@ -680,158 +866,250 @@ class QuotaManager:
             allowed=True,
             tier=tier,
             dynamic_throttled=dyn_active,
-            remaining_daily=max(0, user_daily_cap - usage["msg_used"]),
-            remaining_5h=max(0, user_5h_cap - w5h_msg),
-            remaining_art=max(0, user_art_cap - (usage["art_used"] + 1)),
-            remaining_music=max(0, user_music_cap - int(usage.get("music_used") or 0)),
+            remaining_daily=snap.msg_remaining,
+            remaining_5h=snap.w5h_remaining,
+            remaining_art=max(0, snap.art_cap - (snap.art_used + 1)),
+            remaining_music=snap.music_remaining,
             charged="user",
             charged_day=day,
         )
 
     async def format_user_status(self, chat_id: int, user_id: int, display_name: str = "") -> str:
-        day = today_str()
-        now = time.time()
-        chat = await self.db.get_chat(chat_id)
-        is_dm_chat = int(chat_id) > 0 or str((chat or {}).get("chat_type") or "") == "dm"
-        limit_owner = bool((chat or {}).get("limit_owner"))
-        if user_id == self.owner_id and not limit_owner:
+        snap = await self.evaluate_quota(chat_id, user_id)
+        if snap.is_owner_unlimited:
             return "Тариф: <b>OWNER</b> (безлимит по сообщениям, картинкам и песням)"
-        tier, bonus_msg, bonus_art, exp, tier_src = await self.get_effective_tier_with_source(
-            chat_id, user_id, ignore_owner=limit_owner
-        )
-        bonus_music = await self.get_user_bonus_music(chat_id, user_id, ignore_owner=limit_owner)
-        dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
-        d_cap, w_cap, a_cap = self.compute_user_caps(
-            chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm_chat
-        )
-        mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
-        usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-        mu_used = int(usage.get("music_used") or 0)
-        w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
-
-        exp_txt = ""
-        if exp:
-            exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})"
+        exp_txt = f" (до {datetime.fromtimestamp(snap.expires_at, TZ_LOCAL).strftime('%d.%m.%Y')})" if snap.expires_at else ""
         src_txt = ""
-        if is_dm_chat and tier != "free":
-            src_txt = " <i>(из группы)</i>" if tier_src == "group" else " <i>(личный в ЛС)</i>"
-        # Output is sent with parse_mode=html: user-controlled names must be escaped
+        if snap.is_dm and snap.tier != "free":
+            src_txt = " <i>(из группы)</i>" if snap.tier_source == "group" else " <i>(личный в ЛС)</i>"
         who = f" ({html.escape(display_name)})" if display_name else ""
-        head = "<b>Лимиты в ЛС (отдельно от групп)</b>\n" if is_dm_chat else ""
-        music_line = ""
-        if int((chat or {}).get("allow_music", 1)):
-            music_line = f"\n• Песни Lyria (день): <b>{mu_used}/{mu_cap}</b> (осталось {max(0, mu_cap - mu_used)})"
-        dyn_line = ""
-        if dyn_active and tier != "free":
-            dyn_line = f"\n⚠️ <i>Динамический лимит активен ({act_users} чел. за 5ч, бюджет {pct}%) — тариф временно сжат до FREE</i>"
+        head = "<b>Лимиты в ЛС (отдельно от групп)</b>\n" if snap.is_dm else ""
+        music_line = (
+            f"\n• Песни Lyria (день): <b>{snap.music_used}/{snap.music_cap}</b> (осталось {snap.music_remaining})"
+            if snap.allow_music
+            else ""
+        )
+        dyn_line = (
+            f"\n⚠️ <i>Динамический лимит активен ({snap.active_users_5h} чел. за 5ч, бюджет {snap.chat_budget_pct}%) — тариф временно сжат до FREE</i>"
+            if (snap.dynamic_active and snap.tier != "free")
+            else ""
+        )
         return (
             f"{head}"
-            f"Тариф{who}: <b>{tier.upper()}</b>{src_txt}{exp_txt}\n"
-            f"• Сообщения (день): <b>{usage['msg_used']}/{d_cap}</b> (осталось {max(0, d_cap - usage['msg_used'])})\n"
-            f"• Сообщения (5ч окно): <b>{w5h_msg}/{w_cap}</b>\n"
-            f"• Картинки (день): <b>{usage['art_used']}/{a_cap}</b> (осталось {max(0, a_cap - usage['art_used'])})"
+            f"Тариф{who}: <b>{snap.tier.upper()}</b>{src_txt}{exp_txt}\n"
+            f"• Сообщения (день): <b>{snap.msg_used}/{snap.msg_cap}</b> (осталось {snap.msg_remaining})\n"
+            f"• Сообщения (5ч окно): <b>{snap.w5h_used}/{snap.w5h_cap}</b>\n"
+            f"• Картинки (день): <b>{snap.art_used}/{snap.art_cap}</b> (осталось {snap.art_remaining})"
             f"{music_line}"
             f"{dyn_line}"
         )
 
     async def format_user_status_plain(
-        self, chat_id: int, user_id: int, display_name: str = "", *, include_chat_budget: bool = True
+        self,
+        chat_id: int,
+        user_id: int,
+        display_name: str = "",
+        *,
+        include_chat_budget: bool = True,
+        hide_owner_label: bool = False,
     ) -> str:
         """Plain-text read-only quota snapshot for LLM tool check_my_quota (safe for all users)."""
-        day = today_str()
-        now = time.time()
-        chat = await self.db.get_chat(chat_id) or {}
-        is_dm_chat = int(chat_id) > 0 or str(chat.get("chat_type") or "") == "dm"
-        limit_owner = bool(chat.get("limit_owner"))
-        strict_hard = (not is_dm_chat) and bool(chat.get("strict_hard_limits"))
-        allow_music = bool(int(chat.get("allow_music", 1)))
-        cb = await self.db.get_chat_budget_daily(day, chat_id)
-        raw_cm = int(chat.get("daily_msg_limit") or 0)
-        raw_ca = int(chat.get("daily_art_limit") or 0)
-        raw_cmu = int(chat.get("daily_music_limit") or 0)
-        cm_cap = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
-        ca_cap = (raw_ca + int(cb.get("extra_art") or 0)) if raw_ca > 0 else 0
-        cmu_cap = (raw_cmu + int(cb.get("extra_music") or 0)) if raw_cmu > 0 else 0
-
+        snap = await self.evaluate_quota(chat_id, user_id)
         lines: list[str] = []
         who = f" ({display_name})" if display_name else ""
-        if user_id == self.owner_id and not limit_owner:
-            lines.append(f"Тариф{who}: OWNER (безлимит по сообщениям, картинкам и песням в этом чате)")
+        if snap.is_owner_unlimited:
+            if hide_owner_label:
+                lines.append(f"Тариф{who}: без ограничений по сообщениям, картинкам и песням в этом чате")
+            else:
+                lines.append(f"Тариф{who}: OWNER (безлимит по сообщениям, картинкам и песням в этом чате)")
         else:
-            tier, bonus_msg, bonus_art, exp, tier_src = await self.get_effective_tier_with_source(
-                chat_id, user_id, ignore_owner=limit_owner
+            exp_txt = f" (до {datetime.fromtimestamp(snap.expires_at, TZ_LOCAL).strftime('%d.%m.%Y')})" if snap.expires_at else ""
+            src_txt = (
+                (" [из группы]" if snap.tier_source == "group" else " [личный в ЛС]")
+                if (snap.is_dm and snap.tier != "free")
+                else ""
             )
-            bonus_music = await self.get_user_bonus_music(chat_id, user_id, ignore_owner=limit_owner)
-            dyn_active, act_users, pct = await self.is_dynamic_throttle_active(chat, day, now)
-            d_cap, w_cap, a_cap = self.compute_user_caps(
-                chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm_chat
-            )
-            mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
-            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-            mu_used = int(usage.get("music_used") or 0)
-            w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
-            exp_txt = f" (до {datetime.fromtimestamp(exp, TZ_LOCAL).strftime('%d.%m.%Y')})" if exp else ""
-            src_txt = (" [из группы]" if tier_src == "group" else " [личный в ЛС]") if (is_dm_chat and tier != "free") else ""
-            mode_txt = " [отдельный лимит ЛС]" if is_dm_chat else (" [строгий лимит чата]" if strict_hard else "")
-            lines.append(f"Тариф{who}: {tier.upper()}{src_txt}{exp_txt}{mode_txt}")
-            lines.append(f"• Сообщения (сутки): {usage['msg_used']}/{d_cap} (осталось {max(0, d_cap - usage['msg_used'])})")
-            if not strict_hard or w_cap != d_cap:
-                lines.append(f"• Сообщения (5ч окно): {w5h_msg}/{w_cap} (осталось {max(0, w_cap - w5h_msg)})")
-            lines.append(f"• Картинки/арты (сутки): {usage['art_used']}/{a_cap} (осталось {max(0, a_cap - usage['art_used'])})")
-            if allow_music:
-                lines.append(f"• Песни Lyria (сутки, отдельный лимит): {mu_used}/{mu_cap} (осталось {max(0, mu_cap - mu_used)})")
+            mode_txt = " [отдельный лимит ЛС]" if snap.is_dm else (" [строгий лимит чата]" if snap.strict_hard else "")
+            lines.append(f"Тариф{who}: {snap.tier.upper()}{src_txt}{exp_txt}{mode_txt}")
+            lines.append(f"• Сообщения (сутки): {snap.msg_used}/{snap.msg_cap} (осталось {snap.msg_remaining})")
+            if not snap.strict_hard or snap.w5h_cap != snap.msg_cap:
+                lines.append(f"• Сообщения (5ч окно): {snap.w5h_used}/{snap.w5h_cap} (осталось {snap.w5h_remaining})")
+            lines.append(f"• Картинки/арты (сутки): {snap.art_used}/{snap.art_cap} (осталось {snap.art_remaining})")
+            if snap.allow_music:
+                lines.append(f"• Песни Lyria (сутки, отдельный лимит): {snap.music_used}/{snap.music_cap} (осталось {snap.music_remaining})")
             else:
                 lines.append("• Песни Lyria: отключены в этом чате")
-            if dyn_active and tier != "free" and not strict_hard:
-                lines.append(f"• Динамическое сжатие активно ({act_users} чел./5ч, бюджет {pct}%)")
+            if snap.dynamic_active and snap.tier != "free" and not snap.strict_hard:
+                lines.append(f"• Динамическое сжатие активно ({snap.active_users_5h} чел./5ч, бюджет {snap.chat_budget_pct}%)")
 
-        if include_chat_budget and not is_dm_chat:
-            m_chat_s = f"{cb['msg_used']}/{cm_cap} (осталось {max(0, cm_cap - cb['msg_used'])})" if cm_cap > 0 else f"{cb['msg_used']} (без общего потолка)"
-            a_chat_s = f"{cb['art_used']}/{ca_cap} (осталось {max(0, ca_cap - cb['art_used'])})" if ca_cap > 0 else f"{cb['art_used']} (без общего потолка)"
-            mu_cb_used = int(cb.get("music_used") or 0)
-            mu_chat_s = f"{mu_cb_used}/{cmu_cap} (осталось {max(0, cmu_cap - mu_cb_used)})" if cmu_cap > 0 else f"{mu_cb_used} (без общего потолка)"
-            music_budget_bit = f"; песни Lyria {mu_chat_s}" if allow_music else ""
+        if include_chat_budget and not snap.is_dm:
+            m_chat_s = f"{snap.chat_msg_used}/{snap.chat_msg_cap} (осталось {snap.chat_msg_remaining})" if snap.chat_msg_cap > 0 else f"{snap.chat_msg_used} (без общего потолка)"
+            a_chat_s = f"{snap.chat_art_used}/{snap.chat_art_cap} (осталось {snap.chat_art_remaining})" if snap.chat_art_cap > 0 else f"{snap.chat_art_used} (без общего потолка)"
+            mu_chat_s = f"{snap.chat_music_used}/{snap.chat_music_cap} (осталось {snap.chat_music_remaining})" if snap.chat_music_cap > 0 else f"{snap.chat_music_used} (без общего потолка)"
+            music_budget_bit = f"; песни Lyria {mu_chat_s}" if snap.allow_music else ""
             lines.append(f"• Общий бюджет чата на сегодня: сообщения {m_chat_s}; арты {a_chat_s}{music_budget_bit}")
-            cd_sec = int(chat.get("art_cooldown_sec") or 0)
-            if cd_sec > 0:
-                lines.append(f"• Кулдаун на генерацию арта в чате: {cd_sec} сек")
+            if snap.art_cooldown_sec > 0:
+                cd_live = f" (сейчас осталось {snap.art_cooldown_remaining_sec} сек)" if snap.art_cooldown_remaining_sec > 0 else ""
+                lines.append(f"• Кулдаун на генерацию арта в чате: {snap.art_cooldown_sec} сек{cd_live}")
         return "\n".join(lines)
+
+    async def get_chat_quota_summary(self, chat_id: int) -> dict[str, Any]:
+        """Structured read-only chat quota summary derived from evaluate_quota() + live TIER_SPECS."""
+        snap = await self.evaluate_quota(chat_id, 0)
+        tiers_out: dict[str, Any] = {}
+        for k in TIER_ORDER:
+            sp = TIER_SPECS[k]
+            tiers_out[k] = {
+                "label": sp["label"],
+                "msg_mult": sp["msg_mult"],
+                "art_mult": sp["art_mult"],
+                "music_mult": sp["music_mult"],
+                "daily_msg": snap.base_msg if snap.strict_hard else snap.base_msg * int(sp["msg_mult"]),
+                "daily_art": snap.base_art if snap.strict_hard else snap.base_art * int(sp["art_mult"]),
+                "daily_music": snap.base_music if snap.strict_hard else snap.base_music * int(sp["music_mult"]),
+            }
+        return {
+            "day": snap.day,
+            "chat_id": int(chat_id),
+            "is_dm": snap.is_dm,
+            "strict_hard_limits": snap.strict_hard,
+            "dynamic_active": snap.dynamic_active,
+            "active_users_5h": snap.active_users_5h,
+            "budget_pct": snap.chat_budget_pct,
+            "art_cooldown_sec": snap.art_cooldown_sec,
+            "art_cooldown_remaining_sec": snap.art_cooldown_remaining_sec,
+            "chat_budget": {
+                "msg": {"used": snap.chat_msg_used, "cap": snap.chat_msg_cap, "remaining": snap.chat_msg_remaining if snap.chat_msg_cap > 0 else None},
+                "art": {"used": snap.chat_art_used, "cap": snap.chat_art_cap, "remaining": snap.chat_art_remaining if snap.chat_art_cap > 0 else None},
+                "music": (
+                    {"used": snap.chat_music_used, "cap": snap.chat_music_cap, "remaining": snap.chat_music_remaining if snap.chat_music_cap > 0 else None}
+                    if snap.allow_music
+                    else {"enabled": False}
+                ),
+            },
+            "base_free": {"msg": snap.base_msg, "art": snap.base_art, "music": snap.base_music},
+            "tiers": tiers_out,
+        }
+
+    async def get_chat_quota_roster(
+        self,
+        chat_id: int,
+        *,
+        cursor: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Paginated public group quota roster (open to all group members; excludes OWNER/payments/other DMs/custom_note)."""
+        cid = int(chat_id)
+        chat = await self.db.get_chat(cid) or {}
+        if cid > 0 or str(chat.get("chat_type") or "") == "dm":
+            return {"error": "roster_group_only"}
+        day = today_str()
+        now = time.time()
+        page_size = max(1, min(40, int(limit or 20)))
+        offset = 0
+        if cursor:
+            raw_cur = str(cursor).strip()
+            if not raw_cur.startswith("r:") or not raw_cur[2:].isdecimal():
+                return {"error": "invalid_cursor"}
+            offset = int(raw_cur[2:])
+
+        cb = await self.db.get_chat_budget_daily(day, cid)
+        dyn_state = await self.is_dynamic_throttle_active(chat, day, now)
+        limit_owner = bool(chat.get("limit_owner"))
+
+        candidates: dict[int, dict[str, str]] = {}
+        try:
+            for r in await self.db.get_top_daily_users(day, cid, limit=250):
+                uid = int(r.get("user_id") or 0)
+                if uid > 0:
+                    candidates[uid] = {
+                        "name": str(r.get("name") or uid),
+                        "username": str(r.get("username") or "").lstrip("@"),
+                    }
+        except Exception:
+            pass
+        if hasattr(self.db, "list_subscriptions"):
+            try:
+                for s in await self.db.list_subscriptions(cid):
+                    uid = int(s.get("user_id") or 0)
+                    if uid <= 0:
+                        continue
+                    cur_info = candidates.get(uid) or {}
+                    nm = cur_info.get("name") or str(s.get("display_name") or "").strip() or (
+                        f"@{s['username']}" if s.get("username") else str(uid)
+                    )
+                    un = cur_info.get("username") or str(s.get("username") or "").lstrip("@")
+                    candidates[uid] = {"name": nm, "username": un}
+            except Exception:
+                pass
+
+        items: list[dict[str, Any]] = []
+        for uid, info in candidates.items():
+            if uid == self.owner_id and not limit_owner:
+                # Never leak OWNER privilege or identity in the public group roster.
+                continue
+            snap = await self.evaluate_quota(cid, uid, is_dm=False, now=now, day=day, chat=chat, cb=cb, dyn_state=dyn_state)
+            entry: dict[str, Any] = {
+                "user_id": uid,
+                "name": info["name"],
+                "username": info["username"],
+                "tier": snap.tier,
+                "effective_tier": snap.effective_tier,
+                "msg": {"used": snap.msg_used, "cap": snap.msg_cap, "remaining": snap.msg_remaining},
+                "window_5h": {"used": snap.w5h_used, "cap": snap.w5h_cap, "remaining": snap.w5h_remaining},
+                "art": {"used": snap.art_used, "cap": snap.art_cap, "remaining": snap.art_remaining},
+                "music": (
+                    {"used": snap.music_used, "cap": snap.music_cap, "remaining": snap.music_remaining}
+                    if snap.allow_music
+                    else {"enabled": False}
+                ),
+            }
+            if snap.expires_at:
+                entry["expires_date"] = datetime.fromtimestamp(snap.expires_at, TZ_LOCAL).strftime("%Y-%m-%d")
+            items.append(entry)
+
+        items.sort(
+            key=lambda it: (
+                0 if it["tier"] != "free" else 1,
+                -int(it["msg"]["used"]),
+                -int(it["art"]["used"]),
+                int(it["user_id"]),
+            )
+        )
+        total = len(items)
+        page = items[offset : offset + page_size]
+        next_cursor = f"r:{offset + page_size}" if (offset + page_size) < total else ""
+        summary = await self.get_chat_quota_summary(cid)
+        return {
+            "day": day,
+            "chat_id": cid,
+            "total": total,
+            "offset": offset,
+            "next_cursor": next_cursor,
+            "chat_budget": summary["chat_budget"],
+            "dynamic_active": summary["dynamic_active"],
+            "active_users_5h": summary["active_users_5h"],
+            "budget_pct": summary["budget_pct"],
+            "strict_hard_limits": summary["strict_hard_limits"],
+            "items": page,
+        }
 
     async def peek_music_remaining(self, chat_id: int, user_id: int) -> tuple[int, int, str]:
         """Read-only pre-flight peek of remaining daily Lyria 4 song quota for (chat_id, user_id)."""
         try:
-            day = today_str()
-            now = time.time()
-            chat = await self.db.get_chat(chat_id) or {}
-            if not int(chat.get("allow_music", 1)):
+            snap = await self.evaluate_quota(chat_id, user_id)
+            if not snap.allow_music:
                 return 0, 0, "генерация песен Lyria 4 отключена в этом чате"
-            limit_owner = bool(chat.get("limit_owner"))
-            strict_hard = bool(chat.get("strict_hard_limits"))
-            cb = await self.db.get_chat_budget_daily(day, chat_id)
-            raw_cmu = int(chat.get("daily_music_limit") or 0)
-            chat_mu_cap = (raw_cmu + int(cb.get("extra_music") or 0)) if raw_cmu > 0 else 0
-            chat_rem = max(0, chat_mu_cap - int(cb.get("music_used") or 0)) if chat_mu_cap > 0 else 9999
-            if user_id == self.owner_id and not limit_owner:
-                if strict_hard and chat_mu_cap > 0 and chat_rem <= 0:
-                    return 0, chat_mu_cap, "исчерпан общий дневной лимит песен Lyria 4 чата"
-                return chat_rem, chat_mu_cap or 9999, ""
-            tier, _, _, _ = await self.get_effective_tier(
-                chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
-            )
-            bonus_music = await self.get_user_bonus_music(
-                chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
-            )
-            dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-            user_mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
-            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-            mu_used = int(usage.get("music_used") or 0)
-            user_rem = max(0, user_mu_cap - mu_used)
-            if chat_mu_cap > 0 and chat_rem <= 0:
-                return 0, chat_mu_cap, "исчерпан общий дневной лимит песен Lyria 4 чата"
-            if user_rem <= 0:
-                return 0, user_mu_cap, f"исчерпан лимит песен Lyria 4 участника ({mu_used}/{user_mu_cap})"
-            eff_rem = min(user_rem, chat_rem) if chat_mu_cap > 0 else user_rem
-            return eff_rem, user_mu_cap, ""
+            if snap.is_owner_unlimited:
+                if snap.strict_hard and snap.chat_music_cap > 0 and snap.chat_music_remaining <= 0:
+                    return 0, snap.chat_music_cap, "исчерпан общий дневной лимит песен Lyria 4 чата"
+                return snap.chat_music_remaining, snap.chat_music_cap or 9999, ""
+            if not snap.is_dm and snap.chat_music_cap > 0 and snap.chat_music_remaining <= 0:
+                return 0, snap.chat_music_cap, "исчерпан общий дневной лимит песен Lyria 4 чата"
+            if snap.music_remaining <= 0:
+                return 0, snap.music_cap, f"исчерпан лимит песен Lyria 4 участника ({snap.music_used}/{snap.music_cap})"
+            eff_rem = min(snap.music_remaining, snap.chat_music_remaining) if (not snap.is_dm and snap.chat_music_cap > 0) else snap.music_remaining
+            return eff_rem, snap.music_cap, ""
         except Exception:
             return 9999, 9999, ""
 
@@ -839,89 +1117,49 @@ class QuotaManager:
         """Read-only pre-flight peek of remaining daily art quota for (chat_id, user_id).
         Returns (remaining, effective_cap, reason_if_zero). Never mutates counters."""
         try:
-            day = today_str()
-            now = time.time()
-            chat = await self.db.get_chat(chat_id) or {}
-            limit_owner = bool(chat.get("limit_owner"))
-            strict_hard = bool(chat.get("strict_hard_limits"))
-            cb = await self.db.get_chat_budget_daily(day, chat_id)
-            raw_ca = int(chat.get("daily_art_limit") or 0)
-            chat_art_cap = (raw_ca + int(cb.get("extra_art") or 0)) if raw_ca > 0 else 0
-            chat_rem = max(0, chat_art_cap - int(cb.get("art_used") or 0)) if chat_art_cap > 0 else 9999
-            if user_id == self.owner_id and not limit_owner:
-                if strict_hard and chat_art_cap > 0 and chat_rem <= 0:
-                    return 0, chat_art_cap, "исчерпан общий дневной лимит артов чата"
-                return chat_rem, chat_art_cap or 9999, ""
-            tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(
-                chat_id, user_id, ignore_owner=(user_id == self.owner_id and limit_owner)
-            )
-            dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-            _, _, user_art_cap = self.compute_user_caps(
-                chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=(int(chat_id) > 0)
-            )
-            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-            user_rem = max(0, user_art_cap - int(usage.get("art_used") or 0))
-            if chat_art_cap > 0 and chat_rem <= 0:
-                return 0, chat_art_cap, "исчерпан общий дневной лимит артов чата"
-            if user_rem <= 0:
-                return 0, user_art_cap, f"исчерпан лимит артов участника ({usage.get('art_used', 0)}/{user_art_cap})"
-            eff_rem = min(user_rem, chat_rem) if chat_art_cap > 0 else user_rem
-            return eff_rem, user_art_cap, ""
+            snap = await self.evaluate_quota(chat_id, user_id)
+            if snap.is_owner_unlimited:
+                if snap.strict_hard and snap.chat_art_cap > 0 and snap.chat_art_remaining <= 0:
+                    return 0, snap.chat_art_cap, "исчерпан общий дневной лимит артов чата"
+                return snap.chat_art_remaining, snap.chat_art_cap or 9999, ""
+            if not snap.is_dm and snap.chat_art_cap > 0 and snap.chat_art_remaining <= 0:
+                return 0, snap.chat_art_cap, "исчерпан общий дневной лимит артов чата"
+            if snap.art_remaining <= 0:
+                return 0, snap.art_cap, f"исчерпан лимит артов участника ({snap.art_used}/{snap.art_cap})"
+            eff_rem = min(snap.art_remaining, snap.chat_art_remaining) if (not snap.is_dm and snap.chat_art_cap > 0) else snap.art_remaining
+            return eff_rem, snap.art_cap, ""
         except Exception:
             return 9999, 9999, ""
 
     async def format_compact_quota_hint(self, chat_id: int, user_id: int) -> str:
         """Ultra-compact 1-line quota hint for volatile dynamic_context (~15 tokens)."""
         try:
-            day = today_str()
-            now = time.time()
-            chat = await self.db.get_chat(chat_id) or {}
-            is_dm_chat = int(chat_id) > 0 or str(chat.get("chat_type") or "") == "dm"
-            limit_owner = bool(chat.get("limit_owner"))
-            strict_hard = (not is_dm_chat) and bool(chat.get("strict_hard_limits"))
-            cb = await self.db.get_chat_budget_daily(day, chat_id)
-            raw_cm = 0 if is_dm_chat else int(chat.get("daily_msg_limit") or 0)
-            cm_cap = (raw_cm + int(cb.get("extra_msg") or 0)) if raw_cm > 0 else 0
-            if cm_cap > 0:
-                cm_rem = max(0, cm_cap - int(cb.get("msg_used") or 0))
+            snap = await self.evaluate_quota(chat_id, user_id)
+            chat_part = ""
+            if not snap.is_dm and snap.chat_msg_cap > 0:
                 chat_part = (
-                    f", СТРОГИЙ бюджет чата {cb['msg_used']}/{cm_cap} (ост {cm_rem}, экономь сообщения!)"
-                    if strict_hard
-                    else f", бюджет чата {cb['msg_used']}/{cm_cap}"
+                    f", СТРОГИЙ бюджет чата {snap.chat_msg_used}/{snap.chat_msg_cap} (ост {snap.chat_msg_remaining}, экономь сообщения!)"
+                    if snap.strict_hard
+                    else f", бюджет чата {snap.chat_msg_used}/{snap.chat_msg_cap}"
                 )
-            else:
-                chat_part = ""
-            ca = 0 if is_dm_chat else int(chat.get("daily_art_limit") or 0)
-            if ca > 0:
-                ca += int(cb.get("extra_art") or 0)
-                ca_rem = max(0, ca - int(cb.get("art_used") or 0))
-                if ca_rem == 0:
-                    chat_part += f", GPT Image на чат 0/{ca} (ОБЩИЙ ЛИМИТ АРТОВ ЧАТА ИСЧЕРПАН до 00:00 UTC+5 — НЕ вызывай generate_art!)"
+            if not snap.is_dm and snap.chat_art_cap > 0:
+                if snap.chat_art_remaining == 0:
+                    chat_part += f", GPT Image на чат 0/{snap.chat_art_cap} (ОБЩИЙ ЛИМИТ АРТОВ ЧАТА ИСЧЕРПАН до 00:00 UTC+5 — НЕ вызывай generate_art!)"
                 else:
-                    chat_part += f", GPT Image на чат осталось {ca_rem}/{ca}"
-            if user_id == self.owner_id and not limit_owner:
+                    chat_part += f", GPT Image на чат осталось {snap.chat_art_remaining}/{snap.chat_art_cap}"
+            if snap.is_owner_unlimited:
                 return f"OWNER безлимит{chat_part}"
-            tier, bonus_msg, bonus_art, _ = await self.get_effective_tier(chat_id, user_id, ignore_owner=limit_owner)
-            bonus_music = await self.get_user_bonus_music(chat_id, user_id, ignore_owner=limit_owner)
-            dyn_active, _, _ = await self.is_dynamic_throttle_active(chat, day, now)
-            d_cap, w_cap, a_cap = self.compute_user_caps(
-                chat, tier, bonus_msg, bonus_art, dyn_active, is_dm=is_dm_chat
-            )
-            mu_cap = self.compute_user_music_cap(chat, tier, bonus_music, dyn_active)
-            usage = await self.db.get_user_daily_usage(day, chat_id, user_id)
-            w5h_msg = await self.db.count_window_usage(chat_id, user_id, now - 5 * 3600, "msg")
-            w_part = f", 5ч {w5h_msg}/{w_cap}" if w_cap != d_cap else ""
-            mu_part = f", песни {int(usage.get('music_used') or 0)}/{mu_cap}" if int(chat.get("allow_music", 1)) else ""
-            u_art_rem = max(0, a_cap - usage["art_used"])
+            w_part = f", 5ч {snap.w5h_used}/{snap.w5h_cap}" if snap.w5h_cap != snap.msg_cap else ""
+            mu_part = f", песни {snap.music_used}/{snap.music_cap}" if snap.allow_music else ""
             u_art_note = (
                 "личный лимит артов 0 — НЕ вызывай generate_art!"
-                if u_art_rem == 0
-                else f"личный остаток GPT Image {u_art_rem}"
+                if snap.art_remaining == 0
+                else f"личный остаток GPT Image {snap.art_remaining}"
             )
-            dm_lbl = " [ЛС, отдельный лимит от групп]" if is_dm_chat else ""
+            dm_lbl = " [ЛС, отдельный лимит от групп]" if snap.is_dm else ""
             return (
-                f"тариф {tier.upper()}{dm_lbl}, запросов {usage['msg_used']}/{d_cap} (ост {max(0, d_cap - usage['msg_used'])})"
-                f"{w_part}. Отдельно арты {usage['art_used']}/{a_cap}"
+                f"тариф {snap.tier.upper()}{dm_lbl}, запросов {snap.msg_used}/{snap.msg_cap} (ост {snap.msg_remaining})"
+                f"{w_part}. Отдельно арты {snap.art_used}/{snap.art_cap}"
                 f" ({u_art_note}){mu_part}{chat_part}"
             )
         except Exception:

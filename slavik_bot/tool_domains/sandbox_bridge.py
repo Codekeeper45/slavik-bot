@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from ..sandbox_repl import scope_for
+from ..project_store import attach_project_messages
 from ..project_artifacts import ProjectTarget, registry_for, staged, target_for
 from ..art_pipeline import ArtRenderService
 
 import asyncio
+import math
+from typing import Sequence
 import tempfile
 import urllib.parse
 
@@ -24,6 +27,52 @@ from ..video_studio import (
     prepare_telegram_video,
     search_music_tracks,
 )
+
+
+def validate_preview_actions(actions: Optional[Sequence[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Validate untrusted RPC data before reserving a browser or staging any files."""
+    if actions is None:
+        return []
+    if not isinstance(actions, (list, tuple)) or len(actions) > 15:
+        raise ValueError("actions must be an array of at most 15 items")
+    result = []
+    for i, item in enumerate(actions):
+        error = ValueError(f"invalid preview action at index {i}")
+        if not isinstance(item, dict):
+            raise error
+        kind = item.get("type")
+        keys = item.keys() - {"type"}
+        selector = item.get("selector")
+        if "selector" in keys and (not isinstance(selector, str) or not selector.strip()):
+            raise error
+        if kind == "click":
+            if keys != {"selector"} and not (keys == {"x", "y"} and all(
+                    type(item[k]) in (int, float) and math.isfinite(item[k]) for k in keys)):
+                raise error
+        elif kind in ("fill", "select"):
+            if keys != {"selector", "value"} or not isinstance(item["value"], str):
+                raise error
+            if kind == "fill" and len(item["value"]) > 2000:
+                raise error
+        elif kind == "press":
+            if keys not in ({"key"}, {"key", "selector"}) or not isinstance(item["key"], str) or not item["key"]:
+                raise error
+        elif kind == "hover":
+            if keys != {"selector"}:
+                raise error
+        elif kind == "scroll":
+            if keys != {"selector"}:
+                if keys - {"x", "y"} or any(type(item[k]) is not int for k in keys):
+                    raise error
+                item = {"x": 0, "y": 400, **item}
+        elif kind == "wait_ms":
+            if keys != {"ms"} or type(item["ms"]) is not int:
+                raise error
+            item = dict(item, ms=max(50, min(3000, item["ms"])))
+        else:
+            raise error
+        result.append(dict(item))
+    return result
 
 
 class SandboxBridgeMixin:
@@ -273,7 +322,8 @@ class SandboxBridgeMixin:
                 output=str(args.get("output") or ""),
                 width=int(args.get("width") or 1280),
                 height=int(args.get("height") or 800),
-                wait_ms=int(args.get("wait_ms") or 1500),
+                wait_ms=args.get("wait_ms"),
+                actions=args.get("actions"),
                 full_page=bool(args.get("full_page", False)),
             )
 
@@ -974,6 +1024,7 @@ class SandboxBridgeMixin:
                 raise ValueError(f"В сообщении #{mid} нет медиа")
             _, ext, _ = await self._detect_media_meta(msg)
             if "length" in args or "offset" in args:
+                await attach_project_messages(c, [msg])
                 from .primitives import read_document_range
                 doc = getattr(msg.media, "document", None)
                 if doc is None:
@@ -2537,7 +2588,8 @@ class SandboxBridgeMixin:
         output: str = "",
         width: int = 1280,
         height: int = 800,
-        wait_ms: int = 1500,
+        wait_ms: Optional[int] = None,
+        actions: Optional[Sequence[dict[str, Any]]] = None,
         full_page: bool = False,
     ) -> dict[str, Any]:
         """Render & inspect a workspace HTML file inside an isolated one-shot locked-down Docker container
@@ -2545,6 +2597,12 @@ class SandboxBridgeMixin:
         Prefers a real headless Camoufox/Playwright browser (`js_executed=True`, console/page errors,
         DOM layout metrics, localStorage via container-local loopback) and falls back cleanly to
         container WeasyPrint (`js_executed=False`) if no browser image is installed."""
+        try:
+            actions = validate_preview_actions(actions)
+            if wait_ms is not None and type(wait_ms) is not int:
+                raise ValueError("wait_ms must be an integer")
+        except (ValueError, OverflowError) as exc:
+            return {"ok": False, "error": str(exc), "action_results": []}
         c = self.ctx
         if c.sandbox is None:
             return {"ok": False, "error": "sandbox_unavailable"}
@@ -2660,6 +2718,30 @@ const hardTimer = setTimeout(() => {
       timeout: 12000,
     });
     await page.waitForTimeout(waitMs);
+    const actions = JSON.parse(fs.readFileSync("/actions.json", "utf8"));
+    const actionResults = [];
+    for (const [index, a] of actions.entries()) {
+      const step = {index, type: a.type, ok: false, error: ""};
+      actionResults.push(step);
+      try {
+        const el = a.selector ? page.locator(a.selector) : null;
+        const opts = {timeout: 3000};
+        switch (a.type) {
+          case "click": await (el ? el.click(opts) : page.mouse.click(a.x, a.y)); break;
+          case "fill": await el.fill(a.value, opts); break;
+          case "press": await (el ? el.press(a.key, opts) : page.keyboard.press(a.key)); break;
+          case "hover": await el.hover(opts); break;
+          case "select": await el.selectOption({value: a.value}, opts); break;
+          case "scroll": await (el ? el.scrollIntoViewIfNeeded(opts) : page.mouse.wheel(a.x, a.y)); break;
+          case "wait_ms": await page.waitForTimeout(a.ms); break;
+          default: throw new Error("invalid action type");
+        }
+        step.ok = true;
+      } catch (err) {
+        step.error = String(err.message || err);
+        break;
+      }
+    }
     const metrics = await page.evaluate(() => {
       const de = document.documentElement;
       const body = document.body;
@@ -2683,6 +2765,7 @@ const hardTimer = setTimeout(() => {
       "/out/meta.json",
       JSON.stringify({
         ...metrics,
+        action_results: actionResults,
         console_errors: consoleErrors,
         page_errors: pageErrors,
         blocked_external_urls: blockedExternal,
@@ -2811,6 +2894,8 @@ const hardTimer = setTimeout(() => {
 
                 reserve_cm = governor.reserve("browser_session", wait=False) if governor is not None else _null_token()
                 b_cname = f"{_cname_prefix}htmlb-{uuid.uuid4().hex[:10]}"
+                action_file = td_p / "actions.json"
+                action_file.write_text(json.dumps(actions, allow_nan=False), encoding="utf-8")
                 browser_cmd = [
                     docker_bin, "run", "--rm", "--pull=never",
                     "--name", b_cname,
@@ -2828,6 +2913,7 @@ const hardTimer = setTimeout(() => {
                     "-e", "XDG_CONFIG_HOME=/tmp",
                     "-e", "XDG_CACHE_HOME=/tmp",
                     "-e", "MOZ_HEADLESS=1",
+                    "-v", f"{action_file}:/actions.json:ro",
                     "-v", f"{staged_dir}:/in:ro",
                     "-v", f"{out_dir}:/out:rw",
                     "--entrypoint", "node",
@@ -2855,7 +2941,7 @@ const hardTimer = setTimeout(() => {
                                 js_executed = True
                                 if out_meta.is_file():
                                     try:
-                                        browser_meta = json.loads(out_meta.read_text(encoding="utf-8"))
+                                        browser_meta = json.loads(safe_read_workspace(out_meta, root=out_dir, max_bytes=2 * 1024 * 1024))
                                     except Exception:
                                         browser_meta = {}
                             else:
@@ -2924,7 +3010,7 @@ const hardTimer = setTimeout(() => {
                     err_s = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:200]
                     return {"ok": False, "error": f"container_render_failed(rc={proc.returncode}): {err_s}"}
 
-            png_bytes = out_png.read_bytes()
+            png_bytes = safe_read_workspace(out_png, root=out_dir, max_bytes=20 * 1024 * 1024)
             if len(png_bytes) > 20 * 1024 * 1024:
                 return {"ok": False, "error": "screenshot_too_large"}
 
@@ -2944,6 +3030,10 @@ const hardTimer = setTimeout(() => {
             "js_executed": js_executed,
             "full_page": bool(full_page) if js_executed else False,
         }
+        if actions:
+            result_out["action_results"] = browser_meta.get("action_results", []) if js_executed else []
+            if not result_out["action_results"]:
+                result_out["actions_error"] = fallback_reason or "browser_actions_unavailable"
         if js_executed and browser_meta:
             result_out.update({
                 "console_errors": list(browser_meta.get("console_errors") or [])[:15],

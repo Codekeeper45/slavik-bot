@@ -7416,7 +7416,7 @@ class SlavikUserbot:
                     dur_ms = int((time.monotonic() - tc_t0) * 1000)
                     status = item.get("status", "failed")
                     from .search_notebook import RESEARCH_TOOLS, research_step
-                    if chat_id < 0 and live_direct and item["fn"] in RESEARCH_TOOLS and not getattr(self, "_historical_shadow", False):
+                    if live_direct and item["fn"] in RESEARCH_TOOLS and not getattr(self, "_historical_shadow", False):
                         try:
                             info = await research_step(tctx, item["fn"], item["parsed_args"], raw_val, status, finding=finding)
                             out_val += "\n[" + info + "]"

@@ -366,13 +366,24 @@ class SandboxVideoHelpersMixin:
         """Get exact argument schema & description of any Kimo MCP tool or group before calling it."""
         return self._rpc_invoke("kimo_describe", name=str(name or ""))
 
-    def kimo_call(self, tool: str, arguments: Optional[dict[str, Any]] = None, **kwargs: Any) -> dict[str, Any]:
+    def kimo_call(self, tool: str, arguments: Optional[dict[str, Any]] = None, *, observe: bool = False, **kwargs: Any) -> dict[str, Any]:
         """Invoke ANY external headless Kimo MCP command (multi-layer timeline, keyframes, easing, particles,
         color grading, VFX, titles, captions, audio mixing, frame rendering -> saved to /workspace/tmp_kimo_frame_*.png,
         and final export). All file paths stay strictly inside /workspace."""
         merged = dict(arguments or {})
         merged.update(kwargs)
-        return self._rpc_invoke("kimo_call", tool=str(tool or ""), arguments=merged)
+        result = self._rpc_invoke("kimo_call", tool=str(tool or ""), arguments=merged)
+        if observe and result.get("ok", True):
+            paths = list(result.get("saved_frames") or [])
+            for block in (result, result.get("data"), result.get("structured")):
+                if isinstance(block, dict):
+                    paths.extend(block.get(key) for key in ("image_path", "output_path", "path"))
+            for path in paths:
+                if (isinstance(path, str) and path.startswith("/workspace/") and ".." not in Path(path).parts
+                        and Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}):
+                    result["observation"] = self._rpc_invoke("look", path=path, crop=None, label="", pin=False)
+                    break
+        return result
 
     def kimo_reset(self) -> dict[str, Any]:
         """Restart this chat's external headless Kimo MCP session cleanly (fresh empty project)."""
@@ -491,6 +502,7 @@ class SandboxVideoHelpersMixin:
         end_sec: float = 0.0,
         out_dir: str = "",
         contact_sheet: bool = True,
+        observe: bool = False,
     ) -> dict[str, Any]:
         """Extract exact frames via local ffmpeg into /workspace/frames_* and optionally build a
         timestamped contact sheet JPEG so you can inspect fine details/text with inspect_image() or ocr_boxes()."""
@@ -523,14 +535,14 @@ class SandboxVideoHelpersMixin:
             rr = self.ffmpeg_run(["-ss", f"{ts:.3f}", "-i", str(p), "-frames:v", "1", "-q:v", "3", str(fp_f)], timeout=20)
             if rr["ok"] and fp_f.is_file() and fp_f.stat().st_size > 150:
                 frames.append({"path": str(fp_f), "t": ts})
-                if contact_sheet:
+                if contact_sheet or observe:
                     with _PILImage.open(fp_f) as im:
                         rgb = im.convert("RGB")
                         rgb.thumbnail((420, 420), _PILImage.Resampling.LANCZOS)
                         tiles.append((ts, rgb.copy()))
 
         sheet_path = ""
-        if contact_sheet and tiles:
+        if tiles and (contact_sheet or len(tiles) > 1):
             cols = 2 if len(tiles) <= 4 else (3 if len(tiles) <= 6 else 4)
             rows = (len(tiles) + cols - 1) // cols
             tw = max(t[1].width for t in tiles)
@@ -551,7 +563,11 @@ class SandboxVideoHelpersMixin:
             sp_out = od / "sheet_contact.jpg"
             sheet.save(sp_out, format="JPEG", quality=86, optimize=True)
             sheet_path = str(sp_out)
-        return {"ok": bool(frames), "dir": str(od), "frames": frames, "contact_sheet": sheet_path}
+        result = {"ok": bool(frames), "dir": str(od), "frames": frames, "contact_sheet": sheet_path}
+        if observe and frames:
+            obs_path = sheet_path if len(frames) > 1 else frames[0]["path"]
+            result["observation"] = self._rpc_invoke("look", path=obs_path, crop=None, label="", pin=False)
+        return result
 
     def trim_media(
         self,

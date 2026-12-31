@@ -81,6 +81,8 @@ async def forget_user(
         from ..avatar_catalog import forget_user as forget_avatars
         forget_avatars(cid, uid)
 
+        await engine.conn.execute(
+            "DELETE FROM research_steps WHERE actor=? AND (?=0 OR chat_id=?)", (uid, cid, cid))
         await engine.conn.execute("DELETE FROM dm_turns WHERE target_uid=?", (uid,))
 
         # Purge derived analysis too. A summary cannot be safely split back into individual authors.

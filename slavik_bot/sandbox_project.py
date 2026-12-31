@@ -393,14 +393,21 @@ class ProjectCheckMixin:
         pages: Optional[Sequence[int]] = None,
         full_page: bool = False,
         observe: bool = False,
+        actions: Optional[Sequence[dict[str, Any]]] = None,
+        wait_ms: Optional[int] = None,
     ) -> dict[str, Any]:
         """Render and optionally attach the exact resulting preview to this tool call."""
-        result = self._render_preview(path, output, viewport, pages, full_page)
+        options = {}
+        if actions is not None:
+            options["actions"] = actions
+        if wait_ms is not None:
+            options["wait_ms"] = wait_ms
+        result = self._render_preview(path, output, viewport, pages, full_page, **options)
         if observe and result.get("ok"):
             result["observation"] = self.look(result["path"])
         return result
 
-    def _render_preview(self, path, output, viewport, pages, full_page):
+    def _render_preview(self, path, output, viewport, pages, full_page, *, actions=None, wait_ms=None):
         """Render a PNG preview into /workspace root for SVG, PDF, HTML, video, GIF, or image.
 
         HTML uses an isolated zero-network headless browser (`js_executed=True`, returning real
@@ -414,6 +421,9 @@ class ProjectCheckMixin:
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", target.stem).strip("._-") or "artifact"
         _, dest = self._resolve_ws_root_output(output, f"preview_{stem}.png", required_ext=".png")
         ext = target.suffix.lower()
+
+        if actions and (ext not in (".html", ".htm") or pages):
+            return {"ok": False, "error": "actions_require_browser_html"}
 
         def _img_result(renderer: str, **extra: Any) -> dict[str, Any]:
             from PIL import Image
@@ -485,7 +495,13 @@ class ProjectCheckMixin:
                     }
                     if full_page:
                         rpc_kw["full_page"] = True
+                    if actions is not None:
+                        rpc_kw["actions"] = actions
+                    if wait_ms is not None:
+                        rpc_kw["wait_ms"] = wait_ms
                     br = rpc_fn("render_html_browser", **rpc_kw)
+                    if actions and isinstance(br, dict) and not br.get("ok"):
+                        return br
                     if isinstance(br, dict) and br.get("ok") and dest.is_file():
                         out_br: dict[str, Any] = {
                             "ok": True,
@@ -501,13 +517,16 @@ class ProjectCheckMixin:
                             "full_page", "console_errors", "page_errors", "scroll_width",
                             "client_width", "scroll_height", "overflow_x", "dom_text_chars",
                             "interactive_elements", "title", "blocked_external_urls",
-                            "missing_local_assets", "browser_fallback_reason",
+                            "missing_local_assets", "browser_fallback_reason", "action_results", "actions_error",
                         ):
                             if extra_k in br:
                                 out_br[extra_k] = br[extra_k]
                         return out_br
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if actions:
+                        return {"ok": False, "error": str(exc)}
+            if actions:
+                return {"ok": False, "error": "browser_unavailable", "action_results": []}
 
             import fitz
             import weasyprint
