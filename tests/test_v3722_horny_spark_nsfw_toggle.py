@@ -218,7 +218,7 @@ async def test_spark_live_flag_and_deliver_nsfw_spark_voice():
     # and `consult_only` must NOT wake pre-turn StyleCoach on ordinary non-spark turns just because `horny_spark` is pinned!
     from tests._source_sets import read_source_set
     tg_src = read_source_set("tg_client")
-    assert 'automatic = mode != "off" and _is_slavik_persona' in tg_src
+    assert 'ts.automatic = ts.mode != "off" and ts._is_slavik_persona' in tg_src
     assert 'automatic = mode != "off" and persona.get("id") == "slavik"' not in tg_src
     assert "_nsfw_spark_wake" not in tg_src
 

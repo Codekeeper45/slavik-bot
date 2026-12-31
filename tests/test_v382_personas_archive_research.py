@@ -341,7 +341,7 @@ async def test_auto_advisor_no_all_cooled_retry_monotonic_deadline_and_clean_too
     tg_src = read_source_set("tg_client")
     assert 'messages[tool_idxs[-1]]["content"] += _h_late_blk' not in tg_src
     assert 'messages[tool_idxs[-1]]["content"] += style_coach_echo' not in tg_src
-    assert "not tctx.advisor_handed_off" in tg_src
+    assert "not ts.tctx.advisor_handed_off" in tg_src
     assert '_eff_turn_adv_mode not in ("theory", "world")' in tg_src
     assert "не крути похожие запросы по кругу" not in tg_src
     assert "Факты из выдачи дай коротко и по сути" not in tg_src

@@ -254,8 +254,8 @@ def test_tg_client_spark_passive_tools_and_affect_override_wired():
     src = read_source_set("tg_client")
     assert "SHIFT_STATE_SCHEMA" in src
     assert '"shift_state", "style_consult"' in src
-    assert "not tctx.started_bg_job_ids" in src
-    assert "not tctx.used_factual_consult" in src
-    assert "_eff_affect = tctx.affect_override or affect" in src
+    assert "not ts.tctx.started_bg_job_ids" in src
+    assert "not ts.tctx.used_factual_consult" in src
+    assert "_eff_affect = ts.tctx.affect_override or ts.affect" in src
     assert "affect_anchor=_eff_affect.anchor" in src
     assert "affect_card=_eff_affect.coach" in src
