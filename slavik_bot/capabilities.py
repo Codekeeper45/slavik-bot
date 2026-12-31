@@ -142,6 +142,15 @@ _SPECS: tuple[CapabilitySpec, ...] = (
         returns=("path",),
     ),
     CapabilitySpec(
+        "download_gallery",
+        frozenset({"read"}),
+        parallel_safe=True,
+        transports=_PY,
+        category="files",
+        signature="download_gallery(url, max_items=10, out_dir='/workspace/gallery')",
+        returns=("ok", "paths", "count", "backend", "ready_for_send_album"),
+    ),
+    CapabilitySpec(
         "download_audio",
         frozenset({"read"}),
         parallel_safe=True,

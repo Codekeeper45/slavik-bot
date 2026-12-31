@@ -1179,6 +1179,12 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         """Alias for fetch_file(): download ANY public file from the internet (up to 48 MB) into /workspace."""
         return self.fetch_file(url=url, filename=filename, referer=referer, allow_html=allow_html)
 
+    def download_gallery(self, url: str, max_items: int = 10, out_dir: str = "/workspace/gallery") -> dict[str, Any]:
+        """Download up to 20 original images/media from 350+ gallery & art sites (Pixiv, Danbooru, Gelbooru,
+        DeviantArt, ArtStation, Pinterest, Imgur, Tumblr, Reddit, MangaDex, X/Twitter, Instagram, Wikimedia)
+        via gallery-dl into /workspace, ready for send_album()."""
+        return _rpc_call("download_gallery", url=str(url or ""), max_items=int(max_items or 10), out_dir=str(out_dir or "/workspace/gallery"))
+
     def transcribe_audio(self, path_or_msg_id: str | int) -> str:
         """Transcribe a voice/audio message #msg_id in THIS chat or an audio file in /workspace."""
         return _rpc_call("transcribe_audio", target=path_or_msg_id)
@@ -2311,7 +2317,7 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
             "=== Чат, история, веб и аналитика (только CHAT_ID) ===",
             "compare_records(rows, entity=..., feature=...) · chat_sql(sql, params=None, limit=200) · live_quote(symbols=['USD/KZT','BTC/USD'], history_days=7)",
             "chat_topics() / chat_oldest() / chat_recent(limit=100) / chat_history_by_date(...) / chat_search(...) / chat_context(msg_id) / chat_semantic_search(...) / hybrid_search(...)",
-            "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / fetch_url(url) / fetch_file(url, filename='', referer='')",
+            "web_search(query, ...) / web_extract(urls, ...) / web_crawl(url, ...) / web_map(url, ...) / web_image_search(query) / pinterest_search(query) / pinterest_board(board_or_url) / fetch_url(url) / fetch_file(url, filename='', referer='') / download_gallery(url, max_items=10)",
             "=== Видео и аудио локальный монтаж (read_skill('video_studio')) ===",
             "probe_media(path) / audio_stats(paths, pitch=False) / verify_deliverable(paths, pitch=False, observe=False) / preflight_verify_media(path) / ffmpeg_run(args) / extract_frames(video_path, ...) / trim_media / ken_burns_clip / concat_videos / stack_videos / overlay_caption / burn_subtitles / mix_or_replace_audio / make_video_sticker / convert_media",
             "detect_beats(audio_path) / make_edit_clip(...) / build_beat_edit(...) / build_sentence_mashup(...) / kimo_status() / kimo_tools(query='') / kimo_describe(name) / kimo_call(tool, observe=False, **args)",
@@ -2422,7 +2428,7 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "compare_records", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "send_album", "fetch_file", "download_file", "stage_media", "download_media", "search_music", "download_audio", "detect_beats",
+            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "send_album", "fetch_file", "download_file", "download_gallery", "stage_media", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",
             "mark_bad_archive_clip", "verify_mashup_speakers", "load_mashup_clips",
             "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "build_audio_pack", "dub_video",

@@ -32,10 +32,19 @@
 - **`browser_agent(action="run"|"status"|"cancel", task, url, mode="sync"|"background", want_screenshot)`** — многошаговый автономный браузер-субагент с теми же примитивами (возвращает факты, URL, `artifacts` и `manifest_id`).
 
 ## 3. Файлы, аудио, видео и документы в песочнице (`python_repl`)
-Хостовые SSRF-безопасные SDK-функции в `python_repl`:
+Хостовые SSRF-безопасные SDK-функции в `python_repl` (достают файлы, музыку, видео, архивы и документы практически с любых публичных сайтов):
 - Поиск и чтение из кода: `web_search(...)`, `web_image_search(...)`, `web_extract(...)`, `tavily.search(...)`, `tavily.extract(...)`, `fetch_url(url)`.
-- Аудио по названию или URL: `download_audio("запрос или URL")` → `send_file(res["path"], caption=...)`.
-- Любой публичный файл до 48 МБ (PDF, ZIP, APK, DOCX, XLSX, MP3, PNG и т.д.): `fetch_file(url, referer=...)` (алиас `download_file`) → `send_file(path)`.
-- Видео/клип/отрезок: `download_media(url, start_sec=..., end_sec=..., max_height=720)` → `send_video(res["path"])`.
+- **Любая музыка, классика, треки, фоны, SFX по названию ИЛИ по URL (1 вызов, 2–4с!):**
+  - `download_audio("Erik Satie Gymnopedie No 1")` / `download_audio("ностальгическая музыка пианино")` — **автоматически ищет и качает по каскаду YouTube → SoundCloud → Wikimedia Commons** (не нужно тратить 10 шагов на ручной поиск «CC0» в вебе!).
+  - `search_music(query, limit=6, source="youtube"|"soundcloud"|"wikimedia")` — выбрать конкретный трек/исполнение и передать его URL в `download_audio(url)` → `send_file(res["path"], caption=...)` или подставить в видео (`mix_or_replace_audio`).
+- **Любой публичный файл по URL до 48 МБ (`fetch_file` / `download_file`):**
+  - `fetch_file(url, filename="", referer="")` — **5-движковый универсальный загрузчик**:
+    - автоматически выбирает правильный `User-Agent` (RFC-вежливый для Wikimedia/Archive.org без `429`, браузерный Chrome для остальных + повтор на 403/429);
+    - при TLS/Cloudflare/CDN-блоке (`403/429/503`) автоматически переключается на **`curl_cffi` Chrome TLS/HTTP2**, а затем на живой **Camofox Firefox**;
+    - сам разворачивает страницы **Wikimedia Commons (`File:...`)**, **Internet Archive (`/details/...`)**, **GitHub (`blob/`, `/releases/latest`, `/tree/branch` → ZIP)**, **GitLab**, **Gist**, **HuggingFace (`/blob/` → `/resolve/`)**, **Google Docs/Sheets/Slides (экспорт в PDF/DOCX/XLSX/PPTX/CSV)**, **Google Drive**, **Dropbox**, **Яндекс.Диск**, **MediaFire**, **Gofile**, **Pixeldrain**, **SourceForge**, **Pastebin**;
+    - если по URL пришла HTML-страница со встроенным `<audio>`/`<video>`/`<a download>`/`.m3u8` или это видео/аудио/арт-платформа — сам вытаскивает и качает реальный файл (`yt-dlp` ~1,800 сайтов / `gallery-dl` ~350 сайтов)!
+- **Галереи, арты, альбомы, комиксы, фото-посты с ~350 сайтов:** `download_gallery(url, max_items=10, out_dir='/workspace/gallery')` (Pixiv, Danbooru, Gelbooru, Safebooru, DeviantArt, ArtStation, Pinterest, Imgur, Tumblr, Reddit, MangaDex, X/Twitter, Instagram, Flickr, Wikimedia) → сразу отдаёт `paths` готовые для `send_album(paths)`.
+- **Видео/клип/отрезок с ~1,800 сайтов до 85 МБ:** `download_media(url, start_sec=..., end_sec=..., max_height=720, audio_only=False)` (YouTube, SoundCloud, Bandcamp, TikTok, X, Instagram, Reddit, VK, Rutube, Vimeo, Twitch, Freesound, Bilibili, Wikimedia, прямые ссылки и т.д.) → `send_video(res["path"])`.
+- **Если файл скрыт за JS-кнопкой «Скачать»:** `browser(action="open", url=...)` → `links`/`click` → `browser(action="download", url=..., workspace=True)` (теперь сам открывает временную вкладку Camofox на `401/403/429/503`, если вкладки ещё нет).
 - Длинные видео/стримы (>55 МБ): `youtube_find_windows(url, query)` или `media_index` / `media_find` / `media_clip`.
 - Документы и сканы: быстрый верхнеуровневый `inspect_attachment(message_id=...)` или в `python_repl` `inspect_pdf(path, question=...)`, `pypdf`, `bs4`, `openpyxl`, `python-docx`, `reportlab`, `weasyprint`.

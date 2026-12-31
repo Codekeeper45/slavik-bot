@@ -2664,7 +2664,66 @@ class SandboxBridgeMixin:
                 "tier": sub.get("tier", "free"),
             }
 
+        if method == "download_gallery":
+            from ..web_fetcher import download_gallery_items
+
+            self._consume_rpc_budget("web", non_owner_max=8, owner_max=16)
+            g_url = str(args.get("url") or "").strip()
+            if not g_url.startswith(("http://", "https://")):
+                raise ValueError("Укажи корректный http/https URL галереи или поста")
+            allow_nsfw_g = bool(c.chat.get("allow_nsfw", 0))
+            bad_g, reason_g = is_hard_banned_web_query_or_url(g_url) if allow_nsfw_g else is_unsafe_web_query_or_url(g_url)
+            if bad_g:
+                raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL заблокирован фильтром безопасности ({reason_g}).")
+            max_items_g = max(1, min(20, int(args.get("max_items") or 10)))
+            out_dir_raw = str(args.get("out_dir") or "/workspace/gallery").strip() or "/workspace/gallery"
+            dl_g = await download_gallery_items(g_url, max_items=max_items_g, max_bytes_per_file=48 * 1024 * 1024)
+            if not dl_g.get("ok"):
+                return dl_g
+            td_g: Path = dl_g["temp_dir"]
+            saved_paths: list[str] = []
+            skipped_safety = 0
+            try:
+                ws_root = self._ws_root()
+                rel_dir = out_dir_raw.removeprefix("/workspace/").removeprefix("/workspace").strip("/") or "gallery"
+                target_dir = c.sandbox.resolve_workspace_path(scope_for(c), rel_dir, is_owner=c.is_owner, for_write=True)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for idx_f, src_f in enumerate(dl_g["files"], 1):
+                    raw_f = await asyncio.to_thread(src_f.read_bytes)
+                    if not allow_nsfw_g and self._sniff_img_bytes(raw_f)[0]:
+                        try:
+                            await self._assert_media_safe(raw_f, mime=mimetypes.guess_type(src_f.name)[0] or "", label=f"gallery:{src_f.name}")
+                        except Exception:
+                            skipped_safety += 1
+                            continue
+                    safe_n = _safe_fname(f"{idx_f:02d}_{src_f.name}", f"item_{idx_f:02d}{src_f.suffix.lower() or '.bin'}")
+                    dest_f = (target_dir / safe_n).resolve()
+                    if not dest_f.is_relative_to(ws_root.resolve()):
+                        continue
+                    safe_write_workspace(dest_f, raw_f, root=ws_root)
+                    saved_paths.append(f"/workspace/{dest_f.relative_to(ws_root.resolve()).as_posix()}")
+            finally:
+                shutil.rmtree(td_g, ignore_errors=True)
+            return {
+                "ok": bool(saved_paths),
+                "paths": saved_paths,
+                "count": len(saved_paths),
+                "skipped_safety": skipped_safety,
+                "backend": dl_g.get("backend", "gallery-dl"),
+                "ready_for_send_album": 2 <= len(saved_paths) <= 10,
+            }
+
         if method in ("fetch_file", "download_file"):
+            from ..web_fetcher import (
+                curl_cffi_get,
+                download_gallery_items,
+                extract_direct_download_candidates,
+                is_gallery_platform_url,
+                is_media_platform_url,
+                resolve_cloud_api_url,
+                rewrite_direct_download_url,
+            )
+
             self._consume_rpc_budget("web", non_owner_max=12, owner_max=24)
             url = str(args.get("url") or "").strip()
             if not url.startswith(("http://", "https://")):
@@ -2677,21 +2736,155 @@ class SandboxBridgeMixin:
             ref_s = str(args.get("referer") or "").strip()
             if ref_s.startswith(("http://", "https://")):
                 req_hdrs["Referer"] = ref_s[:400]
+            raw_fn_arg = str(args.get("filename") or "").strip()
+            pref_ext = Path(raw_fn_arg).suffix.lower() if raw_fn_arg else ""
             max_b = 48 * 1024 * 1024
+
+            # Stage 0: Deterministic public file-host URL normalization + official cloud/repo/archive APIs
+            eff_url, _rw_rule = rewrite_direct_download_url(url, preferred_ext=pref_ext)
+            cloud_fname = ""
+            cloud_res = await resolve_cloud_api_url(eff_url, max_bytes=max_b, preferred_ext=pref_ext, get_fn=safe_get)
+            if cloud_res:
+                eff_url, cloud_fname, _ = cloud_res
+
+            # Stage 1: Direct SSRF-pinned HTTP GET (with domain-aware UA + polite retry)
             ir = await safe_get(
-                url,
+                eff_url,
                 max_bytes=max_b,
                 timeout=45.0,
                 max_redirects=6,
                 headers=(req_hdrs or None),
             )
+            # Stage 1b: Fast curl_cffi Chrome TLS/JA3/HTTP2 fallback on 401/403/406/429/451/503
+            if ir.status_code in (401, 403, 406, 429, 451, 503):
+                try:
+                    ir_cf = await curl_cffi_get(
+                        eff_url,
+                        max_bytes=max_b,
+                        timeout=35.0,
+                        max_redirects=6,
+                        headers=(req_hdrs or None),
+                    )
+                    if ir_cf is not None and (ir_cf.is_success or ir_cf.status_code < ir.status_code):
+                        ir = ir_cf
+                except Exception:
+                    pass
+            # Stage 1c: Transparent Camofox browser fallback when still blocked by JS/cookie gates
+            if ir.status_code in (401, 403, 406, 429, 451, 503) and getattr(c, "browser_enabled", False):
+                try:
+                    from .browser import fetch_bytes_via_browser
+
+                    b_res = await fetch_bytes_via_browser(self, eff_url)
+                    if b_res and b_res[1]:
+                        from ..netguard import SafeResponse as _SR
+                        b_name, b_raw, b_mime = b_res
+                        ir = _SR(
+                            url=eff_url,
+                            status_code=200,
+                            headers={
+                                "content-type": b_mime or mimetypes.guess_type(b_name)[0] or "application/octet-stream",
+                                **({"content-disposition": f'attachment; filename="{b_name}"'} if b_name else {}),
+                            },
+                            content=b_raw,
+                            truncated=False,
+                        )
+                except Exception:
+                    pass
             ir.raise_for_status()
             if ir.truncated:
                 raise RuntimeError("Файл превышает лимит 48 МБ (потолок загрузки Telegram)")
             ctype = (ir.content_type or "").split(";", 1)[0].strip().lower()
-            raw_fn_arg = str(args.get("filename") or "").strip()
-            final_url = str(getattr(ir, "url", "") or url)
+            final_url = str(getattr(ir, "url", "") or eff_url)
             url_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(final_url).path)).name
+            wants_html = (
+                bool(args.get("allow_html", False))
+                or raw_fn_arg.lower().endswith((".html", ".htm"))
+                or url_name.lower().endswith((".html", ".htm"))
+            )
+            # Stage 2, 3 & 4: Smart HTML-wrapper extraction (MediaFire/HTML5/direct links -> yt-dlp -> gallery-dl)
+            if ctype in ("text/html", "application/xhtml+xml") and not wants_html:
+                cands_html = extract_direct_download_candidates(ir.text(), final_url, preferred_ext=pref_ext)
+                resolved_ok = False
+                for cand in cands_html[:3]:
+                    cu = cand["url"]
+                    bad_c, _ = is_hard_banned_web_query_or_url(cu) if allow_nsfw_f else is_unsafe_web_query_or_url(cu)
+                    if bad_c:
+                        continue
+                    if cand["kind"] == "hls_stream":
+                        dl_hls = await download_external_media(
+                            cu, cache_dir=c.settings.cache_dir, audio_only=(pref_ext in AUDIO_EXTS)
+                        )
+                        if dl_hls.get("ok") and dl_hls.get("path"):
+                            cfp = Path(dl_hls["path"])
+                            ext_h = cfp.suffix.lower() or ".mp4"
+                            fname_h = _safe_fname(raw_fn_arg, f"stream_{uuid.uuid4().hex[:8]}{ext_h}")
+                            if not Path(fname_h).suffix:
+                                fname_h += ext_h
+                            dest_h = c.sandbox.resolve_workspace_path(scope_for(c), fname_h, is_owner=c.is_owner, for_write=True)
+                            safe_write_workspace(dest_h, await asyncio.to_thread(cfp.read_bytes), root=self._ws_root())
+                            return f"/workspace/{dest_h.name}"
+                        continue
+                    try:
+                        ir2 = await safe_get(
+                            cu,
+                            max_bytes=max_b,
+                            timeout=45.0,
+                            max_redirects=6,
+                            headers={"Referer": final_url},
+                        )
+                        if ir2.status_code in (401, 403, 406, 429, 503):
+                            ir2_cf = await curl_cffi_get(cu, max_bytes=max_b, timeout=35.0, headers={"Referer": final_url})
+                            if ir2_cf is not None and ir2_cf.is_success:
+                                ir2 = ir2_cf
+                        ct2 = (ir2.content_type or "").split(";", 1)[0].strip().lower()
+                        if ir2.is_success and not ir2.truncated and len(ir2.content) > 128 and ct2 not in ("text/html", "application/xhtml+xml"):
+                            ir = ir2
+                            ctype = ct2
+                            final_url = str(getattr(ir2, "url", "") or cu)
+                            url_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(final_url).path)).name
+                            resolved_ok = True
+                            break
+                    except Exception:
+                        continue
+
+                if not resolved_ok and is_media_platform_url(final_url):
+                    dl_m = await download_external_media(
+                        final_url, cache_dir=c.settings.cache_dir, audio_only=(pref_ext in AUDIO_EXTS)
+                    )
+                    if dl_m.get("ok") and dl_m.get("path"):
+                        cfp = Path(dl_m["path"])
+                        ext_m = cfp.suffix.lower() or ".bin"
+                        fname_m = _safe_fname(raw_fn_arg, f"{dl_m.get('platform', 'media')}_{uuid.uuid4().hex[:8]}{ext_m}")
+                        if not Path(fname_m).suffix:
+                            fname_m += ext_m
+                        dest_m = c.sandbox.resolve_workspace_path(scope_for(c), fname_m, is_owner=c.is_owner, for_write=True)
+                        safe_write_workspace(dest_m, await asyncio.to_thread(cfp.read_bytes), root=self._ws_root())
+                        return f"/workspace/{dest_m.name}"
+
+                if not resolved_ok and is_gallery_platform_url(final_url):
+                    dl_g1 = await download_gallery_items(final_url, max_items=1, max_bytes_per_file=max_b)
+                    if dl_g1.get("ok") and dl_g1.get("files"):
+                        td_g1: Path = dl_g1["temp_dir"]
+                        try:
+                            src_g1 = dl_g1["files"][0]
+                            raw_g1 = await asyncio.to_thread(src_g1.read_bytes)
+                            if not allow_nsfw_f and self._sniff_img_bytes(raw_g1)[0]:
+                                await self._assert_media_safe(raw_g1, mime=mimetypes.guess_type(src_g1.name)[0] or "", label=f"fetch_gallery:{src_g1.name}")
+                            ext_g1 = src_g1.suffix.lower() or ".bin"
+                            fname_g1 = _safe_fname(raw_fn_arg, src_g1.name)
+                            if raw_fn_arg and not Path(fname_g1).suffix:
+                                fname_g1 += ext_g1
+                            dest_g1 = c.sandbox.resolve_workspace_path(scope_for(c), fname_g1, is_owner=c.is_owner, for_write=True)
+                            safe_write_workspace(dest_g1, raw_g1, root=self._ws_root())
+                            return f"/workspace/{dest_g1.name}"
+                        finally:
+                            shutil.rmtree(td_g1, ignore_errors=True)
+
+                if not resolved_ok:
+                    raise RuntimeError(
+                        "По ссылке открылась HTML-страница, а не сам файл — для песни/видео используй "
+                        "download_audio()/download_media(), для арт-галереи download_gallery(), или открой страницу через browser(action='open')."
+                    )
             cd_hdr = str((ir.headers or {}).get("content-disposition") or "")
             cd_name = ""
             if cd_hdr:
@@ -2702,16 +2895,6 @@ class SandboxBridgeMixin:
                     m_plain = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', cd_hdr)
                     if m_plain:
                         cd_name = (m_plain.group(1) or m_plain.group(2) or "").strip().strip("\"'")
-            wants_html = (
-                bool(args.get("allow_html", False))
-                or raw_fn_arg.lower().endswith((".html", ".htm"))
-                or url_name.lower().endswith((".html", ".htm"))
-            )
-            if ctype in ("text/html", "application/xhtml+xml") and not wants_html:
-                raise RuntimeError(
-                    "По ссылке открылась HTML-страница, а не сам файл — для песни/видео используй "
-                    "download_audio()/download_media(), или вытащи прямую ссылку на скачивание через fetch_url/web_extract."
-                )
             if self._sniff_img_bytes(ir.content)[0]:
                 await self._assert_media_safe(ir.content, mime=ctype, label=f"fetch:{url[:70]}")
             mime_ext_map = {
@@ -2719,6 +2902,7 @@ class SandboxBridgeMixin:
                 "audio/mpeg": ".mp3",
                 "audio/mp4": ".m4a",
                 "audio/ogg": ".ogg",
+                "application/ogg": ".ogg",
                 "application/pdf": ".pdf",
                 "application/zip": ".zip",
                 "application/vnd.android.package-archive": ".apk",
@@ -2726,7 +2910,7 @@ class SandboxBridgeMixin:
             ext = mime_ext_map.get(ctype) or mimetypes.guess_extension(ctype) or ".bin"
             if ext in (".jpe", ".jpeg"):
                 ext = ".jpg"
-            inferred = cd_name or (url_name if "." in url_name and len(url_name) <= 120 else "")
+            inferred = cd_name or cloud_fname or (url_name if "." in url_name and len(url_name) <= 120 else "")
             fallback_name = _safe_fname(inferred, f"web_{uuid.uuid4().hex[:8]}{ext}")
             if not Path(fallback_name).suffix:
                 fallback_name += ext

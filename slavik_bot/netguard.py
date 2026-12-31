@@ -24,6 +24,32 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 
 DEFAULT_UA = "Mozilla/5.0 (compatible; SlavikAgent/2.1)"
+POLITE_BOT_UA = "SlavikBot/2.1 (https://github.com/Codekeeper45/slavik-bot; telegram research assistant)"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+)
+_POLITE_BOT_DOMAINS = (
+    "wikimedia.org",
+    "wikipedia.org",
+    "wiktionary.org",
+    "wikisource.org",
+    "wikiquote.org",
+    "wikibooks.org",
+    "wikidata.org",
+    "archive.org",
+)
+
+
+def default_ua_for_url(url: str) -> str:
+    """Pick an RFC-polite descriptive UA for Wikimedia/Archive (avoids WMF 429) and a modern Chrome UA elsewhere."""
+    try:
+        host = (urlsplit(url or "").hostname or "").rstrip(".").lower()
+    except Exception:
+        host = ""
+    if any(host == d or host.endswith("." + d) for d in _POLITE_BOT_DOMAINS):
+        return POLITE_BOT_UA
+    return BROWSER_UA
 ALLOWED_PORTS = {None, 80, 443, 8080, 8443}
 BLOCKED_HOSTNAMES = {
     "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
@@ -185,6 +211,81 @@ class SafeResponse:
         return self.content.decode("utf-8", errors="replace")
 
 
+async def _safe_get_once(
+    hc: httpx.AsyncClient,
+    url: str,
+    *,
+    cap: int,
+    max_redirects: int,
+    return_redirect: bool,
+    base_headers: dict[str, str],
+    ua_override: Optional[str] = None,
+) -> SafeResponse:
+    cur = (url or "").strip()
+    hops: list[str] = []
+    has_explicit_ua = any(k.lower() == "user-agent" for k in base_headers)
+    for _ in range(max_redirects + 1):
+        ok, reason = check_url_static(cur)
+        if not ok:
+            raise SSRFError(f"URL заблокирован: {reason}")
+        parts = urlsplit(cur)
+        host = (parts.hostname or "").rstrip(".")
+        lit = _parse_ip_literal(host)
+        ip = str(lit) if lit is not None else (await resolve_public_ips(host))[0]
+        netloc = f"[{ip}]" if ":" in ip else ip
+        if parts.port:
+            netloc += f":{parts.port}"
+        pinned = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
+        ua = ua_override if ua_override else (None if has_explicit_ua else default_ua_for_url(cur))
+        # Default to identity encoding to prevent gzip decompression bombs blowing past max_bytes
+        req_headers = {
+            "Accept": "*/*",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding": "identity",
+            **({"User-Agent": ua} if ua else {}),
+            **base_headers,
+            "Host": parts.netloc,
+        }
+        ext = {"sni_hostname": host} if parts.scheme.lower() == "https" and lit is None else {}
+        async with hc.stream("GET", pinned, headers=req_headers, extensions=ext) as r:
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                if return_redirect:
+                    return SafeResponse(
+                        url=cur,
+                        status_code=r.status_code,
+                        headers={k.lower(): v for k, v in r.headers.items()},
+                        content=b"",
+                        truncated=False,
+                        redirects=hops,
+                    )
+                hops.append(cur)
+                cur = urljoin(cur, r.headers["location"])
+                continue
+            buf = bytearray()
+            truncated = False
+            async for chunk in r.aiter_bytes(chunk_size=16384):
+                if not chunk:
+                    continue
+                room = cap - len(buf)
+                if room <= 0:
+                    truncated = True
+                    break
+                if len(chunk) > room:
+                    buf.extend(chunk[:room])
+                    truncated = True
+                    break
+                buf.extend(chunk)
+            return SafeResponse(
+                url=cur,
+                status_code=r.status_code,
+                headers={k.lower(): v for k, v in r.headers.items()},
+                content=bytes(buf),
+                truncated=truncated,
+                redirects=hops,
+            )
+    raise SSRFError("Слишком много редиректов")
+
+
 async def safe_get(
     url: str,
     *,
@@ -194,74 +295,62 @@ async def safe_get(
     return_redirect: bool = False,
     headers: Optional[dict[str, str]] = None,
 ) -> SafeResponse:
-    """SSRF-safe GET with DNS validation, IP pinning, manual redirect validation, overall deadline and strict body cap."""
+    """SSRF-safe GET with DNS validation, IP pinning, manual redirect validation, overall deadline,
+    domain-aware User-Agent selection, one polite retry on 403/406/429/503, and strict body cap."""
     cur = (url or "").strip()
-    hops: list[str] = []
     cap = max(1, int(max_bytes))
+    base_headers = dict(headers or {})
+    t_start = asyncio.get_running_loop().time()
+    deadline = t_start + max(1.0, float(timeout))
     async with asyncio.timeout(max(1.0, float(timeout))):
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=min(8.0, timeout)),
             follow_redirects=False,
             trust_env=False,
         ) as hc:
-            for _ in range(max_redirects + 1):
-                ok, reason = check_url_static(cur)
-                if not ok:
-                    raise SSRFError(f"URL заблокирован: {reason}")
-                parts = urlsplit(cur)
-                host = (parts.hostname or "").rstrip(".")
-                lit = _parse_ip_literal(host)
-                ip = str(lit) if lit is not None else (await resolve_public_ips(host))[0]
-                netloc = f"[{ip}]" if ":" in ip else ip
-                if parts.port:
-                    netloc += f":{parts.port}"
-                pinned = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
-                # Default to identity encoding to prevent gzip decompression bombs blowing past max_bytes
-                req_headers = {
-                    "User-Agent": DEFAULT_UA,
-                    "Accept": "*/*",
-                    "Accept-Encoding": "identity",
-                    **(headers or {}),
-                    "Host": parts.netloc,
-                }
-                ext = {"sni_hostname": host} if parts.scheme.lower() == "https" and lit is None else {}
-                async with hc.stream("GET", pinned, headers=req_headers, extensions=ext) as r:
-                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                        if return_redirect:
-                            return SafeResponse(
-                                url=cur,
-                                status_code=r.status_code,
-                                headers={k.lower(): v for k, v in r.headers.items()},
-                                content=b"",
-                                truncated=False,
-                                redirects=hops,
-                            )
-                        hops.append(cur)
-                        cur = urljoin(cur, r.headers["location"])
-                        continue
-                    buf = bytearray()
-                    truncated = False
-                    async for chunk in r.aiter_bytes(chunk_size=16384):
-                        if not chunk:
-                            continue
-                        room = cap - len(buf)
-                        if room <= 0:
-                            truncated = True
-                            break
-                        if len(chunk) > room:
-                            buf.extend(chunk[:room])
-                            truncated = True
-                            break
-                        buf.extend(chunk)
-                    return SafeResponse(
-                        url=cur,
-                        status_code=r.status_code,
-                        headers={k.lower(): v for k, v in r.headers.items()},
-                        content=bytes(buf),
-                        truncated=truncated,
-                        redirects=hops,
+            resp = await _safe_get_once(
+                hc,
+                cur,
+                cap=cap,
+                max_redirects=max_redirects,
+                return_redirect=return_redirect,
+                base_headers=base_headers,
+            )
+            has_explicit_ua = any(k.lower() == "user-agent" for k in base_headers)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if (
+                not return_redirect
+                and not has_explicit_ua
+                and resp.status_code in (403, 406, 429, 503)
+                and remaining >= 3.0
+            ):
+                ra_raw = str(resp.headers.get("retry-after") or "").strip()
+                delay_s = 0.35
+                if ra_raw.isdigit():
+                    delay_s = max(0.2, min(2.5, float(int(ra_raw))))
+                elif resp.status_code == 429:
+                    delay_s = 0.75
+                if remaining - delay_s >= 2.0:
+                    await asyncio.sleep(delay_s)
+                    used_ua = default_ua_for_url(resp.url or cur)
+                    alt_ua = BROWSER_UA if used_ua == POLITE_BOT_UA else POLITE_BOT_UA
+                    retry_headers = dict(base_headers)
+                    if not any(k.lower() == "referer" for k in retry_headers):
+                        sp_r = urlsplit(resp.url or cur)
+                        if sp_r.scheme and sp_r.netloc:
+                            retry_headers["Referer"] = f"{sp_r.scheme}://{sp_r.netloc}/"
+                    retry_resp = await _safe_get_once(
+                        hc,
+                        cur,
+                        cap=cap,
+                        max_redirects=max_redirects,
+                        return_redirect=False,
+                        base_headers=retry_headers,
+                        ua_override=alt_ua,
                     )
-    raise SSRFError("Слишком много редиректов")
+                    if retry_resp.is_success or retry_resp.status_code < resp.status_code:
+                        return retry_resp
+            return resp
 
 
 class _LinearHTMLTextExtractor(HTMLParser):

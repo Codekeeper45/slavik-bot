@@ -49,10 +49,9 @@ IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"})
 MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS | frozenset({".gif"})
 DRAFT_PREFIXES = ("raw_", "part_", "tmp_", "temp_", "frames_", "frame_", "sheet_", "dl_")
 
-# Strict extractor allowlist (no `generic` or `file:` extractors)
-ALLOWED_STUDIO_EXTRACTORS = [
-    r"(?i)^(youtube|youtube:tab|twitter|tiktok|instagram|reddit|twitch:(vod|clips)|vimeo|dailymotion|vk|vkvideo|rutube|soundcloud|coub|bilibili|kick:(vod|clips)|ok|dzen|rumble|odysee)$",
-]
+# Allow all ~1,800 named public HTTP/HTTPS yt-dlp extractors while excluding blind `generic`
+# (arbitrary HTML pages are handled by our SSRF-pinned web_fetcher HTML5 media extractor instead).
+ALLOWED_STUDIO_EXTRACTORS = ["default", "-generic"]
 
 _DOWNLOAD_SEM = asyncio.Semaphore(2)
 _TRANSCODE_SEM = asyncio.Semaphore(1)
@@ -383,25 +382,69 @@ async def download_external_media(
                 except Exception as se:
                     log.debug("Social fast-path skipped (%s): %s", platform, se)
 
-            # 3. Direct media URL fast-path (plain .mp4/.mkv/.webm/.mov/.gif/.mp3/.ogg/.wav)
+            # 3. Direct media URL + public file hoster fast-path (plain .mp4/.mp3/.ogg, Wikimedia FilePath,
+            #    GitHub raw, Google Drive, Dropbox, Pixeldrain, Yandex Disk, Internet Archive, HTML5 <audio>/<video>)
             if got_file is None and platform == "web":
-                url_ext = Path(urlsplit(canon).path).suffix.lower()
-                if url_ext in MEDIA_EXTS:
+                from .web_fetcher import (
+                    extract_direct_download_candidates,
+                    resolve_cloud_api_url,
+                    rewrite_direct_download_url,
+                )
+
+                direct_url, _rw_rule = rewrite_direct_download_url(canon)
+                cloud_res = await resolve_cloud_api_url(
+                    direct_url,
+                    max_bytes=MAX_STUDIO_DOWNLOAD_BYTES,
+                    preferred_ext=(".mp3" if audio_only else ""),
+                )
+                if cloud_res:
+                    direct_url = cloud_res[0]
+                url_ext = Path(urlsplit(direct_url).path).suffix.lower()
+                try_direct = (url_ext in MEDIA_EXTS) or bool(_rw_rule) or bool(cloud_res)
+                if try_direct:
                     try:
-                        ir = await safe_get(canon, max_bytes=MAX_STUDIO_DOWNLOAD_BYTES, timeout=45.0)
+                        ir = await safe_get(direct_url, max_bytes=MAX_STUDIO_DOWNLOAD_BYTES, timeout=45.0, max_redirects=6)
                         if ir.is_success and not ir.truncated and len(ir.content) > 512:
-                            raw_p = work_dir / f"direct{url_ext}"
-                            raw_p.write_bytes(ir.content)
-                            if s0 > 0.05 or e0 > 0.05 or audio_only:
-                                ext_t = ".ogg" if audio_only else (url_ext if url_ext in VIDEO_EXTS else ".mkv")
-                                sliced_p = work_dir / f"direct_cut{ext_t}"
-                                if await _ffmpeg_slice_file(raw_p, sliced_p, start_sec=s0, end_sec=e0, audio_only=audio_only):
-                                    got_file = sliced_p
-                                elif not audio_only:
+                            ctype_d = (ir.content_type or "").lower()
+                            if ctype_d in ("text/html", "application/xhtml+xml"):
+                                cands_h = extract_direct_download_candidates(
+                                    ir.text(), ir.url or direct_url, preferred_ext=(".mp3" if audio_only else "")
+                                )
+                                for ch in cands_h[:2]:
+                                    if ch["kind"] == "hls_stream" or _is_unsafe_host(ch["url"]):
+                                        continue
+                                    ir2 = await safe_get(
+                                        ch["url"], max_bytes=MAX_STUDIO_DOWNLOAD_BYTES, timeout=45.0,
+                                        max_redirects=6, headers={"Referer": ir.url or direct_url},
+                                    )
+                                    if ir2.is_success and not ir2.truncated and len(ir2.content) > 512 and (ir2.content_type or "").lower() not in ("text/html", "application/xhtml+xml"):
+                                        ir = ir2
+                                        ctype_d = (ir2.content_type or "").lower()
+                                        url_ext = Path(urlsplit(ir2.url or ch["url"]).path).suffix.lower()
+                                        break
+                            if ctype_d not in ("text/html", "application/xhtml+xml"):
+                                final_ext = url_ext if url_ext in MEDIA_EXTS else (
+                                    ".ogg" if "ogg" in ctype_d else (
+                                        ".mp3" if "mpeg" in ctype_d else (
+                                            ".mp4" if "mp4" in ctype_d else (".webm" if "webm" in ctype_d else ".bin")
+                                        )
+                                    )
+                                )
+                                raw_p = work_dir / f"direct{final_ext}"
+                                raw_p.write_bytes(ir.content)
+                                if s0 > 0.05 or e0 > 0.05 or audio_only:
+                                    ext_t = ".ogg" if audio_only else (final_ext if final_ext in VIDEO_EXTS else ".mkv")
+                                    sliced_p = work_dir / f"direct_cut{ext_t}"
+                                    if await _ffmpeg_slice_file(raw_p, sliced_p, start_sec=s0, end_sec=e0, audio_only=audio_only):
+                                        got_file = sliced_p
+                                    elif not audio_only:
+                                        got_file = raw_p
+                                    else:
+                                        got_file = raw_p
+                                else:
                                     got_file = raw_p
-                            else:
-                                got_file = raw_p
-                            backend = "direct_http"
+                                title = title or Path(urlsplit(ir.url or direct_url).path).stem[:120]
+                                backend = f"direct_http({_rw_rule or ('cloud_api' if cloud_res else 'raw')})"
                     except Exception as we:
                         log.debug("Direct HTTP media fetch failed: %s", we)
 
@@ -503,6 +546,46 @@ async def download_external_media(
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
+async def _search_wikimedia_audio(query: str, *, limit: int = 6) -> dict[str, Any]:
+    """Fast (~0.4s) Wikimedia Commons audio search via official MediaWiki API (public domain / CC music & SFX)."""
+    from urllib.parse import quote
+
+    q_s = f"{query} filetype:audio"
+    api_url = (
+        "https://commons.wikimedia.org/w/api.php?action=query&list=search&srnamespace=6"
+        f"&srsearch={quote(q_s)}&srlimit={max(1, min(12, limit))}&format=json"
+    )
+    try:
+        r = await safe_get(api_url, max_bytes=512_000, timeout=12.0)
+        if not r.is_success:
+            return {"ok": False, "source": "wikimedia", "query": query, "count": 0, "results": [], "error": f"HTTP {r.status_code}"}
+        data = json.loads(r.text() or "{}")
+        hits = ((data.get("query") or {}).get("search") or [])
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            title_raw = str(h.get("title") or "").strip()
+            if not title_raw.startswith("File:"):
+                continue
+            fname = title_raw[5:]
+            ext = Path(fname).suffix.lower()
+            if ext not in (".ogg", ".oga", ".mp3", ".wav", ".flac", ".opus", ".m4a"):
+                continue
+            direct_u = f"https://commons.wikimedia.org/wiki/Special:FilePath/{quote(fname.replace(' ', '_'))}"
+            out.append({
+                "title": Path(fname).stem.replace("_", " ")[:140],
+                "url": direct_u,
+                "duration": 0.0,
+                "channel": "Wikimedia Commons",
+                "platform": "wikimedia",
+                "id": str(h.get("pageid") or ""),
+            })
+            if len(out) >= limit:
+                break
+        return {"ok": bool(out), "source": "wikimedia", "query": query, "count": len(out), "results": out}
+    except Exception as e:
+        return {"ok": False, "source": "wikimedia", "query": query, "count": 0, "results": [], "error": str(e)[:180]}
+
+
 async def search_music_tracks(
     query: str,
     *,
@@ -510,15 +593,17 @@ async def search_music_tracks(
     source: str = "youtube",
     max_duration_sec: int = 900,
 ) -> dict[str, Any]:
-    """Fast (~2s) host-side music / edit-audio / SFX search via yt-dlp search extractors
-    (YouTube / SoundCloud). Returns direct URLs ready for download_audio_track()."""
+    """Fast (~1-2s) host-side music / edit-audio / SFX / classical search across YouTube, SoundCloud,
+    or Wikimedia Commons. Returns direct URLs ready for download_audio_track()."""
     q = str(query or "").strip()
     if not q:
         return {"ok": False, "error": "Пустой поисковый запрос для search_music."}
     src = str(source or "youtube").strip().lower()
+    lim = max(1, min(12, int(limit or 6)))
+    if src in ("wikimedia", "commons"):
+        return await _search_wikimedia_audio(q, limit=lim)
     if src not in ("youtube", "soundcloud"):
         src = "youtube"
-    lim = max(1, min(12, int(limit or 6)))
     fetch_n = min(15, lim + 4)
     prefix = "scsearch" if src == "soundcloud" else "ytsearch"
     search_spec = f"{prefix}{fetch_n}:{q}"
@@ -594,17 +679,22 @@ async def download_audio_track(
             raw, cache_dir=cache_dir, start_sec=start_sec, end_sec=end_sec, audio_only=True
         )
 
-    # Search by query and try top candidates (preferring 12s..420s track lengths)
-    found = await search_music_tracks(raw, limit=5, source=source, max_duration_sec=900)
-    if not found.get("ok") or not found.get("results"):
-        if source != "soundcloud":
-            found = await search_music_tracks(raw, limit=5, source="soundcloud", max_duration_sec=900)
-    cands = list(found.get("results") or [])
+    # Search by query across sources with automatic cascade: requested -> youtube -> soundcloud -> wikimedia
+    order = [source] + [s for s in ("youtube", "soundcloud", "wikimedia") if s != source]
+    cands: list[dict[str, Any]] = []
+    last_search_err = ""
+    for src_try in order:
+        found = await search_music_tracks(raw, limit=5, source=src_try, max_duration_sec=900)
+        if found.get("ok") and found.get("results"):
+            cands = list(found.get("results") or [])
+            break
+        if found.get("error"):
+            last_search_err = str(found["error"])
     if not cands:
-        return {"ok": False, "error": found.get("error") or f"Не найдено треков по запросу: {raw}"}
+        return {"ok": False, "error": last_search_err or f"Не найдено треков по запросу: {raw}"}
 
     # Prioritize ideal edit/song durations (15s..360s) first while preserving search rank
-    cands.sort(key=lambda r: (0 if 12.0 <= float(r.get("duration") or 0.0) <= 360.0 else 1))
+    cands.sort(key=lambda r: (0 if (float(r.get("duration") or 0.0) == 0.0 or 12.0 <= float(r.get("duration") or 0.0) <= 360.0) else 1))
     last_err = ""
     for cand in cands[:3]:
         dl = await download_external_media(

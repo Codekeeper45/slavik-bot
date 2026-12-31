@@ -51,8 +51,11 @@
   1. Ищи живые посты и трендовые ролики: `web_search("...", platform="tiktok")` и `web_search("...", platform="x")` (а визуальные рефы/скрины: `web_image_search("...", source="tiktok")` / `source="x"`).
   2. Скачивай найденные клипы прямо в `/workspace`: `download_media(url, filename="raw_trend.mkv", max_height=720)` (поддерживает TikTok, X/Twitter, Instagram Reels, YouTube, Reddit!).
   3. **Обязательно посмотри тренд глазами** (`inspect_video("raw_trend.mkv", question="Разбери структуру тренда: хук, темп, склейки, текст, звук и панчлайн")`) — так ты точно повторишь ритм или заберёшь нужный фрагмент/мемную вставку/тренд-звук (`download_audio(tiktok_or_x_url, filename="trend_audio")`)!
-- **Любая музыка, треки, минусовки, slowed+reverb / phonk / edit audio:**
+- **Любая музыка, треки, классика, фоны для видео, минусовки, slowed+reverb / phonk / edit audio / SFX (качается за 2–4с!):**
   ```python
+  # В 1 вызов (сам ищет по каскаду YouTube -> SoundCloud -> Wikimedia Commons и сразу качает аудио!):
+  aud = download_audio("Erik Satie Gymnopedie No 1 piano", filename="music_track")
+  # Или сначала выбрать вариант вручную (source="youtube" | "soundcloud" | "wikimedia"):
   tracks = search_music("Lady Gaga Paparazzi Alximo slowed edit audio", limit=5, source="youtube")
   aud = download_audio(tracks["results"][0]["url"], filename="music_track")
   beats = detect_beats(aud["path"])

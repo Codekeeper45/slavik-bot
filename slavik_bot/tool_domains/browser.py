@@ -11,8 +11,8 @@ import re
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
@@ -417,12 +417,13 @@ async def _run(api, user, ctx, args, executor=None):
             try:
                 return await _public_download(executor, user, args, args["url"])
             except httpx.HTTPStatusError as exc:
-                if method != "auto" or exc.response.status_code not in (401, 403):
+                if method != "auto" or exc.response.status_code not in (401, 403, 406, 429, 451, 503):
                     raise
             except browser_files.HtmlResponse:
                 if method != "auto":
                     raise
     open_url = action == "open" or (action == "screenshot" and bool(args.get("url")))
+    ephemeral_tab: Optional[str] = None
     if open_url or action == "navigate":
         url = args.get("url")
         if not isinstance(url, str) or len(url) > 4096:
@@ -465,11 +466,25 @@ async def _run(api, user, ctx, args, executor=None):
                              for k, t in own.items()]}
         tab = args.get("tab") or (next(iter(own)) if len(own) == 1 else None)
         if not tab or tab not in own:
-            if own:
+            # Auto-open an ephemeral Camofox tab when downloading a URL directly with no open tab!
+            if action == "download" and isinstance(args.get("url"), str) and args["url"].startswith(("http://", "https://")) and not args.get("tab"):
+                dl_url = args["url"]
+                await assert_public_url(dl_url)
+                sp_d = urlsplit(dl_url)
+                if sp_d.port not in (None, 80, 443):
+                    raise ValueError("Браузер поддерживает порты 80 и 443")
+                origin_url = f"{sp_d.scheme}://{sp_d.netloc}/"
+                new_t = await _request(api, user, "POST", "/tabs", sessionKey=user, url=origin_url)
+                tab = new_t["tabId"]
+                ephemeral_tab = tab
+                source = new_t.get("url", origin_url)
+            elif own:
                 open_hint = ", ".join(f"{k} ({(t.get('title') or t.get('url') or '')[:45]})" for k, t in list(own.items())[:8])
                 raise ValueError(f"Вкладка не найдена или устарела. Открытые вкладки: {open_hint}. Укажи tab или открой новую через open.")
-            raise ValueError("Укажи свою вкладку из tabs или открой страницу через open")
-        source = own[tab].get("url", "")
+            else:
+                raise ValueError("Укажи свою вкладку из tabs или открой страницу через open")
+        else:
+            source = own[tab].get("url", "")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", tab):
         raise ValueError("Неизвестный номер вкладки")
     path = f"/tabs/{tab}"
@@ -730,7 +745,14 @@ async def _run(api, user, ctx, args, executor=None):
         res_u = resp_u.json()
         return {"tab": tab, **res_u}
     if action == "download":
-        return {"tab": tab, **await _tab_download(api, user, path, command, executor, args)}
+        try:
+            return {"tab": tab, **await _tab_download(api, user, path, command, executor, args)}
+        finally:
+            if ephemeral_tab:
+                try:
+                    await _request(api, user, "DELETE", f"/tabs/{ephemeral_tab}")
+                except Exception:
+                    pass
     if action == "media":
         fields = {k: args[k] for k in ("order", "index", "media_ref", "frame_ref") if k in args}
         if args.get("include_tiny") is True:
@@ -917,3 +939,48 @@ async def run(ctx, args, *, executor=None):
         set_call_ok(False)
         record_call_effect("status", result["status"])
     return json.dumps(result, ensure_ascii=False)
+
+
+async def fetch_bytes_via_browser(executor, url: str) -> Optional[tuple[str, bytes, str]]:
+    """Fetch raw bytes of a public URL inside a temporary Camofox Firefox tab (fallback for 403/429/503)."""
+    ctx = getattr(executor, "ctx", None)
+    if ctx is None or not getattr(ctx, "browser_enabled", False) or not available():
+        return None
+    await assert_public_url(url)
+    sp = urlsplit(url)
+    if sp.port not in (None, 80, 443):
+        return None
+    prefix, _, key = ACCESS.read_text().strip().partition("=")
+    if prefix != "CAMOFOX_ACCESS_KEY" or not key:
+        return None
+    user = _scope(ctx, key)
+    origin_url = f"{sp.scheme}://{sp.netloc}/"
+    tab_id: Optional[str] = None
+    async with httpx.AsyncClient(
+        base_url=BASE, headers={"Authorization": "Bearer " + key}, trust_env=False, timeout=40
+    ) as api:
+        try:
+            created = await _request(api, user, "POST", "/tabs", sessionKey=user, url=origin_url)
+            tab_id = created.get("tabId")
+            if not tab_id or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", tab_id):
+                return None
+            fetched = await _request(api, user, "POST", f"/tabs/{tab_id}/slavik", op="context_fetch", url=url, auto=True)
+            meta: dict = {}
+            if isinstance(fetched, tuple):
+                raw, meta = fetched
+            else:
+                raw = fetched
+            if not isinstance(raw, (bytes, bytearray)) or not raw:
+                return None
+            final_u = str(meta.get("url") or url)
+            if final_u != url:
+                await assert_public_url(final_u)
+            fname = Path(unquote(urlsplit(final_u).path)).name or "download.bin"
+            mime = str(meta.get("mime") or "")
+            return fname, bytes(raw), mime
+        finally:
+            if tab_id:
+                try:
+                    await _request(api, user, "DELETE", f"/tabs/{tab_id}")
+                except Exception:
+                    pass
