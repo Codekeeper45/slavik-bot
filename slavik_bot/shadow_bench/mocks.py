@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
-import json
-import shutil
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Optional
+
+from telethon.tl.functions.messages import GetCommonChatsRequest
+from telethon.tl.types import ChannelParticipantsAdmins, InputDocument
+from telethon.utils import resolve_id
 
 from ..art_pipeline import ArtJob, ArtPipeline
 from ..burst_sender import AntiBanSender, render_telegram_html, split_into_burst
@@ -223,11 +225,21 @@ class ShadowTelegramClient:
     async def get_me(self):
         return self.me
 
+    async def get_input_entity(self, entity: Any):
+        return getattr(entity, "id", entity)
+
     async def get_entity(self, entity: Any):
         if isinstance(entity, int):
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
             conn.row_factory = sqlite3.Row
             try:
+                if entity > 0:
+                    sender = conn.execute(
+                        "SELECT sender_name, sender_username FROM messages WHERE sender_id=? ORDER BY ts DESC LIMIT 1",
+                        (entity,),
+                    ).fetchone()
+                    if sender:
+                        return ShadowSenderEntity(entity, *sender)
                 r = conn.execute("SELECT title, chat_type FROM chats WHERE chat_id=?", (entity,)).fetchone()
                 title = r["title"] if r else f"Chat {entity}"
             finally:
@@ -380,22 +392,32 @@ class ShadowTelegramClient:
         for m in items or ():
             yield m
 
-    async def iter_participants(self, chat_id: int, limit: int = 25) -> AsyncIterator[ShadowSenderEntity]:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        try:
+    async def get_participants(self, entity, search="", limit=100, **kwargs):
+        # Message history provides no evidence of admin privileges.
+        if isinstance(kwargs.get("filter"), ChannelParticipantsAdmins):
+            return []
+        chat_id = int(getattr(entity, "id", entity))
+        query = (search or "").strip().lstrip("@").casefold()
+        participants = []
+        with contextlib.closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
             rows = conn.execute(
                 """
-                SELECT sender_id, MAX(sender_name) AS nm, MAX(sender_username) AS un
+                SELECT sender_id, sender_name, sender_username, MAX(msg_id)
                 FROM messages WHERE chat_id=? AND is_bot=0 AND sender_id > 0
-                GROUP BY sender_id ORDER BY COUNT(*) DESC LIMIT ?
+                GROUP BY sender_id ORDER BY COUNT(*) DESC, sender_id
                 """,
-                (int(chat_id), int(limit)),
-            ).fetchall()
-        finally:
-            conn.close()
-        for r in rows:
-            yield ShadowSenderEntity(int(r["sender_id"]), str(r["nm"] or "User"), str(r["un"] or ""))
+                (chat_id,),
+            )
+            for uid, name, username, _ in rows:
+                if limit is not None and len(participants) >= limit:
+                    break
+                if not query or query in (name or "").casefold() or query in (username or "").casefold():
+                    participants.append(ShadowSenderEntity(uid, name, username))
+        return participants
+
+    async def iter_participants(self, chat_id: int, limit: int = 25) -> AsyncIterator[ShadowSenderEntity]:
+        for participant in await self.get_participants(chat_id, limit=limit):
+            yield participant
 
     async def download_media(self, msg: Any, file: Any = bytes) -> Any:
         raw: Optional[bytes] = getattr(msg, "_file_bytes", None)
@@ -453,6 +475,22 @@ class ShadowTelegramClient:
         }
         self.outbox.messages.append(rec)
         return ShadowMessage(msg_id=mid, chat_id=int(chat_id), sender_id=self.me.id, sender_name=self.me.first_name, text=rec["text"], reply_to_msg_id=reply_to)
+
+    async def forward_messages(self, entity, messages, from_peer=None, **kwargs):
+        target = int(getattr(entity, "id", entity))
+        source = getattr(from_peer, "id", from_peer)
+        sent = []
+        for message in messages if isinstance(messages, (list, tuple)) else [messages]:
+            mid = self.outbox.alloc_msg_id()
+            self.outbox.messages.append({
+                "kind": "forward", "msg_id": mid, "chat_id": target,
+                "from_peer": source if source is not None else getattr(message, "chat_id", None),
+                "source_msg_id": int(getattr(message, "id", message)),
+                "drop_author": bool(kwargs.get("drop_author")), "text": getattr(message, "raw_text", ""),
+                "ts": time.time(),
+            })
+            sent.append(SimpleNamespace(id=mid, chat_id=target))
+        return sent
 
     async def send_file(
         self,
@@ -514,6 +552,14 @@ class ShadowTelegramClient:
             raise ChatSendDocsForbiddenError("You can't send documents in this chat (caused by SendMediaRequest)")
 
         mid = self.outbox.alloc_msg_id()
+        if isinstance(file, InputDocument) and raw is None:
+            # Existing Telegram document reference: no upload or local artifact.
+            self.outbox.stickers.append({
+                "msg_id": mid, "chat_id": int(chat_id), "doc_id": file.id,
+                "reply_to": reply_to, "caption": str(caption or ""), "ts": time.time(),
+            })
+            return ShadowMessage(msg_id=mid, chat_id=int(chat_id), sender_id=self.me.id,
+                                 sender_name=self.me.first_name, media_type="sticker", reply_to_msg_id=reply_to)
         ext = Path(fname).suffix or (".ogg" if voice_note else ".bin")
         saved_name = self.outbox.save_artifact_bytes(raw or b"", ext=ext, label="voice" if voice_note else "file")
         rec = {
@@ -544,6 +590,17 @@ class ShadowTelegramClient:
         return True
 
     async def __call__(self, request: Any):
+        if isinstance(request, GetCommonChatsRequest):
+            # In the shadow fixture, participants are represented by group senders.
+            with contextlib.closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT chat_id FROM messages WHERE sender_id=? AND chat_id<0 AND is_bot=0",
+                    (int(request.user_id),),
+                )
+                peers = [resolve_id(cid) for (cid,) in rows]
+            chats = [kind(raw) for raw, kind in sorted(peers, key=lambda p: -p[0])
+                     if not request.max_id or raw < request.max_id]
+            return SimpleNamespace(chats=chats[:request.limit])
         rname = type(request).__name__
         if "Reaction" in rname:
             emo = ""

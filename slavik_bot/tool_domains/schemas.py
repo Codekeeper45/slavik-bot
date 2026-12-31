@@ -107,7 +107,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_chat_references",
-            "description": "КОГДА: Рефы чата/паков. verify_canon=осмотр. like_ref=msg:#id|vault:id|ws:path|img#N, crop=[x,y,w,h].",
+            "description": "КОГДА: Рефы чата/паков, appearance=поиск по чертам. verify_canon=осмотр. like_ref=msg:#id|vault:id|ws:path|img#N, crop=[x,y,w,h].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -182,7 +182,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "media_vault",
-            "description": "КОГДА: Сейф, образы learn_look (своё фото/запрос), similar, box=[x1,y1,x2,y2].",
+            "description": "КОГДА: Сейф, looks(query='*'|черты)=каталог образов, learn_look, similar, box=[x1,y1,x2,y2].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -820,7 +820,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_extract",
-            "description": "КОГДА: Текст и метаданные 1–5 URL, include_images.",
+            "description": "КОГДА: Текст и метаданные 1–10 URL, include_images.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -836,7 +836,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_crawl",
-            "description": "КОГДА: Обход раздела сайта ≤8 стр.",
+            "description": "КОГДА: Обход раздела сайта ≤10 стр.",
             "parameters": {
                 "type": "object",
                 "properties": {

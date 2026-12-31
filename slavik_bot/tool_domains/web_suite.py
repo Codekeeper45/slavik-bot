@@ -1,17 +1,35 @@
 from __future__ import annotations
 
+import asyncio
+import io
+import json
+import os
+import re
+import time
+import uuid
 from itertools import zip_longest
+from pathlib import Path
+from typing import Any, Optional
 from urllib.parse import unquote, urlsplit
 
-from ._shared import *  # noqa: F401,F403
-from .. import web_documents, web_evidence
+import httpx
+
+from . import _shared
+from ._shared import (
+    TAVILY_BASE_URL, WEB_CRAWL_MAX_PAGES, WEB_CRAWL_PAGE_CHARS, WEB_EXTRACT_MAX_CHARS,
+    WEB_EXTRACT_MAX_URLS, WEB_MAP_MAX_URLS, WEB_READ_TOP_MAX, WEB_SEARCH_MAX_RESULTS,
+    WEB_SEARCH_SNIPPET_CHARS, _ADULT_EXCLUDE_DOMAINS, _NON_IMAGE_PROXY_URL_PARTS, log,
+)
+from .. import blood_browser, web_documents, web_evidence
+from ..llm import is_hard_banned_web_query_or_url, is_unsafe_web_query_or_url
+from ..netguard import SSRFError, assert_public_url, html_to_text
 from ..web_evidence import DomainScope, canonicalize_url, clean_domains
 from ..free_web_search import (
     NoSearchResults, bing_image_search, commons_image_search, error_status, fetch_free_search_batches,
     free_image_search_ex, free_web_extract, free_web_search,
 )
 from ..gemini_web import gemini_web_search, is_available as gemini_web_available
-from ..media_utils import album_photo_bytes, download_best_visual
+from ..media_utils import album_photo_bytes, download_best_visual, msg_mime_and_size
 from ..multimodal_turn import inspect_pixels, native, observe
 
 from ..social_media import (
@@ -23,11 +41,25 @@ from ..social_media import (
     social_download_headers,
 )
 
+MAX_TOOL_OUTPUT_CHARS = _shared.MAX_TOOL_OUTPUT_CHARS
 _ORIG_FREE_WEB_SEARCH = free_web_search
 _ORIG_BING_IMAGE_SEARCH = bing_image_search
 _ORIG_FREE_IMAGE_SEARCH_EX = free_image_search_ex
 _DIRECT_IMG_EXT_RE = web_documents.DIRECT_IMAGE
 _FREE_NAMES = ("parallel", "keenable", "exa", "ddgs")
+
+
+def _looks_like_js_shell(text: str) -> bool:
+    body = (text or "").strip().lower()
+    if not body:
+        return True
+    if len(body) >= 300:
+        return False
+    markers = ("enable javascript", "please enable js", "loading...", "loading…", "__next_data__",
+               "just a moment", "checking your browser")
+    return any(marker in body for marker in markers) or bool(
+        re.search(r"""<div\s+id\s*=\s*["']?root["']?\s*>\s*(?:</div>|$)""", body)
+    )
 
 
 def _platform_domains(platform):
@@ -246,7 +278,7 @@ class WebSuiteMixin:
             except Exception as exc:
                 return {"url": url, "error": str(exc) or type(exc).__name__}
 
-        limit = max(0, min(int(read_top), WEB_EXTRACT_MAX_URLS))
+        limit = max(0, min(int(read_top), WEB_READ_TOP_MAX))
         return await asyncio.gather(*(read(u) for u in list(urls.values())[:limit]))
 
     async def _do_web_search(
@@ -1943,10 +1975,11 @@ class WebSuiteMixin:
     ) -> dict[str, Any]:
         if isinstance(urls, str):
             urls = [urls]
-        clean_urls = list(dict.fromkeys(str(x).strip() for x in urls or [] if x))[:WEB_EXTRACT_MAX_URLS]
-        pages = []
-        remaining_urls = []
-        failed_fb = []
+        stripped = (str(x).strip() for x in urls or [] if x)
+        clean_urls = list(dict.fromkeys(u for u in stripped if u))[:WEB_EXTRACT_MAX_URLS]
+        if not clean_urls:
+            return {"error": "Нет допустимых публичных URL"}
+        pages, backups, errors = {}, {}, {}
 
         async def extract_one(u):
             # Preserve platform-specific APIs for posts and MediaWiki. Ordinary pages share a single GET.
@@ -1965,32 +1998,67 @@ class WebSuiteMixin:
                 pg["images"] = [item["url"] for item in candidates]
             return pg
 
-        results = await asyncio.gather(*(extract_one(u) for u in clean_urls), return_exceptions=True)
-        for u, page in zip(clean_urls, results):
-            if isinstance(page, dict) and (page.get("content") or page.get("images")):
-                pages.append(page)
-                continue
+        async def read_static(u):
             try:
-                if isinstance(page, SSRFError):
-                    raise page
-                await assert_public_url(u)
+                page = await extract_one(u)
+            except SSRFError:
+                raise
+            except Exception:
+                page = None
+            if page and not _looks_like_js_shell(page.get("content")):
+                pages[u] = page
+                return
+            if page and (page.get("content") or page.get("images") or page.get("tables")):
+                backups[u] = page
+            # External extractors also require a public URL, even when the sidecar is off.
+            await assert_public_url(u)
+
+        results = await asyncio.gather(*(read_static(u) for u in clean_urls), return_exceptions=True)
+        remaining_urls = []
+        for u, result in zip(clean_urls, results):
+            if isinstance(result, BaseException):
+                errors[u] = str(result)
+            elif u not in pages:
                 remaining_urls.append(u)
+
+        def add_error(u, error):
+            if error and u in remaining_urls:
+                errors[u] = f"{errors[u]}; {error}" if u in errors else str(error)
+
+        def promote(batch):
+            for failure in batch.get("failed", []):
+                u = failure.get("requested_url") or failure.get("url")
+                add_error(u, failure.get("error"))
+            for page in batch.get("pages", []):
+                u = page.get("requested_url") or page.get("url")
+                if u in remaining_urls and (page.get("content") or "").strip():
+                    if backups.get(u, {}).get("images") and not page.get("images"):
+                        page = dict(page, images=backups[u]["images"])
+                    pages[u] = page
+                    remaining_urls.remove(u)
+                    errors.pop(u, None)
+
+        if remaining_urls and blood_browser.available():
+            try:
+                promote(await blood_browser.render_markdown_batch(
+                    remaining_urls.copy(), max_chars=WEB_EXTRACT_MAX_CHARS, timeout_ms=14000,
+                    max_concurrency=min(10, len(remaining_urls)),
+                ))
             except Exception as exc:
-                failed_fb.append({"url": u, "error": str(exc)})
-        if not remaining_urls:
-            return {"pages": pages, "failed": failed_fb} if pages or failed_fb else {"error": "Нет допустимых публичных URL"}
-        try:
-            fallback = await free_web_extract(remaining_urls, max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0)
-        except Exception as exc:
-            fallback = {"failed": [{"url": u, "error": str(exc)} for u in remaining_urls]}
-        errors = {f.get("url"): f.get("error") for f in fallback.get("failed", [])}
-        for page in fallback.get("pages", []):
-            url = page.get("requested_url") or page.get("url")
-            if url in remaining_urls and page.get("content"):
-                pages.append(page)
-                remaining_urls.remove(url)
-        failed_fb.extend({"url": u, "error": errors.get(u) or "empty"} for u in remaining_urls)
-        return {"pages": pages, "failed": failed_fb}
+                log.debug("Blood Browser batch failed: %s", type(exc).__name__)
+        if remaining_urls:
+            try:
+                promote(await free_web_extract(remaining_urls.copy(), max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0))
+            except Exception as exc:
+                for u in remaining_urls:
+                    add_error(u, str(exc))
+        for u in remaining_urls:
+            if u in backups:
+                pages[u] = backups[u]
+        return {
+            "pages": [pages[u] for u in clean_urls if u in pages],
+            "failed": [{"url": u, "error": errors.get(u) or "empty"} for u in clean_urls if u not in pages],
+        }
 
     async def _do_web_crawl(
         self, url: str, instructions: str = "", *, max_depth: int = 2, limit: int = WEB_CRAWL_MAX_PAGES
@@ -2045,6 +2113,17 @@ class WebSuiteMixin:
                         found.append(clean_u)
                         if len(found) >= lim:
                             break
+        if len(found) < min(lim, 5) and blood_browser.available():
+            try:
+                rendered = await blood_browser.extract_links(url, same_host_only=True, limit=lim, timeout_ms=12000)
+                for target in rendered.get("urls", []):
+                    if target not in seen and urlparse(target).hostname == base_host:
+                        seen.add(target)
+                        found.append(target)
+                        if len(found) >= lim:
+                            break
+            except Exception as exc:
+                log.debug("Blood Browser link extraction failed: %s", type(exc).__name__)
         if len(found) < min(lim, 5) and base_host:
             try:
                 q_map = f"site:{base_host} {instructions.strip()[:120]}".strip()

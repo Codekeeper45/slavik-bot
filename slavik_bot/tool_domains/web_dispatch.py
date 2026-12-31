@@ -9,7 +9,7 @@ from typing import Any, Optional
 from ..pinterest import get_pinterest_client, parse_board_ref
 from ..web_documents import evidence
 from ._shared import (
-    MAX_TOOL_OUTPUT_CHARS, WEB_CRAWL_MAX_PAGES, WEB_EXTRACT_MAX_URLS, set_call_ok, set_call_raw_out, wrap_untrusted,
+    MAX_TOOL_OUTPUT_CHARS, WEB_CRAWL_MAX_PAGES, WEB_READ_TOP_MAX, set_call_ok, set_call_raw_out, wrap_untrusted,
 )
 
 WEB_DISPATCH_TOOLS: frozenset[str] = frozenset({
@@ -117,9 +117,9 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
         read_top = args.get("read_top", 0)
         if "providers" in args and not isinstance(args["providers"], list):
             return "unsupported_provider"
-        if "read_top" in args and (type(read_top) is not int or not 1 <= read_top <= WEB_EXTRACT_MAX_URLS):
+        if "read_top" in args and (type(read_top) is not int or not 1 <= read_top <= WEB_READ_TOP_MAX):
             set_call_ok(False)
-            return f"read_top — целое число от 1 до {WEB_EXTRACT_MAX_URLS}."
+            return f"read_top — целое число от 1 до {WEB_READ_TOP_MAX}."
         c.web_searches_in_turn += 1
         q_list = q_list[:6]
         plat_arg = str(args.get("platform") or "").strip().lower()

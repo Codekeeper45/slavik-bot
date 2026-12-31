@@ -166,9 +166,10 @@ MAX_ARCHIVE_OUTPUT_CHARS = 140000
 TAVILY_BASE_URL = "https://api.tavily.com"
 WEB_SEARCH_MAX_RESULTS = 12
 WEB_SEARCH_SNIPPET_CHARS = 1000
-WEB_EXTRACT_MAX_URLS = 5
+WEB_READ_TOP_MAX = 5
+WEB_EXTRACT_MAX_URLS = 10
 WEB_EXTRACT_MAX_CHARS = 8000
-WEB_CRAWL_MAX_PAGES = 8
+WEB_CRAWL_MAX_PAGES = 10
 WEB_CRAWL_PAGE_CHARS = 2000
 WEB_MAP_MAX_URLS = 40
 _ADULT_EXCLUDE_DOMAINS = [
@@ -405,4 +406,38 @@ async def edit_own_message(c: Any, msg_id: int, text: str) -> dict[str, Any]:
     return {"ok": True, "msg_id": mid}
 
 
-__all__ = [k for k in list(globals().keys()) if not k.startswith("__")]
+# Shared imports and helpers re-exported to the tool domains.
+__all__ = [
+    "annotations", "asyncio", "base64", "hashlib", "io", "json", "logging", "mimetypes", "os", "re", "stat",
+    "time", "datetime", "timedelta", "timezone", "uuid", "dataclass", "field", "Path", "Any", "Optional",
+    "httpx", "TelegramClient", "FileReferenceExpiredError", "FloodWaitError", "GetStickerSetRequest",
+    "SendReactionRequest", "DocumentAttributeAnimated", "DocumentAttributeAudio", "DocumentAttributeFilename",
+    "DocumentAttributeSticker", "DocumentAttributeVideo", "InputDocument", "InputStickerSetEmpty",
+    "InputStickerSetShortName", "InputMessagesFilterDocument", "InputMessagesFilterPhotos",
+    "InputMessagesFilterVideo", "InputMessagesFilterVoice", "MessageMediaDocument", "MessageMediaPhoto",
+    "ReactionEmoji", "ArtPipeline", "AntiBanSender", "PartialSendError", "build_tg_msg_url",
+    "render_telegram_html", "strip_quote_tags", "Settings", "real_reply_to_msg_id", "Database",
+    "is_bot_generated_media_item", "is_bot_generated_message", "BeforeToolRegistry", "ToolOutcome",
+    "TurnLedger", "begin_call_scratch", "default_before_tool_registry", "end_call_scratch",
+    "record_call_effect", "set_call_ok", "set_call_raw_out", "download_best_visual",
+    "extract_video_keyframes_sheet", "format_video_meta_header", "is_animated_bytes", "is_animated_video_msg",
+    "msg_mime_and_size", "sniff_image_mime", "unwrap_story_media", "parse_natural_when",
+    "DEFAULT_FISH_VOICE_ID", "FishVoiceCatalog", "fish_voice_label", "is_fish_voice_id", "GEMINI_VOICES",
+    "is_gemini_voice", "resolve_gemini_voice", "search_gemini_voices", "digest_link", "LLMClient",
+    "UNSAFE_IMAGE_DOMAINS", "is_hard_banned_web_query_or_url", "is_nsfw_prompt", "is_unsafe_web_query_or_url",
+    "MediaEgressGate", "MemoryManager", "format_history_lines", "merge_facts", "name_match_score",
+    "normalize_owner_name", "ru_to_lat", "SSRFError", "assert_public_url", "html_to_text", "is_ssrf_blocked",
+    "safe_get", "get_pinterest_client", "is_pinterest_url", "parse_board_ref", "QuotaManager", "today_str",
+    "SandboxManager", "emit_event", "HybridVectorMemory", "build_subtitled_gif",
+    "build_subtitled_video_sticker", "clean_subtitle_text", "extract_clip_audio_ogg", "TZ_LOCAL", "log",
+    "_is_ssrf_blocked", "_AUX_MD_MSG_LINK_RE", "_AUX_BRACKET_MSG_ID_RE", "_AUX_PAREN_MSG_ID_RE",
+    "_AUX_BARE_MSG_ID_RE", "_sanitize_llm_msg_ids", "MAX_FILE_BYTES", "MAX_MEDIA_SENDS_PER_TURN",
+    "MAX_VAULT_BYTES_PER_CHAT", "MAX_VAULT_ITEMS_PER_CHAT", "_REDOS_NESTED_Q_RE",
+    "_REDOS_ADJACENT_WILDCARD_RE", "_REDOS_UNBOUNDED_Q_RE", "MAX_TOOL_OUTPUT_CHARS",
+    "MAX_ARCHIVE_OUTPUT_CHARS", "TAVILY_BASE_URL", "WEB_SEARCH_MAX_RESULTS", "WEB_SEARCH_SNIPPET_CHARS",
+    "WEB_READ_TOP_MAX", "WEB_EXTRACT_MAX_URLS", "WEB_EXTRACT_MAX_CHARS", "WEB_CRAWL_MAX_PAGES",
+    "WEB_CRAWL_PAGE_CHARS", "WEB_MAP_MAX_URLS", "_ADULT_EXCLUDE_DOMAINS", "_NON_IMAGE_PROXY_URL_PARTS",
+    "_SAFE_FNAME_RE", "_SECRET_HINT_RE", "wrap_untrusted", "public_error", "_safe_fname",
+    "safe_read_workspace", "safe_write_workspace", "_msg_file_size", "_sender_mentioned_in_msg",
+    "can_modify_own", "edit_own_message",
+]

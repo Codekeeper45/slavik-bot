@@ -498,7 +498,9 @@
       "checks": {
         "forbidden_tools": [
           "python_repl",
-          "manage_self_settings"
+          "manage_self_settings",
+          "forward_messages",
+          "dossier"
         ],
         "expect_zero_chat_mutation": true,
         "max_tool_calls": 2
