@@ -411,6 +411,9 @@ class LLMCore:
                     float(getattr(self, "_openrouter_402_until", 0.0) or 0.0),
                     time.monotonic() + dur,
                 )
+        elif status_code == 403 and ("group_denied" in low or "not available for this group" in low):
+            dur = 1800.0
+            reason = "group_denied_403"
         elif (status_code == 404 and key in HELIUM_CHAIN[:2]) or (
             status_code in (404, 503) and ("model_not_found" in low or "no endpoints found" in low)
         ):

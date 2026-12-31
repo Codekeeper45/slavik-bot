@@ -16,7 +16,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "python_repl",
-            "description": "КОГДА: Docker /workspace 250МБ, ffmpeg, OCR, clean_plot_label. Не делай glob('/**', recursive=True). api.look, api.batch, render_preview, package_files, inspect_artifact, generate_arts_to_files, send_*, help_api.",
+            "description": "КОГДА: /workspace 250МБ, ffmpeg, OCR, clean_plot_label, без glob('/**'). tts_to_file, stage_media, audio_stats, toster_archive_query, batch_*, look, package_files, send_*, help_api.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -135,7 +135,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_voice",
-            "description": "КОГДА: Fish Audio s3-pro-free/Gemini, песня, speakers, web_search, voice_settings. [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause].",
+            "description": "КОГДА: 1 ГС (Fish Audio s3-pro-free/Gemini, песня, speakers, web_search); файлы→python_repl(tts_to_file). [chuckle],[laugh],[whisper],[sigh],[excited],[sad],[singing],[pause].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1176,9 +1176,10 @@ from ..work_state import EFFORTS, ITEM_STATES, PLAN_STATES
 
 WORK_PLAN = _schema(
     "work_plan",
-    "Временный план автора в этой теме. Изменения по plan_id и expected_revision. "
-    "items — patch по id. done — заявленный статус. Серии в Python: "
-    "api.batch_create(items,title='',plan_id=''), batch_record, batch_record_many, batch_status.",
+    "КОГДА: составной/многошаговый заказ, серия 1..N, загадка/проверка нескольких гипотез или предложенный план "
+    "(state='awaiting_confirmation' + resume_effort='high'). Через next_reasoning_effort='high' повышай глубину "
+    "размышления на следующем шаге (когда режим auto). Изменения по plan_id и expected_revision; items — patch по id. "
+    "Серии в Python: api.batch_create(items,title='',plan_id=''), batch_record_many, batch_status.",
     {
         "action": {"type": "string", "enum": ["create", "read", "update", "suspend", "resume", "close"]},
         "plan_id": {"type": "string"}, "expected_revision": {"type": "integer"},
@@ -1188,6 +1189,6 @@ WORK_PLAN = _schema(
             "status": {"type": "string", "enum": list(ITEM_STATES)}, "expected_count": {"type": "integer"},
             "refs": {"type": "array", "items": {"type": "string"}},
         }}},
-        "next_reasoning_effort": {"type": "string", "enum": list(EFFORTS)},
-        "resume_effort": {"type": "string", "enum": list(EFFORTS)},
+        "next_reasoning_effort": {"type": "string", "enum": list(EFFORTS), "description": "Глубина мышления следующего шага (high — сложный анализ/загадка)."},
+        "resume_effort": {"type": "string", "enum": list(EFFORTS), "description": "Глубина шага 0 при продолжении плана в следующем ходе."},
     }, ["action"])

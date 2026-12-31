@@ -32,8 +32,32 @@ async def test_author_reply_and_one_call_only(db):
         ctx.work_state = await load_work_state(db,ctx)
         assert consume_step_effort(ctx,"auto",0,allow_resume=True) == want
         assert consume_step_effort(ctx,"auto",1,allow_resume=True) == "medium"
+    # In a 1-on-1 DM, immediate sequential follow-up right after proposal_msg_id also inherits resume_effort
+    dm_ex = executor(db, chat=77, actor=77, topic=0, reply=None)
+    dm_ex.ctx.is_dm = True
+    dm_p = await tool(dm_ex, "create", goal="DM план", state="awaiting_confirmation", resume_effort="high")
+    assert await WorkStore(db, dm_ex.ctx.work_state.scope).bind_proposal(dm_p["plan_id"], 1, 200)
+    dm_next = executor(db, chat=77, actor=77, topic=0, reply=None).ctx
+    dm_next.is_dm = True
+    dm_next.msg_id = 202
+    dm_next.work_state = await load_work_state(db, dm_next)
+    assert consume_step_effort(dm_next, "auto", 0, allow_resume=True) == "high"
+    # Farther messages in DM (>4 msgs later) do NOT auto-elevate
+    dm_far = executor(db, chat=77, actor=77, topic=0, reply=None).ctx
+    dm_far.is_dm = True
+    dm_far.msg_id = 220
+    dm_far.work_state = await load_work_state(db, dm_far)
+    assert consume_step_effort(dm_far, "auto", 0, allow_resume=True) == "medium"
     for manual in ("none","minimal","medium","high"):
         assert choose_step_effort(manual,next_reasoning_effort="low",resume_effort="high") == manual
+
+
+def test_403_group_denied_cooldown():
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+    llm = LLMClient(Settings())
+    llm._mark_model_cooldown("custom/gemini-4-neon", 403, '{"error":{"code":"group_denied","message":"The requested model is not available for this group"}}')
+    assert llm._cooldown_remaining("custom/gemini-4-neon") >= 1700.0
 
 
 def test_agent_prompt_and_dynamic_dm_schema():

@@ -600,11 +600,21 @@ def consume_step_effort(ctx, configured, step, default_effort="medium", *, allow
     requested = resume = ""
     if work and work.scope == WorkScope.of(ctx):
         requested, work.next_effort = work.next_effort, ""
-        if allow_resume and step == 0 and ctx.reply_to_id:
-            resume = next((p["resume_effort"] for p in work.plans.values()
-                           if p["state"] == "awaiting_confirmation"
-                           and p["actor_id"] == ctx.sender_id
-                           and p["proposal_msg_id"] == ctx.reply_to_id), "")
+        if allow_resume and step == 0:
+            if ctx.reply_to_id:
+                resume = next((p["resume_effort"] for p in work.plans.values()
+                               if p["state"] == "awaiting_confirmation"
+                               and p["actor_id"] == ctx.sender_id
+                               and p["proposal_msg_id"] == ctx.reply_to_id), "")
+            elif getattr(ctx, "is_dm", False) and int(getattr(ctx, "msg_id", 0) or 0) > 0:
+                now = time.time()
+                cur_mid = int(ctx.msg_id)
+                resume = next((p["resume_effort"] for p in sorted(work.plans.values(), key=lambda x: -float(x.get("updated_at") or 0))
+                               if p["state"] == "awaiting_confirmation"
+                               and p["actor_id"] == ctx.sender_id
+                               and int(p.get("proposal_msg_id") or 0) > 0
+                               and 0 < cur_mid - int(p["proposal_msg_id"]) <= 4
+                               and (now - float(p.get("updated_at") or 0)) <= 600.0), "")
     return choose_step_effort(configured, default_effort=default_effort, step=step,
                               next_reasoning_effort=requested, resume_effort=resume)
 
