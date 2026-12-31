@@ -142,7 +142,9 @@ class LivingEngine:
                    blocks=[b for b in plan.get("blocks", []) if b["from_hour"] <= hour < b["to_hour"]],
                    events=[e for e in plan.get("events", []) if e["hour"] <= hour],
                    arc=arc if arc.get("hour", 24) <= hour else plan.get("previous_arc", {}),
-                   topics=[], wants=plan.get("wants", []))
+                   topics=[], wants=plan.get("wants", []),
+                   wild_idea=str(plan.get("wild_idea") or ""),
+                   curiosity=str(plan.get("curiosity") or ""))
         if not saved:  # `_day_v35` answers `{}` when today's file is missing
             out["_is_fallback"] = True
         return out
@@ -251,10 +253,13 @@ class LivingEngine:
             arc["status"] = "active"
         elif age >= arc["days"] and arc["status"] == "active":
             arc["status"] = "done"
+        wild_idea = LivingEngine._trim_word(str(data.get("wild_idea") or ""), 130)
+        curiosity = LivingEngine._trim_word(str(data.get("curiosity") or ""), 130)
         return dict(schema=2, date=day, blocks=norm_blocks, events=sorted(events, key=lambda e: e["hour"]),
                     arc=dict(arc, goal=LivingEngine._trim_word(arc["goal"], 70), step=LivingEngine._trim_word(arc["step"], 80)),
                     previous_arc=prior, wants=wants, sleep=LivingEngine._trim_word(str(data.get("sleep", "")), 90),
-                    vibe=LivingEngine._trim_word(data["vibe"], 55))
+                    vibe=LivingEngine._trim_word(data["vibe"], 55),
+                    wild_idea=wild_idea, curiosity=curiosity)
 
     async def _generate_v35(self, *, force: bool = False):
         from .persona import SLAVIK_SELF_CORE_V35
@@ -264,12 +269,16 @@ class LivingEngine:
                 return self._visible_day()
             folder = self.daily_dir / "v35"
             today = datetime.fromisoformat(day)
-            recent, yesterday = [], {}
+            recent, recent_ideas, yesterday = [], [], {}
             for n in range(1, 6):
                 date = (today - timedelta(days=n)).date().isoformat()
                 try:
                     old = json.loads((folder / f"{date}.json").read_text())
                     recent.extend(e["detail"] for e in old["events"])
+                    if old.get("wild_idea"):
+                        recent_ideas.append(str(old["wild_idea"]))
+                    if old.get("curiosity"):
+                        recent_ideas.append(str(old["curiosity"]))
                     if n == 1:
                         yesterday = old
                 except (OSError, ValueError, KeyError, TypeError):
@@ -307,16 +316,18 @@ class LivingEngine:
                     + "Если вчера лёг поздно или выдохся — учти это сегодня естественно."
                 )
             prompt = f"""{SLAVIK_SELF_CORE_V35}
-Собери живой день {day}, {weekday}. Будни: учёба, код, арты и заказы. Выходные: игры, музыка, зацепки или догнать дела.
+Собери живой, РАЗНООБРАЗНЫЙ день {day}, {weekday}. Чередуй занятия широко: пет-эксперименты с ИИ/ботами/скриптами, странные находки из сети, игры (инди/стратегии/классика), рисование скетчей/комиксов, кино/аниме/музыка, прогулка или учёба — НЕ превращай каждый день в один и тот же «День сурка».
 Вчерашний сон: {yesterday.get('sleep','')}.{continuity_note}
-ВАЖНО: НЕ копируй вчерашние дела, фразы и настроения (никакого повтора «туплю в окно / вялый» подряд) — меняй ритм и настроения естественно (бодрый, ехидный, увлечённый, злой на кривой баг, задиристый или спокойный).
+ВАЖНО (ЖЁСТКИЙ АНТИ-ПОВТОР): НЕ копируй вчерашние блоки расписания и штампы («кофе остыл», «на паре препод спросил невпопад», «доправляю арт на заказ», «правлю проверку в скрипте», «туплю в окно») — каждый день должен иметь СВОЙ ритм, свежие события и живую пищу для рассказов!
 После ссоры сначала общаешься по делу, тепло возвращается постепенно. Сцен с людьми из чатов не придумывай.
-Не повторяй ситуации последних пяти дней: {recent}. Не сочиняй новостей, отправок, выполнения поручений.
+Не повторяй ситуации последних пяти дней: {recent}. Не повторяй недавние идеи/находки: {recent_ideas}. Не сочиняй новостей, отправок, выполнения поручений.
 Вчерашняя арка: {prior}. Продолжи её на шаг, можно застрять, в последний день заверши или брось.
-Если открытой арки нет, начни одну личную историю на 2–5 дней со статусом active.
+Если открытой арки нет, начни одну личную историю на 2–5 дней со статусом active (например: собрать странный мини-инструмент, пройти хитрый челлендж в игре, нарисовать комикс-серию, починить древний скрипт).
 Строго JSON, все часы целые местные. vibe до 50 знаков, sleep про сон, wants 1–2 желания.
+wild_idea: 1 конкретная свежая обычная или нестандартная идея «а что если…» (до 120 симв., которую Славик крутит в голове сегодня и может предложить в беседе — например, странная механика игры, хитрый скрипт-лайфхак, необычный арт-кроссовер или мысленный эксперимент).
+curiosity: 1 свежая живая мини-история, наблюдение или эксперимент сегодняшнего дня (до 120 симв., не про остывший кофе и не про препода — то, что реально интересно рассказать другу в ответ).
 blocks: 4–6 блоков подряд от 0 до 24 без пробелов с from_hour,to_hour,status(online|idle|dnd|offline),activity,mood.
-events: 2–3 мелких бытовых события с hour (0–23), detail. arc: объект goal, days, hour, step, status (active/done/dropped).
+events: 2–3 живых события с hour (0–23), detail. arc: объект goal, days, hour, step, status (active/done/dropped).
 Только короткие фразы. Не анонсируй будущие события в текущем блоке."""
             try:
                 res = await self.llm.chat_complete([{"role":"user","content":prompt}],
@@ -361,7 +372,11 @@ events: 2–3 мелких бытовых события с hour (0–23), detai
         own: list[str] = []
         if not dl.get("_is_fallback"):
             arc = dl.get("arc") or {}
-            own = [str(e.get("detail") or "") for e in reversed(dl.get("events") or [])]
+            if dl.get("wild_idea"):
+                own.append(f"Идея дня: {dl['wild_idea']}")
+            if dl.get("curiosity"):
+                own.append(f"Наблюдение дня: {dl['curiosity']}")
+            own += [str(e.get("detail") or "") for e in reversed(dl.get("events") or [])]
             own += [f"{arc.get('goal')}: {arc.get('step') or ''}"] if arc.get("goal") else []
             own += [str(w) for w in dl.get("wants") or []]
         return [x.strip() for x in [*self._spark_topics[1], *own] if x.strip()]
@@ -593,7 +608,11 @@ events: 2–3 мелких бытовых события с hour (0–23), detai
             if arc and arc.get("goal"):
                 parts.append(f"{self._trim_word(arc['goal'], 35)}: {self._trim_word(arc.get('step', ''), 45)}")
             parts.append(self._trim_word(event.get("detail", ""), 80))
-            return self._trim_word(" · ".join(filter(None, parts)), 220)
+            if dl.get("wild_idea"):
+                parts.append(f"идея дня: {self._trim_word(str(dl['wild_idea']), 100)}")
+            if dl.get("curiosity"):
+                parts.append(f"зацепка дня: {self._trim_word(str(dl['curiosity']), 100)}")
+            return self._trim_word(" · ".join(filter(None, parts)), 360)
         _, hour, _ = self._today_local()
         blocks = dl.get("blocks") or []
         cur = None

@@ -446,6 +446,7 @@ async def run_turn_gather(self, ts: TurnState) -> None:
     # Cache-optimized split: static system prompt uses ONLY account-wide stickers (KV-stable across chats!)
     account_stickers = [s for s in stickers if int(s.get("chat_scope") or 0) == 0]
     from .memory_sources import origins
+    ts.origins = origins
     ts.voice_sources = []
     if getattr(self, "_historical_shadow", False):
         self._historical_voice = {"profile": ts.mode if ts.automatic else "peak8"}

@@ -420,9 +420,11 @@ async def run_turn_recall(self, ts: TurnState) -> None:
             or should_skip_style_coach_trivial(ts.trigger_text, has_media=_trig_has_media)
         )
         from .turn_context import recall_brief
+        from .memory_sources import origins as _memory_origins
         shared_recall = recall_brief(ts.s1_res)
         if shared_recall:
-            origin_note, ts.voice_sources = await ts.origins(
+            _origins_fn = getattr(ts, "origins", None) or _memory_origins
+            origin_note, ts.voice_sources = await _origins_fn(
                 self.db, ts.s1_res, ts.chat_id, ts.msg_id, time.time()
             )
             if origin_note:
@@ -643,4 +645,4 @@ async def run_turn_recall(self, ts: TurnState) -> None:
                 log.warning("StyleCoach pre-turn error: %s", exc)
                 ts.style_coach_res = {"ok": False, "error_kind": "error", "error": type(exc).__name__}
     except Exception as m3_e:
-        log.debug("Memory3/StyleCoach pre-turn step skipped: %s", m3_e)
+        log.warning("Memory3/StyleCoach pre-turn step skipped: %s: %s", type(m3_e).__name__, m3_e)
