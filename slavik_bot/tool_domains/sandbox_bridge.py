@@ -1133,15 +1133,22 @@ class SandboxBridgeMixin:
                 prov, voice = global_prov or "edge", raw_v
             from ..tools import VoiceRenderService
             service = VoiceRenderService(c, target_for(c))
-            ogg, tts_meta = await service.render(
-                txt,
-                provider=prov,
-                voice=voice,
-                style=str(args.get("style") or ""),
-                scene=str(args.get("scene") or ""),
-                pace=str(args.get("pace") or ""),
-                accent=str(args.get("accent") or ""),
-            )
+            try:
+                ogg, tts_meta = await service.render(
+                    txt,
+                    provider=prov,
+                    voice=voice,
+                    style=str(args.get("style") or ""),
+                    scene=str(args.get("scene") or ""),
+                    pace=str(args.get("pace") or ""),
+                    accent=str(args.get("accent") or ""),
+                    **({"exact_voice": True} if explicit_v else {}),
+                )
+            except Exception as exc:
+                if not explicit_v:
+                    raise
+                return dict(ok=False, error="synthesis_failed", reason=public_error(exc), provider=prov,
+                            voice_id=voice, requested_voice=explicit_v)
             provider = tts_meta.get("provider") or prov
             actual = tts_meta.get("voice") or voice
             model = tts_meta.get("model") or (c.settings.fish_audio_model if provider == "fish" else provider)

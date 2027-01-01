@@ -87,7 +87,9 @@ class LLMSpeech(LLMCore):
         accent: str = "",
         speakers: Optional[list[dict[str, str]]] = None,
         meta_out: Optional[dict[str, Any]] = None,
+        exact_voice: bool = False,
     ) -> bytes:
+        """`exact_voice`: this voice or the provider's own error. Another voice would be thrown away after 5-6 s anyway."""
         from .fish_voice import is_fish_voice_id
 
         raw_txt = (text or "").strip()
@@ -296,6 +298,8 @@ class LLMSpeech(LLMCore):
                 raw_audio = content_f
                 ext = "ogg"
             except Exception as e:
+                if exact_voice:
+                    raise
                 log.warning("Fish Audio TTS (%s) failed, falling back to Gemini/Edge: %s", fish_model, e)
 
         # 2. Gemini 3.8 / 3.1 Flash TTS (multi-key rotation + 30 voices + 2-speaker scripts)
@@ -316,7 +320,7 @@ class LLMSpeech(LLMCore):
                 log.info("Gemini TTS OK: model=%s voice=%s bytes=%d", mdl, v_lbl, len(ogg))
                 return ogg
             except Exception as e:
-                if speakers:
+                if speakers or exact_voice:
                     raise
                 log.warning("Gemini TTS failed, falling back to backup TTS: %s", e)
 
@@ -339,10 +343,12 @@ class LLMSpeech(LLMCore):
                 raw_audio = r.content
                 ext = "mp3"
             except Exception as e:
+                if exact_voice:
+                    raise
                 log.warning("Grok TTS failed, falling back: %s", e)
 
         # Single unified Gemini TTS fallback before unauthenticated edge-tts (NEVER called twice!)
-        if raw_audio is None and not tried_gemini and self.gemini_tts.available:
+        if raw_audio is None and not tried_gemini and not exact_voice and self.gemini_tts.available:
             tried_gemini = True
             try:
                 ogg, v_lbl, mdl = await self.gemini_tts.synthesize_ogg(
@@ -363,13 +369,14 @@ class LLMSpeech(LLMCore):
             if vc and vc.startswith(("ru-", "kk-", "uk-", "en-")):
                 attempts.append((vc, {}))
             # Put verified working multilingual/regional voices first so fallback is instant
-            attempts.extend([
-                ("kk-KZ-DauletNeural", {}),
-                ("en-US-AvaMultilingualNeural", {}),
-                ("kk-KZ-AigulNeural", {}),
-                ("ru-RU-DmitryNeural", {}),
-                ("ru-RU-SvetlanaNeural", {}),
-            ])
+            if not exact_voice:
+                attempts.extend([
+                    ("kk-KZ-DauletNeural", {}),
+                    ("en-US-AvaMultilingualNeural", {}),
+                    ("kk-KZ-AigulNeural", {}),
+                    ("ru-RU-DmitryNeural", {}),
+                    ("ru-RU-SvetlanaNeural", {}),
+                ])
             seen = set()
             last_err: Optional[Exception] = None
             for ev, kw in attempts:
@@ -392,7 +399,7 @@ class LLMSpeech(LLMCore):
                     last_err = ee
                     log.debug("edge-tts voice %s failed: %s", ev, ee)
             if not raw_audio:
-                raise RuntimeError(f"TTS недоступен: {last_err}")
+                raise RuntimeError(f"TTS недоступен: {last_err or f'голоса {vc} нет у подключённых провайдеров'}")
 
         with tempfile.TemporaryDirectory() as td:
             inp = Path(td) / f"in.{ext}"

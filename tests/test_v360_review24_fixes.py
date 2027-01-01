@@ -59,12 +59,12 @@ async def test_r24_1_per_request_quota_everywhere_and_eta_and_exhausted_check(tm
         assert ex is True
         assert rsn in ("user_daily_msg_limit", "user_5h_msg_limit")
 
-        # 3. Exhaust chat art limit and verify compact quota hint explicitly warns NOT to call generate_art
+        # 3. Exhaust chat art limit: the compact quota hint says it is spent and that generate_art will refuse (a fact, no order)
         assert (await qm.check_and_consume(cid, 102, kind="art")).allowed is True
         assert (await qm.check_and_consume(cid, 102, kind="art")).allowed is True
         hint = await qm.format_compact_quota_hint(cid, 103)
         assert "0/2" in hint
-        assert "НЕ вызывай generate_art" in hint
+        assert "generate_art вернёт отказ" in hint and "НЕ вызывай" not in hint
     finally:
         await db.close()
 

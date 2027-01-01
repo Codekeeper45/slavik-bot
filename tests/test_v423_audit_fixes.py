@@ -566,3 +566,169 @@ async def test_a_clip_goes_only_where_it_is_seen(tmp_path, chosen):
     assert seen["visual_status"] == "observed" and seen["native_video"] and seen["model"] == "opencode-go/muse-ember-1.1"
     assert [(url.split("/v1")[0] == "https://custom.test", kinds) for url, kinds in asked] == [(False, ["text", "file"])]
     assert not llm._cooldown_remaining("custom/muse-ember-1.1"), "the picture model must stay available"
+
+
+def _executor(db, llm, *, chat_id=-5, sender_id=7, **extra):
+    """The real executor on a real base. Only Telegram is made up, and it accepts every file."""
+    from slavik_bot.quotas import QuotaManager
+    from slavik_bot.tools import ToolContext
+
+    sent = []
+
+    async def send_file_safe(_client, to, file, **_kw):
+        sent.append((to, file.getvalue()))
+        return 900 + len(sent)
+
+    chat = {"chat_id": chat_id, "enabled": 1, "allow_voice": 1, "allow_art": 1, "allow_stickers": 1}
+    ctx = ToolContext(client=None, db=db, llm=llm, memory=None, memory_engine=MemoryEngine(db), quotas=QuotaManager(db, owner_id=1),
+                      sender=SimpleNamespace(send_file_safe=send_file_safe), art=SimpleNamespace(), sandbox=None,
+                      fish=SimpleNamespace(available=bool(llm.settings.fish_audio_api_key)), settings=llm.settings,
+                      chat=chat, chat_id=chat_id, msg_id=50, sender_id=sender_id, sender_name="Аня",
+                      is_owner_verified=False, **extra)
+    return ToolExecutor(ctx), sent
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_voice_is_used_or_refused_with_the_real_reason(tmp_path, monkeypatch):
+    """#9903 waited 5-6 s for a voice nobody asked for and threw it away. Free Edge voices always ended like that."""
+    import httpx
+
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    speech = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-f", "wav", "-"],
+                            check=True, capture_output=True).stdout
+    llm = LLMClient(Settings(db_path=tmp_path / "s.db", fish_audio_api_key="f", google_genai_api_keys=("g",), owner_id=1))
+    read_by = []
+
+    async def fish(url, **_kw):
+        read_by.append("fish")
+        return httpx.Response(402, json={"message": "Insufficient Balance"}, request=httpx.Request("POST", url))
+
+    async def gemini(_text, *, voice, **_kw):
+        read_by.append("gemini")
+        return b"OggS" + b"\0" * 400, voice, "gemini-tts"
+
+    class Edge:
+        def __init__(self, _text, voice, **_kw):
+            read_by.append(voice)
+
+        async def stream(self):
+            yield {"type": "audio", "data": speech}
+
+    llm._http.post, llm.gemini_tts.synthesize_ogg = fish, gemini
+    monkeypatch.setattr("edge_tts.Communicate", Edge)
+    db = Database(tmp_path / "s.db")
+    await db.connect()
+    try:
+        ex, sent = _executor(db, llm)
+        refused = await ex.execute("send_voice", {"text": "раз", "voice_id": "bc8eb8dcdc184763b0a769ee03275724"})
+        assert "402" in refused and "fish" in refused and not ex.ctx.last_tool_ok and not sent
+        assert set(read_by) == {"fish"}
+
+        ex, sent = _executor(db, llm)
+        read_by.clear()
+        said = [await ex.execute("send_voice", {"text": text, "voice_id": voice}) for text, voice in (
+            ("два", "ru-RU-DmitryNeural"), ("три", "ru-RU-SvetlanaNeural"), ("четыре", "ru-RU-SvetlanaNeural"))]
+        assert read_by == ["ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural", "ru-RU-SvetlanaNeural"] and len(sent) == 3
+        assert ["same_as_previous_voice=True" in s for s in said] == [False, False, True]
+
+        # nobody chose a voice: the chat still hears something when Fish is down
+        ex, sent = _executor(db, llm)
+        read_by.clear()
+        assert "доставлено" in await ex.execute("send_voice", {"text": "пять"})
+        assert read_by[-1] == "gemini" and len(sent) == 1
+    finally:
+        await db.close()
+        await llm.close()
+
+
+@pytest.mark.asyncio
+async def test_a_batch_is_cut_short_only_where_it_would_flood_people(tmp_path):
+    """#9909: the fifth of five files a person had asked for in private never came."""
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    llm = LLMClient(Settings(db_path=tmp_path / "m.db"))
+    db = Database(tmp_path / "m.db")
+    await db.connect()
+    try:
+        for place, allowed in ({"chat_id": -5}, 4), ({"chat_id": 7, "is_dm": True}, 6), ({"chat_id": -5, "project_runtime": object()}, 6):
+            ex, _ = _executor(db, llm, **place)
+            went = 0
+            for _ in range(6):
+                try:
+                    ex._consume_media_send()
+                    went += 1
+                except RuntimeError as exc:
+                    assert "уже ушло 4" in str(exc)
+            assert went == allowed, place
+    finally:
+        await db.close()
+        await llm.close()
+
+
+@pytest.mark.asyncio
+async def test_a_number_in_the_words_is_not_a_message(tmp_path):
+    """#9990: "11 голоса" answered with the history of message 11."""
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    llm = LLMClient(Settings(db_path=tmp_path / "h.db"))
+    db = Database(tmp_path / "h.db")
+    await db.connect()
+    try:
+        await db.save_message(-5, 11, 7, "Аня", "anya", None, "всем привет")
+        ex, _ = _executor(db, llm)
+        for words, is_message in ("11 голоса", False), ("#11", True), ("11", True), ("msg_id=11", True), ("картинка #11, где она", True):
+            found = await ex.execute("recall", {"lane": "artifact_history", "query": words})
+            assert ("всем привет" in found) == is_message, (words, found)
+    finally:
+        await db.close()
+        await llm.close()
+
+
+@pytest.mark.asyncio
+async def test_a_group_never_learns_whose_plan_is_unlimited(tmp_path):
+    """#10151 told the whole group about "your unlimited plan"."""
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+    from slavik_bot.quotas import QuotaManager
+
+    llm = LLMClient(Settings(db_path=tmp_path / "q.db"))
+    db = Database(tmp_path / "q.db")
+    await db.connect()
+    try:
+        quotas = QuotaManager(db, owner_id=1)
+        await db.upsert_chat(-5, "Группа")
+        await db.update_chat(-5, daily_msg_limit=0, daily_art_limit=0, art_cooldown_sec=0)
+        assert await quotas.format_compact_quota_hint(-5, 1) == ""
+        await db.update_chat(-5, daily_msg_limit=50, daily_art_limit=2, strict_hard_limits=1)
+        line = await quotas.format_compact_quota_hint(-5, 1)
+        assert line.startswith("СТРОГИЙ бюджет чата 0/50") and "осталось 2/2" in line
+        ex, _ = _executor(db, llm, sender_id=1)
+        for shown in (line, await quotas.format_user_status(-5, 1, "Embro"), await ex.execute("check_my_quota", {})):
+            assert "OWNER" not in shown and "безлимит" not in shown, shown
+        assert "безлимит" in await quotas.format_compact_quota_hint(1, 1)
+
+        for _ in range(2):
+            assert (await quotas.check_and_consume(-5, 7, "art")).allowed
+        for person in (1, 8):
+            line = await quotas.format_compact_quota_hint(-5, person)
+            assert "исчерпан до 00:00" in line and "НЕ вызывай" not in line and "экономь" not in line
+    finally:
+        await db.close()
+        await llm.close()
+
+
+@pytest.mark.asyncio
+async def test_a_picture_order_answers_with_facts_only(tmp_path):
+    """The answer named another tool, so five turns spent 34 000 tokens each asking about the order just made."""
+    from tests.test_wave1_fixes import _make_ctx
+
+    ex = ToolExecutor(_make_ctx(tmp_path, sender_mock=SimpleNamespace()))
+    made = await ex.execute("generate_art", {"prompt": "кот", "participant_names": ["Аня"]})
+    assert "аватар Аня" in made and "background_task" not in made and ex.ctx.last_tool_ok
+    ex.ctx.art_jobs_spawned_in_turn = 6
+    over = await ex.execute("generate_art", {"prompt": "ещё один кот"})
+    assert "Заказ не запущен" in over and "предлож" not in over and not ex.ctx.last_tool_ok

@@ -205,7 +205,8 @@ async def handle_memory_tool(
                 explicit_mid = int(raw_mid_arg or 0)
             except (TypeError, ValueError):
                 explicit_mid = 0
-            mid_m = re.search(r"#?(\d{2,10})", q_m)
+            # A number is a message only when written as one: "11 голоса" asked for the history of message 11.
+            mid_m = re.search(r"(?:#|msg_id\s*[=:]\s*)(\d{2,10})", q_m) or re.fullmatch(r"\s*(\d{2,10})\s*", q_m)
             reply_mid = int(getattr(c, "reply_to_id", 0) or getattr(c, "reply_to_msg_id", 0) or 0)
             target_mid = explicit_mid or (int(mid_m.group(1)) if mid_m else 0) or reply_mid
             gaps: list[str] = []

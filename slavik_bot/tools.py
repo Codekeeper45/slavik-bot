@@ -489,8 +489,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
     def _check_media_send_budget(self) -> None:
         """Check per-turn outgoing media cap BEFORE sending (does not consume on failure)."""
         c = self.ctx
-        if not c.is_owner and c.media_sends_in_turn >= MAX_MEDIA_SENDS_PER_TURN:
-            raise RuntimeError(f"Лимит медиа за один ответ исчерпан ({MAX_MEDIA_SENDS_PER_TURN}). Не спамь чат.")
+        # The limit keeps a public chat from being flooded. A private chat and a project have nobody to flood.
+        if not (c.is_owner or c.is_dm or c.project_runtime) and c.media_sends_in_turn >= MAX_MEDIA_SENDS_PER_TURN:
+            raise RuntimeError(f"Файл не отправлен: в групповом чате за один ответ уходит до {MAX_MEDIA_SENDS_PER_TURN} "
+                               f"медиа, уже ушло {c.media_sends_in_turn}.")
 
     def _record_media_send(self) -> None:
         """Record a completed outgoing media send."""
@@ -1444,7 +1446,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         scene = scene or defaults.get("scene", "")
         pace = pace or defaults.get("pace", "")
         accent = accent or defaults.get("accent", "")
-        explicit_v = (voice_id or "").strip()
+        explicit_v, voice_before = (voice_id or "").strip(), c.last_voice_id_in_turn
         # A 1-speaker list is a single voice, not a multi-speaker dialogue — unwrap cleanly so display/meta keeps the real voice name.
         if speakers and isinstance(speakers, list) and len(speakers) == 1 and isinstance(speakers[0], dict):
             _sp0 = speakers[0]
@@ -1550,7 +1552,8 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
 
         async def _synthesize_now() -> tuple[Optional[bytes], dict[str, Any]]:
             return await service.render(txt, provider=prov, voice=voice, style=eff_style,
-                                        scene=scene, pace=pace, accent=accent, speakers=speakers)
+                                        scene=scene, pace=pace, accent=accent, speakers=speakers,
+                                        **({"exact_voice": True} if explicit_v and not speakers else {}))
 
         if _is_long_async_tts:
             self._consume_media_send()
@@ -1618,7 +1621,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     )
                 except Exception as _bg_e:
                     log.warning("Async TTS job %s failed: %s", _tts_op_id, _bg_e)
-                    _ops_reg.update(_tts_op_id, status="failed", stage="error", note=str(_bg_e)[:140])
+                    _ops_reg.update(_tts_op_id, status="failed", stage="error", note=public_error(_bg_e)[:140])
 
             _bg_t = asyncio.create_task(_bg_tts_job())
             _ops_reg.bind_task(_tts_op_id, _bg_t)
@@ -1657,10 +1660,10 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                     ogg, tts_meta = await _synthesize_now()
             else:
                 ogg, tts_meta = await _synthesize_now()
-        except Exception:
+        except Exception as exc:
             if _ops_reg is not None:
-                _ops_reg.update(_tts_op_id, status="failed", stage="synthesis_error")
-            raise
+                _ops_reg.update(_tts_op_id, status="failed", stage="synthesis_error", note=public_error(exc)[:140])
+            raise RuntimeError(f"Синтез не отправлен. {prov}, голос {voice}: {public_error(exc)}") from exc
         if _ops_reg is not None:
             _ops_reg.update(_tts_op_id, status=("done" if ogg else "failed"), stage=("synthesized" if ogg else "empty"))
         from . import flight
@@ -1722,8 +1725,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 recipient_msg_id=int(c.delivery_reply or 0),
                 note=prov_tag,
             )
-        prev_vid_turn = str(getattr(c, "last_voice_id_in_turn", "") or "")
-        same_as_prev_voice = bool(prev_vid_turn and eff_voice_id and str(prev_vid_turn) == str(eff_voice_id))
+        same_as_prev_voice = bool(voice_before and voice_before == eff_voice_id)
         c.last_voice_id_in_turn = str(eff_voice_id or "")
         echo_bits = [
             f"msg_id=#{sent_id or 0}",

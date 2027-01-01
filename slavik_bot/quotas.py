@@ -875,6 +875,8 @@ class QuotaManager:
 
     async def format_user_status(self, chat_id: int, user_id: int, display_name: str = "") -> str:
         snap = await self.evaluate_quota(chat_id, user_id)
+        if snap.is_owner_unlimited and not snap.is_dm:
+            return "Без личных ограничений по сообщениям, картинкам и песням в этом чате"
         if snap.is_owner_unlimited:
             return "Тариф: <b>OWNER</b> (безлимит по сообщениям, картинкам и песням)"
         exp_txt = f" (до {datetime.fromtimestamp(snap.expires_at, TZ_LOCAL).strftime('%d.%m.%Y')})" if snap.expires_at else ""
@@ -1137,21 +1139,22 @@ class QuotaManager:
             chat_part = ""
             if not snap.is_dm and snap.chat_msg_cap > 0:
                 chat_part = (
-                    f", СТРОГИЙ бюджет чата {snap.chat_msg_used}/{snap.chat_msg_cap} (ост {snap.chat_msg_remaining}, экономь сообщения!)"
+                    f", СТРОГИЙ бюджет чата {snap.chat_msg_used}/{snap.chat_msg_cap} (ост {snap.chat_msg_remaining})"
                     if snap.strict_hard
                     else f", бюджет чата {snap.chat_msg_used}/{snap.chat_msg_cap}"
                 )
             if not snap.is_dm and snap.chat_art_cap > 0:
                 if snap.chat_art_remaining == 0:
-                    chat_part += f", GPT Image на чат 0/{snap.chat_art_cap} (ОБЩИЙ ЛИМИТ АРТОВ ЧАТА ИСЧЕРПАН до 00:00 UTC+5 — НЕ вызывай generate_art!)"
+                    chat_part += f", GPT Image на чат 0/{snap.chat_art_cap} (общий лимит артов чата исчерпан до 00:00 UTC+5, generate_art вернёт отказ)"
                 else:
                     chat_part += f", GPT Image на чат осталось {snap.chat_art_remaining}/{snap.chat_art_cap}"
             if snap.is_owner_unlimited:
-                return f"OWNER безлимит{chat_part}"
+                # #10151: "despite your unlimited plan", said to the whole group. There only the chat's own numbers count.
+                return "OWNER безлимит" if snap.is_dm else chat_part.removeprefix(", ")
             w_part = f", 5ч {snap.w5h_used}/{snap.w5h_cap}" if snap.w5h_cap != snap.msg_cap else ""
             mu_part = f", песни {snap.music_used}/{snap.music_cap}" if snap.allow_music else ""
             u_art_note = (
-                "личный лимит артов 0 — НЕ вызывай generate_art!"
+                "личный лимит артов исчерпан, generate_art вернёт отказ"
                 if snap.art_remaining == 0
                 else f"личный остаток GPT Image {snap.art_remaining}"
             )

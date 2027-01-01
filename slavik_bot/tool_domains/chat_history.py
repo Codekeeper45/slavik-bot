@@ -1246,7 +1246,7 @@ class ChatHistoryMixin:
                 return "Ошибка: ambiguous — найдено несколько участников."
             except Exception:
                 return "Ошибка: unresolved — участник не найден."
-        hide_owner = bool(int(c.chat_id) < 0 and not c.is_owner)
+        hide_owner = int(c.chat_id) < 0
         return await c.quotas.format_user_status_plain(
             c.chat_id,
             uid,

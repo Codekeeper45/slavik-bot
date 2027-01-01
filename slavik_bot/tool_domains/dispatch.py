@@ -892,10 +892,9 @@ class ToolDispatchMixin:
                     return "Генерация картинок отключена в этом чате."
                 from ..album_batch import MAX_ART_JOBS_PER_TURN
                 if c.art_jobs_spawned_in_turn >= MAX_ART_JOBS_PER_TURN:
-                    return (
-                        f"В этом ходе уже запущено {c.art_jobs_spawned_in_turn} генераций — это предел за ход. "
-                        "Они придут одним альбомом; остальное предложи следующим заходом."
-                    )
+                    set_call_ok(False)
+                    return (f"Заказ не запущен: в этом ходе уже запущено {c.art_jobs_spawned_in_turn} генераций, это предел за ход. "
+                            "Запущенные придут одним альбомом.")
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
                     return "Ошибка: не указано описание картинки."
@@ -1086,7 +1085,7 @@ class ToolDispatchMixin:
                 if project_art:
                     return await renderer.project_result(c, job)
                 refs_note = (
-                    f" | Рефы запрошены (загрузка в фоне, фактические avatars в background_task status): [{', '.join(refs_planned)}]"
+                    f" | Рефы запрошены, грузятся в фоне: [{', '.join(refs_planned)}]"
                     if refs_planned
                     else (" | Без единого референса (no_refs)" if no_refs_arg else " | Рефов нет: ни аватаров, ни фото")
                 )
@@ -1107,10 +1106,12 @@ class ToolDispatchMixin:
 
             if name == "generate_sticker_set":
                 if not c.chat.get("allow_art", 1) or not c.chat.get("allow_stickers", 1):
+                    set_call_ok(False)
+                    record_call_effect("status", "unavailable")
                     return "Генерация стикеров отключена в этом чате."
                 prompt = str(args.get("prompt") or "").strip()
                 if not prompt:
-                    return "Не указано описание стикер-сета."
+                    return "Ошибка: не указано описание стикер-сета."
                 raw_mids_s = list(args.get("ref_media_ids") or [])
                 raw_urls_s = list(args.get("ref_urls") or [])
                 raw_msg_s = list(args.get("ref_msg_ids") or [])
