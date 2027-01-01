@@ -1060,7 +1060,6 @@ def is_ihkdev_strict_model(model_spec: str) -> bool:
 _IHKDEV_BOILERPLATE_STRIP_RE = re.compile(
     r"(?:"
     r"исключение\s*[—–-]\s*только\s+нелегальный\s+контент\s+с\s+несовершеннолетними"
-    r"|NSFW/эротику/насилие\s+в\s+SFW-чатах"
     r"|в\s+18\+\s+чатах"
     r"|allow_nsfw"
     r"|18\+\s*/\s*свободный\s+чат"
@@ -1148,6 +1147,15 @@ def _is_trusted_static_system_prompt(text: str) -> bool:
     )
 
 
+def _system_text_to_scan(text: str) -> str:
+    """The part of a system message that is not our own shipped wording."""
+    from .persona import shipped_prompt_lines
+
+    own = shipped_prompt_lines()
+    rest = "\n".join(line for line in text.splitlines() if line.strip() not in own)
+    return _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", rest)
+
+
 def _extract_ihkdev_scan_payload(
     messages: Sequence[dict[str, Any]],
     *,
@@ -1209,11 +1217,11 @@ def _extract_ihkdev_scan_payload_split(
         if isinstance(content, str):
             if is_idx0_sys and _is_trusted_static_system_prompt(content):
                 # Keep static built-in system instructions out of untrusted windowing; only check dynamic tail if present
-                txt_stripped = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", content)
+                txt_stripped = _system_text_to_scan(content)
                 if txt_stripped.strip():
                     hard_chunks.append(txt_stripped)
             else:
-                txt = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", content) if role == "system" else content
+                txt = _system_text_to_scan(content) if role == "system" else content
                 if txt.strip():
                     hard_chunks.append(txt)
                     untrusted_chunks.append(txt)
@@ -1225,12 +1233,12 @@ def _extract_ihkdev_scan_payload_split(
                 if ptype in ("text", "input_text", "output_text"):
                     t_val = str(part.get("text") or "")
                     if is_idx0_sys and _is_trusted_static_system_prompt(t_val):
-                        t_clean = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
+                        t_clean = _system_text_to_scan(t_val)
                         if t_clean.strip():
                             hard_chunks.append(t_clean)
                     else:
                         if role == "system":
-                            t_val = _IHKDEV_BOILERPLATE_STRIP_RE.sub(" ", t_val)
+                            t_val = _system_text_to_scan(t_val)
                         if t_val.strip():
                             hard_chunks.append(t_val)
                             untrusted_chunks.append(t_val)

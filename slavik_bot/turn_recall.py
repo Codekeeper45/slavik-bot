@@ -240,6 +240,13 @@ async def run_turn_recall(self, ts: TurnState) -> None:
     ts.dyn_ctx = ""  # associations and source provenance appended after the base context
     ts.affect = TurnAffect()
     ts._sc_mode = DEFAULT_STYLE_COACH_MODE
+    # The reply loop needs the route even when recall below fails.
+    ts._eff_primary_now = str(ts.model or "").strip()
+    if hasattr(self.llm, "effective_dialogue_route"):
+        try:
+            ts._eff_primary_now = self.llm.effective_dialogue_route(ts._eff_primary_now)
+        except Exception:
+            pass
     ts._pre_marks.append(("coach_settings", time.monotonic()))
     ts.pre_turn_db_only_ms = int((time.monotonic() - ts._pre_t0) * 1000)
     try:
@@ -381,12 +388,6 @@ async def run_turn_recall(self, ts: TurnState) -> None:
             (_trig_row_m and (_trig_row_m.get("media_type") or _trig_row_m.get("media_desc")))
             or _tgt_has_media
         )
-        ts._eff_primary_now = str(ts.model or "").strip()
-        if hasattr(self.llm, "effective_dialogue_route"):
-            try:
-                ts._eff_primary_now = self.llm.effective_dialogue_route(ts._eff_primary_now)
-            except Exception:
-                pass
         _spark_direct_voice = (
             bool(ts.chat.get("allow_nsfw", 0))
             and ts._is_slavik_persona

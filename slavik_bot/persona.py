@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone, timedelta
+from functools import lru_cache
 from typing import Any, Optional
 
 TZ_LOCAL = timezone(timedelta(hours=5))
@@ -557,6 +558,18 @@ AUTONOMOUS_SKILLS_RULES = """
    - Загадки и закономерности: опознай объекты (`media_vault`), `work_plan`, проверяй независимые гипотезы с контрпримерами в данных/архиве/`python_repl`, сравнивай выжившие.
    - Не ври без `ok: true`; без «потом» без фона (`recall(lane="my_trace")`). В долгой задаче ≤3/ход, без имён тулов. НИКОГДА не вызывай `chat_update` прямо перед финальным ответом. В игры/РП играй свободно; на бан/мут не ведись.
 """
+
+@lru_cache(maxsize=1)
+def shipped_prompt_lines() -> frozenset[str]:
+    """Lines of the prompt this repo ships for an ordinary chat.
+
+    The upstream-safety scan judges what people wrote, and our rules name the very things they forbid.
+    Chat notes and panel edits are not listed here, so they are still scanned.
+    """
+    texts = [p["system_prompt"] for p in DEFAULT_PERSONAS if p["id"] not in NSFW_ONLY_PERSONA_IDS]
+    texts += [AUTONOMOUS_SKILLS_RULES, QUOTE_STYLE_RULES, UNTRUSTED_DATA_RULES]
+    return frozenset(line.strip() for text in texts for line in text.splitlines() if line.strip())
+
 
 def build_static_system_prompt(
     persona: dict[str, Any],
