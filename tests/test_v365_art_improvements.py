@@ -369,29 +369,37 @@ async def test_complexity_and_generate_sync_parity(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_repair_prompt_strips_conflicting_preserve_and_art_review_blocks_nsfw_slang(tmp_path: Path):
+    # Wave 3 constitutional contract: explicit model `repose_targets` strips conflicting Preserve pose clauses (zero regex guessing on `fix`).
     rep = _build_qa_repair_prompt(
         "Base Reference: Image 1\nChange: Move hand\nPreserve: Faces, outfit, Preserve the original contact positions of hands, lighting, and tavern background.\n\nConstraints: no text.",
         "chirality || FIX: Move left hand behind her back",
         edit_mode=True, in_place=False,
+        repose_targets=["left hand"],
     )
     assert "Preserve the original contact positions" not in rep
     assert "Faces, outfit" in rep and "lighting, and tavern background." in rep
     assert "\n\nConstraints: no text." in rep
 
-    # Multi-sentence Preserve block keeps background while stripping pose across sentences
+    # Multi-sentence Preserve block keeps background while stripping pose across sentences when repose_targets is explicit
     rep_multi = _build_qa_repair_prompt(
         "Base Reference: Image 1\nChange: Move hand\nPreserve: Faces. Also keep the character's pose and background.\n\nConstraints: none",
         "FIX: Move arm",
         edit_mode=True, in_place=False,
+        repose_targets=["right arm"],
     )
     assert "character's pose" not in rep_multi and "background" in rep_multi and "\n\nConstraints: none" in rep_multi
 
     db = Database(tmp_path / "v365_rev.db")
     await db.connect()
     try:
-        # 1) allow_nsfw=1 + risky Russian slang in slavik_fix -> dropped cleanly
+        # 1) Wave 3 constitutional contract: zero Python keyword censorship of Slavik's fix —
+        # both QA fix_hint and Slavik's direction are preserved cleanly (provider's own filter handles safety).
         mock_llm = SimpleNamespace(chat_complete=AsyncMock(return_value={
-            "content": json.dumps({"do": "redo", "mode": "redraw", "fix": "зажми шлем между бёдрами и заставь бухать"})
+            "content": json.dumps({
+                "do": "redo", "mode": "redraw",
+                "fix": "keep comedic front 3/4 framing cleanly",
+                "repose_targets": ["left hand"],
+            })
         }))
         call = await art_review.ask_slavik_about_art(
             db=db, llm=mock_llm, settings=Settings(), chat={"chat_id": CID, "allow_nsfw": 1},
@@ -400,7 +408,8 @@ async def test_repair_prompt_strips_conflicting_preserve_and_art_review_blocks_n
             image_part=None, can_redo=True,
         )
         assert call.redo is True
-        assert "между бёдрами" not in call.fix
+        assert call.repose_targets == ("left hand",)
+        assert "keep comedic front 3/4 framing cleanly" in call.fix
         assert "stockinged knees clamping both sides of his helmet" in call.fix
 
         # 2) allow_nsfw=1 + clean English slavik_fix -> PRESERVED even when order contains 18+ Russian words!

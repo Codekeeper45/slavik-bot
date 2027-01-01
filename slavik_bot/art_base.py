@@ -991,9 +991,12 @@ def _build_qa_repair_prompt(
     edit_mode: bool = False,
     in_place: bool = False,
     ref_labels: Optional[list[str]] = None,
+    repose_targets: Optional[Sequence[str]] = None,
+    preserve_ids: Optional[Sequence[str]] = None,
 ) -> str:
     """Build a direct, front-loaded repair prompt so the image model applies the fix visibly.
-    `in_place=True`: Image #1 is the finished render, `ref_labels` name only the references chosen for this fix, `prompt` is not used."""
+    `in_place=True`: Image #1 is the finished render, `ref_labels` name only the references chosen for this fix, `prompt` is not used.
+    Explicit `repose_targets` / `preserve_ids` come from the model (zero regex intent guessing on `hint`)."""
     raw_h = re.sub(r"\s+", " ", str(hint or "")).strip()
     if "|| FIX:" in raw_h:
         prob_p, fix_p = (s.strip() for s in raw_h.split("|| FIX:", 1))
@@ -1001,16 +1004,23 @@ def _build_qa_repair_prompt(
     else:
         fix_clean = raw_h
     base = str(prompt or "").strip()
-    needs_limb_repose = bool(_LIMB_REPOSE_FIX_RE.search(fix_clean))
+    explicit_repose = [str(x).strip() for x in (repose_targets or ()) if str(x).strip()]
+    explicit_preserve = [str(x).strip() for x in (preserve_ids or ()) if str(x).strip()]
     if in_place:
         # The scene prompt stays out on purpose. In #840198 it still said "Change: add these participants", so fixing one letter
         # ran the whole edit again over the finished picture: 89% of it changed, a tree, a moustache and a cap were gone.
         # Same order on the same base, 01.01: 90% changed with the scene prompt and seven pictures, 10% with this text and one.
+        preserve_line = (
+            "Preserve: " + ", ".join(explicit_preserve) + "; keep all other unaffected people, objects, framing, lighting, colours and rendering intact."
+            if explicit_preserve else
+            "Preserve: everything else in Image #1 exactly as it is: the same people and objects in the same places, every face, "
+            "outfit and lettering, the framing, lighting, colours and rendering."
+        )
         lines = [
             "IN-PLACE TARGETED REPAIR OF IMAGE #1.",
             f"Change only this: {fix_clean}",
-            "Preserve: everything else in Image #1 exactly as it is: the same people and objects in the same places, every face, "
-            "outfit and lettering, the framing, lighting, colours and rendering.",
+            *(["Repose freely (do NOT lock prior pose for these): " + ", ".join(explicit_repose)] if explicit_repose else []),
+            preserve_line,
         ]
         if ref_labels:
             lines += ["", "REFERENCE INDEX:", "Image #1: the picture to repair."]
@@ -1020,11 +1030,15 @@ def _build_qa_repair_prompt(
         return "\n".join(lines)
     if edit_mode:
         base = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
-        if needs_limb_repose:
+        if explicit_repose:
             base = _strip_conflicting_preserve_clauses(base)
+        repose_hdr = (
+            f"\nREPOSE TARGETS (redraw pose cleanly instead of locking old contact position): {', '.join(explicit_repose)}"
+            if explicit_repose else ""
+        )
         return (
             f"PRIORITY EDIT FIX (MUST BE VISIBLY APPLIED — redraw the affected region cleanly instead of leaving it unchanged): "
-            f"{fix_clean}\n\n{base}"
+            f"{fix_clean}{repose_hdr}\n\n{base}"
         )
     return f"CRITICAL REQUIREMENTS (MUST BE CORRECT IN THIS IMAGE): {fix_clean}\n\n{base}"
 
@@ -1088,8 +1102,6 @@ def _build_muse_repair_prompt(
         fix_visual = re.sub(r"\s+", " ", _MUSE_META_EDIT_VERBS_RE.sub("", fix_clean)).strip(" .,:;,-|") or fix_clean
 
     base_clean = _NOOP_EDIT_HEDGES_RE.sub("", str(prompt or "").strip()).strip()
-    if bool(_LIMB_REPOSE_FIX_RE.search(fix_clean)):
-        base_clean = _strip_conflicting_preserve_clauses(base_clean)
 
 
     def _remap_muse_ref(m: re.Match[str]) -> str:

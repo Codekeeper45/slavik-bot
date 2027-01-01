@@ -223,14 +223,14 @@ async def test_block_c_art_repair_model_filter_refs_and_soft_archive(tmp_path):
         chosen = await pipe._repair_model_for(use_in_place=True, as_sticker=False, fallback_model="gpt-image-2.6")
         assert chosen == "gpt-image-2.6"
 
-        # Unused/ignored ref slot excluded from public caption (#26)
+        # Unused/dropped ref slot excluded from public caption via explicit structured dropped_slots (Wave 3: zero English regex)
         refs = [
             {"kind": "avatar", "name": "Slavik", "username": "slavik", "slot": 1},
             {"kind": "avatar", "name": "RandomSender", "username": "rnd", "slot": 2},
         ]
         filtered = pipe._filter_used_ref_entries(
             refs,
-            scene_prompt="References & Roles:\nImage 1: TAKE: face and outfit of Slavik\nImage 2: IGNORE completely, unused avatar",
+            dropped_slots=[2],
         )
         assert [r["name"] for r in filtered] == ["Slavik"]
 

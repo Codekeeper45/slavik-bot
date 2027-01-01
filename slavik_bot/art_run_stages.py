@@ -32,6 +32,7 @@ from .art_run_state import ArtRun
 from .art_context import prepare_art_brief
 from .art_spec import record_cast_continuity, resolve_parent_art_state
 from .art_diff import compute_image_diff
+from .art_qa_regions import composite_local_edit
 from .reference_plan import compile_reference_text
 
 
@@ -410,6 +411,9 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
         run.job.qa_status = "off"
     if run.qa_on:
         run.vis_model = await resolve_art_qa_model(self.db, run.chat, self.settings)
+        _qa_diff = dict(run.diff_metrics) if isinstance(getattr(run, "diff_metrics", None), dict) else None
+        if _qa_diff is not None and (run.gen_meta or {}).get("mask_rejected_by_provider"):
+            _qa_diff["mask_rejected_by_provider"] = True
         run._qa_kw = {
             "readback": [],
             "raw_request": run.job.full_order, "checklist": run.plan_checklist,
@@ -418,6 +422,10 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
             "expected_people": run.expected_people_all, "unverified_people": run.unresolved_people,
             "order_context": run.order_ctx, "intent": str(run.plan.get("intent") or ""),
             "is_sticker": bool(run.as_sticker),
+            "art_spec": run.plan,
+            "diff_metrics": _qa_diff,
+            "edit_box": getattr(run, "edit_box", None),
+            "mask_bytes": getattr(run, "mask_data", None),
         }
         ok, hint = await qa_attempt(run, self.visual_qa_check, run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
         run.job.qa_revision = run.job.rendered_revision
@@ -451,11 +459,25 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
             from .art_review import ArtCall, ask_slavik_about_art
 
             ref_thumbs: list[tuple[str, dict[str, Any]]] = []
-            for idx_rt, (rb_t, rm_t) in enumerate(run.ref_images):
-                lbl_t = run.ref_labels[idx_rt] if idx_rt < len(run.ref_labels) else f"Ref #{idx_rt + 1}"
-                ref_thumbs.append((lbl_t, await asyncio.to_thread(_facade._vision_part, rb_t, rm_t, 512, 82)))
+            if run.ref_images:
+                thumb_parts = await asyncio.gather(*(
+                    asyncio.to_thread(_facade._vision_part, rb_t, rm_t, 768, 85)
+                    for rb_t, rm_t in run.ref_images
+                ))
+                for idx_rt, tp in enumerate(thumb_parts):
+                    lbl_t = run.ref_labels[idx_rt] if idx_rt < len(run.ref_labels) else f"Ref #{idx_rt + 1}"
+                    ref_thumbs.append((lbl_t, tp))
 
-            async def _slavik_decides(remark: str, *, redone: bool, original=None, pix_diff: Optional[float] = None, repair=None):
+            async def _slavik_decides(
+                remark: str,
+                *,
+                redone: bool,
+                original=None,
+                pix_diff: Optional[float] = None,
+                repair=None,
+                diff_metrics=None,
+                variant_comparison=None,
+            ):
                 decision = await ask_slavik_about_art(
                     db=self.db, llm=self.llm, settings=self.settings, chat=run.chat, author=run.job.user_name,
                     order=(run.job.ask or {}).get("text") or run.job.raw_request, full_order=run.job.full_order, remark=remark,
@@ -464,6 +486,8 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     can_redo=not redone, can_say=not run.as_sticker, redone=redone, edit_mode=bool(run.edit_mode), thread_id=int(run.thread_id or 0),
                     pixel_diff_pct=pix_diff, chain_spec=run.job.chain_spec, repair=repair,
                     no_avatar=(run.job.avatars or {}).get("reasons"),
+                    diff_metrics=diff_metrics,
+                    variant_comparison=variant_comparison,
                 )
 
                 if not decision.available:
@@ -479,7 +503,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     return ArtCall(available=True, redo=False, say="")
                 return decision
 
-            call = await _slavik_decides(hint, redone=False, pix_diff=run._edit_pixel_diff_pct)
+            call = await _slavik_decides(hint, redone=False, pix_diff=run._edit_pixel_diff_pct, diff_metrics=_qa_diff)
             if call.redo:
                 original = (run.img_bytes, run.mime)
                 repair_meta = {}
@@ -498,7 +522,10 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 repair_entries = [run.draft_entries[0], *(run.draft_entries[i + 1] for i in picked if i + 1 < len(run.draft_entries))]
                 repair_map = {run.slots[i]: f"Image #{pos}" for pos, i in enumerate(picked, 2)}
                 repair_fix = compile_reference_text(call.fix, repair_map)
-                repair_prm = _build_qa_repair_prompt("", repair_fix, in_place=True, ref_labels=picked_labels)
+                repair_prm = _build_qa_repair_prompt(
+                    "", repair_fix, in_place=True, ref_labels=picked_labels,
+                    repose_targets=call.repose_targets, preserve_ids=call.preserve_ids,
+                )
 
                 async def _draw_in_place(model: str, prompt: str, ar: str = "auto") -> tuple[bytes, str, dict[str, Any]]:
                     meta: dict[str, Any] = {}
@@ -543,7 +570,9 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     else:
                         redraw_map = {slot: f"Image #{i}" for i, slot in enumerate(run.slots, 1)}
                         repair_prm = _build_qa_repair_prompt(
-                            run.prompt, compile_reference_text(call.fix, redraw_map), edit_mode=bool(run.edit_mode))
+                            run.prompt, compile_reference_text(call.fix, redraw_map), edit_mode=bool(run.edit_mode),
+                            repose_targets=call.repose_targets, preserve_ids=call.preserve_ids,
+                        )
                         run.img_bytes, run.mime = await render_attempt(run, "repair",
                             self.llm, repair_prm, ref_images=run.ref_images, model=run.img_model,
                             ref_entries=run.ref_entries, pack=run.pack, size=run.size, meta_out=repair_meta,
@@ -561,6 +590,25 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     run.job.qa_verdict = f"НАЙДЕНО, переделать не получилось: {hint}"
                     call = await _slavik_decides(f"{hint} (переделать не получилось, картинка прежняя)", redone=True)
                 else:
+                    local_composite_applied = False
+                    if (
+                        use_in_place
+                        and getattr(call, "local_composite", False)
+                        and (call.crop_box is not None or getattr(run, "edit_box", None) is not None or getattr(run, "mask_data", None) is not None)
+                    ):
+                        try:
+                            comp_bytes, comp_mime, comp_meta = await asyncio.to_thread(
+                                composite_local_edit,
+                                original[0],
+                                run.img_bytes,
+                                edit_box=(call.crop_box or getattr(run, "edit_box", None)),
+                                mask_bytes=getattr(run, "mask_data", None),
+                            )
+                            run.img_bytes, run.mime = comp_bytes, comp_mime
+                            repair_meta["local_composite"] = comp_meta
+                            local_composite_applied = True
+                        except Exception as lc_err:
+                            log.warning("Local composite skipped for repair in job %s: %s", run.job.job_id, lc_err)
                     if use_in_place:
                         remapped_labels = [
                             "Reference image #1 (current draft render to repair in-place — keep unaffected characters, composition, framing, lighting, and style intact)"
@@ -582,6 +630,8 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         qa2_kw["ref_images"] = [original, *run.ref_images]
                         qa2_kw["ref_labels"] = remapped_labels
                         qa2_kw["ref_slots"] = list(range(1, len(run.ref_images) + 2))
+                        qa2_kw["diff_metrics"] = None
+                        qa2_kw["edit_box"] = call.crop_box or getattr(run, "edit_box", None)
                         ok2, hint2 = await qa_attempt(run, self.visual_qa_check,
                             run.img_bytes, run.mime, qa2_repair_prompt, run.vis_model, run.allow_nsfw, **qa2_kw
                         )
@@ -618,6 +668,12 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw
                         )
                     done_mode = "crop" if use_crop else "in_place" if use_in_place else "redraw"
+                    repair_diff_obj = None if use_crop else await asyncio.to_thread(
+                        compute_image_diff, run.img_bytes, original[0],
+                        target_box=(call.crop_box or getattr(run, "edit_box", None)),
+                        mask_bytes=getattr(run, "mask_data", None),
+                    )
+                    repair_diff_dict = repair_diff_obj.to_dict() if repair_diff_obj is not None else None
                     changed_pct = None if use_crop else await asyncio.to_thread(_changed_pct, run.img_bytes, original[0])
                     await art_evidence.variant(run.job, run.img_bytes, "repair", hint=hint2,
                         repair_mode=done_mode, repair_model=used_repair_model, changed_pct=changed_pct,
@@ -634,11 +690,19 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint}"
                     )
                     # Slavik compares both versions whatever the second check says: in #840198 it said OK over a picture that had lost half of its guests.
+                    vcomp = {
+                        "first_status": "failed",
+                        "repaired_status": run.job.qa_status,
+                        "outside_changed_pct": (repair_diff_dict or {}).get("outside_changed_pct"),
+                        "local_composite_applied": local_composite_applied,
+                    }
                     call = await _slavik_decides(
                         f"Переделанный вариант: {(found or 'замечаний нет').partition('|| FIX:')[0][:325]}\n"
                         f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}",
                         redone=True, original=await asyncio.to_thread(_facade._vision_part, *original),
                         repair={"mode": done_mode, "fix": call.fix, "changed_pct": changed_pct},
+                        diff_metrics=repair_diff_dict,
+                        variant_comparison=vcomp,
                     )
                     if call.original:
                         run.img_bytes, run.mime = original
@@ -774,7 +838,10 @@ async def stage_caption_and_send(self, run: ArtRun) -> bool:
         from .tool_domains.batch_helpers import format_art_refs_caption, art_source_usernames
         art_allow_links = bool(run.chat.get("allow_tg_links", 1))
         caption_ref_entries = self._filter_used_ref_entries(
-            run.ref_entries, scene_prompt=run.scene_prompt, ref_notes=run.ref_notes_clean
+            run.ref_entries,
+            scene_prompt=run.scene_prompt,
+            ref_notes=run.ref_notes_clean,
+            dropped_slots=run.plan.get("drop_ref_slots") or run.plan.get("unused_ref_slots"),
         )
         art_caption = format_art_refs_caption(
             caption_ref_entries,
@@ -886,7 +953,15 @@ async def stage_save(self, run: ArtRun) -> None:
                 await asyncio.to_thread(unlink_original, self._art_orig_cache_dir(), run.job.chat_id, run.sent_id)
                 return
             if hasattr(self.db, "save_art_spec"):
-                await self.db.save_art_spec(spec=spec, observed=receipt, **origin(run))
+                qa_obs_rows = [row["qa_report"] for row in getattr(run, "attempts", ()) if row.get("qa_report")]
+                observed_bundle = {
+                    "delivery": receipt,
+                    "qa_status": run.job.qa_status,
+                    "qa_verdict": run.job.qa_verdict,
+                    "diff_metrics": getattr(run, "diff_metrics", None),
+                    "qa_reports": qa_obs_rows,
+                }
+                await self.db.save_art_spec(spec=spec, observed=observed_bundle, **origin(run))
             from .memory_engine.visual_memory import record_sent_media
             await record_sent_media(
                 self.db,

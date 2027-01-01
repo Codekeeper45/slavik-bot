@@ -870,35 +870,24 @@ class ArtReferences(ArtOriginals):
         *,
         scene_prompt: str = "",
         ref_notes: str = "",
+        dropped_slots: Optional[Sequence[int]] = None,
     ) -> list[dict[str, Any]]:
-        """Drop ref slots explicitly marked unused/ignored by the Art Director or ref_notes from public `📎 Референсы:`."""
+        """Drop ref slots explicitly excluded via structured `dropped_slots` / entry status (zero English prose regex)."""
         if not ref_entries:
             return []
         ignored_slots: set[int] = set()
-        for src_text in (scene_prompt or "", ref_notes or ""):
-            for line in src_text.splitlines():
-                ln = line.strip()
-                if not ln:
-                    continue
-                low = ln.lower()
-                # Match "Image 3: IGNORE all / not used / unused / do not use" when there is NO "TAKE:" on that line
-                m_slot = re.search(r"(?:image|реф(?:еренс)?)\s*#?(\d+)", low)
-                if not m_slot:
-                    continue
-                slot_num = int(m_slot.group(1))
-                has_take = bool(re.search(r"\btake\s*:", low))
-                explicit_unused = bool(
-                    re.search(
-                        r"\b(?:unused|not\s+used|do\s+not\s+use|ignore\s+(?:completely|all|entirely|this\s+ref)|skip\s+this\s+ref)\b"
-                        r"|не\s+использовать|игнорировать\s+полностью|не\s+брать|лишний\s+реф",
-                        low,
-                    )
-                )
-                if explicit_unused and not has_take:
-                    ignored_slots.add(slot_num)
-        if not ignored_slots:
-            return list(ref_entries)
-        return [e for e in ref_entries if int(e.get("slot") or 0) not in ignored_slots]
+        for raw_s in (dropped_slots or ()):
+            try:
+                s_val = int(raw_s)
+                if s_val > 0:
+                    ignored_slots.add(s_val)
+            except (TypeError, ValueError):
+                continue
+        return [
+            e for e in ref_entries
+            if int(e.get("slot") or 0) not in ignored_slots
+            and str(e.get("status") or "").strip().lower() not in ("dropped", "unused")
+        ]
 
     async def _get_visible_media_for_job(
         self, media_id: int, chat_id: int, allowed_chat_ids: Sequence[int] = ()

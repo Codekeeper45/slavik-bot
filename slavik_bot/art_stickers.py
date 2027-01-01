@@ -271,6 +271,57 @@ class ArtStickers(ArtReferences, ArtQa):
             job.qa_verdict = qa_verdict_sh
 
             sliced_webps = await asyncio.to_thread(_facade.slice_sticker_sheet, sheet_bytes, cols=cols, rows=rows)
+            # Wave 3: Post-slice WebP sticker inspection (detect neighbor-bleed / edge clipping / broken alpha like #20202).
+            from .art_qa_regions import inspect_sliced_stickers
+            st_receipts, st_sheet_png = await asyncio.to_thread(inspect_sliced_stickers, sliced_webps)
+            if (
+                (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
+                and st_sheet_png is not None
+                and len(sliced_webps) >= 2
+            ):
+                try:
+                    vis_m_post = await resolve_art_qa_model(self.db, chat, self.settings)
+                    edge_notes = [
+                        f"#{r['index']} touches {','.join(r['edge_contacts'])}"
+                        for r in st_receipts if r.get("edge_contacts")
+                    ]
+                    post_checks = [
+                        f"На контакт-листе ровно {len(sliced_webps)} чистых нарезанных стикеров без обрывков соседних стикеров у краёв",
+                        "Ни один стикер не обрезан по голове/руке/контуру и не содержит кусков чужого кадра",
+                    ]
+                    if edge_notes:
+                        post_checks.append("Технические касания границ (проверь глазами, не обрезано ли лишнее): " + "; ".join(edge_notes))
+                    ok_post, hint_post = await self.visual_qa_check(
+                        st_sheet_png, "image/png", sheet_prompt, vis_m_post, allow_nsfw,
+                        raw_request=f"Проверка нарезанных WebP-стикеров ({len(sliced_webps)} шт.): {raw_request}",
+                        checklist=post_checks,
+                        is_sticker=False,
+                        enable_phase2=False,
+                    )
+                    if not ok_post and hint_post and hint_post != "qa_skipped":
+                        # One clean retry of the sheet with explicit extra cell spacing so neighbor bleed disappears.
+                        try:
+                            retry_sheet, _ = await _call_generate_image(
+                                self.llm,
+                                _build_qa_repair_prompt(
+                                    sheet_prompt,
+                                    f"{hint_post}; give every sticker generous empty white gutter margins between grid cells so zero pieces cross into neighbor tiles",
+                                    edit_mode=False,
+                                ),
+                                ref_images=ref_images, model=img_model, ref_entries=sheet_ref_entries,
+                                allow_nsfw=allow_nsfw, aspect_ratio=sheet_ar,
+                            )
+                            retry_webps = await asyncio.to_thread(_facade.slice_sticker_sheet, retry_sheet, cols=cols, rows=rows)
+                            if len(retry_webps) == len(sliced_webps):
+                                retry_rec, _ = await asyncio.to_thread(inspect_sliced_stickers, retry_webps)
+                                if sum(len(r.get("edge_contacts") or ()) for r in retry_rec) <= sum(len(r.get("edge_contacts") or ()) for r in st_receipts):
+                                    sliced_webps = retry_webps
+                                    st_receipts = retry_rec
+                                    job.qa_verdict = f"{job.qa_verdict} | post-slice перерезано ({hint_post[:140]})"
+                        except Exception as post_re_err:
+                            log.warning("Post-slice sticker retry failed (keeping original slice): %s", post_re_err)
+                except Exception as post_qa_err:
+                    log.warning("Post-slice sticker QA skipped: %s", post_qa_err)
             if render_service:
                 results = [await render_service.save(wb, "image/webp", job_id=job.job_id)
                            for wb in sliced_webps]

@@ -6,7 +6,6 @@ from .art_base import (
     Optional,
     _build_qa_quadrant_grid,
     _build_qa_zoom_crops,
-    _check_noop_edit_diff,
     _extract_json_obj,
     _format_defect_location,
     _inspect_sticker_alpha_sync,
@@ -16,6 +15,8 @@ from .art_base import (
     re,
 )
 from .art_core import ArtCore
+from .art_diff import compute_image_diff
+from .art_qa_regions import build_before_after_roi_crop, crop_fullres_regions, normalize_box
 
 
 class ArtQa(ArtCore):
@@ -41,11 +42,15 @@ class ArtQa(ArtCore):
         intent: str = "",
         is_sticker: bool = False,
         report_out: Optional[dict[str, Any]] = None,
+        art_spec: Optional[Any] = None,
+        diff_metrics: Optional[dict[str, Any]] = None,
+        edit_box: Optional[Any] = None,
+        mask_bytes: Optional[bytes] = None,
+        enable_phase2: bool = True,
     ) -> tuple[bool, str]:
-        """Visual self-check of a generated image against the request, the Prompt Master checklist, EVERY reference,
-        and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
-        Returns (ok, findings): on ok=False the findings say what is wrong and how to fix it.
-        Fail-open on transport errors: ("qa_skipped")."""
+        """Visual QA 2.0: objective ImageDiff facts, structured order_check + CastAudit + per-panel observations,
+        and balanced on-demand Phase B full-res zoom on comic panels / uncertain anatomy regions.
+        Returns (ok, findings). Transport failures return (True, 'qa_skipped') -> caller marks status='unverified'."""
         from . import art_pipeline as _facade
 
         if readback is not None:
@@ -53,17 +58,34 @@ class ArtQa(ArtCore):
         checks = [str(c).strip() for c in (checklist or []) if str(c).strip()]
         refs = list(ref_images or [])
         labels = list(ref_labels or [])
-        # Programmatic NOOP_EDIT detector: catch identical/untouched edit outputs immediately before LLM QA!
+        diff_dict: Optional[dict[str, Any]] = dict(diff_metrics) if isinstance(diff_metrics, dict) else None
+        before_after_roi: Optional[tuple[str, bytes, str]] = None
+        # Exact byte/pixel identity check for edit_mode: ONLY short-circuit before LLM when 100% pixel-identical!
+        # Localized micro-edits (moustache, print removal, single letter) ALWAYS proceed to LLM with objective ImageDiff facts.
         if edit_mode and refs and refs[0][0]:
-            is_noop, mean_d, chg_r = await asyncio.to_thread(_check_noop_edit_diff, img_bytes, refs[0][0])
-            if is_noop:
-                log.warning("Visual QA programmatic NOOP_EDIT detected (mean_diff=%.2f, changed=%.4f)", mean_d, chg_r)
+            if diff_dict is None:
+                diff_obj = await asyncio.to_thread(
+                    compute_image_diff, img_bytes, refs[0][0], target_box=edit_box, mask_bytes=mask_bytes
+                )
+                diff_dict = diff_obj.to_dict()
+            if report_out is not None and diff_dict:
+                report_out["diff_metrics"] = diff_dict
+            if diff_dict.get("comparable") and diff_dict.get("exact_pixel_match") is True:
+                log.warning("Visual QA exact pixel-identical NOOP_EDIT detected")
                 return (
                     False,
-                    "Правка не применилась — итоговая картинка почти идентична исходнику (NOOP_EDIT) "
+                    "Правка не применилась — итоговая картинка попиксельно идентична исходнику (NOOP_EDIT) "
                     "|| FIX: Apply the requested visual edit decisively and clearly across the target region; "
                     "visibly redraw the affected area instead of returning the unchanged base image.",
                 )
+            roi_box = normalize_box(edit_box) or normalize_box(diff_dict.get("diff_bbox"))
+            if roi_box is not None:
+                bx1, by1, bx2, by2 = roi_box
+                if (bx2 - bx1) * (by2 - by1) <= 0.50:
+                    before_after_roi = await asyncio.to_thread(
+                        build_before_after_roi_crop, img_bytes, refs[0][0], roi_box,
+                        label="целевая зона правки" if edit_box is not None else "зона изменённых пикселей",
+                    )
         sticker_alpha_note = ""
         sticker_missing_alpha = False
         if is_sticker:
@@ -91,6 +113,30 @@ class ArtQa(ArtCore):
         extra_views: list[tuple[str, bytes, str]] = list(zoom_crops)
         if quad_grid is not None:
             extra_views.append(quad_grid)
+        if before_after_roi is not None:
+            extra_views.append(before_after_roi)
+        diff_fact_note = ""
+        if edit_mode and diff_dict and diff_dict.get("comparable"):
+            d_parts = [
+                f"глобально изменилось {float(diff_dict.get('global_changed_pct') or 0.0):.2f}% пикселей",
+                f"макс. локальная разница (8×8 тайл) {float(diff_dict.get('peak_tile_diff') or 0.0):.1f}/255",
+            ]
+            if diff_dict.get("diff_bbox"):
+                d_parts.append(f"diff_bbox={[round(float(v), 3) for v in diff_dict['diff_bbox']]}")
+            if diff_dict.get("inside_changed_pct") is not None:
+                d_parts.append(f"внутри целевой области {float(diff_dict['inside_changed_pct']):.1f}%")
+            if diff_dict.get("outside_changed_pct") is not None:
+                d_parts.append(f"снаружи целевой области {float(diff_dict['outside_changed_pct']):.1f}%")
+            diff_fact_note = (
+                "ОБЪЕКТИВНЫЕ ИЗМЕРЕНИЯ ПИКСЕЛЕЙ (ImageDiff — факты, не вердикт; микроправка усов/буквы/звезды законно меняет малую долю кадра): "
+                + "; ".join(d_parts)
+                + ".\n"
+            )
+        expected_cast_count = 0
+        if isinstance(art_spec, dict):
+            expected_cast_count = len(art_spec.get("cast") or [])
+        elif art_spec is not None and getattr(art_spec, "cast", None):
+            expected_cast_count = len(art_spec.cast)
         people_sys_rule = (
             "5) полнота группового портрета: посчитай людей/персонажей в кадре и сверь каждого со списком ожидаемых участников; "
             "если кого-то из списка забыли, склеили двух людей в одного или подменили другим — ставь ok=false и укажи, кто именно потерялся! "
@@ -177,6 +223,9 @@ class ArtQa(ArtCore):
             "- `severity: \"minor\"` — мелкий сдвиг второстепенного фона/мебели при композите персонажа на фото или крошечная второстепенная деталь костюма, не портящая узнаваемость и сцену.\n"
             "Ответь СТРОГО JSON: "
             '{"order_check": [{"want": "что просили", "seen": "что реально видно", "ok": true/false, "severity": "critical|minor"}], '
+            '"observed_panels": [{"panel_id": "p1", "box": [0.0, 0.0, 0.5, 0.5], "status": "clean|defect|uncertain", "note": "что видно в панели (для комиксов/сеток)"}], '
+            '"cast_audit": {"expected_count": 0, "observed_count": 0, "missing": [], "duplicates": [], "uncertain": []}, '
+            '"inspect_regions": [{"label": "почему нужен full-res зум (напр. panel 3 legs / right hand)", "box": [0.0, 0.0, 0.5, 0.5]}], '
             '"visible_text_count": число видимых надписей, "transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
             '"neighbor_preserved": true/false, '
             '"anatomy_observations": [{"region": "персонаж/рука/глаза/лапы/перекрытие", "visible": "что реально видно", "assessment": "consistent|defect|uncertain"}], '
@@ -187,8 +236,10 @@ class ArtQa(ArtCore):
         )
         task = (
             sticker_alpha_note
+            + diff_fact_note
             + ("Режим: ПРАВКА исходной картинки (РЕФЕРЕНС 1).\n" if edit_mode else "")
             + (f"ОЖИДАЕМЫЕ УЧАСТНИКИ НА КАРТИНКЕ ({len(exp_p)} чел.): {', '.join(exp_p)}.\n" if exp_p else "")
+            + (f"Ожидаемое число экземпляров состава по плану: {expected_cast_count}.\n" if expected_cast_count >= 2 else "")
             + (
                 f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()}\n"
                 if str(order_context or "").strip() else ""
@@ -283,12 +334,86 @@ class ArtQa(ArtCore):
                         return False, _missing_alpha_msg
                     return True, "qa_skipped"
                 transcript = j.get("transcribed_text")
-                anat_obs = j.get("anatomy_observations")
-                raw_defects = j.get("defects")
+                anat_obs = list(j.get("anatomy_observations") or []) if isinstance(j.get("anatomy_observations"), list) else []
+                raw_defects = list(j.get("defects") or []) if isinstance(j.get("defects"), list) else []
                 order_rows = [r for r in (j.get("order_check") or []) if isinstance(r, dict)]
+                observed_panels = [p for p in (j.get("observed_panels") or []) if isinstance(p, dict)]
+                cast_audit = j.get("cast_audit") if isinstance(j.get("cast_audit"), dict) else {}
+
+                # Balanced 2-step Visual QA 2.0 (Phase B): full-resolution zoom ONLY when Phase A requests
+                # inspect_regions OR marks any comic panel / anatomy region as uncertain with coordinates!
+                phase2_targets: list[dict[str, Any]] = []
+                if enable_phase2 and not is_sticker:
+                    for ir in (j.get("inspect_regions") or []):
+                        if isinstance(ir, dict) and normalize_box(ir.get("box")):
+                            phase2_targets.append({"label": str(ir.get("label") or "inspect"), "box": ir["box"]})
+                    if len(observed_panels) >= 2:
+                        for op in observed_panels:
+                            st_p = str(op.get("status") or "").strip().lower()
+                            if st_p in ("uncertain", "defect") and normalize_box(op.get("box")):
+                                phase2_targets.append({
+                                    "label": f"panel {op.get('panel_id') or len(phase2_targets) + 1}: {op.get('note') or st_p}",
+                                    "box": op["box"],
+                                })
+                    for ao in anat_obs:
+                        if isinstance(ao, dict) and str(ao.get("assessment") or "").strip().lower() == "uncertain" and normalize_box(ao.get("box")):
+                            phase2_targets.append({"label": str(ao.get("region") or "anatomy"), "box": ao["box"]})
+                if phase2_targets:
+                    zoom_regions = await asyncio.to_thread(crop_fullres_regions, img_bytes, phase2_targets, max_regions=4)
+                    if zoom_regions:
+                        p2_sys = (
+                            "Ты — Visual QA Фаза B (углублённая проверка full-res кропов из исходного оригинала). "
+                            "Перед тобой ТОЛЬКО увеличенные фрагменты проверяемого результата. Внимательно проверь на КАЖДОМ фрагменте: "
+                            "1) ноги, колени, ступни, посадку и кисти/пальцы/хиральность; "
+                            "2) лица, глаза, зрачки и черты персонажей; "
+                            "3) дословность и читаемость кириллицы/надписей; "
+                            "4) лишние/оторванные части тела или клоны. "
+                            "Ответь СТРОГО JSON: "
+                            '{"anatomy_observations":[{"region":"...","visible":"...","assessment":"consistent|defect|uncertain"}],'
+                            '"defects":[{"where":"...","what":"...","how_to_fix":"precise positive English visual description","severity":"critical|minor"}],'
+                            '"cast_audit":{"missing":[],"duplicates":[]},'
+                            '"notes":[]}'
+                        )
+                        p2_content: list[dict[str, Any]] = [
+                            {"type": "text", "text": f"Исходный заказ: {raw_request[:800]}\nПроверь увеличенные зоны:"},
+                        ]
+                        for z_lbl, z_bytes, z_mime in zoom_regions:
+                            p2_content.append({"type": "text", "text": z_lbl})
+                            p2_content.append(await asyncio.to_thread(_facade._vision_part, z_bytes, z_mime, 896, 90))
+                        try:
+                            p2_res = await self.llm.chat_complete(
+                                [{"role": "system", "content": p2_sys}, {"role": "user", "content": p2_content}],
+                                model=qa_mdl,
+                                temperature=0.1,
+                                reasoning_effort="low",
+                                max_tokens=1800,
+                                session_key="vision_art_qa_phase2",
+                                allow_fallback=True,
+                                timeout=45.0,
+                            )
+                            p2_j = _extract_json_obj(str((p2_res or {}).get("content") or ""))
+                            if isinstance(p2_j, dict):
+                                if report_out is not None:
+                                    report_out["phase2"] = {"regions": [r[0] for r in zoom_regions], "report": p2_j}
+                                if isinstance(p2_j.get("anatomy_observations"), list):
+                                    anat_obs.extend(x for x in p2_j["anatomy_observations"] if isinstance(x, dict))
+                                if isinstance(p2_j.get("defects"), list):
+                                    raw_defects.extend(x for x in p2_j["defects"] if isinstance(x, dict))
+                                p2_ca = p2_j.get("cast_audit")
+                                if isinstance(p2_ca, dict):
+                                    for ck in ("missing", "duplicates"):
+                                        if isinstance(p2_ca.get(ck), list) and p2_ca[ck]:
+                                            cast_audit[ck] = list(dict.fromkeys([*(cast_audit.get(ck) or []), *p2_ca[ck]]))
+                        except Exception as p2_err:
+                            log.warning("Visual QA Phase B zoom pass skipped: %s", p2_err)
+                            if report_out is not None:
+                                report_out["phase2_error"] = type(p2_err).__name__
+
                 from . import flight
                 flight.record("art.readback", {
                     "order_check": order_rows,
+                    "observed_panels": observed_panels,
+                    "cast_audit": cast_audit,
                     "transcribed_text": transcript, "visible_text_count": j.get("visible_text_count"),
                     "neighbor_preserved": j.get("neighbor_preserved"),
                     "anatomy_observations": anat_obs,
@@ -363,6 +488,15 @@ class ArtQa(ArtCore):
                 if complete and readback is not None:
                     readback[:] = transcript
                 missing_p = [str(x).strip() for x in (j.get("missing_people") or []) if str(x).strip()]
+                for ca_m in (cast_audit.get("missing") or []):
+                    s_m = str(ca_m).strip()
+                    if s_m and s_m not in missing_p:
+                        missing_p.append(s_m)
+                dup_p = [str(x).strip() for x in (cast_audit.get("duplicates") or []) if str(x).strip()]
+                if dup_p:
+                    ok = False
+                    sev = "critical"
+                    problems.append("непредусмотренные дубликаты персонажей: " + ", ".join(dup_p))
                 if not exp_p and not refs and not unv_p:
                     unv_res = []
                 else:
@@ -390,6 +524,8 @@ class ArtQa(ArtCore):
                         fix = loc_fix_joined
                 if missing_p and "missing" not in fix.lower():
                     fix = (fix + "; " if fix else "") + f"Include every missing person clearly: {', '.join(missing_p)}"
+                if dup_p and "duplicate" not in fix.lower():
+                    fix = (fix + "; " if fix else "") + f"Keep only one instance of each duplicated character and replace the unintended duplicate cleanly: {', '.join(dup_p)}"
                 if sticker_missing_alpha:
                     ok = False
                     sev = "critical"
