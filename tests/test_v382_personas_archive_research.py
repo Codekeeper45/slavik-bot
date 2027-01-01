@@ -414,6 +414,6 @@ def test_ikhdev_usage_probes_auto_reroute_down_and_degraded_and_art_timeouts():
     # Verify art_pipeline Prompt Master and Visual QA both pass explicit timeout caps
     from tests._source_sets import read_source_set
     art_src = read_source_set("art_pipeline")
-    assert "pm_timeout = 75.0 if idx_cm < len(cands) - 1 else 105.0" in art_src
+    assert "pm_timeout = primary_timeout if idx_cm < len(cands) - 1 else last_timeout" in art_src
     assert "qa_timeout = 65.0 if idx_qm < len(qa_models) - 1 else 90.0" in art_src
 

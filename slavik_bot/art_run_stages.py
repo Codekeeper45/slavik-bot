@@ -26,6 +26,7 @@ from .art_base import (
     log,
     re,
     resolve_art_director_model,
+    resolve_art_qa_model,
     time,
 )
 from .art_run_state import ArtRun
@@ -398,7 +399,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
     run.slavik_words = ""
     run.qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
     if run.qa_on:
-        run.vis_model = await resolve_art_director_model(self.db, run.chat, self.settings, include_chat_override=False)
+        run.vis_model = await resolve_art_qa_model(self.db, run.chat, self.settings)
         run._qa_kw = {
             "readback": [],
             "raw_request": run.job.full_order, "checklist": run.plan_checklist,

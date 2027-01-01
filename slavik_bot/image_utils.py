@@ -72,6 +72,25 @@ async def resolve_vision_model(
     )
 
 
+def _safe_art_vision_model(cand: str, chat: Optional[dict[str, Any]], settings: Any) -> str:
+    """Apply IHKDEV strict-model safety substitution for adult chats consistently across Art Director & Visual QA."""
+    ch = chat if isinstance(chat, dict) else {}
+    if not bool(ch.get("allow_nsfw", 0)):
+        return cand
+    from .llm import ihkdev_permissive_substitute, is_ihkdev_strict_model
+    if is_ihkdev_strict_model(cand):
+        return ihkdev_permissive_substitute(
+            cand,
+            allow_nsfw=True,
+            needs_vision=True,
+            has_cliproxy=bool(getattr(settings, "cliproxy_api_key", "")),
+            has_openrouter=bool(getattr(settings, "openrouter_api_key", "")),
+            has_google=bool(getattr(settings, "google_genai_api_keys", ())),
+            custom_models=str(getattr(settings, "custom_llm_models", "") or ""),
+        )
+    return cand
+
+
 async def resolve_art_director_model(
     db: Any,
     chat: Optional[dict[str, Any]],
@@ -80,41 +99,46 @@ async def resolve_art_director_model(
     fallback: str = "",
     include_chat_override: bool = True,
 ) -> str:
-    """Resolve the model for Art Director (`include_chat_override=True`) or Art QA (`False`):
+    """Resolve the model for Art Director (`include_chat_override=True`) or default Art QA fallback (`False`):
     - Art Director: per-chat `supervisor_model_override` -> global `art_director_model` -> `resolve_vision_model(...)`.
-    - Art QA: global `art_director_model` -> `resolve_vision_model(...)`.
+    - Art QA fallback: global `art_director_model` -> `resolve_vision_model(...)`.
 
     Keeps fast/cheap incoming media & video parsing (`vision_model`, e.g. `custom/muse-ember-1.1`) decoupled from
-    high-precision art staging, reference mapping, spatial logic, and visual QA (e.g. `gpt-6.1-terra`)."""
+    high-precision art staging, reference mapping, spatial logic, and visual QA (e.g. `gpt-6.3-astra` / `gpt-6.1-terra`)."""
     ch = chat if isinstance(chat, dict) else {}
-    allow_nsfw_ch = bool(ch.get("allow_nsfw", 0))
-    from .llm import ihkdev_permissive_substitute, is_ihkdev_strict_model
-
-    def _safe_ad(cand: str) -> str:
-        if allow_nsfw_ch and is_ihkdev_strict_model(cand):
-            return ihkdev_permissive_substitute(
-                cand,
-                allow_nsfw=True,
-                needs_vision=True,
-                has_cliproxy=bool(getattr(settings, "cliproxy_api_key", "")),
-                has_openrouter=bool(getattr(settings, "openrouter_api_key", "")),
-                has_google=bool(getattr(settings, "google_genai_api_keys", ())),
-                custom_models=str(getattr(settings, "custom_llm_models", "") or ""),
-            )
-        return cand
-
     if include_chat_override:
         s_ovr = str(ch.get("supervisor_model_override") or "").strip()
         if s_ovr:
-            return _safe_ad(s_ovr)
+            return _safe_art_vision_model(s_ovr, ch, settings)
     if db is not None:
         try:
             g_art = str(await db.get_setting("art_director_model", "") or "").strip()
             if g_art:
-                return _safe_ad(g_art)
+                return _safe_art_vision_model(g_art, ch, settings)
         except Exception:
             pass
-    return _safe_ad(await resolve_vision_model(db, ch, settings, fallback=fallback))
+    return _safe_art_vision_model(await resolve_vision_model(db, ch, settings, fallback=fallback), ch, settings)
+
+
+async def resolve_art_qa_model(
+    db: Any,
+    chat: Optional[dict[str, Any]],
+    settings: Any,
+    *,
+    fallback: str = "",
+) -> str:
+    """Resolve the dedicated Visual QA model:
+    - global `art_qa_model` (when set, e.g. fast calibrated `gpt-6.1-terra` while Art Director runs `gpt-6.3-astra`)
+    - otherwise falls back cleanly to `resolve_art_director_model(..., include_chat_override=False)`."""
+    ch = chat if isinstance(chat, dict) else {}
+    if db is not None:
+        try:
+            g_qa = str(await db.get_setting("art_qa_model", "") or "").strip()
+            if g_qa:
+                return _safe_art_vision_model(g_qa, ch, settings)
+        except Exception:
+            pass
+    return await resolve_art_director_model(db, ch, settings, fallback=fallback, include_chat_override=False)
 
 
 def _provider_bucket(model_spec: str) -> str:

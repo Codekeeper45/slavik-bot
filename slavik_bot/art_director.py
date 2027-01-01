@@ -367,6 +367,15 @@ class ArtDirector(ArtCore):
         last_err_detail = ""
         # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
         # round after a pause, then an honest failure that Slavik explains himself.
+        # Adaptive timeout by objective scene complexity: multi-ref crowd scenes (e.g. 20-25 guests + 4+ refs)
+        # need extra room for deep-reasoning directors (e.g. gpt-6.3-astra) without dropping into premature fallback.
+        heavy_scene = bool(
+            (ref_images and len(ref_images) >= 4)
+            or len(raw_request or "") >= 900
+            or len(ref_context or []) >= 6
+        )
+        primary_timeout = 115.0 if heavy_scene else 75.0
+        last_timeout = 135.0 if heavy_scene else 105.0
         for attempt in range(2 if ref_images else 1):
             cands = _models()
             if attempt:
@@ -377,7 +386,7 @@ class ArtDirector(ArtCore):
                 await asyncio.sleep(_facade.ART_DIRECTOR_RETRY_SEC)
             for idx_cm, call_model in enumerate(cands):
                 try:
-                    pm_timeout = 75.0 if idx_cm < len(cands) - 1 else 105.0
+                    pm_timeout = primary_timeout if idx_cm < len(cands) - 1 else last_timeout
                     res = await self.llm.chat_complete(
                         [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}],
                         model=call_model,

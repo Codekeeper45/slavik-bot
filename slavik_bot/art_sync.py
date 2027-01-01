@@ -11,7 +11,7 @@ from .art_base import (
     _remap_prompt_ref_slots,
     _resolve_generation_complexity,
     re,
-    resolve_art_director_model,
+    resolve_art_qa_model,
 )
 from .art_references import ArtReferences
 from .art_director import ArtDirector
@@ -197,7 +197,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
             report["generation_meta"] = dict(gen_meta_sync)
             report["refs"] = [dict(e, **m) for e, m in zip(refs.entries, gen_meta_sync.get("mapping", []))]
         if review == "always" or (review == "auto" and await self.db.get_setting("visual_qa_enabled", "1") == "1"):
-            vis_model = await resolve_art_director_model(self.db, chat, self.settings, include_chat_override=False)
+            vis_model = await resolve_art_qa_model(self.db, chat, self.settings)
             ok, hint = await self.visual_qa_check(
                 img_bytes, mime, scene_prompt, vis_model, allow_nsfw,
                 raw_request=raw_request, checklist=list(plan.get("checklist") or []),

@@ -393,3 +393,100 @@ def test_rare_signs_go_to_the_wider_font_and_emoji_are_named(monkeypatch):
     monkeypatch.setattr(art_evidence, "_CAPTION_FONTS", ("not-installed.ttf", "DejaVuSans.ttf"))
     assert art_evidence._caption_font("Топ ☺ → 10") == ("DejaVuSans.ttf", [])
     assert art_evidence.unsupported_signs("Ну ты и клоун 🤡") == ["🤡"]
+
+
+# ---- dedicated Visual QA slot & adaptive heavy-scene Art Director timeout ----
+
+@pytest.mark.asyncio
+async def test_resolve_art_qa_model_decouples_qa_from_director_with_fallback(tmp_path):
+    from slavik_bot.image_utils import resolve_art_director_model, resolve_art_qa_model
+
+    db = Database(tmp_path / "qa_slot.db")
+    await db.connect()
+    try:
+        st = Settings()
+        st.cliproxy_api_key = "k"
+        await db.set_setting("art_director_model", "gpt-6.3-astra")
+        # Empty art_qa_model -> cleanly falls back to global art_director_model (ignoring per-chat director override)
+        chat_ovr = {"chat_id": -1001, "allow_nsfw": 0, "supervisor_model_override": "gpt-6-luna"}
+        assert await resolve_art_director_model(db, chat_ovr, st, include_chat_override=True) == "gpt-6-luna"
+        assert await resolve_art_qa_model(db, chat_ovr, st) == "gpt-6.3-astra"
+
+        # Explicit art_qa_model -> decouples Visual QA from Art Director
+        await db.set_setting("art_qa_model", "gpt-6.1-terra")
+        assert await resolve_art_qa_model(db, chat_ovr, st) == "gpt-6.1-terra"
+        assert await resolve_art_director_model(db, {"chat_id": -1001}, st, include_chat_override=True) == "gpt-6.3-astra"
+
+        # NSFW safety substitution still applies to strict IHKDEV QA models
+        await db.set_setting("art_qa_model", "custom/gemini-4-helium")
+        nsfw_qa = await resolve_art_qa_model(db, {"chat_id": -1002, "allow_nsfw": 1}, st)
+        assert nsfw_qa != "custom/gemini-4-helium"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_art_director_uses_longer_timeout_for_heavy_multi_ref_scenes(tmp_path):
+    db = Database(tmp_path / "dir_to.db")
+    await db.connect()
+    try:
+        st = Settings()
+        st.cliproxy_api_key = "k"
+        await db.set_setting("art_director_model", "gpt-6.3-astra")
+        seen_timeouts: list[float] = []
+
+        class FakeLLM:
+            async def chat_complete(self, messages, *, model=None, timeout=None, **kwargs):
+                seen_timeouts.append(float(timeout))
+                return {"content": '{"prompt":"Clean full-bleed anime scene.","cast":[],"staging":[],"checklist":[]}'}
+
+        pipe = ArtPipeline(settings=st, db=db, llm=FakeLLM(), sender=None)
+        tiny_img = (_png(1), "image/png")
+        await pipe.run_prompt_master(
+            "Кот на окне", {"chat_id": CID}, "Embro", [],
+            ref_images=[tiny_img], ref_image_labels=["Cat"],
+        )
+        await pipe.run_prompt_master(
+            "Огромное новогоднее застолье 25 друзей", {"chat_id": CID}, "Embro", [],
+            ref_images=[tiny_img] * 4, ref_image_labels=["A", "B", "C", "D"],
+        )
+        assert seen_timeouts[0] == 75.0
+        assert seen_timeouts[1] == 115.0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_stage_review_uses_art_qa_model_independently_of_director(tmp_path):
+    from slavik_bot import art_run_stages
+    from slavik_bot.art_base import ArtJob
+
+    seen_vis: list[str] = []
+
+    async def fake_qa(self, img, mime, prompt, vis_model, allow_nsfw, **kw):
+        seen_vis.append(vis_model)
+        return True, ""
+
+    db = Database(tmp_path / "stage_qa.db")
+    await db.connect()
+    try:
+        st = Settings()
+        st.cliproxy_api_key = "k"
+        await db.set_setting("art_director_model", "gpt-6.3-astra")
+        await db.set_setting("art_qa_model", "gpt-6.1-terra")
+        await db.set_setting("visual_qa_enabled", "1")
+        pipe = ArtPipeline(settings=st, db=db, llm=NS(), sender=None)
+        pipe.visual_qa_check = fake_qa.__get__(pipe, ArtPipeline)
+        job = ArtJob(job_id="qa1", chat_id=CID, user_id=1, user_name="Embro", raw_request="кот")
+        run = NS(
+            job=job, chat={"chat_id": CID, "allow_nsfw": 0},
+            img_bytes=_png(1), mime="image/png", scene_prompt="A cat",
+            allow_nsfw=False, reply_to_msg_id=0, img_model="gpt-image-2.6",
+            plan_checklist=[], ref_images=[], ref_labels=[], slots=[],
+            ref_notes_clean="", edit_mode=False, expected_people_all=[],
+            unresolved_people=[], order_ctx="", plan={}, as_sticker=False,
+        )
+        await art_run_stages.stage_review_and_repair(pipe, run)
+        assert seen_vis == ["gpt-6.1-terra"]
+    finally:
+        await db.close()

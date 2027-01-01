@@ -24,7 +24,7 @@ from .art_base import (
     io,
     log,
     re,
-    resolve_art_director_model,
+    resolve_art_qa_model,
     time,
 )
 from .art_references import ArtReferences
@@ -221,7 +221,7 @@ class ArtStickers(ArtReferences, ArtQa):
                     "Единый узнаваемый персонаж и стиль во всех стикерах без сломанных рук/лиц",
                 ]
                 try:
-                    vis_m_sh = await resolve_art_director_model(self.db, chat, self.settings, include_chat_override=False)
+                    vis_m_sh = await resolve_art_qa_model(self.db, chat, self.settings)
                     ok_sh, hint_sh = await self.visual_qa_check(
                         sheet_bytes, mime, sheet_prompt, vis_m_sh, allow_nsfw,
                         raw_request=_sh_req, checklist=_sh_checks,

@@ -33,7 +33,7 @@ from .project_artifacts import OutputTarget, ProjectTarget, registry_for, staged
 from .config import Settings
 from .db import Database, is_bot_generated_media_item, is_bot_generated_message
 from .media_utils import download_best_visual
-from .image_utils import resolve_art_director_model
+from .image_utils import resolve_art_director_model, resolve_art_qa_model
 from .llm import (
     MUSE_IMAGE_MAX_REFS,
     MUSE_IMAGE_SPEC,
@@ -1306,6 +1306,7 @@ __all__ = [
     "re",
     "registry_for",
     "resolve_art_director_model",
+    "resolve_art_qa_model",
     "resolve_vision_model",
     "ru_to_lat",
     "safe_get",
