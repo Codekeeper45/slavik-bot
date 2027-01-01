@@ -732,3 +732,82 @@ async def test_a_picture_order_answers_with_facts_only(tmp_path):
     ex.ctx.art_jobs_spawned_in_turn = 6
     over = await ex.execute("generate_art", {"prompt": "ещё один кот"})
     assert "Заказ не запущен" in over and "предлож" not in over and not ex.ctx.last_tool_ok
+
+
+def _slow_telegram(chat, *, page=100, delay=0.0, sleep_after=0, sleeps=0.0):
+    """Telethon's iter_messages over a made-up chat: a page costs time, and Telegram may impose a long wait."""
+    read = []
+
+    async def iter_messages(_chat_id, *, offset_date=None, **_kw):
+        for n, m in enumerate(sorted(chat, key=lambda m: -m.id)):
+            if offset_date is not None and m.date >= offset_date:
+                continue
+            if len(read) % page == 0:
+                await asyncio.sleep(delay)
+            if sleeps and len(read) == sleep_after:
+                await asyncio.sleep(sleeps)
+            read.append(m.id)
+            yield m
+
+    return SimpleNamespace(iter_messages=iter_messages), read
+
+
+def _said(mid, ts):
+    return SimpleNamespace(id=mid, date=datetime.fromtimestamp(ts, timezone.utc), raw_text="привет", media=None, action=None,
+                           sender_id=7, sender=SimpleNamespace(first_name="Аня", last_name="", username="anya"),
+                           reply_to=None, fwd_from=None)
+
+
+@pytest.mark.asyncio
+async def test_two_tools_asking_for_one_period_read_it_once(tmp_path):
+    """#9967: chat_analytics and chat_sql side by side read the same 3 400 messages twice, 35 + 35 s."""
+    from slavik_bot.history_sync import ensure_history_coverage
+
+    db = Database(tmp_path / "one.db")
+    await db.connect()
+    try:
+        now = time.time()
+        client, read = _slow_telegram([_said(i, now - (900 - i) * 600) for i in range(1, 901)], delay=.03)
+        both = await asyncio.gather(*(
+            ensure_history_coverage(client, db, -1005, start_ts=now - 7 * 86400, time_budget_sec=20) for _ in range(2)))
+        assert sorted(read) == list(range(1, 901)), "every message is read once"
+        assert sorted(cov["fetched_from_telegram"] for cov in both) == [0, 900]
+        assert all(cov["complete"] and cov["messages_in_period"] == 900 for cov in both)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_telegram_or_another_reader_stays_within_our_time(tmp_path):
+    from slavik_bot.history_sync import _lock_for, ensure_history_coverage
+
+    db = Database(tmp_path / "late.db")
+    await db.connect()
+    now = time.time()
+    chat = [_said(i, now - (400 - i) * 600) for i in range(1, 401)]
+
+    async def cover(client, chat_id):
+        began = time.monotonic()
+        cov = await ensure_history_coverage(client, db, chat_id, start_ts=now - 7 * 86400, time_budget_sec=5)
+        assert time.monotonic() - began < 7
+        return cov
+
+    async def telegram_makes_us_wait():
+        client, read = _slow_telegram(chat, sleep_after=250, sleeps=60)
+        cov = await cover(client, -1006)
+        assert len(read) == cov["fetched_from_telegram"] == cov["messages_in_period"] == 250, "what was read is kept"
+        assert not cov["complete"] and "time_budget=" in cov["note"] and cov["covered_from"]
+        client, read = _slow_telegram(chat)
+        cov = await cover(client, -1006)
+        assert cov["complete"] and "note" not in cov and sorted(read) == list(range(1, 151)), "goes on from where it stopped"
+
+    async def another_reader_is_busy():
+        client, read = _slow_telegram(chat)
+        async with _lock_for(-1007):
+            cov = await cover(client, -1007)
+        assert not read and not cov["complete"] and "другой запрос" in cov["note"]
+
+    try:
+        await asyncio.gather(telegram_makes_us_wait(), another_reader_is_busy())
+    finally:
+        await db.close()
