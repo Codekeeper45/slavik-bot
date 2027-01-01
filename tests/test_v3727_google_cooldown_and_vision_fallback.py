@@ -95,5 +95,5 @@ async def test_ocr_image_routes_directly_to_opencode_when_google_keys_cooled():
     llm.vision_describe = AsyncMock(side_effect=fake_vision)
     txt = await llm.ocr_image(_sample_png(), mime_type="image/png", allow_nsfw=False)
     assert txt == "JOB APPLICATION FORM"
-    assert captured["model"] == "opencode-go/qwen3.8-flash"
-    assert "opencode-go/muse-ember-1.1" in (captured.get("fallback_models") or [])
+    assert captured["model"] == "opencode-go/muse-ember-1.1"
+    assert "opencode-go/qwen3.8-flash" in (captured.get("fallback_models") or [])

@@ -95,7 +95,7 @@ class LLMVision(LLMAudioIn):
             if allow_fallback:
                 google_vis_fb = ("gemini-3.5-flash-lite",) if self.settings.google_genai_api_keys else ()
                 opencode_vis_fb = (
-                    ("opencode-go/qwen3.8-flash", DEFAULT_MUSE_OPENCODE_MODEL)
+                    (DEFAULT_MUSE_OPENCODE_MODEL, "opencode-go/qwen3.8-flash")  # 2.6 s against 23-36 s
                     if (self.settings.opencode_go_api_key and not self.is_opencode_go_cooled())
                     else ()
                 )
@@ -214,7 +214,7 @@ class LLMVision(LLMAudioIn):
             return ""
         fb_m = (fallback_model or "").strip() or self.settings.default_aux_model
         oc_ocr_fb = (
-            ["opencode-go/qwen3.8-flash", DEFAULT_MUSE_OPENCODE_MODEL]
+            [DEFAULT_MUSE_OPENCODE_MODEL, "opencode-go/qwen3.8-flash"]
             if (self.settings.opencode_go_api_key and not self.is_opencode_go_cooled())
             else []
         )
@@ -799,7 +799,9 @@ class LLMVision(LLMAudioIn):
             has_oc = bool(getattr(self.settings, "opencode_go_api_key", ""))
             has_or = bool(getattr(self.settings, "openrouter_api_key", ""))
             if norm_spec.startswith(CUSTOM_PREFIX):
-                if has_custom:
+                # This gateway drops the clip (01.01, every format): Muse answers "no video attached", or HTTP 400 when sound
+                # is added, and that 400 also switched it off for pictures for half an hour. OpenCode has the same model with eyes.
+                if has_custom and "muse-" not in spec_low:
                     cand_specs.append(norm_spec)
                 if has_oc:
                     cand_specs.append(DEFAULT_MUSE_OPENCODE_MODEL)

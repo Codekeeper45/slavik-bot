@@ -54,7 +54,7 @@ class MediaSocialMixin:
             dest = self.vault_dir / f"mv_{self.ctx.chat_id}_{src_msg_id}_{uid_hex}.{ext}"
             from ..media_cache import download_media_cached
             raw_mv = await download_media_cached(
-                self.ctx.client, msg, chat_id=int(self.ctx.chat_id), msg_id=src_msg_id, timeout=35.0
+                self.ctx.client, msg, chat_id=int(self.ctx.chat_id), msg_id=src_msg_id, timeout=media_download_timeout(f_sz)
             )
             if not raw_mv:
                 raise RuntimeError(f"Не удалось скачать медиа из Telegram (таймаут или обрыв, #{src_msg_id})")
@@ -1087,7 +1087,7 @@ class MediaSocialMixin:
                         return [{"kind": "image", "mime": t_mime or "image/jpeg", "data": thumb, "label": f"#{mid} (превью)"}], ""
                 return [], f"Медиа в сообщении #{mid} слишком большое ({round(f_sz / 1048576, 1)} МБ > 25 МБ)."
             raw_m = await download_media_cached(
-                self.ctx.client, msg, chat_id=int(self.ctx.chat_id), msg_id=mid, timeout=35.0
+                self.ctx.client, msg, chat_id=int(self.ctx.chat_id), msg_id=mid, timeout=media_download_timeout(f_sz)
             )
             if not raw_m:
                 if kind in ("photo", "sticker", "video", "gif"):

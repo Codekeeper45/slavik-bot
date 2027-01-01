@@ -206,6 +206,14 @@ def _safe_fname(raw: Any, default: str) -> str:
     return name or default
 
 
+def media_download_timeout(size_bytes: int = 0, *, max_bytes: int = MAX_FILE_BYTES) -> float:
+    """Scale Telegram download timeout cleanly with expected byte size (35s baseline up to 115s for 55 MB videos)."""
+    sz = int(size_bytes or 0)
+    if sz > 0:
+        return round(max(35.0, min(115.0, 25.0 + (sz / 1_000_000.0) * 1.7)), 1)
+    return 65.0 if int(max_bytes or 0) > 20_000_000 else 35.0
+
+
 def safe_read_workspace(path: Path, max_bytes: int = MAX_FILE_BYTES, root: Optional[Path] = None) -> bytes:
     """Read a sandbox-controlled file without following symlinks (anti symlink-swap TOCTOU)."""
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -434,7 +442,7 @@ __all__ = [
     "SandboxManager", "emit_event", "HybridVectorMemory", "build_subtitled_gif",
     "build_subtitled_video_sticker", "clean_subtitle_text", "extract_clip_audio_ogg", "TZ_LOCAL", "log",
     "_is_ssrf_blocked", "_AUX_MD_MSG_LINK_RE", "_AUX_BRACKET_MSG_ID_RE", "_AUX_PAREN_MSG_ID_RE",
-    "_AUX_BARE_MSG_ID_RE", "_sanitize_llm_msg_ids", "MAX_FILE_BYTES", "MAX_MEDIA_SENDS_PER_TURN",
+    "_AUX_BARE_MSG_ID_RE", "_sanitize_llm_msg_ids", "MAX_FILE_BYTES", "media_download_timeout", "MAX_MEDIA_SENDS_PER_TURN",
     "MAX_VAULT_BYTES_PER_CHAT", "MAX_VAULT_ITEMS_PER_CHAT", "_REDOS_NESTED_Q_RE",
     "_REDOS_ADJACENT_WILDCARD_RE", "_REDOS_UNBOUNDED_Q_RE", "MAX_TOOL_OUTPUT_CHARS",
     "MAX_ARCHIVE_OUTPUT_CHARS", "TAVILY_BASE_URL", "WEB_SEARCH_MAX_RESULTS", "WEB_SEARCH_SNIPPET_CHARS",

@@ -22,14 +22,6 @@ from .tool_domains.schemas import TOOL_SCHEMAS  # noqa: F401
 from .tool_domains.video_inspect import VideoInspectMixin
 from .tool_domains.web_suite import WebSuiteMixin
 
-def media_download_timeout(size_bytes: int = 0, *, max_bytes: int = MAX_FILE_BYTES) -> float:
-    """Scale Telegram download timeout cleanly with expected byte size (35s baseline up to 115s for 55 MB videos)."""
-    sz = int(size_bytes or 0)
-    if sz > 0:
-        return round(max(35.0, min(115.0, 25.0 + (sz / 1_000_000.0) * 1.7)), 1)
-    return 65.0 if int(max_bytes or 0) > 20_000_000 else 35.0
-
-
 def _failed_envelope(out):
     # Inspect only a complete top-level tool envelope. Quotes in documents are data.
     if out.startswith("⟦НЕДОВЕРЕННЫЕ ДАННЫЕ:") and out.endswith("\n⟦КОНЕЦ ДАННЫХ⟧"):
@@ -667,11 +659,16 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 raise RuntimeError(f"Таймаут скачивания превью из Telegram (>30с, #{mid})")
         else:
             dl_timeout = media_download_timeout(size, max_bytes=max_bytes)
+            asked = time.monotonic()
             raw = await download_media_cached(
                 self.ctx.client, msg, chat_id=cid, msg_id=mid, timeout=dl_timeout
             )
+            if not raw:
+                weight = f"{size / 1_000_000:.1f} МБ" if size else "размер неизвестен"
+                raise RuntimeError(f"Не удалось скачать медиа #{mid} из Telegram: {weight}, ждали "
+                                   f"{time.monotonic() - asked:.0f} с при лимите {dl_timeout:.0f} с")
         if not raw:
-            raise RuntimeError(f"Не удалось скачать медиа из Telegram (таймаут или обрыв загрузки, #{mid})")
+            raise RuntimeError(f"Не удалось скачать превью из Telegram (#{mid})")
         if len(raw) > max_bytes:
             raise ValueError("Медиа слишком большое")
         return raw

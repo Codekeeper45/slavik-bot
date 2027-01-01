@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Optional
 
+from telethon.tl.types import Document
+
 from .telemetry import emit_event
 
 log = logging.getLogger("slavik.media_cache")
@@ -107,12 +109,49 @@ def _media_diag_meta(client: Any, msg: Any) -> dict[str, Any]:
     }
 
 
+# Telethon asks for the next 128 KB only after the previous ones came, so a file arrives at one piece per round trip:
+# 0.3-0.6 MB/s on production, and clips of 9-22 MB ran out of time. Telegram lets a client ask for several pieces at once.
+_PART_BYTES = 512 * 1024
+_PARTS_AT_ONCE = 4
+
+
+async def _download_in_parts(client: Any, doc: Document) -> bytes:
+    data, starts = bytearray(doc.size), iter(range(0, doc.size, _PART_BYTES))
+
+    async def worker() -> None:
+        for start in starts:
+            part = client.iter_download(doc, offset=start, limit=1, request_size=_PART_BYTES)
+            try:
+                piece = b"".join([bytes(chunk) async for chunk in part])
+            finally:
+                if getattr(part, "_sender", None):
+                    await part.close()
+            if len(piece) != min(_PART_BYTES, doc.size - start):
+                raise OSError(f"part at {start} came with {len(piece)} bytes")
+            data[start:start + len(piece)] = piece
+
+    async with asyncio.TaskGroup() as group:
+        for _ in range(_PARTS_AT_ONCE):
+            group.create_task(worker())
+    return bytes(data)
+
+
+async def _fetch(client: Any, msg: Any) -> Any:
+    doc = getattr(msg, "document", None)
+    if isinstance(doc, Document) and doc.size > 2 * _PART_BYTES:
+        try:
+            return await _download_in_parts(client, doc)
+        except Exception as exc:  # a stale reference, another storage: Telethon's own way knows how to deal with them
+            log.info("download in parts failed, downloading in order: %s", repr(exc)[:300])
+    return await client.download_media(msg, file=bytes)
+
+
 async def _run_download(client: Any, msg: Any, *, cid: int, mid: int, timeout: float) -> bytes:
     t0 = time.monotonic()
     diag = _media_diag_meta(client, msg)
     eff_to = max(5.0, float(timeout))
     try:
-        raw = await asyncio.wait_for(client.download_media(msg, file=bytes), timeout=eff_to)
+        raw = await asyncio.wait_for(_fetch(client, msg), timeout=eff_to)
     except asyncio.TimeoutError:
         ms = int((time.monotonic() - t0) * 1000)
         log.warning(
@@ -166,6 +205,7 @@ async def _run_download(client: Any, msg: Any, *, cid: int, mid: int, timeout: f
             "download_media_cached slow (%dms) chat=%s msg=%s bytes=%d session_dc=%s media_dc=%s cross_dc=%s",
             ms, cid, mid, len(out), diag["session_dc"], diag["media_dc"], diag["cross_dc"],
         )
+    if ms >= 10_000 or len(out) >= 4_000_000:
         emit_event(
             "telethon_media_download",
             chat_id=cid or None,
@@ -173,7 +213,7 @@ async def _run_download(client: Any, msg: Any, *, cid: int, mid: int, timeout: f
             ok=bool(out),
             ms=ms,
             echo_info=False,
-            data={**diag, "outcome": "slow_ok" if out else "slow_empty", "bytes": len(out)},
+            data={**diag, "outcome": ("slow_ok" if ms >= 10_000 else "ok") if out else "slow_empty", "bytes": len(out)},
         )
     return out
 

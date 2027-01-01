@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import random
 import sqlite3
 import subprocess
 import sys
@@ -471,3 +472,97 @@ async def test_liked_replies_and_previous_requests_keep_their_answers(tmp_path):
         assert "кота в шляпе" in found and "собаку" not in found
     finally:
         await db.close()
+
+
+def _telegram_with_a_file(data: bytes, *, delay: float = 0.0, fail_at: int = -1):
+    """The real Telethon client; only the network call is replaced, and it serves the bytes of one document."""
+    from telethon.tl.functions.upload import GetFileRequest
+    from telethon.tl.types import Document, MessageMediaDocument
+    from telethon.tl.types.storage import FileMp4
+    from telethon.tl.types.upload import File
+    from telethon.tl.patched import Message
+
+    client = TelegramClient(None, 1, "x")
+    asked, now, most = [], [0], [0]
+
+    async def call(sender, request, **_kw):
+        assert isinstance(request, GetFileRequest)
+        asked.append((request.offset, request.limit))
+        now[0] += 1
+        most[0] = max(most[0], now[0])
+        await asyncio.sleep(delay)
+        now[0] -= 1
+        if request.offset == fail_at and request.limit == 512 * 1024:
+            raise ConnectionError("lost")
+        return File(type=FileMp4(), mtime=0, bytes=data[request.offset:request.offset + request.limit])
+
+    client._call = call
+    doc = Document(id=5, access_hash=6, file_reference=b"r", date=datetime.now(timezone.utc), mime_type="video/mp4",
+                   size=len(data), dc_id=client.session.dc_id, attributes=[])
+    message = Message(id=3, peer_id=None, media=MessageMediaDocument(document=doc))
+    return client, message, asked, most
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [512 * 1024 * 9, 512 * 1024 * 9 + 777, 512 * 1024 + 1])
+async def test_a_big_file_is_downloaded_in_parts_at_once_and_arrives_whole(size):
+    from slavik_bot.media_cache import download_media_cached
+
+    data = random.Random(size).randbytes(size)
+    client, message, asked, most = _telegram_with_a_file(data, delay=.005)
+    assert await download_media_cached(client, message, chat_id=0, msg_id=0, timeout=20) == data
+    if size > 1024 * 1024:
+        assert most[0] == 4 and sorted(asked) == [(at, 512 * 1024) for at in range(0, size, 512 * 1024)]
+    else:
+        assert most[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_lost_part_falls_back_to_the_ordinary_download():
+    from slavik_bot.media_cache import download_media_cached
+
+    data = random.Random(1).randbytes(512 * 1024 * 6)
+    client, message, asked, _ = _telegram_with_a_file(data, fail_at=512 * 1024 * 4)
+    assert await download_media_cached(client, message, chat_id=0, msg_id=0, timeout=20) == data
+    assert (0, 128 * 1024) in asked
+
+
+@pytest.mark.asyncio
+async def test_a_download_that_ran_out_of_time_says_how_much_and_how_long(monkeypatch):
+    client, message, *_ = _telegram_with_a_file(b"1" * 3_000_000, delay=30)
+    monkeypatch.setattr("slavik_bot.tools.media_download_timeout", lambda *_a, **_k: 5.0)
+    monkeypatch.setattr("slavik_bot.project_store.attach_project_messages", _nothing)
+    with pytest.raises(RuntimeError, match=r"3\.0 МБ, ждали 5 с при лимите 5 с"):
+        await ToolExecutor._download_msg_media(SimpleNamespace(ctx=SimpleNamespace(client=client, chat_id=-5)), message)
+
+
+async def _nothing(*_a, **_k):
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chosen", ["custom/muse-ember-1.1", "opencode-go/muse-ember-1.1"])
+async def test_a_clip_goes_only_where_it_is_seen(tmp_path, chosen):
+    """01.01: the custom gateway dropped every clip, and the tool reported `observed` over "no video was provided"."""
+    import httpx
+
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5:duration=2", "-f", "lavfi", "-i",
+                    "sine=duration=2", "-pix_fmt", "yuv420p", str(clip)], check=True)
+    llm = LLMClient(Settings(db_path=tmp_path / "v.db", custom_llm_base_url="https://custom.test/v1", custom_llm_api_key="k",
+                             opencode_go_api_key="oc", openrouter_api_key="", google_genai_api_keys=()))
+    asked = []
+
+    async def post(url, *, headers=None, json=None, timeout=None):
+        asked.append((url, [part["type"] for part in json["messages"][0]["content"]]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Цветная таблица, справа бегут цифры."}}]})
+
+    llm._provider_post = post
+    llm.transcribe_audio = _nothing
+    seen = await llm.video_describe(clip.read_bytes(), model=chosen)
+    assert seen["visual_status"] == "observed" and seen["native_video"] and seen["model"] == "opencode-go/muse-ember-1.1"
+    assert [(url.split("/v1")[0] == "https://custom.test", kinds) for url, kinds in asked] == [(False, ["text", "file"])]
+    assert not llm._cooldown_remaining("custom/muse-ember-1.1"), "the picture model must stay available"
