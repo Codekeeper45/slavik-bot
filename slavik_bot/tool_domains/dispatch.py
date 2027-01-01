@@ -156,6 +156,11 @@ def _visual_entity_evidence(entities, lines):
     return anchors
 
 
+async def _shows_something(db, chat_id, mid):
+    row = await db.get_message_by_id(chat_id, mid)
+    return bool(row and row["media_type"]) or bool(await db.get_art_generation(chat_id, mid))
+
+
 async def _art_sources(ctx, args, raw_ids):
     """Resolve each message independently of the participant lookup scope."""
     here = int(ctx.chat_id)
@@ -178,7 +183,11 @@ async def _art_sources(ctx, args, raw_ids):
             src = here if dm and prefix.lower() == "dm" else int(prefix)
         else:
             src = default
-            if dm and src != here and await ctx.db.get_art_generation(here, mid):
+            if dm and src != here and await _shows_something(ctx.db, here, mid):
+                # Chats number their messages separately: 18 of 116 files in private chats share a number with a file in a group.
+                if await _shows_something(ctx.db, src, mid):
+                    raise ValueError(f"Сообщение {mid} с файлом есть и в этом ЛС, и в чате {src}. "
+                                     f"Адреса в ref_msg_sources: dm:{mid} и {src}:{mid}.")
                 src = here
         if src != here and src not in allowed:
             raise ValueError(f"Доступ к референсу из чата {src} запрещён.")

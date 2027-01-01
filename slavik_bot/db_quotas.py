@@ -120,7 +120,7 @@ class DbQuotas(DbMessages):
     async def record_dm_part(
         self, target_uid: int, root_key: str, *, msg_id: int, sent_at: float, turn_id: str,
         requester_id: int, source_chat_id: int, source_msg_id: int, kind: str, delivery_group_id: str,
-        sender_id: int, sender_name: str, text: str, description: str,
+        sender_id: int, sender_name: str, text: str, description: str, media_type: str = "proactive_dm",
     ) -> None:
         """Checkpoint each confirmed delivery independently, including before a possible crash."""
         from .flight import save_receipts
@@ -143,7 +143,7 @@ class DbQuotas(DbMessages):
             )
             pruned = await self._save_message_locked(
                 target_uid, msg_id, sender_id, sender_name, "", None, text,
-                "proactive_dm", description, True, sent_at,
+                media_type, description, True, sent_at,
             )
             await self.conn.commit()
         if pruned:

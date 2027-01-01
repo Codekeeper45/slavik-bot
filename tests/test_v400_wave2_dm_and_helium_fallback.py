@@ -297,6 +297,7 @@ async def test_video_gate_samples_real_frames(ex, ext, codec):
 async def test_media_attributes_avatar_and_partial_receipts(ex):
     c = ex.ctx
     (ex._ws_root() / "sticker.webp").write_bytes(picture("WEBP"))
+    await c.db.save_message(CID, MID, AUTHOR, "Автор", "", None, "", "голосовое", "голос о погоде")
     result = await send(ex, text="Привет", attachments=[
         {"src": f"#{MID}"}, {"src": "ws:missing.txt"}, {"src": "/workspace/sticker.webp", "kind": "sticker"},
         {"src": "avatar:sender"}, {"src": "avatar:sender/3"},
@@ -311,6 +312,10 @@ async def test_media_attributes_avatar_and_partial_receipts(ex):
     assert (await rows(c.db))[0]["state"] == "partial"
     receipts = await rows(c.db, "SELECT * FROM delivery_receipts")
     assert len(receipts) == 4 and {r["delivery_group_id"] for r in receipts} == {result["delivery_group_id"]}
+    # whoever replies to one of these files later meets its kind and content, not a bare "proactive_dm"
+    stored = [dict(r) for r in await rows(c.db, f"SELECT * FROM messages WHERE chat_id={UID} ORDER BY msg_id")]
+    assert [r["media_type"] for r in stored] == ["proactive_dm", "voice", "sticker", "photo"]
+    assert f"#{MID}: голос о погоде | ЛС из группы" in stored[1]["media_desc"] and "/workspace/sticker.webp" in stored[2]["media_desc"]
 
 
 async def test_concurrent_duplicate_and_restart(ex):

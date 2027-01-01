@@ -44,7 +44,7 @@ from .burst_sender import FloodCooldownActive, PartialSendError
 from .media_gate import is_animated_image, sniff_media_kind
 from .sandbox_repl import scope_for
 from .telemetry import emit_event
-from .tool_domains._shared import MAX_FILE_BYTES, record_call_effect, safe_read_workspace, set_call_ok, wrap_untrusted
+from .tool_domains._shared import MAX_FILE_BYTES, media_download_timeout, record_call_effect, safe_read_workspace, set_call_ok, wrap_untrusted
 from .turn_context import schema
 
 log = logging.getLogger("slavik.dm_bridge")
@@ -855,7 +855,7 @@ async def _message_media(c, msg) -> _DMMedia:
     if (getattr(file, "size", 0) or 0) > MAX_FILE_BYTES:
         raise _DMError("media_too_large")
     # Read this revision, never a thumbnail or the media cache keyed by message ID alone.
-    data = await asyncio.wait_for(c.client.download_media(msg, file=bytes), timeout=35)
+    data = await asyncio.wait_for(c.client.download_media(msg, file=bytes), timeout=media_download_timeout(getattr(file, "size", 0) or 0))
     kind = next((k for k in ("sticker", "voice", "video_note", "gif", "audio", "video", "photo")
                  if getattr(msg, k, None)), "document" if doc else "auto")
     mime = getattr(file, "mime_type", "") or getattr(doc, "mime_type", "") or ""
@@ -1161,7 +1161,7 @@ async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
     stop = ""
     restricted = False
 
-    async def checkpoint(part, value, text, source_mid):
+    async def checkpoint(part, value, text, source_mid, file_kind=""):
         nonlocal first_at
         if isinstance(value, dict):
             text = value.get("clean_text", value.get("text", text))
@@ -1185,11 +1185,15 @@ async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
                 warnings.append({"msg_id": mid, "provision": _failure(exc)})
         try:
             title = (c.chat or {}).get("title") or cid
+            about = f"ЛС из группы «{title}» (chat_id={cid}), повод: {args['reason'][:200]}"
+            if file_kind:  # the person may reply to this file, and then it has to be known what it is
+                shown = (await c.db.get_message_by_id(cid, source_mid) or {}).get("media_desc") if source_mid else ""
+                about = f"{part.get('src') or f'#{source_mid}'}{f': {shown[:400]}' if shown else ''} | {about}"
             await c.db.record_dm_part(
                 uid, root, msg_id=mid, sent_at=now, turn_id=turn_id, requester_id=c.sender_id,
                 source_chat_id=cid, source_msg_id=source_mid or c.msg_id, kind="dm_" + part["type"],
                 delivery_group_id=group_id, sender_id=me_id, sender_name=getattr(c.settings, "bot_name", "Славик"),
-                text=text, description=f"ЛС из группы «{title}» (chat_id={cid}), повод: {args['reason'][:200]}",
+                text=text, description=about, media_type=file_kind or "proactive_dm",
             )
         except Exception as exc:
             warnings.append({"msg_id": mid, "record": _failure(exc)})
@@ -1219,10 +1223,10 @@ async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
                     if restricted:
                         raise _DMError("noforwards")
                     msg = await _group_message(c, mid)
-                    revision = _message_revision(msg)
+                    revision, kind = _message_revision(msg), ""
                     if _has_downloadable_media(msg):
                         media = await _message_media(c, msg)
-                        await _check_dm_media(c, uid, media, "auto", allow)
+                        kind = await _check_dm_media(c, uid, media, "auto", allow)
                         if revision != _message_revision(await _group_message(c, mid)):
                             raise _DMError("source_changed")
                         if not await _dm_policy(c, uid, username, root) and allow:
@@ -1233,7 +1237,7 @@ async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
                     )
                     if isinstance(result, (list, tuple)):
                         result = result[0] if len(result) == 1 else None
-                    await checkpoint(part, result, getattr(msg, "raw_text", "") or "", mid)
+                    await checkpoint(part, result, getattr(msg, "raw_text", "") or "", mid, kind)
                 else:
                     item = args["attachments"][part["index"]]
                     media = await _resolve_dm_media(executor, part["src"])
@@ -1251,7 +1255,7 @@ async def execute_send_dm(executor: Any, args: dict[str, Any]) -> str:
                     file.name = Path(media.name).name
                     sending = True
                     result = await c.sender.send_file_safe(c.client, uid, file, **options)
-                    await checkpoint(part, result, caption, media.source_mid)
+                    await checkpoint(part, result, caption, media.source_mid, kind)
             except asyncio.CancelledError:
                 uncertain |= sending
                 raise

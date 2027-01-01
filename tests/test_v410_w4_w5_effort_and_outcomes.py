@@ -107,6 +107,17 @@ async def test_strelok_current_dm_and_group(db,name):
     assert spawn.call_args.kwargs["ref_msg_chat_map"] == {9309:77,15:group}
     denied = await ex.execute_outcome(name,dict(explicit,participant_chat_id=-111))
     assert not denied.ok and spawn.call_count == 2
+    # a photo of this private chat never turns into the group's file with the same number
+    await db.save_message(77,9310,77,"Аня","",None,"","фото","торт")
+    await db.save_message(group,9311,5,"Боря","",None,"","фото","чужой торт")
+    bare = dict(prompt="Правка",edit_mode=True,source_chat_id=group)
+    assert (await ex.execute_outcome(name,dict(bare,ref_msg_ids=[9310]))).ok
+    assert spawn.call_args.kwargs["ref_msg_chat_map"] == {9310:77}
+    assert (await ex.execute_outcome(name,dict(bare,ref_msg_ids=[9311]))).ok
+    assert spawn.call_args.kwargs["ref_msg_chat_map"] == {9311:group}
+    await db.save_message(group,9310,5,"Боря","",None,"","фото","чужой торт")
+    both = await ex.execute_outcome(name,dict(bare,prompt="Ещё правка",ref_msg_ids=[9310]))
+    assert not both.ok and "dm:9310" in both.raw_out and f"{group}:9310" in both.raw_out and spawn.call_count == 4
 
 
 async def test_verified_direct_420_and_ambient(eng):
