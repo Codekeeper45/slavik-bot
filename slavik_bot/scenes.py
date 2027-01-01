@@ -330,18 +330,18 @@ async def get_ai_reviewer_status(self, *, chat_id: int | None = None) -> dict:
 
     cid_q = int(chat_id) if (chat_id is not None and int(chat_id) != 0) else None
     if cid_q is not None:
-        cur_r = await self.conn.execute(
+        cur_r = await self.bg_ro_conn.execute(
             "SELECT * FROM ai_reviews WHERE chat_id IN (?, 0) ORDER BY id DESC LIMIT 1",
             (cid_q,),
         )
     else:
-        cur_r = await self.conn.execute("SELECT * FROM ai_reviews ORDER BY id DESC LIMIT 1")
+        cur_r = await self.bg_ro_conn.execute("SELECT * FROM ai_reviews ORDER BY id DESC LIMIT 1")
     last_row = await cur_r.fetchone()
     last_rev = self._hydrate_ai_review(last_row) if last_row else None
     watermark_id = int(last_rev["to_trace_id"]) if last_rev else 0
 
     if cid_q is not None:
-        cur_c = await self.conn.execute(
+        cur_c = await self.bg_ro_conn.execute(
             """
             SELECT COUNT(*) AS n,
                    SUM(CASE WHEN anomaly_score >= 20 OR error != '' THEN 1 ELSE 0 END) AS anom,
@@ -354,7 +354,7 @@ async def get_ai_reviewer_status(self, *, chat_id: int | None = None) -> dict:
             (cid_q,),
         )
     else:
-        cur_c = await self.conn.execute(
+        cur_c = await self.bg_ro_conn.execute(
             """
             SELECT COUNT(*) AS n,
                    SUM(CASE WHEN anomaly_score >= 20 OR error != '' THEN 1 ELSE 0 END) AS anom,

@@ -316,7 +316,7 @@ async def _exec_members(
     if not members and restricted_note and c.db is not None and not admins_only:
         source_lbl = "локальный архив сообщений (Telegram скрыл список)"
         q_low = (query or "").strip().lower().lstrip("@")
-        cur = await c.db.conn.execute(
+        cur = await c.db.ro_conn.execute(
             """
             SELECT sender_id, MAX(sender_name) AS nm, MAX(sender_username) AS un, COUNT(*) AS cnt
             FROM messages
@@ -369,7 +369,7 @@ async def _exec_members(
         from ..search_notebook import ensure_search_tables
         await ensure_search_tables(c.db)
         ids = [int(m.get("user_id") or 0) for m in members]
-        cur = await c.db.conn.execute(
+        cur = await c.db.ro_conn.execute(
             "SELECT user_id,aliases_json,prev_names FROM chat_people_directory WHERE chat_id=? "
             f"AND user_id IN ({','.join('?' for _ in ids)})", (target_cid, *ids))
         for uid, raw, prev in await cur.fetchall():
@@ -461,7 +461,7 @@ async def _exec_user_profile(executor: Any, target_cid: int, target: str) -> str
         lines.append(f"Био: {bio}")
     if c.db is not None and (is_current or c.is_owner):
         try:
-            cur = await c.db.conn.execute(
+            cur = await c.db.ro_conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND sender_id = ?", (int(target_cid), int(uid))
             )
             row = await cur.fetchone()

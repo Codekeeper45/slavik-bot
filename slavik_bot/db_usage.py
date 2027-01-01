@@ -115,7 +115,7 @@ class DbUsage(DbCore):
             params.append(int(chat_id))
         w_sql = " AND ".join(where)
 
-        cur = await self.conn.execute(
+        cur = await self.bg_ro_conn.execute(
             f"SELECT * FROM model_usage_log WHERE {w_sql} ORDER BY ts ASC LIMIT 12000",
             params,
         )
@@ -124,7 +124,7 @@ class DbUsage(DbCore):
 
         if not rows:
             source = "backfill_traces"
-            cur_t = await self.conn.execute(
+            cur_t = await self.bg_ro_conn.execute(
                 f"SELECT ts, chat_id, model, prompt_tokens, cached_tokens, completion_tokens, total_ms, error FROM turn_traces WHERE {w_sql} ORDER BY ts ASC LIMIT 3000",
                 params,
             )
@@ -149,7 +149,7 @@ class DbUsage(DbCore):
                     "cost_usd": cu,
                     "cost_rub": cr,
                 })
-            cur_d = await self.conn.execute(
+            cur_d = await self.bg_ro_conn.execute(
                 f"SELECT ts, chat_id, subsystem, model, latency_ms, decision, input_state FROM decision_log WHERE {w_sql} ORDER BY ts ASC LIMIT 3000",
                 params,
             )
@@ -376,7 +376,7 @@ class DbUsage(DbCore):
         limit: int = 240,
     ) -> list[dict[str, Any]]:
         since_ts = time.time() - max(1.0, float(hours or 168.0)) * 3600.0
-        cur = await self.conn.execute(
+        cur = await self.bg_ro_conn.execute(
             """
             SELECT * FROM benchmark_snapshots
             WHERE chat_id = ? AND ts >= ?
@@ -458,7 +458,7 @@ class DbUsage(DbCore):
             return run_id
 
     async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.bg_ro_conn.execute(
             "SELECT * FROM eval_runs ORDER BY id DESC LIMIT ?",
             (max(1, min(100, int(limit or 20))),),
         )
@@ -474,7 +474,7 @@ class DbUsage(DbCore):
         return out
 
     async def get_eval_run(self, run_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM eval_runs WHERE id = ?", (int(run_id),))
+        cur = await self.bg_ro_conn.execute("SELECT * FROM eval_runs WHERE id = ?", (int(run_id),))
         r = await cur.fetchone()
         if not r:
             return None
@@ -484,7 +484,7 @@ class DbUsage(DbCore):
                 d[k] = json.loads(d.get(jc) or "{}")
             except Exception:
                 d[k] = {}
-        cur_c = await self.conn.execute(
+        cur_c = await self.bg_ro_conn.execute(
             "SELECT * FROM eval_case_results WHERE run_id = ? ORDER BY id ASC",
             (int(run_id),),
         )
@@ -657,19 +657,19 @@ class DbUsage(DbCore):
 
     async def list_ai_reviews(self, *, chat_id: Optional[int] = None, limit: int = 20) -> list[dict[str, Any]]:
         if chat_id is not None and int(chat_id) != 0:
-            cur = await self.conn.execute(
+            cur = await self.bg_ro_conn.execute(
                 "SELECT * FROM ai_reviews WHERE chat_id IN (?, 0) ORDER BY id DESC LIMIT ?",
                 (int(chat_id), max(1, min(100, int(limit or 20)))),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.bg_ro_conn.execute(
                 "SELECT * FROM ai_reviews ORDER BY id DESC LIMIT ?",
                 (max(1, min(100, int(limit or 20))),),
             )
         return [self._hydrate_ai_review(r) for r in await cur.fetchall()]
 
     async def get_ai_review(self, review_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM ai_reviews WHERE id = ?", (int(review_id),))
+        cur = await self.bg_ro_conn.execute("SELECT * FROM ai_reviews WHERE id = ?", (int(review_id),))
         r = await cur.fetchone()
         return self._hydrate_ai_review(r) if r else None
 

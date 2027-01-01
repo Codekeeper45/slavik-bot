@@ -477,7 +477,7 @@ class HybridVectorMemory:
         n_mem = 0
         if self.db.conn is not None:
             try:
-                cur_m = await self.db.conn.execute(
+                cur_m = await self.db.bg_ro_conn.execute(
                     """SELECT id, scope_chat_id, family, kind, statement, associative_cues, authored_at
                        FROM memory_items
                        WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL

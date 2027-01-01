@@ -177,14 +177,14 @@ class DbAgenda(DbCore):
             return (cur.rowcount or 0) > 0
 
     async def list_due_agenda(self, now_ts: float, limit: int = 5) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM agenda_items WHERE status = 'pending' AND ping_at <= ? ORDER BY ping_at ASC LIMIT ?",
             (now_ts, limit),
         )
         return [dict(r) for r in await cur.fetchall()]
 
     async def list_agenda(self, limit: int = 20) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """SELECT * FROM agenda_items
                ORDER BY status NOT IN ('pending', 'sending'),
                         CASE WHEN status IN ('pending', 'sending') THEN ping_at ELSE -ping_at END

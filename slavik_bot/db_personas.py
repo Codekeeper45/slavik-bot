@@ -52,7 +52,7 @@ class DbPersonas(DbCore):
         return dict(row) if row else None
 
     async def list_personas(self) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM personas ORDER BY is_default DESC, name ASC")
+        cur = await self.ro_conn.execute("SELECT * FROM personas ORDER BY is_default DESC, name ASC")
         return [dict(r) for r in await cur.fetchall()]
 
     # ---- Audit & Diagnostics ----
@@ -89,13 +89,13 @@ class DbPersonas(DbCore):
             await self.conn.commit()
 
     async def get_audit_log(self, limit: int = 60) -> list[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
+        cur = await self.bg_ro_conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
         return [dict(r) for r in await cur.fetchall()]
 
     async def get_stats_summary(self) -> dict[str, Any]:
         now = time.time()
         day_ago = now - 86400
-        cur1 = await self.conn.execute(
+        cur1 = await self.bg_ro_conn.execute(
             "SELECT count(*) as cnt, COALESCE(sum(prompt_tokens),0) as pt, COALESCE(sum(cached_tokens),0) as cat, "
             "COALESCE(sum(completion_tokens),0) as ct, COALESCE(avg(latency_ms),0) as avg_ms "
             "FROM audit_log WHERE ts >= ? AND kind = 'chat_reply'",
@@ -106,24 +106,24 @@ class DbPersonas(DbCore):
         cat = int(r1["cat"] or 0)
         cache_hit_pct = round((cat / pt) * 100, 1) if pt > 0 else 0.0
 
-        cur2 = await self.conn.execute("SELECT count(*) as c FROM chats WHERE enabled = 1")
+        cur2 = await self.bg_ro_conn.execute("SELECT count(*) as c FROM chats WHERE enabled = 1")
         enabled_chats = (await cur2.fetchone())["c"]
         try:
-            cur3 = await self.conn.execute(
+            cur3 = await self.bg_ro_conn.execute(
                 "SELECT count(*) as c FROM memory_items WHERE status IN ('active', 'cooling') AND superseded_by_id IS NULL"
             )
             mem_cnt = int((await cur3.fetchone())["c"])
         except Exception:
             mem_cnt = 0
-        cur4 = await self.conn.execute("SELECT count(*) as c FROM stickers WHERE approved = 1")
+        cur4 = await self.bg_ro_conn.execute("SELECT count(*) as c FROM stickers WHERE approved = 1")
         stickers_cnt = (await cur4.fetchone())["c"]
-        cur5 = await self.conn.execute("SELECT count(*) as c FROM lore")
+        cur5 = await self.bg_ro_conn.execute("SELECT count(*) as c FROM lore")
         lore_cnt = (await cur5.fetchone())["c"]
-        cur5b = await self.conn.execute("SELECT count(*) as c FROM media_vault")
+        cur5b = await self.bg_ro_conn.execute("SELECT count(*) as c FROM media_vault")
         mv_cnt = (await cur5b.fetchone())["c"]
 
         # Breakdown by model in last 24h
-        cur6 = await self.conn.execute(
+        cur6 = await self.bg_ro_conn.execute(
             "SELECT model, count(*) as calls, COALESCE(sum(prompt_tokens),0) as pt, COALESCE(sum(cached_tokens),0) as cat, "
             "COALESCE(sum(completion_tokens),0) as ct, COALESCE(avg(latency_ms),0) as avg_ms "
             "FROM audit_log WHERE ts >= ? AND model != '' GROUP BY model ORDER BY calls DESC",

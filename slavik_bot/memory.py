@@ -900,7 +900,7 @@ class MemoryManager:
         if self.memory_engine is not None:
             try:
                 await self.memory_engine.ensure_schema()
-                cur_as = await self.memory_engine.conn.execute(
+                cur_as = await self.memory_engine.ro_conn.execute(
                     """SELECT m.id, s.title, m.statement
                        FROM memory_items m
                        JOIN situation_details s ON s.item_version_id = m.id
@@ -913,7 +913,7 @@ class MemoryManager:
                 if s_rows:
                     active_sit_ids = {int(r["id"]) for r in s_rows}
                     active_sits_txt = "\n".join(f"- id={r['id']}: {str(r['title'] or '')[:70]} — {str(r['statement'] or '')[:100]}" for r in s_rows)
-                cur_al = await self.memory_engine.conn.execute(
+                cur_al = await self.memory_engine.ro_conn.execute(
                     """SELECT id, version_num, statement
                        FROM memory_items
                        WHERE scope_chat_id = ? AND kind = 'open_loop' AND status = 'active' AND superseded_by_id IS NULL
@@ -2179,7 +2179,7 @@ class MemoryManager:
         # Protect pinned & ADMIN_POLICY (Embro's T4 rules) from automatic archival/downgrade!
         protected_ids: set[int] = set()
         try:
-            cur_prot = await self.memory_engine.conn.execute(
+            cur_prot = await self.memory_engine.ro_conn.execute(
                 "SELECT id FROM memory_items WHERE scope_chat_id = ? AND family = 'experience' AND status = 'active' AND (pinned = 1 OR authority_tier >= ?)",
                 (int(chat_id), int(AuthorityTier.ADMIN_POLICY)),
             )

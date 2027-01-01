@@ -101,7 +101,7 @@ async def compute_benchmark_payload(
         "vec_items": 0,
     }
     if db.conn is not None:
-        cur_t = await db.conn.execute(
+        cur_t = await db.bg_ro_conn.execute(
             f"SELECT * FROM turn_traces WHERE ts >= ? {cw} ORDER BY ts DESC LIMIT 1500",
             params,
         )
@@ -117,13 +117,13 @@ async def compute_benchmark_payload(
             )
         ]
 
-        cur_d = await db.conn.execute(
+        cur_d = await db.bg_ro_conn.execute(
             f"SELECT * FROM decision_log WHERE ts >= ? {cw} ORDER BY ts DESC LIMIT 2000",
             params,
         )
         decisions = [dict(r) for r in await cur_d.fetchall()]
 
-        cur_f = await db.conn.execute(
+        cur_f = await db.bg_ro_conn.execute(
             f"SELECT * FROM chat_feedback WHERE ts >= ? {cw} ORDER BY ts DESC LIMIT 2000",
             params,
         )
@@ -131,26 +131,26 @@ async def compute_benchmark_payload(
 
         try:
             if chat_id is not None:
-                r_m = await (await db.conn.execute(
+                r_m = await (await db.bg_ro_conn.execute(
                     "SELECT COUNT(*) AS n FROM memory_items WHERE scope_chat_id = ? AND status IN ('active','cooling') AND superseded_by_id IS NULL",
                     (int(chat_id),),
                 )).fetchone()
-                r_e = await (await db.conn.execute(
+                r_e = await (await db.bg_ro_conn.execute(
                     "SELECT COUNT(*) AS tot, SUM(CASE WHEN active = 1 AND suppressed_by_admin = 0 THEN 1 ELSE 0 END) AS act FROM memory_edges WHERE chat_id = ?",
                     (int(chat_id),),
                 )).fetchone()
-                r_v = await (await db.conn.execute(
+                r_v = await (await db.bg_ro_conn.execute(
                     "SELECT COUNT(*) AS n FROM vec_index WHERE chat_id = ?",
                     (int(chat_id),),
                 )).fetchone()
             else:
-                r_m = await (await db.conn.execute(
+                r_m = await (await db.bg_ro_conn.execute(
                     "SELECT COUNT(*) AS n FROM memory_items WHERE status IN ('active','cooling') AND superseded_by_id IS NULL"
                 )).fetchone()
-                r_e = await (await db.conn.execute(
+                r_e = await (await db.bg_ro_conn.execute(
                     "SELECT COUNT(*) AS tot, SUM(CASE WHEN active = 1 AND suppressed_by_admin = 0 THEN 1 ELSE 0 END) AS act FROM memory_edges"
                 )).fetchone()
-                r_v = await (await db.conn.execute("SELECT COUNT(*) AS n FROM vec_index")).fetchone()
+                r_v = await (await db.bg_ro_conn.execute("SELECT COUNT(*) AS n FROM vec_index")).fetchone()
             corpus["active_memory_items"] = int((r_m["n"] if r_m else 0) or 0)
             corpus["total_edges"] = int((r_e["tot"] if r_e else 0) or 0)
             corpus["active_edges"] = int((r_e["act"] if r_e else 0) or 0)
@@ -868,14 +868,14 @@ async def build_review_pack(
     dec_by_tid: dict[str, list[dict[str, Any]]] = {}
     if turn_ids and db.conn is not None:
         ph = ",".join("?" for _ in turn_ids)
-        cur_f = await db.conn.execute(
+        cur_f = await db.bg_ro_conn.execute(
             f"SELECT ts, turn_id, feedback_kind, sentiment, emoji, delay_sec, actor_name, preview FROM chat_feedback WHERE turn_id IN ({ph}) ORDER BY ts ASC",
             turn_ids,
         )
         for r in await cur_f.fetchall():
             d = dict(r)
             fb_by_tid.setdefault(str(d["turn_id"]), []).append(d)
-        cur_d = await db.conn.execute(
+        cur_d = await db.bg_ro_conn.execute(
             f"SELECT ts, turn_id, subsystem, decision, score, threshold, latency_ms, reason FROM decision_log WHERE turn_id IN ({ph}) ORDER BY ts ASC",
             turn_ids,
         )
@@ -944,7 +944,7 @@ async def build_review_pack(
     if db.conn is not None:
         cw_d = "AND chat_id = ?" if chat_id is not None else ""
         p_d = [time.time() - 48 * 3600.0] + ([int(chat_id)] if chat_id is not None else [])
-        cur_bd = await db.conn.execute(
+        cur_bd = await db.bg_ro_conn.execute(
             f"""SELECT ts, chat_id, msg_id, turn_id, decision, score, threshold, latency_ms, reason, input_state
                 FROM decision_log
                 WHERE subsystem = 'context_ai' AND ts >= ? {cw_d}

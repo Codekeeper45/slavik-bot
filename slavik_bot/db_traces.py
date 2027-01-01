@@ -335,7 +335,7 @@ class DbTraces(DbCore):
             params.append(float(since_ts))
         w_sql = ("WHERE " + " AND ".join(where)) if where else ""
         params.append(max(1, min(300, int(limit or 50))))
-        cur = await self.conn.execute(f"SELECT * FROM decision_log {w_sql} ORDER BY id DESC LIMIT ?", params)
+        cur = await self.bg_ro_conn.execute(f"SELECT * FROM decision_log {w_sql} ORDER BY id DESC LIMIT ?", params)
         out: list[dict[str, Any]] = []
         for r in await cur.fetchall():
             d = dict(r)
@@ -427,7 +427,7 @@ class DbTraces(DbCore):
             params.append(float(since_ts))
         w_sql = ("WHERE " + " AND ".join(where)) if where else ""
         params.append(max(1, min(500, int(limit or 100))))
-        cur = await self.conn.execute(f"SELECT * FROM chat_feedback {w_sql} ORDER BY id DESC LIMIT ?", params)
+        cur = await self.bg_ro_conn.execute(f"SELECT * FROM chat_feedback {w_sql} ORDER BY id DESC LIMIT ?", params)
         out: list[dict[str, Any]] = []
         for r in await cur.fetchall():
             d = dict(r)
@@ -452,7 +452,7 @@ class DbTraces(DbCore):
             params_t.append(int(chat_id))
         w_sql = " AND ".join(where_t)
 
-        cur_tt = await self.conn.execute(
+        cur_tt = await self.bg_ro_conn.execute(
             f"""SELECT trigger_kind, COUNT(*) AS n,
                        SUM(CASE WHEN error != '' THEN 1 ELSE 0 END) AS errs,
                        SUM(CASE WHEN suppressed_reason = 'silent_opt_out' THEN 1 ELSE 0 END) AS silent_n,
@@ -479,7 +479,7 @@ class DbTraces(DbCore):
                 "cache_hit_pct": round(100.0 * ct / max(1, pt), 1) if pt else 0.0,
             }
 
-        cur_dec = await self.conn.execute(
+        cur_dec = await self.bg_ro_conn.execute(
             f"""SELECT subsystem, decision, COUNT(*) AS n, AVG(score) AS avg_score, AVG(latency_ms) AS avg_ms
                 FROM decision_log WHERE {w_sql} GROUP BY subsystem, decision""",
             params_t,
@@ -508,7 +508,7 @@ class DbTraces(DbCore):
             "effective_reply_rate_pct": round(100.0 * meaningful_reply / meaningful_total, 1) if meaningful_total > 0 else 0.0,
         }
 
-        cur_fb = await self.conn.execute(
+        cur_fb = await self.bg_ro_conn.execute(
             f"""SELECT feedback_kind, sentiment, trigger_kind, COUNT(*) AS n
                 FROM chat_feedback WHERE {w_sql} GROUP BY feedback_kind, sentiment, trigger_kind""",
             params_t,
@@ -526,7 +526,7 @@ class DbTraces(DbCore):
                 "count": cnt,
             })
 
-        cur_auto = await self.conn.execute(
+        cur_auto = await self.bg_ro_conn.execute(
             f"""SELECT turn_id FROM turn_traces
                 WHERE {w_sql} AND turn_id != ''
                   AND trigger_kind IN ('context_ai', 'spontaneous')
@@ -537,7 +537,7 @@ class DbTraces(DbCore):
         engaged_tids: set[str] = set()
         if auto_tids:
             ph_a = ",".join("?" for _ in auto_tids)
-            cur_eng = await self.conn.execute(
+            cur_eng = await self.bg_ro_conn.execute(
                 f"""SELECT DISTINCT turn_id FROM chat_feedback
                     WHERE turn_id IN ({ph_a})
                       AND (feedback_kind = 'reply_to_bot'
@@ -582,17 +582,17 @@ class DbTraces(DbCore):
             return int(cur.lastrowid or 0)
 
     async def get_skill_draft(self, draft_id: int) -> Optional[dict[str, Any]]:
-        cur = await self.conn.execute("SELECT * FROM skill_drafts WHERE id = ?", (int(draft_id),))
+        cur = await self.ro_conn.execute("SELECT * FROM skill_drafts WHERE id = ?", (int(draft_id),))
         r = await cur.fetchone()
         return dict(r) if r else None
 
     async def list_skill_drafts(self, status: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
         if status:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM skill_drafts WHERE status = ? ORDER BY id DESC LIMIT ?", (status, int(limit))
             )
         else:
-            cur = await self.conn.execute("SELECT * FROM skill_drafts ORDER BY id DESC LIMIT ?", (int(limit),))
+            cur = await self.ro_conn.execute("SELECT * FROM skill_drafts ORDER BY id DESC LIMIT ?", (int(limit),))
         return [dict(r) for r in await cur.fetchall()]
 
     async def set_skill_draft_status(self, draft_id: int, status: str, markdown: Optional[str] = None) -> None:

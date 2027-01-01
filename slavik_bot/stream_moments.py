@@ -193,7 +193,7 @@ class StreamMoments:
 
     async def status(self, key: str, *, chat_id: Optional[int] = None) -> dict[str, Any]:
         await self._ensure_schema()
-        cur = await self.db.conn.execute("SELECT * FROM media_sources WHERE source_key = ?", (key,))
+        cur = await self.db.ro_conn.execute("SELECT * FROM media_sources WHERE source_key = ?", (key,))
         row = await cur.fetchone()
         if not row:
             return {"ok": False, "error": f"источник {key} не найден — сначала media_index(url)"}
@@ -450,7 +450,7 @@ class StreamMoments:
             return st
         if st["status"] != "done":
             return {"ok": False, "error": f"индексация ещё идёт: {st['status']} {st['chunks_done']}/{st['chunks_total']}"}
-        cur = await self.db.conn.execute(
+        cur = await self.db.ro_conn.execute(
             "SELECT seg_idx, seg_start, seg_end, text FROM media_transcripts WHERE source_key = ? ORDER BY seg_idx", (key,)
         )
         segs = [dict(r) for r in await cur.fetchall()]

@@ -189,7 +189,7 @@ async def local_span(db: Any, chat_id: int, *, since_ts: Optional[float] = None,
     if until_ts is not None:
         clauses.append("ts < ?")
         params.append(float(until_ts))
-    cur = await db.conn.execute(
+    cur = await db.ro_conn.execute(
         f"SELECT COUNT(*), MIN(ts), MAX(ts), MIN(msg_id) FROM messages WHERE {' AND '.join(clauses)}", params
     )
     n, mn, mx, min_mid = await cur.fetchone()
@@ -208,7 +208,7 @@ async def interior_holes(
     if until_ts is not None:
         clauses.append("ts < ?")
         params.append(float(until_ts))
-    cur = await db.conn.execute(
+    cur = await db.ro_conn.execute(
         f"""SELECT msg_id, ts, nxt_id, nxt_ts FROM (
                 SELECT msg_id, ts, LEAD(msg_id) OVER (ORDER BY msg_id) AS nxt_id, LEAD(ts) OVER (ORDER BY msg_id) AS nxt_ts
                 FROM messages WHERE {' AND '.join(clauses)}
@@ -264,7 +264,7 @@ async def sync_history_range(
         if until_ts is not None:
             clauses.append("ts <= ?")
             params.append(float(until_ts) + 60.0)
-        cur = await db.conn.execute(f"SELECT msg_id FROM messages WHERE {' AND '.join(clauses)}", params)
+        cur = await db.ro_conn.execute(f"SELECT msg_id FROM messages WHERE {' AND '.join(clauses)}", params)
         have = {int(r[0]) for r in await cur.fetchall()}
         manual_ids: set[int] = set()
         if hasattr(db, "get_owner_manual_ids"):

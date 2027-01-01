@@ -418,11 +418,11 @@ async def previous_media_request(db: Any, chat_id: int, sender_id: int, thread_i
     conn = getattr(db, "ro_conn", None) or db.conn
     async with conn.execute(
         """SELECT m.msg_id, coalesce(substr(m.text,1,160),''), b.msg_id, substr(b.text,1,80)
-           FROM messages b JOIN messages m ON m.chat_id=b.chat_id AND m.msg_id=b.reply_to_msg_id
-           WHERE b.chat_id=? AND b.msg_id<? AND b.is_bot=1 AND m.sender_id=? AND m.is_bot=0
+           FROM messages b CROSS JOIN messages m ON m.chat_id=b.chat_id AND m.msg_id=b.reply_to_msg_id
+           WHERE b.chat_id=? AND +b.msg_id<? AND b.is_bot=1 AND m.sender_id=? AND m.is_bot=0
              AND COALESCE(b.thread_id,0)=? AND COALESCE(m.thread_id,0)=?
              AND m.msg_id<b.msg_id AND length(b.text)>0
-           ORDER BY b.msg_id DESC LIMIT 8""",
+           ORDER BY b.ts DESC, b.msg_id DESC LIMIT 8""",  # `+`: walk the bot's own messages, newest first, not the whole chat
         (chat_id, current["msg_id"], sender_id, thread_id or 0, thread_id or 0)
     ) as cur:
         exchanges = [f"#{mid} автор: {q[:160]} → #{bid} Славик: {a[:80]}" for mid,q,bid,a in await cur.fetchall()]

@@ -116,7 +116,7 @@ class DbVectors(DbCore):
                 )
 
     async def list_unindexed_messages(self, chat_id: int, limit: int = 1500) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.bg_ro_conn.execute(
             """
             SELECT m.* FROM messages m
             LEFT JOIN vec_index v ON v.chat_id = m.chat_id AND v.kind = 'msg' AND v.ref_id = m.msg_id

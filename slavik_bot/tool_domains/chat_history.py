@@ -1361,7 +1361,7 @@ class ChatHistoryMixin:
         db_has_target = False
         if self.ctx.db is not None and getattr(self.ctx.db, "conn", None) is not None:
             try:
-                async with self.ctx.db.conn.execute(
+                async with self.ctx.db.ro_conn.execute(
                     """SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
                        FROM (
                          SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id, buttons_json
@@ -1466,7 +1466,7 @@ class ChatHistoryMixin:
                     if not frontier:
                         break
                     ph = ",".join("?" for _ in frontier)
-                    cur_ch = await self.ctx.db.conn.execute(
+                    cur_ch = await self.ctx.db.ro_conn.execute(
                         f"""SELECT msg_id, sender_name, sender_username, reply_to_msg_id, text, media_type, ts, thread_id
                             FROM messages WHERE chat_id=? AND reply_to_msg_id IN ({ph})
                             ORDER BY msg_id ASC LIMIT 30""",

@@ -56,7 +56,7 @@ class DbGames(DbCore):
         return d
 
     async def list_active_games(self) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM game_sessions WHERE status = 'active' ORDER BY updated_at DESC"
         )
         out: list[dict[str, Any]] = []
@@ -74,7 +74,7 @@ class DbGames(DbCore):
     async def list_recent_game_sessions(
         self, chat_id: int, game_type: str, limit: int = 40
     ) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT id, game_type, status, state_json, created_at FROM game_sessions WHERE chat_id = ? AND game_type = ? ORDER BY id DESC LIMIT ?",
             (int(chat_id), str(game_type)[:32], max(1, min(100, int(limit or 40)))),
         )
@@ -127,7 +127,7 @@ class DbGames(DbCore):
             return int(r["points"]) if r else int(points)
 
     async def get_game_leaderboard(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             "SELECT * FROM game_scores WHERE chat_id = ? ORDER BY points DESC, wins DESC LIMIT ?",
             (int(chat_id), int(limit)),
         )

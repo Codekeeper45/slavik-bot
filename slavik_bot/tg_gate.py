@@ -51,7 +51,7 @@ class TgGate(TgCore):
     async def _ctx_decision_feedback_note(self, chat_id: int, hours: float = 24.0) -> str:
         """How the chat met Slavik's recent autonomous messages (follow-ups and replies), for Decision-1."""
         try:
-            cur = await self.db.conn.execute(
+            cur = await self.db.ro_conn.execute(
                 """SELECT actor_name, preview FROM chat_feedback
                    WHERE chat_id = ? AND ts >= ? AND trigger_kind IN ('context_ai', 'spontaneous')
                      AND feedback_kind IN ('reply_to_bot', 'post_autonomous_followup')

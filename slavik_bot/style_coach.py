@@ -995,8 +995,8 @@ async def _call_style_llm(
             return 6.5
         return 4.5
 
-    started = time.monotonic()
     note_call = getattr(getattr(llm, "health", None), "record_model_call", lambda *_a, **_k: None)
+    started = time.monotonic()
     first_err_str = "style_cooldown_skip" if skipped_primary else ""
     last_exc: Optional[Exception] = None
     attempts = 0

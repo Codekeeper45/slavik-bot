@@ -258,10 +258,9 @@ class DbLore(DbCore):
         positive_emojis = {"🔥", "😂", "🤣", "❤", "❤️", "👏", "🤝", "⚡", "🤩", "💯", "👍", "😁", "💀", "😆", "🗿"}
         cur = await self.ro_conn.execute(
             """SELECT msg_id, text, reactions_json, ts FROM messages
-               WHERE chat_id = ? AND is_bot = 1 AND ts >= ?
+               WHERE chat_id = ? AND +is_bot = 1 AND +ts >= ? AND reactions_json != ''
                  AND length(trim(COALESCE(text, ''))) BETWEEN 8 AND 260
-                 AND COALESCE(reactions_json, '') != ''
-               ORDER BY ts DESC LIMIT 160""",
+               ORDER BY +ts DESC LIMIT 160""",  # `+`: the index of reacted messages is the shortest
             (int(chat_id), cutoff),
         )
         scored: list[tuple[float, dict[str, Any]]] = []

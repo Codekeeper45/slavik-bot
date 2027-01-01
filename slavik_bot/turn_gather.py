@@ -183,7 +183,7 @@ async def run_turn_gather(self, ts: TurnState) -> None:
 
     # The coach uses pins, edits and recent traces already in hand. Terra always joins the full enrichment.
     ts._traces_task = asyncio.create_task(
-        _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=ts.chat_id), default=list)
+        _timed_gather_branch("turn_traces", self.db.list_turn_traces(limit=25, chat_id=ts.chat_id), default=list, timeout_sec=2.5)
     )
     from .dm_bridge import is_native_vision_enabled, resolve_verified_shared_groups
     _use_native_vis = is_native_vision_enabled(ts.chat)
@@ -229,9 +229,9 @@ async def run_turn_gather(self, ts: TurnState) -> None:
             log.debug("Verified shared groups lookup failed user=%s: %s", ts.sender_id, _sg_exc)
             ts.shared_groups = []
     ts._terra_inputs = asyncio.gather(
-        _timed_gather_branch("active_game", (self.games.get_active_game_for_player(ts.sender_id) if ts.is_dm else self.games.get_active(ts.chat_id)), default=None),
+        _timed_gather_branch("active_game", (self.games.get_active_game_for_player(ts.sender_id) if ts.is_dm else self.games.get_active(ts.chat_id)), default=None, timeout_sec=1.8),
         ts._traces_task,
-        _timed_gather_branch("recent_music", self.db.list_recent_music_tracks(ts.chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(), default=list),
+        _timed_gather_branch("recent_music", self.db.list_recent_music_tracks(ts.chat_id, limit=3) if hasattr(self.db, "list_recent_music_tracks") else _empty_list(), default=list, timeout_sec=1.8),
     )
     ts._enrichment = asyncio.create_task(
         _timed_gather_branch(
@@ -321,6 +321,7 @@ async def run_turn_gather(self, ts: TurnState) -> None:
             ts.chat_id, ts.sender_id, owner_id=int(self.settings.owner_id or 0), limit=4, query=ts.rel_query
         ) if hasattr(self.memory_engine, "get_relationship_brief") else asyncio.sleep(0, result=""),
         default="",
+        timeout_sec=2.5,
     ))
     ts.appraisal = None
     if ts.automatic and ts.sender_id > 0 and ts.msg_id > 0 and ts.trigger_kind not in ("bot_callback_prompt", "proactive", "spontaneous"):

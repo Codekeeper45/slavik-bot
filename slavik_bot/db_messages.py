@@ -685,10 +685,10 @@ class DbMessages(DbCore):
         import gzip
         import os
 
-        cur = await self.conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY msg_id", (chat_id,))
+        cur = await self.bg_ro_conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY msg_id", (chat_id,))
         cols = [d[0] for d in cur.description]
         msgs = [dict(zip(cols, r)) for r in await cur.fetchall()]
-        cur = await self.conn.execute("SELECT * FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+        cur = await self.bg_ro_conn.execute("SELECT * FROM chat_summaries WHERE chat_id = ?", (chat_id,))
         scols = [d[0] for d in cur.description]
         sums = [dict(zip(scols, r)) for r in await cur.fetchall()]
         if not msgs and not sums:

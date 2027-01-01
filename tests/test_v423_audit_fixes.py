@@ -7,6 +7,8 @@ import inspect
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -352,3 +354,120 @@ async def test_adult_chat_uses_the_chosen_model_and_the_result_is_counted():
     llm.health.record_model_call(chosen, ok=False, latency_ms=1)
     style_coach._clear_style_model_cooled(llm, chosen)
     assert style_coach.pick_adaptive_fast_coach_model(chosen, llm) == "opencode-go/glm-5.3-flash", "two failures in a row"
+
+
+@pytest.mark.asyncio
+async def test_reading_does_not_wait_behind_the_writer(tmp_path):
+    """The panel's telemetry page read for 9-14 s on the only writing connection, and no message could be saved meanwhile."""
+    from slavik_bot.history_sync import interior_holes, local_span
+    from slavik_bot.telemetry_analytics import compute_benchmark_payload
+    from slavik_bot.tool_domains.analytics import run_chat_analytics
+    from slavik_bot.visual_identity import focus
+
+    db = Database(tmp_path / "busy.db")
+    await db.connect()
+    memory = MemoryEngine(db)
+    try:
+        await db.save_message(-5, 1, 7, "Аня", "anya", None, "первое сообщение")
+        await memory.ensure_schema()
+        await focus(db, -5, 7, "прогрев")
+        release = threading.Event()
+        await db.conn.create_function("wait_for_test", 0, lambda: int(release.wait(20)))
+        busy = asyncio.create_task(db.conn.execute("SELECT wait_for_test()"))
+        reads = {
+            "analytics": run_chat_analytics(db, -5, period_label="all"),
+            "behavior": db.get_behavior_summary(hours=24),
+            "usage": db.get_model_usage_analytics(hours=24),
+            "benchmark": compute_benchmark_payload(db),
+            "stats": db.get_stats_summary(),
+            "reviews": db.list_ai_reviews(),
+            "games": db.list_active_games(),
+            "span": local_span(db, -5),
+            "holes": interior_holes(db, -5),
+            "looks": focus(db, -5, 7, "Аня"),
+            "lessons": memory.list_active_lessons(-5),
+            "unindexed": db.list_unindexed_messages(-5),
+        }
+        try:
+            done = dict(zip(reads, await asyncio.wait_for(asyncio.gather(*reads.values()), 8)))
+            assert not busy.done()
+        finally:
+            release.set()
+            await busy
+        assert done["analytics"]["total_messages"] == done["span"]["count"] == len(done["unindexed"]) == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_counting_a_chat_does_not_stop_the_event_loop(tmp_path, monkeypatch):
+    from slavik_bot.tool_domains import analytics
+
+    db = Database(tmp_path / "count.db")
+    await db.connect()
+    try:
+        await db.save_message(-5, 1, 7, "Аня", "anya", None, "клубника и сметана")
+        await db.save_message(-5, 2, 8, "Боря", "borya", 1, "клубника лучше")
+        counted_in = []
+        real = analytics._summarize_messages
+        monkeypatch.setattr(analytics, "_summarize_messages",
+                            lambda *a, **kw: counted_in.append(threading.current_thread()) or real(*a, **kw))
+        whole = await analytics.run_chat_analytics(db, -5, period_label="all", terms=["клубника"])
+        person = await analytics.run_chat_analytics(db, -5, target_user="borya", period_label="all")
+        assert threading.main_thread() not in counted_in and len(counted_in) == 2
+        assert whole["total_messages"] == 2 and whole["term_counts"]["клубника"]["messages"] == 2
+        assert person["user"]["messages"] == 1 and person["social_graph"]["replies_to_top"][0]["count"] == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_associations_reuse_the_reading_but_never_show_what_was_removed_or_changed(tmp_path):
+    from slavik_bot.memory_engine.associations import AssociationEngine
+
+    db = Database(tmp_path / "assoc.db")
+    await db.connect()
+    memory, links = MemoryEngine(db), AssociationEngine()
+    try:
+        kept = await memory.upsert_memory_item(chat_id=-5, family="atomic", statement="Аня выращивает клубнику на балконе", salience=8)
+        gone = await memory.upsert_memory_item(chat_id=-5, family="atomic", statement="Боря продаёт клубнику на рынке", salience=8)
+        first = await links._weightiest_memories(memory, -5)
+        assert await links._weightiest_memories(memory, -5) is first and len(first) == 2
+
+        # changed behind the engine's back, so its revision is the same and the reading is still reused
+        await db.conn.execute("UPDATE memory_items SET status='erased', statement='[удалено]' WHERE id=?", (gone["id"],))
+        await db.conn.execute("UPDATE memory_items SET statement='Аня бросила клубнику' WHERE id=?", (kept["id"],))
+        await db.conn.commit()
+        found = await links.surface_associations(db, memory, -5, trigger_text="клубника", include_self_lore=False)
+        assert await links._weightiest_memories(memory, -5) is first
+        assert "бросила" in found.block_text and "балконе" not in found.block_text
+        assert "рынке" not in found.block_text and "удалено" not in found.block_text
+
+        await memory.upsert_memory_item(chat_id=-5, family="atomic", statement="Вера варит клубничный джем", salience=8)
+        assert any("джем" in item["statement"] for item, _, _ in await links._weightiest_memories(memory, -5))
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_liked_replies_and_previous_requests_keep_their_answers(tmp_path):
+    from slavik_bot.context_threads import previous_media_request
+
+    db = Database(tmp_path / "short.db")
+    await db.connect()
+    try:
+        now = time.time()
+        await db.save_message(-5, 1, 7, "Аня", "anya", None, "нарисуй кота в шляпе", ts=now - 400)
+        await db.save_message(-5, 2, 99, "Славик", "slavik", 1, "держи кота, шляпа твоя", is_bot=True, ts=now - 390)
+        await db.save_message(-5, 3, 8, "Боря", "borya", None, "а мне собаку нарисуй", ts=now - 300)
+        await db.save_message(-5, 4, 99, "Славик", "slavik", 3, "собака уже бежит к тебе", is_bot=True, ts=now - 290)
+        await db.save_message(-5, 5, 7, "Аня", "anya", None, "переделай", ts=now - 10)
+        for mid in (1, 2):
+            await db.conn.execute("UPDATE messages SET reactions_json=? WHERE chat_id=-5 AND msg_id=?", ('[{"emoji": "😂", "count": 3}]', mid))
+        await db.conn.commit()
+        liked = await db.get_top_liked_bot_replies(-5, limit=3)
+        assert [r["msg_id"] for r in liked] == [2]
+        found = str(await previous_media_request(db, -5, 7, 0, {"msg_id": 5, "text": "переделай", "reply_to_msg_id": 2}))
+        assert "кота в шляпе" in found and "собаку" not in found
+    finally:
+        await db.close()

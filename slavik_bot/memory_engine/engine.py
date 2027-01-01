@@ -1788,7 +1788,7 @@ class MemoryEngine:
     async def get_user_portrait(self, chat_id: int, user_id: int) -> Optional[dict[str, Any]]:
         """Return active canonical portrait + relational vector for (chat_id, user_id)."""
         await self.ensure_schema()
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """SELECT m.id, m.scope_chat_id AS chat_id, m.subject_user_id AS user_id,
                       m.statement AS portrait, m.modified_at AS updated_at, m.version_num,
                       m.authority_tier, m.pinned,
@@ -1822,7 +1822,7 @@ class MemoryEngine:
         await self.ensure_schema()
         k_list = [str(k) for k in kinds if str(k)] or ["fact", "preference"]
         ph = ",".join("?" for _ in k_list)
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             f"""SELECT id, statement, kind, salience, pinned, provenance, authority_tier, authored_at
                 FROM memory_items
                 WHERE scope_chat_id = ? AND subject_user_id = ?
@@ -1897,7 +1897,7 @@ class MemoryEngine:
         await self.ensure_schema()
         scopes = [0, int(chat_id)] if (include_global and int(chat_id) != 0) else [int(chat_id)]
         ph = ",".join("?" for _ in scopes)
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             f"""SELECT id, scope_chat_id, kind, statement, salience, pinned, authored_at, version_num
                 FROM memory_items
                 WHERE scope_chat_id IN ({ph}) AND family = 'experience'
@@ -2335,7 +2335,7 @@ class MemoryEngine:
         Strictly excludes DMs (chat_id > 0 or chat_type == 'dm'), disabled chats, bots, and anonymous admins.
         """
         await self.ensure_schema()
-        cur_c = await self.conn.execute(
+        cur_c = await self.ro_conn.execute(
             "SELECT chat_id, title, chat_type, enabled FROM chats WHERE chat_id < 0 AND COALESCE(chat_type, 'group') != 'dm'"
         )
         chats_meta: dict[int, dict[str, Any]] = {}
@@ -2350,7 +2350,7 @@ class MemoryEngine:
 
         cutoff_ts = time.time() - max(1, int(window_days)) * 86400.0
         active_by_chat: dict[int, set[int]] = {cid: set() for cid in chats_meta}
-        cur_m = await self.conn.execute(
+        cur_m = await self.ro_conn.execute(
             """SELECT chat_id, sender_id, COUNT(*) AS cnt
                FROM messages
                WHERE chat_id < 0 AND is_bot = 0 AND sender_id > 0 AND ts >= ?
@@ -2642,7 +2642,7 @@ class MemoryEngine:
         active_peers = await self.get_federated_peers(cid)
         active_peer_ids = {p["chat_id"] for p in active_peers}
 
-        cur_l = await self.conn.execute(
+        cur_l = await self.ro_conn.execute(
             "SELECT chat_a, chat_b, status, origin, updated_at FROM chat_federation_links WHERE chat_a = ? OR chat_b = ?",
             (cid, cid),
         )
@@ -4434,7 +4434,7 @@ class MemoryEngine:
                     peer_ids.add(epi)
         allowed_scopes = [0, cid, *sorted(peer_ids)]
         ph_sc = ",".join("?" for _ in allowed_scopes)
-        cur = await self.conn.execute(f"SELECT * FROM memory_items WHERE id = ? AND scope_chat_id IN ({ph_sc})", (m_id, *allowed_scopes))
+        cur = await self.ro_conn.execute(f"SELECT * FROM memory_items WHERE id = ? AND scope_chat_id IN ({ph_sc})", (m_id, *allowed_scopes))
         row = await cur.fetchone()
         if not row or not _visible_to(dict(row), user_id):
             return {"ok": False, "error": "Запись не найдена в этом чате"}
@@ -4451,7 +4451,7 @@ class MemoryEngine:
             if str(d.get("family") or "") not in ("atomic", "situation", "portrait"):
                 return {"ok": False, "error": "Этот слой памяти не передаётся между чатами"}
         # Re-check bilateral erasure fences (global 0 + source chat + requesting chat)!
-        cur_f = await self.conn.execute(
+        cur_f = await self.ro_conn.execute(
             """SELECT 1 FROM memory_item_people p
                JOIN memory_erasure_fences f ON f.user_id = p.user_id AND f.chat_id IN (0, ?, ?)
                WHERE p.item_version_id = ? AND ? <= f.cutoff_ts LIMIT 1""",
@@ -4479,7 +4479,7 @@ class MemoryEngine:
             "pinned": bool(d["pinned"]),
         }
         if v in ("sources", "summary"):
-            c_ev = await self.conn.execute(
+            c_ev = await self.ro_conn.execute(
                 "SELECT e.msg_id,e.content_rev,e.speaker_user_id,e.polarity,e.authority_tier,e.snippet,e.created_at,"
                 " s.availability FROM memory_evidence e LEFT JOIN memory_source_state s USING(chat_id,msg_id)"
                 " WHERE e.item_version_id = ? ORDER BY e.id ASC",
@@ -4490,7 +4490,7 @@ class MemoryEngine:
                 mid = int(er["msg_id"] or 0)
                 avail = er["availability"] or "available"
                 if mid > 0 and avail != "erased":
-                    c_ms = await self.conn.execute(
+                    c_ms = await self.ro_conn.execute(
                         "SELECT text,sender_id,ts,thread_id,reply_to_msg_id FROM messages WHERE chat_id = ? AND msg_id = ?",
                         (item_cid or cid, mid),
                     )
@@ -4520,7 +4520,7 @@ class MemoryEngine:
                 if item_cid not in (0, cid)
                 else ""
             )
-            c_vs = await self.conn.execute(
+            c_vs = await self.ro_conn.execute(
                 f"""SELECT m.id, m.version_num, m.status, m.authority_tier, m.provenance, m.statement, m.valid_from, m.valid_to, m.recorded_at
                     FROM memory_items m
                     WHERE m.series_id = ? AND m.scope_chat_id = ?
@@ -4536,7 +4536,7 @@ class MemoryEngine:
             )
             out["versions"] = [dict(r) for r in await c_vs.fetchall()]
         if v == "related":
-            c_ed = await self.conn.execute(
+            c_ed = await self.ro_conn.execute(
                 f"""SELECT e.id, e.src_version, e.dst_version, e.edge_type, e.weight, e.basis,
                           m.id AS target_id, m.family, m.statement
                    FROM memory_edges e
@@ -4675,13 +4675,13 @@ class MemoryEngine:
         cid = int(chat_id)
         lim = max(1, min(100, int(limit)))
         if artifact_key.strip():
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT id, chat_id, msg_id, artifact_key, version_num, file_path, meta_json, created_at "
                 "FROM artifact_versions WHERE chat_id = ? AND artifact_key = ? ORDER BY version_num DESC LIMIT ?",
                 (cid, artifact_key.strip(), lim * 2),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT id, chat_id, msg_id, artifact_key, version_num, file_path, meta_json, created_at "
                 "FROM artifact_versions WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?",
                 (cid, lim * 2),
@@ -4707,14 +4707,14 @@ class MemoryEngine:
         cid = int(chat_id)
         raw = str(key_or_id or "").strip()
         if raw.isdigit():
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM artifact_versions WHERE chat_id = ? AND id = ?",
                 (cid, int(raw)),
             )
             row = await cur.fetchone()
             rows = [row] if row else []
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 "SELECT * FROM artifact_versions WHERE chat_id = ? AND artifact_key = ? ORDER BY version_num DESC LIMIT 10",
                 (cid, raw),
             )

@@ -256,7 +256,7 @@ class DbQuotas(DbMessages):
 
     async def list_subscriptions(self, chat_id: Optional[int] = None) -> list[dict[str, Any]]:
         if chat_id is not None:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 """
                 SELECT s.*,
                        COALESCE(
@@ -276,7 +276,7 @@ class DbQuotas(DbMessages):
                 (chat_id,),
             )
         else:
-            cur = await self.conn.execute(
+            cur = await self.ro_conn.execute(
                 """
                 SELECT s.*,
                        COALESCE((SELECT m.sender_name FROM messages m WHERE m.sender_id = s.user_id ORDER BY m.ts DESC LIMIT 1), '') as display_name,
@@ -546,7 +546,7 @@ class DbQuotas(DbMessages):
             await self.conn.commit()
 
     async def get_top_daily_users(self, day: str, chat_id: int, limit: int = 30) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        cur = await self.ro_conn.execute(
             """
             SELECT u.user_id, u.msg_used, u.art_used, u.music_used, u.warned_msg,
                    COALESCE(s.tier, 'free') as tier,

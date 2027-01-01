@@ -189,7 +189,7 @@ async def sightings(db, cid, *, query="", subject=0, limit=10):
     elif query:
         where += " AND (v.slug IN (?,?) OR lower(v.name)=lower(?) OR lower(m.sender_username)=lower(?) AND v.subject_id>0)"
         values.extend([character_key(query), query, query, query.lstrip("@") or "@"])
-    cur = await db.conn.execute(f"""SELECT v.*,m.sender_username,m.media_type AS msg_media_type,m.media_desc AS msg_media_desc
+    cur = await db.ro_conn.execute(f"""SELECT v.*,m.sender_username,m.media_type AS msg_media_type,m.media_desc AS msg_media_desc
         FROM visual_sightings v JOIN messages m
         ON m.chat_id=v.chat_id AND m.msg_id=v.msg_id AND m.sender_id=v.source_user
         WHERE {where} ORDER BY v.changed_at DESC LIMIT ?""", (*values, int(limit)))
@@ -197,7 +197,7 @@ async def sightings(db, cid, *, query="", subject=0, limit=10):
     if hits:
         # Co-labelled characters are independent identities. No inference from caption aliases.
         placeholders=",".join("?" for _ in hits)
-        peers=await (await db.conn.execute(
+        peers=await (await db.ro_conn.execute(
             f"""SELECT msg_id,slug,name FROM visual_sightings WHERE chat_id=?
                 AND msg_id IN ({placeholders}) AND source_kind IN ('label','correction') AND subject_id=0""",
             (cid,*(r["msg_id"] for r in hits)))).fetchall()
@@ -207,7 +207,7 @@ async def sightings(db, cid, *, query="", subject=0, limit=10):
         return hits
     # A small label may be off by one letter. Surface the original spelling, never merge it.
     from difflib import get_close_matches
-    names = await (await db.conn.execute(
+    names = await (await db.ro_conn.execute(
         """SELECT name FROM visual_sightings WHERE chat_id=? AND subject_id=0
            GROUP BY name ORDER BY max(changed_at) DESC LIMIT 500""", (cid,))).fetchall()
     candidates = get_close_matches(query.casefold(), [r[0].casefold() for r in names], n=2, cutoff=0.84)
@@ -341,7 +341,7 @@ async def focus(db, cid, sender, text):
     if not norm:
         return ""
     words = norm.split()
-    cur = await db.conn.execute(
+    cur = await db.ro_conn.execute(
         """SELECT slug,name,max(changed_at) FROM visual_sightings
            WHERE chat_id=? AND subject_id=0 GROUP BY slug ORDER BY max(changed_at) DESC LIMIT 500""", (cid,))
     rows = []

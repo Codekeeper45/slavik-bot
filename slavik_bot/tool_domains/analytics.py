@@ -5,6 +5,7 @@ in ALL chats including `sandbox_owner_only=1` groups.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import statistics
 import time
@@ -97,7 +98,7 @@ async def run_chat_analytics(
         clauses.append("ts < ?")
         params.append(float(end_ts))
 
-    cur = await db.conn.execute(
+    cur = await db.ro_conn.execute(
         f"""SELECT msg_id, sender_id, sender_name, sender_username, reply_to_msg_id,
                    text, media_type, is_bot, ts
             FROM messages
@@ -105,7 +106,27 @@ async def run_chat_analytics(
             ORDER BY ts ASC, msg_id ASC""",
         params,
     )
-    all_rows = [dict(r) for r in await cur.fetchall()]
+    rows = await cur.fetchall()
+    # Counting words of tens of thousands of messages takes up to a second: not on the event loop.
+    return await asyncio.to_thread(
+        _summarize_messages, rows, cid, chat_title=chat_title, target_user=target_user, resolved_user=resolved_user,
+        period_label=period_label, terms=terms, top_k=top_k, include_bots=include_bots,
+    )
+
+
+def _summarize_messages(
+    raw_rows: Sequence[Any],
+    cid: int,
+    *,
+    chat_title: str,
+    target_user: str,
+    resolved_user: Optional[tuple[int, str, str]],
+    period_label: str,
+    terms: Optional[Sequence[str]],
+    top_k: int,
+    include_bots: bool,
+) -> dict[str, Any]:
+    all_rows = [dict(r) for r in raw_rows]
     if not all_rows:
         return {
             "ok": True,

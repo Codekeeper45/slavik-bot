@@ -85,9 +85,11 @@ async def test_source_edits_and_correction_permissions(ctx):
     await vi.record(ctx.db, -55, 11, heroes, caption="")
     assert "плащ" in await vi.focus(ctx.db, -55, 77, "Квен")
     await ctx.db.conn.execute("UPDATE messages SET text='другая подпись' WHERE chat_id=-55 AND msg_id=11")
+    await ctx.db.conn.commit()
     assert not await vi.sightings(ctx.db,-55)
     await vi.record(ctx.db,-55,11,heroes,caption="другая подпись")
     await ctx.db.conn.execute("DELETE FROM messages WHERE chat_id=-55 AND msg_id=11")
+    await ctx.db.conn.commit()
     assert not await vi.cards(ctx.db,-55)
 
 
@@ -112,6 +114,7 @@ async def test_own_photo_confirmation_by_reply_and_its_removal(ctx):
     assert (await vi.command(ctx, args))["ok"]
     assert (await vi.command(ctx, {"action":"looks"}))["sources"][0]["proof_id"] == 25
     await ctx.db.conn.execute("DELETE FROM messages WHERE chat_id=-55 AND msg_id=25")
+    await ctx.db.conn.commit()
     assert not await vi.sightings(ctx.db,-55)
 
 

@@ -115,6 +115,8 @@ class AssociationEngine:
         self.assoc_cooldown_sec = max(60.0, float(assoc_cooldown_sec))
         self.max_chats = max(8, int(max_chats))
         self.max_terms_per_chat = max(10, int(max_terms_per_chat))
+        # chat_id -> (memory engine and its revisions, when read, rows with their words)
+        self._weightiest: dict[int, tuple[tuple[Any, int, int], float, list]] = {}
         # chat_id -> {term: (weight, last_ts)}
         self._focus: "OrderedDict[int, dict[str, tuple[float, float]]]" = OrderedDict()
         # chat_id -> {cooldown_key: until_ts}
@@ -378,6 +380,31 @@ class AssociationEngine:
             "lexical_only": lexical_only_keys,
         }
 
+    async def _weightiest_memories(self, memory_engine: Any, cid: int) -> list[tuple[dict[str, Any], str, set[str]]]:
+        """Top 180 memories of the chat with their words. Read again when the chat's memory changes, or after 5 minutes:
+        sorting thousands of rows for this took 37 ms of every turn. What is finally shown is read from the base anew."""
+        rev = (memory_engine, memory_engine._fence_rev, memory_engine._corpus_revs.get(cid, 0))
+        kept = self._weightiest.get(cid)
+        if kept and kept[0] == rev and time.monotonic() - kept[1] < 300.0:
+            return kept[2]
+        cur = await memory_engine.ro_conn.execute(
+            """SELECT id, family, kind, statement, associative_cues, salience, subject_user_id
+               FROM memory_items
+               WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
+                 AND family IN ('atomic', 'situation', 'culture', 'experience')
+               ORDER BY salience DESC, modified_at DESC LIMIT 180""",
+            (cid,),
+        )
+        out = []
+        for row in await cur.fetchall():
+            it = dict(row)
+            blob = _norm(f"{it.get('statement') or ''} {it.get('associative_cues') or ''}")
+            out.append((it, blob, set(extract_focus_terms(blob, max_terms=24))))
+        if len(self._weightiest) >= 16:
+            self._weightiest.clear()
+        self._weightiest[cid] = (rev, time.monotonic(), out)
+        return out
+
     async def surface_associations(
         self,
         db: Any,
@@ -426,22 +453,11 @@ class AssociationEngine:
         if memory_engine is not None:
             try:
                 await memory_engine.ensure_schema()
-                cur = await memory_engine.ro_conn.execute(
-                    """SELECT id, family, kind, statement, associative_cues, salience, subject_user_id
-                       FROM memory_items
-                       WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
-                         AND family IN ('atomic', 'situation', 'culture', 'experience')
-                       ORDER BY salience DESC, modified_at DESC LIMIT 180""",
-                    (cid,),
-                )
                 items_by_id: dict[int, dict[str, Any]] = {}
                 direct_scores: dict[int, float] = {}
-                for r in await cur.fetchall():
-                    it = dict(r)
+                for it, blob, blob_terms in await self._weightiest_memories(memory_engine, cid):
                     iid = int(it["id"])
                     items_by_id[iid] = it
-                    blob = _norm(f"{it.get('statement') or ''} {it.get('associative_cues') or ''}")
-                    blob_terms = set(extract_focus_terms(blob, max_terms=24))
                     sc = 0.0
                     hits = 0
                     for ft, fw in ranked_terms:
@@ -539,6 +555,7 @@ class AssociationEngine:
                             if er2["direction"] == "symmetric" and d2 in hop2_pool and s2 in items_by_id and s2 not in shown_ids and s2 not in seed_pool:
                                 graph_scores[s2] = max(graph_scores.get(s2, 0.0), graph_scores.get(d2, 0.0) * ew2 * 0.68)
 
+                scored: list[tuple[float, int, str]] = []
                 for iid, it in items_by_id.items():
                     if iid in shown_ids:
                         continue
@@ -554,21 +571,30 @@ class AssociationEngine:
                     elif sem_sc > 0 and g_sc > 0:
                         sc = sem_sc + 0.35 * g_sc
                     if sc >= 0.72:
-                        stmt = re.sub(r"\s+", " ", str(it.get("statement") or "")).strip()[:150]
+                        fam_i = str(it.get("family") or "")
+                        knd_i = str(it.get("kind") or "")
+                        if fam_i == "culture" or knd_i == "meme":
+                            tag = "мем чата"
+                        elif fam_i == "situation" or knd_i == "event":
+                            tag = "история чата"
+                        elif iid in graph_scores and d_sc == 0:
+                            tag = "связь памяти"
+                        elif sem_sc > 0 and d_sc == 0:
+                            tag = "похожий случай"
+                        else:
+                            tag = "вспомнилось из чата"
+                        scored.append((sc, iid, tag))
+                if scored:
+                    c_now = await memory_engine.ro_conn.execute(
+                        f"""SELECT id, statement FROM memory_items WHERE id IN ({",".join("?" for _ in scored)})
+                            AND status IN ('active', 'cooling') AND superseded_by_id IS NULL""",
+                        [iid for _, iid, _ in scored],
+                    )
+                    now_says = {int(r["id"]): r["statement"] for r in await c_now.fetchall()}
+                    for sc, iid, tag in scored:
+                        stmt = re.sub(r"\s+", " ", str(now_says.get(iid) or "")).strip()[:150]
                         if stmt:
-                            fam_i = str(it.get("family") or "")
-                            knd_i = str(it.get("kind") or "")
-                            if fam_i == "culture" or knd_i == "meme":
-                                tag = "мем чата"
-                            elif fam_i == "situation" or knd_i == "event":
-                                tag = "история чата"
-                            elif iid in graph_scores and d_sc == 0:
-                                tag = "связь памяти"
-                            elif sem_sc > 0 and d_sc == 0:
-                                tag = "похожий случай"
-                            else:
-                                tag = "вспомнилось из чата"
-                            cands.append((sc, k, "memory", f"• ({tag}) {stmt}", "", iid))
+                            cands.append((sc, f"mem:{iid}", "memory", f"• ({tag}) {stmt}", "", iid))
             except Exception as e:
                 log.debug("Association memory/graph scan skipped: %s", e)
 
