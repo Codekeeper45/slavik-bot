@@ -4,7 +4,6 @@ from __future__ import annotations
 from .art_base import (
     Any,
     Optional,
-    _build_qa_quadrant_grid,
     _build_qa_zoom_crops,
     _extract_json_obj,
     _format_defect_location,
@@ -15,7 +14,7 @@ from .art_base import (
     re,
 )
 from .art_core import ArtCore
-from .art_diff import compute_image_diff
+from .art_diff import describe_zones, measure_edit
 from .art_qa_regions import build_before_after_roi_crop, crop_fullres_regions, normalize_box
 
 
@@ -46,10 +45,10 @@ class ArtQa(ArtCore):
         diff_metrics: Optional[dict[str, Any]] = None,
         edit_box: Optional[Any] = None,
         mask_bytes: Optional[bytes] = None,
-        enable_phase2: bool = True,
+        enable_phase2: bool = False,
     ) -> tuple[bool, str]:
-        """Visual QA 2.0: objective ImageDiff facts, structured order_check + CastAudit + per-panel observations,
-        and balanced on-demand Phase B full-res zoom on comic panels / uncertain anatomy regions.
+        """One look at the finished picture against the order: order_check, cast audit, defects. An edit also comes with its real change
+        zones and their before/after. The full-res second look (`enable_phase2`) is off: in 10 recorded calls it found no defect of its own.
         Returns (ok, findings). Transport failures return (True, 'qa_skipped') -> caller marks status='unverified'."""
         from . import art_pipeline as _facade
 
@@ -59,15 +58,13 @@ class ArtQa(ArtCore):
         refs = list(ref_images or [])
         labels = list(ref_labels or [])
         diff_dict: Optional[dict[str, Any]] = dict(diff_metrics) if isinstance(diff_metrics, dict) else None
-        before_after_roi: Optional[tuple[str, bytes, str]] = None
-        # Exact byte/pixel identity check for edit_mode: ONLY short-circuit before LLM when 100% pixel-identical!
-        # Localized micro-edits (moustache, print removal, single letter) ALWAYS proceed to LLM with objective ImageDiff facts.
+        before_after: list[tuple[str, bytes, str]] = []
+        # Only a byte-for-byte identical result is settled without the model. A moustache or one letter always goes to it, with the facts.
         if edit_mode and refs and refs[0][0]:
             if diff_dict is None:
-                diff_obj = await asyncio.to_thread(
-                    compute_image_diff, img_bytes, refs[0][0], target_box=edit_box, mask_bytes=mask_bytes
+                diff_dict = await asyncio.to_thread(
+                    measure_edit, img_bytes, refs[0][0], target_box=edit_box, mask_bytes=mask_bytes
                 )
-                diff_dict = diff_obj.to_dict()
             if report_out is not None and diff_dict:
                 report_out["diff_metrics"] = diff_dict
             if diff_dict.get("comparable") and diff_dict.get("exact_pixel_match") is True:
@@ -78,14 +75,13 @@ class ArtQa(ArtCore):
                     "|| FIX: Apply the requested visual edit decisively and clearly across the target region; "
                     "visibly redraw the affected area instead of returning the unchanged base image.",
                 )
-            roi_box = normalize_box(edit_box) or normalize_box(diff_dict.get("diff_bbox"))
-            if roi_box is not None:
-                bx1, by1, bx2, by2 = roi_box
-                if (bx2 - bx1) * (by2 - by1) <= 0.50:
-                    before_after_roi = await asyncio.to_thread(
-                        build_before_after_roi_crop, img_bytes, refs[0][0], roi_box,
-                        label="целевая зона правки" if edit_box is not None else "зона изменённых пикселей",
-                    )
+            spots = [("целевая зона правки", normalize_box(edit_box))]
+            spots += [(f"зона {z['id']}", z["box"]) for z in (diff_dict.get("zones") or {}).get("zones", ())]
+            for spot_label, box in spots:
+                if box and (box[2] - box[0]) * (box[3] - box[1]) <= 0.50:
+                    pair = await asyncio.to_thread(build_before_after_roi_crop, img_bytes, refs[0][0], box, label=spot_label)
+                    if pair is not None:
+                        before_after.append(pair)
         sticker_alpha_note = ""
         sticker_missing_alpha = False
         if is_sticker:
@@ -107,31 +103,13 @@ class ArtQa(ArtCore):
         unv_p = [str(p).strip() for p in (unverified_people or []) if str(p).strip()]
         ref_notes_q = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:6000]
         zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
-        quad_grid: Optional[tuple[str, bytes, str]] = None
-        if not zoom_crops and not is_sticker:
-            quad_grid = await asyncio.to_thread(_build_qa_quadrant_grid, img_bytes)
-        extra_views: list[tuple[str, bytes, str]] = list(zoom_crops)
-        if quad_grid is not None:
-            extra_views.append(quad_grid)
-        if before_after_roi is not None:
-            extra_views.append(before_after_roi)
+        extra_views: list[tuple[str, bytes, str]] = [*zoom_crops, *before_after]
         diff_fact_note = ""
-        if edit_mode and diff_dict and diff_dict.get("comparable"):
-            d_parts = [
-                f"глобально изменилось {float(diff_dict.get('global_changed_pct') or 0.0):.2f}% пикселей",
-                f"макс. локальная разница (8×8 тайл) {float(diff_dict.get('peak_tile_diff') or 0.0):.1f}/255",
-            ]
-            if diff_dict.get("diff_bbox"):
-                d_parts.append(f"diff_bbox={[round(float(v), 3) for v in diff_dict['diff_bbox']]}")
-            if diff_dict.get("inside_changed_pct") is not None:
-                d_parts.append(f"внутри целевой области {float(diff_dict['inside_changed_pct']):.1f}%")
-            if diff_dict.get("outside_changed_pct") is not None:
-                d_parts.append(f"снаружи целевой области {float(diff_dict['outside_changed_pct']):.1f}%")
-            diff_fact_note = (
-                "ОБЪЕКТИВНЫЕ ИЗМЕРЕНИЯ ПИКСЕЛЕЙ (ImageDiff — факты, не вердикт; микроправка усов/буквы/звезды законно меняет малую долю кадра): "
-                + "; ".join(d_parts)
-                + ".\n"
-            )
+        if edit_mode and diff_dict:
+            if zones_said := describe_zones(diff_dict.get("zones")):
+                diff_fact_note = f"Сравнение с исходником (измерение, не вердикт): {zones_said}\n"
+            if diff_dict.get("mask_rejected_by_provider"):
+                diff_fact_note += "Маску правки сервис не принял, художник перерисовывал весь кадр.\n"
         expected_cast_count = 0
         if isinstance(art_spec, dict):
             expected_cast_count = len(art_spec.get("cast") or [])
@@ -182,7 +160,7 @@ class ArtQa(ArtCore):
             "а также естественно расслабленные/покоящиеся кисти с мягко подвёрнутыми пальцами, если пальцы не сросшиеся, не 6+ и не выглядят явно сломанными, и ладонь ребром, где сомкнутые пальцы закрывают друг друга); "
             "у стилизованных мультяшных маскотов-нелюдей вроде антропоморфной сосиски/колобка естественно могут быть 4 мультяшных пальца, если 5 не просили явно; "
             "если сам пользователь прямо попросил необычное число пальцев или конечностей — уважай запрос и НЕ считай дефектом; "
-            "у безруких/безногих существ по канону или рефу (колобки, шары, countryballs) отсутствие рук и ног — НОРМА (включая случаи, когда общий приз/предмет стоит на столе между их прижатыми круглыми боками — НЕ требуй дорисовывать им руки, если предмет устойчиво стоит между ними!), КРОМЕ случая, когда заказ прямо просит превратить их в людей/аниме-героев или прямо требует ручного инструмента/жеста ладонями (мазать ножом, жест six-seven — тогда у них должны быть аккуратные стилизованные мультяшные кисти/перчатки, а НЕ плоские ласты снизу шара и НЕ разноцветные обрубки-заплатки); "
+            "у безруких/безногих существ по канону или рефу (колобки, шары, countryballs) отсутствие рук и ног — НОРМА, КРОМЕ случая, когда заказ прямо просит превратить их в людей/аниме-героев. Если заказ требует от них ручного действия или жеста ладонями, белые мультяшные перчатки рядом с шаром, в том числе парящие, — тоже НОРМА, а не оторванная кисть; "
             "у животных вроде котов/собак — ровно 4 лапы с естественными суставами и 1 хвост: пропавшая передняя/задняя лапа (3-лапый кот/пёс!), лишняя нога, слитые лапы или двойной хвост = СТРОГО defect + severity=\"critical\"); "
             "(б) непрерывный 3D-скелет, стопы и пропорции длины через перекрытия (если рука/нога уходит за чужое тело/броню/плащ и выходит в другом месте — мысленно соедини плечо/бедро → сустав → видимый конец: "
             "может ли реальная кость дойти туда под этим углом и длиной БЕЗ прохода сквозь чужой торс, выворота сустава и «резинового» растяжения? "
@@ -198,9 +176,8 @@ class ArtQa(ArtCore):
             "для сцены с несколькими героями сопоставь каждого с его отдельным источником и проверь, что двое не превратились в группу или наоборот;\n"
             "если промпт генератора разошёлся со словами человека (стиль, персонаж, настроение, состав людей), правы слова человека; "
             "верность заказу оценивай в первую очередь по `Что хотел человек`, потом по `Заказ Славика художнику`, НЕ ставь ok=false / severity=\"critical\" из-за второстепенных режиссёрских выдумок промпта, которых не просил человек (например, рука на поясе вместо груди, оттенок текстуры шляпы, простые чёрные зрачки в мелком кадре комикса). При явном запросе альтернативного облика (другой пол/возраст/обычная одежда/животное) НЕ требуй матросский или человеческий `self_look`;\n"
-            "3) референсы, знаковые аксессуары и живая мимика: персонаж, предмет или кадр с рефа не узнаётся, забыт, взят не тот или его оригинальные черты, пропорции и биологический вид заметно искажены (самовольно сжат в чиби/карикатуру или обычному коту пририсовали рысьи кисточки без просьбы человека); "
-            "пропал знаковый мелкий аксессуар с рефа (штанга микрофона с насадкой на наушниках превратилась в висящее пятно, пропала маска `<!>`, брошь, перепутана сторона рычага в соседних кадрах) или при замене логотипа/эмблемы остался висеть кусок старого знака (например, старая корона над новым бантом) = СТРОГО `ok: false`, `severity: \"critical\"`; "
-            "при добавлении героя шляпа/реквизит соседа перекрыла его ключевую деталь (например, съела одно из двух кошачьих ушек) или подвесная игрушка срослась с подставкой ёлки; "
+            "3) референсы, знаковые аксессуары и живая мимика: персонаж, предмет или кадр с рефа не узнаётся, забыт, взят не тот или его оригинальные черты, пропорции и биологический вид заметно искажены (самовольно сжат в чиби/карикатуру); "
+            "пропало или висит отдельно то, что на рефе закреплено на герое; "
             "ЗАМОРОЗКА МИМИКИ РЕФА В КОМИКСАХ И СЮЖЕТЕ: если персонаж механически сохранил застывшую маниакальную ухмылку/высунутый язык/гримасу с рефа в кадрах, где по сюжету и реплике требуется скепсис, неловкая пауза, грусть или спокойное действие — СТРОГО `ok: false`, `severity: \"critical\"`; при правке изменено то, что менять не просили;\n"
             "4) текст и комиксы (ДОСЛОВНАЯ ВЫЧИТКА!): если на картинке есть ЛЮБЫЕ надписи, облачка диалогов, звуки (SFX) или таблички — "
             "Сверь по панелям порядок чтения, говорящего и смысл относительно оригинала. В problems и defects.where укажи номер панели и расхождение. "
@@ -258,7 +235,7 @@ class ArtQa(ArtCore):
             + f"Промпт генератора: {prompt}\n"
             + ("Список требований:\n" + "\n".join(f"- {c}" for c in checks) + "\n" if checks else "")
         )
-        res_max_side, res_quality = (1280, 86) if extra_views else (1536, 88)
+        res_max_side, res_quality = (1280, 86) if zoom_crops else (1536, 88)
         content: list[dict[str, Any]] = [
             {"type": "text", "text": task},
             {"type": "text", "text": "РЕЗУЛЬТАТ:"},
@@ -457,8 +434,10 @@ class ArtQa(ArtCore):
                 neighbor_changed = edit_mode and j.get("neighbor_preserved") is False
                 if exp_p and any(not isinstance(j.get(k), list) for k in ("missing_people", "unverified_resemblance")):
                     complete = False
+                # The checker itself rates what it found in `defects`. On 198 recorded answers the code raised its minor notes to critical three
+                # times, and two of the three repairs made the picture worse. An anatomy note counts only when `defects` is empty.
                 anat_defects: list[str] = []
-                if isinstance(anat_obs, list):
+                if isinstance(anat_obs, list) and not raw_defects:
                     for obs in anat_obs:
                         if not isinstance(obs, dict):
                             continue

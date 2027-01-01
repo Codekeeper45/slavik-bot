@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any
 from uuid import uuid4
+
+from .reference_plan import remap_ref_numbers
 
 
 class JsonRecord:
@@ -143,6 +145,8 @@ class ParentArtState(JsonRecord):
     chain_spec: list[str] = field(default_factory=list)
     changes: list = field(default_factory=list)
     invariants: list = field(default_factory=list)
+    scene: str = ""
+    observed: dict = field(default_factory=dict)  # what the checker saw on the delivered picture
 
 
 @dataclass
@@ -218,120 +222,150 @@ def format_cast_line(member) -> str:
     return ": ".join(filter(None, (label, "; ".join(details))))
 
 
-def _is_unstructured_legacy_note(raw_item: Any, ident: str, name: str) -> bool:
-    """Detect legacy free-form summary sentences from old CAST blocks (e.g. 'Spherical ornament characters from the references')
-    that have no structured id and no 'Name: description' colon prefix."""
-    if ident or not isinstance(raw_item, str):
-        return False
-    s = raw_item.strip()
-    return (":" not in s) and len(name.split()) >= 4
+_LOOK = ("look", "appearance", "identity_traits", "form")
 
 
-def verify_cast_continuity(parent_cast: list, new_cast: list, changes: list) -> dict[str, Any]:
-    """Compare declared instances only. Non-cast prop targets and unstructured legacy summary notes never trigger false negatives."""
-    raw_before = list(parent_cast or [])
-    raw_after = list(new_cast or [])
-    after = [_cast_identity(m) for m in raw_after]
-    after_tokens = {x for pair in after for x in pair if x}
-    change_tokens: set[str] = set()
-    for ch in (changes or ()):
-        ch_d = ch.to_dict() if isinstance(ch, ArtChange) else ch
-        if isinstance(ch_d, dict) and isinstance(ch_d.get("target_ids"), list):
-            for t in ch_d["target_ids"]:
-                if isinstance(t, (str, int)) and str(t).strip():
-                    change_tokens.add(str(t).strip())
+def _row(record) -> dict | None:
+    """A record with fields. Prose lines of old arts have none and cannot be compared."""
+    if isinstance(record, JsonRecord):
+        return record.to_dict()
+    return dict(record) if isinstance(record, dict) else None
 
-    before: list[tuple[str, str]] = []
-    unstructured_notes: list[str] = []
-    for item in raw_before:
-        ident, name = _cast_identity(item)
-        if _is_unstructured_legacy_note(item, ident, name) and name not in after_tokens and name not in change_tokens:
-            unstructured_notes.append(str(item).strip())
-        else:
-            before.append((ident, name))
 
-    names = {}
-    ids_by_name = {}
-    for ident, name in before + after:
-        if ident and name:
-            names.setdefault(ident, name)
-            ids_by_name.setdefault(name, set()).add(ident)
-    aliases = {name: next(iter(ids)) for name, ids in ids_by_name.items()
-               if len(ids) == 1 and name not in names}
-
-    def roster(rows):
-        return dict.fromkeys(ident or aliases.get(name, name) for ident, name in rows if ident or name)
-
-    parent, current = roster(before), roster(after)
-    ops = {op: {} for op in ("add", "remove", "preserve", "modify")}
-    for change in (changes or ()):
-        if isinstance(change, ArtChange):
-            change = change.to_dict()
-        if not isinstance(change, dict) or not isinstance(change.get("target_ids"), list):
+def inherit_cast(parent_cast, new_cast, changes) -> tuple[list, dict]:
+    """The whole cast of an edited picture and the facts of where it came from. The director's words win; what it left empty about
+    a kept hero comes from the parent's row with the same id AND name. Slot numbers are not inherited: they belong to the previous order."""
+    old = {i: r for m in parent_cast or () if (r := _row(m)) and (i := _cast_identity(r)[0])}
+    names = [_cast_identity(r)[1] for r in old.values()]
+    by_name = {name: ident for name, ident in zip(names, old) if name and names.count(name) == 1}
+    removed, edits = set(), {}
+    for change in map(_row, changes or ()):
+        if not change or not isinstance(change.get("target_ids"), list):
             continue
-        op = ops.get(str(change.get("operation")))
-        if op is not None:
-            for target in change["target_ids"]:
-                if isinstance(target, (str, int)) and (key := str(target).strip()):
-                    op[aliases.get(key, key)] = None
-    added, removed = ops["add"], ops["remove"]
-    kept = {k: None for k in parent if k not in removed}
-    expected = kept | added
-    # Props/regions in modify/preserve (e.g. 'server_emblem') that were never in parent cast are tracked separately, not flagged missing.
-    non_cast_targets = [k for k in (ops["preserve"] | ops["modify"]) if k not in parent and k not in current]
-    preserved = kept | {k: None for k in (ops["preserve"] | ops["modify"]) if k in parent}
-    missing_kept = [names.get(k, k) for k in preserved if k not in current]
-    missing_added = [names.get(k, k) for k in added if k not in current]
-    still_present = [names.get(k, k) for k in removed if k in current and k not in added]
-    comparable = bool(parent) or not unstructured_notes
-    consistent = (bool(current) if unstructured_notes and not parent else True) and not (missing_kept or missing_added or still_present)
-    return dict(
-        parent_count=len(parent),
-        new_count=len(current),
-        expected_min_count=len(expected),
-        comparable=comparable,
-        unstructured_parent_notes=unstructured_notes,
-        non_cast_targets=non_cast_targets,
-        declared_added=list(added),
-        declared_removed=list(removed),
-        declared_preserved=list(ops["preserve"]),
-        missing_preserved_names=missing_kept,
-        missing_added_names=missing_added,
-        remaining_removed_names=still_present,
-        consistent=consistent,
-    )
+        for target in map(str, change["target_ids"]):
+            target = by_name.get(target.strip(), target.strip())
+            if change.get("operation") == "remove":
+                removed.add(target)
+            elif change.get("operation") == "modify" and change.get("description"):
+                edits.setdefault(target, []).append(str(change["description"]))
+
+    def inherit(row, ident):
+        """The inherited look is one edit old: say what this edit did to it."""
+        return {**row, "changed": [*(row.get("changed") or ()), *edits[ident]]} if ident in edits else row
+
+    kept, added, inherited, renamed = {}, [], [], []
+    for member in new_cast or ():
+        row = _row(member)
+        ident, name = _cast_identity(row if row is not None else member)
+        ident = ident or by_name.get(name, "")
+        if row is None or ident not in old or ident in kept:
+            added.append(member if row is None else row)
+            continue
+        base = old[ident]
+        was = _cast_identity(base)[1]
+        row.setdefault("id", ident)
+        if was and name and was != name:
+            renamed.append(dict(id=ident, was=was, now=name))
+            row["former"] = dict(name=was, look=next((base[k] for k in _LOOK if base.get(k)), ""))
+        elif look := {k: base[k] for k in _LOOK if base.get(k) and not row.get(k)}:
+            inherited.append(ident)
+            row = inherit({**row, **look, **{k: base[k] for k in ("changed",) if k in base}}, ident)
+        kept[ident] = row
+    carried = [i for i in old if i not in kept and i not in removed]
+    for ident in carried:
+        kept[ident] = inherit({**{k: v for k, v in old[ident].items() if k not in ("refs", "ref_ids")}, "carried": True}, ident)
+    return [kept[i] for i in old if i in kept] + added, dict(
+        comparable=bool(old), parent_rows=len(parent_cast or ()), parent_rows_with_id=len(old),
+        new_rows=len(new_cast or ()), declared_removed=sorted(removed & old.keys()),
+        not_mentioned=carried, renamed=renamed, appearance_inherited=inherited)
 
 
 def record_cast_continuity(plan, parent):
-    """Expose continuity verification in plan['cast_continuity']; surface in checklist ONLY on genuine continuity mismatch."""
-    facts = verify_cast_continuity(parent.cast, plan.get("cast") or [], plan.get("changes") or [])
-    plan["cast_continuity"] = facts
-    if not facts["consistent"]:
-        plan["checklist"] = [*(plan.get("checklist") or []),
-                             "Состав по плану правки (до рендера): " + json.dumps(facts, ensure_ascii=False)]
+    """Keep the whole cast of an edited picture with the facts about it. No verdict, and nothing added for the checker."""
+    plan["cast"], plan["cast_continuity"] = inherit_cast(parent.cast, plan.get("cast"), plan.get("changes"))
 
 
-def extract_cast_from_scene_prompt(scene_prompt: str) -> list[str]:
-    """Read the historical _scene_with_cast section, wherever it occurs."""
-    result = []
-    active = False
+def past_ref_names(entries) -> dict[int, str]:
+    """What the numbered pictures of a finished order were: in the next order `Image 2` is another picture or none at all."""
+    names = {}
+    for i, entry in enumerate(entries or (), 1):
+        if not isinstance(entry, dict):
+            continue
+        mid = entry.get("msg_id") or entry.get("source_msg_id")
+        what = (
+            f"аватар {entry.get('name') or ''}" if entry.get("kind") == "avatar"
+            else f"сейф #{entry['media_id']} {entry.get('title') or ''}" if entry.get("media_id")
+            else f"чат {entry.get('chat_id')} #{mid}" if mid
+            else str(entry.get("url") or entry.get("name") or entry.get("label") or entry.get("kind") or "")
+        ).strip()
+        names[int(entry.get("slot") or i)] = f"прошлый реф: {what}"
+    return names
+
+
+_RU_REF_RE = re.compile(r"(?i)\bреф(?:еренс)?[а-я]*\s*#?\s*(\d+)\b")
+
+
+def rename_past_refs(value, names: dict[int, str]):
+    """The same record with every old picture number said in words."""
+    if isinstance(value, str):
+        value = _RU_REF_RE.sub(lambda m: f"[{names[int(m[1])]}]" if int(m[1]) in names else m[0], value)
+        return remap_ref_numbers(value, lambda nums: ", ".join(f"[{names.get(n, 'прошлый реф')}]" for n in nums))
+    if isinstance(value, list):
+        return [rename_past_refs(v, names) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {k: rename_past_refs(v, names) for k, v in value.items() if k not in ("refs", "ref_ids")}
+    numbers = value.get("refs") or value.get("ref_ids") or []
+    if past := [names.get(int(n), "прошлый реф") if str(n).isdecimal() else str(n)
+                for n in (numbers if isinstance(numbers, list) else [numbers])]:
+        out["past_refs"] = list(dict.fromkeys([*out.get("past_refs", ()), *past]))
+    return out
+
+
+def _seen_on_delivery(observed) -> dict:
+    """The checker's facts about the picture that went to the chat. A glued version has no check of its own: `checked_these_pixels` says so."""
+    reports = [r for r in (observed or {}).get("qa_reports") or () if isinstance(r, dict) and isinstance(r.get("report"), dict)]
+    if not reports:
+        return {}
+    digest = observed.get("artifact_id")
+    exact = [r for r in reports if digest and r.get("artifact_id") == digest]
+    report = (exact or reports)[-1]["report"]
+    audit = report.get("cast_audit") if isinstance(report.get("cast_audit"), dict) else {}
+    seen = dict(
+        delivered=observed.get("delivered") or "", checked_these_pixels=bool(exact), qa_status=observed.get("qa_status") or "",
+        order_check=report.get("order_check"), missing=[*(report.get("missing_people") or ()), *(audit.get("missing") or ())],
+        duplicates=audit.get("duplicates"), ref_details=report.get("ref_details"), texts=report.get("transcribed_text"),
+        defects=report.get("defects"),
+    )
+    return {k: v for k, v in seen.items() if v not in (None, "", [])}
+
+
+def split_cast_section(scene_prompt: str) -> tuple[str, list[str]]:
+    """The prose of a stored prompt and the rows of its CAST section, wherever the section stands."""
+    prose, rows = [], []
+    section = ""
     for line in (scene_prompt or "").splitlines():
         row = line.strip()
         header = row.strip("#* ").upper()
-        if header in ("CAST", "CAST:") or (header.startswith("CAST (") and header.endswith(("):", ")"))):
-            active = True
-        elif header.startswith("CAST: "):
-            active = True
-            result.append(row.split(":", 1)[1].strip())
-        elif active:
-            if not row:
-                if result:
-                    break
+        if section != "closed" and (header in ("CAST", "CAST:") or header.startswith("CAST: ")
+                                    or header.startswith("CAST (") and header.endswith(("):", ")"))):
+            section = "open"
+            if header.startswith("CAST: "):
+                rows.append(row.split(":", 1)[1].strip())
+            continue
+        if section == "open":
+            if row and not row.startswith("#") and (not row.endswith(":") or row.startswith(("- ", "* "))):
+                rows.append(row.lstrip("-*• "))
                 continue
-            if row.startswith("#") or (row.endswith(":") and not row.startswith(("- ", "* "))):
-                break
-            result.append(row.lstrip("-*• "))
-    return result
+            if not row and not rows:
+                continue
+            section = "closed"
+        prose.append(line)
+    return "\n".join(prose).strip(), rows
+
+
+def extract_cast_from_scene_prompt(scene_prompt: str) -> list[str]:
+    return split_cast_section(scene_prompt)[1]
 
 
 def generation_cast(plan, scene_prompt):
@@ -366,11 +400,16 @@ async def resolve_parent_art_state(db, chat_id, entries) -> ParentArtState | Non
     gen = gen or {}
     plan = spec.get("plan") or gen.get("plan") or {}
     request = (spec.get("brief") or {}).get("original_request") or gen.get("raw_request")
+    scene = spec.get("scene_prompt") or gen.get("scene_prompt") or ""
+    names = past_ref_names(gen.get("refs") or [r["source"]["metadata"] for r in spec.get("references") or ()])
+    cast = spec.get("cast") or generation_cast(plan, scene)
     return ParentArtState(
         chat_id=cid, msg_id=mid, spec_id=(native or {}).get("spec_id"),
         lineage_quality="native" if native else "legacy",
-        cast=spec.get("cast") or generation_cast(plan, spec.get("scene_prompt") or gen.get("scene_prompt")),
+        cast=rename_past_refs(cast, names),
         chain_spec=spec.get("chain_spec") or gen.get("chain_spec") or ([request] if request else []),
-        changes=spec.get("changes") or plan.get("changes") or [],
-        invariants=spec.get("invariants") or plan.get("invariants") or [],
+        changes=rename_past_refs(spec.get("changes") or plan.get("changes") or [], names),
+        invariants=rename_past_refs(spec.get("invariants") or plan.get("invariants") or [], names),
+        scene=rename_past_refs(split_cast_section(scene)[0], names),
+        observed=rename_past_refs(_seen_on_delivery((native or {}).get("observed")), names),
     )

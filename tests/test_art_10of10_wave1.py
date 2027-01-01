@@ -115,7 +115,8 @@ async def test_parent_before_direction_and_lineage(pipe, native, cid):
     parent = kw["parent_state"]
     assert (parent.chat_id, parent.cast, parent.chain_spec) == (cid, CAST, chain)
     assert parent.lineage_quality == ("native" if native else "legacy")
-    assert CAST[-1] in kw["ref_image_labels"][0]
+    # Base image label stays concise (full CAST goes once via ParentArtState, never duplicated into QA/Slavik!)
+    assert CAST[-1] not in kw["ref_image_labels"][0]
     text = _texts(pipe.llm.seen["prompt_master"][0][-1]["content"])
     assert chain[0] in text and chain[-1] in text and CAST[-1] in text
     if native:

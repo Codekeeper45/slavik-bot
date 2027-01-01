@@ -353,54 +353,6 @@ def _build_qa_zoom_crops(img_bytes: bytes) -> list[tuple[str, bytes, str]]:
         return []
 
 
-def _build_qa_quadrant_grid(img_bytes: bytes) -> Optional[tuple[str, bytes, str]]:
-    """Build ONE compact 2x2 overlapping labeled quadrant zoom sheet ([TL], [TR], [BL], [BR]) for square / 4:3
-    images (>=768px on the short side) that `_build_qa_zoom_crops` does not split. Gives ~1.8x zoom on hands,
-    eyes, faces, animal paws, and small labels at the cost of a single vision image."""
-    try:
-        with Image.open(io.BytesIO(img_bytes)) as raw_im:
-            im = ImageOps.exif_transpose(raw_im).convert("RGB")
-            w, h = im.size
-            if min(w, h) < 768:
-                return None
-            # Only for square / near-square geometries where _build_qa_zoom_crops returns []
-            if h >= int(w * 1.15) or w >= int(h * 1.45):
-                return None
-            qw = int(round(w * 0.56))
-            qh = int(round(h * 0.56))
-            boxes = (
-                ("TL", (0, 0, qw, qh)),
-                ("TR", (w - qw, 0, w, qh)),
-                ("BL", (0, h - qh, qw, h)),
-                ("BR", (w - qw, h - qh, w, h)),
-            )
-            pad = 4
-            cell_max = 636
-            scale = min(1.0, float(cell_max) / float(max(qw, qh)))
-            cw = max(64, int(round(qw * scale)))
-            ch = max(64, int(round(qh * scale)))
-            canvas = Image.new("RGB", (cw * 2 + pad, ch * 2 + pad), (28, 28, 32))
-            draw = ImageDraw.Draw(canvas)
-            offsets = ((0, 0), (cw + pad, 0), (0, ch + pad), (cw + pad, ch + pad))
-            for (tag, box), (ox, oy) in zip(boxes, offsets):
-                tile = im.crop(box)
-                if tile.size != (cw, ch):
-                    tile = tile.resize((cw, ch), Image.Resampling.LANCZOS)
-                canvas.paste(tile, (ox, oy))
-                draw.rectangle((ox + 6, oy + 6, ox + 42, oy + 26), fill=(18, 18, 22))
-                draw.text((ox + 12, oy + 10), tag, fill=(255, 245, 160))
-            buf = io.BytesIO()
-            canvas.save(buf, format="JPEG", quality=90)
-            label = (
-                "УВЕЛИЧЕННАЯ 2x2 СЕТКА ТОГО ЖЕ РЕЗУЛЬТАТА ([TL] верх-лево, [TR] верх-право, [BL] низ-лево, [BR] низ-право — "
-                "это увеличенные сектора ОДНОЙ картинки, НЕ 4 кадра и НЕ референсы! Используй для проверки мелких деталей: "
-                "пальцев, глаз/лиц, лап животных, стыков рук/ног, предметов и букв; в defects.where указывай сектор [TL]/[TR]/[BL]/[BR] и объект)"
-            )
-            return label, buf.getvalue(), "image/jpeg"
-    except Exception:
-        return None
-
-
 def _sniff_image_mime(raw: bytes) -> Optional[str]:
     if raw[:3] == b"\xff\xd8\xff":
         return "image/jpeg"
@@ -1026,7 +978,6 @@ def _build_qa_repair_prompt(
             "IN-PLACE TARGETED REPAIR OF IMAGE #1.",
             f"Change only this: {fix_clean}",
             *(["Repose freely (do NOT lock prior pose for these): " + ", ".join(explicit_repose)] if explicit_repose else []),
-            "Style & anatomy harmony: any newly drawn or adjusted hands, fingers, limbs or props must seamlessly match the character's palette, proportions and rendering style (clean 5-finger gloved/human hands on humans, cohesive cartoon hands when requested — never mismatched grey or patchy stubs), resolving every noted defect cleanly.",
             preserve_line,
         ]
         if ref_labels:
@@ -1349,7 +1300,6 @@ __all__ = [
     "_REF_META_PREFIX_RE",
     "_apply_exact_crop_box",
     "_build_muse_repair_prompt",
-    "_build_qa_quadrant_grid",
     "_build_qa_repair_prompt",
     "_build_qa_zoom_crops",
     "_call_generate_image",

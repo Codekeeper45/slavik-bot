@@ -84,7 +84,6 @@ async def ask_slavik_about_art(
     redone: bool = False,
     edit_mode: bool = False,
     thread_id: int = 0,
-    pixel_diff_pct: Optional[float] = None,
     chain_spec: Optional[list[str]] = None,
     repair: Optional[dict[str, Any]] = None,
     no_avatar: Optional[dict[str, str]] = None,
@@ -122,23 +121,15 @@ async def ask_slavik_about_art(
             lines.append("Накопленные требования текущей серии правок:\n" + "\n".join(f"- {s}" for s in chain_spec))
         if no_avatar:
             lines.append("Факт среды: эти люди нарисованы без их аватарки: " + ", ".join(f"{who} ({why})" for who, why in no_avatar.items()) + ".")
-        if pixel_diff_pct is not None:
-            lines.append(f"Факт среды (попиксельная разница с исходником правки): {pixel_diff_pct:.2f}% пикселей изменились.")
-        if isinstance(diff_metrics, dict) and diff_metrics.get("comparable"):
-            dm_bits = [
-                f"global={float(diff_metrics.get('global_changed_pct') or 0.0):.2f}%",
-                f"peak_tile={float(diff_metrics.get('peak_tile_diff') or 0.0):.1f}/255",
-            ]
-            if diff_metrics.get("inside_changed_pct") is not None:
-                dm_bits.append(f"inside={float(diff_metrics['inside_changed_pct']):.1f}%")
-            if diff_metrics.get("outside_changed_pct") is not None:
-                dm_bits.append(f"outside={float(diff_metrics['outside_changed_pct']):.1f}%")
+        from .art_diff import describe_zones
+        if isinstance(diff_metrics, dict):
+            if zones_said := describe_zones(diff_metrics.get("zones")):
+                lines.append(f"Сравнение {'переделки с первым вариантом' if original_part else 'с исходником правки'} (измерение): {zones_said}")
             if diff_metrics.get("mask_rejected_by_provider"):
-                dm_bits.append("mask_rejected_by_provider=true")
-            lines.append("Факты ImageDiff: " + ", ".join(dm_bits) + ".")
+                lines.append("Маску правки сервис не принял, художник перерисовывал весь кадр.")
         if isinstance(variant_comparison, dict) and variant_comparison:
             vc_bits = []
-            for k in ("first_status", "repaired_status", "outside_changed_pct", "local_composite_applied"):
+            for k in ("first_status", "repaired_status", "local_composite_applied"):
                 if variant_comparison.get(k) is not None:
                     vc_bits.append(f"{k}={variant_comparison[k]}")
             if vc_bits:
@@ -152,8 +143,6 @@ async def ask_slavik_about_art(
         if redone:
             lines.append("Один раз ты её уже переделывал" + (
                 f" (`{repair['mode']}`): «{str(repair.get('fix') or '')[:500]}»." if repair else "."))
-            if repair and repair.get("changed_pct") is not None:
-                lines.append(f"Факт среды: переделка изменила {repair['changed_pct']:.1f}% картинки относительно первого варианта.")
         if tail:
             lines.append("Последнее в чате:\n" + tail)
         if can_redo:

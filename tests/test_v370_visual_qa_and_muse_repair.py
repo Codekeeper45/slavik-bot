@@ -17,7 +17,6 @@ from PIL import Image, ImageDraw
 from slavik_bot.art_pipeline import (
     ArtPipeline,
     _build_muse_repair_prompt,
-    _build_qa_quadrant_grid,
     _build_qa_zoom_crops,
 )
 from slavik_bot.config import Settings
@@ -42,24 +41,9 @@ def _png_bytes(w: int, h: int, color: tuple[int, int, int] = (70, 110, 150)) -> 
 
 
 def test_quadrant_grid_and_aspect_ratio_inference():
-    # Legacy _build_qa_zoom_crops keeps returning [] on 1:1 and 4:3
+    # _build_qa_zoom_crops returns [] on 1:1 and 4:3 (which go straight as full-res 1536px without downscaling 2x2 grid)
     sq_1024 = _png_bytes(1024, 1024)
     assert _build_qa_zoom_crops(sq_1024) == []
-    quad = _build_qa_quadrant_grid(sq_1024)
-    assert quad is not None
-    lbl, raw_q, mime_q = quad
-    assert "[TL]" in lbl and "[BR]" in lbl and mime_q == "image/jpeg"
-    with Image.open(io.BytesIO(raw_q)) as qim:
-        assert max(qim.size) <= 1300 and min(qim.size) >= 600
-
-    # Small 512x512 fixture stays without quadrant grid (preserves v36.5 payload sizing test)
-    assert _build_qa_quadrant_grid(_png_bytes(512, 512)) is None
-    # Wide and tall images already get 2-crop zoom, so quadrant grid returns None
-    assert _build_qa_quadrant_grid(_png_bytes(1536, 896)) is None
-    assert _build_qa_quadrant_grid(_png_bytes(768, 1344)) is None
-    # 4:3 (1024x768) gets quadrant grid!
-    assert _build_qa_quadrant_grid(_png_bytes(1024, 768)) is not None
-
     assert _infer_aspect_ratio_from_bytes(_png_bytes(1536, 864)) == "16:9"
     assert _infer_aspect_ratio_from_bytes(_png_bytes(1536, 1024)) == "3:2"
     assert _infer_aspect_ratio_from_bytes(_png_bytes(1024, 1024)) == "1:1"
@@ -115,7 +99,7 @@ async def test_visual_qa_quadrant_grid_effort_and_localized_defects(tmp_path: Pa
         )
         assert ok is False
         assert seen_calls[0]["effort"] == "medium"
-        assert seen_calls[0]["img_count"] == 2  # Full image + 2x2 quadrant zoom sheet
+        assert seen_calls[0]["img_count"] == 1  # Full 1536px square image without downscaling 2x2 grid
         assert "[TR: верх-право, поднятая левая кисть парня]" in hint and "[[TR]" not in hint and "4 пальца" in hint
         assert "[BR: низ-право, рыжий кот]" in hint and "[[BR]" not in hint and "3 лапы" in hint
         assert "|| FIX:" in hint and "five distinct natural fingers" in hint

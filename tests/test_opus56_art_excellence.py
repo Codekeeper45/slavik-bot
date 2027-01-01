@@ -141,7 +141,7 @@ async def test_slavik_compares_both_versions_even_when_the_second_check_is_happy
         question = run.llm.seen["art_call_"][1][-1]["content"]
         changed = _changed_pct(REPAIRED, FIRST)
         assert 0 < changed < 20
-        assert f"переделка изменила {changed:.1f}% картинки" in _texts(question) and "the bubble reads IDIOT" in _texts(question)
+        assert "Сравнение переделки с первым вариантом (измерение):" in _texts(question) and "the bubble reads IDIOT" in _texts(question)
         assert "Первый вариант до правки" in _texts(question) and _pictures(question) >= 2
         assert _sent(run) == FIRST, "his choice is what the chat gets"
         assert run.job.qa_verdict.startswith("Выбран первый вариант") and run.job.qa_status == "failed"

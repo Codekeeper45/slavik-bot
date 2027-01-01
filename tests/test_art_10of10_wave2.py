@@ -13,7 +13,7 @@ from PIL import Image
 from slavik_bot import art_pipeline
 from slavik_bot.art_context import collect_reference_event_context
 from slavik_bot.art_evidence import _resolve_advisor_candidates
-from slavik_bot.art_spec import ArtChange, ArtSpecV2, CastMember, format_cast_line, verify_cast_continuity
+from slavik_bot.art_spec import ArtChange, ArtSpecV2, CastMember, format_cast_line, inherit_cast
 from slavik_bot.flight import Recorder
 from slavik_bot.llm import LLMClient
 from test_art_10of10_wave1 import GROUP, draw, image_bytes, pipe
@@ -81,40 +81,46 @@ def test_nds_and_strelok(old, extra, complete):
     targets = [m["id"] for m in expected[old:]]
     changes = [ArtChange(operation="preserve", target_ids=[m["id"] for m in parent]),
                dict(operation="add", target_ids=targets)]
-    facts = verify_cast_continuity(parent, expected if complete else parent, changes)
-    assert facts["parent_count"] == old and facts["expected_min_count"] == old + extra
-    assert facts["new_count"] == (old + extra if complete else old)
-    assert facts["consistent"] is complete
-    assert facts["missing_added_names"] == ([] if complete else targets)
-    assert facts["missing_preserved_names"] == []
+    merged, facts = inherit_cast(parent, expected if complete else parent, changes)
+    assert facts["comparable"] is True and facts["parent_rows_with_id"] == old
+    assert len(merged) == (old + extra if complete else old)
+    assert facts["not_mentioned"] == [] and facts["declared_removed"] == []
 
 
 def test_legacy_and_structured_mixed_operations():
     member = CastMember(instance_id="x", display_name="Лев", ref_ids=["2"], appearance="gold")
     assert "Image #2" in format_cast_line(member) and "gold" in format_cast_line(member)
-    before = [member, "Кот: red", "Пёс: blue"]
-    edits = [dict(operation="remove", target_ids=["Пёс"]), dict(operation="modify", target_ids=["x"]),
-             dict(operation="add", target_ids=["z", "z"])]
-    after = ["Лев: silver", dict(id="y", name="Кот"), dict(id="z", name="Лис")]
-    facts = verify_cast_continuity(before, after, edits)
-    assert facts["consistent"] and facts["expected_min_count"] == 3
-    missing = verify_cast_continuity(before, [*after[1:], "Другой: gold"], edits)
-    assert not missing["consistent"] and missing["missing_preserved_names"] == ["Лев"]
-    assert not verify_cast_continuity(before, after + ["Пёс: blue"], edits)["consistent"]
+    before = [member, dict(id="c2", name="Кот", look="red"), dict(id="c3", name="Пёс", look="blue")]
+    edits = [dict(operation="remove", target_ids=["Пёс"]), dict(operation="modify", target_ids=["x"], description="silver fur"),
+             dict(operation="add", target_ids=["z"])]
+    after = [dict(id="x", name="Лев"), dict(id="c2", name="Кот"), dict(id="z", name="Лис", look="orange")]
+    merged, facts = inherit_cast(before, after, edits)
+    assert facts["comparable"] is True and facts["declared_removed"] == ["c3"]
+    assert facts["not_mentioned"] == [] and set(facts["appearance_inherited"]) == {"x", "c2"}
+    by_id = {m["id"]: m for m in merged if isinstance(m, dict) and m.get("id")}
+    assert by_id["x"]["appearance"] == "gold" and by_id["x"]["changed"] == ["silver fur"]
+    assert by_id["c2"]["look"] == "red" and "c3" not in by_id
+    # Renaming an existing id preserves former name/look instead of overwriting appearance silently
+    renamed_merged, renamed_facts = inherit_cast(before, [dict(id="x", name="Тигр", look="striped")], [])
+    assert renamed_facts["renamed"] == [dict(id="x", was="Лев", now="Тигр")]
+    assert renamed_merged[0]["former"] == dict(name="Лев", look="gold")
 
 
 async def test_edit_continuity_reaches_qa_input_and_journal(pipe):
     await pipe.db.save_art_spec(chat_id=77, delivered_msg_id=99, spec=ArtSpecV2(job_id="old", cast=cast(11)))
     pipe._save_art_original_sync(77, 99, _png(3), "image/png")
-    pipe.llm.plan = dict(prompt="Change: add four.", cast=cast(11),
-                         changes=[dict(operation="add", target_ids=["a", "b", "c", "d"], description="x"*1800)],
+    pipe.llm.plan = dict(prompt="Change: add four.", cast=[dict(id="c1", name="Guest 1"), dict(id="c12", name="Guest 12", look="new")],
+                         changes=[dict(operation="add", target_ids=["c12"], description="x"*1800)],
                          invariants=["original colours"] * 90)
     await draw(pipe, edit_mode=True, ref_msg_ids=[99])
     spec = (await pipe.db.get_art_spec_by_delivery(77, 9001))["spec"]
     assert spec["changes"] == pipe.llm.plan["changes"] and spec["invariants"] == pipe.llm.plan["invariants"]
     assert spec["cast_continuity"] == spec["plan"]["cast_continuity"]
-    assert not spec["cast_continuity"]["consistent"]
-    assert '"expected_min_count": 15' in _texts(pipe.llm.seen["vision_art_qa"][0][-1]["content"])
+    # Inherited full cast (all 11 old + 1 new = 12) keeps appearance without polluting checklist with raw JSON!
+    assert len(spec["cast"]) == 12
+    assert spec["cast"][0]["look"] == "badge 1"
+    assert len(spec["cast_continuity"]["not_mentioned"]) == 10
+    assert "Состав по плану правки" not in _texts(pipe.llm.seen["vision_art_qa"][0][-1]["content"])
 
 
 async def test_forms_scope_archive_erasure(pipe):

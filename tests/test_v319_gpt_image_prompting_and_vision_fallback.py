@@ -250,7 +250,7 @@ async def test_edit_mode_feeds_previous_plan_to_prompt_master_but_not_to_image_g
             ap_mod.download_best_visual = orig_dl
 
         assert pm_seen_user and "PREVIOUS_SCENE_MARKER_SLAVIK_ON_LEFT_RIGHT_ARM_ON_HIP" in pm_seen_user[0]
-        assert "PREVIOUS GENERATION PLAN" in pm_seen_user[0]
+        assert "Данные родительского арта (история):" in pm_seen_user[0]
         assert gen_seen_prompts and "PREVIOUS_SCENE_MARKER_SLAVIK_ON_LEFT_RIGHT_ARM_ON_HIP" not in gen_seen_prompts[0]
         assert "ORIGINAL GENERATION METADATA" not in gen_seen_prompts[0]
     finally:

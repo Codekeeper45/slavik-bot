@@ -31,7 +31,7 @@ from .art_journal import attempt, delivery_spec, origin, qa_attempt, render_atte
 from .art_run_state import ArtRun
 from .art_context import prepare_art_brief
 from .art_spec import record_cast_continuity, resolve_parent_art_state
-from .art_diff import compute_image_diff
+from .art_diff import measure_edit
 from .art_qa_regions import composite_local_edit
 from .reference_plan import compile_reference_text
 
@@ -330,6 +330,7 @@ async def _drain_late_clarifications(self, run: ArtRun) -> None:
             transparent_bg=bool(run.as_sticker), complexity="medium",
         )
         _accept_render(run, late_meta, draft_base=True)
+        run.delivered = "clarification"
         run.job.late_edit_applied = True
         run.job.rendered_revision = max(run.job.rendered_revision + 1, run.job.requested_revision)
         run.job.touch("clarification_edit")
@@ -394,14 +395,9 @@ async def stage_render(self, run: ArtRun) -> None:
         self.ops.update(run.job.job_id, status="running", rendered_revision=run.job.rendered_revision)
     await _drain_late_clarifications(self, run)
 
-    # Compute objective pixel_diff_pct for edit_mode (pure factual telemetry for Slavik's review!)
-    run._edit_pixel_diff_pct = None
     if run.edit_mode and run.ref_images:
-        run.diff_metrics = (await asyncio.to_thread(
-            compute_image_diff, run.img_bytes, run.ref_images[0][0],
-            target_box=run.edit_box, mask_bytes=run.mask_data,
-        )).to_dict()
-        run._edit_pixel_diff_pct = run.diff_metrics["global_changed_pct"]
+        run.diff_metrics = await asyncio.to_thread(
+            measure_edit, run.img_bytes, run.ref_images[0][0], target_box=run.edit_box, mask_bytes=run.mask_data)
 
 
 async def stage_review_and_repair(self, run: ArtRun) -> None:
@@ -478,7 +474,6 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 *,
                 redone: bool,
                 original=None,
-                pix_diff: Optional[float] = None,
                 repair=None,
                 diff_metrics=None,
                 variant_comparison=None,
@@ -489,7 +484,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     image_part=await asyncio.to_thread(_facade._vision_part, run.img_bytes, run.mime, 1280, 88),
                     original_part=original, ref_parts=ref_thumbs,
                     can_redo=not redone, can_say=not run.as_sticker, redone=redone, edit_mode=bool(run.edit_mode), thread_id=int(run.thread_id or 0),
-                    pixel_diff_pct=pix_diff, chain_spec=run.job.chain_spec, repair=repair,
+                    chain_spec=run.job.chain_spec, repair=repair,
                     no_avatar=(run.job.avatars or {}).get("reasons"),
                     diff_metrics=diff_metrics,
                     variant_comparison=variant_comparison,
@@ -508,7 +503,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     return ArtCall(available=True, redo=False, say="")
                 return decision
 
-            call = await _slavik_decides(hint, redone=False, pix_diff=run._edit_pixel_diff_pct, diff_metrics=_qa_diff)
+            call = await _slavik_decides(hint, redone=False, diff_metrics=_qa_diff)
             if call.redo:
                 original = (run.img_bytes, run.mime)
                 repair_meta = {}
@@ -677,12 +672,11 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw
                         )
                     done_mode = "crop" if use_crop else "in_place" if use_in_place else "redraw"
-                    repair_diff_obj = None if use_crop else await asyncio.to_thread(
-                        compute_image_diff, run.img_bytes, original[0],
+                    repair_diff_dict = None if use_crop else await asyncio.to_thread(
+                        measure_edit, run.img_bytes, original[0],
                         target_box=(call.crop_box or getattr(run, "edit_box", None)),
                         mask_bytes=getattr(run, "mask_data", None),
                     )
-                    repair_diff_dict = repair_diff_obj.to_dict() if repair_diff_obj is not None else None
                     changed_pct = None if use_crop else await asyncio.to_thread(_changed_pct, run.img_bytes, original[0])
                     await art_evidence.variant(run.job, run.img_bytes, "repair", hint=hint2,
                         repair_mode=done_mode, repair_model=used_repair_model, changed_pct=changed_pct,
@@ -702,18 +696,19 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     vcomp = {
                         "first_status": "failed",
                         "repaired_status": run.job.qa_status,
-                        "outside_changed_pct": (repair_diff_dict or {}).get("outside_changed_pct"),
                         "local_composite_applied": local_composite_applied,
                     }
                     call = await _slavik_decides(
                         f"Переделанный вариант: {(found or 'замечаний нет').partition('|| FIX:')[0][:325]}\n"
                         f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}",
                         redone=True, original=await asyncio.to_thread(_facade._vision_part, *original),
-                        repair={"mode": done_mode, "fix": call.fix, "changed_pct": changed_pct},
+                        repair={"mode": done_mode, "fix": call.fix},
                         diff_metrics=repair_diff_dict,
                         variant_comparison=vcomp,
                     )
+                    run.delivered = "composite" if local_composite_applied else "repair"
                     if call.original:
+                        run.delivered = "first"
                         run.img_bytes, run.mime = original
                         repair_meta = {}
                         run._qa_kw["readback"] = original_readback
@@ -932,10 +927,8 @@ async def stage_save(self, run: ArtRun) -> None:
             if run.edit_mode and run.ref_images and (run.job.ask.get("exact_caption") or any(
                 row["stage"] == "repair" for row in run.attempts
             )):
-                run.diff_metrics = (await asyncio.to_thread(
-                    compute_image_diff, run.img_bytes, run.ref_images[0][0],
-                    target_box=run.edit_box, mask_bytes=run.mask_data,
-                )).to_dict()
+                run.diff_metrics = await asyncio.to_thread(
+                    measure_edit, run.img_bytes, run.ref_images[0][0], target_box=run.edit_box, mask_bytes=run.mask_data)
             spec = delivery_spec(run, parent)
             saved = await self.db.save_art_generation(
                 chat_id=run.job.chat_id,
@@ -966,6 +959,8 @@ async def stage_save(self, run: ArtRun) -> None:
                 qa_obs_rows = [row["qa_report"] for row in getattr(run, "attempts", ()) if row.get("qa_report")]
                 observed_bundle = {
                     "delivery": receipt,
+                    "delivered": run.delivered,
+                    "artifact_id": flight.digest(run.img_bytes),
                     "qa_status": run.job.qa_status,
                     "qa_verdict": run.job.qa_verdict,
                     "diff_metrics": getattr(run, "diff_metrics", None),

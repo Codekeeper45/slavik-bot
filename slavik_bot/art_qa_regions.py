@@ -96,8 +96,10 @@ def build_before_after_roi_crop(
         with Image.open(io.BytesIO(after_bytes)) as a_raw, Image.open(io.BytesIO(before_bytes)) as b_raw:
             after = ImageOps.exif_transpose(a_raw).convert("RGB")
             before = ImageOps.exif_transpose(b_raw).convert("RGB")
-            if after.size != before.size or min(after.size) < 256:
+            if min(after.size) < 256 or abs(after.width / after.height - before.width / before.height) > 0.02:
                 return None
+            if before.size != after.size:
+                before = before.resize(after.size, Image.Resampling.LANCZOS)
             w, h = after.size
             x1, y1, x2, y2 = box
             cx, cy = (x1 + x2) * 0.5 * w, (y1 + y2) * 0.5 * h

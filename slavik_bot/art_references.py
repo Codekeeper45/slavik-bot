@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 
-from .art_spec import format_cast_line, generation_cast
+from .art_spec import format_cast_line, generation_cast, past_ref_names, rename_past_refs
 from .art_base import (
     Any,
     AvatarCatalog,
@@ -24,6 +24,7 @@ from .art_base import (
     _reference_gaps,
     _reference_gaps_en,
     _sniff_image_mime,
+    _truncate_clean,
     asyncio,
     io,
     is_bot_generated_media_item,
@@ -948,11 +949,14 @@ class ArtReferences(ArtOriginals):
                         pre_ref_context.append(brief(identities))
                 art_gen_meta = await self.db.get_art_generation(_src_cid_m, int(mid))
                 cached_art[_src_cid_m, mid] = art_gen_meta
-                if art_gen_meta:
+                if art_gen_meta and edit_mode and (_src_cid_m, mid) == pairs[0]:
+                    pre_ref_context.append(f"чат {_src_cid_m} сообщ.#{int(mid)} (прошлый арт Славика, исходник этой правки)")
+                elif art_gen_meta:
                     from .tool_domains.batch_helpers import format_art_generation_meta
                     pre_ref_context.append(
                         f"чат {_src_cid_m} сообщ.#{int(mid)} (прошлый сгенерированный арт Славика — ПОЛНЫЕ МЕТАДАННЫЕ): "
-                        + format_art_generation_meta(art_gen_meta, max_req=800, max_prompt=900)
+                        + rename_past_refs(format_art_generation_meta(art_gen_meta, max_req=800, max_prompt=900),
+                                           past_ref_names(art_gen_meta.get("refs")))
                     )
                 elif mr:
                     md_c = _clean_ref_desc(mr.get("media_desc") or "", max_len=500)
@@ -1037,22 +1041,15 @@ class ArtReferences(ArtOriginals):
                         cached_art[_src_cid_m, mid] = await self.db.get_art_generation(_src_cid_m, int(mid))
                     art_gen_m = cached_art[_src_cid_m, mid]
                     if edit_mode and slot_n == 1:
-                        if art_gen_m:
-                            orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
-                            scene = art_gen_m.get("scene_prompt") or ""
-                            cast = generation_cast(art_gen_m.get("plan") or {}, scene)
-                            orig_prm_m = scene[:4000]
-                            if cast and not all(format_cast_line(member) in orig_prm_m for member in cast):
-                                orig_prm_m += "\nCAST:\n" + "\n".join(map(format_cast_line, cast))
-                            desc_part = (
-                                f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
-                                f" — request: {orig_req_m} | scene: {orig_prm_m}]"
-                            )
-                        else:
-                            desc_part = ""
+                        # The plan of this picture goes to the director once, in ParentArtState. Until 01.01 it was also pasted here, and the
+                        # checker and Slavik read thousands of characters whose `Image 2` was a picture of the previous order.
+                        order_m = re.sub(r"\s+", " ", str((art_gen_m or {}).get("raw_request") or "")).strip()
+                        order_m = _truncate_clean(order_m, 520) + ("…" if len(order_m) > 520 else "")
+                        desc_part = f" [исходник правки, его заказ: «{order_m}»]" if order_m else ""
                     elif art_gen_m:
                         orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
-                        orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:520]
+                        orig_prm_m = re.sub(r"\s+", " ", rename_past_refs(
+                            str(art_gen_m.get("scene_prompt") or ""), past_ref_names(art_gen_m.get("refs")))).strip()[:520]
                         desc_part = f" [ORIGINAL GENERATION METADATA — request: {orig_req_m} | scene: {orig_prm_m}]"
                     else:
                         md_vis = _clean_ref_desc((mr_db or {}).get("media_desc") or "", max_len=360)

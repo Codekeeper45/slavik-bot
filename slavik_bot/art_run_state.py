@@ -52,6 +52,7 @@ class ArtRun:
     parent_state: ParentArtState | None = None
     attempts: list[dict] = field(default_factory=list)
     diff_metrics: dict | None = None
+    delivered: str = "first"  # which version goes out: first | repair | composite | clarification
 
     # Setup
     album_note: str = field(init=False)
@@ -96,7 +97,6 @@ class ArtRun:
     img_bytes: bytes = field(init=False)
     mime: str = field(init=False)
     draft_entries: list[dict[str, Any]] = field(init=False)
-    _edit_pixel_diff_pct: Optional[float] = field(init=False)
 
     # Review and repair
     slavik_words: str = field(init=False)

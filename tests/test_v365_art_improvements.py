@@ -452,7 +452,7 @@ async def test_sticker_sheet_job_uses_orig_cache_enclosed_pocket_rule_and_second
             return sheet_png, "image/png"
 
         pipe.llm = SimpleNamespace(generate_image=_gen)
-        pipe.visual_qa_check = AsyncMock(side_effect=[(False, "gray background"), (True, "")])
+        pipe.visual_qa_check = AsyncMock(side_effect=[(False, "gray background"), (True, ""), (True, "")])
         pipe.sender = SimpleNamespace(send_file_safe=AsyncMock(side_effect=[801, 802, 803]), send_burst=AsyncMock(return_value=[804]))
         client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=999, username="slavik_bot")), get_messages=AsyncMock(side_effect=AssertionError("should use cached original first")))
 
@@ -466,7 +466,7 @@ async def test_sticker_sheet_job_uses_orig_cache_enclosed_pocket_rule_and_second
         assert len(gen_prompts) == 2
         assert "Solid filled shapes only; avoid hollow enclosed background outlines" in gen_prompts[0]
         assert "NEVER gray backdrop" in gen_prompts[1]
-        assert pipe.visual_qa_check.await_count == 2
+        assert pipe.visual_qa_check.await_count == 3  # sheet QA #1 + repair QA #2 + post-slice WebP contact-sheet QA #3
         saved = await db.get_art_generation(CID, 801)
         assert saved is not None and saved["qa_verdict"].startswith("ПЕРЕДЕЛАНО, теперь OK")
 

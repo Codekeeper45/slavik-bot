@@ -1,56 +1,137 @@
-"""Regression tests for Master Plan v2 post-audit fixes:
-1. edit_mode prompts NEVER append GROUPS/CAST database dumps (keeping delta prompts lean while preserving spec.cast in SQLite).
-2. verify_cast_continuity ignores non-cast prop targets ('server_emblem') and unstructured legacy prose notes ('Spherical ornament characters...') without polluting checklist.
-3. Multi-crop isolation labels resolve character names and explicitly forbid freezing static facial expressions across comic panels.
-4. Visual QA 2.1 Phase B skips redundant calls when Phase A already failed critically on single-frame scenes, auto-zooms multi-panel comics, and QA #2 receives full scene_prompt + repair brief.
+"""Contract tests for Joint Master Plan v2 Wave v2.1 (Honest Data):
+1. inherit_cast preserves all 15/15 character appearances across 5 sequential edits, tracks removed/renamed/carried/empty/legacy parents, and never pollutes checklist.
+2. rename_past_refs replaces stale Image #N / Референс #N numbers from previous orders with human-readable past ref labels.
+3. edit_zones isolates real localized edit zones even under global VAE repaint noise (shift ~8-12/255) and marks full repaints cleanly.
+4. Honest QA severity: a minor defect in `defects` is NOT silently escalated to critical by `anatomy_observations`.
+5. edit_mode keeps lean delta prompt without GROUPS/CAST dump while storing full inherited cast in SQLite art_specs.
 """
 from __future__ import annotations
 
 import io
 import json
-from types import SimpleNamespace as NS
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from slavik_bot import art_pipeline
+from slavik_bot.art_diff import edit_zones, measure_edit
 from slavik_bot.art_pipeline import ArtPipeline
-from slavik_bot.art_spec import ParentArtState, record_cast_continuity, verify_cast_continuity
+from slavik_bot.art_spec import ParentArtState, inherit_cast, past_ref_names, record_cast_continuity, rename_past_refs
 from slavik_bot.config import Settings
 from test_art_10of10_wave1 import draw, image_bytes, pipe
 from test_opus56_art_excellence import _png
 
 
-def test_cast_continuity_ignores_prop_targets_and_unstructured_legacy_notes():
-    # Case A: edit_cover — modifying non-cast prop 'server_emblem' must NOT mark Slavik/Zeus cast continuity inconsistent!
-    parent_cover = [dict(id="Slavik", name="Slavik"), dict(id="Zeus", name="Zeus")]
-    new_cover = [dict(id="Slavik", name="Slavik"), dict(id="Zeus", name="Zeus")]
-    changes_cover = [
-        dict(operation="modify", target_ids=["server_emblem"], description="Replace whale+crown with pink bow"),
-        dict(operation="preserve", target_ids=["Slavik", "Zeus"]),
+def test_inherit_cast_five_sequential_edits_and_edge_cases():
+    # Start with 15 structured characters (like nds_tree_add4)
+    initial = [
+        {"id": f"c{i}", "name": f"Hero {i}", "refs": [1], "look": f"distinct look #{i}"}
+        for i in range(1, 16)
     ]
-    facts_cover = verify_cast_continuity(parent_cover, new_cover, changes_cover)
-    assert facts_cover["consistent"] is True
-    assert facts_cover["missing_preserved_names"] == []
-    assert facts_cover["non_cast_targets"] == ["server_emblem"]
+    current = initial
+    for step in range(1, 6):
+        # Director returns only 1 modified hero (without repeating look!) and leaves the other 14 untouched
+        new_rows = [{"id": f"c{step}", "name": f"Hero {step}"}]
+        changes = [{"operation": "modify", "target_ids": [f"c{step}"], "description": f"edit step {step}"}]
+        current, facts = inherit_cast(current, new_rows, changes)
+        assert facts["comparable"] is True
+        assert len(current) == 15
+        assert f"c{step}" in facts["appearance_inherited"]
+        assert len(facts["not_mentioned"]) == 14
+    # After 5 edits, ALL 15/15 characters still retain their original appearance AND none retain stale `refs`!
+    assert all(m.get("look") == f"distinct look #{idx}" for idx, m in enumerate(current, 1))
+    assert all("refs" not in m for m in current if m.get("carried"))
 
-    plan_cover = {"cast": new_cover, "changes": changes_cover, "checklist": ["Кит и корона удалены целиком"]}
-    record_cast_continuity(plan_cover, ParentArtState(cast=parent_cover))
-    assert plan_cover["cast_continuity"]["consistent"] is True
-    # Clean continuity must NOT pollute Visual QA checklist with raw JSON!
-    assert plan_cover["checklist"] == ["Кит и корона удалены целиком"]
+    # Empty parent and legacy prose parent are explicitly reported as comparable=False (fact, not verdict)
+    _, empty_facts = inherit_cast([], [{"id": "c1", "name": "New", "look": "blue"}], [])
+    assert empty_facts["comparable"] is False and empty_facts["parent_rows_with_id"] == 0
+    _, legacy_facts = inherit_cast(["Spherical ornament characters from the references"], [{"id": "c1", "name": "Kimi"}], [])
+    assert legacy_facts["comparable"] is False and legacy_facts["parent_rows"] == 1
 
-    # Case B: nds_tree_add4 — legacy parent CAST had unstructured summary sentences without 'Name:' or id
-    legacy_tree_parent = [
-        "Spherical ornament characters from the references",
-        "A large lush Christmas tree taking up the frame, glowing fairy lights, glass baubles, pine needles",
-    ]
-    new_tree_cast = [dict(id=f"c{i}", name=f"Ornament {i}") for i in range(1, 16)]
-    changes_tree = [dict(operation="add", target_ids=["c12", "c13", "c14", "c15"])]
-    facts_tree = verify_cast_continuity(legacy_tree_parent, new_tree_cast, changes_tree)
-    assert facts_tree["consistent"] is True
-    assert facts_tree["missing_preserved_names"] == []
-    assert len(facts_tree["unstructured_parent_notes"]) == 2
+    # record_cast_continuity NEVER pollutes checklist with raw JSON
+    plan = {"cast": [{"id": "c1", "name": "Hero 1"}], "changes": [], "checklist": ["Keep tree"]}
+    record_cast_continuity(plan, ParentArtState(cast=initial))
+    assert len(plan["cast"]) == 15
+    assert plan["checklist"] == ["Keep tree"]
+
+
+def test_rename_past_refs_rewrites_stale_image_numbers():
+    names = past_ref_names([
+        {"slot": 1, "kind": "chat_msg", "chat_id": -1001, "msg_id": 839158},
+        {"slot": 2, "kind": "vault", "media_id": 18768, "title": "Кими — Nejroseti55"},
+        {"slot": 3, "kind": "avatar", "name": "Ася"},
+    ])
+    record = {
+        "cast": [{"id": "c1", "name": "Кими", "refs": [2], "look": "Take colors from Image #2 and pose from референс 3"}],
+        "scene": "Base Reference: Image 1 with Image 2 and Image 3.",
+    }
+    cleaned = rename_past_refs(record, names)
+    assert "Image #2" not in cleaned["cast"][0]["look"]
+    assert "сейф #18768" in cleaned["cast"][0]["look"]
+    assert "аватар Ася" in cleaned["cast"][0]["look"]
+    assert "refs" not in cleaned["cast"][0]
+    assert cleaned["cast"][0]["past_refs"] == ["прошлый реф: сейф #18768 Кими — Nejroseti55"]
+    assert "Image 1" not in cleaned["scene"] and "чат -1001 #839158" in cleaned["scene"]
+
+
+def test_edit_zones_separates_localized_edit_from_global_vae_shift():
+    # Base 512x512 textured image
+    base_im = Image.new("RGB", (512, 512), (80, 100, 120))
+    dr_b = ImageDraw.Draw(base_im)
+    for y in range(0, 512, 32):
+        dr_b.line((0, y, 512, y), fill=(90, 110, 130), width=2)
+    # Edited: +8 global VAE color shift EVERYWHERE + strong localized patch at [0.6..0.75, 0.2..0.35]
+    edit_im = Image.new("RGB", (512, 512), (88, 108, 128))
+    dr_e = ImageDraw.Draw(edit_im)
+    for y in range(0, 512, 32):
+        dr_e.line((0, y, 512, y), fill=(98, 118, 138), width=2)
+    dr_e.rectangle((310, 110, 390, 185), fill=(250, 40, 200))
+
+    b_buf, e_buf = io.BytesIO(), io.BytesIO()
+    base_im.save(b_buf, format="PNG")
+    edit_im.save(e_buf, format="PNG")
+
+    ez = edit_zones(e_buf.getvalue(), b_buf.getvalue())
+    assert ez["comparable"] is True and ez["full_repaint"] is False
+    assert 6.0 <= ez["shift"] <= 10.5
+    assert ez["zones_total"] == 1 and ez["zones"][0]["id"] == "A"
+    x1, y1, x2, y2 = ez["zones"][0]["box"]
+    assert 0.55 <= x1 <= 0.65 and 0.72 <= x2 <= 0.82
+    assert 0.15 <= y1 <= 0.25 and 0.32 <= y2 <= 0.42
+
+    # Full repaint (shift >= 40) reports full_repaint=True
+    rep_im = Image.new("RGB", (512, 512), (210, 40, 30))
+    r_buf = io.BytesIO()
+    rep_im.save(r_buf, format="PNG")
+    ez_full = edit_zones(r_buf.getvalue(), b_buf.getvalue())
+    assert ez_full["comparable"] is True and ez_full["full_repaint"] is True
+
+    # measure_edit wraps both raw metrics and edit_zones
+    m = measure_edit(e_buf.getvalue(), b_buf.getvalue())
+    assert m["zones"]["zones"][0]["id"] == "A" and m["zones"]["full_repaint"] is False
+
+
+@pytest.mark.asyncio
+async def test_minor_defect_not_promoted_to_critical_by_anatomy_observation(tmp_path):
+    """When Visual QA explicitly marks a defect as `minor` in `defects`, `anatomy_observations: defect` MUST NOT
+    silently promote it to critical and trigger unwanted repairs (Opus 5.6 finding #3 across 198 QA replies)."""
+    buf = io.BytesIO()
+    Image.new("RGBA", (600, 600), (80, 120, 160, 255)).save(buf, format="PNG")
+    img = buf.getvalue()
+
+    class MinorLLM:
+        async def chat_complete(self, messages, **kw):
+            return {"content": json.dumps({
+                "ok": True, "severity": "minor", "problems": [],
+                "transcribed_text": [], "visible_text_count": 0,
+                "anatomy_observations": [{"region": "round characters", "visible": "no hands touching trophy", "assessment": "defect"}],
+                "defects": [{"where": "BR", "what": "статуэтка стоит между шарами без рук", "how_to_fix": "add hands", "severity": "minor"}],
+            })}
+
+    pipe_m = ArtPipeline(Settings(db_path=tmp_path / "min.db", cliproxy_api_key="k"), None, MinorLLM(), None)
+    ok, hint = await pipe_m.visual_qa_check(img, "image/png", "ceremony", "gpt-6.1-terra", False)
+    assert ok is True
+    assert "статуэтка стоит между шарами" in hint
 
 
 @pytest.mark.asyncio
@@ -70,7 +151,6 @@ async def test_edit_mode_keeps_lean_delta_prompt_without_cast_or_groups_dump(pip
     painted_prompt = pipe.llm.painted[0].prompt
     assert "GROUPS (blocking):" not in painted_prompt
     assert "CAST (who is who" not in painted_prompt
-    # Yet full structured cast & groups ARE preserved in SQLite art_specs!
     spec = (await pipe.db.get_art_spec_by_delivery(77, 9001))["spec"]
     assert len(spec["cast"]) == 2 and len(spec["groups"]) == 1
 
@@ -99,53 +179,3 @@ async def test_multicrop_resolves_character_name_and_forbids_expression_freeze()
     assert cropped == [2, 3]
     assert "isolated c2 (Gemini) from group slot 1" in refs.gen_labels[2]
     assert "DO NOT copy static facial expression" in refs.gen_labels[2]
-
-
-@pytest.mark.asyncio
-async def test_phase2_skips_already_critical_single_frame_and_auto_zooms_clean_comic(tmp_path):
-    buf = io.BytesIO()
-    Image.new("RGBA", (800, 600), (80, 120, 160, 255)).save(buf, format="PNG")
-    img = buf.getvalue()
-
-    # 1) Single-frame scene that ALREADY failed critically in Phase A -> must NOT waste a Phase B call
-    calls_crit = []
-
-    class CritLLM:
-        async def chat_complete(self, messages, **kw):
-            calls_crit.append(kw.get("session_key"))
-            return {"content": json.dumps({
-                "ok": False, "severity": "critical", "problems": ["extra arm"],
-                "transcribed_text": [], "visible_text_count": 0,
-                "defects": [{"where": "TR", "what": "третья рука", "how_to_fix": "two arms only", "severity": "critical"}],
-                "inspect_regions": [{"label": "arm", "box": [0.5, 0.1, 0.9, 0.6]}],
-            })}
-
-    pipe_crit = ArtPipeline(Settings(db_path=tmp_path / "c1.db", cliproxy_api_key="k"), None, CritLLM(), None)
-    ok1, _ = await pipe_crit.visual_qa_check(img, "image/png", "scene", "gpt-6.1-terra", False)
-    assert ok1 is False
-    assert calls_crit == ["vision_art_qa"]
-
-    # 2) Multi-panel comic marked clean in Phase A without explicit inspect_regions -> Phase B auto-zooms panels!
-    calls_comic = []
-
-    class ComicLLM:
-        async def chat_complete(self, messages, **kw):
-            sk = kw.get("session_key")
-            calls_comic.append(sk)
-            if sk == "vision_art_qa":
-                return {"content": json.dumps({
-                    "ok": True, "severity": "none", "problems": [],
-                    "transcribed_text": ["Завтрак готов"], "visible_text_count": 1,
-                    "observed_panels": [
-                        {"panel_id": "p1", "box": [0.0, 0.0, 0.33, 1.0], "status": "clean", "note": "p1"},
-                        {"panel_id": "p2", "box": [0.33, 0.0, 0.66, 1.0], "status": "clean", "note": "p2"},
-                        {"panel_id": "p3", "box": [0.66, 0.0, 1.0, 1.0], "status": "clean", "note": "p3"},
-                    ],
-                    "inspect_regions": [],
-                })}
-            return {"content": json.dumps({"anatomy_observations": [], "defects": [], "notes": []})}
-
-    pipe_comic = ArtPipeline(Settings(db_path=tmp_path / "c2.db", cliproxy_api_key="k"), None, ComicLLM(), None)
-    ok2, _ = await pipe_comic.visual_qa_check(img, "image/png", "3-panel comic", "gpt-6.1-terra", False)
-    assert ok2 is True
-    assert calls_comic == ["vision_art_qa", "vision_art_qa_phase2"]

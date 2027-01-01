@@ -49,10 +49,11 @@ async def qa_attempt(run, check, raw, mime, prompt, model, allow_nsfw, **kwargs)
     report = {}
     manifest = dict(prompt=prompt, slots=kwargs.get("ref_slots"))
     with attempt(run, "qa", model=model, manifest=manifest) as row:
-        row.update(qa_report=report, artifact_id=hashlib.sha256(raw).hexdigest())
+        digest = hashlib.sha256(raw).hexdigest()
+        row.update(qa_report=report, artifact_id=digest)
         ok, hint = await check(raw, mime, prompt, model, allow_nsfw, report_out=report, **kwargs)
         status = "unverified" if hint == "qa_skipped" else "passed" if ok else "failed"
-        report.update(status=status, hint=hint, readback=list(kwargs.get("readback") or []))
+        report.update(status=status, hint=hint, readback=list(kwargs.get("readback") or []), artifact_id=digest)
         row.update(status=status, actual_model=report.get("model"))
         return ok, hint
 

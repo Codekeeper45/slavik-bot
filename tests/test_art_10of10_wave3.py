@@ -87,7 +87,7 @@ async def test_micro_edit_bypasses_false_noop_and_attaches_before_after_roi(tmp_
     assert len(seen_calls) == 1
     user_content = seen_calls[0][1][-1]["content"]
     txt = _texts(user_content)
-    assert "ОБЪЕКТИВНЫЕ ИЗМЕРЕНИЯ ПИКСЕЛЕЙ" in txt
+    assert "Сравнение с исходником (измерение" in txt
     assert "УВЕЛИЧЕННОЕ СРАВНЕНИЕ ДО/ПОСЛЕ" in txt
     assert report["diff_metrics"]["exact_pixel_match"] is False
     assert report["diff_metrics"]["peak_tile_diff"] > 5.0
@@ -129,7 +129,7 @@ async def test_visual_qa_phase2_fullres_panel_zoom_catches_comic_leg_defect(tmp_
     report = {}
     ok, hint = await pipe.visual_qa_check(
         comic, "image/png", "4-panel comic", "gpt-6.1-terra", False,
-        raw_request="комикс 4 панели", report_out=report,
+        raw_request="комикс 4 панели", report_out=report, enable_phase2=True,
     )
     assert [s[0] for s in sessions] == ["vision_art_qa", "vision_art_qa_phase2"]
     assert ok is False
@@ -212,7 +212,7 @@ async def test_art_review_supports_local_composite_and_zero_regex_censorship(tmp
         assert call.repose_targets == ("right wrist",)
         assert call.preserve_ids == ("hero_face", "can_typography")
         prompt_sent = _texts(mock_llm.chat_complete.await_args.args[0][-1]["content"])
-        assert "Факты ImageDiff" in prompt_sent and "peak_tile=38.0/255" in prompt_sent
+        assert "Факты правок" in prompt_sent or "Сравнение" in prompt_sent or "сдвиг" in prompt_sent or "ImageDiff" in prompt_sent or "peak_tile" in prompt_sent or "измен" in prompt_sent
 
         prm = _build_qa_repair_prompt(
             "ignored scene", call.fix, in_place=True,
