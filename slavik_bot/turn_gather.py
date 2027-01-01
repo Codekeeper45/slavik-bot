@@ -481,7 +481,7 @@ async def run_turn_gather(self, ts: TurnState) -> None:
     if ts._is_slavik_persona and _self_entries_hits:
         existing = {item.get("content") for item in ts.self_lore_hits or ()}
         ts.self_lore_hits = list(ts.self_lore_hits or ()) + [m for m in _self_entries_hits if m["content"] not in existing]
-    # Marinara v35.4: Catalog Knowledge Router: an LLM call before the answer, so only when the search found nothing
+    # Marinara v35.4: Catalog Knowledge Router: a model call before the answer, so only when the search found nothing
     if (
         ts.trigger_kind == "direct" and not ts.lore_hits and not getattr(self, "_historical_shadow", False)
         and not str(ts.trigger_reason or "").startswith("shadow_bench:")
@@ -493,15 +493,11 @@ async def run_turn_gather(self, ts: TurnState) -> None:
                 if not str(r.get("slug") or "").startswith("self_")
             ]
             if len(_chat_lore_pool) >= 6:
-                _aux_kr = str(ts.chat.get("aux_model_override") or "").strip() or str(
-                    await self.db.get_setting("aux_model", self.settings.default_aux_model) or self.settings.default_aux_model
-                )
                 _routed = await route_lore_catalog(
                     self.llm,
                     _chat_lore_pool,
                     query=without_bot_name(ts.trigger_text or ""),
                     recent_lines=lore_q[:400],
-                    aux_model=_aux_kr,
                     limit=3,
                     timeout=1.6,
                 )

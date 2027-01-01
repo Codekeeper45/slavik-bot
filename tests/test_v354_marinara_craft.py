@@ -212,11 +212,10 @@ async def test_knowledge_router_and_card_evolution_auditor(tmp_path: Path):
     ]
     xml = mc.build_lore_catalog_xml(entries)
     assert '<entry id="toster_lore"' in xml
-    assert mc.parse_router_slug_ids('```json\n{"entry_ids": ["toster_lore", "hallucinated_slug"]}\n```', {"toster_lore", "bubr_lore"}) == ["toster_lore"]
 
     llm = AsyncMock()
-    llm.chat_complete.return_value = {"content": '{"entry_ids": ["bubr_lore"]}'}
-    routed = await mc.route_lore_catalog(llm, entries, query="кто такой бубр?", aux_model="mock/aux")
+    llm.decision_evaluate.return_value = {"answers": {"note_0": {"noul": 0.1}, "note_1": {"noul": 0.97}}}
+    routed = await mc.route_lore_catalog(llm, entries, query="кто такой бубр?")
     assert [r["slug"] for r in routed] == ["bubr_lore"]
 
     # Card Evolution Auditor: queues pending proposals, NEVER mutates canon until approved!
@@ -505,15 +504,22 @@ async def test_yesterday_is_not_crowded_out_by_today(db):
 async def test_router_skips_bare_calls_and_pauses_after_a_failure():
     entries = [{"slug": f"g{i}", "title": f"g{i}", "content": "x", "scope": "global", "updated_at": i} for i in range(70)]
     entries.append({"slug": "local", "title": "Свой лор", "content": "y", "scope": "chat_-5", "updated_at": 0})
-    llm = _llm({"entry_ids": ["local", "g0"]})
-    assert await mc.route_lore_catalog(llm, entries, query=" ответь", aux_model="m") == []
-    assert llm.chat_complete.await_count == 0
-    # the note of this chat is inside the catalog; an id that was never shown is refused
-    assert [e["slug"] for e in await mc.route_lore_catalog(llm, entries, query="кто такой этот", aux_model="m")] == ["local"]
-    bad = SimpleNamespace(chat_complete=AsyncMock(side_effect=TimeoutError()))
+    asked = []
+
+    async def decide(state, questions, **_kw):
+        asked.append((state, questions))
+        return {"answers": {k: {"noul": 0.9 if any(f'"{s}"' in q["instructions"] for s in ("local", "g0")) else 0.2}
+                            for k, q in questions.items()}}
+
+    llm = SimpleNamespace(decision_evaluate=decide)
+    assert await mc.route_lore_catalog(llm, entries, query=" ответь") == [] and not asked
+    # the note of this chat is inside the catalog, the oldest of 71 notes is not
+    assert [e["slug"] for e in await mc.route_lore_catalog(llm, entries, query="кто такой этот")] == ["local"]
+    assert len(asked) == 3 and sum(len(q) for _, q in asked) == 60
+    bad = SimpleNamespace(decision_evaluate=AsyncMock(side_effect=TimeoutError()))
     for _ in range(3):
-        assert await mc.route_lore_catalog(bad, entries, query="кто такой этот", aux_model="m") == []
-    assert bad.chat_complete.await_count == 1
+        assert await mc.route_lore_catalog(bad, entries, query="кто такой этот") == []
+    assert bad.decision_evaluate.await_count == 3, "three parts of one catalog, then a pause"
 
 
 async def test_auditor_skips_private_experience_and_rejected_cards_and_keeps_embro_decision(db):

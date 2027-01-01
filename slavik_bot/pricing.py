@@ -219,6 +219,8 @@ def infer_subsystem_from_session(session_key: str, default: str = "main_llm") ->
         return "chat_digest"
     if sk.startswith("emotion_v35"):
         return "emotion_v35"
+    if sk.startswith("lore_router"):
+        return "lore_router"
     if sk.startswith("advisor_world"):
         return "advisor_world"
     if sk.startswith("advisor_intent"):

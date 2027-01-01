@@ -875,7 +875,7 @@ async def build_safe_cross_chat_awareness(
 
 
 # ---------------------------------------------------------------------------
-# 5. Catalog-Based Knowledge Router (XML Catalog -> Exact Verbatim Slug IDs)
+# 5. Catalog-Based Knowledge Router (XML catalog, one yes/no question per note)
 # ---------------------------------------------------------------------------
 
 
@@ -902,53 +902,20 @@ def build_lore_catalog_xml(entries: Sequence[dict[str, Any]], *, max_entries: in
     return "\n".join(parts)
 
 
-def parse_router_slug_ids(raw: str, valid_slugs: set[str], *, limit: int = 4) -> list[str]:
-    """Parse JSON array or `{entry_ids: [...]}` tolerating code fences and extra prose."""
-    txt = (raw or "").strip()
-    if not txt:
-        return []
-    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.S | re.I).strip()
-    first_obj, first_arr = txt.find("{"), txt.find("[")
-    if first_arr != -1 and (first_obj == -1 or first_arr < first_obj):
-        sl = txt[first_arr : txt.rfind("]") + 1]
-    elif first_obj != -1:
-        sl = txt[first_obj : txt.rfind("}") + 1]
-    else:
-        return []
-    try:
-        parsed = json.loads(sl)
-    except Exception:
-        return []
-    cands: list[Any] = []
-    if isinstance(parsed, list):
-        cands = parsed
-    elif isinstance(parsed, dict):
-        for k in ("entry_ids", "entryIds", "ids", "slugs", "selected"):
-            v = parsed.get(k)
-            if isinstance(v, list):
-                cands.extend(v)
-    out: list[str] = []
-    for item in cands:
-        slug = str(item.get("id") if isinstance(item, dict) else item or "").strip()
-        if slug in valid_slugs and slug not in out:
-            out.append(slug)
-            if len(out) >= limit:
-                break
-    return out
-
-
 async def route_lore_catalog(
     llm: Any,
     entries: Sequence[dict[str, Any]],
     *,
     query: str,
     recent_lines: str = "",
-    aux_model: str,
     limit: int = 3,
     timeout: float = 1.9,
 ) -> list[dict[str, Any]]:
-    """Cheap catalog-based Knowledge Router: selects exact verbatim lore entries by `slug`."""
-    # The catalog is cut at 60: notes of this chat first, then the freshest global ones. Only shown ids are valid.
+    """Notes a message is about when the text search found none («кто остался без усов» -> the lost bet).
+
+    The decision model answers yes or no about every note. A chat model used to name them: 2.7 s on a median against a
+    limit of 1.6 s, so it mostly cost the time, found nothing and was paused. 01.01, 60 notes: 14 of 14 in 0.75 s."""
+    # The catalog is cut at 60: notes of this chat first, then the freshest global ones.
     pool = [dict(e) for e in entries if str(e.get("slug") or "").strip()]
     pool.sort(key=lambda e: (not str(e.get("scope") or "").startswith("chat_"), -float(e.get("updated_at") or 0.0)))
     pool = pool[:60]
@@ -956,37 +923,34 @@ async def route_lore_catalog(
         return []  # a bare call («ответь», «ну?») has nothing to look up
     if time.monotonic() < float(getattr(llm, "_lore_router_pause_until", 0.0) or 0.0):
         return []
-    by_slug = {str(e["slug"]): e for e in pool}
-    catalog = build_lore_catalog_xml(pool, max_entries=60)
-    prompt = (
-        "Выбери ТОЛЬКО реально нужные для текущего ответа записи из каталога лора (0–3 шт). "
-        "Если ничего не подходит — верни {\"entry_ids\": []}. "
-        "НЕ выдумывай ID. Верни СТРОГО JSON {\"entry_ids\": [\"slug1\", ...]}.\n\n"
-        f"<entry_catalog>\n{catalog}\n</entry_catalog>\n\n"
-        + (f"Контекст:\n{recent_lines[:450]}\n\n" if recent_lines else "")
-        + f"Текущий запрос: {query[:360]}"
-    )
-    try:
-        res = await asyncio.wait_for(
-            llm.chat_complete(
-                [{"role": "user", "content": prompt}],
-                model=aux_model,
-                temperature=0.0,
-                reasoning_effort="none",
-                max_tokens=160,
-                session_key="lore_router",
-                allow_fallback=False,
-                timeout=timeout,
-            ),
-            timeout=timeout + 0.3,
+    talk = f"Recent talk:\n{recent_lines[:450]}\n\n" if recent_lines else ""
+
+    async def _ask(part: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any]]]:
+        res = await llm.decision_evaluate(
+            f"{talk}Notes:\n{build_lore_catalog_xml(part)}",
+            {f"note_{i}": {
+                "type": "noul",
+                "instructions": f'Does the note "{e["slug"]}" help to answer this message: {query[:360]!r}?',
+                "criteria": {
+                    "true": "The message is about the person, event, joke, place or rule of this note, even if it is named differently.",
+                    "false": "The message can be answered without this note, or they only share a word.",
+                },
+            } for i, e in enumerate(part)},
+            model="gemini-decision-2", session_key="lore_router", timeout=timeout, allow_short_timeout=True,
         )
-        slugs = parse_router_slug_ids(res.get("content") or "", set(by_slug.keys()), limit=limit)
-        return [by_slug[s] for s in slugs]
+        answers = res.get("answers") or {}
+        return [(float((answers.get(f"note_{i}") or {}).get("noul") or 0.0), e) for i, e in enumerate(part)]
+
+    try:
+        async with asyncio.timeout(timeout):
+            parts = await asyncio.gather(*(_ask(pool[i:i + 20]) for i in range(0, len(pool), 20)))
     except Exception as exc:
         # A slow or failing helper must not tax every following turn with its full timeout.
         llm._lore_router_pause_until = time.monotonic() + 300.0
         log.warning("Knowledge router paused for 5 min: %s", type(exc).__name__)
         return []
+    fit = sorted((pair for part in parts for pair in part if pair[0] >= 0.6), key=lambda pair: -pair[0])
+    return [e for _, e in fit[:limit]]
 
 
 # ---------------------------------------------------------------------------
