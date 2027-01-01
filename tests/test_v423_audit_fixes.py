@@ -1,7 +1,11 @@
 """v42.3: regressions found while reviewing v40.0..v42.2."""
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +93,43 @@ async def test_failed_recall_step_does_not_cost_a_second_answer(tmp_path, monkey
         await db.close()
     assert sent == ["Живой ответ"]
     assert asked.count("chat_-1009982") == 1, asked
+
+
+def test_a_script_that_fails_with_an_open_database_still_exits(tmp_path):
+    """On 01.01 the server kept 14 such scripts alive, the oldest since 15.12, one with a 1.5 GB copy of the base in RAM."""
+    code = (
+        "import asyncio, sys\n"
+        "from slavik_bot.db import Database\n"
+        "async def main():\n"
+        "    await Database(sys.argv[1]).connect()\n"
+        "    raise SystemExit(7)\n"
+        "asyncio.run(main())\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "x.db")], cwd=Path(__file__).parents[1],
+                          capture_output=True, timeout=20)
+    assert done.returncode == 7
+
+
+@pytest.mark.asyncio
+async def test_a_reader_with_a_running_query_is_not_called_free(tmp_path):
+    db = Database(tmp_path / "pool.db")
+    await db.connect()
+    try:
+        slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 3000000) SELECT COUNT(*) FROM n"
+        busy = db.ro_conn
+        running = asyncio.create_task(busy.execute(slow))
+        await asyncio.sleep(.02)
+        assert busy._tx.qsize() == 0 and not running.done()
+        picked = {id(db.ro_conn) for _ in range(3 * db.RO_POOL_SIZE)}
+        assert id(busy) not in picked and len(picked) == db.RO_POOL_SIZE - 1
+
+        running.cancel()  # a branch that hit its time limit: the query itself goes on
+        await asyncio.gather(running, return_exceptions=True)
+        assert len(busy.jobs) == 1
+        await (await busy.execute("SELECT 1")).fetchone()
+        assert len(busy.jobs) == 0 and id(busy) in {id(db.ro_conn) for _ in range(db.RO_POOL_SIZE)}
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio

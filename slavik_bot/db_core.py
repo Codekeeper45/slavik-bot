@@ -1,6 +1,8 @@
 """Database layer: DbCore."""
 from __future__ import annotations
 
+from collections import deque
+
 from .db_base import (
     Any,
     MIGRATIONS,
@@ -14,6 +16,36 @@ from .db_base import (
     logging,
     time,
 )
+
+
+def open_connection(database: Any, **kwargs: Any) -> aiosqlite.Connection:
+    """aiosqlite starts an ordinary thread per connection, and Python waits for ordinary threads before it exits. A script
+    that failed before close() stayed in memory for good, and so would the bot if connect() raised at startup."""
+    conn = aiosqlite.connect(database, **kwargs)
+    conn._thread.daemon = True
+    return conn
+
+
+def _count_jobs(conn: aiosqlite.Connection) -> None:
+    """Keep `conn.jobs` as long as the work given to this reader, the running query included: aiosqlite's own queue is
+    already empty while a slow query runs, so a busy reader looked free and short reads lined up behind it."""
+    jobs: deque[None] = deque()
+    queue_job = conn._execute
+
+    async def execute(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        def job() -> Any:
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                jobs.pop()
+        jobs.append(None)
+        return await queue_job(job)
+
+    conn.jobs, conn._execute = jobs, execute
+
+
+def _least_busy(pool: list[aiosqlite.Connection], start: int) -> aiosqlite.Connection:
+    return min(pool[start:] + pool[:start], key=lambda conn: len(conn.jobs))
 
 
 class DbCore:
@@ -59,42 +91,16 @@ class DbCore:
     def ro_conn(self) -> aiosqlite.Connection:
         """Least-busy + round-robin pool of read-only WAL connections so parallel pre-turn reads never queue behind a slow query."""
         if self._ro_pool:
-            n = len(self._ro_pool)
-            start = self._ro_rr % n
-            self._ro_rr = (start + 1) % n
-            best_c = self._ro_pool[start]
-            best_q = getattr(getattr(best_c, "_tx", None), "qsize", lambda: 0)()
-            if best_q > 0:
-                for off in range(1, n):
-                    cand = self._ro_pool[(start + off) % n]
-                    cq = getattr(getattr(cand, "_tx", None), "qsize", lambda: 0)()
-                    if cq < best_q:
-                        best_c = cand
-                        best_q = cq
-                        if best_q == 0:
-                            break
-            return best_c
+            self._ro_rr = (self._ro_rr + 1) % len(self._ro_pool)
+            return _least_busy(self._ro_pool, self._ro_rr)
         return self._ro_conn if self._ro_conn is not None else self.conn  # type: ignore[return-value]
 
     @property
     def bg_ro_conn(self) -> aiosqlite.Connection:
         """Isolated read-only WAL pool for heavy background readers (analysis_jobs, S2, dreams) so live chat turns never queue behind them."""
         if self._bg_ro_pool:
-            n = len(self._bg_ro_pool)
-            start = self._bg_ro_rr % n
-            self._bg_ro_rr = (start + 1) % n
-            best_c = self._bg_ro_pool[start]
-            best_q = getattr(getattr(best_c, "_tx", None), "qsize", lambda: 0)()
-            if best_q > 0:
-                for off in range(1, n):
-                    cand = self._bg_ro_pool[(start + off) % n]
-                    cq = getattr(getattr(cand, "_tx", None), "qsize", lambda: 0)()
-                    if cq < best_q:
-                        best_c = cand
-                        best_q = cq
-                        if best_q == 0:
-                            break
-            return best_c
+            self._bg_ro_rr = (self._bg_ro_rr + 1) % len(self._bg_ro_pool)
+            return _least_busy(self._bg_ro_pool, self._bg_ro_rr)
         return self.ro_conn
 
     async def run_isolated_read_with_timeout(
@@ -110,7 +116,7 @@ class DbCore:
             async with self.ro_conn.execute(sql, tuple(params)) as cur:
                 return [dict(r) for r in await asyncio.wait_for(cur.fetchall(), timeout=timeout_sec)]
         uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        iso = await aiosqlite.connect(uri, uri=True, timeout=min(10.0, timeout_sec))
+        iso = await open_connection(uri, uri=True, timeout=min(10.0, timeout_sec))
         iso.row_factory = aiosqlite.Row
         try:
             await iso.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
@@ -142,7 +148,7 @@ class DbCore:
 
     async def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = await aiosqlite.connect(self.path, timeout=30.0)
+        self.conn = await open_connection(self.path, timeout=30.0)
         self.conn.row_factory = aiosqlite.Row
         # SQLite's built-in lower() is ASCII-only; override with full Unicode lower() for Cyrillic queries.
         await self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
@@ -166,13 +172,14 @@ class DbCore:
             for _ in range(self.RO_POOL_SIZE):
                 ro = None
                 try:
-                    ro = await aiosqlite.connect(uri, uri=True, timeout=15.0)
+                    ro = await open_connection(uri, uri=True, timeout=15.0)
                     ro.row_factory = aiosqlite.Row
                     await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
                     await ro.execute("PRAGMA query_only = ON")
                     await ro.execute("PRAGMA busy_timeout = 15000")
                     await ro.execute("PRAGMA temp_store = MEMORY")
                     await ro.execute("PRAGMA cache_size = -4000")
+                    _count_jobs(ro)
                     pool.append(ro)
                 except (Exception, asyncio.CancelledError) as exc:
                     if ro is not None:
@@ -190,13 +197,14 @@ class DbCore:
             for _ in range(self.BG_RO_POOL_SIZE):
                 bro = None
                 try:
-                    bro = await aiosqlite.connect(uri, uri=True, timeout=15.0)
+                    bro = await open_connection(uri, uri=True, timeout=15.0)
                     bro.row_factory = aiosqlite.Row
                     await bro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
                     await bro.execute("PRAGMA query_only = ON")
                     await bro.execute("PRAGMA busy_timeout = 15000")
                     await bro.execute("PRAGMA temp_store = MEMORY")
                     await bro.execute("PRAGMA cache_size = -2000")
+                    _count_jobs(bro)
                     bg_pool.append(bro)
                 except (Exception, asyncio.CancelledError) as exc:
                     if bro is not None:

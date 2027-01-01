@@ -46,6 +46,7 @@ from . import maintenance as _maint
 from . import relationships as _rel
 from .relationships import compute_relationship_stage
 from .schema import LEGACY_MEMORY_TABLES, MEMORY3_DDL, ensure_source_schema, source_revision, save_story_state
+from ..db_core import open_connection
 from ..telemetry import emit_event
 
 log = logging.getLogger("slavik.memory3")
@@ -617,7 +618,7 @@ class MemoryEngine:
                 try:
                     p_obj = Path(db_path)
                     if p_obj.exists():
-                        ro = await aiosqlite.connect(f"{p_obj.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
+                        ro = await open_connection(f"{p_obj.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
                         ro.row_factory = aiosqlite.Row
                         await ro.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
                         await ro.execute("PRAGMA query_only = ON")
