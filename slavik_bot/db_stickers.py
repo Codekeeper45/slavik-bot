@@ -551,9 +551,9 @@ class DbStickers(DbCore):
 
     async def mark_saved_gif_ref_failure(self, doc_id: int, error_kind: str = "file_reference_expired") -> dict[str, Any]:
         """Cool down a saved GIF whose Telegram file_reference could not be refreshed (30m -> 2h -> 6h).
-        Never modifies `approved`."""
+        `source_gone` never comes back by itself: only the same GIF posted again renews it. Never modifies `approved`."""
         now = time.time()
-        backoffs = (1800.0, 7200.0, 21600.0)
+        backoffs = (1800.0, 7200.0, 21600.0) if error_kind != "source_gone" else (100 * 365 * 86400.0,)
         async with self._write_lock:
             cur = await self.conn.execute("SELECT ref_fail_count FROM saved_gifs WHERE doc_id = ?", (int(doc_id),))
             row = await cur.fetchone()

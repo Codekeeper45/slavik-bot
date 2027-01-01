@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import inspect
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from telethon import TelegramClient
 
 from slavik_bot.db import Database
 from slavik_bot.emotion_engine import Appraisal, TurnAffect
 from slavik_bot.llm_base import _IHKDEV_HARD_NSFW_RE, _extract_ihkdev_scan_payload_split
 from slavik_bot.memory_engine import MemoryEngine
 from slavik_bot.persona import DEFAULT_PERSONAS, NSFW_ONLY_PERSONA_IDS, build_static_system_prompt, shipped_prompt_lines
+from slavik_bot.sticker_gif_engine import restore_gif_sources
 from tests.test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
 
 
@@ -197,5 +202,41 @@ async def test_previous_version_of_a_fact_is_found_by_index(tmp_path):
         await MemoryEngine(db).ensure_schema()
         plan = await db.ro_conn.execute("EXPLAIN QUERY PLAN SELECT statement FROM memory_items p WHERE p.superseded_by_id = 5")
         assert "idx_mem_items_superseded_by" in " ".join(row["detail"] for row in await plan.fetchall())
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_gifs_get_their_message_back_or_are_no_longer_offered(tmp_path):
+    """Four days of traces: 5 of 5 chosen GIFs could not be sent, their file_reference had expired with nothing to renew it."""
+    db = Database(tmp_path / "gif.db")
+    await db.connect()
+    try:
+        for doc, source in ((11, 0), (12, 0), (13, 700)):
+            await db.upsert_saved_gif(doc_id=doc, access_hash=1, file_reference_b64="b2xk", chat_scope=-100, source="chat",
+                                      description=f"кот номер {doc}", approved=1, vision_done=1,
+                                      source_chat_id=-100 if source else 0, source_msg_id=source)
+        asked = []
+
+        class Client:
+            async def iter_messages(self, *args, **kwargs):
+                bound = inspect.signature(TelegramClient.iter_messages).bind(self, *args, **kwargs)
+                asked.append((bound.arguments["entity"], type(bound.arguments["filter"]).__name__))
+                now = datetime.now(timezone.utc)
+                for mid, doc, age in ((900, 99, 0), (800, 11, 60), (10, 12, 10**7)):  # the last is older than the lost GIFs
+                    yield SimpleNamespace(id=mid, date=now - timedelta(seconds=age), document=SimpleNamespace(
+                        id=doc, access_hash=2, file_reference=b"fresh", mime_type="video/mp4"))
+
+        assert await restore_gif_sources(Client(), db) == {"found": 1, "gone": 1}
+        assert asked == [(-100, "InputMessagesFilterGif")]
+        back = await db.get_saved_gif(11)
+        assert (back["source_chat_id"], back["source_msg_id"], back["access_hash"]) == (-100, 800, 2)
+        assert back["description"] == "кот номер 11" and base64.b64decode(back["file_reference_b64"]) == b"fresh"
+        assert {g["doc_id"] for g in await db.search_saved_gifs(query="кот", chat_id=-100)} == {11, 13}
+        assert await restore_gif_sources(Client(), db) == {"found": 0, "gone": 0} and len(asked) == 1, "one pass is enough"
+
+        await db.upsert_saved_gif(doc_id=12, access_hash=3, file_reference_b64="bmV3", chat_scope=-100, source="chat",
+                                  source_chat_id=-100, source_msg_id=901)
+        assert {g["doc_id"] for g in await db.search_saved_gifs(query="кот", chat_id=-100)} == {11, 12, 13}, "posted again"
     finally:
         await db.close()

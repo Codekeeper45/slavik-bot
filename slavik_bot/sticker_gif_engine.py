@@ -583,6 +583,42 @@ async def index_stickers_and_gifs_in_vec(
     return {"stickers_vec": int(n_st), "gifs_vec": int(n_gf)}
 
 
+async def restore_gif_sources(client: Any, db: Any) -> dict[str, int]:
+    """Give old chat GIFs back a message to renew them from. Telegram's file_reference lives for hours, and only a message
+    with the same file can renew it. On 01.01 1010 of 1435 chat GIFs had none: offered every turn, impossible to send."""
+    from telethon.tl.types import InputMessagesFilterGif
+
+    lost: dict[int, dict[int, float]] = {}
+    for row in await db.list_saved_gifs(approved_only=True):
+        if row["source"] == "chat" and row["chat_scope"] and not row["source_msg_id"] and row["ref_error_kind"] != "source_gone":
+            lost.setdefault(int(row["chat_scope"]), {})[int(row["doc_id"])] = float(row["created_at"])
+    found = gone = 0
+    for chat_id, wanted in lost.items():
+        oldest = min(wanted.values()) - 300.0  # a GIF is learned seconds after its message, never before it
+        try:
+            async for msg in client.iter_messages(chat_id, filter=InputMessagesFilterGif(), wait_time=1):
+                if not wanted or msg.date.timestamp() < oldest:
+                    break
+                doc = msg.document
+                if doc is None or wanted.pop(int(doc.id), None) is None:
+                    continue
+                await db.upsert_saved_gif(
+                    doc_id=int(doc.id), access_hash=int(doc.access_hash), chat_scope=chat_id, source="chat",
+                    file_reference_b64=base64.b64encode(doc.file_reference).decode("ascii"),
+                    mime_type=str(doc.mime_type or "video/mp4"), source_chat_id=chat_id, source_msg_id=int(msg.id),
+                )
+                found += 1
+        except Exception as exc:
+            log.info("GIF sources of chat %s not checked to the end: %s", chat_id, exc)
+            continue
+        for doc_id in wanted:
+            await db.mark_saved_gif_ref_failure(doc_id, "source_gone")
+            gone += 1
+    if lost:
+        log.info("GIF sources: %d found, %d gone", found, gone)
+    return {"found": found, "gone": gone}
+
+
 async def sync_all_account_stickers_and_gifs(
     client: Any,
     db: Any,
@@ -749,6 +785,11 @@ async def sync_all_account_stickers_and_gifs(
             gifs_synced += 1
     except Exception as ge:
         log.debug("GetSavedGifsRequest skipped: %s", ge)
+    try:
+        await _yield_if_busy()
+        await restore_gif_sources(client, db)
+    except Exception as re_:
+        log.warning("GIF sources not restored: %s", re_)
 
     described_stickers = 0
     described_gifs = 0
