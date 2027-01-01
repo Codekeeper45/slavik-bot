@@ -1147,9 +1147,21 @@ class _ArtRefs:
                         values.pop(i)
             self.loaded = [e["name"] for e in self.entries if e["kind"] == "avatar"]
         cropped = []
+        cast_entries = [str(c or "") for c in (plan.get("cast") or ()) if str(c or "").strip()]
         for i, (raw, _) in enumerate(self.images):
-            box = _extract_isolation_crop(plan.get("crops"), self.slots[i])
+            slot_id = self.slots[i]
+            box = _extract_isolation_crop(plan.get("crops"), slot_id)
             if box and self.entries[i]["kind"] in ("chat_msg", "vault", "web_url", "file"):
+                # Structural guard (#841034): never isolate-crop a group photo when 2+ cast entries rely on that same slot.
+                slot_cast_refs = sum(
+                    1 for c in cast_entries if re.search(rf"\bImage\s*#?{slot_id}\b", c, re.I)
+                )
+                if slot_cast_refs >= 2:
+                    log.info(
+                        "Skipping isolation crop for slot #%s: %d cast entries reference Image %s",
+                        slot_id, slot_cast_refs, slot_id,
+                    )
+                    continue
                 try:
                     region = await asyncio.to_thread(art_evidence.crop, raw, box)
                 except Exception:
@@ -1160,7 +1172,7 @@ class _ArtRefs:
                     self.entries[i]["crop"] = box
                     self.labels[i] += " (isolated target subject from group reference)"
                     self.gen_labels[i] += " (isolated target subject from group reference)"
-                    cropped.append(self.slots[i])
+                    cropped.append(slot_id)
         return cropped
 
 

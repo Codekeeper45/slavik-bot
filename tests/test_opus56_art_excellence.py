@@ -490,3 +490,82 @@ async def test_stage_review_uses_art_qa_model_independently_of_director(tmp_path
         assert seen_vis == ["gpt-6.1-terra"]
     finally:
         await db.close()
+
+
+# ---- original character fidelity & multi-cast isolation crop guard ----
+
+@pytest.mark.asyncio
+async def test_art_director_locks_original_character_fidelity_when_refs_present(tmp_path):
+    db = Database(tmp_path / "orig_fid.db")
+    await db.connect()
+    try:
+        st = Settings()
+        st.cliproxy_api_key = "k"
+        seen_sys: list[str] = []
+
+        class FakeLLM:
+            async def chat_complete(self, messages, **kwargs):
+                seen_sys.append(messages[0]["content"])
+                return {"content": '{"prompt":"Clean scene.","cast":[],"staging":[],"checklist":[]}'}
+
+        pipe = ArtPipeline(settings=st, db=db, llm=FakeLLM(), sender=None)
+        await pipe.run_prompt_master(
+            "Рия дарит подарок Шпиону", {"chat_id": CID}, "Embro", [],
+            ref_images=[(_png(1), "image/png")], ref_image_labels=["Image 1: Рия"],
+        )
+        sys_txt = seen_sys[0]
+        assert "СОХРАННОСТЬ ОРИГИНАЛА" in sys_txt
+        assert "НЕ переделывай их самовольно в chibi, sticker-like" in sys_txt
+        assert "если из Image N нужны и другие герои — НЕ добавляй слот N в `crops`" in sys_txt
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_direction_skips_isolation_crop_when_multiple_cast_entries_share_slot():
+    from slavik_bot.art_base import _ArtRefs
+
+    def _make_refs():
+        return _ArtRefs(
+            slots=[1, 2],
+            images=[(_png(1, size=(400, 400)), "image/png"), (_png(2, size=(600, 400)), "image/png")],
+            labels=["Image #1: Nyawka", "Image #2: Group photo"],
+            gen_labels=["Image #1: Nyawka", "Image #2: Group photo"],
+            entries=[{"kind": "chat_msg", "msg_id": 1}, {"kind": "chat_msg", "msg_id": 2}],
+            sources=["chat#1", "chat#2"],
+            context=[],
+            gaps="",
+            gaps_en="",
+            loaded=[],
+            unresolved=[],
+            uids=[],
+            names=[],
+        )
+
+    # Case 1 (#841034 regression): 2+ cast entries rely on Image 2 -> MUST NOT crop away the other characters!
+    refs_multi = _make_refs()
+    orig_bytes = refs_multi.images[1][0]
+    plan_multi = {
+        "crops": [{"slot": 2, "operation": "isolate_subject", "subject": "Riya", "reason": "multiple characters", "box": [550, 200, 780, 750]}],
+        "cast": [
+            "Riya: blonde woman right of center in Image 2",
+            "Moustached Spy: man on the right in Image 2",
+        ],
+    }
+    cropped_multi = await refs_multi.apply_direction(plan_multi, edit_mode=False)
+    assert cropped_multi == []
+    assert refs_multi.images[1][0] == orig_bytes
+    assert "crop" not in refs_multi.entries[1]
+
+    # Case 2: Only 1 cast entry uses Image 2 -> valid single-subject isolation crop still runs cleanly!
+    refs_single = _make_refs()
+    plan_single = {
+        "crops": [{"slot": 2, "operation": "isolate_subject", "subject": "Riya", "reason": "multiple characters", "box": [550, 200, 780, 750]}],
+        "cast": [
+            "Nyawka: catgirl from Image 1",
+            "Riya: blonde woman right of center in Image 2",
+        ],
+    }
+    cropped_single = await refs_single.apply_direction(plan_single, edit_mode=False)
+    assert cropped_single == [2]
+    assert refs_single.entries[1]["crop"] == [550, 200, 780, 750]
