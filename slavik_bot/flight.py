@@ -689,6 +689,12 @@ class Recorder:
                     await con.execute(
                         f"DELETE FROM art_specs WHERE chat_id=? AND (source_msg_id IN ({ph}) OR delivered_msg_id IN ({ph}))",
                         [int(cid), *ch, *ch])
+                    await con.execute(
+                        f"DELETE FROM art_job_state WHERE chat_id=? AND delivered_msg_id IN ({ph})",
+                        [int(cid), *ch])
+                    await con.execute(
+                        f"DELETE FROM art_series_pages WHERE chat_id=? AND delivered_msg_id IN ({ph})",
+                        [int(cid), *ch])
                     await con.execute(f"DELETE FROM delivery_receipts WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
                     if has_visual_log:
                         await con.execute(f"DELETE FROM sent_media_log WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
@@ -700,7 +706,7 @@ class Recorder:
                 (int(cid), now),
             )
             await self.erase_visual_forms_locked(cid)
-            for table in ("art_attempts", "art_specs"):
+            for table in ("art_attempts", "art_specs", "art_job_state", "art_series_pages"):
                 await con.execute(f"DELETE FROM {table} WHERE ?=0 OR chat_id=?", (int(cid), int(cid)))
             if int(cid) == 0:
                 cur = await con.execute("SELECT chat_id, msg_id FROM art_generations")

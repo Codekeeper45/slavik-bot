@@ -162,7 +162,8 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
                 except Exception:
                     pass
             await _refund_job_quota(job)
-            from .art_journal import save_attempts
+            from .art_journal import save_attempts, sync_job_state
+            await sync_job_state(self.db, job, "failed", quota_state="refunded" if job.refunded else "consumed")
             await save_attempts(self.db, run)
             await _report_job_failure(self, run, e)
         finally:

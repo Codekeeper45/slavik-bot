@@ -258,6 +258,105 @@ class DbArtMusic(DbVault):
                ORDER BY started_at, rowid""", (chat_id, job_id, revision, revision))
         return [self._art_json_row(row) for row in await cur.fetchall()]
 
+    async def upsert_art_job_state(
+        self,
+        *,
+        chat_id: int,
+        job_id: str,
+        stage: str,
+        revision: int = 1,
+        execution_key: str = "",
+        spec_id: str | None = None,
+        artifact_id: str | None = None,
+        delivery_key: str | None = None,
+        delivered_msg_id: int | None = None,
+        quota_state: str | None = None,
+    ) -> None:
+        ekey = execution_key or f"{int(chat_id)}:{job_id}:{int(revision)}"
+        async with self._write_lock:
+            await self.conn.execute(
+                """INSERT INTO art_job_state(job_id, chat_id, revision, execution_key, stage, spec_id,
+                   artifact_id, delivery_key, delivered_msg_id, quota_state, updated_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(chat_id, job_id, revision) DO UPDATE SET
+                   stage=excluded.stage,
+                   spec_id=COALESCE(excluded.spec_id, art_job_state.spec_id),
+                   artifact_id=COALESCE(excluded.artifact_id, art_job_state.artifact_id),
+                   delivery_key=COALESCE(excluded.delivery_key, art_job_state.delivery_key),
+                   delivered_msg_id=COALESCE(excluded.delivered_msg_id, art_job_state.delivered_msg_id),
+                   quota_state=COALESCE(excluded.quota_state, art_job_state.quota_state),
+                   updated_at=excluded.updated_at""",
+                (
+                    str(job_id), int(chat_id), int(revision), str(ekey), str(stage),
+                    spec_id, artifact_id, delivery_key,
+                    int(delivered_msg_id) if delivered_msg_id else None,
+                    quota_state, time.time(),
+                ),
+            )
+            await self.conn.commit()
+
+    async def get_art_job_state(self, chat_id: int, job_id: str, *, revision: int | None = None) -> dict[str, Any] | None:
+        if revision is not None:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM art_job_state WHERE chat_id=? AND job_id=? AND revision=?",
+                (int(chat_id), str(job_id), int(revision)),
+            )
+        else:
+            cur = await self.ro_conn.execute(
+                "SELECT * FROM art_job_state WHERE chat_id=? AND job_id=? ORDER BY revision DESC, updated_at DESC LIMIT 1",
+                (int(chat_id), str(job_id)),
+            )
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def list_active_art_job_states(self, chat_id: int, *, limit: int = 20) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            """SELECT * FROM art_job_state WHERE chat_id=?
+               AND stage NOT IN ('delivered', 'settled', 'failed', 'cancelled')
+               ORDER BY updated_at DESC LIMIT ?""",
+            (int(chat_id), int(limit)),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def upsert_art_series_page(
+        self,
+        *,
+        series_id: str,
+        chat_id: int,
+        page_index: int,
+        status: str,
+        revision: int = 1,
+        spec_id: str | None = None,
+        artifact_id: str | None = None,
+        delivered_msg_id: int | None = None,
+    ) -> None:
+        async with self._write_lock:
+            await self.conn.execute(
+                """INSERT INTO art_series_pages(series_id, chat_id, page_index, revision, spec_id,
+                   status, artifact_id, delivered_msg_id, updated_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(series_id, page_index, revision) DO UPDATE SET
+                   spec_id=COALESCE(excluded.spec_id, art_series_pages.spec_id),
+                   status=excluded.status,
+                   artifact_id=COALESCE(excluded.artifact_id, art_series_pages.artifact_id),
+                   delivered_msg_id=COALESCE(excluded.delivered_msg_id, art_series_pages.delivered_msg_id),
+                   updated_at=excluded.updated_at""",
+                (
+                    str(series_id), int(chat_id), int(page_index), int(revision),
+                    spec_id, str(status), artifact_id,
+                    int(delivered_msg_id) if delivered_msg_id else None,
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+
+    async def list_art_series_pages(self, series_id: str) -> list[dict[str, Any]]:
+        cur = await self.ro_conn.execute(
+            "SELECT * FROM art_series_pages WHERE series_id=? ORDER BY page_index ASC, revision DESC",
+            (str(series_id),),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     def _hydrate_art_gen(self, row: Any) -> dict[str, Any]:
         d = dict(row)
         try:

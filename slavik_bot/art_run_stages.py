@@ -27,7 +27,7 @@ from .art_base import (
     resolve_art_qa_model,
     time,
 )
-from .art_journal import attempt, delivery_spec, origin, qa_attempt, render_attempt, save_attempts
+from .art_journal import attempt, delivery_spec, origin, qa_attempt, render_attempt, save_attempts, sync_job_state
 from .art_run_state import ArtRun
 from .art_context import prepare_art_brief
 from .art_spec import record_cast_continuity, resolve_parent_art_state
@@ -183,6 +183,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
             art_canon, recent_styles, art_defaults = await context
             creative_ideas = ""
         with attempt(run, "director", manifest={"slots": list(run.slots)}) as row:
+            await sync_job_state(self.db, run.job, "director")
             run.plan = await self.run_prompt_master(
                 run.job.full_order, run.chat, run.job.user_name, [r["title"] for r in lore_rows],
                 roster_lines=roster_lines, as_sticker=run.as_sticker, lore_context=pre_lore_ctx,
@@ -197,6 +198,8 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
                 record_cast_continuity(run.plan, run.parent_state)
             if "director_model" in run.plan and not run.plan["director_model"]:
                 row.update(status="failed", error_code="no_director_response")
+            if run.plan.get("director_model"):
+                run.job.director_model = str(run.plan["director_model"])
             row.update(requested_model=run.plan.get("director_requested_model"),
                        actual_model=run.plan.get("director_model"), result=run.plan)
         if event_evidence:
@@ -355,6 +358,7 @@ async def stage_render(self, run: ArtRun) -> None:
         run.scene_prompt = f"{run.scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
         run.job.applied_clarifications_count = len(_pre_clars)
     run.job.stage_generation_started = True
+    await sync_job_state(self.db, run.job, "rendering")
     flight.record("art.plan", dict(plan=run.plan, refs=run.ref_entries, labels=run.ref_labels, gen_labels=run.gen_ref_indexed, prompt=run.prompt,
                   aspect_ratio=run.eff_aspect_ratio, creative_source=run.creative_meta, hashes=[flight.digest(r[0]) for r in run.ref_images]), job=run.job.job_id)
     run.gen_meta = {}
@@ -410,6 +414,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
     if not run.qa_on:
         run.job.qa_status = "off"
     if run.qa_on:
+        await sync_job_state(self.db, run.job, "reviewing")
         run.vis_model = await resolve_art_qa_model(self.db, run.chat, self.settings)
         _qa_diff = dict(run.diff_metrics) if isinstance(getattr(run, "diff_metrics", None), dict) else None
         if _qa_diff is not None and (run.gen_meta or {}).get("mask_rejected_by_provider"):
@@ -792,6 +797,7 @@ async def stage_caption_and_send(self, run: ArtRun) -> bool:
         flight.record("art.staged", job=run.job.job_id, artifact=run.job.artifact["sha256"], ok=True)
         return True
     run.job.touch("delivering")
+    await sync_job_state(self.db, run.job, "delivering")
     if getattr(self, "ops", None) is not None:
         self.ops.update(run.job.job_id, status="delivering")
     await self._sync_pending_art_jobs(timeout=2.0)
@@ -961,7 +967,13 @@ async def stage_save(self, run: ArtRun) -> None:
                     "diff_metrics": getattr(run, "diff_metrics", None),
                     "qa_reports": qa_obs_rows,
                 }
-                await self.db.save_art_spec(spec=spec, observed=observed_bundle, **origin(run))
+                saved_spec_id = await self.db.save_art_spec(spec=spec, observed=observed_bundle, **origin(run))
+                await sync_job_state(
+                    self.db, run.job, "delivered",
+                    spec_id=saved_spec_id,
+                    artifact_id=flight.digest(run.img_bytes),
+                    delivered_msg_id=int(run.sent_id),
+                )
             from .memory_engine.visual_memory import record_sent_media
             await record_sent_media(
                 self.db,

@@ -838,6 +838,8 @@ class ArtJob:
     receipt_ids: list[int] = field(default_factory=list)
     avatars: Optional[dict] = None
     qa_status: str = ""  # passed | passed_with_notes | failed | unverified | off
+    stage: str = "accepted"  # accepted | prepared | director | rendering | reviewing | qa_repair | delivering | delivered | failed | cancelled
+    director_model: str = ""
 
     def touch(self, status: Optional[str] = None) -> None:
         self.last_heartbeat_at = time.time()
@@ -858,7 +860,10 @@ class ArtJob:
             "user_name": self.user_name,
             "raw_request": self.raw_request[:140],
             "status": "paused" if self.pause_gate and not self.finished_at else self.status,
+            "stage": self.stage,
             "model": self.model,
+            "director_model": self.director_model,
+            "qa_status": self.qa_status,
             "avatars": self.avatars,
             "refs_count": self.refs_count,
             "refs_planned": list(self.refs_planned[:10]),
@@ -873,6 +878,7 @@ class ArtJob:
             "rendered_revision": int(self.rendered_revision),
             "qa_revision": int(self.qa_revision),
             "delivered_revision": int(self.delivered_revision),
+            "elapsed_sec": max(0, int((self.finished_at or time.time()) - float(self.created_at or time.time()))),
             "last_heartbeat_at": self.last_heartbeat_at,
             "created_at": self.created_at,
             "finished_at": self.finished_at,

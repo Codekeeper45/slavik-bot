@@ -72,6 +72,37 @@ async def save_attempts(db, run):
         log.exception("Art attempt persistence failed for job %s", run.job.job_id)
 
 
+async def sync_job_state(
+    db,
+    job,
+    stage: str,
+    *,
+    spec_id: str | None = None,
+    artifact_id: str | None = None,
+    delivered_msg_id: int | None = None,
+    quota_state: str | None = None,
+) -> None:
+    """Persist durable job lifecycle stage without ever crashing a live art job."""
+    job.stage = stage
+    if db is None or not hasattr(db, "upsert_art_job_state"):
+        return
+    try:
+        rev = max(1, int(getattr(job, "rendered_revision", 0) or getattr(job, "requested_revision", 1) or 1))
+        await db.upsert_art_job_state(
+            chat_id=int(job.chat_id),
+            job_id=str(job.job_id),
+            stage=str(stage),
+            revision=rev,
+            execution_key=f"{int(job.chat_id)}:{job.job_id}:{rev}",
+            spec_id=spec_id,
+            artifact_id=artifact_id,
+            delivered_msg_id=delivered_msg_id,
+            quota_state=quota_state,
+        )
+    except Exception:
+        log.debug("art_job_state sync skipped for job %s stage=%s", getattr(job, "job_id", "?"), stage)
+
+
 def delivery_spec(run, parent):
     job, meta = run.job, run.gen_meta
     reports = [row["qa_report"] for row in run.attempts if row.get("qa_report")]

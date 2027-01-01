@@ -596,6 +596,23 @@ CREATE TABLE IF NOT EXISTS art_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_art_attempts_job ON art_attempts(chat_id, job_id, revision);
 
+CREATE TABLE IF NOT EXISTS art_job_state (
+    job_id TEXT NOT NULL, chat_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+    execution_key TEXT NOT NULL UNIQUE, stage TEXT NOT NULL, spec_id TEXT,
+    artifact_id TEXT, delivery_key TEXT, delivered_msg_id INTEGER,
+    quota_state TEXT, updated_at REAL NOT NULL,
+    PRIMARY KEY(chat_id, job_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_art_job_state_stage ON art_job_state(chat_id, stage, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS art_series_pages (
+    series_id TEXT NOT NULL, chat_id INTEGER NOT NULL, page_index INTEGER NOT NULL,
+    revision INTEGER NOT NULL, spec_id TEXT, status TEXT NOT NULL,
+    artifact_id TEXT, delivered_msg_id INTEGER, updated_at REAL NOT NULL,
+    PRIMARY KEY(series_id, page_index, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_art_series_chat ON art_series_pages(chat_id, series_id, page_index);
+
 CREATE TABLE IF NOT EXISTS art_generations (
     chat_id INTEGER NOT NULL,
     msg_id INTEGER NOT NULL,

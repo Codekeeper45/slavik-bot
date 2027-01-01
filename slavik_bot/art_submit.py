@@ -203,10 +203,11 @@ class ArtSubmit(ArtRunner, ArtStickers):
         participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         render_service: Optional[ArtRenderService] = None,
+        job_id: str = "",
     ) -> ArtJob:
         job = ArtJob(
             project_id=render_service.target.project_id if render_service else "",
-            job_id=uuid.uuid4().hex[:8],
+            job_id=(str(job_id or "").strip()[:32] or uuid.uuid4().hex[:8]),
             chat_id=chat_id,
             user_id=user_id,
             user_name=user_name,
@@ -271,6 +272,8 @@ class ArtSubmit(ArtRunner, ArtStickers):
             job,
             {
                 "kind": "art",
+                "job_id": job.job_id,
+                "execution_key": f"{int(chat_id)}:{job.job_id}:art",
                 "created_at": job.created_at,
                 "chat_id": int(chat_id),
                 "reply_to_msg_id": int(reply_to_msg_id or 0),
@@ -341,13 +344,14 @@ class ArtSubmit(ArtRunner, ArtStickers):
         participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
         render_service: Optional[ArtRenderService] = None,
+        job_id: str = "",
     ) -> ArtJob:
         """Generate a consistent 2x2 (4) or 3x2 (6) sticker sheet in 1 single generation, slice into individual
         512x512 die-cut RGBA WebP stickers, upload ALL to Slavik's pack (or a brand-new themed pack), and post preview + link."""
         n = 6 if int(count or 4) >= 5 else 4
         job = ArtJob(
             project_id=render_service.target.project_id if render_service else "",
-            job_id=uuid.uuid4().hex[:8],
+            job_id=(str(job_id or "").strip()[:32] or uuid.uuid4().hex[:8]),
             chat_id=chat_id,
             user_id=user_id,
             user_name=user_name,
@@ -400,6 +404,8 @@ class ArtSubmit(ArtRunner, ArtStickers):
             job,
             {
                 "kind": "sticker_sheet",
+                "job_id": job.job_id,
+                "execution_key": f"{int(chat_id)}:{job.job_id}:sticker_sheet",
                 "created_at": job.created_at,
                 "chat_id": int(chat_id),
                 "reply_to_msg_id": int(reply_to_msg_id or 0),
@@ -504,7 +510,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
         now = time.time()
         resumed = 0
         remaining_specs: list[dict[str, Any]] = []
-        seen_resume_keys: set[tuple[int, int, str]] = set()
+        seen_resume_keys: set[str] = set()
         for idx_sp, sp in enumerate(specs):
             if not isinstance(sp, dict):
                 continue
@@ -519,11 +525,33 @@ class ArtSubmit(ArtRunner, ArtStickers):
                 continue
             _rmid = int(sp.get("reply_to_msg_id") or 0)
             _rkind = str(sp.get("kind") or "art")
-            if _rmid > 0:
-                _rkey = (cid, _rmid, _rkind)
-                if _rkey in seen_resume_keys:
-                    continue
-                seen_resume_keys.add(_rkey)
+            _sp_jid = str(sp.get("job_id") or "").strip()
+            _ekey = str(sp.get("execution_key") or "").strip()
+            # Wave 4: Deduplicate by job_id/execution_key so multi-page series sharing one reply_to_msg_id
+            # never collapse into one job; fall back to legacy (cid, reply_to_msg_id, kind) only when job_id is absent.
+            if _ekey:
+                _rkey = _ekey
+            elif _sp_jid:
+                _rkey = f"{cid}:{_sp_jid}:{_rkind}"
+            elif _rmid > 0:
+                _rkey = f"legacy:{cid}:{_rmid}:{_rkind}"
+            else:
+                _rkey = f"anon:{cid}:{idx_sp}:{_rkind}"
+            if _rkey in seen_resume_keys:
+                continue
+            seen_resume_keys.add(_rkey)
+            # Check durable art_job_state so an already-delivered job NEVER double-sends after a crash/restart!
+            if _sp_jid and hasattr(self.db, "get_art_job_state"):
+                try:
+                    prev_state = await self.db.get_art_job_state(cid, _sp_jid)
+                    if prev_state and (
+                        str(prev_state.get("stage") or "") in ("delivered", "settled", "cancelled")
+                        or int(prev_state.get("delivered_msg_id") or 0) > 0
+                    ):
+                        log.info("Skipping resume for already-delivered job %s (chat=%s)", _sp_jid, cid)
+                        continue
+                except Exception:
+                    pass
             try:
                 chat = await self.db.get_chat(cid)
             except Exception as e:
@@ -557,6 +585,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
                         allowed_ref_chat_ids=list(sp.get("allowed_ref_chat_ids") or []),
                         custom_pack_title=str(sp.get("custom_pack_title") or ""),
                         thread_id=int(sp.get("thread_id") or 0),
+                        job_id=_sp_jid,
                     )
                 else:
                     extra_paths = [Path(p) for p in (sp.get("extra_ref_paths") or []) if p and Path(p).is_file()]
@@ -595,6 +624,7 @@ class ArtSubmit(ArtRunner, ArtStickers):
                             for k, v in (sp.get("ref_msg_chat_map") or {}).items()
                             if str(k).isdigit() and str(v).lstrip("-").isdigit()
                         },
+                        job_id=_sp_jid,
                     )
                 resumed += 1
             except Exception as e:
