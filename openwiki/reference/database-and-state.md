@@ -1,7 +1,7 @@
 ---
 type: "Справочник"
-title: "База данных SQLite и управление состоянием"
-description: "Уровень 4: модель данных slavik.db (db.py, memory_engine/schema.py, stream_moments.py, art_lessons.py, flight.py), 35 глобальные KV-настройки в settings, миграции MIGRATIONS, vec_index с 30-сек батчингом и гейтом шума, блокировки _vec_lock/_write_lock, data/browser_files и history_sync.py."
+title: "База данных, схемы и состояние"
+description: "Уровень 4: модель данных slavik.db (db.py, db_schema.py, db_art_music.py, memory_engine/schema.py, stream_moments.py, art_lessons.py, flight.py), таблицы Art Pipeline 10/10 (art_specs, art_attempts, art_visual_forms, art_job_state, art_series_pages), миграции MIGRATIONS, vec_index, блокировки и history_sync.py."
 tags:
   - reference
   - database
@@ -12,8 +12,12 @@ tags:
   - fts5
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T10:20:35.800Z
+    at: 2027-01-01T13:54:57.935Z
 sources:
+  - id: openwiki-source-66ffd4ea43830d2c17e6f016
+    resource: repo://slavik_bot/art_core.py
+  - id: openwiki-source-cc6951d0364f1e532c5439ca
+    resource: repo://slavik_bot/db_art_music.py
   - id: openwiki-source-5f215a35b2e172c15e47709e
     resource: repo://slavik_bot/db_base.py
   - id: openwiki-source-1eb8023dd06821fcdced381a
@@ -60,7 +64,7 @@ sources:
     resource: repo://tests/test_v390_wave4a_project_runtime_governor.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
-generated: { by: "antigravity", at: "2026-12-31T10:20:35.800Z" }
+generated: { by: "antigravity", at: "2027-01-01T13:54:57.935Z" }
 ---
 
 # База данных SQLite, миграции, бэкапы и синхронизация истории
@@ -153,6 +157,7 @@ erDiagram
 | `media_safety_cache` | Персистентный кэш `MediaEgressGate` по `sha256` и 64-битному `dhash` (для статических фото). |
 | `vec_index` + `vec_fts` (FTS5) | Гибридный индекс `HybridVectorMemory`: 768d `float16` BLOB-векторы (`gemini-embedding-2`) по `kind` (`msg`, `memory_item`, `vault`, `sticker`, `gif`) с синхронным `vec_fts.rowid == vec_index.id`; короткий шум в `msg` пишется в `vec_fts` локально без векторного вызова API (`is_worth_msg_embedding`), остальные записи сбрасываются 30-сек батчами до 48. |
 | `visual_entities`, `visual_sightings`, `art_lessons`, `media_ocr_index`, `media_ocr_fts` (FTS5) | Реестр визуальных сущностей RefEngine 2.0, локальные наблюдения внешности (`visual_sightings`), опциональные ночные уроки артов (`art_lessons` в `art_lessons.py#L28`) и раздельный поиск по `caption_text` / `ocr_text` / `visual_desc`. |
+| `art_specs`, `art_attempts`, `art_visual_forms`, `art_job_state`, `art_series_pages` (`db_schema.py#L573-L614`, `db_art_music.py`) | Таблицы Art Pipeline 10/10 (Waves 1–4): полные версионируемые спецификации `ArtSpecV2` (`spec_json` отдельно от фактических наблюдений `observed_json` без обрезки `cast`/`checklist`), журнал попыток всех стадий `art_attempts` (директор, рендер, QA, ремонт с полным `qa_report_json`), реестр отдельных визуальных форм участников `art_visual_forms` (с изоляцией по `scope_chat_id`), устойчивые состояния жизненного цикла `art_job_state` (предотвращают повторную отправку при рестарте) и версионирование страниц серий `art_series_pages`. В `art_generations` сняты узкие усечения (`raw_request[:12000]`, `scene_prompt[:24000]`, `ref_notes[:6000]`, `qa_verdict[:1600]`, структурный `plan_json`), кэш нативных оригиналов расширен до `250 файлов / 500 МБ` (`art_core.py#L40-L41`), а каскадное стирание исходников и чатов в `flight.py#L685-L715` очищает все пять таблиц. |
 | `artifact_versions` | Версионирование графиков/файлов из `python_repl` с рецептом кода для точечных правок. |
 | `media_sources`, `media_transcripts` (`stream_moments.py`) | Каталог проиндексированных видео/стримов (`source_key`, `chat_id`, `status`) и 600-секундных STT-срезов с изоляцией по `chat_id` и записью под `db._write_lock`. |
 
