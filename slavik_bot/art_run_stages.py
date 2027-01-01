@@ -623,11 +623,15 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             remapped_labels.append(
                                 f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
                             )
-                        # The checker still gets every reference: it has to recognise people, the painter only touches one spot.
+                        # The checker still gets every reference AND the full scene context + repair brief so it verifies
+                        # both that the targeted repair succeeded harmoniously and that no other critical defects remain.
                         qa2_map = {slot: f"Image #{i}" for i, slot in enumerate(run.slots, 2)}
-                        qa2_repair_prompt = _build_qa_repair_prompt(
-                            "", compile_reference_text(call.fix, qa2_map), in_place=True,
-                            ref_labels=run.in_place_ref_labels)
+                        qa2_repair_prompt = (
+                            f"{compile_reference_text(run.scene_prompt, qa2_map)}\n\n"
+                            + _build_qa_repair_prompt(
+                                "", compile_reference_text(call.fix, qa2_map), in_place=True,
+                                ref_labels=run.in_place_ref_labels)
+                        ).strip()
                         qa2_kw = dict(run._qa_kw)
                         qa2_kw["ref_notes"] = compile_reference_text(run.ref_notes_clean, qa2_map)
                         qa2_kw["checklist"] = [compile_reference_text(c, qa2_map) for c in run.plan_checklist]

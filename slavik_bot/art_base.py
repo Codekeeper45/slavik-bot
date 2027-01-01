@@ -1026,6 +1026,7 @@ def _build_qa_repair_prompt(
             "IN-PLACE TARGETED REPAIR OF IMAGE #1.",
             f"Change only this: {fix_clean}",
             *(["Repose freely (do NOT lock prior pose for these): " + ", ".join(explicit_repose)] if explicit_repose else []),
+            "Style & anatomy harmony: any newly drawn or adjusted hands, fingers, limbs or props must seamlessly match the character's palette, proportions and rendering style (clean 5-finger gloved/human hands on humans, cohesive cartoon hands when requested — never mismatched grey or patchy stubs), resolving every noted defect cleanly.",
             preserve_line,
         ]
         if ref_labels:
@@ -1237,7 +1238,16 @@ class _ArtRefs:
                     continue
                 # Keep the group available to all other cast members. Append only:
                 # existing logical numbers, including missing slots, never move.
-                label = f"Image #{next_slot}: isolated {subject} from group slot {slot} (same character)"
+                cast_name = ""
+                for cm in (plan.get("cast") or ()):
+                    if isinstance(cm, dict) and str(cm.get("id") or "").strip() == subject:
+                        cast_name = str(cm.get("name") or "").strip()
+                        break
+                subj_note = f" ({cast_name})" if (cast_name and cast_name != subject) else ""
+                label = (
+                    f"Image #{next_slot}: isolated {subject}{subj_note} from group slot {slot} "
+                    "(same character — design, colors & accessories reference ONLY; DO NOT copy static facial expression or pose, adapt expression freely to each moment/panel)"
+                )
                 derived = dict(entry, slot=next_slot, derived_from_slot=slot, subject=subject, crop=box)
                 derived.pop("ref_id", None)
                 self.slots.append(next_slot)

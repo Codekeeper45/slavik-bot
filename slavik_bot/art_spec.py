@@ -218,9 +218,38 @@ def format_cast_line(member) -> str:
     return ": ".join(filter(None, (label, "; ".join(details))))
 
 
+def _is_unstructured_legacy_note(raw_item: Any, ident: str, name: str) -> bool:
+    """Detect legacy free-form summary sentences from old CAST blocks (e.g. 'Spherical ornament characters from the references')
+    that have no structured id and no 'Name: description' colon prefix."""
+    if ident or not isinstance(raw_item, str):
+        return False
+    s = raw_item.strip()
+    return (":" not in s) and len(name.split()) >= 4
+
+
 def verify_cast_continuity(parent_cast: list, new_cast: list, changes: list) -> dict[str, Any]:
-    """Compare declared instances only. A name can bridge legacy rows only if unambiguous."""
-    before, after = [[_cast_identity(m) for m in rows] for rows in (parent_cast, new_cast)]
+    """Compare declared instances only. Non-cast prop targets and unstructured legacy summary notes never trigger false negatives."""
+    raw_before = list(parent_cast or [])
+    raw_after = list(new_cast or [])
+    after = [_cast_identity(m) for m in raw_after]
+    after_tokens = {x for pair in after for x in pair if x}
+    change_tokens: set[str] = set()
+    for ch in (changes or ()):
+        ch_d = ch.to_dict() if isinstance(ch, ArtChange) else ch
+        if isinstance(ch_d, dict) and isinstance(ch_d.get("target_ids"), list):
+            for t in ch_d["target_ids"]:
+                if isinstance(t, (str, int)) and str(t).strip():
+                    change_tokens.add(str(t).strip())
+
+    before: list[tuple[str, str]] = []
+    unstructured_notes: list[str] = []
+    for item in raw_before:
+        ident, name = _cast_identity(item)
+        if _is_unstructured_legacy_note(item, ident, name) and name not in after_tokens and name not in change_tokens:
+            unstructured_notes.append(str(item).strip())
+        else:
+            before.append((ident, name))
+
     names = {}
     ids_by_name = {}
     for ident, name in before + after:
@@ -235,7 +264,7 @@ def verify_cast_continuity(parent_cast: list, new_cast: list, changes: list) -> 
 
     parent, current = roster(before), roster(after)
     ops = {op: {} for op in ("add", "remove", "preserve", "modify")}
-    for change in changes:
+    for change in (changes or ()):
         if isinstance(change, ArtChange):
             change = change.to_dict()
         if not isinstance(change, dict) or not isinstance(change.get("target_ids"), list):
@@ -248,22 +277,36 @@ def verify_cast_continuity(parent_cast: list, new_cast: list, changes: list) -> 
     added, removed = ops["add"], ops["remove"]
     kept = {k: None for k in parent if k not in removed}
     expected = kept | added
-    preserved = kept | ops["preserve"] | ops["modify"]
+    # Props/regions in modify/preserve (e.g. 'server_emblem') that were never in parent cast are tracked separately, not flagged missing.
+    non_cast_targets = [k for k in (ops["preserve"] | ops["modify"]) if k not in parent and k not in current]
+    preserved = kept | {k: None for k in (ops["preserve"] | ops["modify"]) if k in parent}
     missing_kept = [names.get(k, k) for k in preserved if k not in current]
     missing_added = [names.get(k, k) for k in added if k not in current]
     still_present = [names.get(k, k) for k in removed if k in current and k not in added]
-    return dict(parent_count=len(parent), new_count=len(current), expected_min_count=len(expected),
-                declared_added=list(added), declared_removed=list(removed), declared_preserved=list(ops["preserve"]),
-                missing_preserved_names=missing_kept, missing_added_names=missing_added,
-                remaining_removed_names=still_present,
-                consistent=not (missing_kept or missing_added or still_present))
+    comparable = bool(parent) or not unstructured_notes
+    consistent = (bool(current) if unstructured_notes and not parent else True) and not (missing_kept or missing_added or still_present)
+    return dict(
+        parent_count=len(parent),
+        new_count=len(current),
+        expected_min_count=len(expected),
+        comparable=comparable,
+        unstructured_parent_notes=unstructured_notes,
+        non_cast_targets=non_cast_targets,
+        declared_added=list(added),
+        declared_removed=list(removed),
+        declared_preserved=list(ops["preserve"]),
+        missing_preserved_names=missing_kept,
+        missing_added_names=missing_added,
+        remaining_removed_names=still_present,
+        consistent=consistent,
+    )
 
 
 def record_cast_continuity(plan, parent):
-    """Expose the comparison as plan evidence, never as a claim about the rendered pixels."""
+    """Expose continuity verification in plan['cast_continuity']; surface in checklist ONLY on genuine continuity mismatch."""
     facts = verify_cast_continuity(parent.cast, plan.get("cast") or [], plan.get("changes") or [])
     plan["cast_continuity"] = facts
-    if not facts["consistent"] or facts["declared_added"] or facts["declared_preserved"]:
+    if not facts["consistent"]:
         plan["checklist"] = [*(plan.get("checklist") or []),
                              "Состав по плану правки (до рендера): " + json.dumps(facts, ensure_ascii=False)]
 
