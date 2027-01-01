@@ -944,9 +944,10 @@ async def test_v1205_sllimit_appends_chat_budget_summary_in_groups(tmp_path):
         assert "<b>52/50</b> (исчерпан до 00:00 ⚠️)" in sent[0]
         assert "<b>5/8</b> (осталось 3)" in sent[0]
 
-        # Owner in group: also sees chat-wide summary below OWNER line
+        # Owner in group: sees chat-wide summary without leaking OWNER status publicly (AGENTS.md §5 / #10151)
         await ch._apply_limit_command(None, ev, [], sender_id=1529155574, sender_name="Embro", is_dm=False, show_chat_on_empty=False, is_owner=True)
-        assert "<b>OWNER</b>" in sent[1]
+        assert "<b>OWNER</b>" not in sent[1]
+        assert "Без личных ограничений" in sent[1]
         assert "<b>Лимит всего чата (день):</b>" in sent[1]
 
         # DM: stays personal-only without group budget block
