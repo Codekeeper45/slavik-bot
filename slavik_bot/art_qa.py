@@ -225,7 +225,7 @@ class ArtQa(ArtCore):
             '{"order_check": [{"want": "что просили", "seen": "что реально видно", "ok": true/false, "severity": "critical|minor"}], '
             '"observed_panels": [{"panel_id": "p1", "box": [0.0, 0.0, 0.5, 0.5], "status": "clean|defect|uncertain", "note": "что видно в панели (для комиксов/сеток)"}], '
             '"cast_audit": {"expected_count": 0, "observed_count": 0, "missing": [], "duplicates": [], "uncertain": []}, '
-            '"inspect_regions": [{"label": "почему нужен full-res зум (напр. panel 3 legs / right hand)", "box": [0.0, 0.0, 0.5, 0.5]}], '
+            '"inspect_regions": [] /* ОСТАВЛЯЙ ПУСТЫМ [], если детали и так чётко видны! Добавляй 1–4 объекта {"label":"почему нужен зум","box":[0.0,0.0,0.5,0.5]} ТОЛЬКО для реально мелких/спорных зон (мелкий текст, панели комикса, плотная толпа, сомнительные кисти/ноги/контакт предмета), которые невозможно уверенно оценить без full-res зума */, '
             '"visible_text_count": число видимых надписей, "transcribed_text": ["дословный текст каждого видимого облака/надписи (или [] если текста нет)"], '
             '"neighbor_preserved": true/false, '
             '"anatomy_observations": [{"region": "персонаж/рука/глаза/лапы/перекрытие", "visible": "что реально видно", "assessment": "consistent|defect|uncertain"}], '
@@ -239,7 +239,12 @@ class ArtQa(ArtCore):
             + diff_fact_note
             + ("Режим: ПРАВКА исходной картинки (РЕФЕРЕНС 1).\n" if edit_mode else "")
             + (f"ОЖИДАЕМЫЕ УЧАСТНИКИ НА КАРТИНКЕ ({len(exp_p)} чел.): {', '.join(exp_p)}.\n" if exp_p else "")
-            + (f"Ожидаемое число экземпляров состава по плану: {expected_cast_count}.\n" if expected_cast_count >= 2 else "")
+            + (
+                f"В плане арт-директора перечислено записей cast: {expected_cast_count} "
+                "(для массовых сцен с «не меньше N» или «и другие гости» дополнительные фоновые статисты не дефект; "
+                "критичны пропущенные названные герои или явные клоны одного и того же персонажа).\n"
+                if expected_cast_count >= 2 else ""
+            )
             + (
                 f"Что хотел человек (его слова и разговор перед заказом; это главное):\n{str(order_context).strip()}\n"
                 if str(order_context or "").strip() else ""

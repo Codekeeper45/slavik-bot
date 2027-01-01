@@ -454,8 +454,10 @@ class ArtDirector(ArtCore):
         last_err_detail = ""
         # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
         # round after a pause, then an honest failure that Slavik explains himself.
-        primary_timeout = 65.0 if mega_scene else 75.0
-        last_timeout = 105.0
+        # Mega/crowd scenes (10+ refs, 20-35 cast objects) and rich parent-state edits output large structured JSON
+        # and need generous primary budget so the primary director finishes cleanly instead of timing out at 65-75s.
+        primary_timeout = 105.0 if mega_scene else 95.0
+        last_timeout = 125.0
         for attempt in range(2 if ref_images else 1):
             cands = _models()
             if attempt:
