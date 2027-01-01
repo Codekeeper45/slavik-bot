@@ -18,6 +18,7 @@ from .tg_base import (
     time,
 )
 from . import flight
+from .style_coach import advice_can_arrive
 
 
 async def run_turn_prompt(self, ts: TurnState) -> None:
@@ -241,18 +242,16 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
             ts._sc_overlap_ms = int((time.monotonic() - ts._sc_started_t0) * 1000)
             _sc_wait_t0 = time.monotonic()
             try:
-                # v38.5 (P1.3): Zero-Wait on tool-likely turns (`_sc_sync_cap=0.0` so coach joins cleanly at Step 2 for free);
-                # crisp short cap (1.8s) on pure 1-step expressive replies so adaptive never hangs 4-5s before Step 1.
-                _sc_tool_likely = bool(getattr(ts.affect, "tool_likely", False))
-                if ts._sc_mode == "adaptive" and _sc_tool_likely:
-                    _sc_sync_cap = 0.0
-                    _sc_total_cap = 0.0
-                elif ts._sc_mode == "adaptive":
-                    _sc_sync_cap = 1.8
-                    _sc_total_cap = 3.2
+                # Tool turns take the advice at the next step for free. Talk waits only for advice that can arrive:
+                # 29.12-01.01 1.8 s were spent on each of 34 turns for 4 delivered hints.
+                if ts._sc_mode == "adaptive":
+                    _sc_sync_cap, _sc_total_cap = 1.8, 3.2
+                    if getattr(ts.affect, "tool_likely", False) or not advice_can_arrive(
+                        self.llm, ts._sc_mdl, elapsed_s=_sc_wait_t0 - ts._sc_started_t0, wait_s=_sc_sync_cap,
+                    ):
+                        _sc_sync_cap = 0.0
                 else:
-                    _sc_sync_cap = 2.8
-                    _sc_total_cap = 4.6
+                    _sc_sync_cap, _sc_total_cap = 2.8, 4.6
                 remaining = min(_sc_sync_cap, max(0.0, _sc_total_cap - (time.monotonic() - ts._sc_started_t0)))
                 if remaining > 0.0 or ts._sc_bg_task.done():
                     ts.style_coach_res = await asyncio.wait_for(asyncio.shield(ts._sc_bg_task), timeout=max(0.01, remaining))

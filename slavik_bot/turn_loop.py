@@ -17,6 +17,7 @@ from .tg_base import (
     edit_draft,
     emit_event,
     format_post_tool_director_note,
+    format_style_coach_tail_block,
     log,
     normalize_tool_signature,
     polish_keeps_answer,
@@ -478,8 +479,11 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                     ts.style_coach_res = ts._sc_bg_task.result()
                     if ts.style_coach_res.get("ok") and ts.style_coach_res.get("hint"):
                         ts._sc_generated = True
-                        ts.style_coach_echo = ts.echo_for_turn(
-                            str(ts.style_coach_res["hint"]), intensity=ts.style_coach_res.get("intensity") or ts._sc_int
+                        _sc_hint, _sc_grade = str(ts.style_coach_res["hint"]), ts.style_coach_res.get("intensity") or ts._sc_int
+                        # Before the first answer it is the same whole advice as on time; later only the note on delivery is of use.
+                        ts.style_coach_echo = ts.echo_for_turn(_sc_hint, intensity=_sc_grade) if step else format_style_coach_tail_block(
+                            _sc_hint, intensity=_sc_grade, allow_nsfw=bool(ts.chat.get("allow_nsfw", 0)),
+                            is_dm=ts.is_dm, allow_burst=(int(ts.chat.get("max_burst_override") or 0) != 1),
                         )
             if (
                 not ts._helium_advisor_joined
@@ -513,11 +517,16 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                         data={"mode": ts._helium_advisor_mode, "model": str(_h_late.get("model") or ""), "stage": "post_tool"},
                     )
             if ts.style_coach_echo and (step > 0 or not ts._sc_delivery_stage):
-                # Always attach style_coach_echo as a separate user note — NEVER mix into role="tool" facts!
-                ts.messages.append({"role": "user", "content": ts.style_coach_echo.strip()})
+                # The advice was written before the tools ran. While Slavik has only read, its tone helps; once he has acted
+                # it speaks about a request that is already answered (31.12: it made him cancel the picture he had just started).
+                if any(o.ok and not o.read_only for o in ts.tctx.ledger.outcomes):
+                    ts.style_coach_res = {**ts.style_coach_res, "stale": not ts._sc_delivery_stage}
+                else:
+                    # Always attach style_coach_echo as a separate user note — NEVER mix into role="tool" facts!
+                    ts.messages.append({"role": "user", "content": ts.style_coach_echo.strip()})
+                    if not ts._sc_delivery_stage:
+                        ts._sc_delivery_stage = "step2_late_join" if step else "step1"
                 ts.style_coach_echo = ""
-                if not ts._sc_delivery_stage:
-                    ts._sc_delivery_stage = "step2_late_join" if step else "step1"
             if getattr(self, "_historical_shadow", False):
                 self._historical_voice.update(director_ok=bool(ts._sc_delivery_stage))
             if ts.llm_rounds == 0 and ts.first_llm_started_ms == 0:
@@ -879,8 +888,8 @@ async def run_turn_loop(self, ts: TurnState) -> None:
                     "error": ts.style_coach_res.get("error") or ("missed_step1_window" if missed else ""),
                     "error_kind": "missed_step1" if missed else ts.style_coach_res.get("error_kind", ""),
                     "skipped": skipped, "generated": ts._sc_generated, "delivered": bool(ts._sc_delivery_stage),
-                    "delivery_stage": ts._sc_delivery_stage or ("finished_after_step1" if missed else
-                        ("step1_skip" if skipped else "failed")),
+                    "delivery_stage": ts._sc_delivery_stage or ("stale_after_action" if ts.style_coach_res.get("stale") else
+                        "finished_after_step1" if missed else ("step1_skip" if skipped else "failed")),
                     "context_chars": ts._sc_ctx_chars, "profile": "peak8",
                     "hint_preview": str(ts.style_coach_res.get("hint") or "")[:1200],
                 },

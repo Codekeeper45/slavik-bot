@@ -327,8 +327,8 @@ async def test_coach_and_advisor_priorities(llm):
     llm.chat_complete = respond
     await sc._call_style_llm(llm, mdl=STRICT, sys_msg="", user_msg="", temperature=0.4, max_tokens=100,
                              reasoning_effort="low", session_key="test", timeout=25, allow_nsfw=True)
-    assert [name for name, _ in calls] == [Q, DS, K] and calls[-1][1] == 8.0
-    for mode, expected in [("creative", [K, Q, DS]), ("intent", [Q, DS, K])]:
+    assert [name for name, _ in calls] == [DS, K, Q]
+    for mode, expected in [("creative", [DS, K, Q]), ("intent", [DS, K, Q])]:
         chain = sc._build_advisor_candidate_chain(llm, mode=mode, primary_model="gpt-6-luna",
                                                   fallback_model=DS + "-uncensored", allow_nsfw=True)
         assert chain[:3] == expected

@@ -14,12 +14,16 @@ from types import SimpleNamespace
 import pytest
 from telethon import TelegramClient
 
+from slavik_bot import style_coach
 from slavik_bot.db import Database
 from slavik_bot.emotion_engine import Appraisal, TurnAffect
+from slavik_bot.harness import ToolOutcome
 from slavik_bot.llm_base import _IHKDEV_HARD_NSFW_RE, _extract_ihkdev_scan_payload_split
 from slavik_bot.memory_engine import MemoryEngine
 from slavik_bot.persona import DEFAULT_PERSONAS, NSFW_ONLY_PERSONA_IDS, build_static_system_prompt, shipped_prompt_lines
+from slavik_bot.provider_health import ProviderHealth
 from slavik_bot.sticker_gif_engine import restore_gif_sources
+from slavik_bot.tools import ToolExecutor
 from tests.test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
 
 
@@ -240,3 +244,111 @@ async def test_chat_gifs_get_their_message_back_or_are_no_longer_offered(tmp_pat
         assert {g["doc_id"] for g in await db.search_saved_gifs(query="кот", chat_id=-100)} == {11, 12, 13}, "posted again"
     finally:
         await db.close()
+
+
+LATE_ADVICE = ("Смысл: он просит вписать его в список участников, это не про сегодняшнюю картинку.\n"
+               "Подача: сразу по делу, без оправданий. Тон сухой.")
+
+
+@pytest.mark.parametrize("tool,acted", [("chat_read_history", False), ("generate_art", True)])
+async def test_late_advice_speaks_about_tone_and_never_after_an_action(tmp_path, monkeypatch, tool, acted):
+    """Trace 10138: the picture was already being drawn when late advice came as a user message, cut to its guess about the
+    meaning ("asks to be put on a list, not about the picture"). Replayed on the real model: 6 of 6 times it cancelled the picture,
+    24 of 24 without that line it did not."""
+    db, settings, _chat = await _init_db(tmp_path)
+    tools_done, asked = asyncio.Event(), []
+
+    async def chat_complete(messages, **kw):
+        base = dict(model=kw["model"], prompt_tokens=1, completion_tokens=1, latency_ms=1, tool_calls=[])
+        if str(kw.get("session_key")).startswith("style_coach"):
+            await tools_done.wait()
+            return dict(base, content=LATE_ADVICE)
+        asked.append([(m["role"], str(m.get("content"))) for m in messages])
+        if len(asked) > 1:
+            return dict(base, content="Готово")
+        call = [{"id": "t", "type": "function", "function": {"name": tool, "arguments": "{}"}}]
+        return dict(base, content="", tool_calls=call, raw_message=dict(role="assistant", content="", tool_calls=call))
+
+    async def execute(self, name, args, call_id=""):
+        tools_done.set()
+        await asyncio.sleep(.03)
+        return ToolOutcome(name, call_id, True, "1", "1", read_only=self.is_read_only_call(name, args))
+
+    async def snapshot(self):
+        return TurnAffect(tool_likely=True, director_needed=True)
+
+    monkeypatch.setattr(ToolExecutor, "execute_outcome", execute)
+    monkeypatch.setattr(Appraisal, "snapshot", snapshot)
+    try:
+        db.v35_mode = "hybrid"
+        await db.set_setting("style_coach_enabled", "1")
+        await db.set_setting("style_coach_mode", "adaptive")
+        bot = _make_light_bot(db, llm=SimpleNamespace(chat_complete=chat_complete), client=_fake_client(), settings=settings,
+                              sender=SimpleNamespace(send_burst=_one_message))
+        await bot._generate_and_send_reply(
+            chat=await db.get_chat(-1009982), chat_id=-1009982, msg_id=303, sender_id=777, sender_name="Энки",
+            sender_username="enki", trigger_text="Славик, и меня добавляй", reply_to_id=None, is_dm=False,
+        )
+    finally:
+        await db.close()
+    added = [text for role, text in asked[-1][len(asked[0]):] if role == "user"]
+    assert not any("список участников" in text for text in added)
+    assert [("Тон сухой." in text, "не от участника чата" in text) for text in added] == ([] if acted else [(True, True)])
+
+
+async def _one_message(client, chat_id, text, **kw):
+    return [{"msg_id": 900, "text": text, "clean_text": text}]
+
+
+@pytest.mark.parametrize("hint,tone", [
+    (LATE_ADVICE, "сразу по делу, без оправданий. Тон сухой."),
+    ("**Смысл:** подкол.\n\n**Подача:** короткий deadpan", "короткий deadpan"),
+    ("Короткий deadpan и точка", "Короткий deadpan и точка"),
+    ("Смысл: просит добавить в список", ""),
+])
+def test_half_of_the_advice_about_delivery(hint, tone):
+    assert style_coach.advice_on_delivery(hint) == tone
+    for late in (style_coach.post_tool_echo_v35, style_coach.format_style_coach_post_tool_echo):
+        assert (tone[:20] in late(hint)) if tone else late(hint) == ""
+    long = style_coach.post_tool_echo_v35("Подача: " + "Первая фраза целиком. " * 9 + "а вторую нельзя резать посередине, иначе выйдет обратное")
+    assert long.endswith("целиком.]")
+
+
+async def test_talk_waits_only_for_advice_that_can_arrive():
+    """1.8 s on every turn for advice that takes 3-6 s: 34 waits, 4 hints."""
+    llm = SimpleNamespace(health=ProviderHealth())
+    can = lambda: style_coach.advice_can_arrive(llm, "slow", elapsed_s=.2, wait_s=1.8)
+    assert can(), "unknown speed is worth one wait"
+    for ms, finished in ((1900, True), (2100, False)):
+        style_coach._note_advice_time(llm, "slow", ms, finished=finished)
+    assert can()
+    for _ in range(3):
+        style_coach._note_advice_time(llm, "slow", 4000, finished=False)
+    assert not can(), "a cancelled request proves that advice takes longer"
+    style_coach._note_advice_time(llm, "slow", 300, finished=False)
+    assert not can(), "an early cancel proves nothing"
+    for _ in range(4):
+        style_coach._note_advice_time(llm, "slow", 1200, finished=True)
+    assert can(), "fast again"
+
+
+async def test_adult_chat_uses_the_chosen_model_and_the_result_is_counted():
+    """Advice for 18+ chats went to qwen3.8-max (5 s, a quarter of calls timed out) whatever model was chosen."""
+    asked = []
+
+    async def chat_complete(**kw):
+        asked.append(kw["model"])
+        if len(asked) < 3:
+            raise TimeoutError("read timeout")
+        return {"content": "Подача: сухо", "model": kw["model"]}
+
+    chosen = "opencode-go/deepseek-v4.1-flash-fast"
+    llm = SimpleNamespace(chat_complete=chat_complete, health=ProviderHealth(), custom_base_url="https://x/v1", custom_api_key="k",
+                          custom_models=["qwen3.8-max-0902", "deepseek-v4.1-flash-1017", "gemini-4-helium"],
+                          settings=SimpleNamespace(opencode_go_api_key="k", cliproxy_api_key=""))
+    got = await style_coach.generate_style_coach_hint(llm, chat_id=-1, chat_title="", sender_name="", trigger_text="м", recent_msgs=[],
+                                                      model=chosen, allow_nsfw=True)
+    assert got["ok"] and asked == [chosen, "custom/deepseek-v4.1-flash-1017", "custom/qwen3.8-max-0902"]
+    llm.health.record_model_call(chosen, ok=False, latency_ms=1)
+    style_coach._clear_style_model_cooled(llm, chosen)
+    assert style_coach.pick_adaptive_fast_coach_model(chosen, llm) == "opencode-go/glm-5.3-flash", "two failures in a row"

@@ -1423,10 +1423,12 @@ DEFAULT_HELIUM_FALLBACK_CHAIN = ("custom/gemini-4-neon", "custom/gpt-6.3-astra")
 HELIUM_CHAIN = (DEFAULT_CREATIVE_ADVISOR_MODEL, *DEFAULT_HELIUM_FALLBACK_CHAIN)
 
 
+# Steadiest first. 29.12-01.01: 1017 failed 3 of 669 memory calls, 1214 21 of 69, qwen3.8-max half of the short ones.
 IHKDEV_TEXT_CHAIN = (
-    "custom/qwen3.8-max-0902",
+    "custom/deepseek-v4.1-flash-1017",
     "custom/deepseek-v4.1-flash-1214",
     "custom/kimi-k3.1-pro",
+    "custom/qwen3.8-max-0902",
 )
 
 
@@ -1455,8 +1457,7 @@ def ihkdev_permissive_substitutes(
         )
     pool = IHKDEV_TEXT_CHAIN
     if not allow_nsfw:
-        pool = (*pool, "custom/deepseek-v4.1-flash-1017", "custom/glm-5.4",
-                "custom/qwen4-max", "custom/glm-5.3-flash")
+        pool = (*pool, "custom/glm-5.4", "custom/qwen4-max", "custom/glm-5.3-flash")
     return [m for m in pool if m.removeprefix(CUSTOM_PREFIX) in ids] + (["gpt-6-luna"] if has_cliproxy else [])
 
 

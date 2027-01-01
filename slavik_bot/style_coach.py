@@ -89,21 +89,19 @@ def pick_adaptive_fast_coach_model(configured_model: str, llm: Any, *, allow_nsf
         lm = m.lower()
         if not m or (allow_nsfw and is_ihkdev_strict_model(m)):
             return False
-        if lm.startswith("custom/") and not _is_custom_model_available(llm, m):
+        if not _is_custom_model_available(llm, m):
             return False
-        if lm.startswith("opencode-go/"):
-            return False  # dead opencode-go flash route excluded from fast adaptive pool
         if not lm.startswith(("custom/", "opencode-go/", "openrouter/")):
             st = getattr(llm, "settings", None)
             if not (getattr(st, "cliproxy_api_key", "") or getattr(st, "openai_api_key", "")):
                 return False
         return (not _is_style_model_cooled(llm, m)) and (not is_deg(m)) and (not is_flapping(m))
 
-    # v38.5 (P1.3): Healthy fast pool (no dead opencode-go/glm-5.3-flash, no slow qwen3.8-max; 1017/luna ahead of flapping 1214)
+    # 01.01, six real 21k-character advice requests: deepseek-v4.1-flash-fast 1.7 s, 1017 5.1 s, glm-5.3-flash 5.4 s.
     fast_pool = (
-        ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/deepseek-v4.1-flash-1214")
-        if allow_nsfw
-        else ("custom/deepseek-v4.1-flash-1017", "gpt-6-luna", "custom/deepseek-v4.1-flash-1214", "custom/glm-5.3-flash")
+        "opencode-go/deepseek-v4.1-flash-fast", "custom/deepseek-v4.1-flash-1017", "gpt-6-luna",
+        "custom/deepseek-v4.1-flash-1214", "opencode-go/glm-5.3-flash",
+        *(() if allow_nsfw else ("custom/glm-5.3-flash",)),
     )
     if cfg and cfg in fast_pool and _ok_fast(cfg):
         return cfg
@@ -643,6 +641,9 @@ DM_STYLE_COACH_NOTE = (
 
 def _is_custom_model_available(llm: Any, mdl_spec: str) -> bool:
     s = str(mdl_spec or "").strip()
+    st = getattr(llm, "settings", None)
+    if s.lower().startswith("opencode-go/") and st is not None:
+        return bool(getattr(st, "opencode_go_api_key", ""))
     if not s.lower().startswith("custom/"):
         return bool(s)
     if not (getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", "")):
@@ -881,15 +882,16 @@ def _style_coach_fallback_chain(mdl: str, llm: Any) -> list[str]:
         wire = low.split("/", 1)[1]
         if wire.startswith("glm-") and oc_ok:
             raw.append("opencode-go/glm-5.4" if wire == "glm-5.4" else DEFAULT_STYLE_COACH_MODEL)
-        pool = (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017")
+        pool = IHKDEV_TEXT_CHAIN
         if not wire.startswith(("gemini-", "qwen3.8-max", "kimi-")):
             pool = (*pool, *HELIUM_CHAIN)
         raw.extend(c for c in pool if _is_custom_model_available(llm, c))
     elif low.startswith("opencode-go/"):
         wire = low.split("/", 1)[1]
-        if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4") and getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
-            raw.append(f"custom/{wire}")
-            raw.extend(c for c in (*IHKDEV_TEXT_CHAIN, "custom/deepseek-v4.1-flash-1017", *HELIUM_CHAIN) if _is_custom_model_available(llm, c))
+        if getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""):
+            if wire in ("glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.4"):
+                raw.append(f"custom/{wire}")
+            raw.extend(c for c in (*IHKDEV_TEXT_CHAIN, *HELIUM_CHAIN) if _is_custom_model_available(llm, c))
     dedup = list(dict.fromkeys(c for c in raw if c and c.lower() != low))
     is_deg = getattr(llm, "is_custom_model_degraded", lambda _m: False)
     uncooled = [c for c in dedup if not _is_style_model_cooled(llm, c)]
@@ -946,9 +948,8 @@ async def _call_style_llm(
     allow_nsfw = allow_nsfw or current_ihkdev_safety_scope()["allow_nsfw"]
     eff_total = max(2.0, float(timeout))
     if allow_nsfw:
-        all_cands = [m for m in IHKDEV_TEXT_CHAIN if _is_custom_model_available(llm, m)]
-        if not all_cands and not is_ihkdev_strict_model(mdl):
-            all_cands.append(mdl)
+        own = [] if is_ihkdev_strict_model(mdl) or not _is_custom_model_available(llm, mdl) else [mdl]
+        all_cands = list(dict.fromkeys((*own, *(m for m in IHKDEV_TEXT_CHAIN if _is_custom_model_available(llm, m)))))
     else:
         all_cands = [mdl, *_style_coach_fallback_chain(mdl, llm)]
     all_cands = [m for m in all_cands if not m.lower().endswith(("-uncensored", "-abliterated"))]
@@ -995,6 +996,7 @@ async def _call_style_llm(
         return 4.5
 
     started = time.monotonic()
+    note_call = getattr(getattr(llm, "health", None), "record_model_call", lambda *_a, **_k: None)
     first_err_str = "style_cooldown_skip" if skipped_primary else ""
     last_exc: Optional[Exception] = None
     attempts = 0
@@ -1016,6 +1018,7 @@ async def _call_style_llm(
         if cand == reserve:
             cand_to = min(4.0, rem)
         eff_reas = reasoning_effort if cand.lower() == mdl.lower() else _style_effort_for_model(cand)
+        asked = time.monotonic()
         try:
             res = await asyncio.wait_for(
                 llm.chat_complete(
@@ -1038,6 +1041,7 @@ async def _call_style_llm(
             if cand in HELIUM_CHAIN and not (res or {}).get("content"):
                 raise RuntimeError((res or {}).get("error") or "empty_reply")
             _clear_style_model_cooled(llm, cand)
+            note_call(cand, ok=True, latency_ms=(time.monotonic() - asked) * 1000.0)
             if isinstance(res, dict) and (idx > 0 or skipped_primary):
                 res = dict(res)
                 res["_fallback_used"] = True
@@ -1048,6 +1052,7 @@ async def _call_style_llm(
             raise
         except Exception as err:
             last_exc = err
+            note_call(cand, ok=False, latency_ms=(time.monotonic() - asked) * 1000.0)
             err_low = f"{type(err).__name__} {err}".lower()
             if "403" in err_low or "all_providers_cooled" in err_low:
                 attempts -= 1
@@ -1073,6 +1078,19 @@ async def _call_style_llm(
                 )
     assert last_exc is not None
     raise last_exc
+
+
+def _note_advice_time(llm: Any, mdl: str, ms: float, *, finished: bool) -> None:
+    """A cancelled request only proves that advice takes longer than this, so it may raise the estimate, never lower it."""
+    health = getattr(llm, "health", None)
+    if hasattr(health, "typical_ms") and (finished or ms > (health.typical_ms(f"advice:{mdl}") or 0.0)):
+        health.record_model_call(f"advice:{mdl}", ok=True, latency_ms=ms)
+
+
+def advice_can_arrive(llm: Any, mdl: str, *, elapsed_s: float, wait_s: float) -> bool:
+    """Whether advice asked `elapsed_s` ago usually comes within `wait_s`. An unknown speed is worth one wait: that is how it gets known."""
+    typical = getattr(getattr(llm, "health", None), "typical_ms", lambda _k: None)(f"advice:{mdl}")
+    return typical is None or typical / 1000.0 - elapsed_s <= wait_s
 
 
 async def generate_style_coach_hint(
@@ -1220,6 +1238,8 @@ async def generate_style_coach_hint(
             session_key=f"style_coach_{chat_id}",
             timeout=eff_timeout,
         )
+        if not is_consult_call:
+            _note_advice_time(llm, mdl, (time.monotonic() - t0) * 1000.0, finished=True)
         hint = _strip_coach_think((res or {}).get("content") or "")
         if trigger_kind == "context_ai" and re.fullmatch(r"[\s`\"']*\[?(?:SILENT_RECO|SILENT)\]?[\s`\"'.!]*", hint, re.I):
             lat_ms = int((time.monotonic() - t0) * 1000)
@@ -1266,6 +1286,8 @@ async def generate_style_coach_hint(
             "error": "" if hint else "empty_hint",
         }
     except asyncio.CancelledError:
+        if not is_consult_call:
+            _note_advice_time(llm, mdl, (time.monotonic() - t0) * 1000.0, finished=False)
         raise
     except asyncio.TimeoutError:
         return {
@@ -1359,16 +1381,38 @@ def _director_tail(hint: str, intensity: str, *, is_dm: bool = False, allow_burs
     )
 
 
+_ADVICE_MEANING_RE = re.compile(r"^\W*смысл\W*:", re.I)
+_ADVICE_DELIVERY_RE = re.compile(r"(?:^|\n)\W*подача\W*:[*_\s]*", re.I)
+
+
+def advice_on_delivery(hint: str) -> str:
+    """Advice has two halves: what the person means (`Смысл`) and how to say it (`Подача`). Once the turn is under way only
+    the second is of use: Slavik has read the request himself. On 31.12 a late `Смысл`, cut in half, made him cancel a picture."""
+    text = str(hint or "").strip()
+    half = _ADVICE_DELIVERY_RE.split(text, maxsplit=1)
+    if len(half) == 2:
+        return half[1].strip()
+    return "\n".join(ln for ln in text.splitlines() if not _ADVICE_MEANING_RE.match(ln)).strip()
+
+
 def post_tool_echo_v35(hint: str, *, intensity: str = "") -> str:
-    if not hint.strip():
+    part = advice_on_delivery(hint)
+    if not part:
         return ""
-    return ("\n\n[Сохрани выбранный тон. Доведи поручение до результата, сверь детали по инструментам. "
-            f"Совет по форме, если уместен: {hint.strip()[:140]}]")
+    return f"\n\n[Заметка твоего режиссёра о подаче, не от участника чата; написана до вызова инструментов: {_cut_at_sentence(part, 240)}]"
+
+
+def _cut_at_sentence(text: str, limit: int) -> str:
+    """Half a sentence can say the opposite of the whole one."""
+    if len(text) <= limit:
+        return text
+    ends = [m.end() for m in re.finditer(r"[.!?…\n](?=\s|$)", text[:limit + 1])]
+    return text[:ends[-1]].strip() if ends else text[:limit].rsplit(" ", 1)[0] + "…"
 
 
 def format_style_coach_post_tool_echo(hint: str, *, intensity: str = DEFAULT_STYLE_COACH_INTENSITY) -> str:
     """Short 1-line recency reminder after heavy tool outputs so multi-step turns avoid dry support tone."""
-    h = (hint or "").strip()
+    h = advice_on_delivery(hint)
     if not h:
         return ""
     # A standalone Markdown label carries no useful direction after a tool call.
@@ -1395,10 +1439,13 @@ _SPARK_VOICE_META_RE = re.compile(
 _SPARK_VOICE_ASTERISK_RE = re.compile(r"\*[^*\n]{2,60}\*")
 
 
+# 29.12-01.01: qwen3.8-max timed out first and deepseek-1214 spoke in 8 of 10 scenes, so 1214 leads and the voice stays.
 NSFW_SPARK_VOICE_CHAIN: tuple[str, ...] = (
-    "custom/qwen3.8-max-0902",
     "custom/deepseek-v4.1-flash-1214",
+    "opencode-go/deepseek-v4.1-flash-fast",
+    "custom/deepseek-v4.1-flash-1017",
     "custom/kimi-k3.1-pro",
+    "custom/qwen3.8-max-0902",
 )
 
 
@@ -1426,8 +1473,7 @@ async def deliver_nsfw_spark_voice(
 
     Used on 0-tool live 18+ flirt/horny_spark turns when the primary agentic model (e.g., `gpt-6.1-terra`)
     tends to sanitize spicy banter and Russian profanity down to PG-13. Preserves Terra's full tool mastery
-    on task turns while letting permissive non-strict IHKDEV models (`qwen3.8-max-0902` -> `deepseek-v4.1-flash-1214`
-    -> `kimi-k3.1-pro`) speak Slavik's bold, sharp, playful 18+ banter directly. Fail-open: returns
+    on task turns while letting permissive non-strict models (`NSFW_SPARK_VOICE_CHAIN`) speak Slavik's bold, sharp, playful 18+ banter directly. Fail-open: returns
     `ok=False` on any error so Terra's draft sends cleanly.
     """
     t0 = time.monotonic()
@@ -1850,10 +1896,7 @@ def _build_advisor_candidate_chain(
                 raw.append(spec)
 
     if allow_nsfw and not (has_audio or has_image):
-        pool = IHKDEV_TEXT_CHAIN
-        if mode == "creative":
-            pool = (pool[-1], *pool[:-1])
-        for cand in pool:
+        for cand in IHKDEV_TEXT_CHAIN:
             _add(cand)
     if not raw:
         _add(prim)

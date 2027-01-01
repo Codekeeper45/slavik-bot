@@ -1,5 +1,7 @@
 """Per-client circuit breakers. All state transitions are synchronous on the client loop."""
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+import statistics
 import time
 
 
@@ -19,6 +21,7 @@ class _ModelEwma:
     latency_ms: float = 0.0
     samples: int = 0
     updated_at: float = 0.0
+    recent_ms: deque = field(default_factory=lambda: deque(maxlen=7))
 
 
 class ProviderHealth:
@@ -39,18 +42,27 @@ class ProviderHealth:
         now = time.monotonic()
         alpha = 0.30
         if st is None or (now - st.updated_at) > 900.0:
-            self._model_ewma[key] = _ModelEwma(
+            st = self._model_ewma[key] = _ModelEwma(
                 err_rate=(0.0 if ok else 1.0),
                 latency_ms=max(0.0, float(latency_ms or 0.0)),
                 samples=1,
                 updated_at=now,
             )
-            return
-        st.err_rate = (1.0 - alpha) * st.err_rate + alpha * (0.0 if ok else 1.0)
+        else:
+            st.err_rate = (1.0 - alpha) * st.err_rate + alpha * (0.0 if ok else 1.0)
+            if latency_ms > 0:
+                st.latency_ms = (1.0 - alpha) * st.latency_ms + alpha * float(latency_ms)
+            st.samples += 1
+            st.updated_at = now
         if latency_ms > 0:
-            st.latency_ms = (1.0 - alpha) * st.latency_ms + alpha * float(latency_ms)
-        st.samples += 1
-        st.updated_at = now
+            st.recent_ms.append(float(latency_ms))
+
+    def typical_ms(self, model: str) -> float | None:
+        """Median time of the last few calls. None when the route is new or was quiet for 15 minutes."""
+        st = self._model_ewma.get(str(model or "").strip().lower())
+        if st is None or not st.recent_ms or (time.monotonic() - st.updated_at) > 900.0:
+            return None
+        return statistics.median(st.recent_ms)
 
     def is_model_slow_or_flapping(self, model: str, *, max_err_rate: float = 0.45, max_latency_ms: float = 11000.0) -> bool:
         key = str(model or "").strip().lower()

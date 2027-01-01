@@ -659,7 +659,7 @@ def create_app(settings: Settings, db: Database, llm: LLMClient, bot: SlavikUser
             "bg_learning_enabled", "bg_observer_model", "bg_observer_daily_cap",
             "history_keep_days", "toster_archive_chats",
             # Hidden second-layer LLM style-director (GPT ↔ GLM duet) & autonomous browser subagent settings
-            "slavik_v35_mode", "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model",
+            "slavik_v35_mode", "style_coach_enabled", "style_coach_mode", "style_coach_model", "style_consult_model", "creative_consult_model",
             "style_post_tool_enabled", "style_coach_intensity", "style_coach_prompt", "browser_agent_model",
             "style_coach_helium_ratio", "style_coach_helium_model",
             # OpenAI-compatible provider: an empty key keeps the stored one, "-" clears it

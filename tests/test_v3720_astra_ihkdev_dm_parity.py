@@ -105,8 +105,8 @@ async def test_ihkdev_aup_hard_blocks_nsfw_chat_even_without_fallback():
             allow_fallback=False,
             session_key="advisor_world_-1002882360485",
         )
-    assert called_models == ["deepseek-v4.1-flash-1214"]
-    assert res["model"] == "custom/deepseek-v4.1-flash-1214"
+    assert called_models == ["deepseek-v4.1-flash-1017"]
+    assert res["model"] == "custom/deepseek-v4.1-flash-1017"
     await llm.close()
 
 
@@ -811,23 +811,24 @@ async def test_v3721_kimi_k3_omits_temperature_and_wins_18plus_routing():
     assert "temperature" not in sent_payloads[0]
     assert "reasoning_effort" not in sent_payloads[0]
 
-    # NSFW substitute picks Qwen 3.8 Max first when configured
+    # NSFW substitute picks the steadiest permissive model first
     with ihkdev_safety_scope(allow_nsfw=True, chat_id=-1002882360485):
         r_nsfw = await llm.chat_complete(
             [{"role": "user", "content": "привет"}],
             model="custom/gemini-4-helium",
             allow_fallback=False,
         )
-    assert r_nsfw["model"] == "custom/qwen3.8-max-0902"
+    assert r_nsfw["model"] == "custom/deepseek-v4.1-flash-1017"
 
-    # NSFW creative advisor prioritizes Kimi K3.1 Pro -> Qwen 3.8 Max -> DeepSeek 1214
+    # NSFW creative advisor: steadiest first, the ones that time out are the reserve
     cands_creative = _build_advisor_candidate_chain(
         llm, mode="creative", primary_model="custom/gemini-4-helium", allow_nsfw=True
     )
-    assert cands_creative[:3] == [
+    assert cands_creative[:4] == [
+        "custom/deepseek-v4.1-flash-1017",
+        "custom/deepseek-v4.1-flash-1214",
         "custom/kimi-k3.1-pro",
         "custom/qwen3.8-max-0902",
-        "custom/deepseek-v4.1-flash-1214",
     ]
     await llm.close()
 

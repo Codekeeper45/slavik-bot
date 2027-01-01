@@ -463,7 +463,7 @@ async def test_p13_p14_ai_director_fish_health_probe_and_chat_ref(tmp_path: Path
     assert should_run_adaptive_style_coach(affect_levels=(("cool_cocky", 2),), director_needed=False) is False
     assert should_run_adaptive_style_coach(affect_levels=(), director_needed=True) is True
 
-    # 2. Dead opencode-go/glm-5.3-flash gone from DEFAULT_STYLE_COACH_MODEL and fast pool
+    # 2. An OpenCode Go model is used when it is chosen and has a key (the v38.5 ban is lifted: 6 of 6 answers on 01.01)
     assert "opencode-go/glm-5.3-flash" not in DEFAULT_STYLE_COACH_MODEL
     fake_llm = SimpleNamespace(
         settings=SimpleNamespace(opencode_go_api_key="k", custom_llm_models="deepseek-v4.1-flash-1017,glm-5.3-flash"),
@@ -474,8 +474,10 @@ async def test_p13_p14_ai_director_fish_health_probe_and_chat_ref(tmp_path: Path
         is_custom_model_degraded=lambda _m: False,
         _cooldown_remaining=lambda _m: 0.0,
     )
-    picked = pick_adaptive_fast_coach_model("opencode-go/glm-5.3-flash", fake_llm, allow_nsfw=False)
-    assert "opencode-go" not in picked
+    for chosen in ("opencode-go/glm-5.3-flash", "opencode-go/deepseek-v4.1-flash-fast"):
+        assert pick_adaptive_fast_coach_model(chosen, fake_llm, allow_nsfw=False) == chosen
+    fake_llm.settings.opencode_go_api_key = ""
+    assert pick_adaptive_fast_coach_model("opencode-go/glm-5.3-flash", fake_llm) == "custom/deepseek-v4.1-flash-1017"
 
     # 3. IHKDEV probe marks fast slots degraded at >=10s AND detects flapping 2/4 error history
     now_t = time.time()
