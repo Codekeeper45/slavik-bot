@@ -55,6 +55,19 @@ class LLMImages(LLMVision):
     ) -> tuple[bytes, str]:
         from . import llm as _facade
 
+        telemetry = meta_out if meta_out is not None else {}
+        telemetry.update(mask_requested=mask_bytes is not None or edit_box is not None,
+                         mask_applied=False, mask_rejected_by_provider=False,
+                         rejected_parameters=[], fallback_history=[])
+
+        def note_retry(candidate, dropped, rejected=None):
+            if rejected and rejected not in telemetry["rejected_parameters"]:
+                telemetry["rejected_parameters"].append(rejected)
+            if rejected == "mask":
+                telemetry["mask_rejected_by_provider"] = True
+            telemetry["fallback_history"].append(dict(model=candidate, http_status=400,
+                                                      rejected=rejected, dropped=sorted(dropped)))
+
         if reference_plan is not None:
             edit_mode = edit_mode or reference_plan.edit_mode
             if edit_mode and not reference_plan.edit_mode:
@@ -302,15 +315,18 @@ class LLMImages(LLMVision):
                     if r_ed.status_code == 400:
                         rejected = _rejected_field(r_ed, r_ed_j)
                         if mask_bytes is not None and rejected == "mask":
+                            note_retry(cand_mdl, ["mask"], rejected)
                             mask_bytes = None
                             continue
                         if "size" in form_data and rejected == "size":
+                            note_retry(cand_mdl, ["size"], "size")
                             form_data.pop("size")
                             continue
                     if r_ed.status_code == 400 and len(form_data) > 3:
                         # Surgical HTTP 400 fallback: drop newer/model-specific params first while preserving size/quality/background!
                         if strip_stage == 0 and any(k in form_data for k in ("complexity", "input_fidelity", "moderation")):
                             strip_stage = 1
+                            note_retry(cand_mdl, set(form_data).intersection(("complexity", "input_fidelity", "moderation")), rejected)
                             form_data.pop("complexity", None)
                             form_data.pop("input_fidelity", None)
                             form_data.pop("moderation", None)
@@ -318,6 +334,7 @@ class LLMImages(LLMVision):
                             continue
                         if strip_stage < 2:
                             strip_stage = 2
+                            note_retry(cand_mdl, set(form_data) - {"model", "prompt", "n"}, rejected)
                             form_data = {"model": wire_mdl, "prompt": prm, "n": "1"}
                             log.info("/images/edits HTTP 400 on %s, retrying without optional params", cand_mdl)
                             continue
@@ -405,18 +422,22 @@ class LLMImages(LLMVision):
                                 f"Модель генерации ({cand_mdl}) отклонила запрос своим фильтром безопасности ({ref_reason[:120]})"
                             )
                         return None
-                    if r2.status_code == 400 and "size" in payload and _rejected_field(r2, r2_j) == "size":
+                    rejected = _rejected_field(r2, r2_j) if r2.status_code == 400 else None
+                    if "size" in payload and rejected == "size":
+                        note_retry(cand_mdl, ["size"], "size")
                         payload.pop("size")
                         continue
                     if r2.status_code == 400 and len(payload) > 3:
                         if strip_stage == 0 and any(k in payload for k in ("complexity", "moderation")):
                             strip_stage = 1
+                            note_retry(cand_mdl, set(payload).intersection(("complexity", "moderation")), rejected)
                             payload.pop("complexity", None)
                             payload.pop("moderation", None)
                             log.info("/images/generations HTTP 400 on %s, retrying without complexity/moderation", cand_mdl)
                             continue
                         if strip_stage < 2:
                             strip_stage = 2
+                            note_retry(cand_mdl, set(payload) - {"model", "prompt", "n"}, rejected)
                             payload = {"model": wire_mdl, "prompt": prm, "n": 1}
                             log.info("/images/generations HTTP 400 on %s, retrying without optional params", cand_mdl)
                             continue
@@ -525,6 +546,7 @@ class LLMImages(LLMVision):
                     if str(exc).startswith("mask_unsupported:"):
                         if meta_out is not None:
                             meta_out.setdefault("mask_skipped_models", []).append(cand)
+                            telemetry["fallback_history"].append(dict(model=cand, reason="mask_unsupported"))
                         continue
                     raise
                 mask_unsupported_only = False
@@ -544,6 +566,7 @@ class LLMImages(LLMVision):
                     if res:
                         _record_meta(cand, used_refs=True)
                         return res
+                    telemetry["fallback_history"].append(dict(model=cand, reason="no_image"))
                     non_capacity_failed = True
                 else:
                     tried_ref_models.add(cand)
@@ -551,6 +574,7 @@ class LLMImages(LLMVision):
                     if res:
                         _record_meta(cand, used_refs=True)
                         return res
+                    telemetry["fallback_history"].append(dict(model=cand, reason="no_image"))
                     non_capacity_failed = True
 
             if capacity_error and not non_capacity_failed:
@@ -613,6 +637,7 @@ class LLMImages(LLMVision):
                 if res:
                     _record_meta(imdl, used_refs=False, degraded_no_refs=bool(norm_refs))
                     return res
+            telemetry["fallback_history"].append(dict(model=imdl, reason="no_image"))
 
         self._dispatch_usage(
             subsystem="art",

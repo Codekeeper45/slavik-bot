@@ -570,6 +570,25 @@ CREATE TABLE IF NOT EXISTS ai_reviews (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_reviews_chat_ts ON ai_reviews(chat_id, ts DESC);
 
+CREATE TABLE IF NOT EXISTS art_specs (
+    spec_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, job_id TEXT NOT NULL,
+    revision INTEGER NOT NULL, parent_spec_id TEXT, source_msg_id INTEGER,
+    delivered_msg_id INTEGER, schema_version INTEGER NOT NULL,
+    spec_json TEXT NOT NULL, observed_json TEXT, created_at REAL NOT NULL,
+    UNIQUE(chat_id, job_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_art_specs_delivery ON art_specs(chat_id, delivered_msg_id);
+CREATE INDEX IF NOT EXISTS idx_art_specs_parent ON art_specs(parent_spec_id);
+
+CREATE TABLE IF NOT EXISTS art_attempts (
+    attempt_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, job_id TEXT NOT NULL,
+    revision INTEGER NOT NULL, stage TEXT NOT NULL, requested_model TEXT, actual_model TEXT,
+    status TEXT NOT NULL, started_at REAL NOT NULL, finished_at REAL,
+    input_manifest_json TEXT, result_json TEXT, qa_report_json TEXT, error_code TEXT, artifact_id TEXT,
+    source_msg_id INTEGER, delivered_msg_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_art_attempts_job ON art_attempts(chat_id, job_id, revision);
+
 CREATE TABLE IF NOT EXISTS art_generations (
     chat_id INTEGER NOT NULL,
     msg_id INTEGER NOT NULL,

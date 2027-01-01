@@ -11,7 +11,6 @@ from .art_base import (
     _apply_exact_crop_box,
     _build_muse_repair_prompt,
     _build_qa_repair_prompt,
-    _call_generate_image,
     _changed_pct,
     _check_noop_edit_diff,
     _has_caption,
@@ -25,17 +24,20 @@ from .art_base import (
     io,
     log,
     re,
-    resolve_art_director_model,
     resolve_art_qa_model,
     time,
 )
+from .art_journal import attempt, delivery_spec, origin, qa_attempt, render_attempt, save_attempts
 from .art_run_state import ArtRun
+from .art_spec import resolve_parent_art_state
+from .art_diff import compute_image_diff
+from .reference_plan import compile_reference_text
 
 
 async def stage_references_and_brief(self, run: ArtRun) -> None:
     from . import art_evidence
 
-    run.ref_notes_clean = re.sub(r"\s+", " ", str(run.ref_notes or "")).strip()[:1400]
+    run.ref_notes_clean = str(run.ref_notes or "").strip()[:6000]
     # Launch optional creative advisor IN PARALLEL with reference downloads using ONLY a clean artistic brief
     # (NEVER leaking DM chat history `order_ctx` to an external creative advisor!).
     _comp_choice = (run.job.ask or {}).get("composition")
@@ -65,7 +67,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         ref_media_ids=run.ref_media_ids, ref_urls=run.ref_urls, extra_ref_paths=run.extra_ref_paths,
         participant_names=run.participant_names, include_sender_avatar=run.include_sender_avatar,
         edit_mode=run.edit_mode, ref_notes_clean=run.ref_notes_clean, allow_nsfw=run.allow_nsfw,
-        inputs=run.inputs if not run.no_refs else (), ref_msg_chat_map=run._ref_cmap, allowed_chat_ids=run._allowed_rcids, participant_chat_id=run.participant_chat_id,
+        ref_msg_pairs=run.ref_msg_pairs, inputs=run.inputs if not run.no_refs else (), ref_msg_chat_map=run._ref_cmap, allowed_chat_ids=run._allowed_rcids, participant_chat_id=run.participant_chat_id,
     )
     run.ref_images, run.ref_labels, run.gen_ref_labels = refs.images, refs.labels, refs.gen_labels
     run.ref_entries, run.slots, run.ref_sources = refs.entries, refs.slots, refs.sources
@@ -124,7 +126,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         f"{lr.get('title', '')}: {str(lr.get('content') or '')[:320]}"
         for lr in pre_lore if str(lr.get("content") or "").strip()
     ]
-    # P2-09: Keep structured dossier hints in their OWN dedicated list (never truncated by lore_context[:4])
+    # Keep structured dossier hints separate from lore.
     # and pass resolved UIDs so same-name members never collapse!
     dossier_ctx_list: list[str] = []
     try:
@@ -148,6 +150,12 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         run.order_ctx += "\nОтдельную дословную подпись снизу добавит программа. В сцену её не рисуй."
     if run.edit_mode:
         run.order_ctx += "\nПроверь кому принадлежит деталь, её положение в кадре и что должно остаться без изменений."
+    if run.edit_mode:
+        run.parent_state = await resolve_parent_art_state(self.db, run.job.chat_id, run.ref_entries)
+    run.job.chain_spec = list(run.parent_state.chain_spec) if run.parent_state else []
+    request = str(run.job.ask.get("text") or run.job.raw_request or "").strip()
+    if request:
+        run.job.chain_spec.append(request)
     if run.use_prompt_master:
         context = self.art_director_context(
             run.job.chat_id,
@@ -166,15 +174,18 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         else:
             art_canon, recent_styles, art_defaults = await context
             creative_ideas = ""
-        run.plan = await self.run_prompt_master(
-            run.job.full_order, run.chat, run.job.user_name, [r["title"] for r in lore_rows],
-            roster_lines=roster_lines, as_sticker=run.as_sticker, lore_context=pre_lore_ctx,
-            dossier_context=dossier_ctx_list,
-            ref_context=pre_ref_context, ref_notes=run.ref_notes_clean, edit_mode=run.edit_mode,
-            ref_images=run.ref_images, ref_image_labels=run.ref_labels,
-            order_context=run.order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_defaults,
-            creative_ideas=creative_ideas, creative_source=str(run.creative_meta.get("label") or ""),
-        )
+        with attempt(run, "director", manifest={"slots": list(run.slots)}) as row:
+            run.plan = await self.run_prompt_master(
+                run.job.full_order, run.chat, run.job.user_name, [r["title"] for r in lore_rows],
+                roster_lines=roster_lines, as_sticker=run.as_sticker, lore_context=pre_lore_ctx,
+                dossier_context=dossier_ctx_list, parent_state=run.parent_state,
+                ref_context=pre_ref_context, ref_notes=run.ref_notes_clean, edit_mode=run.edit_mode,
+                ref_images=run.ref_images, ref_image_labels=run.ref_labels,
+                order_context=run.order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_defaults,
+                creative_ideas=creative_ideas, creative_source=str(run.creative_meta.get("label") or ""),
+            )
+            row.update(requested_model=run.plan.get("director_requested_model"),
+                       actual_model=run.plan.get("director_model"), result=run.plan)
         if run.edit_mode and run.plan.get("base_mismatch"):
             # In #1bdbd72c the director wrote "Image 1 is a cake meme, not the requested card", and the wrong picture was edited anyway.
             raise RuntimeError(f"исходник не тот: {run.plan['base_mismatch']}")
@@ -190,41 +201,13 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
     run.expected_people_all = list(dict.fromkeys(run.job_avatar_people + run.unresolved_people))
     run.prompt = str(run.plan.get("prompt") or run.direct_prompt or run.job.raw_request).strip()
     run.scene_prompt = run.prompt  # Clean Prompt Master / scene description for provenance memory
-    # v38.5: Accumulate edit chain_spec so round-1 requirements survive round-4..5 follow-up edits!
-    _chain_spec: list[str] = []
-    if run.edit_mode:
-        try:
-            _parent_mids: list[int] = []
-            for _re_e in (run.ref_entries or []):
-                if isinstance(_re_e, dict) and _re_e.get("kind") == "chat_msg":
-                    _pm = int(_re_e.get("msg_id") or 0)
-                    if _pm > 0 and _pm not in _parent_mids:
-                        _parent_mids.append(_pm)
-            if run.reply_to_msg_id and int(run.reply_to_msg_id) not in _parent_mids:
-                _parent_mids.append(int(run.reply_to_msg_id))
-            for _pm in _parent_mids[:3]:
-                _pgen = await self.db.get_art_generation(run.job.chat_id, _pm)
-                if _pgen:
-                    for _cs_item in (_pgen.get("chain_spec") or []):
-                        _cs_clean = str(_cs_item or "").strip()[:220]
-                        if _cs_clean and _cs_clean not in _chain_spec:
-                            _chain_spec.append(_cs_clean)
-                    if not _chain_spec and str(_pgen.get("raw_request") or "").strip():
-                        _chain_spec.append(str(_pgen.get("raw_request")).strip()[:220])
-                    break
-        except Exception:
-            pass
-    _cur_req_spec = re.sub(r"\s+", " ", str((run.job.ask or {}).get("text") or run.job.raw_request or "")).strip()[:220]
-    if _cur_req_spec and _cur_req_spec not in _chain_spec:
-        _chain_spec.append(_cur_req_spec)
-    run.job.chain_spec = _chain_spec[-8:]
 
 
 async def stage_generation_prompt(self, run: ArtRun) -> None:
-    run.plan_checklist = [str(x) for x in (run.plan.get("checklist") or []) if str(x).strip()][:20]
+    run.plan_checklist = [str(x) for x in (run.plan.get("checklist") or []) if str(x).strip()]
     if run.edit_mode and len(run.job.chain_spec) > 1:
-        for _prev_req in run.job.chain_spec[:-1][-3:]:
-            _tag_req = f"Сохранено требование серии правок: {_prev_req[:160]}"
+        for _prev_req in run.job.chain_spec[:-1]:
+            _tag_req = f"Сохранено требование серии правок: {_prev_req}"
             if _tag_req not in run.plan_checklist:
                 run.plan_checklist.append(_tag_req)
     if run.job_avatar_people:
@@ -232,7 +215,7 @@ async def stage_generation_prompt(self, run: ArtRun) -> None:
             "На картинке есть и узнаётся КАЖДЫЙ человек с аватарок, по своей аватарке, а не заменён другим персонажем "
             "(в комиксе — в панелях, где он реально действует по сюжету, не клонируя статистом в каждый кадр): "
             + ", ".join(run.job_avatar_people)
-        ] + run.plan_checklist[:19]
+        ] + run.plan_checklist
 
     # Build clean English-first generator prompt with unambiguous ACTUAL attachment indices (Image #1..K)
     # even when a middle requested slot failed to download!
@@ -281,7 +264,15 @@ def _accept_render(run: ArtRun, meta, *, draft_base=False) -> None:
     if not meta:
         return
     if draft_base:
-        meta = {**meta, **{k: run.gen_meta[k] for k in _REF_FACTS if k in run.gen_meta}}
+        inherited = {k: run.gen_meta[k] for k in _REF_FACTS if k in run.gen_meta}
+        meta = {**meta, **inherited}
+        # A draft-based edit never resubmits the original mask. Its receipt
+        # stays in the journal. Keep the original request's mask facts too.
+        if run.gen_meta.get("mask_requested") and not meta.get("mask_requested"):
+            for key in ("mask_requested", "mask_applied", "mask_rejected_by_provider"):
+                meta[key] = run.gen_meta.get(key, False)
+            for key in ("rejected_parameters", "fallback_history"):
+                meta[key] = [*run.gen_meta.get(key, []), *meta.get(key, [])]
     else:
         for entry, placement in zip(run.ref_entries, meta.get("mapping", [])):
             entry.update(placement)
@@ -303,7 +294,8 @@ async def _drain_late_clarifications(self, run: ArtRun) -> None:
     run.job.raw_request = f"{run.job.raw_request}\nПозднее уточнение: {_late_text}"
     run.prompt = f"{run.prompt}\n\nLATE USER CLARIFICATIONS (must be present): {_late_text}"
     run.scene_prompt = f"{run.scene_prompt}\nLate clarification applied: {_late_text}"
-    run.plan_checklist = list(run.plan_checklist) + [f"Учтено позднее уточнение: {c_i[:160]}" for c_i in _late_clars[:3]]
+    run.job.chain_spec.extend(_late_clars)
+    run.plan_checklist = list(run.plan_checklist) + [f"Учтено позднее уточнение: {c_i}" for c_i in _late_clars]
     _late_edit_prompt = (
         "EDIT MODE — Reference image #1 is the freshly rendered base image. Preserve its characters, composition, "
         "and details, and apply ONLY these late user clarifications cleanly:\n"
@@ -312,7 +304,7 @@ async def _drain_late_clarifications(self, run: ArtRun) -> None:
     try:
         _late_refs = [(run.img_bytes, run.mime)] + list(run.ref_images)
         late_meta = {}
-        run.img_bytes, run.mime = await _call_generate_image(
+        run.img_bytes, run.mime = await render_attempt(run, "clarification",
             self.llm, _late_edit_prompt, ref_images=_late_refs, model=run.img_model,
             ref_entries=run.draft_entries, pack=run.pack, size=run.size, meta_out=late_meta,
             allow_nsfw=run.allow_nsfw, aspect_ratio="auto", edit_mode=True,
@@ -324,7 +316,7 @@ async def _drain_late_clarifications(self, run: ArtRun) -> None:
         run.job.touch("clarification_edit")
         if getattr(self, "ops", None) is not None:
             self.ops.update(run.job.job_id, status="clarification_edit", rendered_revision=run.job.rendered_revision)
-        run.job.qa_status = "skipped"
+        run.job.qa_status = "unverified"
         run.job.qa_verdict = "Изменено после проверки, новая версия не проверена"
         await art_evidence.variant(run.job, run.img_bytes, "clarified")
     except Exception as le_err:
@@ -342,6 +334,7 @@ async def stage_render(self, run: ArtRun) -> None:
         await run.job.pause_gate.wait()
     if run.job.pending_clarifications:
         _pre_clars = list(run.job.pending_clarifications)
+        run.job.chain_spec.extend(_pre_clars)
         run.prompt = f"{run.prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars)
         run.scene_prompt = f"{run.scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
         run.job.applied_clarifications_count = len(_pre_clars)
@@ -354,7 +347,7 @@ async def stage_render(self, run: ArtRun) -> None:
         ref_images=run.ref_images, raw_request=run.job.full_order, prompt=run.prompt, cast=run.plan.get("cast"),
     )
     run.mask_data = await asyncio.to_thread(Path(run.mask_path).read_bytes) if run.mask_path else None
-    run.img_bytes, run.mime = await _call_generate_image(
+    run.img_bytes, run.mime = await render_attempt(run, "render",
         self.llm, run.prompt, ref_images=run.ref_images, model=run.img_model,
         allow_nsfw=run.allow_nsfw, aspect_ratio=run.eff_aspect_ratio,
         edit_mode=bool(run.edit_mode), transparent_bg=bool(run.as_sticker),
@@ -384,11 +377,11 @@ async def stage_render(self, run: ArtRun) -> None:
     # Compute objective pixel_diff_pct for edit_mode (pure factual telemetry for Slavik's review!)
     run._edit_pixel_diff_pct = None
     if run.edit_mode and run.ref_images:
-        try:
-            _, _, _chg_r0 = await asyncio.to_thread(_check_noop_edit_diff, run.img_bytes, run.ref_images[0][0])
-            run._edit_pixel_diff_pct = round(float(_chg_r0) * 100.0, 2)
-        except Exception:
-            run._edit_pixel_diff_pct = None
+        run.diff_metrics = (await asyncio.to_thread(
+            compute_image_diff, run.img_bytes, run.ref_images[0][0],
+            target_box=run.edit_box, mask_bytes=run.mask_data,
+        )).to_dict()
+        run._edit_pixel_diff_pct = run.diff_metrics["global_changed_pct"]
 
 
 async def stage_review_and_repair(self, run: ArtRun) -> None:
@@ -398,6 +391,8 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
     # Optional visual self-check: it only reports, what to do about a remark is Slavik's call
     run.slavik_words = ""
     run.qa_on = (await self.db.get_setting("visual_qa_enabled", "1")) == "1"
+    if not run.qa_on:
+        run.job.qa_status = "off"
     if run.qa_on:
         run.vis_model = await resolve_art_qa_model(self.db, run.chat, self.settings)
         run._qa_kw = {
@@ -409,14 +404,14 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
             "order_context": run.order_ctx, "intent": str(run.plan.get("intent") or ""),
             "is_sticker": bool(run.as_sticker),
         }
-        ok, hint = await self.visual_qa_check(run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
+        ok, hint = await qa_attempt(run, self.visual_qa_check, run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
         run.job.qa_revision = run.job.rendered_revision
         run.job.touch()
         if getattr(self, "ops", None) is not None:
             self.ops.update(run.job.job_id, qa_revision=run.job.qa_revision)
         flight.record("art.qa", dict(hint=hint), job=run.job.job_id, ok=None if hint == "qa_skipped" else ok)
         if ok and hint == "qa_skipped":
-            run.job.qa_status = "skipped"
+            run.job.qa_status = "unverified"
             run.job.qa_verdict = "пропущена (ошибка проверки)"
             emit_event(
                 "art_qa_skipped",
@@ -430,19 +425,19 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
             )
         elif ok and hint:
             run.job.qa_status = "passed_with_notes"
-            run.job.qa_verdict = f"OK (замечания: {hint[:220]})"
+            run.job.qa_verdict = f"OK (замечания: {hint})"
         elif ok:
             run.job.qa_status = "passed"
             run.job.qa_verdict = "OK"
         else:
             run.job.qa_status = "failed"
-            run.job.qa_verdict = f"НАЙДЕНО: {hint[:300]}"
+            run.job.qa_verdict = f"НАЙДЕНО: {hint}"
         if not ok and hint and hint != "qa_skipped":
             from .art_review import ArtCall, ask_slavik_about_art
 
             ref_thumbs: list[tuple[str, dict[str, Any]]] = []
             for idx_rt, (rb_t, rm_t) in enumerate(run.ref_images):
-                lbl_t = run.ref_labels[idx_rt][:180] if idx_rt < len(run.ref_labels) else f"Ref #{idx_rt + 1}"
+                lbl_t = run.ref_labels[idx_rt] if idx_rt < len(run.ref_labels) else f"Ref #{idx_rt + 1}"
                 ref_thumbs.append((lbl_t, await asyncio.to_thread(_facade._vision_part, rb_t, rm_t, 512, 82)))
 
             async def _slavik_decides(remark: str, *, redone: bool, original=None, pix_diff: Optional[float] = None, repair=None):
@@ -486,11 +481,13 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 picked_labels = [run.in_place_ref_labels[i] for i in picked]
                 repair_refs = [original, *(run.ref_images[i] for i in picked)]
                 repair_entries = [run.draft_entries[0], *(run.draft_entries[i + 1] for i in picked if i + 1 < len(run.draft_entries))]
-                repair_prm = _build_qa_repair_prompt("", call.fix, in_place=True, ref_labels=picked_labels)
+                repair_map = {run.slots[i]: f"Image #{pos}" for pos, i in enumerate(picked, 2)}
+                repair_fix = compile_reference_text(call.fix, repair_map)
+                repair_prm = _build_qa_repair_prompt("", repair_fix, in_place=True, ref_labels=picked_labels)
 
                 async def _draw_in_place(model: str, prompt: str, ar: str = "auto") -> tuple[bytes, str, dict[str, Any]]:
                     meta: dict[str, Any] = {}
-                    raw, mime = await _call_generate_image(
+                    raw, mime = await render_attempt(run, "repair",
                         self.llm, prompt, ref_images=repair_refs, model=model,
                         ref_entries=repair_entries, pack=run.pack, size=run.size, meta_out=meta,
                         allow_nsfw=run.allow_nsfw, aspect_ratio=ar, edit_mode=True,
@@ -500,7 +497,9 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
 
                 try:
                     if use_crop:
-                        run.img_bytes, run.mime = await asyncio.to_thread(_apply_exact_crop_box, original[0], call.crop_box)
+                        with attempt(run, "crop", manifest={"crop_box": call.crop_box}) as row:
+                            run.img_bytes, run.mime = await asyncio.to_thread(_apply_exact_crop_box, original[0], call.crop_box)
+                            row["artifact_id"] = flight.digest(run.img_bytes)
                     elif use_in_place:
                         used_repair_model = await self._repair_model_for(
                             use_in_place=True, as_sticker=bool(run.as_sticker), fallback_model=run.img_model, allow_nsfw=run.allow_nsfw
@@ -509,7 +508,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             try:
                                 muse_ar = await asyncio.to_thread(_infer_aspect_ratio_from_bytes, original[0])
                                 cand_bytes, cand_mime, repair_meta = await _draw_in_place(
-                                    used_repair_model, _build_muse_repair_prompt("", call.fix, ref_labels=picked_labels), muse_ar)
+                                    used_repair_model, _build_muse_repair_prompt("", repair_fix, ref_labels=picked_labels), muse_ar)
                                 is_noop_m, md_m, chg_m = await asyncio.to_thread(
                                     _check_noop_edit_diff, cand_bytes, original[0]
                                 )
@@ -527,8 +526,10 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         else:
                             run.img_bytes, run.mime, repair_meta = await _draw_in_place(used_repair_model, repair_prm)
                     else:
-                        repair_prm = _build_qa_repair_prompt(run.prompt, call.fix, edit_mode=bool(run.edit_mode))
-                        run.img_bytes, run.mime = await _call_generate_image(
+                        redraw_map = {slot: f"Image #{i}" for i, slot in enumerate(run.slots, 1)}
+                        repair_prm = _build_qa_repair_prompt(
+                            run.prompt, compile_reference_text(call.fix, redraw_map), edit_mode=bool(run.edit_mode))
+                        run.img_bytes, run.mime = await render_attempt(run, "repair",
                             self.llm, repair_prm, ref_images=run.ref_images, model=run.img_model,
                             ref_entries=run.ref_entries, pack=run.pack, size=run.size, meta_out=repair_meta,
                             edit_box=run.edit_box, mask_bytes=run.mask_data,
@@ -542,7 +543,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         )
                 except Exception as re_err:
                     log.warning("Redraw asked by Slavik failed, the first picture stays: %s", re_err)
-                    run.job.qa_verdict = f"НАЙДЕНО, переделать не получилось: {hint[:300]}"
+                    run.job.qa_verdict = f"НАЙДЕНО, переделать не получилось: {hint}"
                     call = await _slavik_decides(f"{hint} (переделать не получилось, картинка прежняя)", redone=True)
                 else:
                     if use_in_place:
@@ -555,13 +556,19 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                                 f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
                             )
                         # The checker still gets every reference: it has to recognise people, the painter only touches one spot.
+                        qa2_map = {slot: f"Image #{i}" for i, slot in enumerate(run.slots, 2)}
+                        qa2_repair_prompt = _build_qa_repair_prompt(
+                            "", compile_reference_text(call.fix, qa2_map), in_place=True,
+                            ref_labels=run.in_place_ref_labels)
                         qa2_kw = dict(run._qa_kw)
+                        qa2_kw["ref_notes"] = compile_reference_text(run.ref_notes_clean, qa2_map)
+                        qa2_kw["checklist"] = [compile_reference_text(c, qa2_map) for c in run.plan_checklist]
                         qa2_kw["edit_mode"] = True
                         qa2_kw["ref_images"] = [original, *run.ref_images]
                         qa2_kw["ref_labels"] = remapped_labels
                         qa2_kw["ref_slots"] = list(range(1, len(run.ref_images) + 2))
-                        ok2, hint2 = await self.visual_qa_check(
-                            run.img_bytes, run.mime, repair_prm, run.vis_model, run.allow_nsfw, **qa2_kw
+                        ok2, hint2 = await qa_attempt(run, self.visual_qa_check,
+                            run.img_bytes, run.mime, qa2_repair_prompt, run.vis_model, run.allow_nsfw, **qa2_kw
                         )
                         # If cheap Muse Image 2 returned an image that still failed Visual QA #2,
                         # escalate ONCE to the main image model (e.g. gpt-image-2.6) against the clean original!
@@ -582,8 +589,8 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             )
                             try:
                                 fb_bytes, fb_mime, fb_meta = await _draw_in_place(run.img_model, repair_prm)
-                                ok_fb, hint_fb = await self.visual_qa_check(
-                                    fb_bytes, fb_mime, repair_prm, run.vis_model, run.allow_nsfw, **qa2_kw
+                                ok_fb, hint_fb = await qa_attempt(run, self.visual_qa_check,
+                                    fb_bytes, fb_mime, qa2_repair_prompt, run.vis_model, run.allow_nsfw, **qa2_kw
                                 )
                                 run.img_bytes, run.mime = fb_bytes, fb_mime
                                 repair_meta = fb_meta
@@ -592,7 +599,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             except Exception as fb_err:
                                 log.warning("Fallback repair on %s after Muse QA#2 fail also failed: %s", run.img_model, fb_err)
                     else:
-                        ok2, hint2 = await self.visual_qa_check(
+                        ok2, hint2 = await qa_attempt(run, self.visual_qa_check,
                             run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw
                         )
                     done_mode = "crop" if use_crop else "in_place" if use_in_place else "redraw"
@@ -602,14 +609,14 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         verified=None if hint2 == "qa_skipped" else ok2)
                     rep_tag = f" [{used_repair_model}]" if used_repair_model != run.img_model else ""
                     if hint2 == "qa_skipped":
-                        run.job.qa_status, found = "skipped", "повторная проверка недоступна"
+                        run.job.qa_status, found = "unverified", "повторная проверка недоступна"
                     else:
                         run.job.qa_status = "failed" if not ok2 else "passed_with_notes" if hint2 else "passed"
                         found = hint2
                     run.job.qa_verdict = (
-                        f"ПЕРЕДЕЛАНО{rep_tag}, осталось: {(found or 'замечания без описания')[:300]}" if not ok2 or hint2 == "qa_skipped"
-                        else f"ПЕРЕДЕЛАНО{rep_tag}, замечания: {found[:240]}" if found
-                        else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint[:240]}"
+                        f"ПЕРЕДЕЛАНО{rep_tag}, осталось: {(found or 'замечания без описания')}" if not ok2 or hint2 == "qa_skipped"
+                        else f"ПЕРЕДЕЛАНО{rep_tag}, замечания: {found}" if found
+                        else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint}"
                     )
                     # Slavik compares both versions whatever the second check says: in #840198 it said OK over a picture that had lost half of its guests.
                     call = await _slavik_decides(
@@ -623,7 +630,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         repair_meta = {}
                         run._qa_kw["readback"] = original_readback
                         run.job.qa_status = "failed"
-                        run.job.qa_verdict = f"Выбран первый вариант. Замечания: {hint[:300]}"
+                        run.job.qa_verdict = f"Выбран первый вариант. Замечания: {hint}"
                     _accept_render(run, repair_meta, draft_base=use_in_place)
                 run.job.status = "running"
             run.slavik_words = call.say
@@ -635,7 +642,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
     # so a late revision never ships unchecked!
     while len(run.job.pending_clarifications) > run.job.applied_clarifications_count:
         await _drain_late_clarifications(self, run)
-        if run.job.qa_status == "skipped":
+        if run.job.qa_status == "unverified":
             run.slavik_words = ""
             if run.qa_on:
                 run._qa_kw["readback"].clear()
@@ -643,7 +650,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
         run._qa_kw["raw_request"] = run.job.full_order
         run._qa_kw["checklist"] = run.plan_checklist
         run._qa_kw["readback"] = []
-        ok_l, hint_l = await self.visual_qa_check(run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
+        ok_l, hint_l = await qa_attempt(run, self.visual_qa_check, run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
         run.job.qa_revision = run.job.rendered_revision
         run.job.touch()
         if getattr(self, "ops", None) is not None:
@@ -651,17 +658,17 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
         flight.record("art.qa", dict(hint=hint_l, late_clarification=True), job=run.job.job_id,
                       artifact=flight.digest(run.img_bytes), ok=None if hint_l == "qa_skipped" else ok_l)
         if hint_l == "qa_skipped":
-            run.job.qa_status = "skipped"
+            run.job.qa_status = "unverified"
             run.job.qa_verdict = "пропущена после позднего уточнения (ошибка проверки)"
         elif ok_l and hint_l:
             run.job.qa_status = "passed_with_notes"
-            run.job.qa_verdict = f"OK (после уточнения, замечания: {hint_l[:200]})"
+            run.job.qa_verdict = f"OK (после уточнения, замечания: {hint_l})"
         elif ok_l:
             run.job.qa_status = "passed"
             run.job.qa_verdict = "OK"
         else:
             run.job.qa_status = "failed"
-            run.job.qa_verdict = f"После уточнения найдено: {hint_l[:260]}"
+            run.job.qa_verdict = f"После уточнения найдено: {hint_l}"
 
 
 async def stage_caption_and_send(self, run: ArtRun) -> bool:
@@ -677,10 +684,10 @@ async def stage_caption_and_send(self, run: ArtRun) -> bool:
             if run.qa_on:
                 run._qa_kw["raw_request"] = run.job.full_order + f"\nВнизу подпись ровно один раз: {caption}"
                 run._qa_kw["order_context"] = run.order_ctx.replace("Отдельную дословную подпись снизу добавит программа. В сцену её не рисуй.", "")
-                ok, hint = await self.visual_qa_check(run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
+                ok, hint = await qa_attempt(run, self.visual_qa_check, run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw)
                 if hint != "qa_skipped" and not _has_caption(caption, run._qa_kw["readback"]):
                     ok, hint = False, "Подпись не подтверждена. " + (hint or "")
-                run.job.qa_status = "skipped" if hint == "qa_skipped" else "failed" if not ok else "passed_with_notes" if hint else "passed"
+                run.job.qa_status = "unverified" if hint == "qa_skipped" else "failed" if not ok else "passed_with_notes" if hint else "passed"
                 run.job.qa_verdict = hint or run.job.qa_status
                 flight.record("art.qa", dict(hint=hint, final=True), job=run.job.job_id,
                               artifact=flight.digest(run.img_bytes), ok=None if hint == "qa_skipped" else ok)
@@ -749,13 +756,14 @@ async def stage_caption_and_send(self, run: ArtRun) -> bool:
         ext = "png" if "png" in run.mime else "jpg"
         bio = io.BytesIO(run.img_bytes)
         bio.name = f"slavik_art_{run.job.job_id}.{ext}"
-        from .tool_domains.batch_helpers import format_art_refs_caption
+        from .tool_domains.batch_helpers import format_art_refs_caption, art_source_usernames
         art_allow_links = bool(run.chat.get("allow_tg_links", 1))
         caption_ref_entries = self._filter_used_ref_entries(
             run.ref_entries, scene_prompt=run.scene_prompt, ref_notes=run.ref_notes_clean
         )
         art_caption = format_art_refs_caption(
             caption_ref_entries,
+            chat_usernames=await art_source_usernames(self.db, caption_ref_entries, run.job.chat_id),
             chat_id=run.job.chat_id,
             chat_username=str(run.chat.get("username") or ""),
             allow_tg_links=art_allow_links,
@@ -824,30 +832,20 @@ async def stage_save(self, run: ArtRun) -> None:
                 meta_patch={"reply_verified": _receipt_ok},
             )
         try:
-            # Compute parent_art_msg_id strictly from the FINAL actually-used refs (after fair-slot trim,
-            # drop_ref_slots, and degraded_no_refs), restricted to same-chat art_generations!
-            eff_parent_art_mid = 0
-            if run.ref_entries:
-                slot1_entry = next(
-                    (e for e in run.ref_entries if isinstance(e, dict) and int(e.get("slot") or 0) == 1),
-                    run.ref_entries[0] if isinstance(run.ref_entries[0], dict) else None,
-                )
-                if isinstance(slot1_entry, dict):
-                    s1_kind = str(slot1_entry.get("kind") or "")
-                    s1_cid = int(slot1_entry.get("chat_id") or run.job.chat_id)
-                    cand_pmid = 0
-                    if s1_cid == int(run.job.chat_id):
-                        if s1_kind == "chat_msg":
-                            cand_pmid = int(slot1_entry.get("msg_id") or 0)
-                        elif s1_kind == "vault":
-                            cand_pmid = int(slot1_entry.get("source_msg_id") or 0)
-                    if cand_pmid > 0 and (run.edit_mode or s1_kind in ("chat_msg", "vault")):
-                        try:
-                            if await self.db.get_art_generation(run.job.chat_id, cand_pmid):
-                                eff_parent_art_mid = cand_pmid
-                        except Exception:
-                            pass
-            await self.db.save_art_generation(
+            parent = run.parent_state if run.edit_mode else await resolve_parent_art_state(
+                self.db, run.job.chat_id, run.ref_entries)
+            if not run.ref_entries:
+                parent = None
+            eff_parent_art_mid = parent.msg_id if parent and parent.chat_id == run.job.chat_id else 0
+            if run.edit_mode and run.ref_images and (run.job.ask.get("exact_caption") or any(
+                row["stage"] == "repair" for row in run.attempts
+            )):
+                run.diff_metrics = (await asyncio.to_thread(
+                    compute_image_diff, run.img_bytes, run.ref_images[0][0],
+                    target_box=run.edit_box, mask_bytes=run.mask_data,
+                )).to_dict()
+            spec = delivery_spec(run, parent)
+            saved = await self.db.save_art_generation(
                 chat_id=run.job.chat_id,
                 msg_id=int(run.sent_id),
                 job_id=run.job.job_id,
@@ -864,17 +862,16 @@ async def stage_save(self, run: ArtRun) -> None:
                 parent_art_msg_id=eff_parent_art_mid,
                 chain_spec=run.job.chain_spec,
                 created_at_origin=float(run.job.created_at or 0.0),
-                plan={
-                    **{k: run.gen_meta[k] for k in ("actual_model", "logical_refs_submitted", "physical_inputs",
-                                               "size", "mask_applied") if k in run.gen_meta},
-                    "pack": run.pack, "requested_size": run.size, "edit_box": run.edit_box,
-                    "board_ids": [b["board_id"] for b in run.gen_meta.get("boards", [])],
-                    "intent": run.plan.get("intent") or "", "idea": run.plan.get("idea") or "",
-                    "style": run.plan.get("style") or "",
-                    "ask": (run.job.ask or {}).get("text") or "", "ask_author": (run.job.ask or {}).get("author") or "",
-                    "ask_msg_id": str(int((run.job.ask or {}).get("msg_id") or 0) or ""),
-                },
+                plan=spec.plan,
             )
+            if saved is False:
+                # The source disappeared during rendering. Drop the cached
+                # delivery too, without moving it to the recovery archive.
+                from .art_originals import unlink_original
+                await asyncio.to_thread(unlink_original, self._art_orig_cache_dir(), run.job.chat_id, run.sent_id)
+                return
+            if hasattr(self.db, "save_art_spec"):
+                await self.db.save_art_spec(spec=spec, observed=receipt, **origin(run))
             from .memory_engine.visual_memory import record_sent_media
             await record_sent_media(
                 self.db,
@@ -884,7 +881,8 @@ async def stage_save(self, run: ArtRun) -> None:
                 media_key=f"art:{int(run.job.chat_id)}:{int(run.sent_id)}",
             )
         except Exception as ag_err:
-            log.debug("save_art_generation skipped: %s", ag_err)
+            log.exception("Art journal persistence failed: %s", ag_err)
+        await save_attempts(self.db, run)
         if self.quotas is not None:
             try:
                 await self.quotas.record_extra_outgoing(run.job.chat_id, delta_msg=1)
@@ -981,7 +979,7 @@ async def stage_settle(self, run: ArtRun) -> None:
             "receipt": run.receipt,
             "model": run.img_model,
             "refs_count": run.job.refs_count,
-            "qa_status": run.job.qa_status or ("off" if not run.qa_on else "passed"),
+            "qa_status": run.job.qa_status or ("off" if not run.qa_on else "unverified"),
             "qa_verdict": run.job.qa_verdict or "off",
             "as_sticker": bool(run.as_sticker),
             "prompt_preview": run.job.raw_request[:140],

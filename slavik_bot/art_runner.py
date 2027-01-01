@@ -39,7 +39,8 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
         from .telemetry import current_turn_id, telemetry_scope, emit_event
         job = params["job"]
         eff_nsfw = await self._effective_allow_nsfw(
-            params.get("chat") or {}, params.get("ref_msg_chat_map"), params.get("ref_media_ids")
+            params.get("chat") or {}, params.get("ref_msg_chat_map"), params.get("ref_media_ids"),
+            ref_msg_pairs=params.get("ref_msg_pairs"),
         )
         params["effective_allow_nsfw"] = eff_nsfw
         task=current_turn_id()
@@ -92,6 +93,7 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
         mask_path: str = "",
         album: Any = None,
         album_slot: int = -1,
+        ref_msg_pairs: Optional[list[tuple[int, int]]] = None,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
@@ -104,12 +106,13 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
         job.status = "running"
 
         if no_refs:
+            ref_msg_pairs = []
             ref_msg_ids, ref_media_ids, ref_urls, extra_ref_paths = [], [], [], []
             participant_names, include_sender_avatar = [], False
         t0 = time.monotonic()
         from .llm import current_ihkdev_safety_scope
         if effective_allow_nsfw is None:
-            effective_allow_nsfw = await self._effective_allow_nsfw(chat, ref_msg_chat_map, ref_media_ids)
+            effective_allow_nsfw = await self._effective_allow_nsfw(chat, ref_msg_chat_map, ref_media_ids, ref_msg_pairs=ref_msg_pairs)
         allow_nsfw = bool(effective_allow_nsfw or chat.get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"])
         chat = {**chat, "allow_nsfw": int(allow_nsfw)}
         run = ArtRun(
@@ -120,7 +123,7 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
             sticker_emoji=sticker_emoji, thread_id=thread_id, ref_notes=ref_notes, edit_mode=edit_mode,
             no_refs=no_refs, aspect_ratio=aspect_ratio, inputs=inputs, pack=pack, size=size,
             edit_box=edit_box, mask_path=mask_path, album=album, album_slot=album_slot,
-            ref_msg_chat_map=ref_msg_chat_map, participant_chat_id=participant_chat_id, allowed_ref_chat_ids=allowed_ref_chat_ids,
+            ref_msg_pairs=ref_msg_pairs, ref_msg_chat_map=ref_msg_chat_map, participant_chat_id=participant_chat_id, allowed_ref_chat_ids=allowed_ref_chat_ids,
             effective_allow_nsfw=effective_allow_nsfw, render_service=render_service,
         )
         run.album_note = ""
@@ -159,6 +162,8 @@ class ArtRunner(ArtReferences, ArtDirector, ArtQa):
                 except Exception:
                     pass
             await _refund_job_quota(job)
+            from .art_journal import save_attempts
+            await save_attempts(self.db, run)
             await _report_job_failure(self, run, e)
         finally:
             if run.concepts_task is not None and not run.concepts_task.done():

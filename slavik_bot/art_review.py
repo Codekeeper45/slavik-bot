@@ -34,7 +34,7 @@ class ArtCall:
 
 def _ref_numbers(raw: Any) -> tuple[int, ...]:
     """Reference numbers from his JSON: `[2, "#5"]`, `3` or nothing."""
-    found = (re.fullmatch(r"\s*#?(\d{1,3})\s*", str(x)) for x in (raw if isinstance(raw, (list, tuple)) else [raw]))
+    found = (re.fullmatch(r"\s*#?(\d+)\s*", str(x)) for x in (raw if isinstance(raw, (list, tuple)) else [raw]))
     return tuple(dict.fromkeys(int(m[1]) for m in found if m))
 
 
@@ -114,7 +114,7 @@ async def ask_slavik_about_art(
         if str(full_order or "").strip() and str(full_order).strip() != str(order).strip():
             lines.append(f"Что ты заказал художнику: «{str(full_order).strip()}»")
         if chain_spec:
-            lines.append("Накопленные требования текущей серии правок:\n" + "\n".join(f"- {s[:200]}" for s in chain_spec[:8]))
+            lines.append("Накопленные требования текущей серии правок:\n" + "\n".join(f"- {s}" for s in chain_spec))
         if no_avatar:
             lines.append("Факт среды: эти люди нарисованы без их аватарки: " + ", ".join(f"{who} ({why})" for who, why in no_avatar.items()) + ".")
         if pixel_diff_pct is not None:
@@ -187,7 +187,7 @@ async def ask_slavik_about_art(
             content.append({"type": "text", "text": "Исходные референсы заказа (для сравнения сходства):"})
             for r_lbl, r_part in ref_parts:
                 if r_lbl:
-                    content.append({"type": "text", "text": str(r_lbl)[:240]})
+                    content.append({"type": "text", "text": str(r_lbl)})
                 if r_part:
                     content.append(r_part)
         if original_part:

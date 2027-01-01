@@ -37,6 +37,14 @@ def remap_ref_numbers(text: str, name: Callable[[list[int]], str], one: Optional
     return "".join(parts) + _ONE_REF_RE.sub(single, text[pos:])
 
 
+def compile_reference_text(text: str, slot_map: dict[int, str]) -> str:
+    """Compile logical protocol mentions once, without renumbering the replacements."""
+    def names(numbers):
+        return ", ".join(slot_map.get(n, "unavailable reference") for n in numbers)
+
+    return remap_ref_numbers(text, names)
+
+
 @dataclass(frozen=True)
 class ImageCapabilityProfile:
     endpoint: str

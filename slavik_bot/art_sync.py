@@ -1,6 +1,7 @@
 """ArtPipeline layer: ArtSync."""
 from __future__ import annotations
 
+from .art_spec import resolve_parent_art_state
 from .art_base import (
     Any,
     Optional,
@@ -110,7 +111,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         if review not in ("auto", "always", "off"):
             raise ValueError("invalid review")
         img_model = await self._image_model_for(None, chat)
-        ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
+        ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:6000]
         refs = await self._assemble_references(
             client, chat_id, user_id, user_name, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
             ref_urls=ref_urls, extra_ref_paths=extra_ref_paths, participant_names=participant_names,
@@ -119,7 +120,9 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         )
         ref_images, ref_labels, gen_ref_labels = refs.images, refs.labels, refs.gen_labels
         ref_ctx, slots, gaps, gaps_en = refs.context, refs.slots, refs.gaps, refs.gaps_en
+        parent_state = await resolve_parent_art_state(self.db, chat_id, refs.entries) if edit_mode else None
         if report is not None:
+            report["chain_spec"] = [*(parent_state.chain_spec if parent_state else ()), raw_request]
             if gaps:
                 report["missing_refs"] = gaps
             report["avatars"] = {"loaded": refs.loaded, "unresolved": refs.unresolved, "reasons": refs.reasons}
@@ -142,7 +145,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                 ref_images=ref_images, ref_image_labels=ref_labels,
                 order_context=_sync_prefs_note,
                 lessons=[await self._art_defaults(chat_id, user_id, True, topic_id=topic_id)],
-                dossier_context=_sync_dossier_ctx,
+                dossier_context=_sync_dossier_ctx, parent_state=parent_state,
             )
             if edit_mode and plan.get("base_mismatch"):
                 raise RuntimeError(f"исходник не тот: {plan['base_mismatch']}")

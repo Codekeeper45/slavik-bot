@@ -1,6 +1,8 @@
 """ArtPipeline layer: ArtDirector."""
 from __future__ import annotations
 
+import json
+
 from .art_base import (
     Any,
     Optional,
@@ -109,6 +111,8 @@ class ArtDirector(ArtCore):
         creative_ideas: str = "",
         creative_source: str = "",
         dossier_context: Optional[list[str]] = None,
+        *,
+        parent_state: Optional[Any] = None,
     ) -> dict[str, Any]:
         """The art director: turns Slavik's order into one English prompt for the image model, plus a ref plan.
 
@@ -296,7 +300,7 @@ class ArtDirector(ArtCore):
         )
         dossier_block = (
             "Анкеты, границы и предпочтения участников (строго соблюдать, не обрезаются лором):\n"
-            + "\n".join(f"- {d[:320]}" for d in (dossier_context or [])[:8])
+            + "\n".join(f"- {d[:320]}" for d in (dossier_context or []))
             + "\n"
             if dossier_context else ""
         )
@@ -306,7 +310,7 @@ class ArtDirector(ArtCore):
             + "\n"
             if ref_context else ""
         )
-        notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
+        notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:6000]
         notes_block = f"УКАЗАНИЯ ПО РЕФЕРЕНСАМ (что именно брать / что игнорировать): {notes_clean}\n" if notes_clean else ""
         order_block = (
             f"ЗАКАЗ ИЗ ЧАТА (слова человека и разговор перед заказом, это главное):\n{str(order_context).strip()}\n"
@@ -342,13 +346,21 @@ class ArtDirector(ArtCore):
             f"Режим: {'РЕДАКТИРОВАНИЕ существующей картинки' if edit_mode else 'НОВАЯ СЦЕНА (следуй указаниям ref_notes; по умолчанию с рефов бери внешность персонажей)'}\n"
             f"Заказ Славика (его пересказ и черновик): {raw_request}"
         )
+        if edit_mode and parent_state is not None:
+            sys_msg += (
+                "\nСостав и цепочка родителя описывают предыдущую версию. Если текущая правка просит "
+                "добавить персонажей или объекты, сохрани ВСЕХ прежних из состава родителя, не заменяй "
+                "их новыми. При расхождении плана с изображением верь пикселям."
+            )
+            user_msg += "\nДанные родительского арта (история):\n" + json.dumps(
+                parent_state.to_dict(), ensure_ascii=False)
         content: Any = user_msg
         if ref_images:
             parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов с исходными номерами из подписей:"}]
             labels = list(ref_image_labels or [])
             for i, (raw_r, mime_r) in enumerate(ref_images):
                 lbl = labels[i] if i < len(labels) else f"Image #{i + 1}"
-                parts.append({"type": "text", "text": lbl[:1500]})
+                parts.append({"type": "text", "text": lbl})
                 parts.append(await asyncio.to_thread(_facade._vision_part, raw_r, mime_r))
             content = parts
 
@@ -405,7 +417,7 @@ class ArtDirector(ArtCore):
                     )
                     data = _extract_json_obj(res.get("content") or "")
                     if data and isinstance(data.get("prompt"), str) and data["prompt"].strip():
-                        for key, cap, lim in (("checklist", 20, 300), ("cast", 20, 300), ("staging", 14, 400)):
+                        for key, cap, lim in (("checklist", 80, 500), ("cast", 80, 500), ("staging", 60, 600)):
                             raw_list = data.get(key) if isinstance(data.get(key), list) else []
                             data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
                         for key, lim in (("intent", 300), ("idea", 300), ("style", 300), ("beat", 700), ("shot", 500), ("base_mismatch", 300)):
@@ -413,6 +425,8 @@ class ArtDirector(ArtCore):
                         if not edit_mode:
                             data["prompt"] = _scene_with_cast(data["prompt"], data["cast"])
                         note_helper("art_director", call_model == pm_vision_model, "" if call_model == pm_vision_model else last_err_detail)
+                        data["director_model"] = res.get("model") or call_model
+                        data["director_requested_model"] = pm_vision_model
                         return data
                     last_err_detail = f"{call_model}: no usable plan"
                     log.warning("Prompt master %s returned no usable plan", call_model)

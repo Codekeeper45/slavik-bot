@@ -1,6 +1,8 @@
 """Database layer: DbArtMusic."""
 from __future__ import annotations
 
+from uuid import uuid4
+
 from .db_base import (
     Any,
     Optional,
@@ -60,14 +62,9 @@ class DbArtMusic(DbVault):
                 eff_source_mid = int(raw_ask)
         eff_parent_mid = int(parent_art_msg_id or 0)
         refs_s = json.dumps(list(refs or []), ensure_ascii=False, default=str)
-        plan_s = json.dumps(
-            {str(k)[:32]: v if isinstance(v, (int, float, bool)) or k in ("board_ids", "edit_box") else str(v)[:1200]
-             for k, v in dict(plan or {}).items() if v is not None and str(v).strip()}, ensure_ascii=False
-        )
-        parts_s = json.dumps([str(p) for p in participants or [] if str(p).strip()], ensure_ascii=False)
-        chain_s = self._dumps_bounded_list(
-            [str(x).strip()[:240] for x in (chain_spec or []) if str(x).strip()], 3000, drop_oldest=False
-        )
+        plan_s = json.dumps(plan or {}, ensure_ascii=False)
+        parts_s = json.dumps(list(participants or []), ensure_ascii=False)
+        chain_s = json.dumps(list(chain_spec or []), ensure_ascii=False)
         async with self._write_lock:
             if await is_origin_erased_locked(
                 self.conn, int(chat_id), [int(msg_id), eff_source_mid], created_at=float(created_at_origin or 0.0)
@@ -104,12 +101,12 @@ class DbArtMusic(DbVault):
                     str(kind or "photo")[:32],
                     str(model or "")[:80],
                     1 if edit_mode else 0,
-                    str(raw_request or "")[:4000],
-                    str(scene_prompt or "")[:6000],
-                    str(ref_notes or "")[:1200],
+                    str(raw_request or "")[:12000],
+                    str(scene_prompt or "")[:24000],
+                    str(ref_notes or "")[:6000],
                     refs_s,
                     parts_s,
-                    str(qa_verdict or "")[:160],
+                    str(qa_verdict or "")[:1600],
                     time.time(),
                     plan_s,
                     eff_source_mid,
@@ -119,6 +116,94 @@ class DbArtMusic(DbVault):
             )
             await self.conn.commit()
             return True
+
+    async def save_art_spec(
+        self, *, chat_id: int, spec, job_id: str = "", revision: int | None = None,
+        parent_spec_id: str | None = None, source_msg_id: int = 0, delivered_msg_id: int = 0,
+        observed=None, created_at_origin: float = 0.0,
+    ) -> str | None:
+        from .flight import is_origin_erased_locked
+        data = dict(spec) if isinstance(spec, dict) else spec.to_dict()
+        sid = data.get("spec_id") or uuid4().hex
+        job_id = job_id or data.get("job_id") or sid
+        revision = revision if revision is not None else data.get("revision", 1)
+        parent = parent_spec_id or data.get("parent_spec_id")
+        async with self._write_lock:
+            if await is_origin_erased_locked(self.conn, chat_id, [source_msg_id, delivered_msg_id],
+                                             created_at=created_at_origin):
+                return None
+            # A retry of the same revision must preserve existing children's links.
+            cur = await self.conn.execute(
+                "SELECT spec_id FROM art_specs WHERE chat_id=? AND job_id=? AND revision=?",
+                (chat_id, job_id, revision))
+            old = await cur.fetchone()
+            if old:
+                sid = old[0]
+            data.update(spec_id=sid, job_id=job_id, revision=revision, parent_spec_id=parent)
+            await self.conn.execute(
+                """INSERT INTO art_specs(spec_id,chat_id,job_id,revision,parent_spec_id,source_msg_id,
+                   delivered_msg_id,schema_version,spec_json,observed_json,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(chat_id,job_id,revision) DO UPDATE SET
+                   parent_spec_id=excluded.parent_spec_id, source_msg_id=excluded.source_msg_id,
+                   delivered_msg_id=excluded.delivered_msg_id, schema_version=excluded.schema_version,
+                   spec_json=excluded.spec_json, observed_json=excluded.observed_json""",
+                (sid, chat_id, job_id, revision, parent, source_msg_id, delivered_msg_id,
+                 data.get("schema_version", 2), json.dumps(data, ensure_ascii=False),
+                 json.dumps(observed, ensure_ascii=False), time.time()))
+            await self.conn.commit()
+            return sid
+
+    @staticmethod
+    def _art_json_row(row):
+        if row is None:
+            return None
+        data = dict(row)
+        for key in tuple(data):
+            if key.endswith("_json"):
+                data[key[:-5]] = json.loads(data[key] or "null")
+        return data
+
+    async def get_art_spec(self, spec_id: str):
+        cur = await self.ro_conn.execute("SELECT * FROM art_specs WHERE spec_id=?", (spec_id,))
+        return self._art_json_row(await cur.fetchone())
+
+    async def get_art_spec_by_delivery(self, chat_id: int, delivered_msg_id: int):
+        cur = await self.ro_conn.execute(
+            """SELECT * FROM art_specs WHERE chat_id=? AND delivered_msg_id=?
+               ORDER BY created_at DESC, revision DESC LIMIT 1""", (chat_id, delivered_msg_id))
+        return self._art_json_row(await cur.fetchone())
+
+    async def save_art_attempt(
+        self, *, chat_id: int, job_id: str, stage: str, status: str, revision: int = 1,
+        attempt_id: str = "", requested_model: str = "", actual_model: str = "",
+        started_at: float | None = None, finished_at: float | None = None,
+        input_manifest=None, result=None, qa_report=None, error_code: str = "", artifact_id: str = "",
+        source_msg_id: int = 0, delivered_msg_id: int = 0, created_at_origin: float = 0.0,
+    ) -> str | None:
+        from .flight import is_origin_erased_locked
+        aid = attempt_id or uuid4().hex
+        async with self._write_lock:
+            if await is_origin_erased_locked(self.conn, chat_id, [source_msg_id, delivered_msg_id],
+                                             created_at=created_at_origin):
+                return None
+            await self.conn.execute(
+                """INSERT INTO art_attempts(attempt_id,chat_id,job_id,revision,stage,requested_model,
+                   actual_model,status,started_at,finished_at,input_manifest_json,result_json,
+                   qa_report_json,error_code,artifact_id,source_msg_id,delivered_msg_id)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING""",
+                (aid, chat_id, job_id, revision, stage, requested_model, actual_model, status,
+                 started_at if started_at is not None else time.time(), finished_at,
+                 json.dumps(input_manifest, ensure_ascii=False), json.dumps(result, ensure_ascii=False),
+                 json.dumps(qa_report, ensure_ascii=False), error_code, artifact_id, source_msg_id, delivered_msg_id))
+            await self.conn.commit()
+            return aid
+
+    async def list_art_attempts(self, chat_id: int, job_id: str, *, revision: int | None = None):
+        cur = await self.ro_conn.execute(
+            """SELECT * FROM art_attempts WHERE chat_id=? AND job_id=? AND (? IS NULL OR revision=?)
+               ORDER BY started_at, rowid""", (chat_id, job_id, revision, revision))
+        return [self._art_json_row(row) for row in await cur.fetchall()]
 
     def _hydrate_art_gen(self, row: Any) -> dict[str, Any]:
         d = dict(row)

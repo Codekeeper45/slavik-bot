@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from .art_spec import ParentArtState
 from .art_base import ArtJob, ArtRenderService, TelegramClient
 
 
@@ -40,11 +41,16 @@ class ArtRun:
     mask_path: str = ""
     album: Any = None
     album_slot: int = -1
+    ref_msg_pairs: Optional[list[tuple[int, int]]] = None
     ref_msg_chat_map: Optional[dict[int, int]] = None
     participant_chat_id: int = 0
     allowed_ref_chat_ids: Optional[list[int]] = None
     effective_allow_nsfw: Optional[bool] = None
     render_service: Optional[ArtRenderService] = None
+
+    parent_state: ParentArtState | None = None
+    attempts: list[dict] = field(default_factory=list)
+    diff_metrics: dict | None = None
 
     # Setup
     album_note: str = field(init=False)

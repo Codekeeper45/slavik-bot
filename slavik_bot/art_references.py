@@ -1,6 +1,9 @@
 """ArtPipeline layer: ArtReferences."""
 from __future__ import annotations
 
+from hashlib import sha256
+
+from .art_spec import generation_cast
 from .art_base import (
     Any,
     AvatarCatalog,
@@ -924,23 +927,24 @@ class ArtReferences(ArtOriginals):
     async def _assemble_references(
         self, client, chat_id, user_id, user_name, *, ref_msg_ids, ref_media_ids, ref_urls, extra_ref_paths,
         participant_names, include_sender_avatar, edit_mode, ref_notes_clean, allow_nsfw,
-        inputs=(), ref_msg_chat_map=None, allowed_chat_ids=(), participant_chat_id=0,
+        inputs=(), ref_msg_chat_map=None, allowed_chat_ids=(), participant_chat_id=0, ref_msg_pairs=None,
     ):
         """Materialize selected sources in logical order before direction, cropping or route packing."""
         from . import art_pipeline as _facade
 
         _ref_cmap = ref_msg_chat_map or {}
+        pairs = ref_msg_pairs or [(int(_ref_cmap.get(int(m), chat_id)), int(m)) for m in ref_msg_ids or ()]
         _allowed_rcids = allowed_chat_ids
         # Collect exact visual context of every explicit reference BEFORE Prompt Master runs,
         # caching DB rows so we never query them twice!
         pre_ref_context: list[str] = []
-        cached_msg_rows: dict[int, Optional[dict[str, Any]]] = {}
+        cached_msg_rows: dict[tuple[int, int], Optional[dict[str, Any]]] = {}
         cached_vault_rows: dict[int, Optional[dict[str, Any]]] = {}
-        for mid in (ref_msg_ids or []):
-            _src_cid_m = int(_ref_cmap.get(int(mid), chat_id))
+        cached_art = {}
+        for _src_cid_m, mid in pairs:
             try:
                 mr = await self.db.get_message_by_id(_src_cid_m, int(mid))
-                cached_msg_rows[int(mid)] = mr
+                cached_msg_rows[_src_cid_m, mid] = mr
                 if getattr(self.db,"conn",None):
                     from .visual_identity import brief
                     from .analysis_jobs import rows
@@ -948,10 +952,11 @@ class ArtReferences(ArtOriginals):
                     if identities:
                         pre_ref_context.append(brief(identities))
                 art_gen_meta = await self.db.get_art_generation(_src_cid_m, int(mid))
+                cached_art[_src_cid_m, mid] = art_gen_meta
                 if art_gen_meta:
                     from .tool_domains.batch_helpers import format_art_generation_meta
                     pre_ref_context.append(
-                        f"сообщ.#{int(mid)} (прошлый сгенерированный арт Славика — ПОЛНЫЕ МЕТАДАННЫЕ): "
+                        f"чат {_src_cid_m} сообщ.#{int(mid)} (прошлый сгенерированный арт Славика — ПОЛНЫЕ МЕТАДАННЫЕ): "
                         + format_art_generation_meta(art_gen_meta, max_req=800, max_prompt=900)
                     )
                 elif mr:
@@ -959,10 +964,10 @@ class ArtReferences(ArtOriginals):
                     txt_c = re.sub(r"\s+", " ", str(mr.get("text") or "")).strip()[:140]
                     src_s = "прошлый арт Славика" if is_bot_generated_message(mr) else f"от {mr.get('sender_name') or '?'}"
                     pre_ref_context.append(
-                        f"сообщ.#{int(mid)} ({src_s}): {txt_c}" + (f" | на картинке: {md_c}" if md_c else "")
+                        f"чат {_src_cid_m} сообщ.#{int(mid)} ({src_s}): {txt_c}" + (f" | на картинке: {md_c}" if md_c else "")
                     )
                 else:
-                    pre_ref_context.append(f"сообщ.#{int(mid)} (картинка из чата)")
+                    pre_ref_context.append(f"чат {_src_cid_m} сообщ.#{int(mid)} (картинка из чата)")
             except Exception:
                 pass
         for mv_id in (ref_media_ids or []):
@@ -1004,9 +1009,8 @@ class ArtReferences(ArtOriginals):
                 return "REFERENCE IMAGE — follow the scene instructions for what to preserve from this image."
             return "CHARACTER/STYLE REFERENCE — preserve recognizable face, hair, outfit and design in a fresh scene."
 
-        for mid in (ref_msg_ids or []):
+        for _src_cid_m, mid in pairs:
             slot_n += 1
-            _src_cid_m = int(_ref_cmap.get(int(mid), chat_id))
             try:
                 raw_m: Optional[bytes] = None
                 sniffed: Optional[str] = None
@@ -1031,14 +1035,20 @@ class ArtReferences(ArtOriginals):
                             sniffed = _sniff_image_mime(raw_m or b"") or _m_mime
                 if raw_m and sniffed and sniffed.startswith("image/") and len(raw_m) < 16_000_000:
                     mcap = re.sub(r"\s+", " ", str(getattr(m, "raw_text", "") or "")).strip()[:80]
-                    mr_db = cached_msg_rows.get(int(mid))
-                    if mr_db is None and int(mid) not in cached_msg_rows:
+                    mr_db = cached_msg_rows.get((_src_cid_m, mid))
+                    if mr_db is None and (_src_cid_m, mid) not in cached_msg_rows:
                         mr_db = await self.db.get_message_by_id(_src_cid_m, int(mid))
-                    art_gen_m = await self.db.get_art_generation(_src_cid_m, int(mid))
+                    if (_src_cid_m, mid) not in cached_art:
+                        cached_art[_src_cid_m, mid] = await self.db.get_art_generation(_src_cid_m, int(mid))
+                    art_gen_m = cached_art[_src_cid_m, mid]
                     if edit_mode and slot_n == 1:
                         if art_gen_m:
                             orig_req_m = re.sub(r"\s+", " ", str(art_gen_m.get("raw_request") or "")).strip()[:520]
-                            orig_prm_m = re.sub(r"\s+", " ", str(art_gen_m.get("scene_prompt") or "")).strip()[:700]
+                            scene = art_gen_m.get("scene_prompt") or ""
+                            cast = generation_cast(art_gen_m.get("plan") or {}, scene)
+                            orig_prm_m = scene[:4000]
+                            if cast and not all(str(member) in orig_prm_m for member in cast):
+                                orig_prm_m += "\nCAST:\n" + "\n".join(map(str, cast))
                             desc_part = (
                                 f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
                                 f" — request: {orig_req_m} | scene: {orig_prm_m}]"
@@ -1062,7 +1072,7 @@ class ArtReferences(ArtOriginals):
                         "chat_id": _src_cid_m,
                         "label": str((mr_db or {}).get("sender_name") or "")[:24],
                     })
-                    ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}{desc_part}) — {dir_s}")
+                    ref_labels.append(f"Reference image #{slot_n} (chat {_src_cid_m} msg #{int(mid)}{desc_part}) — {dir_s}")
                     gen_ref_labels.append(f"Reference image #{slot_n} (chat msg #{int(mid)}): {dir_s}")
             except Exception as e:
                 log.debug("ref msg %s skipped: %s", mid, e)
@@ -1126,6 +1136,24 @@ class ArtReferences(ArtOriginals):
 
 
         catalog = self._avatar_catalog(client, chat_id)
+        seen = set()
+        photos = set()
+        digests = set()
+        uids = [user_id] if user_id else []
+
+        def duplicate_avatar(entry, raw):
+            uid, pid = entry.get("user_id"), entry.get("photo_id")
+            digest = sha256(raw).hexdigest()
+            duplicate = (pid and pid in photos) or digest in digests
+            if uid:
+                seen.add(uid)
+                if uid not in uids:
+                    uids.append(uid)
+            if pid:
+                photos.add(pid)
+            digests.add(digest)
+            return duplicate
+
         for item in inputs or ():
             slot_n += 1
             entry = dict(item)
@@ -1133,6 +1161,9 @@ class ArtReferences(ArtOriginals):
                 if int(entry.get("source_chat_id", chat_id)) != chat_id:
                     raise AvatarUnavailable("avatar_scope_mismatch")
                 raw, mime = await load_avatar(catalog, entry)
+                # Distinct explicitly pinned photos of one user are legitimate.
+                if duplicate_avatar(entry, raw):
+                    continue
                 source = f"аватар {entry['name']}"
             else:
                 raw = entry.pop("data")
@@ -1153,8 +1184,6 @@ class ArtReferences(ArtOriginals):
 
         unresolved: list[str] = []
         reasons: dict[str, str] = {}
-        uids = [user_id] if user_id else []
-        seen = set()
         names = list(dict.fromkeys(str(p).strip() for p in (participant_names or []) if str(p).strip()))
         for pn in (["sender"] if include_sender_avatar else []) + names:
             who = ((user_id, user_name, "") if pn == "sender" else
@@ -1176,6 +1205,10 @@ class ArtReferences(ArtOriginals):
                 # The catalog names a flood wait or a forgotten person itself; its bare "unavailable" means Telegram returned no photo.
                 why = str(entry.get("reason") or "unavailable")
                 reasons[name or pn] = "no_profile_photo" if why == "unavailable" else why
+                continue
+            # Participant identities remain distinct even with matching profile
+            # pictures. Only coalesce aliases of explicit inputs across paths.
+            if entry.get("photo_id") in photos or (digests and sha256(av[0]).hexdigest() in digests):
                 continue
             slot_n += 1
             ref_images.append(av)

@@ -15,7 +15,21 @@ from .art_base import (
 from .art_core import ArtCore
 
 
+def unlink_original(directory: Path, chat_id: int, msg_id: int) -> None:
+    for path in directory.glob(f"{int(chat_id)}_{int(msg_id)}.*"):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Cannot remove cached art original", exc_info=True)
+
+
 class ArtOriginals(ArtCore):
+    @staticmethod
+    def _original_expired(path: Path, stat) -> bool:
+        # Match Flight's DM/group retention. Cache hits refresh LRU, not the TTL.
+        days = 14 if path.name.startswith("-") else 3
+        return time.time() - stat.st_mtime > days * 86400
+
     def _art_orig_cache_dir(self) -> Path:
         dbp = getattr(self.settings, "db_path", None)
         if dbp is not None:
@@ -41,7 +55,7 @@ class ArtOriginals(ArtCore):
         tmp = target.with_suffix(f".{ext}.tmp")
         tmp.write_bytes(raw)
         tmp.replace(target)
-        # Enforce BOTH file-count cap and total-bytes cap (LRU by mtime_ns, never evicting the just-written target)
+        # Enforce BOTH file-count cap and total-bytes cap (LRU by atime_ns, never evicting the just-written target)
         entries: list[tuple[int, int, Path]] = []
         total_b = 0
         for p in cdir.iterdir():
@@ -49,7 +63,10 @@ class ArtOriginals(ArtCore):
                 continue
             try:
                 st = p.stat()
-                entries.append((st.st_mtime_ns, st.st_size, p))
+                if self._original_expired(p, st):
+                    p.unlink(missing_ok=True)
+                    continue
+                entries.append((st.st_atime_ns, st.st_size, p))
                 total_b += st.st_size
             except OSError:
                 continue
@@ -79,11 +96,15 @@ class ArtOriginals(ArtCore):
             if not p.is_file() or p.name.endswith(".tmp"):
                 continue
             try:
+                stat = p.stat()
+                if self._original_expired(p, stat):
+                    p.unlink(missing_ok=True)
+                    continue
                 raw = p.read_bytes()
                 mime = _sniff_image_mime(raw)
                 if raw and mime:
                     try:
-                        os.utime(p, None)
+                        os.utime(p, ns=(time.time_ns(), stat.st_mtime_ns))
                     except OSError:
                         pass
                     return raw, mime

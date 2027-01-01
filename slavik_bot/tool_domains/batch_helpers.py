@@ -418,6 +418,18 @@ async def deep_binary_search_oldest_user_msgs(
     return out_msgs, True, False
 
 
+async def art_source_usernames(db, entries, destination):
+    names = {}
+    for cid in {int(e.get("chat_id") or destination) for e in entries}:
+        if cid < 0 and cid != destination:
+            try:
+                names[cid] = (await db.get_chat(cid) or {}).get("username") or ""
+            except Exception:
+                # A missing public name can still use the native supergroup URL.
+                continue
+    return names
+
+
 def format_art_refs_caption(
     ref_entries: Sequence[dict[str, Any]],
     *,
@@ -425,6 +437,7 @@ def format_art_refs_caption(
     chat_username: str = "",
     allow_tg_links: bool = True,
     as_html: bool = False,
+    chat_usernames: dict[int, str] | None = None,
 ) -> str:
     """Pocket Bitik-style transparent reference attribution caption for generated images/sets.
 
@@ -462,39 +475,27 @@ def format_art_refs_caption(
 
     for ent in list(ref_entries or []):
         kind = str(ent.get("kind") or "")
-        if kind == "chat_msg":
-            mid = int(ent.get("msg_id") or 0)
-            if mid <= 0:
+        if kind in ("chat_msg", "vault"):
+            src_cid = int(ent.get("chat_id") or chat_id)
+            mid = int(ent.get("msg_id" if kind == "chat_msg" else "source_msg_id") or 0)
+            if mid <= 0 and kind == "chat_msg":
                 continue
-            key = f"msg:{mid}"
-            if key in seen:
-                continue
-            seen.add(key)
-            lbl_extra = _clean(ent.get("label") or "", 26)
-            lbl = f"#{mid} ({lbl_extra})" if lbl_extra else f"#{mid}"
-            if allow_tg_links:
-                url = build_tg_msg_url(chat_id, mid, chat_username)
-                chat_items.append(_link(lbl, url))
-            else:
-                chat_items.append(_html.escape(lbl) if as_html else lbl)
-        elif kind == "vault":
             mv_id = int(ent.get("media_id") or 0)
-            src_mid = int(ent.get("source_msg_id") or 0)
-            title = _clean(ent.get("title") or "", 28)
-            key = f"vault:{src_mid or mv_id}"
+            key = f"msg:{src_cid}:{mid}" if mid > 0 else f"vault:{src_cid}:{mv_id}"
             if key in seen:
                 continue
             seen.add(key)
-            if src_mid > 0:
-                lbl = f"#{src_mid} ({title})" if title else f"#{src_mid}"
-                if allow_tg_links:
-                    url = build_tg_msg_url(chat_id, src_mid, chat_username)
-                    chat_items.append(_link(lbl, url))
-                else:
-                    chat_items.append(_html.escape(lbl) if as_html else lbl)
-            else:
-                lbl = f"сейф #{mv_id} ({title})" if title else f"сейф #{mv_id}"
-                chat_items.append(_html.escape(lbl) if as_html else lbl)
+            label = f"#{mid}" if mid > 0 else f"сейф #{mv_id}"
+            if src_cid > 0 and src_cid != chat_id:
+                chat_items.append(label)
+                continue
+            extra = _clean(ent.get("label") or ent.get("title") or "", 28)
+            if extra:
+                label += f" ({extra})"
+            username = (ent.get("chat_username") or (chat_usernames or {}).get(src_cid)
+                        or (chat_username if src_cid == chat_id else ""))
+            url = build_tg_msg_url(src_cid, mid, username) if allow_tg_links and mid > 0 else ""
+            chat_items.append(_link(label, url))
         elif kind == "web_url":
             u = str(ent.get("url") or "").strip()
             if not u or f"url:{u}" in seen:

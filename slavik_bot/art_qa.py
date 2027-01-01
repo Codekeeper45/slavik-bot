@@ -40,6 +40,7 @@ class ArtQa(ArtCore):
         order_context: str = "",
         intent: str = "",
         is_sticker: bool = False,
+        report_out: Optional[dict[str, Any]] = None,
     ) -> tuple[bool, str]:
         """Visual self-check of a generated image against the request, the Prompt Master checklist, EVERY reference,
         and explicit multi-person participant completeness (`expected_people` / `unverified_people`, #2073-2075).
@@ -49,7 +50,7 @@ class ArtQa(ArtCore):
 
         if readback is not None:
             readback.clear()
-        checks = [str(c).strip() for c in (checklist or []) if str(c).strip()][:20]
+        checks = [str(c).strip() for c in (checklist or []) if str(c).strip()]
         refs = list(ref_images or [])
         labels = list(ref_labels or [])
         # Programmatic NOOP_EDIT detector: catch identical/untouched edit outputs immediately before LLM QA!
@@ -82,7 +83,7 @@ class ArtQa(ArtCore):
                     )
         exp_p = [str(p).strip() for p in (expected_people or []) if str(p).strip()]
         unv_p = [str(p).strip() for p in (unverified_people or []) if str(p).strip()]
-        ref_notes_q = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:1400]
+        ref_notes_q = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:6000]
         zoom_crops = await asyncio.to_thread(_build_qa_zoom_crops, img_bytes)
         quad_grid: Optional[tuple[str, bytes, str]] = None
         if not zoom_crops and not is_sticker:
@@ -211,7 +212,7 @@ class ArtQa(ArtCore):
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             slot = ref_slots[i] if (ref_slots and i < len(ref_slots)) else i + 1
-            content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl[:1100]}"})
+            content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl}"})
             content.append(await asyncio.to_thread(_facade._vision_part, raw_r, mime_r, 896, 84))
         qa_models = build_vision_fallback_chain(
             vision_model,
@@ -238,6 +239,8 @@ class ArtQa(ArtCore):
                 )
                 break
             except Exception as e_qa:
+                if report_out is not None:
+                    report_out.setdefault("failures", []).append({"model": qa_mdl, "error": type(e_qa).__name__})
                 last_qa_err = e_qa
                 log.warning("Visual QA candidate %s failed: %s", qa_mdl, e_qa)
         _missing_alpha_msg = (
@@ -252,6 +255,9 @@ class ArtQa(ArtCore):
         try:
             txt = str(res.get("content") or "")
             j = _extract_json_obj(txt)
+            if report_out is not None:
+                report_out.update(model=res.get("model") or qa_mdl, report=j if j is not None else txt,
+                                  usage=res.get("usage"))
             if j is not None:
                 # Never silently default a missing `ok` field in malformed JSON to True (treat as qa_skipped!)
                 if "ok" not in j or j.get("ok") is None:

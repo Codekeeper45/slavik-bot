@@ -466,6 +466,11 @@ class Recorder:
             WHERE ts<? AND (steps_json!='[]' OR trigger_text!='' OR final_text!='' OR reasoning_preview!='')""",
             (now - 14 * DAY,),
         )
+        for table, stamp in (("art_specs", "created_at"), ("art_attempts", "started_at")):
+            await con.execute(
+                f"DELETE FROM {table} WHERE (chat_id > 0 AND {stamp} < ?) OR (chat_id <= 0 AND {stamp} < ?)",
+                (now - 3 * DAY, now - 14 * DAY),
+            )
         await con.execute(
             """UPDATE art_generations SET raw_request='', scene_prompt='', ref_notes='', refs_json='[]',
                participants_json='[]', plan_json='{}', chain_spec_json='[]'
@@ -594,12 +599,9 @@ class Recorder:
                 return
             if not art_dir.is_dir():
                 return
+            from .art_originals import unlink_original
             for m in target_mids:
-                for p in art_dir.glob(f"{int(target_cid)}_{int(m)}.*"):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                unlink_original(art_dir, target_cid, m)
 
         if mids:
             gone = {int(m) for m in mids if int(m) > 0}
@@ -657,9 +659,18 @@ class Recorder:
                 has_visual_log = await (await con.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sent_media_log'"
                 )).fetchone()
-                for i in range(0, len(sc_list), 400):
-                    ch = sc_list[i : i + 400]
+                for i in range(0, len(sc_list), 200):
+                    ch = sc_list[i : i + 200]
                     ph = ",".join("?" for _ in ch)
+                    await con.execute(
+                        f"""DELETE FROM art_attempts WHERE chat_id=? AND
+                        (source_msg_id IN ({ph}) OR delivered_msg_id IN ({ph}) OR (job_id,revision) IN
+                        (SELECT job_id,revision FROM art_specs WHERE chat_id=? AND
+                         (source_msg_id IN ({ph}) OR delivered_msg_id IN ({ph}))))""",
+                        [int(cid), *ch, *ch, int(cid), *ch, *ch])
+                    await con.execute(
+                        f"DELETE FROM art_specs WHERE chat_id=? AND (source_msg_id IN ({ph}) OR delivered_msg_id IN ({ph}))",
+                        [int(cid), *ch, *ch])
                     await con.execute(f"DELETE FROM delivery_receipts WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
                     if has_visual_log:
                         await con.execute(f"DELETE FROM sent_media_log WHERE chat_id=? AND msg_id IN ({ph})", [int(cid), *ch])
@@ -670,7 +681,12 @@ class Recorder:
                 "ON CONFLICT(chat_id, msg_id) DO UPDATE SET erased_at=excluded.erased_at",
                 (int(cid), now),
             )
+            for table in ("art_attempts", "art_specs"):
+                await con.execute(f"DELETE FROM {table} WHERE ?=0 OR chat_id=?", (int(cid), int(cid)))
             if int(cid) == 0:
+                cur = await con.execute("SELECT chat_id, msg_id FROM art_generations")
+                for target, mid in await cur.fetchall():
+                    _unlink_originals(target, {mid})
                 await con.execute("DELETE FROM art_generations")
                 try:
                     await con.execute("DELETE FROM sent_media_log")

@@ -174,6 +174,7 @@ async def _art_sources(ctx, args, raw_ids):
     if default != here and default not in allowed or group and (group >= 0 or group not in allowed):
         raise ValueError("Нет доступа к общей группе.")
     mapping = {}
+    pairs = []
     for value in raw_ids:
         prefix, sep, number = str(value).strip().rpartition(":")
         mid = int(number.strip().lstrip("#"))
@@ -191,10 +192,9 @@ async def _art_sources(ctx, args, raw_ids):
                 src = here
         if src != here and src not in allowed:
             raise ValueError(f"Доступ к референсу из чата {src} запрещён.")
-        if mid in mapping and mapping[mid] != src:
-            raise ValueError("Одинаковый ID указан для разных чатов.")
-        mapping[mid] = src
-    return list(mapping), mapping, allowed, group
+        pairs.append((src, mid))
+        mapping.setdefault(mid, src)
+    return [mid for _, mid in pairs], mapping, allowed, group, pairs
 
 
 def _ref_label(chat, mid):
@@ -937,11 +937,12 @@ class ToolDispatchMixin:
                 ref_urls: list[str] = []
                 p_raw: list[str] = []
                 ref_msg_ids_clean: list[int] = []
+                ref_msg_pairs = []
                 ref_msg_chat_map: dict[int, int] = {}
                 allowed_ref_cids = []
                 participant_chat = 0
                 include_sender_av_arg = False
-                ref_notes = str(args.get("ref_notes") or "").strip()[:1400]
+                ref_notes = str(args.get("ref_notes") or "").strip()[:6000]
                 edit_mode_arg = bool(args.get("edit_mode", False))
 
                 inputs = []
@@ -971,7 +972,7 @@ class ToolDispatchMixin:
                     ref_urls = [str(u).strip() for u in raw_urls if str(u).strip().startswith(("http://", "https://"))]
                     p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()]
                     try:
-                        ref_msg_ids_clean, ref_msg_chat_map, allowed_ref_cids, participant_chat = await _art_sources(c, args, raw_msg_ids)
+                        ref_msg_ids_clean, ref_msg_chat_map, allowed_ref_cids, participant_chat, ref_msg_pairs = await _art_sources(c, args, raw_msg_ids)
                     except (TypeError, ValueError) as exc:
                         set_call_ok(False)
                         return f"Ошибка: {exc}"
@@ -991,6 +992,7 @@ class ToolDispatchMixin:
                             r_row = await c.db.get_message_by_id(c.chat_id, int(c.reply_to_id))
                             if r_row and str(r_row.get("media_type") or "").lower() in ("photo", "фото", "sticker", "стикер", "картинка-файл"):
                                 ref_msg_ids_clean.append(int(c.reply_to_id))
+                                ref_msg_pairs.append((int(c.chat_id), int(c.reply_to_id)))
                         except Exception:
                             pass
 
@@ -1009,6 +1011,7 @@ class ToolDispatchMixin:
                         chat_id=c.chat_id, user_id=c.sender_id, raw_request=prompt, participant_names=p_raw,
                         inputs=inputs, edit_box=edit_box, pack=pack, size=size,
                         ref_msg_chat_map={str(k): v for k, v in ref_msg_chat_map.items()},
+                        ref_msg_pairs=ref_msg_pairs,
                         participant_chat_id=participant_chat,
                         ref_msg_ids=ref_msg_ids_clean, ref_media_ids=media_ids, ref_urls=ref_urls,
                     )
@@ -1024,7 +1027,7 @@ class ToolDispatchMixin:
                 ))
                 if not q.allowed:
                     return f"ОТКАЗ_ПО_ЛИМИТУ ({c.sender_name}): {format_quota_denial_reason(q)}"
-                refs_planned = ([_ref_label(ref_msg_chat_map.get(mid, c.chat_id), mid) for mid in ref_msg_ids_clean]
+                refs_planned = ([_ref_label(src, mid) for src, mid in ref_msg_pairs]
                                 + [f"сейф#{mid}" for mid in media_ids]
                                 + [f"веб-реф ({url[:45]})" for url in ref_urls]
                                 + [f"аватар {e['name']}" for e in inputs]
@@ -1060,6 +1063,7 @@ class ToolDispatchMixin:
                     ref_urls=ref_urls,
                     refs_planned=refs_planned, inputs=inputs, pack=pack, size=size,
                     edit_box=edit_box, mask_bytes=mask_bytes,
+                    ref_msg_pairs=ref_msg_pairs,
                     ref_msg_chat_map=(ref_msg_chat_map or None),
                     participant_chat_id=participant_chat,
                     allowed_ref_chat_ids=(allowed_ref_cids or None),
@@ -1118,17 +1122,15 @@ class ToolDispatchMixin:
                 raw_msg_src_s = list(args.get("ref_msg_sources") or [])
                 if raw_msg_src_s:
                     raw_msg_s = list(raw_msg_s) + [s for s in raw_msg_src_s if s not in raw_msg_s]
-                if len(raw_msg_s) > 2 or len(raw_mids_s) > 2 or len(raw_urls_s) > 2:
-                    return "Ошибка: для стикеров можно передать не больше 2 элементов в каждом из списков ref_msg_ids/ref_media_ids/ref_urls."
                 media_ids: list[int] = []
                 for x in raw_mids_s:
                     xs = str(x).strip().lstrip("#")
                     if xs.isdigit() and await self._get_visible_media(int(xs)):
                         media_ids.append(int(xs))
                 ref_urls = [str(u).strip() for u in raw_urls_s if str(u).strip().startswith(("http://", "https://"))]
-                p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()][:3]
+                p_raw = [str(x)[:64] for x in (args.get("participant_names") or []) if str(x).strip()]
                 try:
-                    ref_msg_ids_s, stk_ref_chat_map, stk_allowed_cids, participant_chat = await _art_sources(c, args, raw_msg_s)
+                    ref_msg_ids_s, stk_ref_chat_map, stk_allowed_cids, participant_chat, ref_msg_pairs = await _art_sources(c, args, raw_msg_s)
                 except (TypeError, ValueError) as exc:
                     set_call_ok(False)
                     return f"Ошибка: {exc}"
@@ -1165,6 +1167,7 @@ class ToolDispatchMixin:
                     ref_urls=ref_urls,
                     custom_pack_title=str(args.get("custom_pack_title") or "").strip()[:60],
                     thread_id=int(c.delivery_topic or 0),
+                    ref_msg_pairs=ref_msg_pairs,
                     ref_msg_chat_map=(stk_ref_chat_map or None),
                     participant_chat_id=participant_chat,
                     allowed_ref_chat_ids=(stk_allowed_cids or None),
@@ -1179,7 +1182,7 @@ class ToolDispatchMixin:
                 if isinstance(renderer.target, ProjectTarget):
                     return await renderer.project_result(c, job)
                 return (
-                    (", ".join(_ref_label(src, mid) for mid, src in stk_ref_chat_map.items()) + " " if stk_ref_chat_map else "")
+                    (", ".join(_ref_label(src, mid) for src, mid in ref_msg_pairs) + " " if stk_ref_chat_map else "")
                     + f"Фоновая генерация сета из {cnt} стикеров #{job.job_id} запущена. "
                     "В чате ещё ничего не отправлено — дай ОДИН короткий живой ответ (1 фраза без штампов «варится/вывалю»), что взял в работу."
                 )

@@ -49,6 +49,7 @@ class ArtStickers(ArtReferences, ArtQa):
         ref_urls: Optional[list[str]] = None,
         custom_pack_title: str,
         thread_id: int = 0,
+        ref_msg_pairs: Optional[list[tuple[int, int]]] = None,
         ref_msg_chat_map: Optional[dict[int, int]] = None,
         participant_chat_id: int = 0,
         allowed_ref_chat_ids: Optional[list[int]] = None,
@@ -61,7 +62,7 @@ class ArtStickers(ArtReferences, ArtQa):
         t0 = time.monotonic()
         from .llm import current_ihkdev_safety_scope
         if effective_allow_nsfw is None:
-            effective_allow_nsfw = await self._effective_allow_nsfw(chat, ref_msg_chat_map, ref_media_ids)
+            effective_allow_nsfw = await self._effective_allow_nsfw(chat, ref_msg_chat_map, ref_media_ids, ref_msg_pairs=ref_msg_pairs)
         allow_nsfw = bool(effective_allow_nsfw or chat.get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"])
         chat = {**chat, "allow_nsfw": int(allow_nsfw)}
         _ref_cmap_s = {int(k): int(v) for k, v in (ref_msg_chat_map or {}).items()}
@@ -93,7 +94,7 @@ class ArtStickers(ArtReferences, ArtQa):
 
             slots: list[int] = []
             number = 0
-            explicit_visual_req = bool((ref_msg_ids or []) or (ref_media_ids or []) or (ref_urls or []))
+            explicit_visual_req = bool(ref_msg_pairs or (ref_msg_ids or []) or (ref_media_ids or []) or (ref_urls or []))
             catalog = self._avatar_catalog(client, job.chat_id)
             if include_sender_avatar:
                 entry = {"kind": "avatar", "name": job.user_name, "username": ""}
@@ -106,7 +107,7 @@ class ArtStickers(ArtReferences, ArtQa):
                     sheet_ref_entries.append(entry)
                     seen_uids.add(job.user_id)
 
-            for pname in participant_names[:3]:
+            for pname in participant_names:
                 resolved = await self._resolve_participant_across_chats(client, participant_chat_id or job.chat_id, str(pname), () if participant_chat_id else _allowed_rcids_s)
                 if resolved and int(resolved[0]) not in seen_uids:
                     uid_r, name_r, uname_r = resolved
@@ -121,11 +122,8 @@ class ArtStickers(ArtReferences, ArtQa):
                         seen_uids.add(uid_r)
 
             visual_start = number
-            for mid in ref_msg_ids[:2]:
-                if len(ref_images) >= 5:
-                    break
+            for _src_cid_s, mid in ref_msg_pairs or [(_ref_cmap_s.get(m, job.chat_id), m) for m in ref_msg_ids]:
                 number += 1
-                _src_cid_s = int(_ref_cmap_s.get(int(mid), job.chat_id))
                 try:
                     raw_m = None
                     sn = None
@@ -145,9 +143,7 @@ class ArtStickers(ArtReferences, ArtQa):
                 except Exception:
                     pass
 
-            for mv_id in ref_media_ids[:2]:
-                if len(ref_images) >= 5:
-                    break
+            for mv_id in ref_media_ids:
                 number += 1
                 it = await self._get_visible_media_for_job(int(mv_id), job.chat_id, _allowed_rcids_s)
                 if it and it.get("file_path") and Path(it["file_path"]).is_file():
@@ -159,14 +155,13 @@ class ArtStickers(ArtReferences, ArtQa):
                         ref_labels.append(f"Reference image #{number} is from this chat's visual gallery ({it.get('title','')}).")
                         sheet_ref_entries.append({
                             "kind": "vault",
+                            "chat_id": int(it.get("chat_id") or job.chat_id),
                             "media_id": int(mv_id),
                             "source_msg_id": int(it.get("source_msg_id") or 0),
                             "title": str(it.get("title") or "")[:35],
                         })
 
-            for rurl in (ref_urls or [])[:2]:
-                if len(ref_images) >= 5:
-                    break
+            for rurl in (ref_urls or []):
                 number += 1
                 got_r = await self._download_safe_ref_url(str(rurl), allow_nsfw=allow_nsfw, label="sticker_set_ref_url")
                 if got_r:
@@ -207,7 +202,7 @@ class ArtStickers(ArtReferences, ArtQa):
             sheet_ar = "3:2" if cols == 3 else "1:1"
 
             sheet_bytes, mime = await _call_generate_image(
-                self.llm, sheet_prompt, ref_images=ref_images, model=img_model,
+                self.llm, sheet_prompt, ref_images=ref_images, model=img_model, ref_entries=sheet_ref_entries,
                 allow_nsfw=allow_nsfw, aspect_ratio=sheet_ar,
             )
             qa_verdict_sh = "off"
@@ -247,7 +242,7 @@ class ArtStickers(ArtReferences, ArtQa):
                                 f"{hint_sh}; pure solid #FFFFFF white background everywhere, NEVER gray backdrop",
                                 edit_mode=False,
                             ),
-                            ref_images=ref_images, model=img_model,
+                            ref_images=ref_images, model=img_model, ref_entries=sheet_ref_entries,
                             allow_nsfw=allow_nsfw, aspect_ratio=sheet_ar,
                         )
                     except Exception as sh_rep_e:
@@ -371,9 +366,10 @@ class ArtStickers(ArtReferences, ArtQa):
                     f"🎨 Нарисовал и нарезал <b>{len(sliced_webps)} стикеров</b> (кинул файлами выше), "
                     f"но залить их в официальный пак Telegram сейчас не вышло{reason_tail}"
                 )
-            from .tool_domains.batch_helpers import format_art_refs_caption
+            from .tool_domains.batch_helpers import format_art_refs_caption, art_source_usernames
             _sheet_refs_html = format_art_refs_caption(
                 sheet_ref_entries,
+                chat_usernames=await art_source_usernames(self.db, sheet_ref_entries, job.chat_id),
                 chat_id=job.chat_id,
                 chat_username=str(chat.get("username") or ""),
                 allow_tg_links=allow_links,
@@ -475,7 +471,7 @@ class ArtStickers(ArtReferences, ArtQa):
                     job.chat_id, job.user_id, (sent_ids[0] if sent_ids else 0),
                     sliced_webps[0], "image/webp",
                     title=f"Сет стикеров: {raw_request[:100]}",
-                    tags=", ".join(filter(None, ["стикер", "сет", *participant_names[:3]])),
+                    tags=", ".join(filter(None, ["стикер", "сет", *participant_names])),
                     desc=f"Сет из {len(sliced_webps)} стикеров ({pack_title}): {raw_request[:220]}",
                     kind="sticker",
                 )

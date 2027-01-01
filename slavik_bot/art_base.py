@@ -831,7 +831,7 @@ class ArtJob:
     pause_gate: Optional[asyncio.Event] = field(default=None, repr=False)
     receipt_ids: list[int] = field(default_factory=list)
     avatars: Optional[dict] = None
-    qa_status: str = ""  # passed | passed_with_notes | failed | skipped | off
+    qa_status: str = ""  # passed | passed_with_notes | failed | unverified | off
 
     def touch(self, status: Optional[str] = None) -> None:
         self.last_heartbeat_at = time.time()

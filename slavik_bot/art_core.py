@@ -37,8 +37,8 @@ class ArtCore:
         self._task_specs: dict[asyncio.Task, tuple[ArtJob, dict[str, Any]]] = {}
         self._persist_lock = asyncio.Lock()
         self._draining = False
-        self._art_orig_cache_max_files = 60
-        self._art_orig_cache_max_bytes = 120 * 1024 * 1024
+        self._art_orig_cache_max_files = 250
+        self._art_orig_cache_max_bytes = 500 * 1024 * 1024
         self._ref_bytes_cache: OrderedDict[tuple[int, int], tuple[float, bytes, str]] = OrderedDict()
         self._ref_bytes_cache_max = 48
         self._ref_bytes_cache_ttl = 180.0
@@ -179,11 +179,12 @@ class ArtCore:
             return fallback_model
         return cfg
 
-    async def _effective_allow_nsfw(self, chat, ref_msg_chat_map, ref_media_ids):
+    async def _effective_allow_nsfw(self, chat, ref_msg_chat_map, ref_media_ids, *, ref_msg_pairs=None):
         from .llm import current_ihkdev_safety_scope
         if chat.get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"]:
             return True
         cids = {int(c) for c in (ref_msg_chat_map or {}).values() if int(c or 0) < 0}
+        cids.update(int(c) for c, _ in ref_msg_pairs or () if int(c) < 0)
         try:
             for media_id in ref_media_ids or ():
                 item = await self.db.get_media_item(int(media_id))
