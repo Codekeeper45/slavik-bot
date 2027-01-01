@@ -283,12 +283,11 @@ def test_build_vision_fallback_chain_adds_google_flash_lite_and_sol_luna():
     assert ch_no_g[:3] == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"]
     assert not any("gemini" in m for m in ch_no_g)
 
-    # With official google keys -> includes gemini-3.5-flash-lite right after primary (SFW) and after CliProxy (NSFW)
+    # With official google keys the free flash-lite stays as the wide safety net, behind the strong CLIProxy trio:
+    # on the picture exam of 01.01 it noticed 2 bad renders of 5, gpt-6.1-terra all 5.
     st_g = Settings(cliproxy_api_key="cp", openrouter_api_key="or", google_genai_api_keys=("g1", "g2"))
     ch_sfw = build_vision_fallback_chain("gpt-6.1-terra", aux_model="gemini-3.5-flash-lite", allow_nsfw=False, settings=st_g)
-    assert ch_sfw[0] == "gpt-6.1-terra"
-    assert ch_sfw[1] == "gemini-3.5-flash-lite"
-    assert "gpt-6.2-sol" in ch_sfw and "gpt-6-luna" in ch_sfw
+    assert ch_sfw[:4] == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna", "gemini-3.5-flash-lite"]
 
     ch_nsfw = build_vision_fallback_chain("gpt-6.1-terra", allow_nsfw=True, settings=st_g)
     assert ch_nsfw[:3] == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"]

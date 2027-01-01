@@ -10,23 +10,26 @@ log = logging.getLogger("slavik.image")
 
 # Image fallback pools (Codex GPT-Image + xAI Grok). Every Gemini on CLIProxy runs on Embro's Antigravity account, and
 # he does not use it there because the account can be banned (22.12): no automatic fallback may pick one by itself.
+# Embro 01.01: CLIProxy pictures first, IHKDEV only as the spare. `flare` is the small fast model of the family, so it goes last in its group.
 FALLBACK_REF_IMAGE_MODELS = (
-    "gpt-image-2.6-flare",
     "gpt-image-2.6",
     "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
     "gpt-image-2.5",
     "gpt-image-2",
+    "custom/gpt-image-2.6-sunburst",
     "custom/gpt-image-2.5-sunburst",
     "custom/gpt-image-2",
     "custom/gpt-image-2.5-flare",
 )
 FALLBACK_TEXT_IMAGE_MODELS = (
-    "gpt-image-2.6-flare",
     "gpt-image-2.6",
     "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2.5",
+    "custom/gpt-image-2.6-sunburst",
     "grok-imagine-image-2.0",
     "grok-imagine-image-quality",
-    "gpt-image-2.5",
     "custom/gpt-image-2.5-sunburst",
     "custom/gpt-image-2",
     "custom/gpt-image-2.5-flare",
@@ -137,7 +140,10 @@ def build_vision_fallback_chain(
 ) -> list[str]:
     """Build a deduplicated cross-provider vision candidate chain so a single provider 429/502
     NEVER drops Art Director or Visual QA into blind text-only mode.
-    Orders cross-provider vision fallbacks ahead of a same-provider aux model, and respects cooldowns."""
+
+    Strong eyes first: the chosen model, then the CLIProxy trio, and only then the cheap helpers. On the picture exam of 01.01
+    (5 bad renders, 4 good ones) `gemini-3.5-flash-lite` noticed 2 bad ones and `gpt-6.1-terra` all 5, yet the cheap model stood
+    second here and directed 17 of 23 live orders. It stays in the chain as the wide safety net it was added for (v37.6.2)."""
     raw: list[str] = []
     seen: set[str] = set()
 
@@ -154,8 +160,6 @@ def build_vision_fallback_chain(
     a_is_weak_vlm = "deepseek" in a_clean.lower()
 
     _add(p_clean)
-    if a_clean and not a_same_provider and not a_is_weak_vlm:
-        _add(a_clean)
 
     has_openrouter = bool(getattr(settings, "openrouter_api_key", "")) if settings is not None else False
     has_opencode = bool(getattr(settings, "opencode_go_api_key", "")) if settings is not None else False
@@ -166,26 +170,25 @@ def build_vision_fallback_chain(
         or (getattr(llm, "custom_base_url", "") and getattr(llm, "custom_api_key", ""))
     )
 
-    # Direct official Google GenAI Free Tier pool (never CLIProxy/Antigravity) when official keys are configured.
-    if has_google and not allow_nsfw:
-        _add("gemini-3.5-flash-lite")
+    # No CLIProxy Gemini here: bare `gemini-*` ONLY enters the chain when `has_google` (official API keys) is True.
+    if has_cliproxy:
+        for cand in ("gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"):
+            _add(cand)
+
+    if a_clean and not a_same_provider and not a_is_weak_vlm:
+        _add(a_clean)
 
     # Strong OpenCode Go multimodal fallbacks: Qwen3.8-Flash (crisp OCR/details) -> Muse Ember 1.1 (fast, $60/mo pool).
     if has_opencode and not (llm is not None and hasattr(llm, "is_opencode_go_cooled") and llm.is_opencode_go_cooled()):
         _add("opencode-go/qwen3.8-flash")
         _add("opencode-go/muse-ember-1.1")
 
-    # CliProxy multimodal pool (gpt-6.1-terra -> gpt-6.2-sol -> gpt-6-luna) + OpenRouter backup.
-    # No CLIProxy Gemini here: bare `gemini-*` ONLY enters the chain when `has_google` (official API keys) is True.
-    for cand in ("gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna", "openrouter/meta/muse-ember-1.1"):
-        if cand.startswith("openrouter/") and not has_openrouter:
-            continue
-        if not cand.startswith(("openrouter/", "opencode-go/")) and not has_cliproxy:
-            continue
-        _add(cand)
-
-    if has_google and allow_nsfw:
+    # Direct official Google GenAI Free Tier pool (never CLIProxy/Antigravity) when official keys are configured.
+    if has_google:
         _add("gemini-3.5-flash-lite")
+
+    if has_openrouter:
+        _add("openrouter/meta/muse-ember-1.1")
 
     if has_custom and not allow_nsfw:
         _add("custom/gpt-6.1-terra")
@@ -374,13 +377,46 @@ def _normalize_aspect_ratio(aspect_ratio: str) -> str:
     return aliases.get(ar, "")
 
 
-def _aspect_ratio_to_openai_size(aspect_ratio: str, *, edit_mode: bool = False, size: str = "") -> str:
+# GPT Image 2 and newer take any size with sides in multiples of 16; the older family knows three canvases only.
+_REAL_RATIO_SIZES = {"16:9": "1536x864", "9:16": "864x1536", "4:3": "1344x1008", "3:4": "1008x1344"}
+_CANVAS_WORDS = {
+    "16:9": "wide 16:9 landscape", "3:2": "3:2 landscape", "4:3": "4:3 landscape", "1:1": "1:1 square",
+    "3:4": "3:4 portrait", "2:3": "2:3 portrait", "9:16": "tall 9:16 portrait",
+}
+
+
+def _ratio(ar: str) -> float:
+    w, h = ar.split(":")
+    return int(w) / int(h)
+
+
+def canvas_words(aspect_ratio: str, size: str = "") -> str:
+    """The requested canvas as one line of the prompt, empty when the model is free to choose.
+
+    The gateway behind CLIProxy picks the canvas from the text and ignores the `size` field: on 01.01 wide orders came back square,
+    and the same orders with this line came back in the asked ratio 3 times of 3."""
+    m = re.fullmatch(r"([1-9]\d*)x([1-9]\d*)", str(size or "").strip().lower())
+    if m:
+        # Proportions only: the exact pixels travel in the `size` field, and a server that refuses them must not read them here.
+        shape = int(m[1]) / int(m[2])
+        near = min(_CANVAS_WORDS, key=lambda ar: abs(_ratio(ar) / shape - 1))
+        if abs(_ratio(near) / shape - 1) > 0.03:
+            return f"Canvas: {shape:.2f}:1 {'landscape' if shape > 1 else 'portrait'}."
+        aspect_ratio = near
+    words = _CANVAS_WORDS.get(_normalize_aspect_ratio(aspect_ratio), "")
+    return f"Canvas: {words}." if words else ""
+
+
+def _aspect_ratio_to_openai_size(aspect_ratio: str, *, edit_mode: bool = False, size: str = "", real_ratio: bool = False) -> str:
     value = (size or "").strip().lower()
-    if value:
-        if value != "auto" and not re.fullmatch(r"[1-9]\d*x[1-9]\d*", value):
-            raise ValueError("size: auto or WIDTHxHEIGHT")
-        return value
     ar = _normalize_aspect_ratio(aspect_ratio)
+    if value and value != "auto" and not re.fullmatch(r"[1-9]\d*x[1-9]\d*", value):
+        raise ValueError("size: auto or WIDTHxHEIGHT")
+    # `auto` means "no exact pixels", it must not cancel a ratio that was asked for (#839680 came out 1312x1199 instead of 2:3).
+    if value and not (value == "auto" and ar not in ("", "auto")):
+        return value
+    if real_ratio and ar in _REAL_RATIO_SIZES:
+        return _REAL_RATIO_SIZES[ar]
     if ar in ("16:9", "3:2", "4:3"):
         return "1536x1024"
     if ar in ("9:16", "2:3", "3:4"):

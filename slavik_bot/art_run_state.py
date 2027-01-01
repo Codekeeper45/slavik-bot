@@ -81,7 +81,6 @@ class ArtRun:
     plan_checklist: list[str] = field(init=False)
     gen_ref_indexed: list[str] = field(init=False)
     in_place_ref_labels: list[str] = field(init=False)
-    in_place_scene_prompt: str = field(init=False)
 
     # Render
     eff_aspect_ratio: str = field(init=False)

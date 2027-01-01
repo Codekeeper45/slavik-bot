@@ -122,7 +122,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         if report is not None:
             if gaps:
                 report["missing_refs"] = gaps
-            report["avatars"] = {"loaded": refs.loaded, "unresolved": refs.unresolved}
+            report["avatars"] = {"loaded": refs.loaded, "unresolved": refs.unresolved, "reasons": refs.reasons}
         if use_prompt_master:
             _sync_prefs_note = ""
             _sync_dossier_ctx: list[str] = []
@@ -144,6 +144,8 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                 lessons=[await self._art_defaults(chat_id, user_id, True, topic_id=topic_id)],
                 dossier_context=_sync_dossier_ctx,
             )
+            if edit_mode and plan.get("base_mismatch"):
+                raise RuntimeError(f"исходник не тот: {plan['base_mismatch']}")
         else:
             style_prefix = await self.db.get_setting("art_style_prefix", "")
             defaults = await self._art_defaults(chat_id, user_id, False, topic_id=topic_id)

@@ -3,8 +3,38 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 from .reference_boards import reference_board
+
+
+# Only protocol indices: "Image #5", "reference 5", "Images 2, 3 and 5", "Reference images 6 through 25". Never message IDs or 16:9.
+_ONE_REF_RE = re.compile(r"(?i)\b((?:image|ref(?:erence)?)(?:\s*#\s*|\s+))(\d+)\b(?!:\d)")
+_REF_LIST_RE = re.compile(
+    r"(?i)\b(?:reference\s+images|images|references|refs)\s*((?:#|(?<=\s))\s*\d+"
+    r"(?:\s*(?:,\s*(?:and\b)?|and\b|&|through\b|to\b|[-–—])\s*#?\d+)*)\b(?!:\d)"
+)
+_REF_SPAN_RE = re.compile(r"(?i)#?(\d+)(?:\s*(?:through\b|to\b|[-–—])\s*#?(\d+))?")
+
+
+def remap_ref_numbers(text: str, name: Callable[[list[int]], str], one: Optional[Callable[[re.Match], str]] = None) -> str:
+    """Rename reference numbers in a prompt. `name` gets every number of one mention, a range comes expanded.
+
+    Until 01.01 only the singular form was renamed, so "Reference images 6 through 25" kept its old numbers after the pictures were
+    packed into boards, and the art sent the model to references that were not there."""
+    def _list(match: re.Match) -> str:
+        nums: list[int] = []
+        for lo, hi in _REF_SPAN_RE.findall(match[1]):
+            a, b = int(lo), int(hi or lo)
+            nums += range(a, b + 1) if a <= b < a + 100 else [a, b]
+        return name(list(dict.fromkeys(nums)))
+
+    parts, pos = [], 0
+    single = one or (lambda match: name([int(match[2])]))
+    for match in _REF_LIST_RE.finditer(text):
+        parts += [_ONE_REF_RE.sub(single, text[pos:match.start()]), _list(match)]
+        pos = match.end()
+    return "".join(parts) + _ONE_REF_RE.sub(single, text[pos:])
 
 
 @dataclass(frozen=True)
@@ -101,15 +131,23 @@ class ReferencePlan:
             for idx, tile_id in zip(group, ids):
                 mapping[idx + 1] = dict(physical_slot=pos, board_id=board_id, tile_id=tile_id if board_id else "")
         if boards:
-            def replace(match):
+            def one(match):
                 slot = mapping.get(int(match[2]))
                 if not slot:
                     return match[0]
                 tile = " tile " + slot["tile_id"] if slot["tile_id"] else ""
                 return f"{match[1]}{slot['physical_slot']}{tile}"
 
-            # Only remap protocol indices, never message IDs or other numbers in the brief.
-            prompt = re.sub(r"(?i)\b((?:image|ref(?:erence)?)(?:\s*#\s*|\s+))(\d+)\b", replace, prompt)
+            def name(nums):
+                # Pictures on one board are named together: "Image #4 tiles A06, A07, A08, Image #5".
+                spots: dict[int, list[str]] = {}
+                for n in nums:
+                    slot = mapping.get(n)
+                    spots.setdefault(slot["physical_slot"] if slot else n, []).extend([slot["tile_id"]] if slot and slot["tile_id"] else [])
+                return ", ".join(f"Image #{spot}" + (f" tile{'s' if len(tiles) > 1 else ''} {', '.join(tiles)}" if tiles else "")
+                                 for spot, tiles in spots.items())
+
+            prompt = remap_ref_numbers(prompt, name, one)
             prompt += "\n" + "\n".join(
                 f"Image #{b['physical_slot']} ({b['board_id']}): " + " | ".join(t["label"] for t in b["tiles"])
                 for b in boards

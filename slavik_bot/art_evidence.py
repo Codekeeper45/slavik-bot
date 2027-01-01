@@ -211,13 +211,18 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     if (chat or {}).get("allow_nsfw") or current_ihkdev_safety_scope()["allow_nsfw"]:
         cands = [m for m in cands if not is_ihkdev_strict_model(m)]
 
+    # An adviser that hung through its whole turn is left alone for ten minutes: in the week before 01.01 the configured model timed out
+    # on 7 orders of 8, and the director stood waiting for it every time.
+    slow: dict[str, float] = getattr(llm, "_art_adviser_slow", None) or {}
+    cands = [m for m in cands if time.monotonic() >= slow.get(m.lower(), 0.0)]
+
     sys_prompt = (
         "Ты — креативный режиссёр визуальных сцен (в паре с арт-директором: он выверит рефы и анатомию, а градус и вкус кадра задаёшь ты). "
         "Дай пару идей кадра под заказ: ровно 2, РАЗНЫЕ и законченные, по 3–4 фразы, вместе 900–1200 знаков. "
         "Без вступления, ИИ-штампов и позирования в камеру; обе идеи доведи до точки.\n"
         "В каждой идее:\n"
-        "(а) острый эмоциональный или комедийный контраст и яркое физическое действие в пик момента: кто как принимает случившееся и что почувствует зритель (жалость, абсурд, неловкость, триумф, прищуренный хохот — без дежурных вежливых улыбок);\n"
-        "(б) узнаваемый культовый предмет или деталь темы, и герой ими занят: не убегай от очевидного ради ложной оригинальности — плюс 2–3 живые обжитые бытовые детали места (бельё, горшки, посуда, крошки, пар);\n"
+        "(а) острый эмоциональный или комедийный контраст и яркое физическое действие в пик момента: кто как принимает случившееся и что почувствует зритель (жалость, абсурд, неловкость, триумф, прищуренный хохот — без дежурных вежливых улыбок). Тихий заказ оставь тихим: его держат пауза, расстояние, пустое место и взгляд не туда;\n"
+        "(б) узнаваемый культовый предмет или деталь темы, и герой ими занят: не убегай от очевидного ради ложной оригинальности — плюс 2–3 детали, которые возможны только в этом месте и в этой истории, а не дежурный уют с лампой, кружкой и паром;\n"
         "(в) живая художественная техника с её фактурой, свет и его источник, ракурс и крупность плана. Стиль, названный в заказе, не меняй.\n"
         "Для многопанельного комикса чередуй планы и ракурсы между кадрами (общий → средний → крупный / через плечо), даже внутри одной комнаты, "
         "и ставь в каждую панель только реально действующих в этом бите героев, без картонных наблюдателей на фоне "
@@ -233,7 +238,8 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
         low_m = mdl.lower()
         is_gem = "gemini-" in low_m
         is_strong = low_m.endswith("/glm-5.4") or low_m == "glm-5.4"
-        eff_reas = "minimal" if is_gem else ("low" if is_strong else "none")
+        # The gpt-6 family answers HTTP 400 to "none" (astra, 01.01).
+        eff_reas = "minimal" if is_gem else ("low" if is_strong or "gpt-" in low_m or "astra" in low_m else "none")
         eff_max = 550 if is_gem else (900 if is_strong else 500)
         per_cap = 16.0 if is_gem else (9.0 if (idx == 0 and len(cands) > 1) else 10.0)
         if idx == 0 and len(cands) > 1:
@@ -272,21 +278,64 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
                 return whole_sentences(txt)
         except Exception as exc:
             _cool_missing_model(llm, mdl, exc)
+            if "Timeout" in type(exc).__name__ and eff_to >= 8.0:
+                slow[mdl.lower()] = time.monotonic() + 600.0
+                try:
+                    llm._art_adviser_slow = slow
+                except AttributeError:
+                    pass
             continue
     return ""
 
 
-def unsupported_signs(caption):
-    """Characters the caption font cannot draw, such as most colour emoji."""
+# PT Serif reads as a line under a film still; DejaVu knows far more signs, so it takes the captions PT cannot draw.
+_CAPTION_FONTS = ("PTF55F.ttf", "DejaVuSans.ttf")
+
+
+def _caption_font(caption):
+    """The first font that has every sign of the caption, and the signs even the last one cannot draw."""
     from PIL import ImageFont
 
-    font = ImageFont.truetype("DejaVuSans-Bold.ttf", 24)
-    missing = bytes(font.getmask("\U0010ffff"))
-    return [c for c in dict.fromkeys(caption) if not c.isspace() and bytes(font.getmask(c)) == missing]
+    name, absent = "", []
+    for name in _CAPTION_FONTS:
+        try:
+            font = ImageFont.truetype(name, 24)
+        except OSError:
+            if name == _CAPTION_FONTS[-1]:
+                raise
+            continue
+        missing = bytes(font.getmask("\U0010ffff"))
+        absent = [c for c in dict.fromkeys(caption) if not c.isspace() and bytes(font.getmask(c)) == missing]
+        if not absent:
+            break
+    return name, absent
+
+
+def unsupported_signs(caption):
+    """Characters no caption font can draw, such as most colour emoji."""
+    return _caption_font(caption)[1]
+
+
+def _caption_lines(paragraph, font, limit):
+    """As few lines as fit, of even length, broken after punctuation where possible."""
+    words = paragraph.split(" ")
+    best = [(0.0, [])]
+    for end in range(1, len(words) + 1):
+        options = []
+        for start in range(end):
+            line = " ".join(words[start:end])
+            width = font.getlength(line) / limit
+            if width <= 1 or end - start == 1:
+                mid_phrase = end < len(words) and line[-1:] not in tuple(".,!?…;:—")
+                options.append((best[start][0] + 10 + (1 - width) ** 2 + .2 * mid_phrase, best[start][1] + [line]))
+        best.append(min(options))
+    return best[-1][1]
 
 
 def caption_strip(raw, caption):
-    """Render literal text outside the artwork. Reject missing glyphs and clipped text."""
+    """Render literal text outside the artwork, on a strip that continues its lower edge. Reject missing glyphs and clipped text."""
+    import colorsys
+
     from PIL import ImageDraw, ImageFont
 
     if not caption.strip() or len(caption) > 180 or any(ord(c) < 32 and c != "\n" for c in caption):
@@ -294,32 +343,27 @@ def caption_strip(raw, caption):
     with Image.open(io.BytesIO(raw)) as src:
         img = ImageOps.exif_transpose(src).convert("RGB")
     width, height = img.size
-    if unsupported_signs(caption):
+    font_name, absent = _caption_font(caption)
+    if absent:
         raise ValueError("Шрифт не поддерживает символ в подписи")
-    for size in range(max(14, min(96, width // 16)), 11, -2):
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
-        lines = []
-        for paragraph in caption.split("\n"):
-            line = ""
-            for word in paragraph.split(" "):
-                candidate = (line + " " + word) if line else word
-                if line and font.getlength(candidate) > width * .93:
-                    lines.append(line)
-                    line = word
-                else:
-                    line = candidate
-            lines.append(line)
-        text = "\n".join(lines)
-        left, top, right, bottom = ImageDraw.Draw(img).multiline_textbbox((0, 0), text, font, align="center")
-        if right - left <= width * .95 and bottom - top <= height * .45:
+    for size in range(max(14, min(96, width // 24)), 11, -2):
+        font = ImageFont.truetype(font_name, size)
+        lines = [line for paragraph in caption.split("\n") for line in _caption_lines(paragraph, font, width * .86)]
+        step = round(size * 1.32)
+        if max(map(font.getlength, lines)) <= width * .92 and step * len(lines) <= height * .45:
             break
     else:
         raise ValueError("Подпись не помещается в читаемом размере")
-    pad = max(6, size // 3)
-    out = Image.new("RGB", (width, height + bottom - top + 2 * pad), "#101010")
+    edge = img.crop((0, height * 15 // 16, width, height)).resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+    hue, light, tint = colorsys.rgb_to_hls(*(c / 255 for c in edge))
+    paper, ink = (.94, .14) if light > .7 else (.10, .93)
+    paper, ink = (tuple(round(255 * c) for c in colorsys.hls_to_rgb(hue, level, min(tint, .3))) for level in (paper, ink))
+    pad = round(size * .9)
+    out = Image.new("RGB", (width, height + step * len(lines) + 2 * pad), paper)
     out.paste(img)
-    ImageDraw.Draw(out).multiline_text(((width-right-left)//2, height+pad-top), text,
-                                       fill="white", font=font, align="center")
+    draw = ImageDraw.Draw(out)
+    for i, line in enumerate(lines):
+        draw.text((width / 2, height + pad + step * (i + .5)), line, font=font, fill=ink, anchor="mm")
     buf = io.BytesIO()
     out.save(buf, "PNG")
     with Image.open(io.BytesIO(buf.getvalue())) as check:

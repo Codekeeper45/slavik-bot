@@ -28,7 +28,14 @@ class ArtCall:
     repair_mode: str = "in_place"  # "in_place" | "redraw" | "crop"
     crop_box: Optional[tuple[float, float, float, float]] = None  # normalized [x1, y1, x2, y2] in 0..1
     fix: str = ""   # what to change when redrawing
+    refs: tuple[int, ...] = ()  # references a local repair needs, by their numbers in the order
     say: str = ""   # his caption, may be empty
+
+
+def _ref_numbers(raw: Any) -> tuple[int, ...]:
+    """Reference numbers from his JSON: `[2, "#5"]`, `3` or nothing."""
+    found = (re.fullmatch(r"\s*#?(\d{1,3})\s*", str(x)) for x in (raw if isinstance(raw, (list, tuple)) else [raw]))
+    return tuple(dict.fromkeys(int(m[1]) for m in found if m))
 
 
 def clean_caption(text: Any, limit: int = 280) -> str:
@@ -76,6 +83,8 @@ async def ask_slavik_about_art(
     thread_id: int = 0,
     pixel_diff_pct: Optional[float] = None,
     chain_spec: Optional[list[str]] = None,
+    repair: Optional[dict[str, Any]] = None,
+    no_avatar: Optional[dict[str, str]] = None,
     timeout: float = 95.0,
 ) -> ArtCall:
     """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Failure is distinct from an explicit send decision."""
@@ -106,13 +115,21 @@ async def ask_slavik_about_art(
             lines.append(f"Что ты заказал художнику: «{str(full_order).strip()}»")
         if chain_spec:
             lines.append("Накопленные требования текущей серии правок:\n" + "\n".join(f"- {s[:200]}" for s in chain_spec[:8]))
+        if no_avatar:
+            lines.append("Факт среды: эти люди нарисованы без их аватарки: " + ", ".join(f"{who} ({why})" for who, why in no_avatar.items()) + ".")
         if pixel_diff_pct is not None:
             lines.append(f"Факт среды (попиксельная разница с исходником правки): {pixel_diff_pct:.2f}% пикселей изменились.")
-        lines.append(f"Visual QA сравнил картинку с заказом и указал, ЧТО и ГДЕ сломано (бывает неправ, проверь глазами): «{prob[:950]}»")
+        lines.append(
+            ("Visual QA о двух вариантах" if original_part else "Visual QA сравнил картинку с заказом и указал, ЧТО и ГДЕ сломано")
+            + f" (бывает неправ, проверь глазами): «{prob[:950]}»"
+        )
         if fix_hint:
             lines.append(f"Точечная подсказка ремонта от Visual QA: «{fix_hint[:600]}»")
         if redone:
-            lines.append("Один раз ты её уже переделывал.")
+            lines.append("Один раз ты её уже переделывал" + (
+                f" (`{repair['mode']}`): «{str(repair.get('fix') or '')[:500]}»." if repair else "."))
+            if repair and repair.get("changed_pct") is not None:
+                lines.append(f"Факт среды: переделка изменила {repair['changed_pct']:.1f}% картинки относительно первого варианта.")
         if tail:
             lines.append("Последнее в чате:\n" + tail)
         if can_redo:
@@ -131,7 +148,8 @@ async def ask_slavik_about_art(
                 )
                 + (
                     "\n• redo: отремонтировать до отправки (один раз). Выбирай режим по сути задачи:\n"
-                    "  — `\"in_place\"`: локальная правка одной кисти/пальцев, лица, текста в облаке или мелкой детали БЕЗ смены кадрирования и геометрии сцены;\n"
+                    "  — `\"in_place\"`: локальная правка одной кисти/пальцев, лица, текста в облаке или мелкой детали БЕЗ смены кадрирования и геометрии сцены. "
+                    "Художник получит готовую картинку и твой `fix`, остальное сохраняет как есть; если для починки нужен оригинал лица или вещи, дай номера референсов в `refs`;\n"
                     "  — `\"redraw\"`: перестроение композиции/сетки/масштаба/хиральности или когда предыдущая правка почти не изменила кадр;\n"
                     "  — `\"crop\"`: чистая геометрическая обрезка лишней полосы/рамки/плашки с краёв без перерисовки содержимого (передай `\"crop_box\": [x1, y1, x2, y2]` в долях кадра `0.0..1.0`, где `[0,0]` — левый верх, `[1,1]` — правый низ).\n"
                     "Для `in_place`/`redraw` в `fix` коротко уточни по-английски позитивным визуальным описанием, как должно выглядеть исправленное место (без грубых и триггерных слов)."
@@ -141,7 +159,7 @@ async def ask_slavik_about_art(
             lines.append(
                 "Попытка переделки уже использована — повторный `redo` недоступен, выбранная картинка сейчас уйдёт прямо в чат.\n"
                 + (
-                    "Посмотри на оба варианта (до и после правки) и выбери более удачный."
+                    "Посмотри на оба варианта (до и после правки): починилось ли то, что ты просил, и не пропало ли при этом что-то ещё. Выбери более удачный."
                     if original_part else
                     "Посмотри на итоговую картинку перед отправкой."
                 )
@@ -161,7 +179,8 @@ async def ask_slavik_about_art(
         lines.append(
             'Ответь одной строкой JSON: '
             + ('{"do":"send","say":""}' if can_say else '{"do":"send"}')
-            + (' или {"do":"redo","mode":"in_place|redraw|crop","fix":"…","crop_box":[0,0,1,0.94]}' if can_redo else "")
+            + (' или {"do":"redo","mode":"in_place|redraw|crop","fix":"…","refs":[],"crop_box":[0,0,1,0.94]}' if can_redo else "")
+            + (' или с первым вариантом: {"do":"send","original":true' + (',"say":""}' if can_say else "}") if original_part else "")
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
         if ref_parts:
@@ -247,7 +266,7 @@ async def ask_slavik_about_art(
                 merged_fix = f"{fix_hint} | Additional direction: {slavik_fix}"
             else:
                 merged_fix = fix_hint or slavik_fix or prob
-            return ArtCall(redo=True, repair_mode=rmode, fix=merged_fix[:900])
+            return ArtCall(redo=True, repair_mode=rmode, fix=merged_fix[:900], refs=_ref_numbers(data.get("refs")))
         raw_say = str(data.get("say") or "").strip()
         raw_fix = str(data.get("fix") or "").strip()
         if (not can_redo) and raw_fix and raw_say and raw_say.lower() == raw_fix.lower():

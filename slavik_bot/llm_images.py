@@ -29,6 +29,7 @@ from .llm_base import (
     re,
     time,
 )
+from .image_utils import canvas_words
 from .llm_vision import LLMVision
 
 
@@ -64,11 +65,16 @@ class LLMImages(LLMVision):
         if edit_mode and mdl.lower() in ("gpt-image-2", "custom/gpt-image-2"):
             mdl = "gpt-image-2.6"
         # Rely strictly on the image-generation model's own built-in safety filters (no local regex/suffix gate).
-        safe_prompt = prompt.strip()
         t0_img = time.monotonic()
         norm_ar = _normalize_aspect_ratio(aspect_ratio)
         from .reference_boards import aligned_edit_mask
-        oa_size = _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode, size=size)
+        _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode, size=size)  # a malformed size fails before any call
+        # Some gateways read the canvas from the text only, so the asked ratio goes both as words and as the `size` field.
+        safe_prompt = "\n".join(filter(None, (canvas_words(norm_ar, size), prompt.strip())))
+
+        def _size_for(cand: str) -> str:
+            return _aspect_ratio_to_openai_size(norm_ar, edit_mode=edit_mode, size=size, real_ratio="gpt-image-2" in cand.lower())
+
         qual_val = (quality or "high").strip().lower()
         if qual_val not in ("low", "medium", "high", "xhigh", "max", "auto"):
             qual_val = "high"
@@ -242,6 +248,7 @@ class LLMImages(LLMVision):
             is_gpt_img_2plus = "gpt-image-2" in mdl_low
             is_gpt_img_26 = "gpt-image-2.6" in mdl_low
             form_data: dict[str, str] = {"model": wire_mdl, "prompt": prm, "n": "1"}
+            oa_size = _size_for(cand_mdl)
             if oa_size:
                 form_data["size"] = oa_size
             if is_gpt_img:
@@ -355,6 +362,7 @@ class LLMImages(LLMVision):
             is_gpt_img_26 = "gpt-image-2.6" in mdl_low
             nonlocal actual_size
             payload: dict[str, Any] = {"model": wire_mdl, "prompt": prm, "n": 1}
+            oa_size = _size_for(cand_mdl)
             if oa_size and oa_size != "auto":
                 payload["size"] = oa_size
             elif oa_size == "auto" and is_gpt_img:

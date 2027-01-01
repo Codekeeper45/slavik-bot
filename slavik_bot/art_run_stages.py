@@ -12,6 +12,7 @@ from .art_base import (
     _build_muse_repair_prompt,
     _build_qa_repair_prompt,
     _call_generate_image,
+    _changed_pct,
     _check_noop_edit_diff,
     _has_caption,
     _infer_aspect_ratio_from_bytes,
@@ -70,7 +71,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
     pre_ref_context, run.gaps, run.gaps_en = refs.context, refs.gaps, refs.gaps_en
     run.all_pnames, resolved_uids, run.unresolved_people = refs.names, refs.uids, refs.unresolved
     run.job_avatar_people = list(dict.fromkeys(refs.loaded))
-    run.job.avatars = {"loaded": run.job_avatar_people, "unresolved": run.unresolved_people}
+    run.job.avatars = {"loaded": run.job_avatar_people, "unresolved": run.unresolved_people, "reasons": refs.reasons}
     run.expected_people_all = list(dict.fromkeys(run.job_avatar_people + run.unresolved_people))
 
     # Load requester dossier preferences FIRST (ALWAYS, even when include_sender_avatar=False!)
@@ -173,6 +174,9 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
             order_context=run.order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_defaults,
             creative_ideas=creative_ideas, creative_source=str(run.creative_meta.get("label") or ""),
         )
+        if run.edit_mode and run.plan.get("base_mismatch"):
+            # In #1bdbd72c the director wrote "Image 1 is a cake meme, not the requested card", and the wrong picture was edited anyway.
+            raise RuntimeError(f"исходник не тот: {run.plan['base_mismatch']}")
     else:
         style_prefix = await self.db.get_setting("art_style_prefix", "")
         defaults = await self._art_defaults(run.job.chat_id, run.job.user_id, False, topic_id=run.thread_id or 0)
@@ -243,9 +247,6 @@ async def stage_generation_prompt(self, run: ArtRun) -> None:
     run.in_place_ref_labels = list(run.gen_ref_indexed)
     if run.gaps or any(orig != phys for orig, phys in slot_to_phys.items()):
         run.prompt = _remap_prompt_ref_slots(run.prompt, slot_to_phys)
-        run.in_place_scene_prompt = _remap_prompt_ref_slots(run.scene_prompt, slot_to_phys)
-    else:
-        run.in_place_scene_prompt = run.scene_prompt
     if run.gaps_en:
         run.gen_ref_indexed.append(run.gaps_en)
     if run.gen_ref_indexed:
@@ -270,15 +271,22 @@ async def stage_generation_prompt(self, run: ArtRun) -> None:
     # The agent itself searches, inspects, and selects explicit ref_msg_ids / ref_media_ids / ref_urls / participant_names.
 
 
+_REF_FACTS = ("logical_refs_submitted", "physical_inputs", "mapping", "boards")
+
+
 def _accept_render(run: ArtRun, meta, *, draft_base=False) -> None:
+    """Take the facts of a finished render. `draft_base`: it was drawn over the previous one, whose references stay in the picture,
+    so the repair's own inputs (the draft and, at most, a reference or two) do not replace them."""
     if not meta:
         return
+    if draft_base:
+        meta = {**meta, **{k: run.gen_meta[k] for k in _REF_FACTS if k in run.gen_meta}}
+    else:
+        for entry, placement in zip(run.ref_entries, meta.get("mapping", [])):
+            entry.update(placement)
+        run.job.refs_count = meta.get("physical_inputs", run.job.refs_count)
     run.gen_meta = meta
     run.img_model = run.job.model = meta.get("actual_model") or run.img_model
-    mapping = meta.get("mapping", [])
-    for entry, placement in zip(run.ref_entries, mapping[int(draft_base):]):
-        entry.update(placement)
-    run.job.refs_count = meta.get("physical_inputs", run.job.refs_count)
 
 
 async def _drain_late_clarifications(self, run: ArtRun) -> None:
@@ -294,12 +302,11 @@ async def _drain_late_clarifications(self, run: ArtRun) -> None:
     run.job.raw_request = f"{run.job.raw_request}\nПозднее уточнение: {_late_text}"
     run.prompt = f"{run.prompt}\n\nLATE USER CLARIFICATIONS (must be present): {_late_text}"
     run.scene_prompt = f"{run.scene_prompt}\nLate clarification applied: {_late_text}"
-    run.in_place_scene_prompt = f"{run.in_place_scene_prompt}\nLate clarification applied: {_late_text}"
     run.plan_checklist = list(run.plan_checklist) + [f"Учтено позднее уточнение: {c_i[:160]}" for c_i in _late_clars[:3]]
     _late_edit_prompt = (
         "EDIT MODE — Reference image #1 is the freshly rendered base image. Preserve its characters, composition, "
         "and details, and apply ONLY these late user clarifications cleanly:\n"
-        f"{_late_text}\n\nCurrent order: {run.job.full_order}"
+        f"{_late_text}\n\nReference image #1 already shows the rest of the order (context to read the clarifications, not a task): {run.job.full_order}"
     )
     try:
         _late_refs = [(run.img_bytes, run.mime)] + list(run.ref_images)
@@ -336,7 +343,6 @@ async def stage_render(self, run: ArtRun) -> None:
         _pre_clars = list(run.job.pending_clarifications)
         run.prompt = f"{run.prompt}\n\nUSER MID-FLIGHT CLARIFICATIONS (incorporate cleanly): " + " | ".join(_pre_clars)
         run.scene_prompt = f"{run.scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
-        run.in_place_scene_prompt = f"{run.in_place_scene_prompt}\nMid-flight clarifications: " + " | ".join(_pre_clars)
         run.job.applied_clarifications_count = len(_pre_clars)
     run.job.stage_generation_started = True
     flight.record("art.plan", dict(plan=run.plan, refs=run.ref_entries, labels=run.ref_labels, gen_labels=run.gen_ref_indexed, prompt=run.prompt,
@@ -438,14 +444,15 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 lbl_t = run.ref_labels[idx_rt][:180] if idx_rt < len(run.ref_labels) else f"Ref #{idx_rt + 1}"
                 ref_thumbs.append((lbl_t, await asyncio.to_thread(_facade._vision_part, rb_t, rm_t, 512, 82)))
 
-            async def _slavik_decides(remark: str, *, redone: bool, original=None, pix_diff: Optional[float] = None):
+            async def _slavik_decides(remark: str, *, redone: bool, original=None, pix_diff: Optional[float] = None, repair=None):
                 decision = await ask_slavik_about_art(
                     db=self.db, llm=self.llm, settings=self.settings, chat=run.chat, author=run.job.user_name,
                     order=(run.job.ask or {}).get("text") or run.job.raw_request, full_order=run.job.full_order, remark=remark,
                     image_part=await asyncio.to_thread(_facade._vision_part, run.img_bytes, run.mime, 1280, 88),
                     original_part=original, ref_parts=ref_thumbs,
                     can_redo=not redone, can_say=not run.as_sticker, redone=redone, edit_mode=bool(run.edit_mode), thread_id=int(run.thread_id or 0),
-                    pixel_diff_pct=pix_diff, chain_spec=run.job.chain_spec,
+                    pixel_diff_pct=pix_diff, chain_spec=run.job.chain_spec, repair=repair,
+                    no_avatar=(run.job.avatars or {}).get("reasons"),
                 )
 
                 if not decision.available:
@@ -473,37 +480,41 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 use_crop = (_rmode_chosen == "crop" and getattr(call, "crop_box", None) is not None)
                 use_in_place = (_rmode_chosen == "in_place" and not run.as_sticker)
                 used_repair_model = "crop_box" if use_crop else run.img_model
+                # A local repair sees the finished picture and only the references Slavik named for this fix.
+                picked = [i for i, slot in enumerate(run.slots[: len(run.ref_images)]) if slot in call.refs]
+                picked_labels = [run.in_place_ref_labels[i] for i in picked]
+                repair_refs = [original, *(run.ref_images[i] for i in picked)]
+                repair_entries = [run.draft_entries[0], *(run.draft_entries[i + 1] for i in picked if i + 1 < len(run.draft_entries))]
+                repair_prm = _build_qa_repair_prompt("", call.fix, in_place=True, ref_labels=picked_labels)
+
+                async def _draw_in_place(model: str, prompt: str, ar: str = "auto") -> tuple[bytes, str, dict[str, Any]]:
+                    meta: dict[str, Any] = {}
+                    raw, mime = await _call_generate_image(
+                        self.llm, prompt, ref_images=repair_refs, model=model,
+                        ref_entries=repair_entries, pack=run.pack, size=run.size, meta_out=meta,
+                        allow_nsfw=run.allow_nsfw, aspect_ratio=ar, edit_mode=True,
+                        transparent_bg=False, complexity="medium",
+                    )
+                    return raw, mime, meta
+
                 try:
                     if use_crop:
                         run.img_bytes, run.mime = await asyncio.to_thread(_apply_exact_crop_box, original[0], call.crop_box)
-                        repair_refs = run.ref_images
-                        repair_prm = run.prompt
                     elif use_in_place:
-                        repair_model = await self._repair_model_for(
+                        used_repair_model = await self._repair_model_for(
                             use_in_place=True, as_sticker=bool(run.as_sticker), fallback_model=run.img_model, allow_nsfw=run.allow_nsfw
                         )
-                        used_repair_model = repair_model
-                        if repair_model.startswith("muse/"):
-                            muse_refs = [(original[0], original[1])] + list(run.ref_images)
-                            muse_prm = _build_muse_repair_prompt(
-                                run.in_place_scene_prompt, call.fix, max_extra=len(run.ref_images), ref_labels=run.in_place_ref_labels
-                            )
-                            muse_ar = await asyncio.to_thread(_infer_aspect_ratio_from_bytes, original[0])
+                        if used_repair_model.startswith("muse/"):
                             try:
-                                cand_bytes, cand_mime = await _call_generate_image(
-                                    self.llm, muse_prm, ref_images=muse_refs, model=repair_model,
-                                    ref_entries=run.draft_entries, pack=run.pack, size=run.size, meta_out=repair_meta,
-                                    allow_nsfw=run.allow_nsfw, aspect_ratio=muse_ar, edit_mode=True,
-                                    transparent_bg=False, complexity="medium",
-                                )
+                                muse_ar = await asyncio.to_thread(_infer_aspect_ratio_from_bytes, original[0])
+                                cand_bytes, cand_mime, repair_meta = await _draw_in_place(
+                                    used_repair_model, _build_muse_repair_prompt("", call.fix, ref_labels=picked_labels), muse_ar)
                                 is_noop_m, md_m, chg_m = await asyncio.to_thread(
                                     _check_noop_edit_diff, cand_bytes, original[0]
                                 )
                                 if is_noop_m:
                                     raise RuntimeError(f"Muse Image 2 NOOP_EDIT (mean_diff={md_m:.2f}, chg={chg_m:.4f})")
                                 run.img_bytes, run.mime = cand_bytes, cand_mime
-                                repair_refs = muse_refs
-                                repair_prm = muse_prm
                             except Exception as muse_err:
                                 log.warning(
                                     "Muse Image 2 repair failed (%s), falling back to %s",
@@ -511,27 +522,9 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                                     run.img_model,
                                 )
                                 used_repair_model = run.img_model
-                                repair_refs = [(original[0], original[1])] + list(run.ref_images)
-                                repair_prm = _build_qa_repair_prompt(
-                                    run.in_place_scene_prompt, call.fix, edit_mode=True, in_place=True, max_extra=len(run.ref_images), ref_labels=run.in_place_ref_labels
-                                )
-                                run.img_bytes, run.mime = await _call_generate_image(
-                                    self.llm, repair_prm, ref_images=repair_refs, model=run.img_model,
-                                    ref_entries=run.draft_entries, pack=run.pack, size=run.size, meta_out=repair_meta,
-                                    allow_nsfw=run.allow_nsfw, aspect_ratio="auto", edit_mode=True,
-                                    transparent_bg=False, complexity="medium",
-                                )
+                                run.img_bytes, run.mime, repair_meta = await _draw_in_place(run.img_model, repair_prm)
                         else:
-                            repair_refs = [(original[0], original[1])] + list(run.ref_images)
-                            repair_prm = _build_qa_repair_prompt(
-                                run.in_place_scene_prompt, call.fix, edit_mode=True, in_place=True, max_extra=len(run.ref_images), ref_labels=run.in_place_ref_labels
-                            )
-                            run.img_bytes, run.mime = await _call_generate_image(
-                                self.llm, repair_prm, ref_images=repair_refs, model=repair_model,
-                                ref_entries=run.draft_entries, pack=run.pack, size=run.size, meta_out=repair_meta,
-                                allow_nsfw=run.allow_nsfw, aspect_ratio="auto", edit_mode=True,
-                                transparent_bg=False, complexity="medium",
-                            )
+                            run.img_bytes, run.mime, repair_meta = await _draw_in_place(used_repair_model, repair_prm)
                     else:
                         repair_prm = _build_qa_repair_prompt(run.prompt, call.fix, edit_mode=bool(run.edit_mode))
                         run.img_bytes, run.mime = await _call_generate_image(
@@ -555,16 +548,17 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         remapped_labels = [
                             "Reference image #1 (current draft render to repair in-place — keep unaffected characters, composition, framing, lighting, and style intact)"
                         ]
-                        for idx_r, lbl in enumerate(run.ref_labels[: max(0, len(repair_refs) - 1)], 2):
+                        for idx_r, lbl in enumerate(run.ref_labels[: len(run.ref_images)], 2):
                             short_l = re.sub(r"^Reference image #\d+\s*", "", str(lbl)).strip()
                             remapped_labels.append(
                                 f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
                             )
+                        # The checker still gets every reference: it has to recognise people, the painter only touches one spot.
                         qa2_kw = dict(run._qa_kw)
                         qa2_kw["edit_mode"] = True
-                        qa2_kw["ref_images"] = repair_refs
+                        qa2_kw["ref_images"] = [original, *run.ref_images]
                         qa2_kw["ref_labels"] = remapped_labels
-                        qa2_kw["ref_slots"] = list(range(1, len(repair_refs) + 1))
+                        qa2_kw["ref_slots"] = list(range(1, len(run.ref_images) + 2))
                         ok2, hint2 = await self.visual_qa_check(
                             run.img_bytes, run.mime, repair_prm, run.vis_model, run.allow_nsfw, **qa2_kw
                         )
@@ -586,31 +580,9 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                                 repair_mode="in_place", repair_model=used_repair_model, verified=False,
                             )
                             try:
-                                fb_refs = [(original[0], original[1])] + list(run.ref_images)
-                                fb_prm = _build_qa_repair_prompt(
-                                    run.in_place_scene_prompt, call.fix, edit_mode=True, in_place=True,
-                                    max_extra=len(run.ref_images), ref_labels=run.in_place_ref_labels,
-                                )
-                                fb_meta = {}
-                                fb_bytes, fb_mime = await _call_generate_image(
-                                    self.llm, fb_prm, ref_images=fb_refs, model=run.img_model,
-                                    ref_entries=run.draft_entries, pack=run.pack, size=run.size, meta_out=fb_meta,
-                                    allow_nsfw=run.allow_nsfw, aspect_ratio="auto", edit_mode=True,
-                                    transparent_bg=False, complexity="medium",
-                                )
-                                fb_labels = [remapped_labels[0]]
-                                for idx_r, lbl in enumerate(run.ref_labels[: max(0, len(fb_refs) - 1)], 2):
-                                    short_l = re.sub(r"^Reference image #\d+\s*", "", str(lbl)).strip()
-                                    fb_labels.append(
-                                        f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
-                                    )
-                                qa_fb_kw = dict(run._qa_kw)
-                                qa_fb_kw["edit_mode"] = True
-                                qa_fb_kw["ref_images"] = fb_refs
-                                qa_fb_kw["ref_labels"] = fb_labels
-                                qa_fb_kw["ref_slots"] = list(range(1, len(fb_refs) + 1))
+                                fb_bytes, fb_mime, fb_meta = await _draw_in_place(run.img_model, repair_prm)
                                 ok_fb, hint_fb = await self.visual_qa_check(
-                                    fb_bytes, fb_mime, fb_prm, run.vis_model, run.allow_nsfw, **qa_fb_kw
+                                    fb_bytes, fb_mime, repair_prm, run.vis_model, run.allow_nsfw, **qa2_kw
                                 )
                                 run.img_bytes, run.mime = fb_bytes, fb_mime
                                 repair_meta = fb_meta
@@ -622,34 +594,35 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         ok2, hint2 = await self.visual_qa_check(
                             run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw
                         )
+                    done_mode = "crop" if use_crop else "in_place" if use_in_place else "redraw"
+                    changed_pct = None if use_crop else await asyncio.to_thread(_changed_pct, run.img_bytes, original[0])
                     await art_evidence.variant(run.job, run.img_bytes, "repair", hint=hint2,
-                        repair_mode=("in_place" if use_in_place else "redraw"),
-                        repair_model=used_repair_model,
+                        repair_mode=done_mode, repair_model=used_repair_model, changed_pct=changed_pct,
                         verified=None if hint2 == "qa_skipped" else ok2)
                     rep_tag = f" [{used_repair_model}]" if used_repair_model != run.img_model else ""
-                    if ok2 and hint2 != "qa_skipped":
-                        run.job.qa_status = "passed_with_notes" if hint2 else "passed"
-                        run.job.qa_verdict = (
-                            f"ПЕРЕДЕЛАНО{rep_tag}, замечания: {hint2[:240]}"
-                            if hint2
-                            else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint[:240]}"
-                        )
-                        if hint2:
-                            call = await _slavik_decides(hint2, redone=True)
+                    if hint2 == "qa_skipped":
+                        run.job.qa_status, found = "skipped", "повторная проверка недоступна"
                     else:
-                        run.job.qa_status = "skipped" if hint2 == "qa_skipped" else "failed"
-                        remaining = hint2 if hint2 and hint2 != "qa_skipped" else "повторная проверка недоступна"
-                        run.job.qa_verdict = f"ПЕРЕДЕЛАНО{rep_tag}, осталось: {remaining[:300]}"
-                        comparison = (f"Переделанный вариант: {remaining.partition('|| FIX:')[0][:325]}\n"
-                                      f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}")
-                        call = await _slavik_decides(comparison, redone=True,
-                            original=await asyncio.to_thread(_facade._vision_part, *original))
-                        if getattr(call, "original", False):
-                            run.img_bytes, run.mime = original
-                            repair_meta = {}
-                            run._qa_kw["readback"] = original_readback
-                            run.job.qa_status = "passed_with_notes" if ok else "failed"
-                            run.job.qa_verdict = f"Выбран первый вариант. Замечания: {hint[:300]}"
+                        run.job.qa_status = "failed" if not ok2 else "passed_with_notes" if hint2 else "passed"
+                        found = hint2
+                    run.job.qa_verdict = (
+                        f"ПЕРЕДЕЛАНО{rep_tag}, осталось: {(found or 'замечания без описания')[:300]}" if not ok2 or hint2 == "qa_skipped"
+                        else f"ПЕРЕДЕЛАНО{rep_tag}, замечания: {found[:240]}" if found
+                        else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint[:240]}"
+                    )
+                    # Slavik compares both versions whatever the second check says: in #840198 it said OK over a picture that had lost half of its guests.
+                    call = await _slavik_decides(
+                        f"Переделанный вариант: {(found or 'замечаний нет').partition('|| FIX:')[0][:325]}\n"
+                        f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}",
+                        redone=True, original=await asyncio.to_thread(_facade._vision_part, *original),
+                        repair={"mode": done_mode, "fix": call.fix, "changed_pct": changed_pct},
+                    )
+                    if call.original:
+                        run.img_bytes, run.mime = original
+                        repair_meta = {}
+                        run._qa_kw["readback"] = original_readback
+                        run.job.qa_status = "failed"
+                        run.job.qa_verdict = f"Выбран первый вариант. Замечания: {hint[:300]}"
                     _accept_render(run, repair_meta, draft_base=use_in_place)
                 run.job.status = "running"
             run.slavik_words = call.say

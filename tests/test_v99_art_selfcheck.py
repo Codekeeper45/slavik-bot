@@ -98,12 +98,13 @@ async def test_slavik_redraws_by_the_remark_and_it_is_checked_again(tmp_path: Pa
     bad = {"ok": False, "problems": ["в нижнем кадре облако пустое", "реплика сдвинута в средний кадр"],
            "repair_hint": "Fill the empty bottom balloon, move the last line back"}
     db, cid, job, calls = await _run(tmp_path, [bad, {"ok": True, "problems": [], "repair_hint": "", "transcribed_text": ["Привет"], "neighbor_preserved": True}],
-                                     slavik=[{"do": "redo", "fix": "заполни пустое нижнее облако, верни реплику вниз"}])
+                                     slavik=[{"do": "redo", "fix": "заполни пустое нижнее облако, верни реплику вниз", "refs": [1]}, {"do": "send", "say": ""}])
     try:
         assert job.status == "done", job.error
-        assert len(calls["slavik"]) == 1 and "облако пустое" in calls["slavik"][0], "Slavik sees the remark"
+        assert len(calls["slavik"]) == 2 and "облако пустое" in calls["slavik"][0], "Slavik sees the remark"
+        assert "Один раз ты её уже переделывал" in calls["slavik"][1], "and compares both versions even when the checker is happy (#840198)"
         assert len(calls["gen"]) == 2, "he chose one redraw"
-        assert "заполни пустое нижнее облако" in calls["gen"][1][0] and calls["gen"][1][1] == 2, "redraw keeps refs, carries his note"
+        assert "заполни пустое нижнее облако" in calls["gen"][1][0] and calls["gen"][1][1] == 2, "the repair gets the reference he named and his note"
         assert len(calls["qa"]) == 2 and _images(calls["qa"][1]) == 3, "the redrawn image is checked again with refs"
         assert job.qa_verdict.startswith("ПЕРЕДЕЛАНО, теперь OK")
         row = await db.get_art_generation(cid, 9001)
