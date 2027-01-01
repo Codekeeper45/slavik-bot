@@ -28,7 +28,7 @@ from telethon.tl.types import (
     MessageMediaPhoto,
 )
 
-from .art_spec import CastMember, format_cast_line
+from .art_spec import CastMember, compose_render_prompt, format_cast_line
 from .burst_sender import AntiBanSender
 from .project_artifacts import OutputTarget, ProjectTarget, registry_for, staged
 from .config import Settings
@@ -725,28 +725,9 @@ def _reference_gaps_en(count: int, slots: list[int], *, reindexed: bool = False,
     return f"Note: Reference(s) {', '.join(missing)} failed to load; attached images keep their original slot numbers above."
 
 
-def _scene_with_cast(prompt: str, cast: list, *, groups=None) -> str:
-    """Replace legacy CAST sections with the structured roster."""
-    if groups:
-        prompt = prompt.strip() + "\n\nGROUPS (blocking):\n" + "\n".join(
-            f"- {format_cast_line(group)}" for group in groups)
-    if not cast:
-        return prompt.strip()
-    lines: list[str] = []
-    in_cast = False
-    for line in prompt.splitlines():
-        stripped = line.strip()
-        header = stripped.lstrip("#* ").rstrip("* ").upper()
-        if header in ("CAST", "CAST:") or (header.startswith("CAST (") and header.endswith(("):", ")"))):
-            in_cast = True
-            continue
-        if in_cast:
-            if not stripped or line.lstrip().startswith(("- ", "* ")):
-                continue
-            in_cast = False
-        lines.append(line)
-    return "\n".join(lines).strip() + "\n\nCAST (who is who, not text for the picture):\n" + "\n".join(
-        f"- {format_cast_line(member)}" for member in cast)
+def _scene_with_cast(prompt: str, cast: list, *, groups=None, edit_mode: bool = False) -> str:
+    """Project director plan to clean painter prompt (one line per hero, no internal IDs/GROUPS dumps)."""
+    return compose_render_prompt(prompt, cast, edit_mode=edit_mode)
 
 
 @dataclass
@@ -1158,6 +1139,7 @@ class _ArtRefs:
                         values.pop(i)
             self.loaded = [e["name"] for e in self.entries if e["kind"] == "avatar"]
         cropped = []
+        crop_facts: list[dict] = []
         for i, slot in enumerate(tuple(self.slots)):
             entry = self.entries[i]
             if entry["kind"] not in ("chat_msg", "vault", "web_url", "file"):
@@ -1168,16 +1150,21 @@ class _ArtRefs:
             multi = len(boxes) > 1
             if multi:
                 if not all(subject for subject, _ in boxes):
+                    crop_facts.append({"slot": slot, "applied": False, "reason": "missing_subject_in_multicrop"})
                     continue
             elif sum(_uses_slot(m, slot, entry) for m in plan.get("cast") or ()) >= 2:
+                crop_facts.append({"slot": slot, "subject": boxes[0][0], "box": list(boxes[0][1]), "applied": False, "reason": "shared_slot_multiple_cast"})
                 continue
             raw = self.images[i][0]
             for subject, box in boxes:
                 try:
-                    region = await asyncio.to_thread(art_evidence.crop, raw, box, padding=0 if multi else 0.05)
-                except Exception:
+                    region, cfact = await asyncio.to_thread(art_evidence.crop_with_facts, raw, box, padding=0 if multi else 0.05)
+                except Exception as exc:
                     log.info("Invalid reference region, retaining source")
+                    crop_facts.append({"slot": slot, "subject": subject, "box": list(box), "applied": False, "reason": type(exc).__name__})
                     continue
+                cfact.update(slot=slot, subject=subject)
+                crop_facts.append(cfact)
                 if not region:
                     continue
                 if not multi:
@@ -1209,6 +1196,8 @@ class _ArtRefs:
                 self.sources.insert(len(self.slots) - 1, self.sources[i])
                 cropped.append(next_slot)
                 next_slot += 1
+        if crop_facts:
+            plan["reference_crops"] = crop_facts
         if self.gaps_en and self.requested_count:
             self.gaps_en = _reference_gaps_en(self.requested_count, loaded_slots, reindexed=True,
                                                attached_count=len(self.slots))

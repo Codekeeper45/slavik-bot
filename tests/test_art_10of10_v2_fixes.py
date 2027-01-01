@@ -179,3 +179,269 @@ async def test_multicrop_resolves_character_name_and_forbids_expression_freeze()
     assert cropped == [2, 3]
     assert "isolated c2 (Gemini) from group slot 1" in refs.gen_labels[2]
     assert "DO NOT copy static facial expression" in refs.gen_labels[2]
+
+
+# ---- Wave v2.2 contract tests ----
+
+@pytest.mark.asyncio
+async def test_v22_system_prompt_char_budgets(tmp_path):
+    """Hard character ceilings on all 4 director variants and both Visual QA variants (Opus 5.6 budgets)."""
+    img1 = _png(1, size=(512, 512))
+    img2 = _png(2, size=(512, 512))
+    seen: list[str] = []
+
+    class CaptureLLM:
+        async def chat_complete(self, messages, **kw):
+            seen.append(str(messages[0]["content"]))
+            return {"content": json.dumps({"ok": True, "prompt": "Clean full-bleed scene.", "transcribed_text": [], "visible_text_count": 0, "neighbor_preserved": True})}
+
+    from slavik_bot.db import Database
+    db = Database(tmp_path / "budgets.db")
+    await db.connect()
+    try:
+        pipe_b = ArtPipeline(Settings(db_path=tmp_path / "budgets.db", cliproxy_api_key="k"), db, CaptureLLM(), None)
+        await pipe_b.run_prompt_master("cat", {"chat_id": -1, "allow_nsfw": 0}, "u", [])
+        assert len(seen[-1]) <= 9998
+        await pipe_b.run_prompt_master("cat", {"chat_id": -1, "allow_nsfw": 1}, "u", [])
+        assert len(seen[-1]) <= 9998
+        await pipe_b.run_prompt_master("cat", {"chat_id": -1, "allow_nsfw": 0}, "u", [], ref_images=[(img1, "image/png")])
+        assert len(seen[-1]) <= 11100
+        ps = ParentArtState(chat_id=-1, msg_id=1, cast=[{"id": "c1", "name": "Cat", "look": "gray"}])
+        await pipe_b.run_prompt_master("edit cat", {"chat_id": -1, "allow_nsfw": 0}, "u", [], edit_mode=True, ref_images=[(img1, "image/png")], parent_state=ps)
+        assert len(seen[-1]) <= 10700
+        await pipe_b.visual_qa_check(img2, "image/png", "p", "gpt-6.1-terra", False, edit_mode=False, ref_images=[(img1, "image/png")])
+        assert len(seen[-1]) <= 11600
+        await pipe_b.visual_qa_check(img2, "image/png", "p", "gpt-6.1-terra", False, edit_mode=True, ref_images=[(img1, "image/png")])
+        assert len(seen[-1]) <= 12400
+    finally:
+        await db.close()
+
+
+def test_v22_compose_render_prompt_single_appearance_and_edit_clean():
+    from slavik_bot.art_spec import compose_render_prompt
+
+    cast = [
+        {"id": "c1", "name": "Bulka", "refs": [1], "look": "blonde bun with green headset and boom mic", "doing": ""},
+        {"id": "c2", "name": "Courier", "refs": [2], "look": "yellow raincoat", "doing": "sprinting on the left"},
+    ]
+    scene = "Scene, Medium & Mood: bright watercolor.\nScene & Acting: Bulka reacts while Courier delivers."
+    out = compose_render_prompt(scene, cast, edit_mode=False)
+    assert out.count("blonde bun with green headset and boom mic") == 1
+    assert "- Bulka (Image 1): blonde bun with green headset and boom mic" in out
+    assert "- Courier (Image 2): yellow raincoat; sprinting on the left" in out
+    assert "[c1]" not in out and "GROUPS" not in out
+    # Idempotent: calling twice never duplicates CAST
+    assert compose_render_prompt(out, cast, edit_mode=False) == out
+    # Edit mode strips CAST cleanly
+    assert "CAST (" not in compose_render_prompt(out, cast, edit_mode=True)
+
+
+@pytest.mark.asyncio
+async def test_v22_first_plan_six_scenarios():
+    import asyncio
+    from slavik_bot.art_director import first_plan
+
+    # 1. Primary succeeds fast -> secondary never starts
+    started_1: list[str] = []
+    async def fast_a():
+        started_1.append("a"); return {"prompt": "A"}
+    async def slow_b():
+        started_1.append("b"); await asyncio.sleep(0.5); return {"prompt": "B"}
+    w, p, log1 = await first_plan([("a", fast_a), ("b", slow_b)], after=0.2)
+    assert (w, p) == ("a", {"prompt": "A"}) and started_1 == ["a"] and len(log1) == 2
+
+    # 2. Primary silent past `after` -> secondary starts in parallel and wins, primary cancelled
+    cancelled_2 = False
+    async def hung_a():
+        nonlocal cancelled_2
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled_2 = True
+            raise
+    async def quick_b():
+        await asyncio.sleep(0.02); return {"prompt": "B"}
+    w, p, log2 = await first_plan([("a", hung_a), ("b", quick_b)], after=0.05)
+    assert (w, p) == ("b", {"prompt": "B"}) and cancelled_2 is True and any(e[0] == "b" and e[1] == "plan" for e in log2)
+
+    # 3. Primary raises -> secondary starts immediately without waiting `after`
+    async def boom_a():
+        raise RuntimeError("502")
+    w, p, log3 = await first_plan([("a", boom_a), ("b", quick_b)], after=5.0)
+    assert (w, p) == ("b", {"prompt": "B"}) and any(e[0] == "a" and e[1] == "RuntimeError" for e in log3)
+
+    # 4. Primary returns empty/None -> secondary starts immediately and wins
+    async def empty_a():
+        return None
+    w, p, log4 = await first_plan([("a", empty_a), ("b", quick_b)], after=5.0)
+    assert (w, p) == ("b", {"prompt": "B"}) and any(e[0] == "a" and e[1] == "empty" for e in log4)
+
+    # 5. Both fail -> returns ("", None, log)
+    async def boom_b():
+        return None
+    w, p, log5 = await first_plan([("a", boom_a), ("b", boom_b)], after=0.05)
+    assert (w, p) == ("", None) and len(log5) == 4
+
+    # 6. Primary finishes right AFTER secondary started -> primary wins and secondary cancelled
+    cancelled_6 = False
+    async def late_a():
+        await asyncio.sleep(0.08); return {"prompt": "A_late"}
+    async def slower_b():
+        nonlocal cancelled_6
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled_6 = True
+            raise
+    w, p, _ = await first_plan([("a", late_a), ("b", slower_b)], after=0.03)
+    assert (w, p) == ("a", {"prompt": "A_late"}) and cancelled_6 is True
+
+
+@pytest.mark.asyncio
+async def test_v22_at_least_count_not_critical_and_ref_details_flag(tmp_path):
+    img = _png(3, size=(512, 512))
+
+    # Case 1: "at least 20" with 32 guests -> minor director count diff passes cleanly
+    class CountLLM:
+        async def chat_complete(self, messages, **kw):
+            return {"content": json.dumps({
+                "ok": True, "severity": "minor", "problems": [], "transcribed_text": [], "visible_text_count": 0,
+                "order_check": [{"want": "не меньше 20 гостей", "seen": "32 гостя за столом", "ok": True, "severity": "minor"}],
+                "defects": [{"where": "background", "what": "32 гостя вместо 31 по плану режиссёра", "how_to_fix": "", "severity": "minor"}],
+            })}
+
+    pipe_c = ArtPipeline(Settings(db_path=tmp_path / "cnt.db", cliproxy_api_key="k"), None, CountLLM(), None)
+    ok, _ = await pipe_c.visual_qa_check(img, "image/png", "feast", "gpt-6.1-terra", False)
+    assert ok is True
+
+    # Case 2: detached/missing ref_detail flags critical EVEN WHEN an unrelated minor defect is also present!
+    class RefDetailLLM:
+        async def chat_complete(self, messages, **kw):
+            return {"content": json.dumps({
+                "ok": True, "severity": "minor", "problems": [], "transcribed_text": [], "visible_text_count": 0,
+                "ref_details": [{"ref": 1, "name": "Булка", "detail": "штанга микрофона на гарнитуре", "seen": "detached"}],
+                "defects": [{"where": "bg", "what": "чуть темнее стена", "how_to_fix": "", "severity": "minor"}],
+            })}
+
+    pipe_r = ArtPipeline(Settings(db_path=tmp_path / "rd.db", cliproxy_api_key="k"), None, RefDetailLLM(), None)
+    ok_r, hint_r = await pipe_r.visual_qa_check(img, "image/png", "bun", "gpt-6.1-terra", False)
+    assert ok_r is False and "штанга микрофона" in hint_r and "висит отдельно" in hint_r
+
+
+@pytest.mark.asyncio
+async def test_v22_standing_cancels_prior_edit_requirement(pipe):
+    """When director sets `standing: []` (e.g., red hat replaces blue hat), QA checklist must not re-require the cancelled blue hat,
+    while full verbatim `chain_spec` stays intact in SQLite."""
+    from slavik_bot.art_spec import ArtSpecV2
+    await pipe.db.save_art_spec(
+        chat_id=77, delivered_msg_id=88,
+        spec=ArtSpecV2(job_id="old", cast=[{"id": "c1", "name": "Кот", "look": "blue hat"}], chain_spec=["надень синюю шляпу"]),
+    )
+    pipe._save_art_original_sync(77, 88, _png(4), "image/png")
+    pipe.llm.plan = {
+        "prompt": "Base Reference: Image 1.\nChange: Replace blue hat with red hat.",
+        "cast": [{"id": "c1", "name": "Кот", "look": "red hat"}],
+        "standing": [],
+        "checklist": ["На коте красная шляпа"],
+    }
+    await draw(pipe, edit_mode=True, ref_msg_ids=[88])
+    qa_user = "\n".join(p.get("text", "") for p in pipe.llm.seen["vision_art_qa"][0][-1]["content"] if p.get("type") == "text")
+    assert "На коте красная шляпа" in qa_user
+    assert "надень синюю шляпу" not in qa_user
+    gen = await pipe.db.get_art_generation(77, 9001)
+    assert "надень синюю шляпу" in gen["chain_spec"]
+
+
+@pytest.mark.asyncio
+async def test_v22_reference_crops_pixel_threshold_and_facts():
+    """Small-area (<4%) crops with >=64px sides succeed, while tiny <64px crops are rejected with facts in plan['reference_crops']."""
+    big = image_bytes(Image.new("RGB", (1500, 1000), "teal"))
+    refs = art_pipeline._ArtRefs(
+        images=[(big, "image/png")], slots=[1], entries=[dict(kind="file", slot=1, ref_id="g1")],
+        labels=["Image #1"], gen_labels=["Image #1"], sources=["group.png"], context=[], gaps="", gaps_en="",
+        loaded=[], unresolved=[], names=[], uids=[], requested_count=1,
+    )
+    # 150x120 px = 1.2% of frame area (<4%!), previously silently dropped — now allowed because min side >= 64px!
+    plan_ok = {
+        "cast": [{"id": "c1", "name": "MiniHero", "refs": [1]}],
+        "crops": [{"slot": 1, "operation": "isolate_subject", "subject": "MiniHero", "reason": "group", "box": [0, 0, 100, 120]}],
+    }
+    assert await refs.apply_direction(plan_ok, edit_mode=False) == [1]
+    assert plan_ok["reference_crops"][0]["applied"] is True and plan_ok["reference_crops"][0]["crop_size"][0] >= 64
+
+    # 30x30 px (<64px) -> rejected cleanly with objective reason in plan["reference_crops"]
+    refs2 = art_pipeline._ArtRefs(
+        images=[(big, "image/png")], slots=[1], entries=[dict(kind="file", slot=1, ref_id="g2")],
+        labels=["Image #1"], gen_labels=["Image #1"], sources=["group.png"], context=[], gaps="", gaps_en="",
+        loaded=[], unresolved=[], names=[], uids=[], requested_count=1,
+    )
+    plan_tiny = {
+        "cast": [{"id": "c1", "name": "Speck", "refs": [1]}],
+        "crops": [{"slot": 1, "operation": "isolate_subject", "subject": "Speck", "reason": "group", "box": [0, 0, 20, 30]}],
+    }
+    assert await refs2.apply_direction(plan_tiny, edit_mode=False) == []
+    assert plan_tiny["reference_crops"][0]["applied"] is False and plan_tiny["reference_crops"][0]["reason"].startswith("too_small_px:")
+
+
+@pytest.mark.asyncio
+async def test_v22_time_fact_and_moderation_slavik_choice(tmp_path):
+    from slavik_bot.art_review import ask_slavik_about_art
+    from slavik_bot.db import Database
+    from slavik_bot.llm import ImageModelSafetyRefusal
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace as NS
+
+    db = Database(tmp_path / "mod.db")
+    await db.connect()
+    await db.upsert_chat(-10099, "ModTest")
+    try:
+        # 1. Neutral elapsed time fact reaches Slavik on can_redo=True
+        seen_rev: list[str] = []
+        async def rev_cc(messages, **kw):
+            seen_rev.append(messages[-1]["content"][0]["text"])
+            return {"content": '{"do":"send","say":""}'}
+        call = await ask_slavik_about_art(
+            db=db, llm=NS(chat_complete=rev_cc), settings=Settings(),
+            chat=await db.get_chat(-10099), author="Embro", order="feast", remark="minor",
+            image_part=None, can_redo=True, elapsed_sec=190.4, soft_budget_sec=300,
+        )
+        assert call.available is True and "прошло 190 из 300 с" in seen_rev[0]
+
+        # 2. ImageModelSafetyRefusal -> Slavik chooses `replan` -> director rebuilds once -> retry succeeds
+        gen_calls = 0
+        dir_prompts: list[str] = []
+        class ModLLM:
+            async def chat_complete(self, messages, **kw):
+                sk = str(kw.get("session_key") or "")
+                if sk == "prompt_master":
+                    dir_prompts.append(str(messages[-1]["content"]))
+                    return {"content": json.dumps({"prompt": f"Clean scene attempt {len(dir_prompts)}", "checklist": []})}
+                if sk.startswith("art_mod_"):
+                    assert "safety_filter_xyz" in messages[-1]["content"]
+                    return {"content": '{"do":"replan","direction":"use playful cartoonish phrasing"}'}
+                return {"content": json.dumps({"ok": True, "problems": [], "transcribed_text": [], "visible_text_count": 0})}
+            async def generate_image(self, prompt, **kw):
+                nonlocal gen_calls
+                gen_calls += 1
+                if gen_calls == 1:
+                    raise ImageModelSafetyRefusal("safety_filter_xyz")
+                return _png(7), "image/png"
+
+        st = Settings(db_path=tmp_path / "mod.db", cliproxy_api_key="k")
+        sender = NS(send_file_safe=AsyncMock(return_value=777), send_burst=AsyncMock(return_value=[778]))
+        pipe_m = ArtPipeline(st, db, ModLLM(), sender)
+        pipe_m._get_chat_roster = AsyncMock(return_value=[])
+        pipe_m._archive_generated_to_chat_gallery = AsyncMock()
+        await db.set_setting("art_concepts_enabled", "0")
+        job = pipe_m.spawn_background_art(
+            client=NS(get_me=AsyncMock(return_value=NS(id=1, username="slavik"))),
+            chat=await db.get_chat(-10099), chat_id=-10099, reply_to_msg_id=10,
+            user_id=7, user_name="Embro", raw_request="feast",
+        )
+        import asyncio
+        await asyncio.gather(*list(pipe_m._tasks))
+        assert job.status == "done" and gen_calls == 2 and len(dir_prompts) == 2
+        assert "safety_filter_xyz" in dir_prompts[1] and "use playful cartoonish phrasing" in dir_prompts[1]
+    finally:
+        await db.close()
+

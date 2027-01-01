@@ -202,6 +202,35 @@ def _cast_identity(member) -> tuple[str, str]:
     return "", str(member or "").partition(":")[0].strip()
 
 
+def compose_render_prompt(prompt: str, cast: list, *, edit_mode: bool = False) -> str:
+    """What the painter reads: the director's prose and, for a new scene, one clean line per hero with appearance said once.
+    Never appends internal IDs, GROUPS dumps, or untouched-cast blocks onto edit_mode delta prompts."""
+    prose, _ = split_cast_section(str(prompt or ""))
+    if edit_mode or not cast:
+        return prose or str(prompt or "").strip()
+    lines: list[str] = []
+    for m in cast:
+        if isinstance(m, CastMember):
+            m = m.to_dict()
+        if not isinstance(m, dict):
+            s = str(m or "").strip()
+            if s:
+                lines.append(f"- {s}")
+            continue
+        raw_refs = m.get("refs") or m.get("ref_ids") or ()
+        if not isinstance(raw_refs, list):
+            raw_refs = [raw_refs]
+        refs = " and ".join(str(r) for r in raw_refs if str(r).strip())
+        look_val = m.get("look") or m.get("appearance") or ""
+        doing_val = m.get("doing") or ""
+        facts = [" ".join(str(v).split()).rstrip(" .;") for v in (look_val, doing_val) if str(v or "").strip()]
+        head = f"{m.get('name') or m.get('display_name') or 'Unnamed'}" + (f" (Image {refs})" if refs else "")
+        lines.append(f"- {head}" + (": " + "; ".join(facts) if facts else ""))
+    if not lines:
+        return prose or str(prompt or "").strip()
+    return (prose or str(prompt or "").strip()) + "\n\nCAST (who is who, not text for the picture):\n" + "\n".join(lines)
+
+
 def format_cast_line(member) -> str:
     """Render both generations of cast records using logical Image numbers."""
     if isinstance(member, CastMember):
@@ -344,17 +373,22 @@ def split_cast_section(scene_prompt: str) -> tuple[str, list[str]]:
     """The prose of a stored prompt and the rows of its CAST section, wherever the section stands."""
     prose, rows = [], []
     section = ""
+    bulleted = False
     for line in (scene_prompt or "").splitlines():
         row = line.strip()
         header = row.strip("#* ").upper()
         if section != "closed" and (header in ("CAST", "CAST:") or header.startswith("CAST: ")
                                     or header.startswith("CAST (") and header.endswith(("):", ")"))):
             section = "open"
+            bulleted = False
             if header.startswith("CAST: "):
                 rows.append(row.split(":", 1)[1].strip())
             continue
         if section == "open":
-            if row and not row.startswith("#") and (not row.endswith(":") or row.startswith(("- ", "* "))):
+            is_bullet = row.startswith(("- ", "* ", "• "))
+            if row and not row.startswith("#") and (is_bullet or (not bulleted and not row.endswith(":"))):
+                if is_bullet:
+                    bulleted = True
                 rows.append(row.lstrip("-*• "))
                 continue
             if not row and not rows:

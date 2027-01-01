@@ -53,6 +53,7 @@ class ArtRun:
     attempts: list[dict] = field(default_factory=list)
     diff_metrics: dict | None = None
     delivered: str = "first"  # which version goes out: first | repair | composite | clarification
+    moderation_say: str = ""  # optional honest message chosen by Slavik after a provider moderation refusal
 
     # Setup
     album_note: str = field(init=False)

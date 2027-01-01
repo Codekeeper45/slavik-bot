@@ -5,6 +5,7 @@ from .art_base import (
     Any,
     ArtJob,
     ArtRenderService,
+    ImageModelSafetyRefusal,
     Optional,
     Path,
     Sequence,
@@ -233,7 +234,11 @@ async def _report_job_failure(self, run: ArtRun, e: Exception) -> None:
     if run.render_service:
         return
     try:
-        err_txt_u = f"Картинка не сгенерировалась ({_user_facing_error(e)})." + (" Лимит за неё вернул." if job.refunded else "")
+        mod_say = str(getattr(run, "moderation_say", "") or "").strip()
+        if mod_say and isinstance(e, ImageModelSafetyRefusal):
+            err_txt_u = mod_say + (" (Лимит за арт вернул.)" if job.refunded else "")
+        else:
+            err_txt_u = f"Картинка не сгенерировалась ({_user_facing_error(e)})." + (" Лимит за неё вернул." if job.refunded else "")
         err_ids = await self.sender.send_burst(
             run.client, job.chat_id, err_txt_u,
             reply_to=reply_to_msg_id, burst_enabled=False, max_burst=1,

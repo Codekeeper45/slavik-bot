@@ -89,6 +89,8 @@ async def ask_slavik_about_art(
     no_avatar: Optional[dict[str, str]] = None,
     diff_metrics: Optional[dict[str, Any]] = None,
     variant_comparison: Optional[dict[str, Any]] = None,
+    elapsed_sec: Optional[float] = None,
+    soft_budget_sec: int = 300,
     timeout: float = 95.0,
 ) -> ArtCall:
     """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Failure is distinct from an explicit send decision."""
@@ -143,6 +145,11 @@ async def ask_slavik_about_art(
         if redone:
             lines.append("Один раз ты её уже переделывал" + (
                 f" (`{repair['mode']}`): «{str(repair.get('fix') or '')[:500]}»." if repair else "."))
+        if can_redo and elapsed_sec is not None:
+            lines.append(
+                f"Факт времени: прошло {int(round(max(0.0, float(elapsed_sec))))} из {int(soft_budget_sec)} с "
+                "(ремонт с проверкой обычно занимает 65–150 с; уже готовая картинка никуда не пропадёт)."
+            )
         if tail:
             lines.append("Последнее в чате:\n" + tail)
         if can_redo:
@@ -289,3 +296,93 @@ async def ask_slavik_about_art(
     except Exception as e:
         log.warning("Slavik's word on an art was not received: %s", e)
         return ArtCall(available=False, error=type(e).__name__)
+
+
+@dataclass(frozen=True)
+class ModerationCall:
+    """Slavik's explicit decision when the image provider refuses a prompt on moderation."""
+
+    available: bool = True
+    replan: bool = False
+    direction: str = ""
+    say: str = ""
+    error: str = ""
+
+
+async def ask_slavik_about_moderation(
+    *,
+    db: Any,
+    llm: Any,
+    settings: Any,
+    chat: dict[str, Any],
+    author: str,
+    order: str,
+    refusal_reason: str,
+    prompt_used: str = "",
+    elapsed_sec: Optional[float] = None,
+    soft_budget_sec: int = 300,
+    timeout: float = 60.0,
+) -> ModerationCall:
+    """Report a verbatim provider moderation refusal to Slavik so he decides: 1 revised plan or an honest chat reply."""
+    from .art_pipeline import _extract_json_obj
+    from .llm import build_vision_fallback_chain, resolve_vision_model
+    from .persona import DEFAULT_PERSONAS, compose_persona_core
+
+    try:
+        persona = await db.get_persona(chat.get("persona_id") or "slavik") or DEFAULT_PERSONAS[0]
+        model = chat.get("model_override") or await db.get_setting("chat_model", settings.default_chat_model)
+        chain = build_vision_fallback_chain(
+            model,
+            aux_model=await resolve_vision_model(db, chat, settings),
+            allow_nsfw=bool(chat.get("allow_nsfw", 0)),
+            settings=settings,
+            llm=llm,
+        ) or [model]
+        chat_id = int(chat.get("chat_id") or 0)
+        lines = [
+            "[СЛУЖЕБНОЕ: этого сообщения в чате нет]",
+            f"Провайдер генерации изображений отклонил рендер по фильтру безопасности. Заказ от {author}: «{order}».",
+            f"Дословный ответ провайдера: «{str(refusal_reason or '').strip()}».",
+        ]
+        if elapsed_sec is not None:
+            lines.append(f"Факт времени: прошло {int(round(max(0.0, float(elapsed_sec))))} из {int(soft_budget_sec)} с.")
+        if prompt_used:
+            lines.append(f"Промпт, который отклонили:\n{str(prompt_used).strip()[:2000]}")
+        lines.append(
+            "Реши сам (код слова в промпте за тебя не подменяет):\n"
+            "• replan — попросить арт-директора один раз пересобрать план того же заказа с твоей поправкой в `direction` (например, убрать триггерные формулировки без потери сути);\n"
+            "• abort — не переделывать и честно ответить в чат в поле `say` (или оставить `say` пустым для стандартного сообщения).\n"
+            'Ответь одной строкой JSON: {"do":"replan","direction":"..."} или {"do":"abort","say":"..."}'
+        )
+        sys_p = compose_persona_core(persona, allow_nsfw=bool(chat.get("allow_nsfw", 0)), worker_mode=True)
+        res = None
+        last_exc: Optional[Exception] = None
+        for idx, cand in enumerate(chain):
+            try:
+                res = await asyncio.wait_for(
+                    llm.chat_complete(
+                        [{"role": "system", "content": sys_p}, {"role": "user", "content": "\n\n".join(lines)}],
+                        model=cand, temperature=0.3, reasoning_effort="low",
+                        max_tokens=500, session_key=f"art_mod_{chat_id}",
+                        allow_fallback=(idx == len(chain) - 1),
+                    ),
+                    timeout=timeout,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+        if res is None:
+            assert last_exc is not None
+            raise last_exc
+        data = _extract_json_obj(str(res.get("content") or ""))
+        if not isinstance(data, dict):
+            return ModerationCall(available=False, error="invalid_decision")
+        action = str(data.get("do") or "").strip().lower()
+        if action == "replan":
+            return ModerationCall(replan=True, direction=str(data.get("direction") or "").strip()[:800])
+        if action == "abort":
+            return ModerationCall(replan=False, say=clean_caption(data.get("say") or "", limit=400))
+        return ModerationCall(available=False, error="invalid_decision")
+    except Exception as exc:
+        log.warning("Slavik's moderation call was not received: %s", exc)
+        return ModerationCall(available=False, error=type(exc).__name__)

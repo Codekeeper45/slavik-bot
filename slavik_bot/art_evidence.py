@@ -27,25 +27,26 @@ async def variant(job, raw, kind, **fields):
     flight.record("art." + kind, dict(jpeg=preview, **fields), job=job.job_id, artifact=flight.digest(raw))
 
 
-def crop(raw, box, *, padding=0.05):
+def crop_with_facts(raw, box, *, padding=0.05) -> tuple[tuple[bytes, str] | None, dict]:
+    """Crop a 0..1000 normalized box using a pure pixel-size threshold (short side >= 64px) and return factual telemetry."""
+    facts: dict = {"box": list(box) if isinstance(box, (list, tuple)) else box, "applied": False, "reason": ""}
     if not isinstance(box, (list, tuple)) or len(box) != 4:
-        return
+        facts["reason"] = "invalid_box"
+        return None, facts
     vals: list[float] = []
     for n in box:
         if isinstance(n, bool) or not isinstance(n, (int, float)):
-            return
+            facts["reason"] = "invalid_coords"
+            return None, facts
         fv = float(n)
         if not (0.0 <= fv <= 1000.0):
-            return
+            facts["reason"] = "out_of_range"
+            return None, facts
         vals.append(fv)
     x, y, r, b = vals
     if r <= x or b <= y:
-        return
-    # Reject tiny crops (<4% of total area) that risk destroying identity/context
-    area_frac = ((r - x) / 1000.0) * ((b - y) / 1000.0)
-    if area_frac < 0.04:
-        return
-    # Adjacent boxes must not borrow pixels from the next character.
+        facts["reason"] = "empty_box"
+        return None, facts
     bw, bh = (r - x), (b - y)
     pad_x = bw * padding
     pad_y = bh * padding
@@ -55,16 +56,26 @@ def crop(raw, box, *, padding=0.05):
     y1 = min(1000.0, b + pad_y)
     with Image.open(io.BytesIO(raw)) as src0:
         src = ImageOps.exif_transpose(src0)
+        facts["source_size"] = [src.width, src.height]
         px0 = int(round(x0 * src.width / 1000.0))
         py0 = int(round(y0 * src.height / 1000.0))
         px1 = int(round(x1 * src.width / 1000.0))
         py1 = int(round(y1 * src.height / 1000.0))
-        if (px1 - px0) < 64 or (py1 - py0) < 64:
-            return
+        cw, ch = px1 - px0, py1 - py0
+        facts["crop_size"] = [cw, ch]
+        if cw < 64 or ch < 64:
+            facts["reason"] = f"too_small_px:{cw}x{ch}"
+            return None, facts
         img = src.crop((px0, py0, px1, py1))
         buf = io.BytesIO()
         img.save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
+        facts["applied"] = True
+        return (buf.getvalue(), "image/png"), facts
+
+
+def crop(raw, box, *, padding=0.05):
+    res, _ = crop_with_facts(raw, box, padding=padding)
+    return res
 
 
 IDEAS_LIMIT = 1400  # what the art director reads

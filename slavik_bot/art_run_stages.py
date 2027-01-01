@@ -5,6 +5,7 @@ from .art_base import (
     Any,
     DocumentAttributeFilename,
     DocumentAttributeSticker,
+    ImageModelSafetyRefusal,
     InputStickerSetEmpty,
     Optional,
     Path,
@@ -224,11 +225,18 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
 
 async def stage_generation_prompt(self, run: ArtRun) -> None:
     run.plan_checklist = [str(x) for x in (run.plan.get("checklist") or []) if str(x).strip()]
-    if run.edit_mode and len(run.job.chain_spec) > 1:
-        for _prev_req in run.job.chain_spec[:-1]:
-            _tag_req = f"Сохранено требование серии правок: {_prev_req}"
-            if _tag_req not in run.plan_checklist:
-                run.plan_checklist.append(_tag_req)
+    if run.edit_mode:
+        standing = [str(x).strip() for x in (run.plan.get("standing") or []) if str(x).strip()]
+        if standing or run.plan.get("_standing_explicit"):
+            for _st_req in standing:
+                _tag_req = f"Действующее требование серии правок: {_st_req}"
+                if _tag_req not in run.plan_checklist and _st_req not in run.plan_checklist:
+                    run.plan_checklist.append(_tag_req)
+        elif len(run.job.chain_spec) > 1:
+            for _prev_req in run.job.chain_spec[:-1]:
+                _tag_req = f"Сохранено требование серии правок: {_prev_req}"
+                if _tag_req not in run.plan_checklist:
+                    run.plan_checklist.append(_tag_req)
     if run.job_avatar_people:
         run.plan_checklist = [
             "На картинке есть и узнаётся КАЖДЫЙ человек с аватарок, по своей аватарке, а не заменён другим персонажем "
@@ -368,13 +376,65 @@ async def stage_render(self, run: ArtRun) -> None:
         ref_images=run.ref_images, raw_request=run.job.full_order, prompt=run.prompt, cast=run.plan.get("cast"),
     )
     run.mask_data = await asyncio.to_thread(Path(run.mask_path).read_bytes) if run.mask_path else None
-    run.img_bytes, run.mime = await render_attempt(run, "render",
-        self.llm, run.prompt, ref_images=run.ref_images, model=run.img_model,
-        allow_nsfw=run.allow_nsfw, aspect_ratio=run.eff_aspect_ratio,
-        edit_mode=bool(run.edit_mode), transparent_bg=bool(run.as_sticker),
-        complexity=eff_complexity, meta_out=run.gen_meta, ref_entries=run.ref_entries, pack=run.pack, size=run.size,
-        edit_box=run.edit_box, mask_bytes=run.mask_data,
-    )
+    try:
+        run.img_bytes, run.mime = await render_attempt(run, "render",
+            self.llm, run.prompt, ref_images=run.ref_images, model=run.img_model,
+            allow_nsfw=run.allow_nsfw, aspect_ratio=run.eff_aspect_ratio,
+            edit_mode=bool(run.edit_mode), transparent_bg=bool(run.as_sticker),
+            complexity=eff_complexity, meta_out=run.gen_meta, ref_entries=run.ref_entries, pack=run.pack, size=run.size,
+            edit_box=run.edit_box, mask_bytes=run.mask_data,
+        )
+    except ImageModelSafetyRefusal as ref_err:
+        if not run.use_prompt_master:
+            raise
+        from .art_review import ask_slavik_about_moderation
+        mod_call = await ask_slavik_about_moderation(
+            db=self.db, llm=self.llm, settings=self.settings, chat=run.chat,
+            author=run.job.user_name,
+            order=(run.job.ask or {}).get("text") or run.job.raw_request,
+            refusal_reason=str(ref_err),
+            prompt_used=run.scene_prompt,
+            elapsed_sec=round(time.monotonic() - run.t0, 1),
+            soft_budget_sec=300,
+        )
+        if not mod_call.available or not mod_call.replan:
+            if mod_call.say:
+                run.moderation_say = mod_call.say
+            raise
+        mod_note = (
+            f"Факт предыдущего отказа провайдера генерации: {str(ref_err).strip()}."
+            + (f" Указание Славика для пересборки плана: {mod_call.direction}" if mod_call.direction else "")
+        )
+        replan_order_ctx = (run.order_ctx + "\n" + mod_note).strip()
+        with attempt(run, "director_replan", manifest={"reason": str(ref_err)[:240], "direction": mod_call.direction[:240]}) as row:
+            new_plan = await self.run_prompt_master(
+                run.job.full_order, run.chat, run.job.user_name, [],
+                as_sticker=run.as_sticker, parent_state=run.parent_state,
+                art_brief=run.art_brief, ref_entries=run.ref_entries,
+                ref_notes=run.ref_notes_clean, edit_mode=run.edit_mode,
+                ref_images=run.ref_images, ref_image_labels=run.ref_labels,
+                order_context=replan_order_ctx,
+            )
+            if run.edit_mode and run.parent_state:
+                record_cast_continuity(new_plan, run.parent_state)
+            row.update(requested_model=new_plan.get("director_requested_model"),
+                       actual_model=new_plan.get("director_model"), result=new_plan)
+        run.plan = new_plan
+        run.prompt = str(run.plan.get("prompt") or run.direct_prompt or run.job.raw_request).strip()
+        run.scene_prompt = run.prompt
+        await stage_generation_prompt(self, run)
+        run.gen_meta = {}
+        eff_complexity = _resolve_generation_complexity(
+            edit_mode=bool(run.edit_mode), as_sticker=bool(run.as_sticker),
+            ref_images=run.ref_images, raw_request=run.job.full_order, prompt=run.prompt, cast=run.plan.get("cast"),
+        )
+        run.img_bytes, run.mime = await render_attempt(run, "render_after_moderation",
+            self.llm, run.prompt, ref_images=run.ref_images, model=run.img_model,
+            allow_nsfw=run.allow_nsfw, aspect_ratio=run.eff_aspect_ratio,
+            edit_mode=bool(run.edit_mode), transparent_bg=bool(run.as_sticker),
+            complexity=eff_complexity, meta_out=run.gen_meta, ref_entries=run.ref_entries, pack=run.pack, size=run.size,
+            edit_box=run.edit_box, mask_bytes=run.mask_data,
+        )
     if run.gen_meta.get("actual_model"):
         run.img_model = str(run.gen_meta["actual_model"])
         run.job.model = run.img_model
@@ -488,6 +548,8 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     no_avatar=(run.job.avatars or {}).get("reasons"),
                     diff_metrics=diff_metrics,
                     variant_comparison=variant_comparison,
+                    elapsed_sec=round(time.monotonic() - run.t0, 1),
+                    soft_budget_sec=300,
                 )
 
                 if not decision.available:

@@ -183,21 +183,20 @@ async def test_crowd_contract_and_attempt(pipe):
     assert len({(m["physical_slot"], m["tile_id"]) for m in mapping}) == 35
     assert max(m["physical_slot"] for m in mapping) == len(pipe.llm.painted[0].refs)
     prompt = pipe.llm.painted[0].prompt
-    assert "CAST (" in prompt and "duet" in prompt and "visible_in: p1" in prompt
+    assert "CAST (" in prompt and "GROUPS (blocking):" not in prompt and "visible_in:" not in prompt
     for member, place in zip(cast(35), mapping, strict=True):
-        line = format_cast_line(member)
-        assert spec["scene_prompt"].count(line) == 1
-        physical = f"Image #{place['physical_slot']}"
+        physical = f"Image {place['physical_slot']}"
         if place["tile_id"]:
             physical += " tile " + place["tile_id"]
-        assert line.replace(f"Image #{member['refs'][0]}", physical) in prompt
+        assert f"- {member['name']} (Image {member['refs'][0]}): {member['look']}" in spec["scene_prompt"]
+        assert f"- {member['name']} ({physical}): {member['look']}" in prompt
     rules = pipe.llm.seen["prompt_master"][0][0]["content"]
-    assert "один раз компактно" in rules and "КАЖДЫЙ герой отдельным абзацем" not in rules
+    assert "каждый герой один раз" in rules and "КАЖДЫЙ герой отдельным абзацем" not in rules
     row = (await pipe.db.list_art_attempts(77, job.job_id))[0]
     assert row["actual_model"] == "actual-director" and row["requested_model"] == "gpt-6.3-astra"
     assert row["result"]["director_elapsed_ms"] == plan["director_elapsed_ms"] >= 0
     assert row["result"]["director_model"] == plan["director_model"] == "actual-director"
-    assert plan["director_fallback_used"] and plan["director_effort"] == "low" and plan["director_ref_count"] == 35
+    assert plan["director_fallback_used"] and plan["director_effort"] == "medium" and plan["director_ref_count"] == 35
 
 
 async def test_multicrop_and_shared_slot_guard(pipe):

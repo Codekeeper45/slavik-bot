@@ -457,9 +457,9 @@ async def test_art_director_uses_longer_timeout_for_heavy_multi_ref_scenes(tmp_p
             "Огромное новогоднее застолье 25 друзей", {"chat_id": CID}, "Embro", [],
             ref_images=[tiny_img] * 5, ref_image_labels=["A", "B", "C", "D", "E"],
         )
-        assert seen_calls[0] == (95.0, "medium")
-        assert seen_calls[1] == (95.0, "medium")
-        assert seen_calls[2] == (105.0, "low")
+        assert seen_calls[0] == (115.0, "medium")
+        assert seen_calls[1] == (115.0, "medium")
+        assert seen_calls[2] == (115.0, "medium")
     finally:
         await db.close()
 
