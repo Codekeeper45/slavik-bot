@@ -367,20 +367,20 @@ class ArtDirector(ArtCore):
             )
 
         note_helper = getattr(self.llm, "_note_helper", None) or (lambda *_a: None)
-        # One art director for every order: on the quick setting the text-only writer ran out of room on hard scenes (22.12).
-        pm_effort = "medium"
+        # One art director for every order: normal/medium scenes run at "medium" effort (75s cap);
+        # extreme multi-ref crowd scenes (5+ refs or 4+ refs with long crowd brief, e.g. 25-hero feast) step down to
+        # "low" effort with a crisp 65s primary cap so we never burn 115s before failing over to the next strong director.
+        mega_scene = bool(
+            (ref_images and len(ref_images) >= 5)
+            or (ref_images and len(ref_images) >= 4 and len(raw_request or "") >= 900)
+            or len(raw_request or "") >= 1400
+        )
+        pm_effort = "low" if mega_scene else "medium"
         last_err_detail = ""
         # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
         # round after a pause, then an honest failure that Slavik explains himself.
-        # Adaptive timeout by objective scene complexity: multi-ref crowd scenes (e.g. 20-25 guests + 4+ refs)
-        # need extra room for deep-reasoning directors (e.g. gpt-6.3-astra) without dropping into premature fallback.
-        heavy_scene = bool(
-            (ref_images and len(ref_images) >= 4)
-            or len(raw_request or "") >= 900
-            or len(ref_context or []) >= 6
-        )
-        primary_timeout = 115.0 if heavy_scene else 75.0
-        last_timeout = 135.0 if heavy_scene else 105.0
+        primary_timeout = 65.0 if mega_scene else 75.0
+        last_timeout = 105.0
         for attempt in range(2 if ref_images else 1):
             cands = _models()
             if attempt:

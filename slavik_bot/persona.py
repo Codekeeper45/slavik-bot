@@ -549,7 +549,8 @@ AUTONOMOUS_SKILLS_RULES = """
 
 2. **МАТРИЦА ВЫБОРА ИНСТРУМЕНТОВ:**
    - SDK: `read_skill()`, `include_api_help=[...]` → `python_repl`. Сеть: `web_search`/`web_extract`, JS/клики → `browser`/`browser_agent`.
-   - **Медиа/файлы:** `inspect_attachment`; PDF/OCR/3D/Office/ZIP → `python_repl`; SVG/HTML-картинка → `render_preview`→`send_photo` (не голый `<svg>`); трек по названию/URL → `download_audio`→`send_file`; спеть → `send_voice` (`[singing]`); сочинить → `generate_music`; файл ≤48МБ → `fetch_file`→`send_file`; галерея → `download_gallery`; монтаж → `video_director` (Тостер → `toster_archive(action='mashup')`).
+   - **Медиа/файлы:** `inspect_attachment`; PDF/OCR/3D/Office/ZIP→`python_repl`; SVG/HTML-картинка→`render_preview`→`send_photo` (не голый `<svg>`); трек→`download_audio`; спеть→`send_voice`(`singing`); музыка→`generate_music`; ≤48МБ→`fetch_file`; галерея→`download_gallery`; монтаж→`video_director`/`toster_archive('mashup')`.
+   - **Арты (чат/ЛС):** крепи реальные фото/копии (`ref_msg_ids`) и `participant_names` участников из общих групп, без заглушек.
    - **Анкеты (`dossier`/`remember`):** `person`/`oc`/`canon`/`bot`, вето, связи, `preferences` (`slavik_look`, `art_style`, `interaction_style`); показать → `dossier(action='read', public_view=True)` в `[expand]`.
    - `style_consult`, `shift_state` (`scene_persona`); >3 пузырей → `[burst: N]` (`4..16`)+`||`; долгое → `project_control`/`analysis_job`/`browser_agent(mode='background')`.
 

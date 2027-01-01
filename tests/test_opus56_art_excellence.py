@@ -433,25 +433,33 @@ async def test_art_director_uses_longer_timeout_for_heavy_multi_ref_scenes(tmp_p
         st = Settings()
         st.cliproxy_api_key = "k"
         await db.set_setting("art_director_model", "gpt-6.3-astra")
-        seen_timeouts: list[float] = []
+        seen_calls: list[tuple[float, str]] = []
 
         class FakeLLM:
-            async def chat_complete(self, messages, *, model=None, timeout=None, **kwargs):
-                seen_timeouts.append(float(timeout))
+            async def chat_complete(self, messages, *, model=None, timeout=None, reasoning_effort=None, **kwargs):
+                seen_calls.append((float(timeout), str(reasoning_effort)))
                 return {"content": '{"prompt":"Clean full-bleed anime scene.","cast":[],"staging":[],"checklist":[]}'}
 
         pipe = ArtPipeline(settings=st, db=db, llm=FakeLLM(), sender=None)
         tiny_img = (_png(1), "image/png")
+        # Normal scene (1 ref) -> medium effort, 75s timeout
         await pipe.run_prompt_master(
             "Кот на окне", {"chat_id": CID}, "Embro", [],
             ref_images=[tiny_img], ref_image_labels=["Cat"],
         )
+        # Medium-heavy scene (4 refs, short prompt) -> medium effort, 75s timeout
         await pipe.run_prompt_master(
-            "Огромное новогоднее застолье 25 друзей", {"chat_id": CID}, "Embro", [],
+            "Четверо друзей за столом", {"chat_id": CID}, "Embro", [],
             ref_images=[tiny_img] * 4, ref_image_labels=["A", "B", "C", "D"],
         )
-        assert seen_timeouts[0] == 75.0
-        assert seen_timeouts[1] == 115.0
+        # Mega-crowd scene (5+ refs, e.g. 25-hero feast) -> low effort, crisp 65s primary failover cap
+        await pipe.run_prompt_master(
+            "Огромное новогоднее застолье 25 друзей", {"chat_id": CID}, "Embro", [],
+            ref_images=[tiny_img] * 5, ref_image_labels=["A", "B", "C", "D", "E"],
+        )
+        assert seen_calls[0] == (75.0, "medium")
+        assert seen_calls[1] == (75.0, "medium")
+        assert seen_calls[2] == (65.0, "low")
     finally:
         await db.close()
 
