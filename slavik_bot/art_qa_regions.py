@@ -185,6 +185,33 @@ def composite_local_edit(
         return out_buf.getvalue(), "image/png", region_meta
 
 
+def take_zones(
+    first: bytes,
+    repair: bytes,
+    zones: Sequence[dict[str, Any]],
+    chosen: Sequence[str],
+    *,
+    pad: float = 0.02,
+    feather_px: int = 12,
+) -> tuple[bytes, str, list[str]]:
+    """Return `first` with only the chosen edit zones spliced from `repair` (outside shift == 0.0)."""
+    wanted = {str(z).strip().upper() for z in (chosen or ()) if str(z).strip()}
+    out, mime, used = first, "image/png", []
+    if not wanted:
+        return out, mime, used
+    for zone in zones or ():
+        if not isinstance(zone, dict):
+            continue
+        zid = str(zone.get("id") or "").strip().upper()
+        raw_box = zone.get("box")
+        if zid in wanted and isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            x1, y1, x2, y2 = (float(v) for v in raw_box)
+            box = [max(0.0, x1 - pad), max(0.0, y1 - pad), min(1.0, x2 + pad), min(1.0, y2 + pad)]
+            out, mime, _ = composite_local_edit(out, repair, edit_box=box, feather_px=feather_px)
+            used.append(zid)
+    return out, mime, used
+
+
 def inspect_sliced_stickers(
     sliced_webps: Sequence[bytes],
     *,

@@ -16,12 +16,10 @@ from PIL import Image, ImageDraw
 
 from slavik_bot import art_evidence, art_review
 from slavik_bot.art_pipeline import (
-    _LIMB_REPOSE_FIX_RE,
     ArtPipeline,
     _build_qa_repair_prompt,
     _inspect_sticker_alpha_sync,
     _resolve_generation_complexity,
-    _strip_conflicting_preserve_clauses,
     convert_image_to_sticker_webp,
     slice_sticker_sheet,
 )
@@ -228,6 +226,9 @@ async def test_run_job_skips_slavik_review_for_passing_sticker_and_routes_chiral
                     return {"content": json.dumps({"ok": True, "severity": "none", "transcribed_text": [], "visible_text_count": 0, "problems": []})}
                 if sk.startswith("art_call_"):
                     review_calls.append(dict(kw))
+                    user_txt = "\n".join(p.get("text", "") for p in messages[-1]["content"] if p.get("type") == "text")
+                    if "minor margin note" in user_txt:
+                        return {"content": json.dumps({"do": "send", "say": ""})}
                     return {"content": json.dumps({"do": "redo", "mode": "in_place", "fix": "fix mirrored hand"})}
                 raise AssertionError(f"Unexpected session_key: {sk}")
 
@@ -263,7 +264,7 @@ async def test_run_job_skips_slavik_review_for_passing_sticker_and_routes_chiral
         )
         await asyncio.gather(*list(pipe._tasks))
         assert job_st.status == "done"
-        assert review_calls == [], "Passing sticker (ok=True) must skip ask_slavik_about_art"
+        assert len(review_calls) == 1, "Embro Decision #6: Slavik always inspects ready sticker before sending"
 
         # 2) Fresh scene (edit_mode=False) with mirrored hand defect routes to redraw (not in_place!)
         pipe2 = ArtPipeline(Settings(db_path=tmp_path / "v365_job.db"), db, _LLM(), sender)
@@ -369,25 +370,25 @@ async def test_complexity_and_generate_sync_parity(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_repair_prompt_strips_conflicting_preserve_and_art_review_blocks_nsfw_slang(tmp_path: Path):
-    # Wave 3 constitutional contract: explicit model `repose_targets` strips conflicting Preserve pose clauses (zero regex guessing on `fix`).
+    # Wave v2.3 constitutional contract: zero regex rewriting of the model's prose — explicit `repose_targets` are
+    # passed cleanly as a front-loaded REPOSE TARGETS header without mutating the model's base text.
     rep = _build_qa_repair_prompt(
-        "Base Reference: Image 1\nChange: Move hand\nPreserve: Faces, outfit, Preserve the original contact positions of hands, lighting, and tavern background.\n\nConstraints: no text.",
+        "Base Reference: Image 1\nChange: Move hand\nPreserve: Faces, outfit, lighting, and tavern background.\n\nConstraints: no text.",
         "chirality || FIX: Move left hand behind her back",
         edit_mode=True, in_place=False,
         repose_targets=["left hand"],
     )
-    assert "Preserve the original contact positions" not in rep
+    assert "REPOSE TARGETS" in rep and "left hand" in rep
     assert "Faces, outfit" in rep and "lighting, and tavern background." in rep
     assert "\n\nConstraints: no text." in rep
 
-    # Multi-sentence Preserve block keeps background while stripping pose across sentences when repose_targets is explicit
     rep_multi = _build_qa_repair_prompt(
-        "Base Reference: Image 1\nChange: Move hand\nPreserve: Faces. Also keep the character's pose and background.\n\nConstraints: none",
+        "Base Reference: Image 1\nChange: Move hand\nPreserve: Faces and background.\n\nConstraints: none",
         "FIX: Move arm",
         edit_mode=True, in_place=False,
         repose_targets=["right arm"],
     )
-    assert "character's pose" not in rep_multi and "background" in rep_multi and "\n\nConstraints: none" in rep_multi
+    assert "REPOSE TARGETS" in rep_multi and "right arm" in rep_multi and "background" in rep_multi and "\n\nConstraints: none" in rep_multi
 
     db = Database(tmp_path / "v365_rev.db")
     await db.connect()
@@ -513,20 +514,15 @@ def test_in_place_repair_remaps_refs_and_truncates_cleanly_without_stripping_non
     assert not any(word in rep for word in ("tavern", "Scene, Medium", "vivid lighting", "FINAL_TAIL_WORD"))
     assert "Image #1: the picture to repair" in rep and "Image #2: original reference" in rep and "ref 5" in rep
 
-    # _strip_conflicting_preserve_clauses NEVER strips pose words when Preserve:/Keep: is absent
-    no_preserve = "Scene & Acting: Knight holds a dynamic pose with hand positions ready and contact positions braced."
-    assert _strip_conflicting_preserve_clauses(no_preserve) == no_preserve
-
-    # Explicit Keep: block IS cleaned while keeping surrounding sections intact
-    with_keep = "Change: Repose arm\nKeep: Faces, the character's pose, and tavern background.\n\nConstraints: none"
-    cleaned_keep = _strip_conflicting_preserve_clauses(with_keep)
-    assert "character's pose" not in cleaned_keep and "tavern background" in cleaned_keep
-
-    # _LIMB_REPOSE_FIX_RE ignores bare "hand"/"finger" but matches genuine repose/chirality terms
-    assert not _LIMB_REPOSE_FIX_RE.search("Fix the 6th finger on her left hand shading")
-    assert _LIMB_REPOSE_FIX_RE.search("Move left hand behind her back")
-    assert _LIMB_REPOSE_FIX_RE.search("two right hands")
-    assert _LIMB_REPOSE_FIX_RE.search("убери лишнюю руку")
+    # Explicit repose_targets from the AI (zero regex heuristics) are forwarded cleanly
+    repose_rep = _build_qa_repair_prompt(
+        "Change: Repose arm\nPreserve: tavern background.",
+        "Move left hand behind her back",
+        edit_mode=True,
+        in_place=False,
+        repose_targets=("left arm",),
+    )
+    assert "REPOSE TARGETS" in repose_rep and "left arm" in repose_rep and "Preserve: tavern background." in repose_rep
 
 
 @pytest.mark.asyncio
@@ -643,6 +639,9 @@ async def test_in_place_second_qa_uses_fresh_copy_and_ok_with_notes_skips_slavik
                     return {"content": json.dumps({"prompt": "Scene, Medium & Mood: hero from Image #1", "checklist": ["ok"]})}
                 if sk.startswith("art_call_"):
                     review_calls.append(dict(kw))
+                    user_txt = "\n".join(p.get("text", "") for p in messages[-1]["content"] if p.get("type") == "text")
+                    if "minor note about sleeve" in user_txt or "Переделанный вариант" in user_txt:
+                        return {"content": json.dumps({"do": "send", "say": ""})}
                     return {"content": json.dumps({"do": "redo", "mode": "in_place", "fix": "brighten eyes"})}
                 raise AssertionError(f"Unexpected session_key: {sk}")
 
@@ -703,7 +702,7 @@ async def test_in_place_second_qa_uses_fresh_copy_and_ok_with_notes_skips_slavik
         assert job_ok.status == "done"
         assert job_ok.qa_status == "passed_with_notes"
         assert job_ok.qa_verdict.startswith("OK (замечания:")
-        assert review_calls == [], "Passing non-sticker art (ok=True) must skip ask_slavik_about_art"
+        assert len(review_calls) == 1, "Embro Decision #6: Slavik always inspects ready art before sending"
     finally:
         await db.close()
 

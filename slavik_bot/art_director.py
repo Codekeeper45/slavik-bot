@@ -12,6 +12,7 @@ from .art_base import (
     asyncio,
     build_vision_fallback_chain,
     log,
+    prepare_small_ref_for_vision,
     re,
     resolve_art_director_model,
 )
@@ -66,7 +67,13 @@ def _preview_size(count, *, avatar, base):
 
 
 async def _director_parts(encode, images, labels, entries, edit_mode):
-    """Parallel CPU work, original slot order and immutable full-resolution inputs."""
+    """Parallel CPU work, original slot order and immutable full-resolution inputs.
+    Tiny references (<512px) are upscaled to 768px with a neutral size note so fine attached details stay legible."""
+    def _prep_and_encode(raw, mime, side, quality):
+        up_raw, up_mime, size_note = prepare_small_ref_for_vision(raw, mime)
+        eff_side = max(side, 768) if size_note else side
+        return size_note, encode(up_raw, up_mime, max_side=eff_side, quality=quality)
+
     tasks, captions = [], []
     for i, (raw, mime) in enumerate(images):
         entry = entries[i] if i < len(entries) else {}
@@ -74,10 +81,10 @@ async def _director_parts(encode, images, labels, entries, edit_mode):
         captions.append(labels[i] if i < len(labels) else f"Image #{slot}")
         side, quality = _preview_size(len(images), avatar=entry.get("kind") == "avatar",
                                       base=edit_mode and slot == 1)
-        tasks.append(asyncio.to_thread(encode, raw, mime, max_side=side, quality=quality))
+        tasks.append(asyncio.to_thread(_prep_and_encode, raw, mime, side, quality))
     parts = []
-    for caption, preview in zip(captions, await asyncio.gather(*tasks)):
-        parts.extend([{"type": "text", "text": caption}, preview])
+    for caption, (size_note, preview) in zip(captions, await asyncio.gather(*tasks)):
+        parts.extend([{"type": "text", "text": f"{caption}{size_note}"}, preview])
     return parts
 
 

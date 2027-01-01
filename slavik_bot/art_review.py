@@ -19,7 +19,7 @@ _TAG_RE = re.compile(r"\[(?:react|sticker|gif|quote|silent)\b[^\]]*\]", re.I)
 
 @dataclass(frozen=True)
 class ArtCall:
-    """What Slavik decided about a picture the self-check has remarks on."""
+    """What Slavik decided after seeing his finished picture (whether QA passed or raised remarks)."""
 
     available: bool = True
     error: str = ""
@@ -33,6 +33,27 @@ class ArtCall:
     local_composite: bool = False  # explicit model opt-in for feathered pixel preservation outside edit_box/mask
     repose_targets: tuple[str, ...] = ()  # explicit limbs/poses being reposed (replaces regex heuristics)
     preserve_ids: tuple[str, ...] = ()  # explicit invariant targets to preserve
+    fix_ids: tuple[str, ...] = ()  # numbered QA findings Slavik chose to repair (e.g. ("f1",))
+    dismiss: tuple[str, ...] = ()  # numbered QA findings Slavik explicitly dismissed
+    intent_change: str = ""  # explicit intent override by Slavik (takes precedence over prior director plan in QA #2)
+    take_zones: tuple[str, ...] = ()  # edit zone letters ("A", "B") to splice from repair onto first (outside shift = 0.0)
+
+
+def _str_tuple(raw: Any, *, upper: bool = False, lower: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if upper:
+            s = s.upper()
+        elif lower:
+            s = s.lower()
+        if s not in out:
+            out.append(s)
+    return tuple(out)
 
 
 def _ref_numbers(raw: Any) -> tuple[int, ...]:
@@ -91,6 +112,12 @@ async def ask_slavik_about_art(
     variant_comparison: Optional[dict[str, Any]] = None,
     elapsed_sec: Optional[float] = None,
     soft_budget_sec: int = 300,
+    director_intent: str = "",
+    director_staging: Optional[list[str]] = None,
+    findings: Optional[list[dict[str, Any]]] = None,
+    repair_eval: Optional[list[dict[str, Any]]] = None,
+    regressions: Optional[list[str]] = None,
+    qa_passed: bool = False,
     timeout: float = 95.0,
 ) -> ArtCall:
     """Show Slavik the picture (plus ref thumbnails) with the self-check remark and take his decision. Failure is distinct from an explicit send decision."""
@@ -119,13 +146,23 @@ async def ask_slavik_about_art(
         ]
         if str(full_order or "").strip() and str(full_order).strip() != str(order).strip():
             lines.append(f"Что ты заказал художнику: «{str(full_order).strip()}»")
+        if str(director_intent or "").strip():
+            lines.append(f"Замысел режиссёра (intent): {str(director_intent).strip()}")
+        if director_staging:
+            st_rows = [str(s).strip() for s in director_staging if str(s).strip()]
+            if st_rows:
+                lines.append("Режиссёрская мизансцена (staging):\n" + "\n".join(f"- {s}" for s in st_rows))
         if chain_spec:
             lines.append("Накопленные требования текущей серии правок:\n" + "\n".join(f"- {s}" for s in chain_spec))
         if no_avatar:
             lines.append("Факт среды: эти люди нарисованы без их аватарки: " + ", ".join(f"{who} ({why})" for who, why in no_avatar.items()) + ".")
         from .art_diff import describe_zones
+        zone_ids: list[str] = []
         if isinstance(diff_metrics, dict):
-            if zones_said := describe_zones(diff_metrics.get("zones")):
+            zones_obj = diff_metrics.get("zones")
+            if isinstance(zones_obj, dict):
+                zone_ids = [str(z.get("id") or "").strip().upper() for z in (zones_obj.get("zones") or ()) if isinstance(z, dict) and z.get("id")]
+            if zones_said := describe_zones(zones_obj):
                 lines.append(f"Сравнение {'переделки с первым вариантом' if original_part else 'с исходником правки'} (измерение): {zones_said}")
             if diff_metrics.get("mask_rejected_by_provider"):
                 lines.append("Маску правки сервис не принял, художник перерисовывал весь кадр.")
@@ -136,15 +173,43 @@ async def ask_slavik_about_art(
                     vc_bits.append(f"{k}={variant_comparison[k]}")
             if vc_bits:
                 lines.append("Сравнение вариантов: " + ", ".join(vc_bits) + ".")
-        lines.append(
-            ("Visual QA о двух вариантах" if original_part else "Visual QA сравнил картинку с заказом и указал, ЧТО и ГДЕ сломано")
-            + f" (бывает неправ, проверь глазами): «{prob[:950]}»"
-        )
-        if fix_hint:
-            lines.append(f"Точечная подсказка ремонта от Visual QA: «{fix_hint[:600]}»")
+        finding_list = [f for f in (findings or ()) if isinstance(f, dict) and f.get("id")]
+        if finding_list:
+            f_lines = []
+            for f in finding_list:
+                fid = str(f.get("id") or "")
+                fsev = str(f.get("severity") or "critical")
+                fwhere = str(f.get("where") or "")
+                fwhat = str(f.get("what") or "")
+                ffix = str(f.get("how_to_fix") or "")
+                row = f"- {fid} [{fsev}]" + (f" ({fwhere})" if fwhere else "") + f": {fwhat}"
+                if ffix:
+                    row += f" | fix: {ffix}"
+                f_lines.append(row)
+            lines.append("Находки Visual QA (проверка может ошибаться — посмотри глазами):\n" + "\n".join(f_lines))
+        elif qa_passed and not prob:
+            lines.append("Visual QA не нашла критических проблем (проверка может ошибаться — посмотри сам перед отправкой).")
+        else:
+            lines.append(
+                ("Visual QA о двух вариантах" if original_part else "Visual QA о картинке")
+                + f" (проверка может ошибаться, посмотри сам): «{prob}»"
+            )
+            if fix_hint:
+                lines.append(f"Точечная подсказка ремонта от Visual QA: «{fix_hint}»")
+        if repair_eval:
+            re_lines = [
+                f"- {r.get('id') or '?'}: {r.get('status') or '?'}" + (f" ({r.get('note')})" if r.get("note") else "")
+                for r in repair_eval if isinstance(r, dict)
+            ]
+            if re_lines:
+                lines.append("Оценка ремонта по выбранным находкам:\n" + "\n".join(re_lines))
+        if regressions:
+            reg_lines = [str(x).strip() for x in regressions if str(x).strip()]
+            if reg_lines:
+                lines.append("Новые ухудшения на переделке (относительно первого варианта):\n" + "\n".join(f"- {r}" for r in reg_lines))
         if redone:
             lines.append("Один раз ты её уже переделывал" + (
-                f" (`{repair['mode']}`): «{str(repair.get('fix') or '')[:500]}»." if repair else "."))
+                f" (`{repair['mode']}`): «{str(repair.get('fix') or '')}»." if repair else "."))
         if can_redo and elapsed_sec is not None:
             lines.append(
                 f"Факт времени: прошло {int(round(max(0.0, float(elapsed_sec))))} из {int(soft_budget_sec)} с "
@@ -154,38 +219,42 @@ async def ask_slavik_about_art(
             lines.append("Последнее в чате:\n" + tail)
         if can_redo:
             lines.append(
-                "Подпись `say` (если выбираешь send) — это публичный текст к картинке для участников чата, НЕ команда художнику. "
-                "Если оспариваешь замечание проверки, проверь видимую деталь глазами: намерение из заказа не доказывает, что деталь есть на рисунке. "
-                "Если проверка нашла реальный видимый артефакт (лишние/пропавшие пальцы, 3-лапое животное, оторванную/лишнюю конечность, "
-                "поплывшее лицо/глаза, битый текст, проходящий сквозь пальцы предмет, карликовый масштаб, неверную сетку доски 8×8) или прямое противоречие с главным требованием из «Что ты заказал художнику» — "
-                "НЕ отправляй брак, выбирай redo.\n"
-                "Посмотри сам на картинку (и на референсы ниже, если приложены) и реши.\n"
+                "Проверка может ошибаться — посмотри сам на картинку (и на референсы ниже, если приложены) и прими решение.\n"
+                "Подпись `say` (если выбираешь send) — это публичный текст к картинке для участников чата, НЕ команда художнику.\n"
                 + (
-                    "• send: отправить в чат (если картинка реально чистая или проверка ошиблась). "
+                    "• send: отправить в чат. "
                     "В `say` — короткая живая подпись от тебя для чата (или пустое `\"\"`, чтобы отправить без слов; "
                     "НИКОГДА не пиши в `say` инструкции художнику или текст правок)."
                     if can_say else "• send: отправить стикер как есть."
                 )
                 + (
                     "\n• redo: отремонтировать до отправки (один раз). Выбирай режим по сути задачи:\n"
-                    "  — `\"in_place\"`: локальная правка одной кисти/пальцев, лица, текста в облаке или мелкой детали БЕЗ смены кадрирования и геометрии сцены. "
-                    "Художник получит готовую картинку и твой `fix`, остальное сохраняет как есть; если для починки нужен оригинал лица или вещи, дай номера референсов в `refs`;\n"
-                    "  — `\"redraw\"`: перестроение композиции/сетки/масштаба/хиральности или когда предыдущая правка почти не изменила кадр;\n"
-                    "  — `\"crop\"`: чистая геометрическая обрезка лишней полосы/рамки/плашки с краёв без перерисовки содержимого (передай `\"crop_box\": [x1, y1, x2, y2]` в долях кадра `0.0..1.0`, где `[0,0]` — левый верх, `[1,1]` — правый низ).\n"
-                    "Для `in_place`/`redraw` в `fix` коротко уточни по-английски позитивным визуальным описанием, как должно выглядеть исправленное место "
-                    "(если в 18+ чате правишь комедийный захват/позу — описывай её чистым спортивно-комедийным английским, чтобы фильтр провайдера не отклонил рендер). "
-                    "Если для локального `in_place` ремонта в зоне `edit_box`/маски нужно математически сохранить нетронутые пиксели снаружи — добавь `\"local_composite\": true`. "
+                    "  — `\"in_place\"`: локальная правка одной зоны (кисти, лица, текста, закреплённой детали) БЕЗ смены кадрирования и геометрии сцены. "
+                    "Художник получит готовую картинку и твой `fix`, остальное сохраняет как есть; если нужен оригинал лица или вещи, дай номера референсов в `refs`;\n"
+                    "  — `\"redraw\"`: перестроение композиции/сетки/масштаба/хиральности или когда правка почти не изменила кадр;\n"
+                    "  — `\"crop\"`: чистая геометрическая обрезка лишней полосы/рамки с краёв без перерисовки содержимого (`\"crop_box\": [x1, y1, x2, y2]` в `0.0..1.0`).\n"
+                    "Если у находок выше есть номера `f1..fN`, явно перечисли в `\"fix_ids\": [...]` только те, что реально надо чинить, а ложные/ненужные — в `\"dismiss\": [...]`. "
+                    "Если ты сам меняешь деталь замысла относительно старого плана (например, разрешаешь руку или новый предмет), запиши это в `\"intent_change\"` — для повторной проверки это решение главнее старого плана.\n"
+                    "В `fix` опиши по-английски позитивным визуальным языком, как должно выглядеть исправленное место. "
+                    "Если для локального `in_place` ремонта в зоне `crop_box`/`edit_box`/маски нужно математически сохранить нетронутые пиксели снаружи — добавь `\"local_composite\": true` (и при необходимости `\"crop_box\"`). "
                     "Если перестраиваешь позу конкретной руки/ноги — перечисли её в `\"repose_targets\": [...]`."
                 )
             )
         else:
+            take_zones_hint = (
+                f"\n• Склейка по зонам: можно взять из переделки ТОЛЬКО нужные зоны ({', '.join(zone_ids)}), оставив остальной кадр попиксельно из первого варианта — "
+                f'добавь `"take_zones": ["{zone_ids[0]}"]`.'
+                if (original_part and zone_ids)
+                else ""
+            )
             lines.append(
                 "Попытка переделки уже использована — повторный `redo` недоступен, выбранная картинка сейчас уйдёт прямо в чат.\n"
                 + (
-                    "Посмотри на оба варианта (до и после правки): починилось ли то, что ты просил, и не пропало ли при этом что-то ещё. Выбери более удачный."
+                    "Посмотри на оба варианта (до и после правки): починилось ли то, что ты просил, и не пропало ли при этом что-то ещё. Выбери лучший вариант или забери из переделки только нужные зоны."
                     if original_part else
                     "Посмотри на итоговую картинку перед отправкой."
                 )
+                + take_zones_hint
                 + "\n"
                 + (
                     "• send: отправить выбранный вариант в чат. "
@@ -199,11 +268,12 @@ async def ask_slavik_about_art(
                     if can_say else "• send: отправить стикер в чат."
                 )
             )
+        tz_schema = f',"take_zones":["{zone_ids[0]}"]' if (original_part and zone_ids) else ""
         lines.append(
             'Ответь одной строкой JSON: '
             + ('{"do":"send","say":""}' if can_say else '{"do":"send"}')
-            + (' или {"do":"redo","mode":"in_place|redraw|crop","fix":"…","refs":[],"crop_box":[0,0,1,0.94]}' if can_redo else "")
-            + (' или с первым вариантом: {"do":"send","original":true' + (',"say":""}' if can_say else "}") if original_part else "")
+            + (' или {"do":"redo","mode":"in_place|redraw|crop","fix_ids":["f1"],"dismiss":[],"fix":"…","refs":[],"intent_change":""}' if can_redo else "")
+            + (f' или с первым вариантом/зонами: {{"do":"send","original":true{tz_schema}' + (',"say":""}' if can_say else "}") if original_part else "")
         )
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(lines)}]
         if ref_parts:
@@ -258,21 +328,36 @@ async def ask_slavik_about_art(
                     if max(cvals) > 1.0 and max(cvals) <= 1000.0:
                         cvals = [v / 1000.0 for v in cvals]
                     x1, y1, x2, y2 = cvals
-                    if 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0 and (x2 - x1) * (y2 - y1) >= 0.25:
+                    min_ok = ((x2 - x1) * (y2 - y1) >= 0.25) if raw_mode == "crop" else ((x2 - x1) >= 0.02 and (y2 - y1) >= 0.02)
+                    if 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0 and min_ok:
                         parsed_crop = (x1, y1, x2, y2)
                 except (TypeError, ValueError):
                     parsed_crop = None
             if raw_mode == "crop" and parsed_crop is not None:
-                return ArtCall(redo=True, repair_mode="crop", crop_box=parsed_crop, fix=str(data.get("fix") or "")[:300])
+                return ArtCall(redo=True, repair_mode="crop", crop_box=parsed_crop, fix=str(data.get("fix") or "").strip())
             rmode = "in_place" if raw_mode in ("in_place", "inplace", "edit", "local", "patch") else "redraw"
-            slavik_fix = re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()[:500]
+            slavik_fix = re.sub(r"\s+", " ", str(data.get("fix") or "")).strip()
             override_qa = bool(data.get("override_qa_fix") is True)
             local_comp = bool(data.get("local_composite") is True)
-            repose_t = tuple(str(x).strip()[:80] for x in (data.get("repose_targets") or []) if str(x).strip()) if isinstance(data.get("repose_targets"), list) else ()
-            preserve_t = tuple(str(x).strip()[:80] for x in (data.get("preserve_ids") or []) if str(x).strip()) if isinstance(data.get("preserve_ids"), list) else ()
-            # Constitutional rule: zero keyword/regex censorship of Slavik's repair direction.
-            # Keep both Visual QA's technical fix_hint and Slavik's own direction unless Slavik explicitly sets override_qa_fix=true.
-            if override_qa and slavik_fix:
+            repose_t = tuple(str(x).strip() for x in (data.get("repose_targets") or []) if str(x).strip()) if isinstance(data.get("repose_targets"), list) else ()
+            preserve_t = tuple(str(x).strip() for x in (data.get("preserve_ids") or []) if str(x).strip()) if isinstance(data.get("preserve_ids"), list) else ()
+            fix_ids = _str_tuple(data.get("fix_ids"), lower=True)
+            dismiss_ids = _str_tuple(data.get("dismiss"), lower=True)
+            intent_chg = re.sub(r"\s+", " ", str(data.get("intent_change") or "")).strip()
+            selected_fix_parts: list[str] = []
+            if fix_ids and finding_list:
+                by_id = {str(f.get("id") or "").strip().lower(): f for f in finding_list}
+                for fid in fix_ids:
+                    fobj = by_id.get(fid)
+                    if fobj:
+                        w = str(fobj.get("where") or "").strip()
+                        part = str(fobj.get("how_to_fix") or fobj.get("what") or "").strip()
+                        if part:
+                            selected_fix_parts.append(f"[{w}] {part}" if w else part)
+            if selected_fix_parts:
+                sel_joined = "; ".join(selected_fix_parts)
+                merged_fix = f"{sel_joined} | Additional direction: {slavik_fix}" if (slavik_fix and slavik_fix.lower() not in sel_joined.lower()) else sel_joined
+            elif override_qa and slavik_fix:
                 merged_fix = slavik_fix
             elif fix_hint and slavik_fix and slavik_fix.lower() not in fix_hint.lower():
                 merged_fix = f"{fix_hint} | Additional direction: {slavik_fix}"
@@ -281,18 +366,26 @@ async def ask_slavik_about_art(
             return ArtCall(
                 redo=True,
                 repair_mode=rmode,
-                fix=merged_fix[:1200],
+                fix=merged_fix,
                 refs=_ref_numbers(data.get("refs")),
                 crop_box=parsed_crop,
                 local_composite=local_comp,
                 repose_targets=repose_t,
                 preserve_ids=preserve_t,
+                fix_ids=fix_ids,
+                dismiss=dismiss_ids,
+                intent_change=intent_chg,
             )
         raw_say = str(data.get("say") or "").strip()
         raw_fix = str(data.get("fix") or "").strip()
         if (not can_redo) and raw_fix and raw_say and raw_say.lower() == raw_fix.lower():
             raw_say = ""
-        return ArtCall(original=bool(original_part and data.get("original") is True), say=clean_caption(raw_say) if can_say else "")
+        chosen_zones = _str_tuple(data.get("take_zones"), upper=True) if original_part else ()
+        return ArtCall(
+            original=bool(original_part and not chosen_zones and data.get("original") is True),
+            say=clean_caption(raw_say) if can_say else "",
+            take_zones=chosen_zones,
+        )
     except Exception as e:
         log.warning("Slavik's word on an art was not received: %s", e)
         return ArtCall(available=False, error=type(e).__name__)

@@ -11,6 +11,7 @@ from .art_base import (
     asyncio,
     build_vision_fallback_chain,
     log,
+    prepare_small_ref_for_vision,
     re,
 )
 from .art_core import ArtCore
@@ -46,6 +47,8 @@ class ArtQa(ArtCore):
         edit_box: Optional[Any] = None,
         mask_bytes: Optional[bytes] = None,
         enable_phase2: bool = False,
+        intent_change: str = "",
+        repair_targets: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[bool, str]:
         """One look at the finished picture against the order: order_check, cast audit, defects. An edit also comes with its real change
         zones and their before/after. The full-res second look (`enable_phase2`) is off: in 10 recorded calls it found no defect of its own.
@@ -188,8 +191,29 @@ class ArtQa(ArtCore):
             '"unverified_resemblance": ["чьё сходство нельзя установить"], '
             '"repair_hint": "precise actionable English visual description of every target region while keeping everything else intact"}'
         )
+        intent_change_note = (
+            f"ПРИОРИТЕТНОЕ РЕШЕНИЕ СЛАВИКА (главнее старого плана и промпта): {str(intent_change).strip()}\n"
+            if str(intent_change or "").strip()
+            else ""
+        )
+        repair_eval_note = ""
+        if repair_targets:
+            rt_lines = [
+                f"- {t.get('id') or f'f{idx}'} [{t.get('where') or '?'}]: {t.get('what') or ''}"
+                for idx, t in enumerate(repair_targets, 1)
+                if isinstance(t, dict)
+            ]
+            if rt_lines:
+                repair_eval_note = (
+                    "ЦЕЛЕВЫЕ НАХОДКИ РЕМОНТА (оцени каждую в JSON-поле `repair_eval`: "
+                    '`[{"id":"f1","status":"fixed|remains|worse","note":"..."}]` и отдельно запиши новые ухудшения относительно Image 1 в `"regressions": ["..."]`):\n'
+                    + "\n".join(rt_lines)
+                    + "\n"
+                )
         task = (
-            sticker_alpha_note
+            intent_change_note
+            + repair_eval_note
+            + sticker_alpha_note
             + diff_fact_note
             + ("Режим: ПРАВКА исходной картинки (РЕФЕРЕНС 1).\n" if edit_mode else "")
             + (f"ОЖИДАЕМЫЕ УЧАСТНИКИ НА КАРТИНКЕ ({len(exp_p)} чел.): {', '.join(exp_p)}.\n" if exp_p else "")
@@ -216,8 +240,9 @@ class ArtQa(ArtCore):
         for i, (raw_r, mime_r) in enumerate(refs):
             lbl = labels[i] if i < len(labels) else f"Reference image #{i + 1}"
             slot = ref_slots[i] if (ref_slots and i < len(ref_slots)) else i + 1
-            content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl}"})
-            content.append(await asyncio.to_thread(_facade._vision_part, raw_r, mime_r, 896, 84))
+            up_r, up_mime, up_note = await asyncio.to_thread(prepare_small_ref_for_vision, raw_r, mime_r)
+            content.append({"type": "text", "text": f"РЕФЕРЕНС {slot}: {lbl}{up_note}"})
+            content.append(await asyncio.to_thread(_facade._vision_part, up_r, up_mime, 896, 84))
         qa_models = build_vision_fallback_chain(
             vision_model,
             allow_nsfw=allow_nsfw,
@@ -523,6 +548,76 @@ class ArtQa(ArtCore):
                         fix = (fix + "; " if fix else "") + "Isolate the character on a fully transparent alpha background with no solid backdrop or scenery."
                 if j.get("severity") == "critical" and not problems:
                     problems.append("Проверка отметила критическое расхождение.")
+                # Build structured numbered findings (f1..fN) for Slavik without altering the (ok, hint) return signature.
+                structured_findings: list[dict[str, Any]] = []
+                def _add_finding(source: str, where: str, what: str, how_to_fix: str, severity: str, box: Any = None) -> None:
+                    w_clean = re.sub(r"\s+", " ", str(what or "")).strip()
+                    if not w_clean:
+                        return
+                    if any(w_clean[:32].lower() in str(ex.get("what") or "").lower() for ex in structured_findings):
+                        return
+                    structured_findings.append({
+                        "id": f"f{len(structured_findings) + 1}",
+                        "source": source,
+                        "where": re.sub(r"\s+", " ", str(where or "")).strip(),
+                        "what": w_clean,
+                        "how_to_fix": re.sub(r"\s+", " ", str(how_to_fix or "")).strip(),
+                        "severity": "minor" if str(severity or "").strip().lower() == "minor" else "critical",
+                        "box": list(nb) if (nb := normalize_box(box)) else None,
+                    })
+
+                if isinstance(raw_defects, list):
+                    for d_item in raw_defects:
+                        if not isinstance(d_item, dict):
+                            continue
+                        d_sev = str(d_item.get("severity") or ("minor" if str(j.get("severity") or "").strip().lower() == "minor" else "critical")).strip().lower()
+                        _add_finding(
+                            "defect",
+                            str(d_item.get("where") or ""),
+                            str(d_item.get("what") or ""),
+                            str(d_item.get("how_to_fix") or ""),
+                            d_sev,
+                            d_item.get("box"),
+                        )
+                for r in order_rows:
+                    if r.get("ok") is False:
+                        r_sev = str(r.get("severity") or "critical").strip().lower()
+                        _add_finding(
+                            "order",
+                            "заказ",
+                            f"просили: {r.get('want')}; на картинке: {r.get('seen')}",
+                            "",
+                            r_sev,
+                        )
+                for rd in ref_details:
+                    seen_st = str(rd.get("seen") or "").strip().lower()
+                    if seen_st in ("missing", "detached"):
+                        r_name = str(rd.get("name") or f"реф #{rd.get('ref') or '?'}").strip()
+                        r_det = str(rd.get("detail") or "деталь с рефа").strip()
+                        st_ru = "пропала" if seen_st == "missing" else "висит отдельно"
+                        rd_sev = "minor" if (str(rd.get("severity") or "").strip().lower() == "minor" or any(r_det[:18].lower() in m.lower() for m in located_minor_probs)) else "critical"
+                        _add_finding(
+                            "ref_detail",
+                            r_name,
+                            f"закреплённая деталь с рефа ({r_det}) {st_ru}",
+                            f"Restore {r_det} properly attached on {r_name} matching the reference image",
+                            rd_sev,
+                        )
+                for mp in missing_p:
+                    _add_finding("cast", "состав", f"пропущен участник: {mp}", f"Include {mp} clearly matching reference", "critical")
+                for dp in dup_p:
+                    _add_finding("cast", "состав", f"непредусмотренный дубликат: {dp}", f"Keep only one instance of {dp}", "critical")
+                for ad in anat_defects:
+                    _add_finding("defect", "анатомия", ad, "", "critical")
+                if sticker_missing_alpha:
+                    _add_finding("alpha", "фон стикера", "отсутствует прозрачный фон", "Isolate character on fully transparent alpha background", "critical")
+                if report_out is not None:
+                    report_out["findings"] = structured_findings
+                    if isinstance(j.get("repair_eval"), list):
+                        report_out["repair_eval"] = [x for x in j["repair_eval"] if isinstance(x, dict)]
+                    if isinstance(j.get("regressions"), list):
+                        report_out["regressions"] = [str(x).strip() for x in j["regressions"] if str(x).strip()]
+
                 if ok and not complete:
                     # A partial response cannot confirm a pass. Keep explicit negative evidence.
                     if problems:

@@ -33,7 +33,7 @@ from .art_run_state import ArtRun
 from .art_context import prepare_art_brief
 from .art_spec import record_cast_continuity, resolve_parent_art_state
 from .art_diff import measure_edit
-from .art_qa_regions import composite_local_edit
+from .art_qa_regions import composite_local_edit, take_zones
 from .reference_plan import compile_reference_text
 
 
@@ -516,9 +516,13 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
         else:
             run.job.qa_status = "failed"
             run.job.qa_verdict = f"НАЙДЕНО: {hint}"
-        if not ok and hint and hint != "qa_skipped":
+        # Embro Decision #6: Slavik ALWAYS inspects his finished picture before sending to chat (even when QA passed!),
+        # catching defects QA missed (e.g. v10b_bun) and choosing fix_ids/dismiss/intent_change/take_zones himself.
+        if hint != "qa_skipped":
             from .art_review import ArtCall, ask_slavik_about_art
 
+            qa1_reports = [row["qa_report"] for row in getattr(run, "attempts", ()) if row.get("qa_report")]
+            qa1_findings = list((qa1_reports[-1].get("findings") if qa1_reports else None) or [])
             ref_thumbs: list[tuple[str, dict[str, Any]]] = []
             if run.ref_images:
                 thumb_parts = await asyncio.gather(*(
@@ -537,37 +541,53 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 repair=None,
                 diff_metrics=None,
                 variant_comparison=None,
+                findings=None,
+                repair_eval=None,
+                regressions=None,
+                qa_passed: bool = False,
             ):
+                _t0 = getattr(run, "t0", None)
+                _elapsed = round(time.monotonic() - float(_t0), 1) if _t0 is not None else None
                 decision = await ask_slavik_about_art(
                     db=self.db, llm=self.llm, settings=self.settings, chat=run.chat, author=run.job.user_name,
                     order=(run.job.ask or {}).get("text") or run.job.raw_request, full_order=run.job.full_order, remark=remark,
                     image_part=await asyncio.to_thread(_facade._vision_part, run.img_bytes, run.mime, 1280, 88),
                     original_part=original, ref_parts=ref_thumbs,
-                    can_redo=not redone, can_say=not run.as_sticker, redone=redone, edit_mode=bool(run.edit_mode), thread_id=int(run.thread_id or 0),
+                    can_redo=not redone, can_say=not run.as_sticker, redone=redone, edit_mode=bool(run.edit_mode), thread_id=int(getattr(run, "thread_id", 0) or 0),
                     chain_spec=run.job.chain_spec, repair=repair,
                     no_avatar=(run.job.avatars or {}).get("reasons"),
                     diff_metrics=diff_metrics,
                     variant_comparison=variant_comparison,
-                    elapsed_sec=round(time.monotonic() - run.t0, 1),
+                    elapsed_sec=_elapsed,
                     soft_budget_sec=300,
+                    director_intent=str((run.plan or {}).get("intent") or ""),
+                    director_staging=list((run.plan or {}).get("staging") or []),
+                    findings=findings,
+                    repair_eval=repair_eval,
+                    regressions=regressions,
+                    qa_passed=qa_passed,
                 )
 
                 if not decision.available:
-                    run.job.qa_verdict += f" Решение недоступно: {decision.error}"
-                    # Constitutional rule: when reviewer AI is unavailable, NEVER override Slavik's voice with hardcoded
-                    # Russian boilerplate or regex-triggered redraws — deliver the already-ready picture cleanly as-is!
-                    log.warning(
-                        "Art review unavailable (%s) for ready image in job %s — delivering generated image instead of failing.",
-                        decision.error,
-                        run.job.job_id,
-                    )
-                    run.job.qa_verdict += " (ревьюер недоступен — отправлен готовый результат)"
+                    if not qa_passed:
+                        run.job.qa_verdict += f" Решение недоступно: {decision.error}"
+                        log.warning(
+                            "Art review unavailable (%s) for ready image in job %s — delivering generated image instead of failing.",
+                            decision.error,
+                            run.job.job_id,
+                        )
+                        run.job.qa_verdict += " (ревьюер недоступен — отправлен готовый результат)"
+                    else:
+                        log.debug("Final Slavik preview skipped (%s) on QA-passed job %s", decision.error, run.job.job_id)
                     return ArtCall(available=True, redo=False, say="")
                 return decision
 
-            call = await _slavik_decides(hint, redone=False, diff_metrics=_qa_diff)
+            call = await _slavik_decides(
+                hint, redone=False, diff_metrics=_qa_diff, findings=qa1_findings, qa_passed=bool(ok),
+            )
             if call.redo:
                 original = (run.img_bytes, run.mime)
+                first_qa_status = run.job.qa_status
                 repair_meta = {}
                 original_readback = list(run._qa_kw["readback"])
                 run.job.touch("qa_repair")
@@ -577,6 +597,13 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                 use_crop = (_rmode_chosen == "crop" and getattr(call, "crop_box", None) is not None)
                 use_in_place = (_rmode_chosen == "in_place" and not run.as_sticker)
                 used_repair_model = "crop_box" if use_crop else run.img_model
+                chosen_targets = (
+                    [f for f in qa1_findings if str(f.get("id") or "").strip().lower() in set(call.fix_ids)]
+                    if call.fix_ids else (
+                        [f for f in qa1_findings if str(f.get("id") or "").strip().lower() not in set(call.dismiss)]
+                        if qa1_findings else []
+                    )
+                )
                 # A local repair sees the finished picture and only the references Slavik named for this fix.
                 picked = [i for i, slot in enumerate(run.slots[: len(run.ref_images)]) if slot in call.refs]
                 picked_labels = [run.in_place_ref_labels[i] for i in picked]
@@ -680,8 +707,6 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             remapped_labels.append(
                                 f"Reference image #{idx_r} {short_l}".strip() if short_l else f"Reference image #{idx_r}"
                             )
-                        # The checker still gets every reference AND the full scene context + repair brief so it verifies
-                        # both that the targeted repair succeeded harmoniously and that no other critical defects remain.
                         qa2_map = {slot: f"Image #{i}" for i, slot in enumerate(run.slots, 2)}
                         qa2_repair_prompt = (
                             f"{compile_reference_text(run.scene_prompt, qa2_map)}\n\n"
@@ -698,11 +723,13 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         qa2_kw["ref_slots"] = list(range(1, len(run.ref_images) + 2))
                         qa2_kw["diff_metrics"] = None
                         qa2_kw["edit_box"] = call.crop_box or getattr(run, "edit_box", None)
+                        if call.intent_change:
+                            qa2_kw["intent_change"] = call.intent_change
+                        if chosen_targets:
+                            qa2_kw["repair_targets"] = chosen_targets
                         ok2, hint2 = await qa_attempt(run, self.visual_qa_check,
                             run.img_bytes, run.mime, qa2_repair_prompt, run.vis_model, run.allow_nsfw, **qa2_kw
                         )
-                        # If cheap Muse Image 2 returned an image that still failed Visual QA #2,
-                        # escalate ONCE to the main image model (e.g. gpt-image-2.6) against the clean original!
                         if (
                             (not ok2)
                             and hint2 != "qa_skipped"
@@ -730,9 +757,19 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                             except Exception as fb_err:
                                 log.warning("Fallback repair on %s after Muse QA#2 fail also failed: %s", run.img_model, fb_err)
                     else:
+                        qa2_redraw_kw = dict(run._qa_kw)
+                        if call.intent_change:
+                            qa2_redraw_kw["intent_change"] = call.intent_change
+                        if chosen_targets:
+                            qa2_redraw_kw["repair_targets"] = chosen_targets
                         ok2, hint2 = await qa_attempt(run, self.visual_qa_check,
-                            run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **run._qa_kw
+                            run.img_bytes, run.mime, run.scene_prompt, run.vis_model, run.allow_nsfw, **qa2_redraw_kw
                         )
+                    qa2_reports = [row["qa_report"] for row in getattr(run, "attempts", ()) if row.get("qa_report")]
+                    qa2_rep = qa2_reports[-1] if qa2_reports else {}
+                    qa2_findings = list(qa2_rep.get("findings") or [])
+                    qa2_eval = list(qa2_rep.get("repair_eval") or [])
+                    qa2_regs = list(qa2_rep.get("regressions") or [])
                     done_mode = "crop" if use_crop else "in_place" if use_in_place else "redraw"
                     repair_diff_dict = None if use_crop else await asyncio.to_thread(
                         measure_edit, run.img_bytes, original[0],
@@ -754,27 +791,43 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         else f"ПЕРЕДЕЛАНО{rep_tag}, замечания: {found}" if found
                         else f"ПЕРЕДЕЛАНО{rep_tag}, теперь OK. Было: {hint}"
                     )
-                    # Slavik compares both versions whatever the second check says: in #840198 it said OK over a picture that had lost half of its guests.
                     vcomp = {
-                        "first_status": "failed",
+                        "first_status": first_qa_status,
                         "repaired_status": run.job.qa_status,
                         "local_composite_applied": local_composite_applied,
                     }
                     call = await _slavik_decides(
-                        f"Переделанный вариант: {(found or 'замечаний нет').partition('|| FIX:')[0][:325]}\n"
-                        f"Первый вариант: {hint.partition('|| FIX:')[0][:325]}",
+                        f"Переделанный вариант: {(found or 'замечаний нет').partition('|| FIX:')[0]}\n"
+                        f"Первый вариант: {(hint or 'замечаний нет').partition('|| FIX:')[0]}",
                         redone=True, original=await asyncio.to_thread(_facade._vision_part, *original),
                         repair={"mode": done_mode, "fix": call.fix},
                         diff_metrics=repair_diff_dict,
                         variant_comparison=vcomp,
+                        findings=qa2_findings,
+                        repair_eval=qa2_eval,
+                        regressions=qa2_regs,
                     )
                     run.delivered = "composite" if local_composite_applied else "repair"
-                    if call.original:
+                    zones_list = ((repair_diff_dict or {}).get("zones") or {}).get("zones") or []
+                    if call.take_zones and zones_list:
+                        try:
+                            spliced_bytes, spliced_mime, used_zones = await asyncio.to_thread(
+                                take_zones, original[0], run.img_bytes, zones_list, call.take_zones
+                            )
+                            if used_zones:
+                                run.img_bytes, run.mime = spliced_bytes, spliced_mime
+                                run.delivered = "composite"
+                                repair_meta["take_zones"] = used_zones
+                                await art_evidence.variant(run.job, run.img_bytes, "composite", zones=used_zones)
+                                run.job.qa_verdict = f"СКЛЕЙКА ЗОН ({', '.join(used_zones)}). {run.job.qa_verdict}"
+                        except Exception as tz_err:
+                            log.warning("take_zones failed in job %s: %s", run.job.job_id, tz_err)
+                    elif call.original:
                         run.delivered = "first"
                         run.img_bytes, run.mime = original
                         repair_meta = {}
                         run._qa_kw["readback"] = original_readback
-                        run.job.qa_status = "failed"
+                        run.job.qa_status = first_qa_status
                         run.job.qa_verdict = f"Выбран первый вариант. Замечания: {hint}"
                     _accept_render(run, repair_meta, draft_base=use_in_place)
                 run.job.status = "running"

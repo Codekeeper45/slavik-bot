@@ -102,14 +102,27 @@ class ReferencePlan:
         slots = [(0,)] if first else []
         singles = [i for i in range(first, n) if self.items[i].kind != "avatar"]
         avatars = [i for i in range(first, n) if self.items[i].kind == "avatar"]
-        # Each triple saves two slots. Preserve explicit singles as long as possible.
+        # Each triple saves two slots. For >48 refs on high-res models (pack="auto"), upgrade packed boards to 2x3 (6 per slot -> up to 96 refs).
         group = {"exact": 1, "pairs": 2}.get(self.pack, 3)
         minimum = first + (n - first + group - 1) // group
+        if minimum > profile.max_inputs and self.pack == "auto" and profile.high_res:
+            group = 6
+            minimum = first + (n - first + group - 1) // group
         if minimum > profile.max_inputs:
             raise CapacityExceeded(profile, minimum, profile.max_inputs)
         if self.pack == "auto":
-            excess = max(0, n - profile.max_inputs)
-            packed_count = excess + (excess + 1) // 2
+            if group == 6:
+                # Keep as many standalone singles as fit while packing overflow into 6-up boards.
+                avail = profile.max_inputs - first
+                rem = n - first
+                boards_needed = max(1, (rem - avail + 4) // 5)
+                packed_count = min(rem, boards_needed * 6)
+                # Ensure total slots <= profile.max_inputs
+                while (rem - packed_count) + (packed_count + 5) // 6 > avail and packed_count < rem:
+                    packed_count = min(rem, packed_count + 1)
+            else:
+                excess = max(0, n - profile.max_inputs)
+                packed_count = excess + (excess + 1) // 2
             pool = (singles + avatars)[n - first - packed_count:]
         elif self.pack == "exact":
             pool = []
@@ -127,8 +140,9 @@ class ReferencePlan:
             ids = [f"A{i+1:02d}" for i in group]
             board_id = f"B{pos:02d}" if len(group) > 1 else ""
             if board_id:
+                board_layout = "grid2x3" if len(group) > 3 else "row"
                 raw, meta = reference_board([self.items[i].data for i in group],
-                                            [self.items[i].label for i in group], ids=ids)
+                                            [self.items[i].label for i in group], ids=ids, layout=board_layout)
                 if any(t.get("decode_error") for t in meta["tiles"]):
                     raise ValueError(f"unavailable: {board_id} {meta['tiles']}")
                 boards.append(dict(board_id=board_id, physical_slot=pos, **meta))

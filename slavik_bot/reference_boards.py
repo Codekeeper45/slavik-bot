@@ -56,13 +56,20 @@ def _render(images, labels, ids, cols, tile):
 
 def reference_board(images, labels=None, *, ids=None, layout="row", tile_px=0):
     n = len(images)
-    if n not in (2, 3) or layout != "row":
-        raise ValueError("reference_board: row of 2 or 3 images")
-    tile = int(tile_px or (896 if n == 2 else 640))
-    if tile <= 0 or n * (tile + 16) + 16 > 2048:
+    if layout == "grid2x3":
+        if not 4 <= n <= 6:
+            raise ValueError("reference_board: grid2x3 requires 4..6 images")
+        cols, tile = 3, int(tile_px or 640)
+    elif layout == "row":
+        if n not in (2, 3):
+            raise ValueError("reference_board: row of 2 or 3 images")
+        cols, tile = n, int(tile_px or (896 if n == 2 else 640))
+    else:
+        raise ValueError("reference_board: unsupported layout")
+    if tile <= 0 or cols * (tile + 16) + 16 > 2048:
         raise ValueError("invalid board dimensions")
     return _render(images, labels if labels is not None else [""] * n,
-                   ids or [f"A{i+1:02d}" for i in range(n)], n, tile)
+                   ids or [f"A{i+1:02d}" for i in range(n)], cols, tile)
 
 
 def contact_sheet(images, labels=None, *, ids=None):

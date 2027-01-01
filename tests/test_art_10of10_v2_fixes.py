@@ -445,3 +445,262 @@ async def test_v22_time_fact_and_moderation_slavik_choice(tmp_path):
     finally:
         await db.close()
 
+
+# ---- Wave v2.3 contract tests ----
+
+@pytest.mark.asyncio
+async def test_v23_numbered_findings_fix_ids_dismiss_intent_change_and_qa2_eval(tmp_path):
+    """QA builds numbered findings (f1..fN); Slavik sees intent+staging+full findings, selects fix_ids/dismiss/intent_change;
+    ONLY chosen fix_ids go to repair; intent_change & repair_targets reach QA #2."""
+    from slavik_bot.db import Database
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace as NS
+    import asyncio
+
+    db = Database(tmp_path / "v23_find.db")
+    await db.connect()
+    await db.upsert_chat(-10077, "V23")
+    seen_qa: list[str] = []
+    seen_rev: list[str] = []
+    painted: list[str] = []
+
+    class V23LLM:
+        async def chat_complete(self, messages, **kw):
+            sk = str(kw.get("session_key") or "")
+            u_txt = messages[-1]["content"]
+            if isinstance(u_txt, list):
+                u_txt = "\n".join(p.get("text", "") for p in u_txt if p.get("type") == "text")
+            if sk == "prompt_master":
+                return {"content": json.dumps({
+                    "intent": "Смешная сценка с Гемини и ножом",
+                    "staging": ["Panel 3: Гемини мажет масло"],
+                    "prompt": "Scene, Medium & Mood: comic.",
+                    "checklist": ["Гемини в панели 3"],
+                })}
+            if sk == "vision_art_qa":
+                seen_qa.append(u_txt)
+                if len(seen_qa) == 1:
+                    return {"content": json.dumps({
+                        "ok": False, "severity": "critical", "transcribed_text": [], "visible_text_count": 0,
+                        "defects": [
+                            {"where": "Panel 3, Gemini", "what": "нож висит в воздухе", "how_to_fix": "give Gemini a white gloved hand holding the butter knife", "severity": "critical"},
+                            {"where": "Background", "what": "обои чуть темнее", "how_to_fix": "brighten wallpaper", "severity": "minor"},
+                        ],
+                    })}
+                return {"content": json.dumps({
+                    "ok": True, "severity": "none", "transcribed_text": [], "visible_text_count": 0, "neighbor_preserved": True,
+                    "repair_eval": [{"id": "f1", "status": "fixed", "note": "white glove holds knife cleanly"}],
+                    "regressions": [],
+                })}
+            if sk.startswith("art_call_"):
+                seen_rev.append(u_txt)
+                if len(seen_rev) == 1:
+                    return {"content": json.dumps({
+                        "do": "redo", "mode": "in_place", "fix_ids": ["f1"], "dismiss": ["f2"],
+                        "intent_change": "в третьей панели у Гемини белая перчатка держит нож",
+                        "fix": "white cartoon glove gripping butter knife",
+                    })}
+                return {"content": json.dumps({"do": "send", "say": "вот теперь огонь"})}
+            raise AssertionError(sk)
+
+        async def generate_image(self, prompt, **kw):
+            painted.append(prompt)
+            return (_png(1) if len(painted) == 1 else _png(1, patch=60)), "image/png"
+
+    try:
+        st = Settings(db_path=tmp_path / "v23_find.db", cliproxy_api_key="k")
+        sender = NS(send_file_safe=AsyncMock(return_value=901), send_burst=AsyncMock(return_value=[902]))
+        pipe_v = ArtPipeline(st, db, V23LLM(), sender)
+        pipe_v._get_chat_roster = AsyncMock(return_value=[])
+        pipe_v._archive_generated_to_chat_gallery = AsyncMock()
+        await db.set_setting("art_concepts_enabled", "0")
+        job = pipe_v.spawn_background_art(
+            client=NS(get_me=AsyncMock(return_value=NS(id=1, username="slavik"))),
+            chat=await db.get_chat(-10077), chat_id=-10077, reply_to_msg_id=1,
+            user_id=7, user_name="Embro", raw_request="комикс с Гемини",
+        )
+        await asyncio.gather(*list(pipe_v._tasks))
+        assert job.status == "done" and len(painted) == 2 and len(seen_rev) == 2
+        # Slavik saw director intent, staging, and numbered findings WITHOUT imperative command
+        assert "Смешная сценка с Гемини и ножом" in seen_rev[0]
+        assert "Panel 3: Гемини мажет масло" in seen_rev[0]
+        assert "f1 [critical]" in seen_rev[0] and "f2 [minor]" in seen_rev[0]
+        assert "НЕ отправляй брак, выбирай redo" not in seen_rev[0]
+        # Repair prompt received ONLY f1 (not dismissed f2!)
+        assert "butter knife" in painted[1] and "brighten wallpaper" not in painted[1]
+        # QA #2 received intent_change & f1 target, and post-repair Slavik saw repair_eval!
+        assert "ПРИОРИТЕТНОЕ РЕШЕНИЕ СЛАВИКА" in seen_qa[1] and "белая перчатка держит нож" in seen_qa[1]
+        assert "ЦЕЛЕВЫЕ НАХОДКИ РЕМОНТА" in seen_qa[1] and "f1" in seen_qa[1]
+        assert "f1: fixed" in seen_rev[1]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v23_always_show_slavik_even_when_qa_passes_and_can_catch_missed_defect(tmp_path):
+    """Embro Decision #6: Slavik ALWAYS inspects ready picture before sending, even when QA returns ok=True."""
+    from slavik_bot.db import Database
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace as NS
+    import asyncio
+
+    db = Database(tmp_path / "v23_always.db")
+    await db.connect()
+    await db.upsert_chat(-10078, "V23Always")
+    rev_calls = 0
+    gen_calls = 0
+
+    class CatchMissedLLM:
+        async def chat_complete(self, messages, **kw):
+            nonlocal rev_calls
+            sk = str(kw.get("session_key") or "")
+            if sk == "prompt_master":
+                return {"content": json.dumps({"prompt": "Bulka scene", "checklist": []})}
+            if sk == "vision_art_qa":
+                return {"content": json.dumps({"ok": True, "severity": "none", "problems": [], "transcribed_text": [], "visible_text_count": 0, "neighbor_preserved": True})}
+            if sk.startswith("art_call_"):
+                rev_calls += 1
+                if rev_calls == 1:
+                    # QA said OK, but Slavik spotted a missing mic boom and triggers repair!
+                    return {"content": json.dumps({"do": "redo", "mode": "in_place", "fix": "attach curved boom mic to green headset"})}
+                return {"content": json.dumps({"do": "send", "say": "починил микрофон"})}
+            raise AssertionError(sk)
+
+        async def generate_image(self, prompt, **kw):
+            nonlocal gen_calls
+            gen_calls += 1
+            return (_png(2) if gen_calls == 1 else _png(2, patch=80)), "image/png"
+
+    try:
+        st = Settings(db_path=tmp_path / "v23_always.db", cliproxy_api_key="k")
+        sender = NS(send_file_safe=AsyncMock(return_value=905), send_burst=AsyncMock(return_value=[906]))
+        pipe_a = ArtPipeline(st, db, CatchMissedLLM(), sender)
+        pipe_a._get_chat_roster = AsyncMock(return_value=[])
+        pipe_a._archive_generated_to_chat_gallery = AsyncMock()
+        await db.set_setting("art_concepts_enabled", "0")
+        job = pipe_a.spawn_background_art(
+            client=NS(get_me=AsyncMock(return_value=NS(id=1, username="slavik"))),
+            chat=await db.get_chat(-10078), chat_id=-10078, reply_to_msg_id=1,
+            user_id=7, user_name="Embro", raw_request="Булка с микрофоном",
+        )
+        await asyncio.gather(*list(pipe_a._tasks))
+        assert job.status == "done" and rev_calls == 2 and gen_calls == 2
+        assert "починил микрофон" in (sender.send_file_safe.await_args.kwargs.get("caption") or "")
+    finally:
+        await db.close()
+
+
+def test_v23_take_zones_splices_only_chosen_zone_with_zero_outside_shift():
+    import numpy as np
+    from slavik_bot.art_qa_regions import take_zones
+
+    base = Image.new("RGB", (400, 400), (70, 90, 110))
+    rep = Image.new("RGB", (400, 400), (75, 95, 115))  # slight global shift + two distinct edits A and B
+    dr = ImageDraw.Draw(rep)
+    dr.rectangle((40, 40, 120, 120), fill=(240, 40, 40))    # Zone A (wanted fix)
+    dr.rectangle((280, 280, 360, 360), fill=(40, 240, 40))  # Zone B (unwanted glue-on arms!)
+    b_raw, r_raw = image_bytes(base), image_bytes(rep)
+    zones = [
+        {"id": "A", "box": [0.1, 0.1, 0.3, 0.3], "share": 0.5},
+        {"id": "B", "box": [0.7, 0.7, 0.9, 0.9], "share": 0.5},
+    ]
+    out_raw, mime, used = take_zones(b_raw, r_raw, zones, ["A"])
+    assert mime == "image/png" and used == ["A"]
+    out_arr = np.asarray(Image.open(io.BytesIO(out_raw)).convert("RGB"))
+    base_arr = np.asarray(base)
+    # Inside Zone A changed to red
+    assert out_arr[80, 80, 0] > 200 and out_arr[80, 80, 1] < 60
+    # Inside Zone B (and everywhere outside Zone A + pad) is pixel-exact identical to `first` (shift == 0.0)!
+    assert np.array_equal(out_arr[200:, 200:], base_arr[200:, 200:])
+
+
+@pytest.mark.asyncio
+async def test_v23_small_crop_box_allowed_for_local_composite_blocked_for_crop_mode(tmp_path):
+    from slavik_bot.art_review import ask_slavik_about_art
+    from slavik_bot.db import Database
+    from types import SimpleNamespace as NS
+
+    db = Database(tmp_path / "cbox.db")
+    await db.connect()
+    await db.upsert_chat(-10079, "CropBox")
+    try:
+        chat = await db.get_chat(-10079)
+        small_box = [0.40, 0.40, 0.55, 0.55]  # 2.25% of frame (hand / emblem)
+        # 1) in_place + local_composite accepts small box (<25% area!)
+        async def cc_local(*_a, **_kw):
+            return {"content": json.dumps({"do": "redo", "mode": "in_place", "local_composite": True, "crop_box": small_box, "fix": "fix hand"})}
+        call_local = await ask_slavik_about_art(
+            db=db, llm=NS(chat_complete=cc_local), settings=Settings(), chat=chat,
+            author="u", order="o", remark="bad hand", image_part=None, can_redo=True,
+        )
+        assert call_local.redo and call_local.local_composite and call_local.crop_box == tuple(small_box)
+
+        # 2) crop mode still enforces >=25% area guard
+        async def cc_crop(*_a, **_kw):
+            return {"content": json.dumps({"do": "redo", "mode": "crop", "crop_box": small_box, "fix": "trim"})}
+        call_crop = await ask_slavik_about_art(
+            db=db, llm=NS(chat_complete=cc_crop), settings=Settings(), chat=chat,
+            author="u", order="o", remark="border", image_part=None, can_redo=True,
+        )
+        assert call_crop.crop_box is None and call_crop.repair_mode != "crop"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v23_small_ref_upscaled_to_768px_with_size_note(tmp_path):
+    from slavik_bot.art_base import prepare_small_ref_for_vision
+    from slavik_bot.art_director import _director_parts
+
+    tiny = image_bytes(Image.new("RGB", (302, 125), "green"))
+    up_raw, up_mime, note = prepare_small_ref_for_vision(tiny, "image/png")
+    assert up_mime == "image/png" and "302×125" in note and "768×318" in note
+    with Image.open(io.BytesIO(up_raw)) as im:
+        assert im.size == (768, 318)
+
+    # Normal >=512px ref stays untouched
+    big = image_bytes(Image.new("RGB", (600, 600), "blue"))
+    raw2, _, note2 = prepare_small_ref_for_vision(big, "image/png")
+    assert raw2 == big and note2 == ""
+
+    # Director parts include size note and pass upscaled bytes
+    seen_sizes: list[tuple[int, int]] = []
+    def fake_enc(raw, mime, max_side=1280, quality=86):
+        with Image.open(io.BytesIO(raw)) as im:
+            seen_sizes.append(im.size)
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}}
+    parts = await _director_parts(fake_enc, [(tiny, "image/png")], ["Image #1: Bulka"], [{"slot": 1}], False)
+    assert "302×125" in parts[0]["text"] and seen_sizes == [(768, 318)]
+
+
+def test_v23_grid2x3_avatar_board_supports_up_to_96_refs():
+    from slavik_bot.reference_plan import CapacityExceeded, LogicalRef, ReferencePlan, image_profile
+
+    gpt = image_profile("gateway", "gpt-image-2.6")
+    muse = image_profile("muse", "muse/image")
+    sample = image_bytes(Image.new("RGB", (128, 128), "purple"))
+
+    # 72 and 96 refs fit cleanly in <= 16 inputs on high-res gpt-image-2.6 via 2x3 boards
+    for count in (72, 96):
+        rp = ReferencePlan([LogicalRef("avatar", sample, "image/png", f"U{i}") for i in range(count)])
+        slots = rp.layout(gpt)
+        assert len(slots) <= 16 and sum(len(s) for s in slots) == count
+        imgs, prm, meta = rp.render(gpt, "Feast with Image #1 and Image #72.")
+        assert len(imgs) == len(slots) and meta["logical_refs_submitted"] == count
+        for b in meta["boards"]:
+            assert b["width"] <= 2048 and b["height"] <= 2048
+
+    # 91 edit refs (1 base + 90 avatars) also fit cleanly in 16 slots
+    edit_items = [LogicalRef("edit_base", sample, "image/png", "base")] + [
+        LogicalRef("avatar", sample, "image/png", f"U{i}") for i in range(90)
+    ]
+    e_slots = ReferencePlan(edit_items, edit_mode=True).layout(gpt)
+    assert len(e_slots) == 16 and e_slots[0] == (0,)
+
+    # >96 refs still raise CapacityExceeded, and non-high-res muse/image stays capped at 12
+    with pytest.raises(CapacityExceeded):
+        ReferencePlan([LogicalRef("avatar", sample, "image/png", f"U{i}") for i in range(97)]).layout(gpt)
+    with pytest.raises(CapacityExceeded):
+        ReferencePlan([LogicalRef("avatar", sample, "image/png", f"U{i}") for i in range(24)]).layout(muse)
+
+

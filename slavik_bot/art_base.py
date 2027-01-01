@@ -93,6 +93,34 @@ def _vision_part(raw: bytes, mime: str, max_side: int = 1280, quality: int = 88)
     return {"type": "image_url", "image_url": {"url": f"data:{out_mime};base64,{base64.b64encode(data).decode('ascii')}"}}
 
 
+def prepare_small_ref_for_vision(
+    raw: bytes,
+    mime: str = "image/jpeg",
+    *,
+    min_side: int = 512,
+    target_side: int = 768,
+) -> tuple[bytes, str, str]:
+    """Upscale tiny reference images (<512px on longest side) to 768px with LANCZOS so fine attached details
+    (e.g. headset boom mic on a 302x125 ref) are legible to both Art Director and Visual QA, returning a neutral size note."""
+    if not raw:
+        return raw, mime, ""
+    try:
+        with Image.open(io.BytesIO(raw)) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            w, h = im.size
+            if max(w, h) >= min_side or min(w, h) < 16:
+                return raw, mime, ""
+            scale = float(target_side) / float(max(w, h))
+            nw = max(16, int(round(w * scale)))
+            nh = max(16, int(round(h * scale)))
+            up = im.convert("RGBA").resize((nw, nh), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            up.save(buf, format="PNG")
+            return buf.getvalue(), "image/png", f" [исходный размер {w}×{h} px, увеличено до {nw}×{nh} для читаемости мелких деталей]"
+    except Exception:
+        return raw, mime, ""
+
+
 async def _call_generate_image(
     llm: Any,
     prompt: str,
@@ -835,62 +863,6 @@ def _order_line(row: dict[str, Any], *, mark: bool = False) -> str:
     return f"#{int(row.get('msg_id') or 0)} {who}: {txt}" + ("   ← ЗАКАЗ" if mark else "")
 
 
-_NOOP_EDIT_HEDGES_RE = re.compile(
-    r"(?:,\s*if\s+(?:present|any|applicable)\b|\bchange\s+nothing\s+else\.?)",
-    re.I,
-)
-_LIMB_REPOSE_FIX_RE = re.compile(
-    r"\b(?:"
-    r"(?:move|remove|erase|reposition|tuck|shift|relocate|hide|swap|flip)(?:\s+\S+){0,3}\s+(?:hand|hands|arm|arms|leg|legs|limb|limbs)"
-    r"|(?:extra|third|fourth|duplicate|detached|floating)(?:\s+\S+){0,2}\s+(?:hand|hands|arm|arms|leg|legs|limb|limbs)"
-    r"|repose|relocat\w*|reposition\w*|chirality|mirrored\s+(?:hand|hands|arm|arms)|reversed\s+thumb"
-    r"|two\s+(?:right|left)\s+hands|behind\s+(?:her|his|their)\s+back"
-    r")\b"
-    r"|(?:перестав\w*|убер\w*|убра\w*|отвед\w*|спря\w*|перенес\w*|сотр\w*|стер\w*)(?:\s+\S+){0,3}\s+(?:рук[ауи]|кист[ьи]|ног[ауи]|конечност\w*)"
-    r"|(?:лишн\w*|треть\w*|оторван\w*|зеркальн\w*|вывернут\w*)(?:\s+\S+){0,2}\s+(?:рук[ауи]|кист[ьи]|ног[ауи]|конечност\w*)"
-    r"|хиральн\w*|две\s+(?:прав|лев)\w+\s+(?:руки|кисти)|правая\s+кисть\s+на\s+левой|левая\s+кисть\s+на\s+правой",
-    re.I,
-)
-_CONFLICTING_PRESERVE_RE = re.compile(
-    r"(?:,\s*)?\bPreserve\s+(?:the\s+)?original\s+(?:contact\s+)?positions?\b[^,.;\n]*"
-    r"|(?:,\s*)?\b(?:exact|original|current)\s+(?:hand|arm|leg|limb|body)\s+(?:pose|poses|position|positions|placement)\b[^,.;\n]*"
-    r"|(?:,\s*)?\bpose\s+of\s+(?:the\s+)?(?:hands?|arms?|legs?)\b[^,.;\n]*",
-    re.I,
-)
-_PRESERVE_POSE_ITEM_RE = re.compile(
-    r"\b(?:(?:the|their|her|his|character(?:'s)?|original|exact|current)\s+)*"
-    r"(?:contact\s+positions?|hand\s+positions?|arm\s+positions?|leg\s+positions?|poses?)\b",
-    re.I,
-)
-
-
-def _clean_preserve_block(block: str) -> str:
-    cleaned = _CONFLICTING_PRESERVE_RE.sub("", block)
-    cleaned = _PRESERVE_POSE_ITEM_RE.sub("", cleaned)
-    cleaned = re.sub(r"\b(?:Also\s+keep|Keep)\s+(?:and\s+)?(?=[.,;\n]|$)", "", cleaned, flags=re.I)
-    cleaned = re.sub(r"(?:,\s*)+\band\b(?=\s*[.,;\n]|$)", "", cleaned, flags=re.I)
-    cleaned = re.sub(r"\band\s+(?:,\s*)+", "", cleaned, flags=re.I)
-    cleaned = re.sub(r"(:\s*)(?:,\s*)+", r"\1", cleaned)
-    cleaned = re.sub(r",\s*,+", ",", cleaned)
-    cleaned = re.sub(r"\s*,\s*\.", ".", cleaned)
-    cleaned = re.sub(r"\.\s*\.", ".", cleaned)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    cleaned = re.sub(r" +\n", "\n", cleaned)
-    return cleaned.strip()
-
-
-def _strip_conflicting_preserve_clauses(text: str) -> str:
-    pattern = re.compile(
-        r"(?im)^((?:Preserve|Keep)\s*:.*?)(?=\n(?:Base Reference|Change|Constraints|REFERENCE INDEX|Target scene intent|Preserve|Keep)\s*:|\n{2,}|\Z)",
-        flags=re.S,
-    )
-    if not pattern.search(text):
-        return text.strip()
-    out = pattern.sub(lambda m: _clean_preserve_block(m.group(1)), text)
-    out = re.sub(r"[ \t]{2,}", " ", out)
-    return out.strip()
-
-
 def _truncate_clean(text: str, limit: int = 1400) -> str:
     """Truncate text cleanly on a sentence or word boundary without splitting mid-word."""
     s = str(text or "").strip()
@@ -968,9 +940,6 @@ def _build_qa_repair_prompt(
                 lines.append(f"Image #{idx_r}: original reference {short_l}, for this fix only".rstrip())
         return "\n".join(lines)
     if edit_mode:
-        base = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
-        if explicit_repose:
-            base = _strip_conflicting_preserve_clauses(base)
         repose_hdr = (
             f"\nREPOSE TARGETS (redraw pose cleanly instead of locking old contact position): {', '.join(explicit_repose)}"
             if explicit_repose else ""
@@ -1040,7 +1009,7 @@ def _build_muse_repair_prompt(
     if not fix_visual:
         fix_visual = re.sub(r"\s+", " ", _MUSE_META_EDIT_VERBS_RE.sub("", fix_clean)).strip(" .,:;,-|") or fix_clean
 
-    base_clean = _NOOP_EDIT_HEDGES_RE.sub("", str(prompt or "").strip()).strip()
+    base_clean = str(prompt or "").strip()
 
 
     def _remap_muse_ref(m: re.Match[str]) -> str:
@@ -1280,12 +1249,8 @@ __all__ = [
     "TelegramClient",
     "_AMENDABLE_STATUSES",
     "_ArtRefs",
-    "_CONFLICTING_PRESERVE_RE",
     "_INTERNAL_URL_RE",
-    "_LIMB_REPOSE_FIX_RE",
     "_MUSE_META_EDIT_VERBS_RE",
-    "_NOOP_EDIT_HEDGES_RE",
-    "_PRESERVE_POSE_ITEM_RE",
     "_REF_META_PREFIX_RE",
     "_apply_exact_crop_box",
     "_build_muse_repair_prompt",
@@ -1293,7 +1258,6 @@ __all__ = [
     "_build_qa_zoom_crops",
     "_call_generate_image",
     "_check_noop_edit_diff",
-    "_clean_preserve_block",
     "_clean_ref_desc",
     "_clean_transparent_sticker_alpha",
     "_extract_isolation_crop",
@@ -1311,10 +1275,10 @@ __all__ = [
     "_resolve_generation_complexity",
     "_scene_with_cast",
     "_sniff_image_mime",
-    "_strip_conflicting_preserve_clauses",
     "_truncate_clean",
     "_user_facing_error",
     "_vision_part",
+    "prepare_small_ref_for_vision",
     "asyncio",
     "base64",
     "build_edit_box_mask",

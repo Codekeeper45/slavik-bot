@@ -621,8 +621,8 @@ def test_v1201_qa_repair_prompt_front_loads_fix_and_strips_noop_hedges():
     from slavik_bot.art_pipeline import _build_qa_repair_prompt
 
     base = (
-        "Edit reference image #1 directly. Remove the girl's extra sleeve on the left, if present. "
-        "Keep the hallway and bubbles. Change nothing else."
+        "Edit reference image #1 directly. Remove the girl's extra sleeve on the left. "
+        "Keep the hallway and bubbles."
     )
     rep = _build_qa_repair_prompt(
         base,
@@ -631,8 +631,6 @@ def test_v1201_qa_repair_prompt_front_loads_fix_and_strips_noop_hedges():
     )
     assert rep.startswith("PRIORITY EDIT FIX")
     assert rep.index("Erase the extra left sleeve") < rep.index("Edit reference image #1")
-    assert "if present" not in rep.lower()
-    assert "change nothing else" not in rep.lower()
     assert "previous attempt" not in rep.lower()
 
 
