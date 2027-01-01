@@ -811,3 +811,131 @@ async def test_waiting_for_telegram_or_another_reader_stays_within_our_time(tmp_
         await asyncio.gather(telegram_makes_us_wait(), another_reader_is_busy())
     finally:
         await db.close()
+
+
+def test_pricing_anomalies_count_dm_delivery_active_time_and_direct_silent():
+    from slavik_bot.pricing import evaluate_turn_anomalies
+
+    # #9981: send_dm delivered the photo requested for DM -> NOT heavy_tools_short_reply
+    f_dm, _, _ = evaluate_turn_anomalies(
+        prompt_tokens=12_000, cached_tokens=9_000, completion_tokens=40,
+        total_ms=10_000, llm_ms=4_000, tools_ms=4_000, llm_rounds=3,
+        tool_calls_count=3, tool_names=["read_skill", "python_repl", "send_dm"],
+        final_text_len=0, sent_media_or_voice=False,
+    )
+    assert "heavy_tools_short_reply" not in f_dm
+
+    # #9971/#10160: slow pre_steps inflated wall >= 15s on a cheap 0-tool context_ai silent_opt_out
+    f_ctx, _, _ = evaluate_turn_anomalies(
+        prompt_tokens=4_000, cached_tokens=3_000, completion_tokens=10,
+        total_ms=21_000, llm_ms=2_000, tools_ms=0, llm_rounds=1,
+        tool_calls_count=0, trigger_kind="context_ai", suppressed_reason="silent_opt_out",
+    )
+    assert "wasted_autonomy" not in f_ctx
+
+    # #10058: direct message silently dropped with no artifact -> flagged as direct_silent_opt_out
+    f_dir, score_dir, eff_dir = evaluate_turn_anomalies(
+        prompt_tokens=4_000, cached_tokens=3_000, completion_tokens=10,
+        total_ms=3_000, llm_ms=2_000, tools_ms=0, llm_rounds=1,
+        tool_calls_count=0, trigger_kind="direct", suppressed_reason="silent_opt_out",
+    )
+    assert "direct_silent_opt_out" in f_dir
+    assert "direct_silent_opt_out" in eff_dir["anomalies"]["execution_review"]
+    assert score_dir >= 20
+
+
+@pytest.mark.asyncio
+async def test_audit_receipts_retries_once_and_records_missing_ids(monkeypatch):
+    from slavik_bot import turn_context as tc
+
+    async def _no_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(tc.asyncio, "sleep", _no_sleep)
+    target = SimpleNamespace(topic=0, reply=None)
+
+    # First read lags behind Telegram replication, second returns the message -> ok=True
+    msg = SimpleNamespace(id=50058, chat_id=-1001, reply_to_msg_id=None, reply_to=None)
+    calls = {"n": 0}
+
+    async def _laggy_get(chat_id, ids):
+        calls["n"] += 1
+        return [None] if calls["n"] == 1 else [msg]
+
+    ev_ok = await tc.audit_receipts(SimpleNamespace(get_messages=_laggy_get), -1001, [50058], target)
+    assert ev_ok["ok"] is True and calls["n"] == 2
+
+    # Permanently missing -> explicit objective facts instead of mute ok=None
+    async def _always_none(chat_id, ids):
+        return [None for _ in ids]
+
+    ev_miss = await tc.audit_receipts(SimpleNamespace(get_messages=_always_none), -1001, [50058], target)
+    assert ev_miss["ok"] is None
+    assert ev_miss["reason"] == "not_found_after_send"
+    assert ev_miss["missing_ids"] == [50058]
+
+
+@pytest.mark.asyncio
+async def test_audio_stt_reports_nonzero_latency_ms():
+    from slavik_bot.config import Settings
+    from slavik_bot.llm import LLMClient
+
+    llm = LLMClient(Settings(google_genai_api_keys=("fake-key",)))
+    recorded = []
+    llm._dispatch_usage = lambda **kw: recorded.append(kw)
+
+    class _Resp:
+        status_code = 200
+        def json(self):
+            return {
+                "candidates": [{"content": {"parts": [{"text": "привет мир"}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 8},
+            }
+
+    async def _fake_post(*_a, **_kw):
+        await asyncio.sleep(0.015)
+        return _Resp()
+
+    llm._http.post = _fake_post
+    try:
+        txt = await llm._transcribe_gemini_direct(b"OggS" + b"\x00" * 64)
+        assert txt == "привет мир"
+        assert len(recorded) == 1 and recorded[0]["subsystem"] == "audio"
+        assert isinstance(recorded[0].get("latency_ms"), int) and recorded[0]["latency_ms"] >= 10
+    finally:
+        await llm.close()
+
+
+@pytest.mark.asyncio
+async def test_gallery_dl_strips_secret_env_vars(monkeypatch):
+    from slavik_bot import web_fetcher as wf
+
+    captured = {}
+
+    async def _allow_url(_url):
+        return None
+
+    class _FakeProc:
+        async def communicate(self):
+            return b"", b"no files"
+
+    async def _fake_exec(*cmd, **kw):
+        captured["env"] = kw.get("env")
+        captured["stdin"] = kw.get("stdin")
+        captured["start_new_session"] = kw.get("start_new_session")
+        return _FakeProc()
+
+    monkeypatch.setenv("CLIPROXY_API_KEY", "super-secret-token")
+    monkeypatch.setenv("WEB_PANEL_TOKEN", "panel-secret")
+    monkeypatch.setattr(wf, "assert_public_url", _allow_url)
+    monkeypatch.setattr(wf.shutil, "which", lambda _n: "/usr/bin/gallery-dl")
+    monkeypatch.setattr(wf.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(wf.asyncio, "create_subprocess_exec", _fake_exec)
+
+    res = await wf.download_gallery_items("https://example.com/art/1")
+    assert res["ok"] is False
+    assert isinstance(captured["env"], dict)
+    assert "CLIPROXY_API_KEY" not in captured["env"]
+    assert "WEB_PANEL_TOKEN" not in captured["env"]
+    assert captured["start_new_session"] is True
+

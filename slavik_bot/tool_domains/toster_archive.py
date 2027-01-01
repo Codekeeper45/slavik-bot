@@ -471,7 +471,7 @@ class TosterArchive:
                 return True
         return False
 
-    def _load_vectors(self, conn: sqlite3.Connection) -> None:
+    def _load_vectors(self, conn: sqlite3.Connection) -> tuple[np.ndarray, list[tuple[str, float, float, str]], np.ndarray]:
         st = Path(self.path).stat()
         key_row = conn.execute(
             "SELECT COUNT(*) AS n, COALESCE(MAX(p.id), 0) AS m "
@@ -479,8 +479,9 @@ class TosterArchive:
             "WHERE p.vec IS NOT NULL AND v.stage = 'done'"
         ).fetchone()
         key = (int(key_row["n"]), int(key_row["m"]), int(st.st_mtime_ns), int(st.st_size))
-        if key == self._vec_key:
-            return
+        with self._lock:
+            if key == self._vec_key:
+                return self._p_ids, self._p_meta, self._p_mat
         rows = conn.execute(
             "SELECT p.id, p.video_id, p.start, p.end, p.speakers, p.vec "
             "FROM passages p JOIN videos v ON v.video_id = p.video_id "
@@ -511,34 +512,37 @@ class TosterArchive:
             mat = np.stack(vecs).astype(np.float32)
         else:
             mat = np.zeros((0, 0), dtype=np.float32)
-        self._p_ids = np.array(p_ids, dtype=np.int64)
-        self._p_meta = p_meta
-        self._p_mat = mat
-        self._vec_key = key
+        ids_arr = np.array(p_ids, dtype=np.int64)
+        with self._lock:
+            self._p_ids = ids_arr
+            self._p_meta = p_meta
+            self._p_mat = mat
+            self._vec_key = key
+            return self._p_ids, self._p_meta, self._p_mat
 
     def related(self, video: str, t: Any, *, speaker: str = "", date_from: str = "", date_to: str = "",
                 offset: int = 0, limit: int = 25) -> dict[str, Any]:
         """Query by example over the entire precomputed, normalized matrix."""
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             videos = self._videos(conn)
             ids = self._filter_videos(videos, video, "", "") if video else []
             if len(ids) != 1:
                 return {"error": "уточни один исходный video и t", "video_ids": ids}
-            self._load_vectors(conn)
+            p_ids, p_meta, p_mat = self._load_vectors(conn)
             at = _parse_t(t)
-            seeds = [i for i,(v,a,b,_) in enumerate(self._p_meta) if v == ids[0] and a<=at<=b]
+            seeds = [i for i,(v,a,b,_) in enumerate(p_meta) if v == ids[0] and a<=at<=b]
             if not seeds:
                 return {"error":"на этой секунде нет вектора, уточни t через read"}
             allowed = set(self._filter_videos(videos, "", date_from, date_to))
-            sims = (self._p_mat @ self._p_mat[seeds].T).max(axis=1)
+            sims = (p_mat @ p_mat[seeds].T).max(axis=1)
             ranked = [int(i) for i in np.argsort(-sims,kind="stable") if i not in seeds
-                      and self._p_meta[i][0] in allowed and (not speaker or any(
-                          self._speaker_match(speaker,s) for s in self._p_meta[i][3].split(",")))]
+                      and p_meta[i][0] in allowed and (not speaker or any(
+                          self._speaker_match(speaker,s) for s in p_meta[i][3].split(",")))]
             offset = max(offset,0)
             rows = []
             for i in ranked[offset:offset+max(1,min(80,limit))]:
-                v,a,b,who = self._p_meta[i]
-                passage = conn.execute("SELECT text FROM passages WHERE id=?", (int(self._p_ids[i]),)).fetchone()
+                v,a,b,who = p_meta[i]
+                passage = conn.execute("SELECT text FROM passages WHERE id=?", (int(p_ids[i]),)).fetchone()
                 rows.append(dict(video=v,title=videos[v]["title"],start=a,end=b,link=_link(v,a),
                                  speakers=who,similarity=round(float(sims[i]),4),text=str(passage[0])[:750]))
             end = offset+len(rows)
@@ -553,7 +557,7 @@ class TosterArchive:
         limit = max(1, min(max(SEARCH_POOL, int(pool or 0)), int(limit or 6)))
         vec_top = max(300, int(pool or 0))
         fts_cap = max(600, int(pool or 0) * 2)
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             # Single read snapshot prevents TOCTOU KeyError while background worker writes new passages
             conn.execute("BEGIN DEFERRED")
             try:
@@ -650,11 +654,11 @@ class TosterArchive:
                             for sp, v in sorted(all_words.items(), key=lambda kv: -len(kv[1]))[:12]]
 
                 if qvec:
-                    self._load_vectors(conn)
-                    if self._p_mat.size:
-                        if self._p_mat.shape[1] != len(qvec):
+                    p_ids, p_meta, p_mat = self._load_vectors(conn)
+                    if p_mat.size:
+                        if p_mat.shape[1] != len(qvec):
                             notes.append(
-                                f"поиск по смыслу пропущен: размерность запроса ({len(qvec)}) != архива ({self._p_mat.shape[1]})"
+                                f"поиск по смыслу пропущен: размерность запроса ({len(qvec)}) != архива ({p_mat.shape[1]})"
                             )
                         else:
                             q = np.asarray(qvec, dtype=np.float32)
@@ -664,15 +668,15 @@ class TosterArchive:
                                 mask = np.array([
                                     (m[0] in allowed)
                                     and (not speaker or any(self._speaker_match(speaker, x) for x in m[3].split(",")))
-                                    for m in self._p_meta
+                                    for m in p_meta
                                 ], dtype=bool)
                                 valid_idx = np.flatnonzero(mask)
                                 if valid_idx.size:
-                                    sims = (self._p_mat @ q)[valid_idx]
+                                    sims = (p_mat @ q)[valid_idx]
                                     top_k = min(int(valid_idx.size), vec_top)
                                     rel_ord = np.argsort(-sims)[:top_k]
                                     for rank, ri in enumerate(rel_ord):
-                                        pid = int(self._p_ids[int(valid_idx[int(ri)])])
+                                        pid = int(p_ids[int(valid_idx[int(ri)])])
                                         if pid in p_vid_start:
                                             fused[pid] = fused.get(pid, 0.0) + 1.0 / (RRF_K + rank)
                                             sim_of[pid] = float(sims[int(ri)])
@@ -789,7 +793,7 @@ class TosterArchive:
                offset: int = 0, limit: int = 200) -> dict[str, Any]:
         limit = max(1, min(200, int(limit or 200)))   # the whole channel in one call (Embro 20.12, #5667)
         offset = max(0, int(offset or 0))
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             vids = self._videos(conn)
             ids = self._filter_videos(vids, video, date_from, date_to)
             ord_low = str(order or "newest").strip().lower()
@@ -842,7 +846,7 @@ class TosterArchive:
         if not terms:
             return {"error": "Укажи queries с формулировками события"}
         offset, limit = max(0, offset), max(1, min(25, limit))
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             conn.execute("BEGIN")
             vids = self._videos(conn)
             scope = set(self._filter_videos(vids, video, date_from, date_to))
@@ -896,7 +900,7 @@ class TosterArchive:
                         next_offset=offset+limit if len(windows) > offset+limit else None)
 
     def read(self, *, video: str, t: Any = 0, window: float = 150.0) -> dict[str, Any]:
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             vids = self._videos(conn)
             ids = self._filter_videos(vids, video, "", "")
             base = {"applied": {"action": "read", "video": video, "t": str(t)}, "coverage": self._coverage(vids)}
@@ -996,7 +1000,7 @@ class TosterArchive:
                 if len(unique_pairs) >= 40:
                     break
 
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             vids = self._videos(conn)
             filtered = self._filter_videos(vids, video, date_from, date_to)
             allowed = {vid for vid in filtered if vids[vid]["stage"] == "done"}
@@ -1199,7 +1203,7 @@ class TosterArchive:
         if len(toks) < 2 or not speaker:
             return {"chunks": []}
         lim = max(1, min(8, int(limit or 3)))
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             vids = self._videos(conn)
             allowed = {v for v, row in vids.items() if row["stage"] == "done"}
             spk = self._speaker_names(conn, speaker)
@@ -1300,7 +1304,7 @@ class TosterArchive:
         return picked
 
     def schema(self) -> dict[str, Any]:
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             vids = self._videos(conn)
             span = conn.execute("SELECT MIN(upload_date), MAX(upload_date), ROUND(SUM(duration_sec)/3600.0, 1) "
                                 "FROM videos WHERE stage = 'done'").fetchone()
@@ -1343,7 +1347,7 @@ class TosterArchive:
                 return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
 
-        with self._lock, closing(self._conn()) as conn:
+        with closing(self._conn()) as conn:
             conn.execute("PRAGMA query_only = ON")
             _unicode_case(conn)
             conn.set_authorizer(_auth)

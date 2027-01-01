@@ -933,7 +933,10 @@ async def run(ctx, args, *, executor=None):
             result = await _run(api, _scope(ctx, key), ctx, args, executor)
         except httpx.HTTPError as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-            raise ValueError(f"Браузер ({status}). Действие не подтверждено. Перед повтором проверь tabs и snapshot/read.") from None
+            req_url = str(getattr(getattr(exc, "request", None), "url", "") or "")
+            src_host = urlsplit(req_url).hostname or "browser"
+            act_name = str((args or {}).get("action") or "browser")
+            raise ValueError(f"Браузер/{src_host} ({status}): действие '{act_name}' не подтверждено.") from None
     if result.get("status") in ("partial", "uncertain"):
         from ..harness import set_call_ok, record_call_effect
         set_call_ok(False)

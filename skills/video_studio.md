@@ -2,6 +2,12 @@
 
 Используй этот конвейер для просмотра и переработки присланных видео (перевод, многоголосый дубляж, субтитры, правки), поиска трендов и исходников в **X и TikTok**, эпичных музыкальных TikTok/AMV-эдитов под бит, плавных музыкальных sentence-mixing мешапов, работы с внешним Rust-редактором **Kimo MCP** и визуально-аудиальной самопроверки.
 
+## 0. Быстрый список готовых медиа-функций в `python_repl`
+- **Скачать любую музыку/трек/классику/SFX по названию или URL (2–4с, YouTube → SoundCloud → Wikimedia):** `download_audio("Erik Satie Gymnopedie No 1 piano", filename="music_track")` / `search_music(query, limit=5)`
+- **Скачать видео/рилс/клип (TikTok, X, YouTube, Instagram, Reddit):** `download_media(url, filename="raw.mkv", max_height=720)`
+- **Скачать арт-галерею / медиа-пост (350+ сайтов):** `download_gallery(url, max_items=10)`
+- **Собрать многоголосую озвучку Fish Audio:** `build_multivoice_track(lines=[...], dst="dialogue.ogg")` / `search_voices(query, language="ru")`
+
 ## 1. Как СМОТРЕТЬ и ПОНИМАТЬ видео + работать с видео, которое прислал пользователь
 - **Смотри КАЖДОЕ присланное видео/кружок/ссылку глазами + ушами:** `inspect_video(message_id=..., url=..., file_path=..., start_sec=..., end_sec=..., question=...)` (`stealth/tinsel-alpha` + параллельный STT `gemini-2.5-flash` с таймкодами `[MM:SS]` и речью!).
 - **Если нужно детально разобрать мелкий текст, позы или тайминг:** `extract_frames("/workspace/in.mp4", count=6, contact_sheet=True)` → `inspect_image(res["contact_sheet"], question=...)`.

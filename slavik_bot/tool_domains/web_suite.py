@@ -175,7 +175,8 @@ class WebSuiteMixin:
             if not gemini:
                 return {}
             try:
-                data = await gemini_web_search(query, settings=settings, **common)
+                g_kw = dict(common, timeout=min(12.0, float(common.get("timeout") or 12.0)))
+                data = await gemini_web_search(query, settings=settings, **g_kw)
                 rows = [r for r in data.get("results", []) if scope.allows(r.get("url"))]
                 if data.get("grounding_count") == 0:
                     rows = [dict(r, discovery="generated_text", score=0, providers=[], provider_ranks={}) for r in rows]
@@ -2074,17 +2075,20 @@ class WebSuiteMixin:
                     remaining_urls.remove(u)
                     errors.pop(u, None)
 
+        fallback_deadline = time.monotonic() + 26.0
         if remaining_urls and blood_browser.available():
             try:
+                bb_ms = max(4000, min(14000, int((fallback_deadline - time.monotonic()) * 1000)))
                 promote(await blood_browser.render_markdown_batch(
-                    remaining_urls.copy(), max_chars=WEB_EXTRACT_MAX_CHARS, timeout_ms=14000,
+                    remaining_urls.copy(), max_chars=WEB_EXTRACT_MAX_CHARS, timeout_ms=bb_ms,
                     max_concurrency=min(10, len(remaining_urls)),
                 ))
             except Exception as exc:
                 log.debug("Blood Browser batch failed: %s", type(exc).__name__)
         if remaining_urls:
+            rem_sec = max(5.0, min(25.0, fallback_deadline - time.monotonic()))
             try:
-                promote(await free_web_extract(remaining_urls.copy(), max_chars=WEB_EXTRACT_MAX_CHARS, timeout=25.0))
+                promote(await free_web_extract(remaining_urls.copy(), max_chars=WEB_EXTRACT_MAX_CHARS, timeout=rem_sec))
             except Exception as exc:
                 for u in remaining_urls:
                     add_error(u, str(exc))

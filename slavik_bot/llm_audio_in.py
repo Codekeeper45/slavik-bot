@@ -72,6 +72,7 @@ class LLMAudioIn(LLMChat):
                         continue
                     key = keys[k_idx]
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent"
+                    t_req = time.monotonic()
                     try:
                         r = await self._http.post(
                             url,
@@ -79,6 +80,7 @@ class LLMAudioIn(LLMChat):
                             json=payload,
                             timeout=25.0,
                         )
+                        lat_ms = int((time.monotonic() - t_req) * 1000)
                         if r.status_code == 200:
                             strikes_km.pop((gm, k_idx), None)
                             data = r.json()
@@ -91,6 +93,7 @@ class LLMAudioIn(LLMChat):
                                     model=gm,
                                     input_tokens=int(um.get("promptTokenCount") or 0),
                                     output_tokens=int(um.get("candidatesTokenCount") or 0),
+                                    latency_ms=lat_ms,
                                     ok=True,
                                 )
                                 log.info("Gemini direct STT OK via %s (key#%d, %d chars)", gm, k_idx + 1, len(txt))
@@ -146,6 +149,7 @@ class LLMAudioIn(LLMChat):
         ext = "ogg" if ("ogg" in m_low or "opus" in m_low) else ("mp3" if "mpeg" in m_low or "mp3" in m_low else ("m4a" if "mp4" in m_low or "m4a" in m_low else "wav"))
         url = f"{self.settings.openrouter_base_url}/audio/transcriptions"
         for mdl_i in ((model,) if model else self.WORD_TIME_MODELS):
+            t_req = time.monotonic()
             try:
                 r = await self._http.post(
                     url, headers={"Authorization": f"Bearer {self.settings.openrouter_api_key}"},
@@ -154,6 +158,7 @@ class LLMAudioIn(LLMChat):
                           "timestamp_granularities[]": "word"},
                     timeout=25.0,
                 )
+                lat_ms = int((time.monotonic() - t_req) * 1000)
                 body = r.json() if r.status_code == 200 else None
                 words = (body or {}).get("words") if isinstance(body, dict) else None
             except Exception as e:  # noqa: BLE001 - next model
@@ -168,6 +173,7 @@ class LLMAudioIn(LLMChat):
                         model=f"openrouter/{mdl_i}",
                         input_tokens=max(1, len(wav_bytes) // 1600),
                         output_tokens=len(out_w),
+                        latency_ms=lat_ms,
                         ok=True,
                     )
                     return out_w

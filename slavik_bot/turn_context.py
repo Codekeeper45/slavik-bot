@@ -161,6 +161,11 @@ async def audit_receipts(client, chat_id, ids, target):
     try:
         messages = await asyncio.wait_for(client.get_messages(chat_id, ids=ids), timeout=8)
         if len(messages) != len(ids) or not all(messages):
+            await asyncio.sleep(0.6)
+            messages = await asyncio.wait_for(client.get_messages(chat_id, ids=ids), timeout=8)
+        if len(messages) != len(ids) or not all(messages):
+            missing = [mid for idx, mid in enumerate(ids) if idx >= len(messages) or messages[idx] is None]
+            evidence.update(reason="not_found_after_send", missing_ids=missing)
             return evidence
         actual = [
             {"id": m.id, "chat": m.chat_id, "topic": topic_of(m), "reply": getattr(m, "reply_to_msg_id", None)}

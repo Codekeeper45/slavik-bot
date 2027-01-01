@@ -179,23 +179,26 @@ def vocab_for(arch: Any, conn: sqlite3.Connection) -> _Vocab:
 
 
 _SPK: dict[tuple[str, tuple[str, ...]], tuple[tuple[int, int], Counter]] = {}
+_SPK_LOCK = threading.Lock()
 
 
 def speaker_counts(arch: Any, speaker: str) -> Counter:
     """Every word `speaker` said in the archive with its count (their own vocabulary, for spliced words)."""
-    with arch._lock, closing(arch._conn()) as conn:
+    with closing(arch._conn()) as conn:
         names = tuple(arch._speaker_names(conn, speaker)) if speaker else ()
         if not names:
             return Counter()
         key = _revision(arch)
-        hit = _SPK.get((arch.path, names))
-        if hit and hit[0] == key:
-            return hit[1]
+        with _SPK_LOCK:
+            hit = _SPK.get((arch.path, names))
+            if hit and hit[0] == key:
+                return hit[1]
         cnt: Counter = Counter()
         ph = ",".join("?" for _ in names)
         for (tx,) in conn.execute(f"SELECT text FROM utterances WHERE speaker IN ({ph})", names):
             cnt.update(_TOKEN_RE.findall(_norm(tx)))
-        _SPK[(arch.path, names)] = (key, cnt)
+        with _SPK_LOCK:
+            _SPK[(arch.path, names)] = (key, cnt)
         return cnt
 
 
@@ -243,7 +246,7 @@ def find(arch: Any, query: str, qvec: Optional[list[float]] = None, *, speaker: 
         return {"error": "пустой query: передай слово или фразу"}
     offset = max(0, offset)
     show = max(1, min(600, int(show or SHOW_DEFAULT)))
-    with arch._lock, closing(arch._conn()) as conn:
+    with closing(arch._conn()) as conn:
         vids = arch._videos(conn)
         allowed = {v for v in arch._filter_videos(vids, video, date_from, date_to) if vids[v]["stage"] == "done"}
         spk = arch._speaker_names(conn, speaker) if speaker else []

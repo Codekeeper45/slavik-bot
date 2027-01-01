@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import html as _html
 import json
+import os
 import re
 import shutil
 import sys
@@ -353,6 +354,13 @@ async def curl_cffi_get(
         from curl_cffi.requests import AsyncSession
     except ImportError:
         return None
+    try:
+        from curl_cffi import CurlOpt
+        _resolve_opt = getattr(CurlOpt, "RESOLVE", None)
+    except Exception:
+        _resolve_opt = None
+
+    from .netguard import resolve_public_ips
 
     cur = str(url or "").strip()
     hops: list[str] = []
@@ -362,7 +370,17 @@ async def curl_cffi_get(
         async with AsyncSession(impersonate=impersonate, timeout=timeout, allow_redirects=False) as s:
             for _ in range(max_redirects + 1):
                 await assert_public_url(cur)
-                r = await s.get(cur, headers=base_headers, stream=True)
+                req_kw: dict[str, Any] = {"headers": base_headers, "stream": True}
+                if _resolve_opt is not None:
+                    sp = urlsplit(cur)
+                    host = (sp.hostname or "").strip().lower()
+                    if host:
+                        port = sp.port or (443 if sp.scheme == "https" else 80)
+                        ips = await resolve_public_ips(host)
+                        if ips:
+                            pin_ip = f"[{ips[0]}]" if ":" in ips[0] else ips[0]
+                            req_kw["curl_options"] = {_resolve_opt: [f"{host}:{port}:{pin_ip}"]}
+                r = await s.get(cur, **req_kw)
                 try:
                     hdrs = {str(k).lower(): str(v) for k, v in r.headers.items()}
                     if r.status_code in (301, 302, 303, 307, 308) and hdrs.get("location"):
@@ -549,11 +567,17 @@ async def download_gallery_items(
         "-D", str(td),
         raw,
     ]
+    _safe_env_keys = ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    sub_env = {k: v for k, v in os.environ.items() if k in _safe_env_keys and v}
+    sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            env=sub_env,
         )
         try:
             _out, err_b = await asyncio.wait_for(proc.communicate(), timeout=max(10.0, float(timeout)))

@@ -1645,7 +1645,7 @@ class SandboxBridgeMixin:
 
             sent_id = await c.sender.send_file_safe(c.client, c.chat_id, bio, **_send_kw)
             if browser_file and not sent_id:
-                return {"ok": False, "error": "Telegram не вернул ID. Перед повтором проверь историю чата."}
+                return {"ok": False, "error": "Telegram не вернул message_id для отправленного файла."}
             self._record_media_send()
             c.sent_file_hashes_in_turn.add(f_sha)
             c.sent_media_in_turn = True
@@ -2889,8 +2889,8 @@ class SandboxBridgeMixin:
 
                 if not resolved_ok:
                     raise RuntimeError(
-                        "По ссылке открылась HTML-страница, а не сам файл — для песни/видео используй "
-                        "download_audio()/download_media(), для арт-галереи download_gallery(), или открой страницу через browser(action='open')."
+                        f"По ссылке вернулась HTML-страница ({ctype or 'text/html'}, {len(ir.content)} байт, "
+                        f"final_url={final_url[:140]}), а не бинарный файл."
                     )
             cd_hdr = str((ir.headers or {}).get("content-disposition") or "")
             cd_name = ""

@@ -390,15 +390,19 @@ def evaluate_turn_anomalies(
     burn_tok = eff_tok - cold_start
     has_async_art = bool(set(tnames) & {"generate_art", "generate_sticker_set"})
     has_sticker_send = "send_sticker" in tnames
+    has_delivered_artifact = bool(
+        sent_media_or_voice
+        or has_async_art
+        or has_sticker_send
+        or (set(tnames) & {"send_dm", "forward_messages"})
+    )
     if (
         burn_tok >= 25_000
         or tot_tok >= 400_000
         or (
             burn_tok >= 15_000
             and final_text_len < 240
-            and not sent_media_or_voice
-            and not has_async_art
-            and not has_sticker_send
+            and not has_delivered_artifact
             and rounds >= 2
         )
     ):
@@ -422,15 +426,26 @@ def evaluate_turn_anomalies(
         flags.append("broken_link")
         score += 15
 
+    active_ms = max(0, int(llm_ms or 0)) + max(0, int(tools_ms or 0))
+    eff_work_ms = active_ms if active_ms > 0 else wall
     if (
         trigger_kind in ("context_ai", "spontaneous")
         and suppressed_reason == "silent_opt_out"
-        and (tcalls >= 2 or rounds >= 2 or wall >= 15_000 or burn_tok >= 12_000)
+        and (tcalls >= 2 or rounds >= 2 or eff_work_ms >= 15_000 or burn_tok >= 12_000)
     ):
         flags.append("wasted_autonomy")
         score += 15
 
-    if tcalls >= 3 and final_text_len < 120 and not sent_media_or_voice and not has_async_art and not error:
+    if (
+        trigger_kind == "direct"
+        and suppressed_reason == "silent_opt_out"
+        and not has_delivered_artifact
+        and not error
+    ):
+        flags.append("direct_silent_opt_out")
+        score += 20
+
+    if tcalls >= 3 and final_text_len < 120 and not has_delivered_artifact and not error:
         flags.append("heavy_tools_short_reply")
         score += 15
 
@@ -443,7 +458,7 @@ def evaluate_turn_anomalies(
     categories = {"technical": [], "resources": [], "execution_review": []}
     for flag in flags:
         group = ("technical" if flag in {"error", "tool_error", "broken_link", "bpe_glitch"} else
-                 "execution_review" if flag in {"heavy_tools_short_reply", "wasted_autonomy", "grounding_retry"}
+                 "execution_review" if flag in {"heavy_tools_short_reply", "wasted_autonomy", "direct_silent_opt_out", "grounding_retry"}
                  else "resources")
         categories[group].append(flag)
     efficiency = {
