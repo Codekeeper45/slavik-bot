@@ -293,6 +293,12 @@ def _check_noop_edit_diff(cand_bytes: bytes, base_bytes: bytes) -> tuple[bool, f
         return False, 99.0, 1.0
 
 
+def _changed_pct(after: bytes, before: bytes) -> Optional[float]:
+    """How much of the picture differs, in percent. None when either side cannot be measured, so nobody reads a made-up 100%."""
+    is_noop, mean_diff, ratio = _check_noop_edit_diff(after, before)
+    return None if not is_noop and (mean_diff, ratio) == (99.0, 1.0) else round(ratio * 100.0, 1)
+
+
 def _extract_json_obj(txt: str) -> Optional[dict[str, Any]]:
     """Robustly extract the first valid JSON object from model output without greedy regex pitfalls."""
     s = str(txt or "")
@@ -956,13 +962,20 @@ def _truncate_clean(text: str, limit: int = 1400) -> str:
 
 
 def _remap_prompt_ref_slots(prompt_text: str, slot_to_phys: dict[int, int]) -> str:
-    """Remap `Image #N` / `Image N` tokens inside a prompt body when reference slots were skipped."""
-    def _sub(m: re.Match[str]) -> str:
-        n = int(m.group(1))
-        if n in slot_to_phys:
-            return f"Image #{slot_to_phys[n]}"
-        return f"unavailable reference (requested slot #{n})"
-    return re.sub(r"\bImage\s*#?(\d+)\b", _sub, str(prompt_text or ""))
+    """Remap `Image #N`, `Images 2, 3 and 5`, `Images 6 through 9` inside a prompt body when reference slots were skipped."""
+    from .reference_plan import remap_ref_numbers
+
+    def _name(nums: list[int]) -> str:
+        there = [f"#{slot_to_phys[n]}" for n in nums if n in slot_to_phys]
+        gone = [f"#{n}" for n in nums if n not in slot_to_phys]
+        parts = []
+        if there:
+            parts.append(f"Image{'s' if len(there) > 1 else ''} {', '.join(there)}")
+        if gone:
+            parts.append(f"unavailable reference{'s' if len(gone) > 1 else ''} (requested slot{'s' if len(gone) > 1 else ''} {', '.join(gone)})")
+        return " and ".join(parts)
+
+    return remap_ref_numbers(str(prompt_text or ""), _name)
 
 
 def _build_qa_repair_prompt(
@@ -972,10 +985,9 @@ def _build_qa_repair_prompt(
     edit_mode: bool = False,
     in_place: bool = False,
     ref_labels: Optional[list[str]] = None,
-    max_extra: int = 5,
 ) -> str:
     """Build a direct, front-loaded repair prompt so the image model applies the fix visibly.
-    When `in_place=True`, Reference #1 is the first render itself — preserve its good composition/scene and fix ONLY the defect!"""
+    `in_place=True`: Image #1 is the finished render, `ref_labels` name only the references chosen for this fix, `prompt` is not used."""
     raw_h = re.sub(r"\s+", " ", str(hint or "")).strip()
     if "|| FIX:" in raw_h:
         prob_p, fix_p = (s.strip() for s in raw_h.split("|| FIX:", 1))
@@ -985,30 +997,21 @@ def _build_qa_repair_prompt(
     base = str(prompt or "").strip()
     needs_limb_repose = bool(_LIMB_REPOSE_FIX_RE.search(fix_clean))
     if in_place:
-        base_clean = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
-        if needs_limb_repose:
-            base_clean = _strip_conflicting_preserve_clauses(base_clean)
-
-        def _remap_in_place_ref(m: re.Match[str]) -> str:
-            n = int(m.group(1))
-            if 1 <= n <= max_extra:
-                return f"Image #{n + 1}"
-            if n > max_extra:
-                return "omitted reference"
-            return m.group(0)
-
-        base_clean = re.sub(r"\bImage\s*#?(\d+)\b", _remap_in_place_ref, base_clean)
-        base_clean = _truncate_clean(base_clean, 1400)
-        remapped = ["Image #1: current draft render to repair in-place (keep its composition, framing, lighting, art style, and all correct elements intact)."]
-        for idx_r, lbl in enumerate((ref_labels or [])[:max_extra], 2):
-            short_l = re.sub(r"^(?:Reference image|Image)\s*#\d+\s*:?\s*", "", str(lbl), flags=re.I).strip()
-            remapped.append(f"Image #{idx_r}: original reference {short_l}" if short_l else f"Image #{idx_r}: original character/style reference")
-        return (
-            f"IN-PLACE TARGETED REPAIR OF IMAGE #1 (visibly fix ONLY the listed issues while preserving the rest of Image #1 cleanly): "
-            f"{fix_clean}\n\n"
-            f"Target scene intent: {base_clean}\n\n"
-            "REFERENCE INDEX:\n" + "\n".join(remapped)
-        )
+        # The scene prompt stays out on purpose. In #840198 it still said "Change: add these participants", so fixing one letter
+        # ran the whole edit again over the finished picture: 89% of it changed, a tree, a moustache and a cap were gone.
+        # Same order on the same base, 01.01: 90% changed with the scene prompt and seven pictures, 10% with this text and one.
+        lines = [
+            "IN-PLACE TARGETED REPAIR OF IMAGE #1.",
+            f"Change only this: {fix_clean}",
+            "Preserve: everything else in Image #1 exactly as it is: the same people and objects in the same places, every face, "
+            "outfit and lettering, the framing, lighting, colours and rendering.",
+        ]
+        if ref_labels:
+            lines += ["", "REFERENCE INDEX:", "Image #1: the picture to repair."]
+            for idx_r, lbl in enumerate(ref_labels, 2):
+                short_l = re.sub(r"^(?:Reference image|Image)\s*#\d+\s*:?\s*", "", str(lbl), flags=re.I).strip()
+                lines.append(f"Image #{idx_r}: original reference {short_l}, for this fix only".rstrip())
+        return "\n".join(lines)
     if edit_mode:
         base = _NOOP_EDIT_HEDGES_RE.sub("", base).strip()
         if needs_limb_repose:
@@ -1128,6 +1131,7 @@ class _ArtRefs:
     unresolved: list
     uids: list
     names: list
+    reasons: dict = field(default_factory=dict)  # why each unresolved person has no avatar here
 
     async def apply_direction(self, plan, edit_mode):
         """Apply only the director's explicit exclusions and isolation crops, on both targets."""

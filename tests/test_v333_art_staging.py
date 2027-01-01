@@ -107,13 +107,14 @@ async def test_a_stand_in_writes_with_the_pictures_and_is_reported(tmp_path):
 
 @pytest.mark.asyncio
 async def test_order_without_pictures_has_the_same_director_and_writers_behind_it(tmp_path):
-    """v33.7: the quick text-only writer ran out of room on hard scenes, so the main art director takes these orders too."""
-    llm = _LLM(broken=["opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash"])
+    """v33.7: the quick text-only writer ran out of room on hard scenes, so the main art director takes these orders too.
+    Since 01.01 the strong reserve stands before the quick writer: a cheap model directed 17 of 23 live orders."""
+    llm = _LLM(broken=["opencode-go/muse-ember-1.1", "gpt-6.1-terra"])
     db, pipe = await _pipe(tmp_path, llm)
     try:
         plan = await _plan(pipe)
         assert plan["prompt"].startswith("Scene & Framing")
-        assert [c["model"] for c in llm.calls] == ["opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "gpt-6.1-terra"]
+        assert [c["model"] for c in llm.calls] == ["opencode-go/muse-ember-1.1", "gpt-6.1-terra", "opencode-go/deepseek-v4.1-flash"]
         assert {c["reasoning_effort"] for c in llm.calls} == {"medium"} and min(c["max_tokens"] for c in llm.calls) >= 6000
     finally:
         await db.close()

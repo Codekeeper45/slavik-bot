@@ -83,6 +83,7 @@ class ArtCore:
     ) -> tuple[bytes, str]:
         """Download visual ref bytes once per (chat_id, msg_id) with in-flight deduplication and short-TTL reuse for art_bg."""
         from . import art_pipeline as _facade
+        from .media_cache import get_cached_media, put_cached_media
 
         cid, mid = int(chat_id), int(msg_id)
         if not mid:
@@ -101,13 +102,19 @@ class ArtCore:
         fut: asyncio.Future[tuple[bytes, str]] = loop.create_future()
         self._ref_fetch_inflight[key] = fut
         try:
-            raw_b, mime_b = b"", "image/jpeg"
-            m_obj = tg_msg
-            if m_obj is None and client is not None:
-                m_obj = await client.get_messages(cid, ids=mid)
-            if m_obj and getattr(m_obj, "media", None):
-                raw_b, mime_b = await _facade.download_best_visual(client, m_obj, max_bytes=16_000_000)
-                mime_b = _sniff_image_mime(raw_b) or mime_b or "image/jpeg"
+            # The reference search checks a picture and its contact sheet shows it a second later: one cache for both, not two downloads.
+            raw_b = get_cached_media(cid, mid) or b""
+            mime_b = _sniff_image_mime(raw_b) or ""
+            if not mime_b:
+                raw_b, mime_b = b"", "image/jpeg"
+                m_obj = tg_msg
+                if m_obj is None and client is not None:
+                    m_obj = await client.get_messages(cid, ids=mid)
+                if m_obj and getattr(m_obj, "media", None):
+                    raw_b, mime_b = await _facade.download_best_visual(client, m_obj, max_bytes=16_000_000)
+                    mime_b = _sniff_image_mime(raw_b) or mime_b or "image/jpeg"
+                    if getattr(m_obj, "photo", None):  # for a video or a live sticker this is only its preview, never the file itself
+                        put_cached_media(cid, mid, raw_b)
             if raw_b and _sniff_image_mime(raw_b):
                 self._put_cached_ref_bytes(cid, mid, raw_b, mime_b)
             res = (raw_b, mime_b)

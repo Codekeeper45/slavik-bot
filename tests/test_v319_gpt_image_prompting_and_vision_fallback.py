@@ -296,12 +296,12 @@ async def test_gpt_image_26_omits_input_fidelity_forwards_complexity_and_surgica
         # 1st call: gpt-image-2.6 MUST omit input_fidelity and include complexity="medium"
         assert "input_fidelity" not in calls[0][1]
         assert calls[0][1]["complexity"] == "medium"
-        assert calls[0][1]["size"] == "1536x1024"
+        assert calls[0][1]["size"] == "1536x864"
         assert calls[0][1]["quality"] == "high"
         assert calls[0][1]["background"] == "transparent"
         # 2nd call: surgical retry drops ONLY complexity while PRESERVING size/quality/background!
         assert "complexity" not in calls[1][1]
-        assert calls[1][1]["size"] == "1536x1024"
+        assert calls[1][1]["size"] == "1536x864"
         assert calls[1][1]["quality"] == "high"
         assert calls[1][1]["background"] == "transparent"
 

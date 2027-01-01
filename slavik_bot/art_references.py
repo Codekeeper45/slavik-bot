@@ -1151,7 +1151,8 @@ class ArtReferences(ArtOriginals):
         if gaps:
             pre_ref_context.insert(0, gaps)
 
-        unresolved = []
+        unresolved: list[str] = []
+        reasons: dict[str, str] = {}
         uids = [user_id] if user_id else []
         seen = set()
         names = list(dict.fromkeys(str(p).strip() for p in (participant_names or []) if str(p).strip()))
@@ -1160,6 +1161,7 @@ class ArtReferences(ArtOriginals):
                    await self._resolve_participant_across_chats(client, participant_chat_id or chat_id, pn, () if participant_chat_id else allowed_chat_ids))
             if not who:
                 unresolved.append(pn)
+                reasons[pn] = "not_found_in_chat"
                 continue
             uid, name, username = who
             if uid in seen:
@@ -1171,6 +1173,9 @@ class ArtReferences(ArtOriginals):
             av = await self._fetch_avatar(client, uid, catalog=catalog, entry=entry)
             if not av:
                 unresolved.append(name or pn)
+                # The catalog names a flood wait or a forgotten person itself; its bare "unavailable" means Telegram returned no photo.
+                why = str(entry.get("reason") or "unavailable")
+                reasons[name or pn] = "no_profile_photo" if why == "unavailable" else why
                 continue
             slot_n += 1
             ref_images.append(av)
@@ -1183,8 +1188,8 @@ class ArtReferences(ArtOriginals):
             entry["slot"] = slot
         loaded = [e["name"] for e in ref_entries if e["kind"] == "avatar"]
         pre_ref_context.extend(f"Аватар участника чата «{nm}» (реально загружен)" for nm in loaded)
-        pre_ref_context.extend(f"Аватар недоступен: {nm}" for nm in unresolved)
+        pre_ref_context.extend(f"Аватар недоступен: {nm} ({reasons[nm]})" for nm in unresolved)
         if gaps:
             ref_sources.append(gaps)
         return _ArtRefs(ref_images, ref_labels, gen_ref_labels, ref_entries, slots, ref_sources, pre_ref_context,
-                        gaps, gaps_en, loaded, unresolved, uids, names)
+                        gaps, gaps_en, loaded, unresolved, uids, names, reasons)

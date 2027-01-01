@@ -135,11 +135,12 @@ async def test_generate_image_forwards_params_strips_400_and_never_drops_edit_re
         assert out_b == good_png and out_m == "image/png"
         assert len(calls) == 2
         first_data = calls[0][1]["data"]
-        assert first_data["size"] == "1536x1024"
+        assert first_data["size"] == "1536x864", "GPT Image 2 draws a real 16:9"
         assert first_data["quality"] == "high"
         assert "input_fidelity" not in first_data
         assert first_data["background"] == "transparent"
-        assert calls[1][1]["data"] == {"model": "gpt-image-2.6", "prompt": "sticker", "n": "1"}
+        # The canvas stays in the words: the CLIProxy gateway reads it there and ignores the `size` field.
+        assert calls[1][1]["data"] == {"model": "gpt-image-2.6", "prompt": "Canvas: wide 16:9 landscape.\nsticker", "n": "1"}
 
         # 2. In edit_mode=True, if ALL ref-capable models fail (503), MUST raise loudly & NEVER call /images/generations!
         calls.clear()

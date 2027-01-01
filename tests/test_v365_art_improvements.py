@@ -496,15 +496,13 @@ def test_in_place_repair_remaps_refs_and_truncates_cleanly_without_stripping_non
         "Fix shading on cloak",
         edit_mode=False,
         in_place=True,
-        ref_labels=[f"Reference image #{i} (ref {i})" for i in range(1, 7)],
+        ref_labels=["Reference image #5 (ref 5)"],
     )
-    assert "Image #2 stands by Image #6 tavern" in rep
-    assert "omitted reference is behind" in rep
-    intent_section = rep.split("Target scene intent: ", 1)[1].split("\n\nREFERENCE INDEX:", 1)[0]
-    assert len(intent_section) <= 1400
-    assert not intent_section.endswith("FINAL_TAIL_WORD")
-    # Clean word boundary: last token must be a full word from the prompt, never sliced mid-word
-    assert intent_section.rsplit(" ", 1)[-1] in ("vivid", "lighting", "and", "detailed", "cloak")
+    # #840198: one wrong letter, and the repair carried the whole order again, so the painter redrew 89% of a good picture.
+    # A local repair now holds the fix and what to preserve, nothing of the scene that could be executed twice.
+    assert "Change only this: Fix shading on cloak" in rep
+    assert not any(word in rep for word in ("tavern", "Scene, Medium", "vivid lighting", "FINAL_TAIL_WORD"))
+    assert "Image #1: the picture to repair" in rep and "Image #2: original reference" in rep and "ref 5" in rep
 
     # _strip_conflicting_preserve_clauses NEVER strips pose words when Preserve:/Keep: is absent
     no_preserve = "Scene & Acting: Knight holds a dynamic pose with hand positions ready and contact positions braced."
@@ -1190,6 +1188,7 @@ async def test_run_job_skipped_slot_in_place_repair_remaps_scene_and_clean_label
                         "do": "redo",
                         "mode": "in_place",
                         "fix": "brighten Hero eyes",
+                        "refs": [2],
                     })}
                 raise AssertionError(f"Unexpected session_key: {sk}")
 
@@ -1218,7 +1217,8 @@ async def test_run_job_skipped_slot_in_place_repair_remaps_scene_and_clean_label
         assert len(gen_prompts) == 2
 
         repair_prm = gen_prompts[1]
-        assert "Hero from Image #2 enters tavern from unavailable reference (requested slot #1)." in repair_prm
+        assert "Hero from Image #1 enters tavern from unavailable reference (requested slot #1)." in gen_prompts[0]
+        assert "tavern" not in repair_prm, "a local repair never repeats the scene"
         assert "Image #3" not in repair_prm
         ref_idx_section = repair_prm.split("REFERENCE INDEX:\n", 1)[1]
         assert "Image #2: original reference (requested slot #2):" in ref_idx_section

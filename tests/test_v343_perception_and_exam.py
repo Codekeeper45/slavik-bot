@@ -311,7 +311,7 @@ async def test_final_caption_and_avatar_provenance(dbfile, already_present, monk
         await asyncio.gather(*list(pipe._tasks))
         assert job.status == "done", job.error
         assert checked == ([first] if already_present else [first, last])
-        assert job.to_dict()["avatars"] == {"loaded": [], "unresolved": ["Маша"]}
+        assert job.to_dict()["avatars"] == {"loaded": [], "unresolved": ["Маша"], "reasons": {"Маша": "no_profile_photo"}}
         assert "Без аватара" in str(pipe.run_prompt_master.await_args)
     finally:
         await db.close()
