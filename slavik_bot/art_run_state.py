@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .art_spec import ParentArtState
+from .art_spec import ArtBrief, ParentArtState
 from .art_base import ArtJob, ArtRenderService, TelegramClient
 
 
@@ -48,6 +48,7 @@ class ArtRun:
     effective_allow_nsfw: Optional[bool] = None
     render_service: Optional[ArtRenderService] = None
 
+    art_brief: ArtBrief | None = None
     parent_state: ParentArtState | None = None
     attempts: list[dict] = field(default_factory=list)
     diff_metrics: dict | None = None

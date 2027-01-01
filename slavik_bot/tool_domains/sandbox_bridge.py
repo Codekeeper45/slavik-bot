@@ -359,7 +359,9 @@ class SandboxBridgeMixin:
                 if not item or not Path(item["file_path"]).is_file():
                     raise ValueError(f"unavailable: vault:{mid}")
                 data = await asyncio.to_thread(Path(item["file_path"]).read_bytes)
-                inputs.append(dict(kind="vault", media_id=mid, name=f"vault:{mid}", data=data))
+                inputs.append(dict(kind="vault", media_id=mid, name=f"vault:{mid}", data=data,
+                                   chat_id=item.get("chat_id") or self.ctx.chat_id,
+                                   source_msg_id=item.get("source_msg_id")))
             elif ref.startswith("img#"):
                 store = getattr(self.ctx, "observation_store", None)
                 if store is None:
@@ -379,7 +381,11 @@ class SandboxBridgeMixin:
         if "replied" in names:
             uid, _, _ = await self._resolve_user("replied")
             names = [str(uid) if pn == "replied" else pn for pn in names]
-        return dict(inputs=inputs, participant_names=names, include_sender_avatar=bool(args.get("include_sender_avatar")),
+        allowed = []
+        if getattr(self.ctx, "is_dm", False):
+            from ..dm_bridge import resolve_dm_allowed_chat_map
+            allowed = list(await resolve_dm_allowed_chat_map(self.ctx))
+        return dict(inputs=inputs, allowed_ref_chat_ids=allowed, participant_names=names, include_sender_avatar=bool(args.get("include_sender_avatar")),
                     ref_msg_ids=mids, ref_media_ids=vids, ref_urls=urls, ref_notes=str(args.get("ref_notes") or ""),
                     edit_mode=bool(args.get("edit_mode")), use_prompt_master=bool(args.get("use_prompt_master", True)),
                     aspect_ratio=str(args.get("aspect_ratio") or ""), size=str(args.get("size") or ""),

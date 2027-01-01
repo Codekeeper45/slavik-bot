@@ -587,6 +587,19 @@ class Recorder:
                 hit,
             )
 
+    async def erase_visual_forms_locked(self, cid, *, user_id=0):
+        if user_id:
+            await self.db.conn.execute(
+                """DELETE FROM art_visual_forms WHERE (?=0 OR scope_chat_id=?) AND
+                   (subject_id IN (?,?) OR CAST(source_json->>'author_id' AS INTEGER)=?
+                    OR CAST(source_json->>'user_id' AS INTEGER)=?)""",
+                (cid, cid, str(user_id), f"user:{user_id}", user_id, user_id))
+        else:
+            await self.db.conn.execute(
+                """DELETE FROM art_visual_forms WHERE ?=0 OR scope_chat_id=?
+                   OR CAST(COALESCE(source_json->>'chat_id',source_json->>'source_chat_id') AS INTEGER)=?""",
+                (cid, cid, cid))
+
     async def _erase_art_generations(self, cid, mids=None, *, pending_originals=None):
         """Cascade-erase derived art_generations, sent_media_log and local art_originals for deleted messages/chats."""
         con = self.db.conn
@@ -616,6 +629,11 @@ class Recorder:
                 "SELECT msg_id, source_msg_id, plan_json, refs_json FROM art_generations WHERE chat_id=?",
                 (int(cid),),
             )
+            await con.execute(
+                """DELETE FROM art_visual_forms
+                   WHERE CAST(COALESCE(source_json->>'chat_id',source_json->>'source_chat_id',scope_chat_id) AS INTEGER)=?
+                     AND CAST(COALESCE(source_json->>'msg_id',source_json->>'source_msg_id') AS INTEGER)
+                         IN (SELECT value FROM json_each(?))""", (int(cid), json.dumps(list(gone))))
             del_mids: set[int] = set()
             def uses_deleted_ref(raw):
                 try:
@@ -681,6 +699,7 @@ class Recorder:
                 "ON CONFLICT(chat_id, msg_id) DO UPDATE SET erased_at=excluded.erased_at",
                 (int(cid), now),
             )
+            await self.erase_visual_forms_locked(cid)
             for table in ("art_attempts", "art_specs"):
                 await con.execute(f"DELETE FROM {table} WHERE ?=0 OR chat_id=?", (int(cid), int(cid)))
             if int(cid) == 0:
@@ -720,6 +739,7 @@ class Recorder:
         else:
             await con.execute("DELETE FROM research_steps WHERE chat_id=? OR ?=0", (cid, cid))
             if user_id:
+                await self.erase_visual_forms_locked(cid, user_id=user_id)
                 # Unlike shared prompt traces, delivery attribution has an exact owner.
                 cur = await con.execute(
                     """SELECT chat_id,msg_id FROM messages WHERE sender_id=? AND (?=0 OR chat_id=?)

@@ -998,6 +998,9 @@ class LLMChat(LLMDecisions):
                     "tool_calls": tool_calls,
                     "raw_message": {"role": "assistant", "content": content, **({"tool_calls": tool_calls} if tool_calls else {})},
                     "model": mdl_spec,
+                    # The selected route and the model named by the upstream can differ.
+                    **({"reported_model": data.get("model"), "wire_model": wire_model}
+                       if session_key == "prompt_master" else {}),
                     "prompt_tokens": _pt_v,
                     "wire_toolset": toolset_metrics(payload.get("tools")),
                     "cached_tokens": _cat_v,

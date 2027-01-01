@@ -27,7 +27,7 @@ async def variant(job, raw, kind, **fields):
     flight.record("art." + kind, dict(jpeg=preview, **fields), job=job.job_id, artifact=flight.digest(raw))
 
 
-def crop(raw, box):
+def crop(raw, box, *, padding=0.05):
     if not isinstance(box, (list, tuple)) or len(box) != 4:
         return
     vals: list[float] = []
@@ -45,10 +45,10 @@ def crop(raw, box):
     area_frac = ((r - x) / 1000.0) * ((b - y) / 1000.0)
     if area_frac < 0.04:
         return
-    # Add 5% safety margin around the crop so hair/hands/accessories aren't sliced off
+    # Adjacent boxes must not borrow pixels from the next character.
     bw, bh = (r - x), (b - y)
-    pad_x = bw * 0.05
-    pad_y = bh * 0.05
+    pad_x = bw * padding
+    pad_y = bh * padding
     x0 = max(0.0, x - pad_x)
     y0 = max(0.0, y - pad_y)
     x1 = min(1000.0, r + pad_x)
@@ -126,6 +126,12 @@ async def _invoke_muse_local(llm, order: str, *, timeout: float = 16.0) -> str:
         return ""
 
 
+def _resolve_advisor_candidates(llm, model_name):
+    """Reuse route availability and cooldowns, preserving non-chain provider IDs."""
+    from .style_coach import _helium_candidates
+    return _helium_candidates(llm, str(model_name or "").strip())
+
+
 async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     """Optional creative scene & visual-hook brainstormer (paired with the logical Art Director).
 
@@ -143,7 +149,6 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     from .style_coach import (
         DEFAULT_CREATIVE_ADVISOR_MODEL,
         DEFAULT_STYLE_COACH_MODEL,
-        _helium_candidates,
         _cool_missing_model,
     )
 
@@ -195,16 +200,16 @@ async def concepts(db, llm, chat, order, *, composition=None, meta_out=None):
     cands: list[str] = []
     if comp != "glm":
         primary = cfg_model if cfg_model and not cfg_is_muse else DEFAULT_CREATIVE_ADVISOR_MODEL
-        cands.extend(_helium_candidates(llm, primary))
+        cands.extend(_resolve_advisor_candidates(llm, primary))
         if primary.lower() == DEFAULT_CREATIVE_ADVISOR_MODEL:
             creative = str(await db.get_setting("creative_consult_model", "") or "").strip()
-            cands.extend(_helium_candidates(llm, creative))
+            cands.extend(_resolve_advisor_candidates(llm, creative))
             if not cands:
                 for legacy in ("custom/gemini-4-hydrogen", "custom/gemini-4-carbon"):
-                    cands.extend(_helium_candidates(llm, legacy))
+                    cands.extend(_resolve_advisor_candidates(llm, legacy))
                     if cands:
                         break
-    cands.extend(_helium_candidates(llm, cfg_glm) or [DEFAULT_STYLE_COACH_MODEL])
+    cands.extend(_resolve_advisor_candidates(llm, cfg_glm) or [DEFAULT_STYLE_COACH_MODEL])
     cands = list(dict.fromkeys(cands))
 
     from .llm import current_ihkdev_safety_scope, is_ihkdev_strict_model

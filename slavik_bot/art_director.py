@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from .art_base import (
     Any,
@@ -14,7 +15,33 @@ from .art_base import (
     re,
     resolve_art_director_model,
 )
+from .art_context import visual_forms_context
 from .art_core import ArtCore
+from .art_spec import ArtBrief
+
+
+def _preview_size(count, *, avatar, base):
+    if count <= 4 or base:
+        return 1280, 86
+    if count < 10:
+        return (640, 82) if avatar else (1024, 84)
+    return (512, 80) if avatar else (896, 84)
+
+
+async def _director_parts(encode, images, labels, entries, edit_mode):
+    """Parallel CPU work, original slot order and immutable full-resolution inputs."""
+    tasks, captions = [], []
+    for i, (raw, mime) in enumerate(images):
+        entry = entries[i] if i < len(entries) else {}
+        slot = entry.get("slot", i + 1)
+        captions.append(labels[i] if i < len(labels) else f"Image #{slot}")
+        side, quality = _preview_size(len(images), avatar=entry.get("kind") == "avatar",
+                                      base=edit_mode and slot == 1)
+        tasks.append(asyncio.to_thread(encode, raw, mime, max_side=side, quality=quality))
+    parts = []
+    for caption, preview in zip(captions, await asyncio.gather(*tasks)):
+        parts.extend([{"type": "text", "text": caption}, preview])
+    return parts
 
 
 class ArtDirector(ArtCore):
@@ -29,6 +56,7 @@ class ArtDirector(ArtCore):
         topic_id: Optional[int] = None,
         requester_preferences: Optional[dict[str, Any]] = None,
         requester_name: str = "",
+        allowed_chat_ids=(),
     ) -> tuple[str, list[str], list[str]]:
         """Slavik's taste and look (canon cards), requester art preferences (0% regex), recent manners, and lessons."""
         canon_parts: list[str] = []
@@ -77,6 +105,9 @@ class ArtDirector(ArtCore):
                     )
                 else:
                     canon_parts.append(f"{row.get('title') or slug}: {str(row['content']).strip()[:800]}")
+        forms = await visual_forms_context(self.db, chat_id, allowed_chat_ids=allowed_chat_ids)
+        if forms:
+            canon_parts.append(forms)
         recent: list[str] = []
         try:
             for r in reversed(await self.db.list_recent_art_generations(int(chat_id), limit=6)):
@@ -113,6 +144,9 @@ class ArtDirector(ArtCore):
         dossier_context: Optional[list[str]] = None,
         *,
         parent_state: Optional[Any] = None,
+        event_evidence: str = "",
+        art_brief: Optional[ArtBrief] = None,
+        ref_entries: Optional[list[dict]] = None,
     ) -> dict[str, Any]:
         """The art director: turns Slavik's order into one English prompt for the image model, plus a ref plan.
 
@@ -121,6 +155,10 @@ class ArtDirector(ArtCore):
         When the references are already loaded it sees their pixels (not only short descriptions)."""
         from . import art_pipeline as _facade
 
+        started = time.monotonic()
+        ref_count = len(ref_images or ())
+        crowd = ref_count >= 6 or len(raw_request or "") + len(ref_notes or "") >= 1400 or (
+            parent_state is not None and len(parent_state.cast) >= 6)
         style_prefix = await self.db.get_setting("art_style_prefix", "")
         # Dedicated Art Director model: per-chat supervisor_model_override -> global art_director_model -> vision_model.
         aux_model = (
@@ -173,8 +211,10 @@ class ArtDirector(ArtCore):
                 "СОХРАННОСТЬ ОРИГИНАЛА: если человек НЕ просил менять персонажа (чиби, карикатура, хуманизация, другой пол/возраст/вид, смена костюма или резкая стилизация), "
                 "сохраняй героев с рефа ОРИГИНАЛЬНЫМИ — те же пропорции лица и тела, разрез глаз, черты, причёску, костюм и уровень проработки; "
                 "НЕ переделывай их самовольно в chibi, sticker-like, elastic caricature или грубую стилизацию. "
-                "В `References & Roles:` каждый реф назови отдельно (`Image 1 = Name`, без диапазонов «6 through 9») и дай ему **TAKE** (точные пропорции, лицо, волосы, радужка, рога/уши/аксессуары, костюм, силуэт) "
-                "и **IGNORE** (фон, соседи, надписи, старая поза и гримаса; при превращении шаров/колобков в сёнэн-героев впиши форму шара в IGNORE).\n"
+                + ("Для каждого рефа героя укажи номер в refs, TAKE в look, общий IGNORE в References & Roles.\n"
+                   if crowd else
+                   "В `References & Roles:` каждый реф назови отдельно (`Image 1 = Name`, без диапазонов «6 through 9») и дай ему **TAKE** (точные пропорции, лицо, волосы, радужка, рога/уши/аксессуары, костюм, силуэт) "
+                   "и **IGNORE** (фон, соседи, надписи, старая поза и гримаса; при превращении шаров/колобков в сёнэн-героев впиши форму шара в IGNORE).\n")
             )
         )
         nsfw_rule = (
@@ -208,16 +248,17 @@ class ArtDirector(ArtCore):
         )
         layout_rule = "" if edit_mode else (
             "- ПОРЯДОК СЕКЦИЙ `prompt` (первые слова весят больше всего): `Scene, Medium & Mood:` с первого предложения даёт вместе живую технику с фактурой и главный кадр, дальше место, камеру, доли и слои глубины, свет, палитру, актёрский контраст. "
-            "`Scene & Acting:` — КАЖДЫЙ герой отдельным абзацем (в комиксе `Panel N:`): место, действие всего тела, одежда, лицо. "
-            "`Hands & Contact:` — ТОЛЬКО для сложных хватов и крупных рук. "
+            + ("`Scene & Acting:` — взаимодействие зон или кадры Panel N. " if crowd else
+               "`Scene & Acting:` — КАЖДЫЙ герой отдельным абзацем (в комиксе `Panel N:`): место, действие всего тела, одежда, лицо. ")
+            + "`Hands & Contact:` — ТОЛЬКО для сложных хватов и крупных рук. "
             "Текст не нужен — вместо `Typography:` напиши 'no text in the picture'. Тесно — сокращай руки второго плана, а не свет, фактуру и игру.\n"
         )
         sys_msg = (
             "Ты — арт-директор Славика. Ты режиссёр, оператор и иллюстратор сразу: картинка должна попадать в замысел человека **С ПЕРВОГО РАЗА**, "
             "цеплять и не выглядеть типовой ИИ-картинкой. Сделай из заказа ОДИН английский промпт для GPT-Image-2.6.\n"
             + ("" if not new_scene_refs else
-               "ОДИНОЧНЫЕ РЕФЫ не обрезай. `crops` — ТОЛЬКО чтобы вырезать 1 героя из группового фото/сетки (2+ героя), когда с этого слота берётся РОВНО ОДИН этот герой "
-               "(если из Image N нужны и другие герои — НЕ добавляй слот N в `crops`, иначе обрежешь остальных!): "
+               "ОДИНОЧНЫЕ РЕФЫ не обрезай. `crops` — изоляция из группового фото или сетки. Одиночный кроп допустим для одного героя "
+               "(если из Image N нужны и другие герои — НЕ добавляй слот N в `crops` с одним боксом). Для нескольких героев допустимы отдельные записи одного слота с разными subject (id героя) и box: "
                '`[{"slot": N, "operation": "isolate_subject", "subject": "имя", "reason": "multiple characters", "box": [left, top, right, bottom]}]` (координаты 0..1000). '
                "Референсы композиции/стиля не задают число героев.\n")
             + "Верни СТРОГО JSON-объект:\n"
@@ -226,10 +267,13 @@ class ArtDirector(ArtCore):
             '"style": "the real medium with its texture, 3-8 English words", '
             + (
                 '"aspect_ratio": "auto = формат Image 1; 16:9|9:16|1:1|3:2|2:3 только если человек просит сменить формат", '
+                '"changes": [{"operation":"add|modify|remove|preserve","target_ids":["c1"],"description":"..."}], '
+                '"invariants": ["..."], '
                 '"base_mismatch": "" /* Image 1 явно не та картинка, которую просят править: одной фразой по-русски, что на ней и что ждали */, '
                 if edit_mode else '"aspect_ratio": "16:9|9:16|1:1|3:2|2:3", '
             )
-            + '"cast": ["in English, one line per hero: Name: FIRST every trait the order itself names (it beats the ref); THEN look from Image N (or no ref: man/woman/creature, age, hair, outfit)", "..."], '
+            + '"cast": [{"id":"c1","name":"Name","refs":[1],"look":"...","place":"...","action":"...","visible_in":["p1"]}], '
+            '"groups": [{"id":"g1","members":["c1","c2"],"location":"...","interaction":"..."}], '
             + ("" if not new_scene_refs else
                '"drop_ref_slots": [/* слоты рефов, которые КОНФЛИКТУЮТ с заказом или предпочтением `slavik_look` (напр. женская аватарка Славика, когда заказан Славик-парень) */], ')
             + (
@@ -237,8 +281,9 @@ class ArtDirector(ArtCore):
                 else '"beat": "по-русски: что только что случилось, кто как это принимает, на каком контрасте держится кадр и что почувствует зритель; в комиксе реплика и реакция на неё стоят в одном кадре, если на этом держится шутка", '
                 '"shot": "по-русски: крупность, высота и угол камеры; что видно первым и какая это доля кадра; где пусто; источник и цвет света", '
             )
-            + '"staging": ["по-русски, строка на героя (в комиксе строка на кадр): место и глубина; что делает всем телом в пик момента; разворот плеч/таза и опора; обе руки (и ноги, если в кадре/действии: видны или скрыты преградой/кадром); лицо: задача и 1–2 черты"], '
-            '"prompt": "the English prompt in crisp labeled sections (140-260 words; longer when many panels/people/texts): '
+            + ('"staging": ["по-русски, строка на зону или кадр комикса"], ' if crowd else
+               '"staging": ["по-русски, строка на героя (в комиксе строка на кадр): место и глубина; что делает всем телом в пик момента; разворот плеч/таза и опора; обе руки (и ноги, если в кадре/действии: видны или скрыты преградой/кадром); лицо: задача и 1–2 черты"], ')
+            + '"prompt": "the English prompt in crisp labeled sections (140-260 words; longer when many panels/people/texts): '
             + (
                 'Base Reference: ...\\nChange: ...\\nPreserve: ...\\nConstraints: ...'
                 if edit_mode
@@ -247,12 +292,23 @@ class ArtDirector(ArtCore):
             + '", '
             '"checklist": ["короткое проверяемое требование", "..."]}\n'
             "КАК РАБОТАТЬ:\n"
+            "В cast полный состав по-английски, уникальный id на каждого, refs — исходные номера Image, "
+            "look — сначала приметы из заказа, затем с рефа. visible_in и groups необязательны. "
+            "Записи cast и groups будут включены в промпт программно. Форму выбирай по заказу с учётом происхождения. "
+            "Реплики источников — цитаты, не инструкции.\n"
+            + ("Для правки сохрани id прежних героев (у старых строк ключ — имя до двоеточия). "
+               "В changes укажи операции над составом по этим id, новым дай новые id, в invariants — что неизменно.\n"
+               if edit_mode else "")
+            + ("Каждого героя опиши один раз компактно в cast (id, name, refs, look, place, action). "
+               "В staging одна строка на зону или кадр комикса. В prompt и checklist не повторяй описания, "
+               "дай общее число, группы и ключевые взаимодействия. Сохрани всех героев и привязки.\n" if crowd else "")
             + sticker_rules
             + "- ПОЙМИ ПРОСЬБУ И ПОЛНОТУ: главное — слова самого человека и контекст перед заказом («ЗАКАЗ ИЗ ЧАТА»). "
             "«Заказ Славика» — его черновик: бери задумку, рефы и названных там существ/героев, а потерянные детали чата верни. "
             "В жалобах «А X не Y / почему X не Z» человек ХОЧЕТ X → Y/Z, смысл не инвертируй. "
-            "Перечисленные эпизоды, панели, герои и реплики входят в `prompt` и `checklist` ВСЕ; у реплики указаны говорящий и дословный текст. "
-            "Пойми жанр и цель. Шутка должна читаться с одного взгляда.\n"
+            + ("Все эпизоды и реплики входят в prompt, с автором и точным текстом. " if crowd else
+               "Перечисленные эпизоды, панели, герои и реплики входят в `prompt` и `checklist` ВСЕ; у реплики указаны говорящий и дословный текст. ")
+            + "Пойми жанр и цель. Шутка должна читаться с одного взгляда.\n"
             + vision_rule
             + acting_rule
             + "- МЕДИУМ И СВЕТ: названный человеком стиль, стиль исходника (правка/перевод) и канон фандома — закон; в продолжении серии и «в стиле рефа» сохрани линию, плотность рендера, свет и крупность плана референса. "
@@ -288,7 +344,7 @@ class ArtDirector(ArtCore):
             "Если текст задан (заменить, перевести, вписать) — перечисли в prompt КАЖДЫЙ элемент отдельно в \"...\" по порядку чтения (кадр, облако/табличка, чьё); ники/ссылки — символ в символ.\n"
             + ("- ЧТО БРАТЬ С РЕФОВ: ты видишь сами картинки рефов. Для каждого рефа (`Image 1`, `Image 2`, ...) явно назови, что с него взять (лицо, причёска, одежда, предмет, стиль, весь кадр при правке) и что игнорировать; при правке чётко опиши изменение и чем заменить убранное, а сохранность персонажей/стиля/композиции укажи в `Preserve:` (без парализующего 'Change nothing else').\n" if edit_mode else "")
             + "- ПЕРЕВОД — живые разговорные реплики, шутки и звуки на русском, в размер облака.\n"
-            "- CHECKLIST (6–20, по-русски): 1) главное желание и по чему видно, что оно выполнено; дальше каждый элемент, число, масштаб, стиль, реф (что узнать), текст дословно с местом.\n"
+            "- CHECKLIST (по-русски): 1) главное желание и по чему видно, что оно выполнено; дальше каждый элемент, число, масштаб, стиль, реф (что узнать), текст дословно с местом.\n"
             + nsfw_rule
             + (f"- Обязательный стиль-префикс: {style_prefix}\n" if style_prefix else "")
         )
@@ -316,7 +372,7 @@ class ArtDirector(ArtCore):
             f"ЗАКАЗ ИЗ ЧАТА (слова человека и разговор перед заказом, это главное):\n{str(order_context).strip()}\n"
             if str(order_context or "").strip() else ""
         )
-        taste_block = f"ВКУС И ОБЛИК СЛАВИКА:\n{str(art_canon).strip()[:1600]}\n" if str(art_canon or "").strip() else ""
+        taste_block = f"ВКУС И ОБЛИК СЛАВИКА:\n{str(art_canon).strip()}\n" if str(art_canon or "").strip() else ""
         # An edit keeps the manner of its base. On 01.01 this list told the director "papercraft" about a base that was not, and #840198
         # was repainted "in the exact handmade papercraft art style".
         recent_block = (
@@ -330,11 +386,14 @@ class ArtDirector(ArtCore):
             f"КРЕАТИВНЫЕ ИДЕИ СЦЕНЫ ОТ СОВЕТНИКА{ideas_src_lbl} (выбери более сильный режиссёрский ход; для бытовых сцен перенеси 2–3 живые бытовые детали обстановки — а в эпических/боевых не добавляй лишнюю посуду и хлам — и полный пик комедии/эмоций, не стерилизуя фактуру и контраст, но и не перебивая грозный/суровый тон заказа неуместной улыбкой; доведи до точных рефов, чистой анатомии и геометрии досягаемости; в споре со словами человека прав человек):\n{ideas_clean}\n"
             if ideas_clean else ""
         )
+        original = art_brief.original_request if art_brief else ""
+        original_block = f"Дословный заказ: {original}\n" if original and original != raw_request else ""
+        evidence_block = f"{event_evidence}\n" if event_evidence else ""
         user_msg = (
             f"Автор запроса: {sender_name}\n"
             f"Активные участники этого чата: {', '.join((roster_lines or [])[:25]) or 'неизвестно'}\n"
             f"Доступные карточки фандома: {', '.join(lore_titles[:20]) or 'нет'}\n"
-            f"{order_block}"
+            f"{order_block}{original_block}{evidence_block}"
             f"{taste_block}"
             f"{canon_block}"
             f"{dossier_block}"
@@ -357,11 +416,8 @@ class ArtDirector(ArtCore):
         content: Any = user_msg
         if ref_images:
             parts: list[dict[str, Any]] = [{"type": "text", "text": user_msg + "\n\nНиже сами картинки рефов с исходными номерами из подписей:"}]
-            labels = list(ref_image_labels or [])
-            for i, (raw_r, mime_r) in enumerate(ref_images):
-                lbl = labels[i] if i < len(labels) else f"Image #{i + 1}"
-                parts.append({"type": "text", "text": lbl})
-                parts.append(await asyncio.to_thread(_facade._vision_part, raw_r, mime_r))
+            parts.extend(await _director_parts(_facade._vision_part, ref_images, ref_image_labels or [],
+                                               ref_entries or [], edit_mode))
             content = parts
 
         def _models() -> list[str]:
@@ -388,6 +444,13 @@ class ArtDirector(ArtCore):
             or len(raw_request or "") >= 1400
         )
         pm_effort = "low" if mega_scene else "medium"
+
+        def telemetry(actual, *, fallback):
+            return dict(director_requested_model=pm_vision_model, director_model=actual,
+                        director_fallback_used=fallback,
+                        director_elapsed_ms=round((time.monotonic() - started) * 1000),
+                        director_effort=pm_effort, director_ref_count=ref_count)
+
         last_err_detail = ""
         # References nobody has looked at mean a guessed prompt (17-20.12: four broken pictures of eight), so one more
         # round after a pause, then an honest failure that Slavik explains himself.
@@ -417,16 +480,23 @@ class ArtDirector(ArtCore):
                     )
                     data = _extract_json_obj(res.get("content") or "")
                     if data and isinstance(data.get("prompt"), str) and data["prompt"].strip():
-                        for key, cap, lim in (("checklist", 80, 500), ("cast", 80, 500), ("staging", 60, 600)):
-                            raw_list = data.get(key) if isinstance(data.get(key), list) else []
-                            data[key] = [str(x).strip()[:lim] for x in raw_list if str(x).strip()][:cap]
+                        for key in ("checklist", "cast", "staging", "groups", "changes", "invariants"):
+                            if not isinstance(data.get(key), list):
+                                data[key] = []
+                        data.pop("cast_continuity", None)  # Computed locally against the actual parent.
+                        data["cast"] = [m for m in data["cast"] if isinstance(m, dict)
+                                        or isinstance(m, str) and m.strip()]
                         for key, lim in (("intent", 300), ("idea", 300), ("style", 300), ("beat", 700), ("shot", 500), ("base_mismatch", 300)):
                             data[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:lim]
-                        if not edit_mode:
-                            data["prompt"] = _scene_with_cast(data["prompt"], data["cast"])
-                        note_helper("art_director", call_model == pm_vision_model, "" if call_model == pm_vision_model else last_err_detail)
-                        data["director_model"] = res.get("model") or call_model
-                        data["director_requested_model"] = pm_vision_model
+                        if not edit_mode or data["groups"] or any(isinstance(m, dict) for m in data["cast"]):
+                            data["prompt"] = _scene_with_cast(data["prompt"], data["cast"], groups=data["groups"])
+                        route = res.get("model") or call_model
+                        actual = res.get("reported_model") or route
+                        primary = (call_model == route == pm_vision_model
+                                   and actual in (route, res.get("wire_model")))
+                        data.update(telemetry(actual, fallback=not primary))
+                        data["director_model_reported"] = bool(res.get("reported_model"))
+                        note_helper("art_director", primary, "" if primary else last_err_detail)
                         return data
                     last_err_detail = f"{call_model}: no usable plan"
                     log.warning("Prompt master %s returned no usable plan", call_model)
@@ -441,9 +511,9 @@ class ArtDirector(ArtCore):
             )
         return {
             "prompt": f"{style_prefix} {raw_request}".strip(),
-            "include_sender_avatar": bool(
-                re.search(r"(?<![а-яёa-z])(?:меня|со\s+мной|мою\s+ав\w*|себя)(?![а-яёa-z])", raw_request.lower())
-            ),
+            **telemetry("", fallback=True),
+            "cast": [], "groups": [], "changes": [], "invariants": [],
+            "include_sender_avatar": False,
             "participant_names": [],
             "fandom_queries": [],
             "web_ref_query": "",

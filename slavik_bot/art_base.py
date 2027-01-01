@@ -28,6 +28,7 @@ from telethon.tl.types import (
     MessageMediaPhoto,
 )
 
+from .art_spec import CastMember, format_cast_line
 from .burst_sender import AntiBanSender
 from .project_artifacts import OutputTarget, ProjectTarget, registry_for, staged
 from .config import Settings
@@ -758,20 +759,25 @@ def _reference_gaps(count: int, slots: list[int], edit_mode: bool, *, require_an
     return f"Не загружены референсы {gaps}. Номера остальных сохранены."
 
 
-def _reference_gaps_en(count: int, slots: list[int], *, reindexed: bool = False) -> str:
+def _reference_gaps_en(count: int, slots: list[int], *, reindexed: bool = False,
+                       attached_count: int | None = None) -> str:
     missing = [f"#{i}" for i in range(1, count + 1) if i not in slots]
     if not missing:
         return ""
     if reindexed:
+        total = len(slots) if attached_count is None else attached_count
         return (
             f"Note: Requested reference slot(s) {', '.join(missing)} failed to load; "
-            f"attached images are re-indexed sequentially Image #1..{len(slots)} above."
+            f"attached images are re-indexed sequentially Image #1..{total} above."
         )
     return f"Note: Reference(s) {', '.join(missing)} failed to load; attached images keep their original slot numbers above."
 
 
-def _scene_with_cast(prompt: str, cast: list[str]) -> str:
+def _scene_with_cast(prompt: str, cast: list, *, groups=None) -> str:
     """Replace legacy CAST sections with the structured roster."""
+    if groups:
+        prompt = prompt.strip() + "\n\nGROUPS (blocking):\n" + "\n".join(
+            f"- {format_cast_line(group)}" for group in groups)
     if not cast:
         return prompt.strip()
     lines: list[str] = []
@@ -788,7 +794,7 @@ def _scene_with_cast(prompt: str, cast: list[str]) -> str:
             in_cast = False
         lines.append(line)
     return "\n".join(lines).strip() + "\n\nCAST (who is who, not text for the picture):\n" + "\n".join(
-        f"- {member}" for member in cast)
+        f"- {format_cast_line(member)}" for member in cast)
 
 
 @dataclass
@@ -1116,6 +1122,38 @@ def _build_muse_repair_prompt(
     )
 
 
+def _uses_slot(member, slot, entry):
+    if isinstance(member, str):
+        # Legacy protocol only. Never search an object's free-form appearance.
+        return bool(re.search(rf"\bImage\s*#?{slot}\b", member, re.I))
+    if isinstance(member, CastMember):
+        member = member.to_dict()
+    if not isinstance(member, dict):
+        return False
+    keys = {str(slot)}
+    if entry.get("ref_id"):
+        keys.add(str(entry["ref_id"]))
+    for field_name in ("refs", "ref_ids"):
+        values = member.get(field_name) or []
+        if any(str(v) in keys for v in (values if isinstance(values, list) else [values])):
+            return True
+    return False
+
+
+def _isolation_boxes(crops, slot):
+    if not isinstance(crops, list):
+        box = _extract_isolation_crop(crops, slot)
+        return [("", box)] if box else []
+    boxes = []
+    for row in crops:
+        box = _extract_isolation_crop([row], slot)
+        if box:
+            subject = str(row.get("subject") or "").strip()
+            if not any(subject == prev or box == other for prev, other in boxes):
+                boxes.append((subject, box))
+    return boxes
+
+
 @dataclass
 class _ArtRefs:
     images: list
@@ -1132,12 +1170,15 @@ class _ArtRefs:
     uids: list
     names: list
     reasons: dict = field(default_factory=dict)  # why each unresolved person has no avatar here
+    requested_count: int = field(default=0, kw_only=True)
 
     async def apply_direction(self, plan, edit_mode):
         """Apply only the director's explicit exclusions and isolation crops, on both targets."""
         from . import art_evidence
         if edit_mode:
             return []
+        loaded_slots = list(self.slots)
+        next_slot = max([self.requested_count, *loaded_slots]) + 1
         drop = plan.get("drop_ref_slots")
         if isinstance(drop, list):
             removed = {int(i) for i in drop if str(i).isdecimal()}
@@ -1147,32 +1188,51 @@ class _ArtRefs:
                         values.pop(i)
             self.loaded = [e["name"] for e in self.entries if e["kind"] == "avatar"]
         cropped = []
-        cast_entries = [str(c or "") for c in (plan.get("cast") or ()) if str(c or "").strip()]
-        for i, (raw, _) in enumerate(self.images):
-            slot_id = self.slots[i]
-            box = _extract_isolation_crop(plan.get("crops"), slot_id)
-            if box and self.entries[i]["kind"] in ("chat_msg", "vault", "web_url", "file"):
-                # Structural guard (#841034): never isolate-crop a group photo when 2+ cast entries rely on that same slot.
-                slot_cast_refs = sum(
-                    1 for c in cast_entries if re.search(rf"\bImage\s*#?{slot_id}\b", c, re.I)
-                )
-                if slot_cast_refs >= 2:
-                    log.info(
-                        "Skipping isolation crop for slot #%s: %d cast entries reference Image %s",
-                        slot_id, slot_cast_refs, slot_id,
-                    )
+        for i, slot in enumerate(tuple(self.slots)):
+            entry = self.entries[i]
+            if entry["kind"] not in ("chat_msg", "vault", "web_url", "file"):
+                continue
+            boxes = _isolation_boxes(plan.get("crops"), slot)
+            if not boxes:
+                continue
+            multi = len(boxes) > 1
+            if multi:
+                if not all(subject for subject, _ in boxes):
                     continue
+            elif sum(_uses_slot(m, slot, entry) for m in plan.get("cast") or ()) >= 2:
+                continue
+            raw = self.images[i][0]
+            for subject, box in boxes:
                 try:
-                    region = await asyncio.to_thread(art_evidence.crop, raw, box)
+                    region = await asyncio.to_thread(art_evidence.crop, raw, box, padding=0 if multi else 0.05)
                 except Exception:
                     log.info("Invalid reference region, retaining source")
                     continue
-                if region:
+                if not region:
+                    continue
+                if not multi:
                     self.images[i] = region
-                    self.entries[i]["crop"] = box
+                    entry["crop"] = box
                     self.labels[i] += " (isolated target subject from group reference)"
                     self.gen_labels[i] += " (isolated target subject from group reference)"
-                    cropped.append(slot_id)
+                    cropped.append(slot)
+                    continue
+                # Keep the group available to all other cast members. Append only:
+                # existing logical numbers, including missing slots, never move.
+                label = f"Image #{next_slot}: isolated {subject} from group slot {slot} (same character)"
+                derived = dict(entry, slot=next_slot, derived_from_slot=slot, subject=subject, crop=box)
+                derived.pop("ref_id", None)
+                self.slots.append(next_slot)
+                self.images.append(region)
+                self.entries.append(derived)
+                self.labels.append(label)
+                self.gen_labels.append(label)
+                self.sources.insert(len(self.slots) - 1, self.sources[i])
+                cropped.append(next_slot)
+                next_slot += 1
+        if self.gaps_en and self.requested_count:
+            self.gaps_en = _reference_gaps_en(self.requested_count, loaded_slots, reindexed=True,
+                                               attached_count=len(self.slots))
         return cropped
 
 

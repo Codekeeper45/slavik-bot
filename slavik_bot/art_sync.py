@@ -1,7 +1,8 @@
 """ArtPipeline layer: ArtSync."""
 from __future__ import annotations
 
-from .art_spec import resolve_parent_art_state
+from .art_context import prepare_art_brief, visual_forms_context
+from .art_spec import record_cast_continuity, resolve_parent_art_state
 from .art_base import (
     Any,
     Optional,
@@ -46,6 +47,8 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         edit_box: Optional[Sequence[float]] = None,
         mask_bytes: Optional[bytes] = None,
         report: Optional[dict[str, Any]] = None,
+        allowed_ref_chat_ids: Optional[list[int]] = None,
+        ref_msg_pairs: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[bytes, str]:
         """Synchronous art pipeline for Python Sandbox generate_image() / generate_art_to_file() RPC.
 
@@ -71,7 +74,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                 aspect_ratio=aspect_ratio,
                 participant_names=participant_names, include_sender_avatar=include_sender_avatar, inputs=inputs,
                 pack=pack, size=size, review=review, edit_box=edit_box, mask_bytes=mask_bytes,
-                report=report,
+                report=report, allowed_ref_chat_ids=allowed_ref_chat_ids, ref_msg_pairs=ref_msg_pairs,
             )
 
     async def _generate_sync_scoped(
@@ -100,6 +103,8 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
         edit_box: Optional[Sequence[float]] = None,
         mask_bytes: Optional[bytes] = None,
         report: Optional[dict[str, Any]] = None,
+        allowed_ref_chat_ids: Optional[list[int]] = None,
+        ref_msg_pairs: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[bytes, str]:
         chat_id = int(chat.get("chat_id") or 0)
         from .llm import current_ihkdev_safety_scope
@@ -112,20 +117,22 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
             raise ValueError("invalid review")
         img_model = await self._image_model_for(None, chat)
         ref_notes_clean = re.sub(r"\s+", " ", str(ref_notes or "")).strip()[:6000]
+        allowed = [int(cid) for cid in allowed_ref_chat_ids or () if chat_id > 0 and int(cid) < 0]
         refs = await self._assemble_references(
             client, chat_id, user_id, user_name, ref_msg_ids=ref_msg_ids, ref_media_ids=ref_media_ids,
             ref_urls=ref_urls, extra_ref_paths=extra_ref_paths, participant_names=participant_names,
             include_sender_avatar=include_sender_avatar, edit_mode=edit_mode, ref_notes_clean=ref_notes_clean,
-            allow_nsfw=allow_nsfw, inputs=inputs,
+            allow_nsfw=allow_nsfw, inputs=inputs, allowed_chat_ids=allowed, ref_msg_pairs=ref_msg_pairs,
         )
         ref_images, ref_labels, gen_ref_labels = refs.images, refs.labels, refs.gen_labels
-        ref_ctx, slots, gaps, gaps_en = refs.context, refs.slots, refs.gaps, refs.gaps_en
+        ref_ctx, slots, gaps = refs.context, refs.slots, refs.gaps
         parent_state = await resolve_parent_art_state(self.db, chat_id, refs.entries) if edit_mode else None
         if report is not None:
             report["chain_spec"] = [*(parent_state.chain_spec if parent_state else ()), raw_request]
             if gaps:
                 report["missing_refs"] = gaps
             report["avatars"] = {"loaded": refs.loaded, "unresolved": refs.unresolved, "reasons": refs.reasons}
+        event_evidence = ""
         if use_prompt_master:
             _sync_prefs_note = ""
             _sync_dossier_ctx: list[str] = []
@@ -139,6 +146,9 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                         _sync_dossier_ctx.append(_sync_prefs_note)
                 except Exception:
                     pass
+            event_evidence, brief = await prepare_art_brief(
+                self.db, chat_id, refs.entries, user_id=user_id, request=raw_request,
+                interpretation=raw_request, allowed_chat_ids=allowed)
             plan = await self.run_prompt_master(
                 raw_request, chat, user_name, [r["title"] for r in lore_rows],
                 ref_context=ref_ctx, ref_notes=ref_notes_clean, edit_mode=edit_mode,
@@ -146,7 +156,13 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
                 order_context=_sync_prefs_note,
                 lessons=[await self._art_defaults(chat_id, user_id, True, topic_id=topic_id)],
                 dossier_context=_sync_dossier_ctx, parent_state=parent_state,
+                event_evidence=event_evidence, art_brief=brief, ref_entries=refs.entries,
+                art_canon=await visual_forms_context(self.db, chat_id, allowed_chat_ids=allowed),
             )
+            if edit_mode and parent_state:
+                record_cast_continuity(plan, parent_state)
+                if report is not None:
+                    report["cast_continuity"] = plan["cast_continuity"]
             if edit_mode and plan.get("base_mismatch"):
                 raise RuntimeError(f"исходник не тот: {plan['base_mismatch']}")
         else:
@@ -169,8 +185,8 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
             gen_ref_indexed.append(lbl_fixed)
         if gaps or any(orig != phys for orig, phys in slot_to_phys_sync.items()):
             prompt = _remap_prompt_ref_slots(prompt, slot_to_phys_sync)
-        if gaps_en:
-            gen_ref_indexed.append(gaps_en)
+        if refs.gaps_en:
+            gen_ref_indexed.append(refs.gaps_en)
         if gen_ref_indexed:
             _hdr_s = (
                 "REFERENCE INDEX (EDIT MODE — Image #1 is the base image to edit cleanly):"
@@ -203,7 +219,7 @@ class ArtSync(ArtReferences, ArtDirector, ArtQa):
             vis_model = await resolve_art_qa_model(self.db, chat, self.settings)
             ok, hint = await self.visual_qa_check(
                 img_bytes, mime, scene_prompt, vis_model, allow_nsfw,
-                raw_request=raw_request, checklist=list(plan.get("checklist") or []),
+                raw_request=raw_request, checklist=list(plan.get("checklist") or []), order_context=event_evidence,
                 expected_people=refs.loaded + refs.unresolved, unverified_people=refs.unresolved,
                 ref_images=ref_images, ref_labels=ref_labels, ref_slots=slots, ref_notes=ref_notes_clean, edit_mode=edit_mode,
             )

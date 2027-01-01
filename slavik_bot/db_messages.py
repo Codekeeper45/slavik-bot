@@ -731,6 +731,8 @@ class DbMessages(DbCore):
                 )
                 await self.conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
                 await self.conn.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+                if chat_id:
+                    await self.flight.erase_visual_forms_locked(chat_id)
                 await self.conn.execute("DELETE FROM emotion_state WHERE chat_id=?", (chat_id,))
                 await self.conn.execute(
                     "DELETE FROM settings WHERE key IN (?, ?, ?)",

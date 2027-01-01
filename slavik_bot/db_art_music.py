@@ -31,6 +31,59 @@ class DbArtMusic(DbVault):
                 lst.pop()
         return "[]"
 
+    async def art_message_neighbors(self, chat_id, msg_id, thread_id, radius):
+        """Adjacent stored replies, including across gaps in Telegram message IDs."""
+        params = (chat_id, thread_id, msg_id, radius)
+        rows = await self.ro_conn.execute_fetchall(
+            """SELECT * FROM (SELECT * FROM messages WHERE chat_id=? AND thread_id=? AND msg_id<?
+                              ORDER BY msg_id DESC LIMIT ?)
+               UNION ALL
+               SELECT * FROM (SELECT * FROM messages WHERE chat_id=? AND thread_id=? AND msg_id>?
+                              ORDER BY msg_id LIMIT ?) ORDER BY msg_id""", params * 2)
+        return [dict(r) for r in rows]
+
+    async def save_art_visual_form(self, scope_chat_id: int, subject_id: str, label: str, origin_kind: str,
+                                   *, source=None, traits=None, form_id: str = "", status: str = "active") -> str:
+        """A new identity variant by default. Updates cannot move a form to another owner."""
+        fid = form_id or uuid4().hex
+        if hasattr(source, "to_dict"):
+            source = source.to_dict()
+        now = time.time()
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """INSERT INTO art_visual_forms(form_id,scope_chat_id,subject_id,label,origin_kind,
+                       source_json,traits_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(form_id) DO UPDATE SET label=excluded.label,origin_kind=excluded.origin_kind,
+                       source_json=excluded.source_json,traits_json=excluded.traits_json,status=excluded.status,
+                       updated_at=excluded.updated_at
+                   WHERE scope_chat_id=excluded.scope_chat_id AND subject_id=excluded.subject_id""",
+                (fid, scope_chat_id, str(subject_id), label, origin_kind, json.dumps(source or {}, ensure_ascii=False),
+                 json.dumps(traits if traits is not None else [], ensure_ascii=False), status, now, now))
+            await self.conn.commit()
+            if not cur.rowcount:
+                raise ValueError("form_id belongs to a different scope or subject")
+        return fid
+
+    async def list_art_visual_forms(self, scope_chat_id, *, subject_ids=None, status="active", limit=50):
+        sql, args = "SELECT * FROM art_visual_forms WHERE scope_chat_id=?", [scope_chat_id]
+        if subject_ids is not None:
+            sql += " AND subject_id IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps(list(map(str, subject_ids))))
+        if status is not None:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        args.append(-1 if limit is None else max(0, int(limit)))
+        return [self._art_json_row(r) for r in await self.ro_conn.execute_fetchall(sql, args)]
+
+    async def archive_art_visual_form(self, form_id: str) -> bool:
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "UPDATE art_visual_forms SET status='archived',updated_at=? WHERE form_id=? AND status!='archived'",
+                (time.time(), form_id))
+            await self.conn.commit()
+            return bool(cur.rowcount)
+
     async def save_art_generation(
         self,
         *,

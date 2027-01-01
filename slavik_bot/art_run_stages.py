@@ -29,7 +29,8 @@ from .art_base import (
 )
 from .art_journal import attempt, delivery_spec, origin, qa_attempt, render_attempt, save_attempts
 from .art_run_state import ArtRun
-from .art_spec import resolve_parent_art_state
+from .art_context import prepare_art_brief
+from .art_spec import record_cast_continuity, resolve_parent_art_state
 from .art_diff import compute_image_diff
 from .reference_plan import compile_reference_text
 
@@ -71,7 +72,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
     )
     run.ref_images, run.ref_labels, run.gen_ref_labels = refs.images, refs.labels, refs.gen_labels
     run.ref_entries, run.slots, run.ref_sources = refs.entries, refs.slots, refs.sources
-    pre_ref_context, run.gaps, run.gaps_en = refs.context, refs.gaps, refs.gaps_en
+    pre_ref_context, run.gaps = refs.context, refs.gaps
     run.all_pnames, resolved_uids, run.unresolved_people = refs.names, refs.uids, refs.unresolved
     run.job_avatar_people = list(dict.fromkeys(refs.loaded))
     run.job.avatars = {"loaded": run.job_avatar_people, "unresolved": run.unresolved_people, "reasons": refs.reasons}
@@ -139,7 +140,9 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
                     dossier_ctx_list.append(_dh[:360])
     except Exception:
         pass
-    run.order_ctx = await self.order_context(run.job.chat_id, run.job.ask, thread_id=int(run.thread_id or 0))
+    order_ids = set()
+    run.order_ctx = await self.order_context(run.job.chat_id, run.job.ask, thread_id=int(run.thread_id or 0),
+                                             seen_out=order_ids)
     if req_art_prefs_bundle.get("summary_line"):
         req_who = req_art_prefs_bundle.get("display_name") or run.job.user_name or f"id={run.job.user_id}"
         pref_note = f"Постоянные предпочтения заказчика ({req_who}): {req_art_prefs_bundle['summary_line']}."
@@ -157,13 +160,17 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
     if request:
         run.job.chain_spec.append(request)
     if run.use_prompt_master:
+        event_evidence, run.art_brief = await prepare_art_brief(
+            self.db, run.job.chat_id, run.ref_entries, user_id=run.job.user_id, request=request,
+            interpretation=run.job.raw_request, allowed_chat_ids=run._allowed_rcids,
+            order_msg_ids=order_ids, msg_id=origin(run)["source_msg_id"])
         context = self.art_director_context(
             run.job.chat_id,
             allow_nsfw=run.allow_nsfw,
             order_text=f"{(run.job.ask or {}).get('text') or ''}\n{run.job.raw_request}",
             no_refs=bool(run.no_refs),
             requester_id=run.job.user_id, topic_id=run.thread_id or 0,
-            requester_preferences=req_prefs,
+            requester_preferences=req_prefs, allowed_chat_ids=run._allowed_rcids,
             requester_name=str(req_art_prefs_bundle.get("display_name") or run.job.user_name or ""),
         )
         if run.concepts_task is not None:
@@ -179,13 +186,20 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
                 run.job.full_order, run.chat, run.job.user_name, [r["title"] for r in lore_rows],
                 roster_lines=roster_lines, as_sticker=run.as_sticker, lore_context=pre_lore_ctx,
                 dossier_context=dossier_ctx_list, parent_state=run.parent_state,
+                event_evidence=event_evidence, art_brief=run.art_brief, ref_entries=run.ref_entries,
                 ref_context=pre_ref_context, ref_notes=run.ref_notes_clean, edit_mode=run.edit_mode,
                 ref_images=run.ref_images, ref_image_labels=run.ref_labels,
                 order_context=run.order_ctx, art_canon=art_canon, recent_styles=recent_styles, lessons=art_defaults,
                 creative_ideas=creative_ideas, creative_source=str(run.creative_meta.get("label") or ""),
             )
+            if run.edit_mode and run.parent_state:
+                record_cast_continuity(run.plan, run.parent_state)
+            if "director_model" in run.plan and not run.plan["director_model"]:
+                row.update(status="failed", error_code="no_director_response")
             row.update(requested_model=run.plan.get("director_requested_model"),
                        actual_model=run.plan.get("director_model"), result=run.plan)
+        if event_evidence:
+            run.order_ctx += "\n" + event_evidence
         if run.edit_mode and run.plan.get("base_mismatch"):
             # In #1bdbd72c the director wrote "Image 1 is a cake meme, not the requested card", and the wrong picture was edited anyway.
             raise RuntimeError(f"исходник не тот: {run.plan['base_mismatch']}")
@@ -196,6 +210,7 @@ async def stage_references_and_brief(self, run: ArtRun) -> None:
         run.plan = {"prompt": f"{style_prefix}\n{p_txt}".strip() if style_prefix else p_txt}
 
     run.cropped_slots = await refs.apply_direction(run.plan, run.edit_mode)
+    run.gaps_en = refs.gaps_en
     run.job_avatar_people = list(dict.fromkeys(refs.loaded))
     run.job.avatars["loaded"] = run.job_avatar_people
     run.expected_people_all = list(dict.fromkeys(run.job_avatar_people + run.unresolved_people))

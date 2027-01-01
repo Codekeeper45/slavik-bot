@@ -154,6 +154,8 @@ class ArtSpecV2(JsonRecord):
     parent_spec_id: str | None = None
     brief: ArtBrief = field(default_factory=ArtBrief)
     cast: list[CastMember | str | dict] = field(default_factory=list)
+    groups: list = field(default_factory=list, kw_only=True)
+    cast_continuity: dict = field(default_factory=dict, kw_only=True)
     objects: list = field(default_factory=list)
     panels: list = field(default_factory=list)
     texts: list = field(default_factory=list)
@@ -185,6 +187,85 @@ class ArtSpecV2(JsonRecord):
             setattr(obj, key, [typ(**v) if isinstance(v, dict) and v.keys() == keys else v
                                for v in getattr(obj, key)])
         return obj
+
+
+def _cast_identity(member) -> tuple[str, str]:
+    if isinstance(member, CastMember):
+        return member.instance_id, member.display_name
+    if isinstance(member, dict):
+        return (str(member.get("id") or member.get("instance_id") or "").strip(),
+                str(member.get("name") or member.get("display_name") or "").strip())
+    return "", str(member or "").partition(":")[0].strip()
+
+
+def format_cast_line(member) -> str:
+    """Render both generations of cast records using logical Image numbers."""
+    if isinstance(member, CastMember):
+        member = member.to_dict()
+    if not isinstance(member, dict):
+        return str(member or "").strip()
+    ident, name = _cast_identity(member)
+    label = " ".join(filter(None, (name, f"[{ident}]" if ident else "")))
+    details = []
+    for key, value in member.items():
+        if key in ("name", "display_name", "id", "instance_id") or value in (None, "", []):
+            continue
+        values = value if isinstance(value, list) else [value]
+        if key in ("refs", "ref_ids"):
+            details.extend(f"Image #{v}" if str(v).isdecimal() else str(v) for v in values)
+        else:
+            details.append(f"{key}: " + ", ".join(map(str, values)))
+    return ": ".join(filter(None, (label, "; ".join(details))))
+
+
+def verify_cast_continuity(parent_cast: list, new_cast: list, changes: list) -> dict[str, Any]:
+    """Compare declared instances only. A name can bridge legacy rows only if unambiguous."""
+    before, after = [[_cast_identity(m) for m in rows] for rows in (parent_cast, new_cast)]
+    names = {}
+    ids_by_name = {}
+    for ident, name in before + after:
+        if ident and name:
+            names.setdefault(ident, name)
+            ids_by_name.setdefault(name, set()).add(ident)
+    aliases = {name: next(iter(ids)) for name, ids in ids_by_name.items()
+               if len(ids) == 1 and name not in names}
+
+    def roster(rows):
+        return dict.fromkeys(ident or aliases.get(name, name) for ident, name in rows if ident or name)
+
+    parent, current = roster(before), roster(after)
+    ops = {op: {} for op in ("add", "remove", "preserve", "modify")}
+    for change in changes:
+        if isinstance(change, ArtChange):
+            change = change.to_dict()
+        if not isinstance(change, dict) or not isinstance(change.get("target_ids"), list):
+            continue
+        op = ops.get(str(change.get("operation")))
+        if op is not None:
+            for target in change["target_ids"]:
+                if isinstance(target, (str, int)) and (key := str(target).strip()):
+                    op[aliases.get(key, key)] = None
+    added, removed = ops["add"], ops["remove"]
+    kept = {k: None for k in parent if k not in removed}
+    expected = kept | added
+    preserved = kept | ops["preserve"] | ops["modify"]
+    missing_kept = [names.get(k, k) for k in preserved if k not in current]
+    missing_added = [names.get(k, k) for k in added if k not in current]
+    still_present = [names.get(k, k) for k in removed if k in current and k not in added]
+    return dict(parent_count=len(parent), new_count=len(current), expected_min_count=len(expected),
+                declared_added=list(added), declared_removed=list(removed), declared_preserved=list(ops["preserve"]),
+                missing_preserved_names=missing_kept, missing_added_names=missing_added,
+                remaining_removed_names=still_present,
+                consistent=not (missing_kept or missing_added or still_present))
+
+
+def record_cast_continuity(plan, parent):
+    """Expose the comparison as plan evidence, never as a claim about the rendered pixels."""
+    facts = verify_cast_continuity(parent.cast, plan.get("cast") or [], plan.get("changes") or [])
+    plan["cast_continuity"] = facts
+    if not facts["consistent"] or facts["declared_added"] or facts["declared_preserved"]:
+        plan["checklist"] = [*(plan.get("checklist") or []),
+                             "Состав по плану правки (до рендера): " + json.dumps(facts, ensure_ascii=False)]
 
 
 def extract_cast_from_scene_prompt(scene_prompt: str) -> list[str]:

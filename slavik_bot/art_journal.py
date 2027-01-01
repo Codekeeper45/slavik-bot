@@ -5,6 +5,7 @@ import hashlib
 import logging
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from uuid import uuid4
 
 from .art_base import _call_generate_image
@@ -83,11 +84,12 @@ def delivery_spec(run, parent):
         "qa_status": job.qa_status, "qa_verdict": job.qa_verdict, "ref_notes": run.ref_notes_clean,
         "diff_metrics": run.diff_metrics,
     }
-    brief = ArtBrief(
+    brief = getattr(run, "art_brief", None) or ArtBrief(
         original_request=plan["ask"] or job.raw_request, agent_interpretation=job.raw_request,
         request_source=ArtSource(kind="chat_msg", chat_id=job.chat_id, msg_id=origin(run)["source_msg_id"],
                                  author_id=job.user_id),
     )
+    brief = replace(brief, selected_visual_sources=[], participant_sources=[])
     digest = hashlib.sha256(run.img_bytes).hexdigest()
     selected = next((a for a in reversed(run.attempts) if a.get("artifact_id") == digest
                      and a["stage"] in ("render", "repair", "clarification")), {})
@@ -111,7 +113,8 @@ def delivery_spec(run, parent):
             msg_id=entry.get("msg_id") or entry.get("source_msg_id"), media_id=entry.get("media_id"),
             author_id=entry.get("user_id"), content_hash=hashlib.sha256(raw).hexdigest(), metadata=entry,
         )
-        bindings.append(ReferenceBinding(ref_id, source, original_slot=slot, status="submitted"))
+        bindings.append(ReferenceBinding(ref_id, source, original_slot=entry.get("derived_from_slot", slot),
+                                         crop_box=entry.get("crop"), status="submitted"))
         brief.selected_visual_sources.append(source)
         if source.kind == "avatar":
             brief.participant_sources.append(source)
@@ -125,6 +128,6 @@ def delivery_spec(run, parent):
         job_id=job.job_id, revision=job.rendered_revision, parent_spec_id=parent.spec_id if parent else None,
         brief=brief, references=bindings, receipt=receipt, chain_spec=job.chain_spec,
         scene_prompt=run.scene_prompt, plan=plan,
-        **{k: plan[k] for k in ("cast", "checklist", "staging", "beat", "shot", "changes", "invariants",
+        **{k: plan[k] for k in ("cast", "groups", "cast_continuity", "checklist", "staging", "beat", "shot", "changes", "invariants",
                                 "objects", "panels", "texts", "composition", "uncertainties") if k in plan},
     )

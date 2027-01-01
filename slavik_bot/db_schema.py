@@ -570,6 +570,13 @@ CREATE TABLE IF NOT EXISTS ai_reviews (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_reviews_chat_ts ON ai_reviews(chat_id, ts DESC);
 
+CREATE TABLE IF NOT EXISTS art_visual_forms (
+    form_id TEXT PRIMARY KEY, scope_chat_id INTEGER NOT NULL, subject_id TEXT NOT NULL,
+    label TEXT NOT NULL, origin_kind TEXT NOT NULL, source_json TEXT NOT NULL, traits_json TEXT NOT NULL,
+    status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_art_visual_forms_scope ON art_visual_forms(scope_chat_id, subject_id, status);
+
 CREATE TABLE IF NOT EXISTS art_specs (
     spec_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, job_id TEXT NOT NULL,
     revision INTEGER NOT NULL, parent_spec_id TEXT, source_msg_id INTEGER,

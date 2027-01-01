@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 
-from .art_spec import generation_cast
+from .art_spec import format_cast_line, generation_cast
 from .art_base import (
     Any,
     AvatarCatalog,
@@ -834,7 +834,8 @@ class ArtReferences(ArtOriginals):
         log.warning("Art ref URL download failed (%s) %s -> %s", label, u[:120], last_reason)
         return None
 
-    async def order_context(self, chat_id: int, ask: Optional[dict[str, Any]] = None, *, thread_id: int = 0) -> str:
+    async def order_context(self, chat_id: int, ask: Optional[dict[str, Any]] = None, *, thread_id: int = 0,
+                            seen_out: Optional[set[int]] = None) -> str:
         """The person's own words and the talk right before the order, as the chat saw it (facts, no judgement)."""
         ask = dict(ask or {})
         ask_mid = int(ask.get("msg_id") or 0)
@@ -846,6 +847,8 @@ class ArtReferences(ArtOriginals):
             rows = [r for r in rows if int(r.get("msg_id") or 0) <= ask_mid]
         rows = rows[-ORDER_CONTEXT_LINES:]
         seen = {int(r.get("msg_id") or 0) for r in rows}
+        if seen_out is not None:
+            seen_out.update(seen)
         lines = [ln for ln in (_order_line(r, mark=bool(ask_mid) and int(r.get("msg_id") or 0) == ask_mid) for r in rows) if ln]
         ask_text = re.sub(r"\s+", " ", str(ask.get("text") or "")).strip()[:600]
         if ask_text and (not ask_mid or ask_mid not in seen):
@@ -935,6 +938,9 @@ class ArtReferences(ArtOriginals):
         _ref_cmap = ref_msg_chat_map or {}
         pairs = ref_msg_pairs or [(int(_ref_cmap.get(int(m), chat_id)), int(m)) for m in ref_msg_ids or ()]
         _allowed_rcids = allowed_chat_ids
+        allowed = {chat_id, *(allowed_chat_ids or ())}
+        if any(cid not in allowed for cid, _ in pairs):
+            raise PermissionError("reference chat outside allowed scope")
         # Collect exact visual context of every explicit reference BEFORE Prompt Master runs,
         # caching DB rows so we never query them twice!
         pre_ref_context: list[str] = []
@@ -1047,8 +1053,8 @@ class ArtReferences(ArtOriginals):
                             scene = art_gen_m.get("scene_prompt") or ""
                             cast = generation_cast(art_gen_m.get("plan") or {}, scene)
                             orig_prm_m = scene[:4000]
-                            if cast and not all(str(member) in orig_prm_m for member in cast):
-                                orig_prm_m += "\nCAST:\n" + "\n".join(map(str, cast))
+                            if cast and not all(format_cast_line(member) in orig_prm_m for member in cast):
+                                orig_prm_m += "\nCAST:\n" + "\n".join(map(format_cast_line, cast))
                             desc_part = (
                                 f" [PREVIOUS GENERATION PLAN (verify against actual pixels — pixels win if they differ)"
                                 f" — request: {orig_req_m} | scene: {orig_prm_m}]"
@@ -1157,6 +1163,8 @@ class ArtReferences(ArtOriginals):
         for item in inputs or ():
             slot_n += 1
             entry = dict(item)
+            if entry["kind"] == "vault" and int(entry.get("chat_id") or entry.get("source_chat_id") or chat_id) not in allowed:
+                raise PermissionError("vault chat outside allowed scope")
             if entry["kind"] == "avatar":
                 if int(entry.get("source_chat_id", chat_id)) != chat_id:
                     raise AvatarUnavailable("avatar_scope_mismatch")
@@ -1225,4 +1233,4 @@ class ArtReferences(ArtOriginals):
         if gaps:
             ref_sources.append(gaps)
         return _ArtRefs(ref_images, ref_labels, gen_ref_labels, ref_entries, slots, ref_sources, pre_ref_context,
-                        gaps, gaps_en, loaded, unresolved, uids, names, reasons)
+                        gaps, gaps_en, loaded, unresolved, uids, names, reasons, requested_count=slot_n)
