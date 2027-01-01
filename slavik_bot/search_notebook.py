@@ -20,7 +20,7 @@ import weakref
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Any, Optional, Sequence
 
 log = logging.getLogger("slavik.search_notebook")
@@ -41,6 +41,7 @@ def _squeeze_rep(s: str) -> str:
     return re.sub(r"(.)\1+", r"\1", s)
 
 
+@lru_cache(maxsize=4096)
 def phonetic_lat(text: str) -> str:
     """Collapse Cyrillic/English spellings to a shared phonetic Latin skeleton.
 
@@ -114,7 +115,8 @@ def local_media_filter_ok(media_filter: str, media_type: str = "", text: str = "
     return mf in mt
 
 
-def _phonetic_variants(raw: str) -> set[str]:
+@lru_cache(maxsize=2048)
+def _phonetic_variants(raw: str) -> frozenset[str]:
     """Return full + token-level phonetic keys (min length 4 for standalone tokens to prevent short collisions)."""
     from .memory import _split_ident_tokens
 
@@ -147,7 +149,7 @@ def _phonetic_variants(raw: str) -> set[str]:
         joined_ph = phonetic_lat(" ".join(toks))
         if len(joined_ph) >= 4:
             out.add(joined_ph)
-    return out
+    return frozenset(out)
 
 
 def phonetic_match_score(query: str, display_name: str, username: str = "") -> float:
@@ -159,6 +161,8 @@ def phonetic_match_score(query: str, display_name: str, username: str = "") -> f
       - 'Марина' vs 'Мария' -> 0.0
       - 'МрДилер' / 'Мр Дилер' / 'Мистер Дилер' / 'Дилер' vs 'MR Dealer' (@Mystadealer) -> >= 0.88
     """
+    from .memory import close_ratio
+
     q_full = phonetic_lat(query)
     if len(q_full) < 3:
         return 0.0
@@ -200,14 +204,11 @@ def phonetic_match_score(query: str, display_name: str, username: str = "") -> f
     #    'marina'/'maria' (0.83) and 'vika'/'viktor' (0.67) stay cleanly below threshold!)
     best = 0.0
     for qv in q_vars:
-        if len(qv) < 5:
+        if len(qv) < 6:
             continue
         for cv in c_vars:
-            if len(cv) < 5:
-                continue
-            sim = SequenceMatcher(None, qv, cv).ratio()
-            if len(qv) >= 6 and len(cv) >= 6 and sim >= 0.86:
-                best = max(best, round(sim * 0.90, 4))
+            if len(cv) >= 6:
+                best = max(best, round(close_ratio(qv, cv, 0.86) * 0.90, 4))
     return round(best, 4)
 
 

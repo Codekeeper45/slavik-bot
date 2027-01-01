@@ -163,6 +163,8 @@ CREATE INDEX IF NOT EXISTS idx_mem_items_subject
     ON memory_items(scope_chat_id, subject_user_id, status);
 CREATE INDEX IF NOT EXISTS idx_mem_items_series
     ON memory_items(series_id, version_num DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_items_superseded_by
+    ON memory_items(superseded_by_id) WHERE superseded_by_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_items_active_slot
     ON memory_items(scope_chat_id, subject_user_id, slot_key)
     WHERE status = 'active' AND slot_key != '';

@@ -139,27 +139,31 @@ class DbVectors(DbCore):
         end_ts: Optional[float] = None,
         limit: int = 40,
     ) -> list[dict[str, Any]]:
-        sql = [
-            "SELECT v.id, v.chat_id, v.thread_id, v.kind, v.ref_id, v.ts, v.author, v.text, bm25(vec_fts) AS rank",
-            "FROM vec_fts JOIN vec_index v ON v.id = vec_fts.vec_id",
-            "WHERE vec_fts MATCH ? AND v.chat_id = ?",
-        ]
+        # The index covers every chat. Pick this chat's rows by the narrow (chat_id, kind, ts) index first: reading each
+        # match's own row, vector included, took 200-260 ms a call on the live database, six calls a turn.
         params: list[Any] = [fts_query, int(chat_id)]
+        mine = ["SELECT id FROM vec_index WHERE chat_id = ?"]
         if kinds:
-            ph = ",".join("?" for _ in kinds)
-            sql.append(f"AND v.kind IN ({ph})")
+            mine.append(f"AND kind IN ({','.join('?' for _ in kinds)})")
             params.extend(kinds)
-        if thread_id is not None and int(thread_id) > 0:
-            sql.append("AND (v.thread_id = ? OR v.kind IN ('memory_item', 'vault', 'lore', 'experience'))")
-            params.append(int(thread_id))
         if start_ts is not None:
-            sql.append("AND v.ts >= ?")
+            mine.append("AND ts >= ?")
             params.append(float(start_ts))
         if end_ts is not None:
-            sql.append("AND v.ts < ?")
+            mine.append("AND ts < ?")
             params.append(float(end_ts))
-        sql.append("ORDER BY rank ASC LIMIT ?")
+        topic = ("", "")
+        if thread_id is not None and int(thread_id) > 0:
+            topic = ("JOIN vec_index t ON t.id = vec_fts.rowid",
+                     "AND (t.thread_id = ? OR t.kind IN ('memory_item', 'vault', 'lore', 'experience'))")
+            params.append(int(thread_id))
         params.append(int(limit))
+        sql = [
+            "SELECT v.id, v.chat_id, v.thread_id, v.kind, v.ref_id, v.ts, v.author, v.text, f.rank",
+            f"FROM (SELECT vec_fts.rowid AS rid, bm25(vec_fts) AS rank FROM vec_fts {topic[0]}",
+            f"WHERE vec_fts MATCH ? AND +vec_fts.rowid IN ({' '.join(mine)}) {topic[1]}",
+            "ORDER BY rank, rid LIMIT ?) f JOIN vec_index v ON v.id = f.rid ORDER BY f.rank, f.rid",
+        ]
         try:
             rc = self.ro_conn or self.conn
             cur = await rc.execute(" ".join(sql), params)

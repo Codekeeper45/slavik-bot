@@ -8,6 +8,7 @@ import time
 import unicodedata
 from difflib import SequenceMatcher
 from datetime import datetime, timezone, timedelta
+from functools import lru_cache
 from typing import Any, Optional
 
 from .db import Database
@@ -233,6 +234,7 @@ _INVISIBLE_NAME_CHARS = frozenset({
 })
 
 
+@lru_cache(maxsize=4096)
 def _clean_unicode_name(text: str) -> str:
     """Normalize fancy Unicode math/stylized fonts (𝐉𝐚𝐬𝐦𝐢𝐧𝐞, 𝐅𝐚𝐥𝐜𝐨𝐧, 𝙿𝚜𝚒𝕜𝕠𝕞) and strip
     Zalgo combining marks (`Mn`), invisible format characters (`Cf`: ZWNJ/ZWJ/LRM/BOM), and blank fillers."""
@@ -265,11 +267,12 @@ def _norm_ident(text: str) -> str:
     return re.sub(r"[^a-zа-яё0-9]+", "", _clean_unicode_name(text).strip().lower())
 
 
-def _ru_stems(word: str) -> set[str]:
+@lru_cache(maxsize=2048)
+def _ru_stems(word: str) -> frozenset[str]:
     w = _norm_ident(word)
     out = {w}
     if not w:
-        return out
+        return frozenset(out)
     sq = _squeeze_repeats(w)
     if sq:
         out.add(sq)
@@ -297,12 +300,71 @@ def _ru_stems(word: str) -> set[str]:
                 out.add(_squeeze_repeats(st))
                 _add_lat_variants(st)
                 break
-    return {x for x in out if len(x) >= 2}
+    return frozenset(x for x in out if len(x) >= 2)
+
+
+def close_ratio(a: str, b: str, need: float) -> float:
+    """`SequenceMatcher(a, b).ratio()` when it reaches `need`, else 0.0: its cheap upper bounds reject most pairs."""
+    if 2.0 * min(len(a), len(b)) / ((len(a) + len(b)) or 1) < need:
+        return 0.0
+    sm = SequenceMatcher(None, a, b)
+    if sm.quick_ratio() < need:
+        return 0.0
+    sim = sm.ratio()
+    return sim if sim >= need else 0.0
+
+
+@lru_cache(maxsize=1024)
+def _name_forms(dn_clean: str, un_clean: str) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Spellings a display name and a username can be recognised by: (name tokens, name forms, username forms)."""
+    dn_raw, un_raw = dn_clean.lower(), un_clean.lower()
+    dn_norm, un_norm = _norm_ident(dn_raw), _norm_ident(un_raw)
+    dn_tokens = [n for t in _split_ident_tokens(dn_clean) if (n := _norm_ident(t))]
+    cands_dn: set[str] = set()
+    cands_un: set[str] = set()
+    if dn_raw:
+        dn_lat = _norm_ident(ru_to_lat(dn_raw))
+        for base in (dn_norm, _squeeze_repeats(dn_norm), dn_lat, _squeeze_repeats(dn_lat)):
+            if len(base) >= 2:
+                cands_dn.add(base)
+        for tok in dn_tokens:
+            if len(tok) >= 2:
+                cands_dn.add(tok)
+                cands_dn.add(_squeeze_repeats(tok))
+                tok_nodig = re.sub(r"\d+$", "", tok)
+                if len(tok_nodig) >= 4:
+                    cands_dn.add(tok_nodig)
+                    cands_dn.add(_squeeze_repeats(tok_nodig))
+                cands_dn.add(_norm_ident(ru_to_lat(tok)))
+                # Also stem candidate display name (e.g. "Света" -> "свет" matches "Светы" -> "свет"!)
+                cands_dn |= _ru_stems(tok)
+    if un_raw:
+        cands_un.add(un_norm)
+        cands_un.add(_squeeze_repeats(un_norm))
+        un_nodig = re.sub(r"\d+$", "", un_norm)
+        if len(un_nodig) >= 4:
+            cands_un.add(un_nodig)
+            cands_un.add(_squeeze_repeats(un_nodig))
+        cands_un.add(_norm_ident(ru_to_lat(un_raw)))
+        for tok in _split_ident_tokens(un_clean):
+            nt = _norm_ident(tok)
+            if len(nt) >= 3:
+                cands_un.add(nt)
+                cands_un.add(_squeeze_repeats(nt))
+                nt_nodig = re.sub(r"\d+$", "", nt)
+                if len(nt_nodig) >= 4:
+                    cands_un.add(nt_nodig)
+    return frozenset(dn_tokens), frozenset(cands_dn - {""}), frozenset(cands_un - {""})
 
 
 def name_match_score(query: str, display_name: str, username: str = "") -> float:
     """Score how well a Russian/Latin/declined/Unicode/stretched query matches a Telegram display name or @username (0.0..1.0).
     Avoids false prefix collisions like 'Вика'->'Виктор', 'Ника'->'Никита', 'Марина'->'Мария'."""
+    return _name_match_score(str(query or ""), str(display_name or ""), str(username or ""))
+
+
+@lru_cache(maxsize=8192)
+def _name_match_score(query: str, display_name: str, username: str) -> float:
     q_clean = _clean_unicode_name(query).strip().lstrip("@")
     q_raw = q_clean.lower()
     if not q_raw:
@@ -339,48 +401,12 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
         return 0.97
 
     # Exact token match on multi-word / CamelCase display names (e.g. "Embro" in "Embro Dev", "Falcon" in "𝐅𝐚𝐥𝐜𝐨𝐧_13")
-    dn_tokens = [_norm_ident(t) for t in _split_ident_tokens(dn_clean) if _norm_ident(t)]
+    dn_tokens, cands_dn, cands_un = _name_forms(dn_clean, un_clean)
     if q_norm in dn_tokens:
         return 0.95
 
     # Transliterated, stretched-letter & Russian case-stemmed matching (e.g. "Нурс"->"Nuuuuuuurs"/"RSBNurs", "Джасмин"->"𝐉𝐚𝐬𝐦𝐢𝐧𝐞")
     q_variants = _ru_stems(q_raw)
-    cands_dn: set[str] = set()
-    cands_un: set[str] = set()
-    if dn_raw:
-        for base in (dn_norm, _squeeze_repeats(dn_norm), _norm_ident(ru_to_lat(dn_raw)), _squeeze_repeats(_norm_ident(ru_to_lat(dn_raw)))):
-            if len(base) >= 2:
-                cands_dn.add(base)
-        for tok in dn_tokens:
-            if len(tok) >= 2:
-                cands_dn.add(tok)
-                cands_dn.add(_squeeze_repeats(tok))
-                tok_nodig = re.sub(r"\d+$", "", tok)
-                if len(tok_nodig) >= 4:
-                    cands_dn.add(tok_nodig)
-                    cands_dn.add(_squeeze_repeats(tok_nodig))
-                cands_dn.add(_norm_ident(ru_to_lat(tok)))
-                # Also stem candidate display name (e.g. "Света" -> "свет" matches "Светы" -> "свет"!)
-                for st in _ru_stems(tok):
-                    cands_dn.add(st)
-    if un_raw:
-        cands_un.add(un_norm)
-        cands_un.add(_squeeze_repeats(un_norm))
-        un_nodig = re.sub(r"\d+$", "", un_norm)
-        if len(un_nodig) >= 4:
-            cands_un.add(un_nodig)
-            cands_un.add(_squeeze_repeats(un_nodig))
-        cands_un.add(_norm_ident(ru_to_lat(un_raw)))
-        for tok in _split_ident_tokens(un_clean):
-            nt = _norm_ident(tok)
-            if len(nt) >= 3:
-                cands_un.add(nt)
-                cands_un.add(_squeeze_repeats(nt))
-                nt_nodig = re.sub(r"\d+$", "", nt)
-                if len(nt_nodig) >= 4:
-                    cands_un.add(nt_nodig)
-    cands_dn.discard("")
-    cands_un.discard("")
 
     best = 0.0
     # 1. Exact stem/translit match (e.g. "авеле"->"avele", "стрелока"->"strelok", "светы"->"svet"=="svet")
@@ -403,11 +429,10 @@ def name_match_score(query: str, display_name: str, username: str = "") -> float
                     best = max(best, 0.86)
                 elif len(diff_tail) == 1 and diff_tail in "aeiouyаеёиоуыэюя" and ratio >= 0.75:
                     best = max(best, round(0.82 + 0.10 * ratio, 4))
-            else:
-                sim = SequenceMatcher(None, qv, cv).ratio()
-                # Strict fuzzy threshold >= 0.80 so Марина/Мария (0.67) and Вика/Виктор (0.60) never collide
-                if (len(qv) >= 5 and len(cv) >= 5 and sim >= 0.84) or (cv in cands_un and len(qv) >= 4 and sim >= 0.86):
-                    best = max(best, round(sim * 0.92, 4))
+            elif (len(qv) >= 5 and len(cv) >= 5) or cv in cands_un:
+                # Strict fuzzy threshold so Марина/Мария (0.67) and Вика/Виктор (0.60) never collide
+                sim = close_ratio(qv, cv, 0.84 if len(qv) >= 5 and len(cv) >= 5 else 0.86)
+                best = max(best, round(sim * 0.92, 4))
     if best < 0.88:
         try:
             from .search_notebook import phonetic_match_score

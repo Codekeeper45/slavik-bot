@@ -1,8 +1,27 @@
 """Database layer: DbStickers."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 from .db_base import Any, Optional, json, re, time
 from .db_core import DbCore
+
+
+def _low(text: str) -> str:
+    return text.lower().replace("ё", "е")
+
+
+# Every turn searches the whole library, thousands of rows. The text only changes when a row is edited.
+@lru_cache(maxsize=16384)
+def _sticker_search_texts(pack_short: str, pack_title: str, alt_emoji: str, desc: str, ocr: str, tags: str) -> tuple[str, str]:
+    """(caption on the sticker, everything searchable about it) in lower case."""
+    ocr_low = _low(ocr)
+    return ocr_low, " ".join([pack_short, pack_title, alt_emoji, _low(desc), ocr_low, _low(tags)]).lower()
+
+
+@lru_cache(maxsize=8192)
+def _gif_search_text(query_hint: str, desc: str, tags: str) -> str:
+    return _low(" ".join([query_hint, desc, tags]))
 
 
 class DbStickers(DbCore):
@@ -94,16 +113,26 @@ class DbStickers(DbCore):
         chat_id: Optional[int] = None,
         account_only: bool = False,
     ) -> list[dict[str, Any]]:
+        return [dict(r) for r in await self._sticker_rows(approved_only, chat_id=chat_id, account_only=account_only)]
+
+    async def _sticker_rows(
+        self,
+        approved_only: bool = True,
+        *,
+        chat_id: Optional[int] = None,
+        account_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """The cached rows themselves, for reading only."""
         ckey = (bool(approved_only), int(chat_id) if chat_id is not None else None, bool(account_only))
         cached = self._sticker_cache.get(ckey)
         now_m = time.monotonic()
         if cached is not None and (now_m - cached[0]) < 180.0:
-            return [dict(r) for r in cached[1]]
+            return cached[1]
         async with self._sticker_cache_lock:
             now_m = time.monotonic()
             cached = self._sticker_cache.get(ckey)
             if cached is not None and (now_m - cached[0]) < 180.0:
-                return [dict(r) for r in cached[1]]
+                return cached[1]
             clauses: list[str] = []
             params: list[Any] = []
             if approved_only:
@@ -119,7 +148,7 @@ class DbStickers(DbCore):
             rows_out = [dict(r) for r in await cur.fetchall()]
             if len(self._sticker_cache) >= 64:
                 self._sticker_cache.clear()
-            self._sticker_cache[ckey] = (time.monotonic(), [dict(r) for r in rows_out])
+            self._sticker_cache[ckey] = (time.monotonic(), rows_out)
             return rows_out
 
     async def get_sticker(self, doc_id: int) -> Optional[dict[str, Any]]:
@@ -450,17 +479,31 @@ class DbStickers(DbCore):
         include_public_groups: bool = False,
         exclude_cooled: bool = False,
     ) -> list[dict[str, Any]]:
+        return [dict(r) for r in await self._saved_gif_rows(
+            approved_only=approved_only, chat_id=chat_id,
+            include_public_groups=include_public_groups, exclude_cooled=exclude_cooled,
+        )]
+
+    async def _saved_gif_rows(
+        self,
+        *,
+        approved_only: bool = True,
+        chat_id: Optional[int] = None,
+        include_public_groups: bool = False,
+        exclude_cooled: bool = False,
+    ) -> list[dict[str, Any]]:
+        """The cached rows themselves, for reading only."""
         ckey = (bool(approved_only), int(chat_id) if chat_id is not None else None, bool(include_public_groups))
         cached = self._saved_gifs_cache.get(ckey)
         now_m = time.monotonic()
         if cached is not None and (now_m - cached[0]) < 180.0:
-            rows_out = [dict(r) for r in cached[1]]
+            rows_out = cached[1]
         else:
             async with self._saved_gifs_cache_lock:
                 now_m = time.monotonic()
                 cached = self._saved_gifs_cache.get(ckey)
                 if cached is not None and (now_m - cached[0]) < 180.0:
-                    rows_out = [dict(r) for r in cached[1]]
+                    rows_out = cached[1]
                 else:
                     clauses: list[str] = []
                     params: list[Any] = []
@@ -482,7 +525,7 @@ class DbStickers(DbCore):
                     rows_out = [dict(r) for r in await cur.fetchall()]
                     if len(self._saved_gifs_cache) >= 64:
                         self._saved_gifs_cache.clear()
-                    self._saved_gifs_cache[ckey] = (time.monotonic(), [dict(r) for r in rows_out])
+                    self._saved_gifs_cache[ckey] = (time.monotonic(), rows_out)
         if exclude_cooled:
             now_t = time.time()
             rows_out = [r for r in rows_out if not r.get("ref_retry_after") or float(r["ref_retry_after"]) <= now_t]
@@ -575,11 +618,8 @@ class DbStickers(DbCore):
         recent_doc_ids: Optional[set[int]] = None,
         include_public_groups: bool = False,
     ) -> list[dict[str, Any]]:
-        all_rows = await self.list_saved_gifs(
-            approved_only=True,
-            chat_id=chat_id,
-            include_public_groups=include_public_groups,
-            exclude_cooled=True,
+        all_rows = await self._saved_gif_rows(
+            chat_id=chat_id, include_public_groups=include_public_groups, exclude_cooled=True,
         )
         if not all_rows:
             return []
@@ -587,17 +627,11 @@ class DbStickers(DbCore):
         recent = recent_doc_ids or set()
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in all_rows:
-            hay = " ".join([
-                str(r.get("query_hint") or ""),
-                str(r.get("description") or ""),
-                str(r.get("mood_tags") or ""),
-            ]).lower().replace("ё", "е")
+            hay = _gif_search_text(*(str(r.get(k) or "") for k in ("query_hint", "description", "mood_tags")))
             sc = 0.0
             for qt in q_toks:
-                if qt in hay:
-                    sc += 3.2
-                elif len(qt) >= 4 and qt[:4] in hay:
-                    sc += 1.6
+                if qt[:4] in hay:
+                    sc += 3.2 if qt in hay else 1.6
             if q_toks and sc <= 0.0:
                 continue
             if int(r.get("vision_done") or 0):
@@ -608,7 +642,7 @@ class DbStickers(DbCore):
                 sc -= 4.5
             scored.append((sc, r))
         scored.sort(key=lambda x: (-x[0], int(x[1].get("doc_id") or 0)))
-        return [r for _, r in scored[: max(1, min(30, int(limit or 12)))]]
+        return [dict(r) for _, r in scored[: max(1, min(30, int(limit or 12)))]]
 
     async def search_stickers(
         self,
@@ -621,7 +655,7 @@ class DbStickers(DbCore):
         recent_doc_ids: Optional[set[int]] = None,
     ) -> list[dict[str, Any]]:
         """Fast RAM-cached ranked search across ALL approved account stickers (+ chat-learned stickers for chat_id)."""
-        all_rows = await self.list_stickers(approved_only=True, chat_id=chat_id)
+        all_rows = await self._sticker_rows(chat_id=chat_id)
         if not all_rows:
             return []
         q_toks = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", (query or "").lower().replace("ё", "е")) if len(t) >= 2]
@@ -630,16 +664,9 @@ class DbStickers(DbCore):
         recent = recent_doc_ids or set()
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in all_rows:
-            ocr_low = str(r.get("ocr_text") or "").lower().replace("ё", "е")
-            desc_low = str(r.get("description") or "").lower().replace("ё", "е")
-            hay = " ".join([
-                str(r.get("pack_short") or ""),
-                str(r.get("pack_title") or ""),
-                str(r.get("alt_emoji") or ""),
-                desc_low,
-                ocr_low,
-                str(r.get("mood_tags") or "").lower().replace("ё", "е"),
-            ]).lower()
+            ocr_low, hay = _sticker_search_texts(
+                *(str(r.get(k) or "") for k in ("pack_short", "pack_title", "alt_emoji", "description", "ocr_text", "mood_tags"))
+            )
             sc = 0.0
             if pk_clean:
                 if pk_clean in str(r.get("pack_short") or "").lower() or pk_clean in str(r.get("pack_title") or "").lower():
@@ -649,11 +676,13 @@ class DbStickers(DbCore):
             if em_clean and em_clean in (str(r.get("alt_emoji") or "") + " " + str(r.get("mood_tags") or "")):
                 sc += 6.0
             for qt in q_toks:
+                if qt[:4] not in hay:
+                    continue  # most rows stop here: without its first letters the word cannot match either
                 if qt in ocr_low:
                     sc += 4.2  # Exact caption text on sticker is highest signal!
                 elif qt in hay:
                     sc += 3.0
-                elif len(qt) >= 4 and qt[:4] in hay:
+                else:
                     sc += 1.5
             if (q_toks or em_clean) and sc <= 0.0 and not pk_clean:
                 continue
@@ -682,4 +711,4 @@ class DbStickers(DbCore):
                 sc -= 5.0
             scored.append((sc, r))
         scored.sort(key=lambda x: (-x[0], int(x[1].get("doc_id") or 0)))
-        return [r for _, r in scored[: max(1, min(40, int(limit or 16)))]]
+        return [dict(r) for _, r in scored[: max(1, min(40, int(limit or 16)))]]

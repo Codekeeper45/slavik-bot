@@ -46,9 +46,10 @@ async def origins(db, recall, chat_id, msg_id, now):
             return "", []
         marks = ",".join("?" for _ in items)
         async with db.ro_conn.execute(
+            # CROSS JOIN and +chat_id keep the lookup on these few facts. Left to itself SQLite walks the whole chat.
             f"""SELECT e.item_version_id, m.msg_id, m.ts, m.sender_id
-            FROM memory_evidence e JOIN messages m USING(chat_id,msg_id)
-            WHERE e.item_version_id IN ({marks}) AND e.chat_id=?
+            FROM memory_evidence e CROSS JOIN messages m USING(chat_id,msg_id)
+            WHERE e.item_version_id IN ({marks}) AND +e.chat_id=?
               AND m.msg_id<? AND m.ts<=? AND e.created_at<=?
               AND e.speaker_user_id=m.sender_id AND m.is_bot=0 AND e.polarity>0
             ORDER BY m.ts,m.msg_id""",

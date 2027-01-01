@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from slavik_bot.db import Database
 from slavik_bot.emotion_engine import Appraisal, TurnAffect
 from slavik_bot.llm_base import _IHKDEV_HARD_NSFW_RE, _extract_ihkdev_scan_payload_split
+from slavik_bot.memory_engine import MemoryEngine
 from slavik_bot.persona import DEFAULT_PERSONAS, NSFW_ONLY_PERSONA_IDS, build_static_system_prompt, shipped_prompt_lines
 from tests.test_v82_live_progress_feedback import _fake_client, _init_db, _make_light_bot
 
@@ -87,3 +89,72 @@ async def test_failed_recall_step_does_not_cost_a_second_answer(tmp_path, monkey
         await db.close()
     assert sent == ["Живой ответ"]
     assert asked.count("chat_-1009982") == 1, asked
+
+
+@pytest.mark.asyncio
+async def test_text_search_keeps_to_its_chat_topic_kind_and_dates(tmp_path):
+    db = Database(tmp_path / "fts.db")
+    await db.connect()
+    try:
+        await MemoryEngine(db).ensure_schema()
+
+        async def add(ref, text, *, chat=-1, topic=0, kind="msg", ts=100.0):
+            if kind == "msg":
+                await db.save_message(chat_id=chat, msg_id=ref, sender_id=5, sender_name="A", sender_username="",
+                                      text=text, reply_to_msg_id=None, ts=ts, thread_id=topic)
+            assert await db.upsert_vec_item(chat_id=chat, thread_id=topic, kind=kind, ref_id=ref, ts=ts, author="A", text=text,
+                                            vec_blob=None, dim=0)
+
+        await add(1, "рыжий кот спит на батарее у окна в коридоре")
+        await add(2, "кот кот кот")
+        await add(3, "кот из соседнего чата", chat=-2)
+        await add(4, "кот в другой теме", topic=7)
+        await add(5, "кот в сейфе", kind="vault")
+        await add(6, "кот из будущего", ts=900.0)
+        await add(7, "собака")
+
+        async def found(**kw):
+            return [row["ref_id"] for row in await db.fts_search_vec(-1, '"кот"*', **kw)]
+
+        everything = await found()
+        assert set(everything) == {1, 2, 4, 5, 6} and everything[0] == 2, "best match first, other chats never"
+        assert await found(limit=1) == [2]
+        assert set(await found(kinds=["msg"])) == {1, 2, 4, 6}
+        assert set(await found(thread_id=7)) == {4, 5}, "the vault belongs to every topic of the chat"
+        assert set(await found(start_ts=100.0, end_ts=900.0)) == {1, 2, 4, 5}
+        assert await found(kinds=["msg"], thread_id=7, start_ts=50.0, end_ts=200.0) == [4]
+        row = (await db.fts_search_vec(-1, '"кот"*', limit=1))[0]
+        assert set(row) == {"id", "chat_id", "thread_id", "kind", "ref_id", "ts", "author", "text", "rank"}
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_sticker_search_follows_edits_and_never_hands_out_its_cache(tmp_path):
+    db = Database(tmp_path / "st.db")
+    await db.connect()
+    try:
+        for doc, text in ((1, "грустный ёж под дождём"), (2, "весёлый кот")):
+            await db.upsert_sticker(doc_id=doc, access_hash=1, file_reference_b64="AA==", pack_short="p", pack_title="P",
+                                    alt_emoji="🔥", description=text, mood_tags="", approved=1, vision_done=1)
+        hit, = await db.search_stickers(query="ежик под дождем")
+        assert hit["doc_id"] == 1
+        hit["description"] = "испорчено"
+        assert (await db.search_stickers(query="дождем"))[0]["description"] == "грустный ёж под дождём"
+        await db.update_sticker_meta(1, "ёж на солнце", "", 1, vision_done=1)
+        assert await db.search_stickers(query="дождем") == []
+        assert (await db.search_stickers(query="солнце"))[0]["doc_id"] == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_previous_version_of_a_fact_is_found_by_index(tmp_path):
+    db = Database(tmp_path / "mem.db")
+    await db.connect()
+    try:
+        await MemoryEngine(db).ensure_schema()
+        plan = await db.ro_conn.execute("EXPLAIN QUERY PLAN SELECT statement FROM memory_items p WHERE p.superseded_by_id = 5")
+        assert "idx_mem_items_superseded_by" in " ".join(row["detail"] for row in await plan.fetchall())
+    finally:
+        await db.close()

@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import time
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -140,13 +141,16 @@ def is_junk_sticker(row: dict[str, Any]) -> bool:
     return False
 
 
+@lru_cache(maxsize=16384)
+def _is_nsfw_media_text(*fields: str) -> bool:
+    return bool(_NSFW_MEDIA_RE.search(" ".join(fields)))
+
+
 def is_nsfw_media_row(row: dict[str, Any]) -> bool:
     """Heuristic check for adult/profane sticker or GIF metadata (used when borrowing cross-chat GIFs into SFW chats)."""
-    hay = " ".join(
-        str(row.get(k) or "")
-        for k in ("description", "mood_tags", "query_hint", "ocr_text", "title", "tags")
+    return _is_nsfw_media_text(
+        *(str(row.get(k) or "") for k in ("description", "mood_tags", "query_hint", "ocr_text", "title", "tags"))
     )
-    return bool(_NSFW_MEDIA_RE.search(hay))
 
 
 def is_meme_vault_candidate(item: dict[str, Any]) -> bool:
