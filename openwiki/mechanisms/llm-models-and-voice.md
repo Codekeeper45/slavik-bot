@@ -1,20 +1,23 @@
 ---
 type: "Механизм"
-title: "Маршрутизация моделей и голос Славика"
-description: "Маршруты LLMClient (вкл. произвольный OpenAI-совместимый провайдер custom/*), дуэт GPT ↔ GLM (@HuntYourMind+: GLM 5.3 Flash на входе и по запросу и GLM 5.4 style_consult), Decision-1 / ScaleDown Classify-1, Muse Ember видео-зрение и голосовой контур Fish/Gemini/STT."
+title: "LLM-модели, голос, музыкальная студия Lyria 4 и StyleCoach"
+description: "Маршруты LLMClient (OpenCode Go, CliProxy, OpenRouter, custom/*, NanoGPT), приоритет opencode-go/muse-ember-1.1 для vision, дуэт GPT ↔ GLM с 18+ защитой StyleCoach, музыкальная студия Lyria 4 (NanoGPT + OpenRouter), голосовой контур Fish/Gemini/STT/Shazam и прайсинг с TTFR-телеметрией."
 tags:
   - llm
   - decision-1
   - vision
   - tts
   - stt
+  - music-studio
+  - nanogpt
   - persona
   - style-coach
   - video-director
+  - pricing
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T16:40:10.179Z
+    at: 2027-01-02T09:39:16.954Z
 sources:
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
@@ -50,8 +53,14 @@ sources:
     resource: repo://slavik_bot/llm_vision.py
   - id: openwiki-source-0b68bf9afe47fbec950a92df
     resource: repo://slavik_bot/llm.py
+  - id: openwiki-source-efa2329396562043cf38f868
+    resource: repo://slavik_bot/media_identify.py
+  - id: openwiki-source-6be62e3509d3dc9e7167c3a2
+    resource: repo://slavik_bot/music_studio.py
   - id: openwiki-source-fd9b8572eb6ca8cfff24fdd5
     resource: repo://slavik_bot/persona.py
+  - id: openwiki-source-bce097d3435748dcfa62518b
+    resource: repo://slavik_bot/pricing.py
   - id: openwiki-source-0cb03aa83b4f01cab24bb409
     resource: repo://slavik_bot/prompt_assembler.py
   - id: openwiki-source-f06a85792b1b4065435c6587
@@ -72,7 +81,7 @@ sources:
     resource: repo://tests/test_peak8.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
-generated: { by: "codex", at: "2026-12-31T16:40:10.179Z" }
+generated: { by: "antigravity", at: "2027-01-02T09:39:16.954Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -231,6 +240,23 @@ flowchart TD
 Перед постановкой в очередь `send_voice` проверяет состав. Для Fish подходят ID, имена из списков ТостерСкрипт и `CURATED_FISH_VOICES`, а также результаты поиска каталога. У Gemini должны быть две совместимые роли. При неполном или смешанном составе ответ содержит `resolved_speakers`, `unresolved_speakers` и `max_gemini_speakers`. Ошибка многоголосого синтеза завершает попытку без одноголосой озвучки сценария.
 
 В `llm_speech.py` до четырёх реплик Fish синтезируются одновременно. FFmpeg получает части в порядке сценария. Предел этого маршрута составляет 14 сегментов. Метаданные содержат число исходных, синтезированных и отсечённых сегментов (`total_lines`, `synthesized_lines`, `truncated_lines`). При постановке в очередь известны только исходное число и отсечение. У [монтажа в Python](./tools-sandbox-and-skills.md) отдельная граница в 24 строки.
+
+---
+
+## Музыкальная студия Google Lyria 4 (NanoGPT + OpenRouter) и обновления v43
+
+### Генерация музыки через NanoGPT (`slavik_bot/music_studio.py`, `config.py`, `web_ui.html`)
+- `Settings` поддерживает `NANOGPT_API_KEY` и `NANOGPT_BASE_URL` (по умолчанию `https://api.nano-gpt.com/api/v1`), а `music_studio.offered(settings, chat)` активирует студию при наличии либо `nanogpt_api_key`, либо `openrouter_api_key` (если `allow_music=1`).
+- `MusicStudio.call_lyria_nanogpt()` обращается к `POST {nanogpt_base_url}/audio/speech` с моделью `google/lyria-4` (`nanogpt/google/lyria-4`, `$0.11/генерация`) или `google/lyria-3.5`, принимает сырой MP3 (или JSON с base64/URL), при запросе `wav` локально перекодирует в 48 кГц стерео PCM WAV и учитывает вызов в `_dispatch_usage(subsystem="music_gen")`.
+- При выборе модели с префиксом `nanogpt/*` (или при отсутствии ключа OpenRouter) `action='generate'` идёт напрямую в NanoGPT; если `action='generate'` на OpenRouter получает `HTTP 402` / нехватку кредитов при настроенном `NANOGPT_API_KEY`, выполняется автоматический fallback на `nanogpt/google/lyria-4`. Многоходовые `edit`, `style_reference` и `direct_arrange` требуют OpenRouter (`input_audio` / `reasoning_details`) и при наличии только NanoGPT возвращают честный отказ с возвратом квоты.
+- В веб-панели (`slavik_bot/web_ui.html`) в каталог `MUSIC_MODELS` добавлены `nanogpt/google/lyria-4` и `nanogpt/google/lyria-3.5`.
+
+### Приоритет Vision, фоновый fallback, StyleCoach 18+, Shazam и прайсинг (`v43`)
+- **Стабильный Vision-приоритет (`llm_base.py`):** `preferred_muse_vision_model()` ставит стабильный `opencode-go/muse-ember-1.1` перед нестабильным `custom/muse-ember-1.1` (последний остаётся первым резервом в `preferred_muse_vision_fallbacks()`).
+- **Быстрый фоновый fallback (`llm_chat.py`):** в `custom_bg_fast_fb` первым идёт нестрогий рабочий `custom/deepseek-v4.1-flash-1214`, а уже за ним `custom/gpt-6-luna` и `custom/glm-5.3-flash`.
+- **StyleCoach 18+ и очистка мотивов (`style_coach.py`):** в `pick_style_coach_model(..., allow_nsfw=True)` переключение на `IHKDEV_TEXT_CHAIN` выполняется только для строгих моделей (`gemini`, `helium`, `google/`, `claude`, `gpt-6-*`); быстрые нестрогие модели вроде `opencode-go/deepseek-v4.1-flash-fast` сохраняются без подмены. В `detect_overused_bot_motifs()` URL предварительно вырезаются (`_MOTIF_URL_RE`), чтобы `https` не помечался как повторяющийся мотив.
+- **Закрытие HTTP-сессий Shazam (`media_identify.py`):** `identify_audio_track()` гарантированно закрывает `shazam.http_client` и вложенную aiohttp-сессию в блоке `finally`, устраняя утечки `Unclosed client session`.
+- **Прайсинг и TTFR-телеметрия (`pricing.py`, `turn_epilogue.py`):** в `DEFAULT_MODEL_PRICING` добавлены тарифы `nanogpt/google/lyria-4`, `nanogpt/google/lyria-3.5`, `gpt-6.3-astra`, `gpt-image-2.6`, `gpt-image-2.6-flare`, `opencode-go/deepseek-v4.1-flash-fast`, `custom/gemini-4-helium`. Расширен `_HEAVY_LATENCY_TOOLS`; `evaluate_turn_anomalies()` оценивает `slow_turn` по `ttfr_ms` (вынося медленный эпилог `>= 5 с` в отдельный флаг `slow_epilogue`) и не поднимает ложный `direct_silent_opt_out` на коротких репликах (`<= 10` символов) и дедупликации после ожидания очереди (`>= 5 с`).
 
 ## Связанные страницы
 - [Глобальная архитектура и карта подсистем Slavik Bot](../architecture/system-map.md)

@@ -23,11 +23,11 @@
       "completedRunId": "4e53b9c8-0138-4766-8aee-d272c5d9ff13"
     },
     "/openwiki/mechanisms/llm-models-and-voice.md": {
-      "gitHead": "3fd87ca1061b4360a33c2100993070f6e37ccfd3",
-      "sourceFingerprint": "sha256:e984a5903dbff78b104df17743b5def59085647c2020b3a38808b70aa3042b45",
-      "pageVersion": "sha256:ab6ebbec79a0014f259d86a57166a4447d1107ac191a44e42fd6d91044588571",
-      "completedBy": "codex",
-      "completedRunId": "73ea8648-e991-471a-936c-57e40ebe22bf"
+      "pageVersion": "sha256:5fe8ce4e44444294f75361dd27a072d2a035a26c2bc76e7dc4ca71d076af514d",
+      "completedBy": "antigravity",
+      "completedRunId": "5febed20-dbec-4deb-b1c3-e82e6d64726f",
+      "gitHead": "ea709701adddb78f9a04b17a3b1230eb16ca6c33",
+      "sourceFingerprint": "sha256:d68c7d00d15a927f3ddf94e9aa5c13aa7e73b8a6b1635c01d41e435397c3a3e1"
     },
     "/openwiki/mechanisms/memory-3-and-graph.md": {
       "gitHead": "0e8d11e245f4509dd3d85bf7572b2be0b4853958",
@@ -58,18 +58,18 @@
       "completedRunId": "73ea8648-e991-471a-936c-57e40ebe22bf"
     },
     "/openwiki/mechanisms/tools-sandbox-and-skills.md": {
-      "gitHead": "3fd87ca1061b4360a33c2100993070f6e37ccfd3",
-      "sourceFingerprint": "sha256:e984a5903dbff78b104df17743b5def59085647c2020b3a38808b70aa3042b45",
-      "pageVersion": "sha256:de8ce0004b463d598940a397b4928834b2a891f6297cee1aba8567d92f009e7b",
-      "completedBy": "codex",
-      "completedRunId": "73ea8648-e991-471a-936c-57e40ebe22bf"
+      "pageVersion": "sha256:dacabbfaab9aa40760cd2e9ce79ce15c75780564b66a0158dbb5dfa6e6693bb5",
+      "completedBy": "antigravity",
+      "completedRunId": "5febed20-dbec-4deb-b1c3-e82e6d64726f",
+      "gitHead": "ea709701adddb78f9a04b17a3b1230eb16ca6c33",
+      "sourceFingerprint": "sha256:d68c7d00d15a927f3ddf94e9aa5c13aa7e73b8a6b1635c01d41e435397c3a3e1"
     },
     "/openwiki/mechanisms/visual-refs-art-and-safety.md": {
-      "pageVersion": "sha256:84655395592708c92c478ef9ea561af8a51e3cf426afc50552ee2b436910b3d8",
+      "pageVersion": "sha256:e307617619324b35e62859665187690edc2b3a541a72ea04ec8d005755b4d473",
       "completedBy": "antigravity",
-      "completedRunId": "7f244bf6-2c70-4739-b866-64382d340a75",
-      "gitHead": "2330a3d62b2a2e740bf9f000b70b678697932c45",
-      "sourceFingerprint": "sha256:4f809a83628ecaa45592998de1408e7fcc65395dc15a3732191251502faff226"
+      "completedRunId": "5febed20-dbec-4deb-b1c3-e82e6d64726f",
+      "gitHead": "ea709701adddb78f9a04b17a3b1230eb16ca6c33",
+      "sourceFingerprint": "sha256:d68c7d00d15a927f3ddf94e9aa5c13aa7e73b8a6b1635c01d41e435397c3a3e1"
     },
     "/openwiki/product/overview-and-scenarios.md": {
       "gitHead": "4d268eb585615f7da46095fc53539347bcd4d3f9",

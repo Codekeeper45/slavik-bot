@@ -1,13 +1,15 @@
 ---
 type: "Механизм"
-title: "Инструменты, браузер-субагент, видео-режиссёр, Docker-песочница и навыки"
-description: "Уровень 3: 56 базовых инструментов + динамические Camofox browser и автономный DeepSeek browser_agent (sync/background), бесплатный веб-поиск без ключей (Exa/Parallel/Keenable/DDGS), видео-режиссёр GPT 6.2 Sol, Kimo MCP, StreamMoments и SandboxWarmPool."
+title: "Инструменты, песочница, ResourceGovernor и навыки"
+description: "Уровень 3: 56 базовых инструментов + динамические Camofox browser (лимит 35с на open), DeepSeek browser_agent, бесплатный веб-поиск, видео-режиссёр GPT 6.2 Sol, Kimo MCP, перекалиброванный под Кубик ResourceGovernor (3 слота, пол 900 МиБ, timeout_sec), SandboxWarmPool и трекинг происхождения голосов в artifact_versions."
 tags:
   - tools
   - tool-domains
   - browser-agent
   - free-web-search
   - video-director
+  - resource-governor
+  - voice-provenance
   - primitives
   - chat-info
   - toster-archive
@@ -19,7 +21,7 @@ tags:
   - skills
 verified:
   - by: openwiki/0.9.0
-    at: 2026-12-31T16:40:10.179Z
+    at: 2027-01-02T09:39:16.954Z
 sources:
   - id: openwiki-source-fbd7d35a87bbdc08a3c27cb6
     resource: repo://slavik_bot/agent_loop.py
@@ -55,8 +57,6 @@ sources:
     resource: repo://slavik_bot/project_store.py
   - id: openwiki-source-2c2b3ad0227fec16537f913f
     resource: repo://slavik_bot/resource_governor.py
-  - id: openwiki-source-4ad56e07784d2492a9d306df
-    resource: repo://slavik_bot/sandbox_audio_mashup.py
   - id: openwiki-source-8372b41612c87ae7b7b48d22
     resource: repo://slavik_bot/sandbox_repl.py
   - id: openwiki-source-fd23a0d85dfac9153b640bcc
@@ -81,6 +81,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/archive_pending.py
   - id: openwiki-source-5fa9b8c44980ea511d4da98f
     resource: repo://slavik_bot/tool_domains/browser_agent.py
+  - id: openwiki-source-939af4e3cbdae21d096bf165
+    resource: repo://slavik_bot/tool_domains/browser.py
   - id: openwiki-source-82bab34d2edb9d2cd03da419
     resource: repo://slavik_bot/tool_domains/chat_history_digest.py
   - id: openwiki-source-c685f0d87c0d861ff3e94aec
@@ -91,6 +93,8 @@ sources:
     resource: repo://slavik_bot/tool_domains/dispatch.py
   - id: openwiki-source-afe5088e7b1a5023eeb23ac8
     resource: repo://slavik_bot/tool_domains/media_social.py
+  - id: openwiki-source-cc53dd4c12905bfddec161cd
+    resource: repo://slavik_bot/tool_domains/memory_agency.py
   - id: openwiki-source-6bbdc3fa820fa766b14341f8
     resource: repo://slavik_bot/tool_domains/primitives.py
   - id: openwiki-source-5991afdf43173334a9887ae8
@@ -117,7 +121,7 @@ sources:
     resource: repo://tests/test_universal_investigation.py
   - id: openwiki-source-cc4ae8193e58df62410ff28a
     resource: repo://tests/test_v410_w0_w11_batch_and_ledger.py
-generated: { by: "codex", at: "2026-12-31T16:40:10.179Z" }
+generated: { by: "antigravity", at: "2027-01-02T09:39:16.954Z" }
 ---
 
 # Агентные инструменты (56), Видео-режиссёр (GPT 6.2 Sol), Kimo MCP и песочница
@@ -193,7 +197,13 @@ flowchart TD
 
 У интерактивной сессии сохраняются ключ чата и роли, путь `sandbox/chat_…` и доступ к прогретому пулу. Проект использует отдельный `SandboxScope`, процесс и блокировки. Под `sandbox/projects/<project_id>/` находятся `workspace`, `staging` и `artifacts`. В Docker монтируется рабочая папка проекта. Перед шагом REPL создаётся копия для отката в `staging/<step_id>`. При прерывании исходное содержимое восстанавливается. Это требует дополнительного места на диске.
 
-`ResourceGovernor` учитывает запущенные контейнеры в лимите двух мест. Из `MemAvailable` он дополнительно вычитает ещё не материализованные резервы. После допуска должно оставаться хотя бы 1,8 ГиБ. Для тяжёлого рендера есть одно место. Ожидание удалённого API или дочерней задачи обходится без резерва процессора и рендера. При дефиците ресурсов разрешена выгрузка свободной проектной сессии с сохранением файлов, если не требуются переменные IPython.
+`ResourceGovernor` (в `v43` перекалиброван под реальные 12 ГиБ ОЗУ Кубика с `MemAvailable ~2.56 ГиБ`) учитывает запущенные контейнеры в лимите `MAX_HEAVY_CONTAINERS = 3`, держит нижний порог `MIN_MEM_AVAILABLE_BYTES = 900 МиБ` и реалистичный профиль `320 МиБ` на контейнер `interactive_repl` / `project_repl` / `browser_session` (`512 МиБ` на `media_render_ffmpeg`). В `acquire()`/`reserve()` добавлен `timeout_sec` (45 с в `sandbox_repl._get_or_spawn`), возвращающий `None` и диагностический `status_snapshot()` вместо вечного ожидания. `reconcile(sandbox)` привязывает реальный `unload` (`sandbox._force_rm_container`) для эвикции осиротевших контейнеров, а свободные интерактивные сессии (с `IDLE_TTL_SEC = 1200.0`, 20 мин) также могут мягко выгружаться с сохранением файлов `/workspace`.
+
+### Новые RPC песочницы, лимит браузера и трекинг голосов (`v43`)
+- **Маршрутизация `stage_media('A-<32hex>')` (`sandbox_bridge.py`):** идентификаторы артефактов вида `^A-[0-9a-fA-F]{32}$` направляются в `ArtifactRegistry` (`kind="artifact"`), не сталкиваясь с аватарами вида `A-1`.
+- **Новые RPC и методы SDK (`sandbox_bridge.py`, `sandbox_worker.py`, `capabilities.py`):** `list_project_artifacts()` (инвентарь артефактов проекта), `check_chat_duplicates(items, max_hamming=5)` (проверка SHA-256 / URL / dHash по `chat_visual_index` и `media_vault`) и мульти-URL `api.send_web_image(..., urls=[...])`.
+- **Происхождение голосов в аудио-артефактах (`sandbox_bridge.py`, `tools.py`, `memory_agency.py`):** каждый успешный вызов `tts_to_file` фиксирует метаданные голоса (`provider`, `voice_id`, `requested_voice`, `model`, `url` вида `https://fish.audio/m/<id>`) в `ToolContext.synthesized_voices_in_turn`. При отправке аудио/видео через `send_file` (включая доставку проекта с учётом `project_runtime.registry`) список `voices_used` сохраняется в `artifact_versions.meta` и в `messages.media_desc`, а `recall(lane="artifact_history", msg_id=...)` возвращает блок `artifact_versions` с точными ссылками на голоса.
+- **Таймаут `browser(action="open")` и защита DDGS (`browser.py`, `free_web_search.py`):** `browser(open)` ограничен жёстким лимитом `35 с` (`http_to = 30 с`), а DDGS-подпроцессы троттлятся семафором `_ddgs_sem()` (`Semaphore(2)`) и возвращают хвост `stderr` вместо шаблонного `Traceback`.
 
 Доставка проверяет [эпохи приватности](./memory-3-and-graph.md), аренду и наличие непрочитанных правок. Восстановление опирается на факты шага и файлы. Тесты 4A используют файловую SQLite и заменяют внешние вызовы Docker, модели и Telegram локальными ответами.
 
@@ -345,7 +355,7 @@ flowchart LR
     EXEC --> GATE["send_photo / send_video / send_album: preflight + sniff_media_kind + MediaEgressGate"]
 ```
 
-- **Изоляция и монтирование (`sandbox_repl.py#L255-L275`):** контейнеры `slavik-sandbox:v5` (`FFmpeg 7.1.5`, OpenCV, NumPy, SciPy) монтируют `:ro` все три модуля воркера (`sandbox_worker.py`, `sandbox_video_helpers.py`, `sandbox_audio_mashup.py`) и каталог `/skills:ro`; действуют `--network=none`, `--read-only`, `--cap-drop=ALL`, `1024MB RAM`, `2.0 CPU`, `96 PIDs`, `250MB /workspace`, бюджеты `150s exec / 540s RPC / 80 RPC`, `IDLE_TTL_SEC = 7200.0` и `MediaLifecycleManager`.
+- **Изоляция и монтирование (`sandbox_repl.py#L255-L275`):** контейнеры `slavik-sandbox:v5` (`FFmpeg 7.1.5`, OpenCV, NumPy, SciPy) монтируют `:ro` все три модуля воркера (`sandbox_worker.py`, `sandbox_video_helpers.py`, `sandbox_audio_mashup.py`) и каталог `/skills:ro`; действуют `--network=none`, `--read-only`, `--cap-drop=ALL`, `1024MB RAM`, `2.0 CPU`, `96 PIDs`, `250MB /workspace`, бюджеты `150s exec / 540s RPC / 80 RPC` (`160` для владельца), `IDLE_TTL_SEC = 1200.0` и `MediaLifecycleManager`.
 - **Безопасность исходящих медиа (`sandbox_bridge.py`):** `send_photo`, `send_video` и `send_album` проверяются через `preflight_verify_media` / `_preflight_image_check`, `sniff_media_kind` и fail-closed `MediaEgressGate`.
 
 ---

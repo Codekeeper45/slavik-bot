@@ -1,9 +1,11 @@
 ---
 type: "Механизм"
-title: "Визуальные референсы, арт-пайплайн и безопасность"
-description: "Уровень 3: RefEngine 2.0 с пиксельной проверкой, ArtPipeline v2.3 (inherit_cast, ParentArtState.observed, rename_past_refs, edit_zones, compose_render_prompt, first_plan(60s), Visual QA 2.2 с ref_details и пронумерованными findings, постоянный просмотр Славиком перед отправкой с fix_ids/intent_change/take_zones, апскейл мелких рефов, доски 2×3 до 96 рефов), TurnAlbum и MediaEgressGate."
+title: "Визуальные референсы, арт-пайплайн v2.3 и безопасность медиа"
+description: "Уровень 3: RefEngine 2.0, ArtPipeline v2.3 (composite delivery_spec, review_calls, автопромоушн визуальных форм, доски 2×3 до 96 рефов), нативные арт-платформы ArtStation/DeviantArt/Pixiv/Konachan, индекс дедупликации chat_visual_index (SHA-256/URL/dHash), multi-album send_web_image (до 20 URL + ProjectTarget), Tenor HTML fallback, GIF→MP4 и 18+ MediaEgressGate."
 tags:
   - art-pipeline
+  - art-platforms
+  - visual-dedup
   - turn-album
   - visual-qa
   - ref-engine
@@ -13,7 +15,7 @@ tags:
   - ocr
 verified:
   - by: openwiki/0.9.0
-    at: 2027-01-01T16:22:26.250Z
+    at: 2027-01-02T09:39:16.954Z
 sources:
   - id: openwiki-source-fae10794006dd716e2af122e
     resource: repo://slavik_bot/album_batch.py
@@ -27,8 +29,12 @@ sources:
     resource: repo://slavik_bot/art_director.py
   - id: openwiki-source-73ed4738415567742ecde264
     resource: repo://slavik_bot/art_evidence.py
+  - id: openwiki-source-ccef6906c549419a97765d0a
+    resource: repo://slavik_bot/art_journal.py
   - id: openwiki-source-63c4977fd540243b21a63b19
     resource: repo://slavik_bot/art_pipeline.py
+  - id: openwiki-source-4dd31c73d894f9ea2e494340
+    resource: repo://slavik_bot/art_platforms.py
   - id: openwiki-source-2ef5ad88d71fd26a9956c93e
     resource: repo://slavik_bot/art_qa_regions.py
   - id: openwiki-source-2365acb85802c42426f64ad3
@@ -51,6 +57,8 @@ sources:
     resource: repo://slavik_bot/art_submit.py
   - id: openwiki-source-483f588e5f424fc9865733e2
     resource: repo://slavik_bot/benchmark_suite.py
+  - id: openwiki-source-cefd92b41a24bed21929f0c3
+    resource: repo://slavik_bot/db_vault.py
   - id: openwiki-source-cfae25a978c2e119c6290357
     resource: repo://slavik_bot/llm_base.py
   - id: openwiki-source-ecb8082a81e0afec2f4f5586
@@ -71,11 +79,17 @@ sources:
     resource: repo://slavik_bot/tool_domains/batch_helpers.py
   - id: openwiki-source-2634c28d2e6587b408b02aaa
     resource: repo://slavik_bot/tool_domains/dispatch.py
+  - id: openwiki-source-4d15b67b693d1461968c638a
+    resource: repo://slavik_bot/tool_domains/web_suite.py
+  - id: openwiki-source-d2fee580b7705edc07a28094
+    resource: repo://slavik_bot/tools.py
+  - id: openwiki-source-5f615f9b95ab5bcce7ec2c86
+    resource: repo://slavik_bot/video_studio.py
   - id: openwiki-source-a6578e239e73e6aef47a2645
     resource: repo://slavik_bot/visual_fragments.py
   - id: openwiki-source-b13cb14ebe3585068d04ba8d
     resource: repo://slavik_bot/visual_identity.py
-generated: { by: "antigravity", at: "2027-01-01T16:22:26.250Z" }
+generated: { by: "antigravity", at: "2027-01-02T09:39:16.954Z" }
 ---
 
 # Визуальный контур: RefEngine, арты, TurnAlbum, Visual QA и безопасность медиа
@@ -233,6 +247,27 @@ sequenceDiagram
    - для GIF/WebP `LLMClient.check_image_safety(..., allow_nsfw=...)` проверяет до 4 кадров;
    - для видео `extract_video_frames()` (`media_gate.py#L98-L171`) извлекает через `ffprobe`/`ffmpeg` до 4 равномерных кадров (с аккуратным `proc.kill()` при `CancelledError`/таймауте; если на длинном видео удалось достать `< 2` кадров — **жёсткий fail-closed блок** `video_decode_failed`).
 4. **Аудит и fail-closed:** `assert_safe(..., allow_nsfw=...)` при `safe=False` поднимает `PermissionError("ОТКАЗ_ФИЛЬТРА: ...")`, все решающие вердикты пишутся в `media_safety_cache` и `audit_log` (`image_safety`, с меткой `[18+]` для 18+ проверок), а временные сбои (`safety_check_unavailable`, `video_decode_failed`) не кэшируются.
+5. **18+ сквозная передача и fallback при `PROHIBITED_CONTENT` (`v43`, `tools.py`, `llm_safety.py`):** `ToolExecutor._assert_media_safe()` передаёт `allow_nsfw=bool(self.ctx.chat.get("allow_nsfw", 0))` в `MediaEgressGate.assert_safe()`. Когда первичный `google/gemini-decision-2` возвращает непрозрачный `PROHIBITED_CONTENT` на аниме/фан-арт, `LLMSafety.check_image_safety()` не отклоняет картинку вслепую, а делегирует проверку fail-closed резервной vision-модели.
+
+---
+
+## Поиск фан-артов, визуальная дедупликация чата, мульти-альбомы и GIF/Tenor (`v43`)
+
+1. **Нативные арт-платформы (`slavik_bot/art_platforms.py`, `social_media.py`, `web_fetcher.py`):**
+   - `artstation_image_search()` и `konachan_image_search()` добавлены в провайдеры `web_image_search` по умолчанию (`zerochan_image_search()` доступен явным opt-in из-за нестабильного TLS на провайдере Кубика).
+   - `resolve_art_platform_url()` выполняет быстрый JSON/oEmbed-резолв DeviantArt, ArtStation, Pixiv (`ajax/illust/<id>`) и Zerochan с извлечением `author`, `author_url`, `work_url` и `title` до запуска медленного `gallery-dl` (в `web_fetcher.download_gallery_items`), а `host_download_semaphore()` и `social_download_headers()` обеспечивают троттлинг и корректный `Referer` для арт-CDN (`i.pximg.net`, `wixmp.com`, `artstation.com`, `ngfiles.com`).
+2. **Единый индекс дедупликации `chat_visual_index` (`db_schema.py`, `db_vault.py`, `tg_media.py`, `web_suite.py`):**
+   - Каждое входящее фото/стикер и каждое отправленное ботом веб-фото, арт или файл-картинка записывается через `record_chat_visual()` с `sha256`, `dhash`, `canonical_url`, `work_url` и `author`.
+   - `check_chat_visual_duplicate()` сверяет кандидатов по `sha256`, URL и перцептивному `dHash` (Хэмминг `<= 5`) одновременно по `chat_visual_index` и `media_vault`, а `check_chat_urls_seen()` помечает уже виденные ссылки в выдаче `web_image_search` без скачивания.
+3. **Мульти-альбомы `send_web_image` (до 20 URL) и стейджинг в проектах (`web_suite.py`):**
+   - `_do_send_web_album()` принимает до **20 URL** и автоматически режет их на последовательные Telegram-альбомы по `<= 10` фото, фиксируя все отправленные картинки в `chat_visual_index`.
+   - Внутри фонового проекта (`ProjectTarget`) `_stage_web_images_in_project()` сохраняет проверенные веб-картинки в `ArtifactRegistry` через `stage_bytes()` с метаданными автора и источника вместо ошибки отсутствия Telegram-цели.
+4. **Tenor/Giphy HTML fallback и авто-конвертация GIF → MP4 (`video_studio.py`, `sandbox_bridge.py`):**
+   - При отказе `yt-dlp` на веб-страницах без расширения файла (`tenor.com/view/...`, `giphy.com/gifs/...`) `download_external_media()` переходит к шагу 4b (`backend="html_og_media"`), извлекая прямые `.mp4`/`.webm`/`.gif` из `og:video` и медиа-кандидатов HTML.
+   - В `sandbox_bridge.py` анимированные `.gif`, отправляемые через `send_file`/`send_photo` без `as_document=True`, автоматически перекодируются в немой `faststart` H.264 `.mp4` (`as_gif=True`) для плавного воспроизведения в Telegram.
+5. **Полировка журнала и визуальных форм ArtPipeline v2.3 (`art_journal.py`, `art_run_state.py`, `art_run_stages.py`, `art_director.py`, `art_qa.py`):**
+   - `delivery_spec()` сохраняет `requested_model`, `input_manifest`, `reference_map` и `elapsed_ms` при локальном композитинге (`stage="composite"` — `local_composite`/`take_zones`), наследуя поля от родительского `render`/`repair`, хранит `run.gaps` в `plan["ref_gaps"]` без фиктивных биндингов, а `sync_job_state()` принимает `delivery_key` и `quota_state="consumed"`.
+   - `ArtRun.review_calls` фиксирует каждый вызов `ask_slavik_about_art` в `observed_bundle["reviews"]`; после успешного рендера подтверждённые референсы автоматически промоутятся в `art_visual_forms` (`save_art_visual_form`), а доставленный арт попадает в `chat_visual_index`. Для вертикальных многопанельных комиксов директору и QA добавлен дефолт `2:3` (отклонение `2:3` vs `9:16` без явного требования соотношения не считается дефектом).
 
 ---
 
