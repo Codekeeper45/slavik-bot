@@ -89,10 +89,6 @@ _MUSIC_MODEL_ALIASES: dict[str, str] = {
     "google/lyria-4": "nanogpt/google/lyria-4",
     "nanogpt/google/lyria-4": "nanogpt/google/lyria-4",
     "openrouter/google/lyria-4": "openrouter/google/lyria-4",
-    "lyria-3.5": "nanogpt/google/lyria-3.5",
-    "lyria3.5": "nanogpt/google/lyria-3.5",
-    "google/lyria-3.5": "nanogpt/google/lyria-3.5",
-    "nanogpt/google/lyria-3.5": "nanogpt/google/lyria-3.5",
     "ace-step": "nanogpt/ACE-Step-v1.5-XL-Turbo",
     "acestep": "nanogpt/ACE-Step-v1.5-XL-Turbo",
     "ace-step-v1.5-xl-turbo": "nanogpt/ACE-Step-v1.5-XL-Turbo",
@@ -103,9 +99,6 @@ _MUSIC_MODEL_ALIASES: dict[str, str] = {
     "minimax-cover": "nanogpt/minimax/music-cover",
     "minimax/music-cover": "nanogpt/minimax/music-cover",
     "nanogpt/minimax/music-cover": "nanogpt/minimax/music-cover",
-    "minimax-3": "nanogpt/minimax/music-3",
-    "minimax/music-3": "nanogpt/minimax/music-3",
-    "nanogpt/minimax/music-3": "nanogpt/minimax/music-3",
 }
 
 
@@ -185,11 +178,10 @@ TOOL_SCHEMA: dict[str, Any] = {
             "в мультимодельной музыкальной студии (48 кГц стерео, MP3/WAV; отдельная студия поверх send_voice). "
             "Модели (`model`): "
             "• `lyria-4` (по умолчанию для `generate`) — флагманская генерация новых песен с нуля до 5 мин (вокал/инструментал); "
-            "• `lyria-3.5` — генерация песни/саундтрека по картинке (`ref_image_msg_id`/`ref_image_url`/`ref_image_media_id`); "
             "• `ace-step` (`ACE-Step-v1.5-XL-Turbo`, по умолчанию для `cover`/`edit`) — быстрый и точный аудио-кавер любого трека (вкл. с вокалом!), "
             "репейнт участка (`edit_kind='inpaint'`+`time_range`), продление концовки (`extend`) и интро (`prepend`), смена текста/языка, контроль `strength` (0..1), `steps` (10..20), `bpm`, `musical_key`, `time_signature`; "
             "• `yue2` (`yue2-3b/music-to-music`) — полная вокальная перепевка/кавер с новым или переведённым текстом (`lyrics` обязателен!) по референсному треку; "
-            "• `minimax-cover` — жанровый трансфер стиля с сохранением мелодии; `minimax-3` — альтернативная генерация с нуля. "
+            "• `minimax-cover` — жанровый трансфер стиля с сохранением мелодии. "
             "Режимы (`action`): `generate`, `cover` (кавер на песню из чата `ref_message_id`, YouTube/URL `ref_url`, `ref_workspace_path` или прошлого `track_id`), "
             "`edit` (inpaint/repaint, extend, prepend, cover, lyrics_edit, translate_lyrics, стемы на OpenRouter), `style_reference`, `direct_arrange`, `list_tracks`, `get_track`. "
             "Перед созданием песни/кавера прочти `read_skill(names=['songwriting_and_genres', 'lyria_music_studio'])`. "
@@ -205,9 +197,9 @@ TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "model": {
                     "type": "string",
-                    "enum": ["auto", "lyria-4", "lyria-3.5", "ace-step", "yue2", "minimax-cover", "minimax-3"],
+                    "enum": ["auto", "lyria-4", "ace-step", "yue2", "minimax-cover"],
                     "default": "auto",
-                    "description": "Выбор модели студии: 'auto' (lyria-4 для generate, lyria-3.5 при фото-рефе, ace-step для cover/edit), либо явно 'lyria-4', 'lyria-3.5', 'ace-step', 'yue2', 'minimax-cover', 'minimax-3'.",
+                    "description": "Выбор модели студии: 'auto' (lyria-4 для generate, ace-step для cover/edit), либо явно 'lyria-4', 'ace-step', 'yue2', 'minimax-cover'.",
                 },
                 "prompt": {
                     "type": "string",
@@ -269,10 +261,6 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "ref_media_id": {"type": "integer", "description": "media_id из media_vault для аудио-референса."},
                 "ref_workspace_path": {"type": "string", "description": "Путь аудиофайла из /workspace или /chat_workspace для кавера/редакции/рефа."},
                 "ref_track_id": {"type": "integer", "description": "track_id прошлого трека студии как аудио-референс."},
-                "ref_image_msg_id": {"type": "integer", "description": "#msg_id картинки/фото/стикера из чата для генерации музыки по изображению (lyria-3.5)."},
-                "ref_image_media_id": {"type": "integer", "description": "media_id картинки из media_vault для lyria-3.5."},
-                "ref_image_url": {"type": "string", "description": "Публичный HTTPS URL картинки для lyria-3.5."},
-                "ref_image_workspace_path": {"type": "string", "description": "Путь картинки в /workspace для lyria-3.5."},
                 "output_format": {
                     "type": "string",
                     "enum": ["mp3", "wav"],
@@ -564,7 +552,7 @@ class MusicStudio:
         model_spec: str = "nanogpt/google/lyria-4",
         timeout_sec: float = LYRIA_TIMEOUT_SEC,
     ) -> dict[str, Any]:
-        """Generate music via NanoGPT `/api/v1/audio/speech` (`google/lyria-4`, `google/lyria-3.5`, etc.)."""
+        """Generate music via NanoGPT `/api/v1/audio/speech` (`google/lyria-4`)."""
         ng_key = str(getattr(self.settings, "nanogpt_api_key", "") or "").strip()
         if not ng_key:
             raise RuntimeError("NANOGPT_API_KEY не задан — генерация через NanoGPT недоступна.")
@@ -903,38 +891,18 @@ class MusicStudio:
         output_format: str = "mp3",
         ref_audio_path: Optional[Path] = None,
         ref_audio_dur: float = 0.0,
-        ref_image_url: str = "",
         timeout_sec: float = LYRIA_TIMEOUT_SEC,
     ) -> dict[str, Any]:
-        """Unified dispatcher for ALL NanoGPT music models:
-        `google/lyria-4`, `google/lyria-3.5` (+image_url), `ACE-Step-v1.5-XL-Turbo` (text/cover/repaint/extend),
-        `yue2-3b/music-to-music`, `minimax/music-cover`, `minimax/music-3`."""
+        """Unified dispatcher for NanoGPT music, cover & edit models:
+        `google/lyria-4` (generation), `ACE-Step-v1.5-XL-Turbo` (text/cover/repaint/extend),
+        `yue2-3b/music-to-music` (vocal cover with custom lyrics), `minimax/music-cover` (style cover)."""
         wire = model_spec.split("/", 1)[1] if model_spec.lower().startswith("nanogpt/") else model_spec
         wire = wire.strip() or "google/lyria-4"
         wire_low = wire.lower()
 
-        # 1. Google Lyria 4 (fast direct /v1/audio/speech text->music)
+        # 1. Google Lyria 4 (flagship direct /v1/audio/speech text->music)
         if wire_low == "google/lyria-4":
             return await self.call_lyria_nanogpt(prompt=prompt, model_spec=f"nanogpt/{wire}", timeout_sec=timeout_sec)
-
-        # 2. Google Lyria 3.5 (text + optional image_url -> music)
-        if wire_low == "google/lyria-3.5":
-            if ref_image_url:
-                payload_35: dict[str, Any] = {
-                    "model": "google/lyria-3.5",
-                    "text": str(prompt or raw_prompt or "expressive cinematic music matching the image").strip()[:5000],
-                    "image_url": ref_image_url,
-                }
-                return await self.call_nanogpt_tts_job(payload=payload_35, model_spec="nanogpt/google/lyria-3.5", timeout_sec=timeout_sec)
-            return await self.call_lyria_nanogpt(prompt=prompt, model_spec="nanogpt/google/lyria-3.5", timeout_sec=timeout_sec)
-
-        # 3. MiniMax Music 3 (text-to-music)
-        if wire_low == "minimax/music-3":
-            payload_m3: dict[str, Any] = {
-                "model": "minimax/music-3",
-                "text": str(prompt or raw_prompt or "").strip()[:3000],
-            }
-            return await self.call_nanogpt_tts_job(payload=payload_m3, model_spec="nanogpt/minimax/music-3", timeout_sec=timeout_sec)
 
         # Helper to upload reference audio to a fresh public HTTPS URL (never reuses am.runware.ai URLs!)
         async def _ensure_public_audio_url() -> str:
@@ -1350,62 +1318,6 @@ class MusicStudio:
                 raise ValueError(f"Аудио-референс слишком короткий ({out_dur:.1f}с) — Lyria 4 требует минимум 3 секунды.")
             return dst, "mp3", out_dur, ref_label
 
-    async def _prepare_image_ref_url(
-        self,
-        executor: Any,
-        *,
-        ref_image_url: str = "",
-        ref_image_msg_id: int = 0,
-        ref_image_media_id: int = 0,
-        ref_image_workspace_path: str = "",
-    ) -> tuple[str, str]:
-        """Resolve an optional visual reference into a public HTTPS URL for `google/lyria-3.5` (image_to_music)."""
-        c = executor.ctx
-        u_raw = str(ref_image_url or "").strip()
-        if u_raw.startswith(("http://", "https://")):
-            from .netguard import assert_public_url
-            await assert_public_url(u_raw)
-            return u_raw, f"URL {u_raw[:80]}"
-
-        raw_img = b""
-        ext = "jpg"
-        lbl = ""
-        if ref_image_media_id and int(ref_image_media_id) > 0:
-            item = await executor._get_visible_media(int(ref_image_media_id))
-            if not item:
-                raise ValueError(f"Картинка #{ref_image_media_id} не найдена в медиа-сейфе.")
-            fp = Path(str(item.get("file_path") or ""))
-            if not fp.is_file():
-                raise ValueError(f"Файл картинки #{ref_image_media_id} отсутствует на диске.")
-            raw_img = fp.read_bytes()
-            ext = fp.suffix.lstrip(".").lower() or "jpg"
-            lbl = f"медиа-сейф #{ref_image_media_id}"
-        elif (ref_image_workspace_path or "").strip():
-            fp, raw_img = executor._read_ws_file(ref_image_workspace_path.strip())
-            ext = fp.suffix.lstrip(".").lower() or "jpg"
-            lbl = f"файл {fp.name}"
-        elif ref_image_msg_id and int(ref_image_msg_id) > 0:
-            if c.client is None:
-                raise ValueError("Telegram-клиент недоступен для скачивания референс-картинки.")
-            msg = await c.client.get_messages(c.chat_id, ids=int(ref_image_msg_id))
-            if not msg or not getattr(msg, "media", None):
-                raise ValueError(f"В сообщении #{ref_image_msg_id} нет изображения.")
-            raw_img = await executor._download_msg_media(msg, max_bytes=12 * 1024 * 1024, thumb=False)
-            lbl = f"фото #{ref_image_msg_id}"
-        else:
-            return "", ""
-
-        if not raw_img or len(raw_img) < 128:
-            raise ValueError(f"Не удалось прочитать изображение ({lbl}).")
-        tmp_img = self.refs_dir / f"img_{int(c.chat_id)}_{int(time.time())}_{uuid.uuid4().hex[:6]}.{ext}"
-        tmp_img.write_bytes(raw_img)
-        mime_i = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
-        try:
-            pub_u = await self._upload_ephemeral_file(tmp_img, mime_type=mime_i)
-            return pub_u, lbl
-        finally:
-            tmp_img.unlink(missing_ok=True)
-
     async def _acquire_music_quota(self, executor: Any) -> tuple[bool, str, Optional[Any]]:
         """Atomically check and reserve 1 Lyria 4 song slot via QuotaManager (fully decoupled from art/msg quotas).
         Always call `_refund_music_quota` if generation/validation fails so the user never loses their 1 song."""
@@ -1577,11 +1489,6 @@ class MusicStudio:
         time_range = str(args.get("time_range") or "").strip()
         stem = str(args.get("stem") or "").strip()
         ref_url = str(args.get("ref_url") or "").strip()
-        ref_image_url_arg = str(args.get("ref_image_url") or "").strip()
-        ref_image_msg_id = int(args.get("ref_image_msg_id") or 0)
-        ref_image_media_id = int(args.get("ref_image_media_id") or 0)
-        ref_image_ws_path = str(args.get("ref_image_workspace_path") or "").strip()
-        has_image_ref = bool(ref_image_url_arg or ref_image_msg_id or ref_image_media_id or ref_image_ws_path)
         explicit_model_arg = normalize_music_model_spec(str(args.get("model") or ""))
         output_format = str(args.get("output_format") or "mp3").strip().lower()
         if output_format not in ("mp3", "wav"):
@@ -1596,7 +1503,7 @@ class MusicStudio:
         performer = str(args.get("performer") or "Славик").strip()[:64] or "Славик"
         caption = str(args.get("caption") or "").strip()
 
-        if action == "generate" and not (raw_prompt or lyrics or has_image_ref):
+        if action == "generate" and not (raw_prompt or lyrics):
             await self._refund_music_quota(c, q_dec)
             set_call_ok(False)
             return "Ошибка: укажи `prompt` (описание стиля/темы трека) и/или `lyrics` (текст песни)."
@@ -1633,7 +1540,6 @@ class MusicStudio:
         ref_audio_path: Optional[Path] = None
         ref_audio_dur: float = 0.0
         parent_has_or_sig: bool = False
-        resolved_image_url = ""
 
         # Check whether caller supplied an explicit external audio ref (for cover / edit / style_reference / direct_arrange)
         has_explicit_ext_ref = bool(
@@ -1743,31 +1649,13 @@ class MusicStudio:
         else:
             api_messages = [{"role": "user", "content": final_prompt}]
             persist_messages = copy.deepcopy(api_messages)
-            if has_image_ref:
-                try:
-                    resolved_image_url, img_lbl = await self._prepare_image_ref_url(
-                        executor,
-                        ref_image_url=ref_image_url_arg,
-                        ref_image_msg_id=ref_image_msg_id,
-                        ref_image_media_id=ref_image_media_id,
-                        ref_image_workspace_path=ref_image_ws_path,
-                    )
-                    if img_lbl:
-                        ref_summary = f"image_to_music: {img_lbl}"
-                except Exception as ie_err:
-                    await self._refund_music_quota(c, q_dec)
-                    set_call_ok(False)
-                    return f"Ошибка подготовки картинки-референса: {ie_err}"
 
         # Smart model selection (explicit `model` always wins; else auto-routes cleanly by capability & keys)
         prefer_nanogpt_cfg = configured_model.lower().startswith("nanogpt/") or (has_ng_key and not has_or_key)
         if explicit_model_arg:
             music_model = explicit_model_arg
         elif action == "generate":
-            if resolved_image_url and has_ng_key:
-                music_model = "nanogpt/google/lyria-3.5"
-            else:
-                music_model = configured_model
+            music_model = configured_model
         elif action == "cover":
             music_model = "nanogpt/ACE-Step-v1.5-XL-Turbo" if has_ng_key else configured_model
         elif action in ("style_reference", "direct_arrange"):
@@ -1823,7 +1711,6 @@ class MusicStudio:
                     output_format=output_format,
                     ref_audio_path=ref_audio_path,
                     ref_audio_dur=ref_audio_dur,
-                    ref_image_url=resolved_image_url,
                 )
             else:
                 or_spec = music_model if not music_model.lower().startswith("nanogpt/") else DEFAULT_MUSIC_MODEL
@@ -1861,7 +1748,6 @@ class MusicStudio:
                             output_format=output_format,
                             ref_audio_path=ref_audio_path,
                             ref_audio_dur=ref_audio_dur,
-                            ref_image_url=resolved_image_url,
                         )
                     else:
                         raise

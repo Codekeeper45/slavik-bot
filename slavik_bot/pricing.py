@@ -84,12 +84,9 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
     # NanoGPT music generation, cover & edit models (flat / typical per-generation pricing)
     "nanogpt/google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.11},
-    "nanogpt/google/lyria-3.5": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.11},
-    "nanogpt/google/lyria-3-pro/music": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.08},
     "nanogpt/ACE-Step-v1.5-XL-Turbo": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.005},
     "nanogpt/yue2-3b/music-to-music": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.15},
     "nanogpt/minimax/music-cover": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.15},
-    "nanogpt/minimax/music-3": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.15},
     # OpenRouter Google Lyria music generation & editing (flat per-song/edit request pricing)
     "openrouter/google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.10},
     "google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.10},

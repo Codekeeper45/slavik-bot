@@ -677,7 +677,7 @@ async def test_v43_voice_provenance_recorded_and_recalled_in_artifact_history(tm
 
 
 # ---------------------------------------------------------------------------
-# Wave 5: Multi-Model NanoGPT Music Studio (ACE-Step, Yue2, MiniMax Cover, Lyria 3.5) + 3-song limit
+# Wave 5: NanoGPT Music Cover & Edit Studio (Lyria 4, ACE-Step, Yue2, MiniMax Cover) + 3-song limit
 # ---------------------------------------------------------------------------
 
 def test_v43_music_helpers_time_range_key_scale_aliases_and_pricing():
@@ -687,8 +687,6 @@ def test_v43_music_helpers_time_range_key_scale_aliases_and_pricing():
     assert music_studio.normalize_music_model_spec("ace-step") == "nanogpt/ACE-Step-v1.5-XL-Turbo"
     assert music_studio.normalize_music_model_spec("yue2") == "nanogpt/yue2-3b/music-to-music"
     assert music_studio.normalize_music_model_spec("minimax-cover") == "nanogpt/minimax/music-cover"
-    assert music_studio.normalize_music_model_spec("minimax-3") == "nanogpt/minimax/music-3"
-    assert music_studio.normalize_music_model_spec("lyria-3.5") == "nanogpt/google/lyria-3.5"
     assert music_studio.normalize_music_model_spec("lyria-4") == "nanogpt/google/lyria-4"
 
     assert music_studio.parse_time_range_sec("1:15 - 1:45") == (75.0, 105.0)
@@ -707,7 +705,6 @@ def test_v43_music_helpers_time_range_key_scale_aliases_and_pricing():
         ("nanogpt/ACE-Step-v1.5-XL-Turbo", 0.005),
         ("nanogpt/yue2-3b/music-to-music", 0.15),
         ("nanogpt/minimax/music-cover", 0.15),
-        ("nanogpt/minimax/music-3", 0.15),
     ):
         usd, _ = pricing.estimate_usage_cost(model=m_id)
         assert usd == pytest.approx(expected_usd, abs=1e-6)
@@ -886,22 +883,11 @@ async def test_v43_nanogpt_music_cover_edit_models_and_steps_guard(tmp_path, mon
     assert p_mm["audio"] == "https://tmpfile.link/dl/ref.mp3"
     assert "audio_url" not in p_mm
 
-    # 5. Google Lyria 3.5 image_to_music passes `image_url` to /api/tts
-    await studio.call_nanogpt_music(
-        model_spec="nanogpt/google/lyria-3.5",
-        action="generate",
-        raw_prompt="cyberpunk neon rain soundtrack",
-        ref_image_url="https://cdn.example.com/neon.jpg",
-    )
-    p_35 = captured_posts[-1][1]
-    assert p_35["model"] == "google/lyria-3.5"
-    assert p_35["image_url"] == "https://cdn.example.com/neon.jpg"
-
 
 @pytest.mark.asyncio
-async def test_v43_music_studio_auto_routing_image_cover_and_edit_chain(tmp_path, monkeypatch):
+async def test_v43_music_studio_auto_routing_generate_cover_and_edit_chain(tmp_path, monkeypatch):
     import subprocess
-    from slavik_bot import music_studio, netguard
+    from slavik_bot import music_studio
     from slavik_bot.config import Settings
     from slavik_bot.db import Database
     from slavik_bot.tools import ToolContext, ToolExecutor
@@ -922,6 +908,7 @@ async def test_v43_music_studio_auto_routing_image_cover_and_edit_chain(tmp_path
     try:
         cid = -100555432
         await db.upsert_chat(cid, "Studio Auto Route", "supergroup")
+        await db.set_setting("music_model", "nanogpt/google/lyria-4")
         chat = await db.get_chat(cid)
         assert int(chat["user_daily_music_limit"]) == 3
 
@@ -945,7 +932,6 @@ async def test_v43_music_studio_auto_routing_image_cover_and_edit_chain(tmp_path
             }
 
         monkeypatch.setattr(studio, "call_nanogpt_music", _fake_ng_music)
-        monkeypatch.setattr(netguard, "assert_public_url", AsyncMock())
 
         class _FakeSender:
             async def send_file_safe(self, *a, **kw):
@@ -962,16 +948,14 @@ async def test_v43_music_studio_auto_routing_image_cover_and_edit_chain(tmp_path
         )
         ex = ToolExecutor(tc)
 
-        # 1. Image ref with model='auto' -> auto-routes to nanogpt/google/lyria-3.5!
+        # 1. Generate with model='auto' -> routes to nanogpt/google/lyria-4!
         r1 = json.loads(await ex.execute("generate_music", {
             "action": "generate",
             "prompt": "ambient neon night",
-            "ref_image_url": "https://cdn.example.com/art.png",
         }))
         assert r1["ok"] is True
-        assert r1["model"] == "nanogpt/google/lyria-3.5"
+        assert r1["model"] == "nanogpt/google/lyria-4"
         assert r1["editable_next_turn"] is True
-        assert routed_calls[-1]["ref_image_url"] == "https://cdn.example.com/art.png"
 
         # 2. Edit prior NanoGPT track (no thought_signature) -> auto-routes to ACE-Step!
         r2 = json.loads(await ex.execute("generate_music", {
