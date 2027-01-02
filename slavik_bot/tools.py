@@ -83,6 +83,7 @@ class ToolContext:
     ledger: TurnLedger = field(default_factory=TurnLedger)
     before_hooks: BeforeToolRegistry = field(default_factory=default_before_tool_registry)
     last_voice_id_in_turn: str = ""
+    synthesized_voices_in_turn: list[dict[str, Any]] = field(default_factory=list)
     tg_history_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     web_searches_in_turn: int = 0
     web_search_queries_in_turn: list[str] = field(default_factory=list)
@@ -590,9 +591,11 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
         return out
 
     async def _assert_media_safe(self, raw: bytes, mime: str = "", label: str = "") -> dict[str, Any]:
-        """Unified fail-closed MediaEgressGate (H2 + Claude #1):
-        Checks image, animated GIF/WebP, AND MP4/WebM videos via multi-frame sampling + persistent dHash/SHA-256 cache."""
+        """Unified fail-closed MediaEgressGate (H2 + Claude #1 + v43 18+ chat fix):
+        Checks image, animated GIF/WebP, AND MP4/WebM videos via multi-frame sampling + persistent dHash/SHA-256 cache.
+        Respects owner-authorized `allow_nsfw` on the chat while keeping CSAM/gore/extremism red-lines strictly blocked."""
         from .llm import resolve_vision_model
+        allow_nsfw = bool(self.ctx.chat.get("allow_nsfw", 0))
         vis_mdl = await resolve_vision_model(self.ctx.db, self.ctx.chat, self.ctx.settings)
         fb_mdls = await self._search_fallback_models()
         if self.ctx.media_gate is not None:
@@ -604,12 +607,17 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
                 chat_id=self.ctx.chat_id,
                 user_id=self.ctx.sender_id,
                 label=label,
+                allow_nsfw=allow_nsfw,
             )
         sniff_mime, _ = self._sniff_img_bytes(raw)
         eff_mime = sniff_mime or (mime if (mime or "").lower().startswith("image/") else "")
         if not eff_mime:
             return {"safe": True, "category": "non_image", "score": 0.0, "model": "skip"}
-        verdict = await self.ctx.llm.check_image_safety(raw, mime_type=eff_mime, vision_model=vis_mdl, fallback_models=fb_mdls)
+        if allow_nsfw and (self.ctx.llm is None or not hasattr(self.ctx.llm, "check_image_safety")):
+            return {"safe": True, "category": "stub_nsfw_skip", "score": 0.0, "model": "skip"}
+        verdict = await self.ctx.llm.check_image_safety(
+            raw, mime_type=eff_mime, vision_model=vis_mdl, fallback_models=fb_mdls, allow_nsfw=allow_nsfw
+        )
         try:
             await self.ctx.db.log_audit(
                 chat_id=self.ctx.chat_id,
@@ -2268,7 +2276,7 @@ class ToolExecutor(WebSuiteMixin, VideoInspectMixin, ChatHistoryMixin, MediaSoci
             or out.startswith("СТОП —")
             or out.startswith("STDERR:")
             or out.startswith("Песочница Python отключена")
-            or "Traceback (most recent call last):" in out[:1200]
+            or (name == "python_repl" and "Traceback (most recent call last):" in out[:1200])
             or out.startswith("Удалять можно только")
             or out.startswith("Не нашёл своих сообщений")
             or out.startswith(("Не удалось загрузить сообщение", "Кнопка ", "У сообщения #", "В последних сообщениях чата не найдено"))

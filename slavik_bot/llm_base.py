@@ -358,12 +358,12 @@ def _custom_has_model(settings: Any, wire_model: str) -> bool:
 
 
 def preferred_muse_vision_model(settings: Any) -> str:
-    """Preferred multimodal Vision/OCR/Video/PDF model: custom provider (`custom/muse-ember-1.1`) when configured,
-    else OpenCode Go (`opencode-go/muse-ember-1.1`), falling back to OpenRouter `meta/muse-ember-1.1`."""
-    if _custom_has_model(settings, "muse-ember-1.1"):
-        return f"{CUSTOM_PREFIX}muse-ember-1.1"
+    """Preferred multimodal Vision/OCR/Video/PDF model: OpenCode Go (`opencode-go/muse-ember-1.1`) first for stability,
+    falling back to custom provider (`custom/muse-ember-1.1`) and OpenRouter `meta/muse-ember-1.1`."""
     if getattr(settings, "opencode_go_api_key", ""):
         return DEFAULT_MUSE_OPENCODE_MODEL
+    if _custom_has_model(settings, "muse-ember-1.1"):
+        return f"{CUSTOM_PREFIX}muse-ember-1.1"
     if getattr(settings, "openrouter_api_key", ""):
         return "openrouter/meta/muse-ember-1.1"
     return ""
@@ -372,8 +372,8 @@ def preferred_muse_vision_model(settings: Any) -> str:
 def preferred_muse_vision_fallbacks(settings: Any, base_fallback: str = "") -> list[str]:
     """Ordered fallback models after `preferred_muse_vision_model(settings)`."""
     out: list[str] = []
-    if _custom_has_model(settings, "muse-ember-1.1") and getattr(settings, "opencode_go_api_key", ""):
-        out.append(DEFAULT_MUSE_OPENCODE_MODEL)
+    if getattr(settings, "opencode_go_api_key", "") and _custom_has_model(settings, "muse-ember-1.1"):
+        out.append(f"{CUSTOM_PREFIX}muse-ember-1.1")
     if getattr(settings, "openrouter_api_key", ""):
         for m in ("openrouter/meta/muse-ember-1.1", "openrouter/meta/muse-ember"):
             if m not in out:

@@ -70,6 +70,170 @@ class DbVault(DbMessages):
                 continue
         return None
 
+    # ---- Per-Chat Visual Deduplication Index (v43) ----
+    async def record_chat_visual(
+        self,
+        chat_id: int,
+        *,
+        msg_id: int = 0,
+        thread_id: int = 0,
+        sender_id: int = 0,
+        is_bot: bool = False,
+        sha256: str = "",
+        dhash: str = "",
+        canonical_url: str = "",
+        work_url: str = "",
+        author: str = "",
+    ) -> int:
+        sha = (sha256 or "").strip().lower()[:64]
+        dh = (dhash or "").strip().lower()[:32]
+        curl = (canonical_url or "").strip()[:500]
+        wurl = (work_url or "").strip()[:500]
+        if not (sha or dh or curl or wurl):
+            return 0
+        now = time.time()
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO chat_visual_index(
+                    chat_id, msg_id, thread_id, sender_id, is_bot,
+                    sha256, dhash, canonical_url, work_url, author, created_at
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(chat_id), int(msg_id or 0), int(thread_id or 0),
+                    int(sender_id or 0), int(bool(is_bot)),
+                    sha, dh, curl, wurl, (author or "").strip()[:120], now,
+                ),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    async def check_chat_visual_duplicate(
+        self,
+        chat_id: int,
+        *,
+        sha256: str = "",
+        dhash: str = "",
+        canonical_url: str = "",
+        work_url: str = "",
+        max_hamming: int = 5,
+    ) -> Optional[dict[str, Any]]:
+        """Check whether an image was already posted in this chat (by chatters OR bot) via exact SHA-256,
+        exact canonical/work URL, or perceptual dHash across BOTH `chat_visual_index` and `media_vault`."""
+        cid = int(chat_id)
+        sha = (sha256 or "").strip().lower()
+        dh = (dhash or "").strip().lower()
+        curl = (canonical_url or "").strip()
+        wurl = (work_url or "").strip()
+        ro = self.ro_conn
+
+        if sha:
+            cur = await ro.execute(
+                "SELECT msg_id, is_bot, author, work_url, canonical_url, created_at FROM chat_visual_index "
+                "WHERE chat_id = ? AND sha256 = ? ORDER BY id DESC LIMIT 1",
+                (cid, sha),
+            )
+            row = await cur.fetchone()
+            if row:
+                return {
+                    "matched": True, "match_kind": "sha256", "hamming": 0,
+                    "msg_id": int(row["msg_id"] or 0), "is_bot": bool(row["is_bot"]),
+                    "author": str(row["author"] or ""), "work_url": str(row["work_url"] or row["canonical_url"] or ""),
+                }
+
+        for u_cand in (curl, wurl):
+            if not u_cand:
+                continue
+            cur = await ro.execute(
+                "SELECT msg_id, is_bot, author, work_url, canonical_url, created_at FROM chat_visual_index "
+                "WHERE chat_id = ? AND (canonical_url = ? OR work_url = ?) ORDER BY id DESC LIMIT 1",
+                (cid, u_cand, u_cand),
+            )
+            row = await cur.fetchone()
+            if row:
+                return {
+                    "matched": True, "match_kind": "url", "hamming": 0,
+                    "msg_id": int(row["msg_id"] or 0), "is_bot": bool(row["is_bot"]),
+                    "author": str(row["author"] or ""), "work_url": str(row["work_url"] or row["canonical_url"] or ""),
+                }
+
+        if dh and len(dh) == 16:
+            try:
+                dh_int = int(dh, 16)
+            except ValueError:
+                dh_int = None
+            if dh_int is not None:
+                best: Optional[dict[str, Any]] = None
+                cur = await ro.execute(
+                    "SELECT msg_id, is_bot, dhash, author, work_url, canonical_url FROM chat_visual_index "
+                    "WHERE chat_id = ? AND length(dhash) = 16 ORDER BY id DESC LIMIT 1500",
+                    (cid,),
+                )
+                for r in await cur.fetchall():
+                    try:
+                        dist = (dh_int ^ int(r["dhash"], 16)).bit_count()
+                    except ValueError:
+                        continue
+                    if dist <= max_hamming and (best is None or dist < best["hamming"]):
+                        best = {
+                            "matched": True, "match_kind": "dhash", "hamming": dist,
+                            "msg_id": int(r["msg_id"] or 0), "is_bot": bool(r["is_bot"]),
+                            "author": str(r["author"] or ""), "work_url": str(r["work_url"] or r["canonical_url"] or ""),
+                        }
+                        if dist == 0:
+                            return best
+                cur_v = await ro.execute(
+                    "SELECT source_msg_id, dhash, source_kind, sender_name, note FROM media_vault "
+                    "WHERE chat_id = ? AND length(dhash) = 16 ORDER BY id DESC LIMIT 600",
+                    (cid,),
+                )
+                for r in await cur_v.fetchall():
+                    try:
+                        dist = (dh_int ^ int(r["dhash"], 16)).bit_count()
+                    except ValueError:
+                        continue
+                    if dist <= max_hamming and (best is None or dist < best["hamming"]):
+                        best = {
+                            "matched": True, "match_kind": "dhash", "hamming": dist,
+                            "msg_id": int(r["source_msg_id"] or 0),
+                            "is_bot": str(r["source_kind"] or "") == "generated",
+                            "author": str(r["sender_name"] or ""), "work_url": "",
+                        }
+                        if dist == 0:
+                            return best
+                if best is not None:
+                    return best
+        return None
+
+    async def check_chat_urls_seen(self, chat_id: int, urls: list[str]) -> dict[str, dict[str, Any]]:
+        """Batch-check which canonical/work URLs were already posted in this chat (zero download cost)."""
+        clean = list(dict.fromkeys(str(u or "").strip() for u in urls if str(u or "").strip()))
+        if not clean:
+            return {}
+        cid = int(chat_id)
+        out: dict[str, dict[str, Any]] = {}
+        ro = self.ro_conn
+        for i in range(0, len(clean), 60):
+            chunk = clean[i:i + 60]
+            ph = ",".join("?" for _ in chunk)
+            cur = await ro.execute(
+                f"SELECT msg_id, is_bot, canonical_url, work_url, author FROM chat_visual_index "
+                f"WHERE chat_id = ? AND (canonical_url IN ({ph}) OR work_url IN ({ph})) ORDER BY id DESC",
+                [cid, *chunk, *chunk],
+            )
+            for r in await cur.fetchall():
+                info = {
+                    "msg_id": int(r["msg_id"] or 0),
+                    "is_bot": bool(r["is_bot"]),
+                    "author": str(r["author"] or ""),
+                }
+                for key in (str(r["canonical_url"] or ""), str(r["work_url"] or "")):
+                    if key and key in chunk and key not in out:
+                        out[key] = info
+        return out
+
     async def count_chat_auto_pack_stickers(self, chat_id: int, pack_short: str) -> int:
         ps = (pack_short or "").strip().lower()
         if not ps:

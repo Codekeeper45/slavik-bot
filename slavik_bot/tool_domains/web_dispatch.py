@@ -545,10 +545,19 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
                 for i, im in enumerate(imgs, 1):
                     dims = f" ({im['width']}x{im['height']})" if im.get("width") and im.get("height") else ""
                     src_p = f"\n   Страница: {im['source_url']}" if im.get("source_url") and im.get("source_url") != im.get("url") else ""
+                    auth_s = ""
+                    if im.get("author"):
+                        au = f" ({im['author_url']})" if im.get("author_url") else ""
+                        auth_s = f"\n   Автор: {im['author']}{au}"
+                    dup_hit = im.get("already_in_chat")
+                    dup_s = (
+                        f" [уже было в чате #{dup_hit.get('msg_id') or '?'}{' (бот)' if dup_hit.get('is_bot') else ''}]"
+                        if isinstance(dup_hit, dict) else ""
+                    )
                     providers_img = "+".join(im.get("providers") or []) or im.get("provider")
                     provenance = ", ".join(str(v) for v in (providers_img, im.get("detected_via")) if v)
                     lines.append(
-                        f"{i}. {_url_status_tag(im['url'], dims)} [{provenance}] URL: {im['url']}{src_p}\n   Название: {im.get('title') or '—'}\n   Описание: {im.get('description') or '—'}"
+                        f"{i}. {_url_status_tag(im['url'], dims)}{dup_s} [{provenance}] URL: {im['url']}{src_p}{auth_s}\n   Название: {im.get('title') or '—'}\n   Описание: {im.get('description') or '—'}"
                     )
                     if im.get("timestamp"):
                         lines.append(f"   {im.get('date_source') or 'timestamp'}={im['timestamp']}")
@@ -697,7 +706,7 @@ async def dispatch_web_tool(executor: Any, name: str, args: dict[str, Any]) -> O
             urls_sw.insert(0, u_sw)
         if len(urls_sw) >= 2:
             res = await executor._do_send_web_album(
-                urls_sw[:10],
+                urls_sw[:20],
                 caption=str(args.get("caption") or ""),
             )
             return json.dumps(res, ensure_ascii=False)

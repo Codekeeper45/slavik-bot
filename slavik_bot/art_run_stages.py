@@ -548,6 +548,7 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
             ):
                 _t0 = getattr(run, "t0", None)
                 _elapsed = round(time.monotonic() - float(_t0), 1) if _t0 is not None else None
+                _rev_t0 = time.monotonic()
                 decision = await ask_slavik_about_art(
                     db=self.db, llm=self.llm, settings=self.settings, chat=run.chat, author=run.job.user_name,
                     order=(run.job.ask or {}).get("text") or run.job.raw_request, full_order=run.job.full_order, remark=remark,
@@ -567,6 +568,24 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     regressions=regressions,
                     qa_passed=qa_passed,
                 )
+                if not hasattr(run, "review_calls"):
+                    run.review_calls = []
+                run.review_calls.append({
+                    "redone": bool(redone),
+                    "qa_passed": bool(qa_passed),
+                    "elapsed_ms": int((time.monotonic() - _rev_t0) * 1000),
+                    "model": str(getattr(decision, "model", "") or run.chat.get("chat_model_override") or self.settings.default_chat_model),
+                    "available": bool(decision.available),
+                    "error": "" if decision.available else str(decision.error or "")[:120],
+                    "redo": bool(decision.redo),
+                    "repair_mode": str(getattr(decision, "repair_mode", "") or ""),
+                    "fix_ids": list(getattr(decision, "fix_ids", ()) or ()),
+                    "dismiss": list(getattr(decision, "dismiss", ()) or ()),
+                    "local_composite": bool(getattr(decision, "local_composite", False)),
+                    "take_zones": list(getattr(decision, "take_zones", ()) or ()),
+                    "original": bool(getattr(decision, "original", False)),
+                    "say": str(getattr(decision, "say", "") or "")[:400],
+                })
 
                 if not decision.available:
                     if not qa_passed:
@@ -686,13 +705,22 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                         and (call.crop_box is not None or getattr(run, "edit_box", None) is not None or getattr(run, "mask_data", None) is not None)
                     ):
                         try:
-                            comp_bytes, comp_mime, comp_meta = await asyncio.to_thread(
-                                composite_local_edit,
-                                original[0],
-                                run.img_bytes,
-                                edit_box=(call.crop_box or getattr(run, "edit_box", None)),
-                                mask_bytes=getattr(run, "mask_data", None),
-                            )
+                            with attempt(
+                                run, "composite", model=run.img_model,
+                                manifest={"kind": "local_composite", "edit_box": call.crop_box or getattr(run, "edit_box", None)},
+                            ) as comp_row:
+                                comp_bytes, comp_mime, comp_meta = await asyncio.to_thread(
+                                    composite_local_edit,
+                                    original[0],
+                                    run.img_bytes,
+                                    edit_box=(call.crop_box or getattr(run, "edit_box", None)),
+                                    mask_bytes=getattr(run, "mask_data", None),
+                                )
+                                comp_row.update(
+                                    actual_model=run.img_model,
+                                    artifact_id=flight.digest(comp_bytes),
+                                    result=dict(comp_meta or {}),
+                                )
                             run.img_bytes, run.mime = comp_bytes, comp_mime
                             repair_meta["local_composite"] = comp_meta
                             local_composite_applied = True
@@ -811,9 +839,18 @@ async def stage_review_and_repair(self, run: ArtRun) -> None:
                     zones_list = ((repair_diff_dict or {}).get("zones") or {}).get("zones") or []
                     if call.take_zones and zones_list:
                         try:
-                            spliced_bytes, spliced_mime, used_zones = await asyncio.to_thread(
-                                take_zones, original[0], run.img_bytes, zones_list, call.take_zones
-                            )
+                            with attempt(
+                                run, "composite", model=run.img_model,
+                                manifest={"kind": "take_zones", "zones": list(call.take_zones)},
+                            ) as tz_row:
+                                spliced_bytes, spliced_mime, used_zones = await asyncio.to_thread(
+                                    take_zones, original[0], run.img_bytes, zones_list, call.take_zones
+                                )
+                                tz_row.update(
+                                    actual_model=run.img_model,
+                                    artifact_id=flight.digest(spliced_bytes) if used_zones else "",
+                                    result={"used_zones": list(used_zones or ())},
+                                )
                             if used_zones:
                                 run.img_bytes, run.mime = spliced_bytes, spliced_mime
                                 run.delivered = "composite"
@@ -1072,12 +1109,17 @@ async def stage_save(self, run: ArtRun) -> None:
                 return
             if hasattr(self.db, "save_art_spec"):
                 qa_obs_rows = [row["qa_report"] for row in getattr(run, "attempts", ()) if row.get("qa_report")]
+                _gaps_raw = getattr(run, "gaps", "") or ""
+                _gaps_str = _gaps_raw.strip()[:600] if isinstance(_gaps_raw, str) else " | ".join(str(x) for x in _gaps_raw if x)[:600]
                 observed_bundle = {
                     "delivery": receipt,
                     "delivered": run.delivered,
                     "artifact_id": flight.digest(run.img_bytes),
                     "qa_status": run.job.qa_status,
                     "qa_verdict": run.job.qa_verdict,
+                    "slavik_words": str(run.slavik_words or "")[:500],
+                    "reviews": list(getattr(run, "review_calls", ()) or ()),
+                    "ref_gaps": _gaps_str,
                     "diff_metrics": getattr(run, "diff_metrics", None),
                     "qa_reports": qa_obs_rows,
                 }
@@ -1086,8 +1128,44 @@ async def stage_save(self, run: ArtRun) -> None:
                     self.db, run.job, "delivered",
                     spec_id=saved_spec_id,
                     artifact_id=flight.digest(run.img_bytes),
+                    delivery_key=f"{int(run.job.chat_id)}:{run.job.job_id}:{int(run.sent_id)}",
                     delivered_msg_id=int(run.sent_id),
+                    quota_state="consumed",
                 )
+                # Populate art_visual_forms from confirmed participant/avatar refs on QA-passed renders
+                if (
+                    run.job.qa_status in ("passed", "passed_with_notes")
+                    and hasattr(self.db, "save_art_visual_form")
+                    and getattr(run, "ref_entries", None)
+                ):
+                    for entry, (raw_ref, _) in zip(run.ref_entries, run.ref_images):
+                        if str(entry.get("kind") or "") not in ("avatar", "vault"):
+                            continue
+                        subj_id = str(entry.get("user_id") or entry.get("author") or entry.get("title") or "").strip()
+                        lbl_vf = str(entry.get("label") or entry.get("title") or entry.get("author") or "").strip()[:80]
+                        if not subj_id or not lbl_vf:
+                            continue
+                        chash = flight.digest(raw_ref)[:12]
+                        fid_auto = f"auto:{int(run.job.chat_id)}:{subj_id[:40]}:{chash}"
+                        try:
+                            await self.db.save_art_visual_form(
+                                int(run.job.chat_id),
+                                subj_id[:64],
+                                lbl_vf,
+                                str(entry.get("kind") or "avatar"),
+                                source={
+                                    "kind": entry.get("kind"),
+                                    "chat_id": entry.get("chat_id") or int(run.job.chat_id),
+                                    "msg_id": entry.get("msg_id") or entry.get("source_msg_id"),
+                                    "media_id": entry.get("media_id"),
+                                    "user_id": entry.get("user_id"),
+                                    "content_hash": flight.digest(raw_ref),
+                                },
+                                traits=[str(entry.get("desc") or "")[:200]] if entry.get("desc") else [],
+                                form_id=fid_auto,
+                            )
+                        except Exception:
+                            pass
             from .memory_engine.visual_memory import record_sent_media
             await record_sent_media(
                 self.db,
@@ -1096,6 +1174,21 @@ async def stage_save(self, run: ArtRun) -> None:
                 media_source="art_gen",
                 media_key=f"art:{int(run.job.chat_id)}:{int(run.sent_id)}",
             )
+            if hasattr(self.db, "record_chat_visual"):
+                try:
+                    from .media_gate import compute_dhash
+                    dh_art = await asyncio.to_thread(compute_dhash, run.img_bytes)
+                    await self.db.record_chat_visual(
+                        int(run.job.chat_id),
+                        msg_id=int(run.sent_id),
+                        thread_id=int(run.thread_id or 0),
+                        sender_id=0,
+                        is_bot=True,
+                        sha256=flight.digest(run.img_bytes),
+                        dhash=dh_art,
+                    )
+                except Exception:
+                    pass
         except Exception as ag_err:
             log.exception("Art journal persistence failed: %s", ag_err)
         await save_attempts(self.db, run)
@@ -1144,7 +1237,7 @@ async def stage_save(self, run: ArtRun) -> None:
                     "delivered": True,
                     "reply_verified": _receipt_ok,
                     "args": f"msg=#{run.sent_id} refs=[{run.refs_str[:220]}]",
-                    "out": f"самопроверка: {run.job.qa_verdict or 'off'} | запрос: {run.job.raw_request[:480]} | сцена: {run.scene_prompt[:1600]}",
+                    "out": f"самопроверка: {run.job.qa_verdict or 'off'} | подпись: {str(run.slavik_words or '')[:160]} | запрос: {run.job.raw_request[:420]} | сцена: {run.scene_prompt[:1500]}",
                     "ms": int((time.monotonic() - run.t0) * 1000),
                     "ok": _receipt_ok,
                     "out_len": len(run.scene_prompt),

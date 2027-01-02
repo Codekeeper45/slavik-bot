@@ -176,8 +176,8 @@ TOOL_SCHEMA: dict[str, Any] = {
 
 
 def offered(settings: Any, chat: Optional[dict[str, Any]] = None) -> bool:
-    """Return True when Lyria 4 music studio is configured (OpenRouter key) and allowed in this chat."""
-    if not getattr(settings, "openrouter_api_key", ""):
+    """Return True when Lyria 4 music studio is configured (NanoGPT or OpenRouter key) and allowed in this chat."""
+    if not (getattr(settings, "nanogpt_api_key", "") or getattr(settings, "openrouter_api_key", "")):
         return False
     if isinstance(chat, dict) and not int(chat.get("allow_music", 1)):
         return False
@@ -429,6 +429,122 @@ class MusicStudio:
         self.refs_dir = self.tracks_dir / "refs"
         self.tracks_dir.mkdir(parents=True, exist_ok=True)
         self.refs_dir.mkdir(parents=True, exist_ok=True)
+
+    async def call_lyria_nanogpt(
+        self,
+        *,
+        prompt: str,
+        model_spec: str = "nanogpt/google/lyria-4",
+        timeout_sec: float = LYRIA_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        """Generate music via NanoGPT `/api/v1/audio/speech` (`google/lyria-4`, `google/lyria-3.5`, etc.)."""
+        ng_key = str(getattr(self.settings, "nanogpt_api_key", "") or "").strip()
+        if not ng_key:
+            raise RuntimeError("NANOGPT_API_KEY не задан — генерация через NanoGPT недоступна.")
+        wire_model = model_spec.split("/", 1)[1] if model_spec.lower().startswith("nanogpt/") else model_spec
+        wire_model = wire_model.strip() or "google/lyria-4"
+        full_model = f"nanogpt/{wire_model}"
+        base_url = str(getattr(self.settings, "nanogpt_base_url", "https://api.nano-gpt.com/api/v1") or "https://api.nano-gpt.com/api/v1").rstrip("/")
+        url = f"{base_url}/audio/speech"
+        headers = {
+            "Authorization": f"Bearer {ng_key}",
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg, application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": wire_model,
+            "input": str(prompt or "").strip()[:5000],
+            "voice": "alloy",
+            "response_format": "mp3",
+        }
+        t0 = time.monotonic()
+        client_http = getattr(self.llm, "_http", None)
+        if client_http is not None:
+            resp = await client_http.post(url, headers=headers, json=payload, timeout=timeout_sec)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_sec) as hc:
+                resp = await hc.post(url, headers=headers, json=payload)
+        lat_ms = int((time.monotonic() - t0) * 1000)
+
+        if resp.status_code != 200:
+            err_body = (resp.text or "")[:300]
+            self.llm._dispatch_usage(
+                subsystem="music_gen",
+                model=full_model,
+                latency_ms=lat_ms,
+                ok=False,
+                error=f"HTTP {resp.status_code}: {err_body[:180]}",
+            )
+            low = err_body.lower()
+            if resp.status_code == 402 or "insufficient" in low or "balance" in low:
+                raise RuntimeError(f"Недостаточно баланса NanoGPT для {wire_model}: {err_body[:220]}")
+            if resp.status_code == 429:
+                raise RuntimeError(f"Временный лимит NanoGPT для {wire_model} (HTTP 429): {err_body[:200]}")
+            raise RuntimeError(f"Ошибка NanoGPT {wire_model} (HTTP {resp.status_code}): {err_body[:240]}")
+
+        ctype = str(resp.headers.get("content-type") or "").lower()
+        audio_bytes = bytes(resp.content or b"")
+        song_plan = ""
+        cost_usd = 0.08 if "lyria-3-pro" in wire_model.lower() else 0.11
+
+        # Handle optional JSON wrapper (base64 audio or signed download URL) if NanoGPT returns JSON instead of raw bytes
+        if "application/json" in ctype or audio_bytes.lstrip().startswith(b"{"):
+            try:
+                jdata = resp.json()
+            except Exception as je:
+                raise RuntimeError(f"NanoGPT вернул невалидный JSON вместо аудио: {je}")
+            if isinstance(jdata, dict):
+                if jdata.get("error"):
+                    err_s = json.dumps(jdata["error"], ensure_ascii=False)[:240]
+                    self.llm._dispatch_usage(subsystem="music_gen", model=full_model, latency_ms=lat_ms, ok=False, error=err_s)
+                    raise RuntimeError(f"Ошибка NanoGPT {wire_model}: {err_s}")
+                song_plan = str(jdata.get("lyrics") or jdata.get("text") or jdata.get("title") or "").strip()
+                if jdata.get("cost") is not None:
+                    try:
+                        cost_usd = float(jdata["cost"])
+                    except (TypeError, ValueError):
+                        pass
+                b64_aud = jdata.get("audio") or jdata.get("audio_base64") or jdata.get("data")
+                aud_url = jdata.get("audioUrl") or jdata.get("audio_url") or jdata.get("url")
+                if isinstance(b64_aud, str) and b64_aud.strip():
+                    b64_clean = b64_aud.split(",", 1)[-1].strip()
+                    audio_bytes = base64.b64decode(b64_clean)
+                elif isinstance(aud_url, str) and aud_url.startswith(("http://", "https://")):
+                    if client_http is not None:
+                        dl_r = await client_http.get(aud_url, timeout=60.0)
+                    else:
+                        async with httpx.AsyncClient(timeout=60.0) as hc:
+                            dl_r = await hc.get(aud_url)
+                    if dl_r.status_code != 200:
+                        raise RuntimeError(f"Не удалось скачать аудио NanoGPT (HTTP {dl_r.status_code})")
+                    audio_bytes = bytes(dl_r.content or b"")
+                else:
+                    audio_bytes = b""
+
+        if not audio_bytes or len(audio_bytes) < 512:
+            self.llm._dispatch_usage(
+                subsystem="music_gen", model=full_model, latency_ms=lat_ms, ok=False, error="empty_audio_nanogpt"
+            )
+            raise RuntimeError(f"NanoGPT {wire_model} вернул пустые аудиоданные.")
+
+        self.llm._dispatch_usage(
+            subsystem="music_gen",
+            model=full_model,
+            input_tokens=0,
+            output_tokens=0,
+            latency_ms=lat_ms,
+            ok=True,
+        )
+        return {
+            "audio_bytes": audio_bytes,
+            "song_plan": song_plan,
+            "reasoning_details": [],
+            "model": full_model,
+            "latency_ms": lat_ms,
+            "cost_usd": cost_usd,
+            "usage": {"provider": "nanogpt", "cost": cost_usd},
+            "finish_reason": "stop",
+        }
 
     async def call_lyria_openrouter(
         self,
@@ -959,15 +1075,40 @@ class MusicStudio:
             api_messages = [{"role": "user", "content": final_prompt}]
             persist_messages = copy.deepcopy(api_messages)
 
-        try:
-            gen = await self.call_lyria_openrouter(
-                messages=api_messages,
-                model_spec=music_model,
-                output_format=output_format,
-                temperature=(float(temperature) if temperature is not None else None),
-                top_p=(float(top_p) if top_p is not None else None),
-                seed=(int(seed) if seed is not None else None),
+        has_ng_key = bool(str(getattr(self.settings, "nanogpt_api_key", "") or "").strip())
+        has_or_key = bool(str(getattr(self.settings, "openrouter_api_key", "") or "").strip())
+        prefer_nanogpt = music_model.lower().startswith("nanogpt/") or (has_ng_key and not has_or_key)
+
+        if prefer_nanogpt and action in ("edit", "style_reference", "direct_arrange") and not has_or_key:
+            await self._refund_music_quota(c, q_dec)
+            set_call_ok(False)
+            return (
+                f"Провайдер NanoGPT (`{music_model}`) поддерживает генерацию новых песен (`action='generate'`), "
+                f"а `{action}` (редактирование по цепочке / аудио-референс) требует OpenRouter (`OPENROUTER_API_KEY`)."
             )
+
+        try:
+            if prefer_nanogpt and action == "generate":
+                ng_spec = music_model if music_model.lower().startswith("nanogpt/") else "nanogpt/google/lyria-4"
+                gen = await self.call_lyria_nanogpt(prompt=final_prompt, model_spec=ng_spec)
+            else:
+                or_spec = music_model if not music_model.lower().startswith("nanogpt/") else DEFAULT_MUSIC_MODEL
+                try:
+                    gen = await self.call_lyria_openrouter(
+                        messages=api_messages,
+                        model_spec=or_spec,
+                        output_format=output_format,
+                        temperature=(float(temperature) if temperature is not None else None),
+                        top_p=(float(top_p) if top_p is not None else None),
+                        seed=(int(seed) if seed is not None else None),
+                    )
+                except Exception as or_err:
+                    err_l = str(or_err).lower()
+                    if action == "generate" and has_ng_key and any(k in err_l for k in ("402", "кредит", "insufficient", "openrouter_api_key")):
+                        log.info("Lyria OpenRouter failed (%s); falling back to NanoGPT google/lyria-4", str(or_err)[:120])
+                        gen = await self.call_lyria_nanogpt(prompt=final_prompt, model_spec="nanogpt/google/lyria-4")
+                    else:
+                        raise
         except Exception as e:
             await self._refund_music_quota(c, q_dec)
             set_call_ok(False)

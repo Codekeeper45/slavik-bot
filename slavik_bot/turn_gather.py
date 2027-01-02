@@ -161,19 +161,49 @@ async def run_turn_gather(self, ts: TurnState) -> None:
         timeout_sec: Optional[float] = None,
     ) -> Any:
         bt0 = time.monotonic()
-        try:
-            if timeout_sec is not None:
-                val = await asyncio.wait_for(coro, timeout=timeout_sec)
-            else:
+        if timeout_sec is None:
+            try:
                 val = await coro
+                ts.gather_branch_status[bname] = "ok"
+                return val
+            except asyncio.CancelledError:
+                raise
+            except Exception as _g_exc:
+                ts.gather_branch_status[bname] = f"error:{type(_g_exc).__name__}"
+                log.debug("Pre-turn gather branch '%s' failed (chat=%s): %s", bname, ts.chat_id, _g_exc)
+                return default() if callable(default) else default
+            finally:
+                ts.gather_branch_ms[bname] = int((time.monotonic() - bt0) * 1000)
+
+        # IMPORTANT (v43): Do NOT use `asyncio.wait_for(coro, timeout)` directly on aiosqlite reads!
+        # When `wait_for` cancels `async with reader.execute(...)`, `cur.close()` inside `__aexit__`
+        # queues behind the stalled SQLite worker thread, blocking `wait_for` for 23s+ on a 1.8s timeout!
+        # Detaching via `asyncio.wait` enforces a true hard wall-clock deadline while cancelling in background.
+        task = asyncio.create_task(coro, name=f"gather_{bname}")
+
+        def _swallow_late(t: asyncio.Task) -> None:
+            if t.cancelled():
+                return
+            try:
+                t.exception()
+            except Exception:
+                pass
+
+        try:
+            done, pending = await asyncio.wait({task}, timeout=float(timeout_sec))
+            if task in pending:
+                task.add_done_callback(_swallow_late)
+                task.cancel()
+                ts.gather_branch_status[bname] = "timeout"
+                log.warning("Pre-turn gather branch '%s' timed out after %.1fs (chat=%s)", bname, float(timeout_sec), ts.chat_id)
+                return default() if callable(default) else default
+            val = task.result()
             ts.gather_branch_status[bname] = "ok"
             return val
         except asyncio.CancelledError:
+            task.add_done_callback(_swallow_late)
+            task.cancel()
             raise
-        except asyncio.TimeoutError:
-            ts.gather_branch_status[bname] = "timeout"
-            log.warning("Pre-turn gather branch '%s' timed out after %.1fs (chat=%s)", bname, float(timeout_sec or 0.0), ts.chat_id)
-            return default() if callable(default) else default
         except Exception as _g_exc:
             ts.gather_branch_status[bname] = f"error:{type(_g_exc).__name__}"
             log.debug("Pre-turn gather branch '%s' failed (chat=%s): %s", bname, ts.chat_id, _g_exc)

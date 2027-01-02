@@ -135,6 +135,7 @@ async def run_turn_delivery(self, ts: TurnState) -> None:
             or ts.tctx.sent_voice_in_turn
             or ts.tctx.sent_texts_in_turn
             or ts.tctx.replied_in_turn
+            or bool(getattr(ts.tctx, "dm_sent_targets_in_turn", None))
             or (ts.tctx.progress_sent_in_turn and ("generate_art" in ts.ok_tool_names or "generate_sticker_set" in ts.ok_tool_names))
         )
 
@@ -206,6 +207,12 @@ async def run_turn_delivery(self, ts: TurnState) -> None:
                 "outbound_suppressed", chat_id=ts.chat_id, msg_id=ts.msg_id, turn_id=ts.turn_id, ok=False,
                 data={"reason": ts.suppressed_reason, "trigger_kind": ts.trigger_kind, "error": ts.err_txt[:160]},
             )
+    elif not ts.final_text and not _already_answered() and _unasked and not ts.suppressed_reason:
+        ts.suppressed_reason = "empty_unasked"
+        emit_event(
+            "outbound_suppressed", chat_id=ts.chat_id, msg_id=ts.msg_id, turn_id=ts.turn_id, ok=True,
+            data={"reason": ts.suppressed_reason, "trigger_kind": ts.trigger_kind},
+        )
     ts._is_silent_opt_out = False
     if _is_silent_token(ts.final_text):
         # Never leak the literal tag into the chat

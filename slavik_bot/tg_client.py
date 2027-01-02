@@ -192,6 +192,19 @@ class SlavikUserbot(TgSeries, TgMedia, TgSync, TgReactions, TgTriggers):
         self._gallery_dir = settings.db_path.parent / "media_vault"
         self._gallery_dir.mkdir(parents=True, exist_ok=True)
 
+    async def _event_loop_lag_watchdog(self, interval_sec: float = 0.5, warn_ms: float = 250.0) -> None:
+        """Detect main asyncio event-loop freezes (>250ms) so GIL/sync offenders are logged immediately."""
+        loop = asyncio.get_running_loop()
+        while True:
+            t0 = loop.time()
+            try:
+                await asyncio.sleep(interval_sec)
+            except asyncio.CancelledError:
+                return
+            lag_ms = (loop.time() - t0 - interval_sec) * 1000.0
+            if lag_ms >= warn_ms:
+                log.warning("Event loop lag %.0fms (threshold=%.0fms)", lag_ms, warn_ms)
+
     def _on_chat_enabled_cb(self, cid: int) -> None:
         self._kick_alerted.discard(int(cid))
         self._write_blocked_until.pop(int(cid), None)
@@ -394,6 +407,7 @@ class SlavikUserbot(TgSeries, TgMedia, TgSync, TgReactions, TgTriggers):
         if not getattr(self, "_agenda_started", False):
             self._agenda_started = True
             self._spawn_bg(self._agenda_ticker())
+            self._spawn_bg(self._event_loop_lag_watchdog(), name="loop_lag_watchdog")
             from .media_outbox import run_outbox_ticker
             self._spawn_bg(run_outbox_ticker(self))
             from .analysis_jobs import worker

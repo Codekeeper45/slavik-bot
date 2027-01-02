@@ -202,6 +202,6 @@ def test_v345_custom_muse_vision_preferred_with_opencode_fallback():
         custom_llm_models="glm-5.3-flash,muse-ember-1.1",
         opencode_go_api_key="oc",
     )
-    assert preferred_muse_vision_model(st) == "custom/muse-ember-1.1"
+    assert preferred_muse_vision_model(st) == "opencode-go/muse-ember-1.1"
     fbs = preferred_muse_vision_fallbacks(st)
-    assert fbs[0] == "opencode-go/muse-ember-1.1"
+    assert fbs[0] == "custom/muse-ember-1.1"

@@ -267,6 +267,37 @@ def social_download_headers(url: str) -> dict[str, str]:
             "Referer": "https://t.me/",
             "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
         }
+    host = (urlsplit(url or "").hostname or "").lower().rstrip(".")
+    if host == "i.pximg.net" or host.endswith(".pximg.net"):
+        return {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://www.pixiv.net/",
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
+    if host.endswith("zerochan.net"):
+        return {
+            "User-Agent": "SlavikBot/1.0 (art-reference; +https://t.me/slavik_sweet)",
+            "Referer": "https://www.zerochan.net/",
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
+    if host.endswith("artstation.com"):
+        return {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://www.artstation.com/",
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
+    if host.endswith(("wixmp.com", "deviantart.net", "deviantart.com")):
+        return {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://www.deviantart.com/",
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
+    if host.endswith(("ngfiles.com", "newgrounds.com")):
+        return {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://www.newgrounds.com/",
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
     return {}
 
 

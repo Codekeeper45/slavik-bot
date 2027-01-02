@@ -280,36 +280,42 @@ async def run_turn_prompt(self, ts: TurnState) -> None:
                     ts.style_coach_block = "### Совет по подаче (не цитируй, решение твоё)\n" + _sc_hint_txt
                 ts.style_coach_echo = ts.echo_for_turn(_sc_hint_txt, intensity=_sc_eff_int)
         if ts._helium_advisor_task is not None:
-            try:
-                _h_total_wait = 11.5 if ts._helium_advisor_mode == "theory" else 7.5
-                _h_sync_cap = 10.5 if ts._helium_advisor_mode == "theory" else 6.5
-                _h_rem = min(_h_sync_cap, max(1.0, _h_total_wait - (time.monotonic() - ts._helium_advisor_started_t0)))
-                _h_res = await asyncio.wait_for(asyncio.shield(ts._helium_advisor_task), timeout=_h_rem)
-                if isinstance(_h_res, dict) and _h_res.get("ok") and str(_h_res.get("idea") or "").strip():
-                    ts._helium_advisor_joined = True
-                    _h_mdl_s1 = str(_h_res.get("model") or "советник").strip()
-                    _h_lim_s1 = 3200 if ts._helium_advisor_mode == "theory" else 1800
-                    _h_blk = (
-                        f"### МНЕНИЕ СОВЕТНИКА ({_h_mdl_s1}, режим: {ts._helium_advisor_mode}; "
-                        "сырьё и смелый угол зрения — проверка фактов, инструменты и финальное решение за тобой)\n"
-                        + str(_h_res["idea"]).strip()[:_h_lim_s1]
+            _skip_sync_helium = bool(getattr(ts.affect, "tool_likely", False)) and not ts._helium_advisor_task.done()
+            if not _skip_sync_helium:
+                try:
+                    _h_total_wait = 11.5 if ts._helium_advisor_mode == "theory" else 7.5
+                    _h_sync_cap = 10.5 if ts._helium_advisor_mode == "theory" else 6.5
+                    _h_rem = (
+                        0.05
+                        if ts._helium_advisor_task.done()
+                        else min(_h_sync_cap, max(1.0, _h_total_wait - (time.monotonic() - ts._helium_advisor_started_t0)))
                     )
-                    ts.style_coach_block = "\n\n".join(filter(None, (ts.style_coach_block, _h_blk)))
-                    emit_event(
-                        "helium_auto_advisor",
-                        chat_id=ts.chat_id,
-                        user_id=ts.sender_id,
-                        msg_id=ts.msg_id,
-                        turn_id=ts.turn_id,
-                        ms=int(_h_res.get("latency_ms") or 0),
-                        ok=True,
-                        echo_info=False,
-                        data={"mode": ts._helium_advisor_mode, "model": str(_h_res.get("model") or ""), "stage": "step1"},
-                    )
-            except asyncio.TimeoutError:
-                pass
-            except Exception as _he:
-                log.debug("Auto Helium advisor skipped: %s", _he)
+                    _h_res = await asyncio.wait_for(asyncio.shield(ts._helium_advisor_task), timeout=_h_rem)
+                    if isinstance(_h_res, dict) and _h_res.get("ok") and str(_h_res.get("idea") or "").strip():
+                        ts._helium_advisor_joined = True
+                        _h_mdl_s1 = str(_h_res.get("model") or "советник").strip()
+                        _h_lim_s1 = 3200 if ts._helium_advisor_mode == "theory" else 1800
+                        _h_blk = (
+                            f"### МНЕНИЕ СОВЕТНИКА ({_h_mdl_s1}, режим: {ts._helium_advisor_mode}; "
+                            "сырьё и смелый угол зрения — проверка фактов, инструменты и финальное решение за тобой)\n"
+                            + str(_h_res["idea"]).strip()[:_h_lim_s1]
+                        )
+                        ts.style_coach_block = "\n\n".join(filter(None, (ts.style_coach_block, _h_blk)))
+                        emit_event(
+                            "helium_auto_advisor",
+                            chat_id=ts.chat_id,
+                            user_id=ts.sender_id,
+                            msg_id=ts.msg_id,
+                            turn_id=ts.turn_id,
+                            ms=int(_h_res.get("latency_ms") or 0),
+                            ok=True,
+                            echo_info=False,
+                            data={"mode": ts._helium_advisor_mode, "model": str(_h_res.get("model") or ""), "stage": "step1"},
+                        )
+                except asyncio.TimeoutError:
+                    pass
+                except Exception as _he:
+                    log.debug("Auto Helium advisor skipped: %s", _he)
     except BaseException:
         ts.cancel_pre_turn_tasks()
         raise

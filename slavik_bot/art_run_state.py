@@ -101,6 +101,7 @@ class ArtRun:
 
     # Review and repair
     slavik_words: str = field(init=False)
+    review_calls: list[dict[str, Any]] = field(default_factory=list)
     qa_on: bool = field(init=False)
     vis_model: str = field(init=False)
     _qa_kw: dict[str, Any] = field(init=False)

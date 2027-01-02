@@ -734,6 +734,24 @@ CREATE TABLE IF NOT EXISTS message_edits (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_edits_chat_ts ON message_edits(chat_id, edited_at DESC);
 
+CREATE TABLE IF NOT EXISTS chat_visual_index (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    sender_id INTEGER NOT NULL DEFAULT 0,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    dhash TEXT NOT NULL DEFAULT '',
+    canonical_url TEXT NOT NULL DEFAULT '',
+    work_url TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_chat_visual_chat_ts ON chat_visual_index(chat_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_visual_sha ON chat_visual_index(chat_id, sha256);
+CREATE INDEX IF NOT EXISTS idx_chat_visual_url ON chat_visual_index(chat_id, canonical_url);
+
 CREATE TABLE IF NOT EXISTS chat_group_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER NOT NULL,

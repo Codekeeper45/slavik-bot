@@ -608,6 +608,7 @@ class WebSuiteMixin:
 
     async def _image_snapshot(self, query, names, scope, source, prefer_canon, allow_nsfw, filters):
         from ..media_identify import danbooru_tag_search, safebooru_tag_search
+        from ..art_platforms import artstation_image_search, konachan_image_search, zerochan_image_search
         kwargs = dict(max_results=20, include_domains=list(scope.include or scope.platform),
                       exclude_domains=list(scope.exclude))
         branches = {
@@ -617,6 +618,9 @@ class WebSuiteMixin:
             "commons": lambda: commons_image_search(query, **kwargs),
             "danbooru": lambda: danbooru_tag_search(query, max_results=12, allow_nsfw=allow_nsfw),
             "safebooru": lambda: safebooru_tag_search(query, max_results=10),
+            "artstation": lambda: artstation_image_search(query, max_results=12, allow_nsfw=allow_nsfw),
+            "konachan": lambda: konachan_image_search(query, max_results=10, allow_nsfw=allow_nsfw),
+            "zerochan": lambda: zerochan_image_search(query, max_results=10, allow_nsfw=allow_nsfw),
         }
         batches = await asyncio.gather(*(branches[name]() for name in names), return_exceptions=True)
         statuses, errors, groups = {}, [], []
@@ -713,7 +717,7 @@ class WebSuiteMixin:
         if image_providers is not None:
             default_img_provs = image_providers
         elif source in ("booru", "anime", "danbooru"):
-            default_img_provs = ("danbooru", "safebooru", "pages", "bing_images")
+            default_img_provs = ("danbooru", "konachan", "safebooru", "artstation", "pages", "bing_images")
         elif (
             "_do_web_search" in vars(self)
             and bing_image_search is _ORIG_BING_IMAGE_SEARCH
@@ -721,9 +725,12 @@ class WebSuiteMixin:
         ):
             default_img_provs = ("pages",)
         else:
-            default_img_provs = ("pages", "bing_images", "ddgs_images", "danbooru", "safebooru")
+            default_img_provs = ("pages", "bing_images", "ddgs_images", "danbooru", "artstation", "safebooru", "konachan")
         names = tuple(dict.fromkeys(str(p).strip().lower() for p in default_img_provs))
-        unknown = [p for p in names if p not in ("pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru")]
+        unknown = [
+            p for p in names
+            if p not in ("pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru", "artstation", "konachan", "zerochan")
+        ]
         if not names or unknown:
             return {"error": "unsupported_provider: " + ", ".join(unknown or ["[]"]),
                     "provider_status": "unsupported_provider", "images": []}
@@ -740,7 +747,27 @@ class WebSuiteMixin:
             if key not in snapshots:
                 snapshots[key] = await self._image_snapshot(q, names, scope, source, prefer_canon, allow_nsfw, filters)
         snapshot = snapshots[key]
-        page = snapshot["images"][offset:offset + lim]
+        page = [dict(it) for it in snapshot["images"][offset:offset + lim]]
+        # Attach pure verifiable facts about URLs already posted in this chat (zero download cost)
+        if page and getattr(self.ctx, "db", None) is not None and hasattr(self.ctx.db, "check_chat_urls_seen"):
+            try:
+                cand_urls = []
+                for it in page:
+                    for uf in (it.get("url"), it.get("source_url"), it.get("post_url")):
+                        if uf:
+                            cand_urls.append(str(uf))
+                seen_map = await self.ctx.db.check_chat_urls_seen(self.ctx.chat_id, cand_urls)
+                if seen_map:
+                    for it in page:
+                        hit = (
+                            seen_map.get(str(it.get("url") or ""))
+                            or seen_map.get(str(it.get("source_url") or ""))
+                            or seen_map.get(str(it.get("post_url") or ""))
+                        )
+                        if hit:
+                            it["already_in_chat"] = hit
+            except Exception:
+                pass
         urls = {item["url"] for item in page}
         wiki_pages = []
         for wiki in snapshot["canon_wiki_pages"]:
@@ -788,13 +815,42 @@ class WebSuiteMixin:
                 pass
             raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL/контекст заблокирован фильтром безопасности ({reason}).")
 
-        # Layer 2: SSRF-safe download + magic-byte validation (with social CDN Referer when needed)
-        soc_hdrs = social_download_headers(u)
+        # Layer 1b: Fast JSON/oEmbed resolution for artwork webpage URLs (DeviantArt, ArtStation, Pixiv, Zerochan)
+        resolved_art_meta: Optional[dict[str, Any]] = None
+        fetch_url = u
         try:
-            if soc_hdrs:
-                r = await _call_safe_get(u, max_bytes=8_000_000, timeout=18.0, headers=soc_hdrs)
+            from ..art_platforms import host_download_semaphore, resolve_art_platform_url
+            resolved_art_meta = await resolve_art_platform_url(u)
+            if resolved_art_meta and resolved_art_meta.get("images"):
+                fetch_url = str(resolved_art_meta["images"][0]).strip()
+                bad_r, reason_r = (
+                    is_hard_banned_web_query_or_url(f"{fetch_url} {context_hint}")
+                    if allow_nsfw else
+                    is_unsafe_web_query_or_url(f"{fetch_url} {context_hint}")
+                )
+                if bad_r:
+                    raise PermissionError(f"ОТКАЗ_ФИЛЬТРА: URL/контекст заблокирован фильтром безопасности ({reason_r}).")
+        except PermissionError:
+            raise
+        except Exception:
+            host_download_semaphore = None  # type: ignore[assignment]
+            resolved_art_meta = None
+
+        # Layer 2: SSRF-safe download + magic-byte validation (with CDN Referer & per-host concurrency cap)
+        soc_hdrs = dict(social_download_headers(fetch_url))
+        if resolved_art_meta and resolved_art_meta.get("referer") and "Referer" not in soc_hdrs:
+            soc_hdrs["Referer"] = str(resolved_art_meta["referer"])
+        _hsem = host_download_semaphore(fetch_url) if host_download_semaphore is not None else None
+        try:
+            async def _do_get_img():
+                if soc_hdrs:
+                    return await _call_safe_get(fetch_url, max_bytes=8_000_000, timeout=18.0, headers=soc_hdrs)
+                return await _call_safe_get(fetch_url, max_bytes=8_000_000, timeout=18.0)
+            if _hsem is not None:
+                async with _hsem:
+                    r = await _do_get_img()
             else:
-                r = await _call_safe_get(u, max_bytes=8_000_000, timeout=18.0)
+                r = await _do_get_img()
         except SSRFError as e:
             raise ValueError(f"URL заблокирован защитой SSRF: {e}") from None
         r.raise_for_status()
@@ -833,6 +889,14 @@ class WebSuiteMixin:
                 f"По этому URL не поддерживаемая картинка (content-type={r.content_type or 'unknown'}, ожидается JPG/PNG/WEBP/GIF)."
             )
         verdict = await self._verify_image_bytes(raw, mime, ext, u, direct_url, context_hint)
+        if resolved_art_meta:
+            verdict["resolved_art"] = {
+                "site": resolved_art_meta.get("site", ""),
+                "work_url": resolved_art_meta.get("work_url", u),
+                "author": resolved_art_meta.get("author", ""),
+                "author_url": resolved_art_meta.get("author_url", ""),
+                "title": resolved_art_meta.get("title", ""),
+            }
         if len(_img_memo) < 24:
             _img_memo[_memo_key] = (raw, mime, ext, verdict)
         return raw, mime, ext, verdict
@@ -1210,6 +1274,25 @@ class WebSuiteMixin:
             "animated": bool(verdict.get("animated", ext == "gif")),
             "bytes": int(verdict.get("bytes") or len(raw)),
         }
+        if isinstance(verdict.get("resolved_art"), dict):
+            media_facts["art_meta"] = verdict["resolved_art"]
+        # Pure verifiable chat-history duplicate fact (SHA-256 + perceptual dHash + URL)
+        if getattr(self.ctx, "db", None) is not None and hasattr(self.ctx.db, "check_chat_visual_duplicate"):
+            try:
+                import hashlib as _hl_wi
+                from ..media_gate import compute_dhash
+                _sha_wi = _hl_wi.sha256(raw).hexdigest()
+                _dh_wi = (await asyncio.to_thread(compute_dhash, raw)) if not media_facts["animated"] else ""
+                _work_u = str((verdict.get("resolved_art") or {}).get("work_url") or url or "")
+                _dup = await self.ctx.db.check_chat_visual_duplicate(
+                    self.ctx.chat_id, sha256=_sha_wi, dhash=_dh_wi,
+                    canonical_url=str(verdict.get("direct_url") or url or ""), work_url=_work_u,
+                )
+                media_facts["already_in_chat"] = bool(_dup)
+                if _dup:
+                    media_facts["chat_duplicate"] = _dup
+            except Exception:
+                pass
         record_call_effect("web_media", media_facts)
         facts_json = json.dumps(media_facts, ensure_ascii=False)
         return (
@@ -1232,13 +1315,36 @@ class WebSuiteMixin:
         async def _one(idx: int, u: str) -> tuple[int, str, Optional[bytes], str, Optional[dict[str, Any]]]:
             try:
                 raw, mime, ext, verdict = await self._fetch_and_verify_web_image(u, context_hint=question)
-                facts = {
+                facts: dict[str, Any] = {
                     "direct_url": str(verdict.get("direct_url") or u),
                     "mime": str(verdict.get("mime") or mime),
                     "animated": bool(verdict.get("animated", ext == "gif")),
                     "bytes": int(verdict.get("bytes") or len(raw)),
                 }
-                return idx, u, raw, f"OK ({verdict.get('model')}, риск={verdict.get('score')})", facts
+                if isinstance(verdict.get("resolved_art"), dict):
+                    facts["art_meta"] = verdict["resolved_art"]
+                if getattr(self.ctx, "db", None) is not None and hasattr(self.ctx.db, "check_chat_visual_duplicate"):
+                    try:
+                        import hashlib as _hl_bi
+                        from ..media_gate import compute_dhash
+                        _sha_bi = _hl_bi.sha256(raw).hexdigest()
+                        _dh_bi = (await asyncio.to_thread(compute_dhash, raw)) if not facts["animated"] else ""
+                        _work_bi = str((verdict.get("resolved_art") or {}).get("work_url") or u)
+                        _dup_bi = await self.ctx.db.check_chat_visual_duplicate(
+                            self.ctx.chat_id, sha256=_sha_bi, dhash=_dh_bi,
+                            canonical_url=facts["direct_url"], work_url=_work_bi,
+                        )
+                        facts["already_in_chat"] = bool(_dup_bi)
+                        if _dup_bi:
+                            facts["chat_duplicate"] = _dup_bi
+                    except Exception:
+                        pass
+                dup_tag = (
+                    f" ⚠️ ALREADY_IN_CHAT(#{facts['chat_duplicate']['msg_id']}, {facts['chat_duplicate']['match_kind']})"
+                    if facts.get("already_in_chat") and isinstance(facts.get("chat_duplicate"), dict)
+                    else ""
+                )
+                return idx, u, raw, f"OK ({verdict.get('model')}, риск={verdict.get('score')}){dup_tag}", facts
             except Exception as e:
                 return idx, u, None, f"ПРОПУЩЕНО: {str(e)[:140]}", None
 
@@ -1306,28 +1412,132 @@ class WebSuiteMixin:
         desc = await self.ctx.llm.vision_describe(sheet_bytes, mime_type="image/jpeg", prompt=q, model=vis_mdl, allow_nsfw=allow_nsfw)
         return "Проверенные URL:\n" + "\n".join(manifest) + "\n\nРазбор Vision (1 вызов по контакт-листу):\n" + (desc or "Не удалось описать.")
 
+    async def _record_web_visual_sent(
+        self,
+        msg_id: int,
+        raw: bytes,
+        url: str,
+        *,
+        verdict: Optional[dict[str, Any]] = None,
+        animated: bool = False,
+    ) -> None:
+        if not msg_id or getattr(self.ctx, "db", None) is None:
+            return
+        try:
+            import hashlib as _hl_sv
+            from ..media_gate import compute_dhash
+            sha = _hl_sv.sha256(raw).hexdigest() if raw else ""
+            dh = (await asyncio.to_thread(compute_dhash, raw)) if (raw and not animated) else ""
+            rm = (verdict or {}).get("resolved_art") if isinstance(verdict, dict) else None
+            work_u = str((rm or {}).get("work_url") or "")
+            author = str((rm or {}).get("author") or "")
+            direct_u = str((verdict or {}).get("direct_url") or url or "")
+            if hasattr(self.ctx.db, "record_chat_visual"):
+                await self.ctx.db.record_chat_visual(
+                    self.ctx.chat_id,
+                    msg_id=int(msg_id),
+                    thread_id=int(self.ctx.delivery_topic or self.ctx.thread_id or 0),
+                    sender_id=0,
+                    is_bot=True,
+                    sha256=sha,
+                    dhash=dh,
+                    canonical_url=direct_u or url,
+                    work_url=work_u or url,
+                    author=author,
+                )
+            from ..memory_engine.visual_memory import record_sent_media
+            await record_sent_media(
+                self.ctx.db,
+                chat_id=self.ctx.chat_id,
+                msg_id=int(msg_id),
+                media_source="web_image",
+                media_key=f"web:{sha[:24] or url[:80]}",
+                turn_id=str(getattr(self.ctx, "turn_id", "") or ""),
+            )
+        except Exception:
+            pass
+
+    async def _stage_web_images_in_project(
+        self,
+        items: list[tuple[str, bytes, str, dict[str, Any]]],
+        failed: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Stage safety-verified web images into ProjectTarget workspace + ArtifactRegistry with provenance."""
+        from ..project_artifacts import stage_bytes
+        staged_refs: list[dict[str, Any]] = []
+        for idx, (u, raw, ext, verdict) in enumerate(items, 1):
+            is_gif = ext == "gif"
+            save_bytes = raw
+            save_ext = ext or "jpg"
+            if not is_gif:
+                try:
+                    save_bytes = await asyncio.to_thread(album_photo_bytes, raw)
+                    save_ext = "jpg"
+                except Exception:
+                    pass
+            rm = verdict.get("resolved_art") if isinstance(verdict, dict) else {}
+            fname = f"web_{uuid.uuid4().hex[:8]}_{idx:02d}.{save_ext}"
+            meta = {
+                "source_url": str(verdict.get("direct_url") or u)[:400],
+                "work_url": str((rm or {}).get("work_url") or u)[:400],
+                "author": str((rm or {}).get("author") or "")[:120],
+                "title": str((rm or {}).get("title") or "")[:160],
+            }
+            ref = await stage_bytes(
+                self.ctx,
+                save_bytes,
+                "web_image",
+                f".{save_ext}",
+                filename=fname,
+                mime=("image/gif" if is_gif else "image/jpeg"),
+                **meta,
+            )
+            staged_refs.append(ref)
+        if not staged_refs:
+            return {"ok": False, "error": "Ни одна картинка не прошла загрузку/фильтр безопасности.", "failed": failed}
+        out: dict[str, Any] = {
+            "ok": True,
+            "staged_in_project": True,
+            "count": len(staged_refs),
+            "ready_for_send_album": 2 <= len(staged_refs) <= 10,
+            "paths": [r["path"] for r in staged_refs],
+            "artifacts": staged_refs,
+            "failed": failed,
+        }
+        if len(staged_refs) == 1:
+            out.update(staged_refs[0])
+        return out
+
     async def _do_send_web_album(self, urls: list[str], caption: str = "") -> dict[str, Any]:
-        """v9.6 Batch Web Album: safety-verify 2..10 URLs concurrently and send as 1 native Telegram album."""
-        async def _one(u: str) -> tuple[str, Optional[bytes], str, str]:
+        """v9.6 + v43 Batch Web Album: safety-verify up to 20 URLs concurrently, support ProjectTarget staging,
+        and auto-chunk >10 stills into native <=10-photo Telegram albums with visual dedup logging."""
+        from ..project_artifacts import ProjectTarget
+
+        async def _one(u: str) -> tuple[str, Optional[bytes], str, str, dict[str, Any]]:
             try:
                 raw, _mime, ext, _v = await self._fetch_and_verify_web_image(u, context_hint=caption)
-                return u, raw, ext, ""
+                return u, raw, ext, "", _v
             except Exception as e:
-                return u, None, "", str(e)[:120]
+                return u, None, "", str(e)[:120], {}
 
-        checked = list(await asyncio.gather(*(_one(u) for u in urls[:10])))
-        stills: list[tuple[str, bytes]] = []
-        gifs: list[tuple[str, bytes]] = []
+        checked = list(await asyncio.gather(*(_one(u) for u in urls[:20])))
+        stills: list[tuple[str, bytes, dict[str, Any]]] = []
+        gifs: list[tuple[str, bytes, dict[str, Any]]] = []
         failed: list[dict[str, str]] = []
-        for u, raw, ext, err in checked:
+        for u, raw, ext, err, verd in checked:
             if not raw:
                 failed.append({"url": u, "error": err})
             elif ext == "gif":
-                gifs.append((u, raw))  # an animation can not sit in a photo album: it goes on its own
+                gifs.append((u, raw, verd))  # an animation can not sit in a photo album: it goes on its own
             else:
-                stills.append((u, raw))
+                stills.append((u, raw, verd))
         if not stills and not gifs:
             return {"ok": False, "error": "Ни одна картинка не прошла загрузку/фильтр безопасности.", "failed": failed}
+
+        if isinstance(getattr(self.ctx, "output_target", None), ProjectTarget):
+            staged_items = [(u, r, "jpg", v) for u, r, v in stills] + [(u, r, "gif", v) for u, r, v in gifs]
+            return await self._stage_web_images_in_project(staged_items, failed)
+
         self._consume_media_send()
         cap = (caption or "").strip()[:900]
         links = bool(self.ctx.chat.get("allow_tg_links", 1))
@@ -1335,89 +1545,100 @@ class WebSuiteMixin:
         album = self.ctx.turn_album
         if album is not None and not album.sealed:
             # Arts of this turn are being drawn: found pictures join them in ONE album.
-            for n, (u, raw) in enumerate(stills):
-                async def _rec(mid: int, note: str, _u: str = u, _c: str = (cap if n == 0 else "")) -> None:
+            for n, (u, raw, verd) in enumerate(stills[:10]):
+                async def _rec(mid: int, note: str, _u: str = u, _r: bytes = raw, _v: dict = verd, _c: str = (cap if n == 0 else "")) -> None:
                     await self._record_bot_media(mid, "photo", f"веб-картинка ({_u[:100]})" + (f" [{note}]" if note else ""), _c)
+                    await self._record_web_visual_sent(mid, _r, _u, verdict=_v, animated=False)
                 album.add_ready("web", u[:80], raw, name=f"web_{n + 1}.jpg", caption=(cap if n == 0 else ""), on_sent=_rec)
-            gif_ids = await self._send_web_gifs(gifs, cap if not stills else "")
+            gif_ids = await self._send_web_gifs([(u, r) for u, r, _ in gifs], cap if not stills else "")
             return {
-                "ok": True, "queued_in_album": len(stills), "sent_msg_ids": gif_ids, "failed": failed,
+                "ok": True, "queued_in_album": min(len(stills), 10), "sent_msg_ids": gif_ids, "failed": failed,
                 "note": "Картинки встали в альбом этого хода и уйдут одним сообщением вместе с артами, когда те дорисуются.",
             }
 
         sent_ids: list[int] = []
-        sent_as_album = False
+        sent_chunks = 0
         tid_w = int(self.ctx.delivery_topic or 0)
-        if len(stills) == 1:
-            bio = io.BytesIO(stills[0][1])
-            bio.name = "web_image.jpg"
-            sid1 = await self.ctx.sender.send_file_safe(
-                self.ctx.client, self.ctx.chat_id, bio, caption=cap or None,
-                reply_to=self.ctx.delivery_reply, action="photo", allow_tg_links=links, thread_id=tid_w,
-            )
-            sent_ids = [int(sid1)] if sid1 else []
-        elif stills:
-            valid_stills: list[tuple[str, bytes]] = []
-            files: list[io.BytesIO] = []
-            for idx, (u_i, raw) in enumerate(stills, 1):
-                try:
-                    norm = await asyncio.to_thread(album_photo_bytes, raw)
-                except Exception as norm_e:
-                    failed.append({"url": u_i, "error": f"Невалидная картинка для альбома ({str(norm_e)[:90]})"})
-                    continue
-                valid_stills.append((u_i, norm))
-                bio = io.BytesIO(norm)
-                bio.name = f"web_album_{idx}.jpg"
-                files.append(bio)
-            stills = valid_stills
-            if not files and not gifs:
-                return {"ok": False, "error": "Все картинки в пачке оказались невалидными для отправки.", "failed": failed}
-            if len(files) == 1:
+        valid_stills: list[tuple[str, bytes, dict[str, Any]]] = []
+        for u_i, raw, verd in stills:
+            try:
+                norm = await asyncio.to_thread(album_photo_bytes, raw)
+            except Exception as norm_e:
+                failed.append({"url": u_i, "error": f"Невалидная картинка для альбома ({str(norm_e)[:90]})"})
+                continue
+            valid_stills.append((u_i, norm, verd))
+
+        if not valid_stills and not gifs:
+            return {"ok": False, "error": "Все картинки в пачке оказались невалидными для отправки.", "failed": failed}
+
+        chunks = [valid_stills[i:i + 10] for i in range(0, len(valid_stills), 10)]
+        total_chunks = len(chunks)
+        for ch_idx, chunk in enumerate(chunks, 1):
+            ch_cap = cap if ch_idx == 1 else (f"{cap[:860]} (часть {ch_idx}/{total_chunks})" if cap else f"Часть {ch_idx}/{total_chunks}")
+            ch_ids: list[int] = []
+            ch_as_album = False
+            if len(chunk) == 1:
+                bio = io.BytesIO(chunk[0][1])
+                bio.name = f"web_image_{ch_idx}.jpg"
                 sid1 = await self.ctx.sender.send_file_safe(
-                    self.ctx.client, self.ctx.chat_id, files[0], caption=cap or None,
+                    self.ctx.client, self.ctx.chat_id, bio, caption=ch_cap or None,
                     reply_to=self.ctx.delivery_reply, action="photo", allow_tg_links=links, thread_id=tid_w,
                 )
-                sent_ids = [int(sid1)] if sid1 else []
-            elif files:
+                ch_ids = [int(sid1)] if sid1 else []
+            else:
+                files = []
+                for idx, (_, norm_b, _) in enumerate(chunk, 1):
+                    bio = io.BytesIO(norm_b)
+                    bio.name = f"web_album_{ch_idx}_{idx}.jpg"
+                    files.append(bio)
                 try:
-                    sent_ids = await self.ctx.sender.send_album_safe(
-                        self.ctx.client, self.ctx.chat_id, files, caption=cap or None,
+                    ch_ids = await self.ctx.sender.send_album_safe(
+                        self.ctx.client, self.ctx.chat_id, files, caption=ch_cap or None,
                         reply_to=self.ctx.delivery_reply, allow_tg_links=links, thread_id=tid_w,
                     )
-                    sent_as_album = len(sent_ids) > 1
+                    ch_as_album = len(ch_ids) > 1
                 except Exception:
-                    # One weird image can fail the whole Telegram album — fall back cleanly per-photo inside the tool!
-                    sent_ids = []
-                    sent_stills: list[tuple[str, bytes]] = []
-                    for pos_f, (u_f, norm_f) in enumerate(valid_stills):
+                    ch_ids = []
+                    sent_sub: list[tuple[str, bytes, dict[str, Any]]] = []
+                    for pos_f, (u_f, norm_f, verd_f) in enumerate(chunk):
                         try:
                             b_f = io.BytesIO(norm_f)
-                            b_f.name = f"web_photo_{pos_f + 1}.jpg"
+                            b_f.name = f"web_photo_{ch_idx}_{pos_f + 1}.jpg"
                             s_f = await self.ctx.sender.send_file_safe(
                                 self.ctx.client, self.ctx.chat_id, b_f,
-                                caption=(cap if not sent_ids else "") or None,
+                                caption=(ch_cap if not ch_ids else "") or None,
                                 reply_to=self.ctx.delivery_reply, action="photo", allow_tg_links=links, thread_id=tid_w,
                             )
                             if s_f:
-                                sent_ids.append(int(s_f))
-                                sent_stills.append((u_f, norm_f))
+                                ch_ids.append(int(s_f))
+                                sent_sub.append((u_f, norm_f, verd_f))
                         except Exception as one_e:
                             failed.append({"url": u_f, "error": str(one_e)[:120]})
-                    stills = sent_stills
-                    if not sent_ids and not gifs:
-                        return {"ok": False, "error": "Telegram отклонил все картинки в пачке.", "failed": failed}
+                    chunk = sent_sub
+            if ch_ids:
+                sent_chunks += 1
+                sent_ids.extend(ch_ids)
+                n_all = len(ch_ids)
+                for pos, sid in enumerate(ch_ids):
+                    if not sid:
+                        continue
+                    note = f" [часть альбома из {n_all} шт. (#{ch_ids[0]}–#{ch_ids[-1]}), это {pos + 1}-я]" if (ch_as_album and n_all > 1) else ""
+                    u_pos = chunk[pos][0] if pos < len(chunk) else ""
+                    b_pos = chunk[pos][1] if pos < len(chunk) else b""
+                    v_pos = chunk[pos][2] if pos < len(chunk) else {}
+                    await self._record_bot_media(sid, "photo", f"веб-картинка ({u_pos[:100]}){note}", ch_cap if pos == 0 else "")
+                    await self._record_web_visual_sent(sid, b_pos, u_pos, verdict=v_pos, animated=False)
+        if not sent_ids and not gifs:
+            return {"ok": False, "error": "Telegram отклонил все картинки в пачке.", "failed": failed}
         self.ctx.sent_media_in_turn = bool(sent_ids) or self.ctx.sent_media_in_turn
-        n_all = len(sent_ids)
-        for pos, sid in enumerate(sent_ids):
-            if not sid:
-                continue
-            note = f" [часть альбома из {n_all} шт. (#{sent_ids[0]}–#{sent_ids[-1]}), это {pos + 1}-я]" if (sent_as_album and n_all > 1) else ""
-            u_pos = stills[pos][0] if pos < len(stills) else ""
-            await self._record_bot_media(sid, "photo", f"веб-картинка ({u_pos[:100]}){note}", cap if pos == 0 else "")
-        sent_ids += await self._send_web_gifs(gifs, cap if not stills else "")
+        gif_ids = await self._send_web_gifs([(u, r) for u, r, _ in gifs], cap if not valid_stills else "")
+        for g_pos, g_sid in enumerate(gif_ids):
+            if g_pos < len(gifs):
+                await self._record_web_visual_sent(g_sid, gifs[g_pos][1], gifs[g_pos][0], verdict=gifs[g_pos][2], animated=True)
+        sent_ids += gif_ids
         if not sent_ids:
             return {"ok": False, "error": "Не удалось отправить ни одного изображения.", "failed": failed}
-        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(sent_ids), "failed": failed}
+        return {"ok": True, "sent_msg_ids": sent_ids, "sent_count": len(sent_ids), "albums_sent": sent_chunks, "failed": failed}
 
     async def _send_web_gifs(self, gifs: list[tuple[str, bytes]], caption: str = "") -> list[int]:
         out: list[int] = []
@@ -1520,13 +1741,17 @@ class WebSuiteMixin:
         title: str = "",
         tags: str = "",
     ) -> dict[str, Any]:
+        from ..project_artifacts import ProjectTarget
         raw, mime, ext, verdict = await self._fetch_and_verify_web_image(url, context_hint=f"{caption} {title} {tags}")
+        if isinstance(getattr(self.ctx, "output_target", None), ProjectTarget) and not save_to_vault:
+            return await self._stage_web_images_in_project([(url, raw, ext, verdict)], [])
         self._consume_media_send()
         cap = (caption or "").strip()[:900]
         album = self.ctx.turn_album
         if album is not None and not album.sealed and ext != "gif" and not save_to_vault:
             async def _rec(mid: int, note: str) -> None:
                 await self._record_bot_media(mid, "photo", f"веб-картинка ({url[:100]})" + (f" [{note}]" if note else ""), cap)
+                await self._record_web_visual_sent(mid, raw, url, verdict=verdict, animated=False)
             album.add_ready("web", url[:80], raw, name="web_image.jpg", caption=cap, on_sent=_rec)
             return {"ok": True, "queued_in_album": 1, "safety": {"safe": True, "model": verdict.get("model"), "score": verdict.get("score")},
                     "note": "Картинка встала в альбом этого хода и уйдёт вместе с артами, когда те дорисуются."}
@@ -1543,6 +1768,7 @@ class WebSuiteMixin:
         )
         self.ctx.sent_media_in_turn = True
         await self._record_bot_media(sent_id, "gif" if ext == "gif" else "photo", f"веб-картинка ({url[:100]})", cap)
+        await self._record_web_visual_sent(sent_id, raw, url, verdict=verdict, animated=(ext == "gif"))
 
         saved_info: Optional[dict[str, Any]] = None
         if save_to_vault:

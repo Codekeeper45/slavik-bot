@@ -528,8 +528,11 @@ async def search_lore_in_time(db: Any, vec_mem: Any = None, *, budget_sec: float
         if "lex" in partial:
             return partial["lex"], status
         local = {k: v for k, v in kw.items() if k != "use_remote_embed"}
-        rows = await db.search_lore(local.pop("query"), **local)
-        return rows, status
+        try:
+            rows = await asyncio.wait_for(db.search_lore(local.pop("query"), **local), timeout=1.2)
+            return rows, status
+        except Exception:
+            return [], f"{status}:fallback_timeout"
 
 
 async def search_lore_hybrid(

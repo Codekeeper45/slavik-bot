@@ -356,6 +356,21 @@ class TgMedia(TgCore):
                 source_kind=("auto_sticker" if is_sticker else "auto_photo"),
                 sender_name=sender_name,
             )
+            if dh and hasattr(self.db, "record_chat_visual"):
+                try:
+                    import hashlib as _hl_vis
+                    await self.db.record_chat_visual(
+                        chat_id,
+                        msg_id=int(msg.id),
+                        thread_id=int(getattr(getattr(msg, "reply_to", None), "reply_to_top_id", 0) or 0),
+                        sender_id=int(sender_id or 0),
+                        is_bot=False,
+                        sha256=_hl_vis.sha256(raw).hexdigest(),
+                        dhash=dh,
+                        author=sender_name,
+                    )
+                except Exception:
+                    pass
             if desc:
                 try:
                     await self.db.update_message_media_desc(chat_id, int(msg.id), desc[:500])

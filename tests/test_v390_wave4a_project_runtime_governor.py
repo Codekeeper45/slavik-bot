@@ -162,22 +162,33 @@ async def test_parallel_repls_disjoint_sessions_mounts_and_locks(sandbox, monkey
 
 
 async def test_governor_atomic_admission_limits_and_finally():
-    assert MIN_MEM_AVAILABLE_BYTES == int(1.8 * GIB)
-    ram = [3.1]
-    governor = ResourceGovernor(lambda: int(ram[0] * GIB))
+    from slavik_bot.resource_governor import MIB, MAX_HEAVY_CONTAINERS
+    assert MIN_MEM_AVAILABLE_BYTES == 900 * MIB
+    assert MAX_HEAVY_CONTAINERS == 3
+    # At 1.35 GiB (900 MiB floor + 320 MiB = 1220 MiB), only 1 of 2 concurrent 320 MiB claims fits simultaneously
+    ram_mb = [1350]
+    governor = ResourceGovernor(lambda: int(ram_mb[0] * MIB))
     tokens = await asyncio.gather(*(governor.acquire("project_repl", wait=False) for _ in range(2)))
     assert tokens.count(None) == 1
     token = next(t for t in tokens if t)
     await governor.materialize(token, "live")
     async with governor.reserve("interactive_repl", wait=False) as second:
         assert second  # no double subtraction
-        ram[0] = 11
-        assert not await governor.acquire("project_repl", wait=False)
+        ram_mb[0] = 11 * 1024
+        async with governor.reserve("project_repl", wait=False) as third:
+            assert third
+            assert not await governor.acquire("project_repl", wait=False)  # 3/3 docker slots full
     await governor.release(token)
     governor.drop_resident("live")
-    ram[0] = 2.1
+    # Kubik real-world regression check: at 2.56 GiB MemAvailable, 2 concurrent project_repl containers fit!
+    ram_mb[0] = 2620
+    async with governor.reserve("project_repl", wait=False) as p1, governor.reserve("project_repl", wait=False) as p2:
+        assert p1 is not None and p2 is not None
+    # Below floor + claim (1100 MiB < 1220 MiB) rejects cleanly AND respects timeout_sec without hanging
+    ram_mb[0] = 1100
     assert not await governor.acquire("interactive_repl", wait=False)
-    ram[0] = 11
+    assert await governor.acquire("project_repl", wait=True, timeout_sec=0.05) is None
+    ram_mb[0] = 11 * 1024
     with pytest.raises(ValueError):
         async with governor.reserve("media_render_ffmpeg"):
             assert not await governor.acquire("media_render_ffmpeg", wait=False)
@@ -189,6 +200,7 @@ async def test_governor_atomic_admission_limits_and_finally():
 
 
 async def test_soft_eviction_keeps_workspace_and_respects_runtime(sandbox, monkeypatch):
+    from slavik_bot.resource_governor import MIB
     scope = SandboxScope(CID, 7, False, "project", "resident")
     ws = sandbox.workspace_for(scope)
     (ws / "saved").write_text("ok")
@@ -198,7 +210,7 @@ async def test_soft_eviction_keeps_workspace_and_respects_runtime(sandbox, monke
     await sandbox._get_or_spawn(scope, runtime_state_required=True)
     try:
         gov = sandbox.governor
-        gov.memory = lambda: int(2.1 * GIB)
+        gov.memory = lambda: int(1100 * MIB)
         assert await gov.acquire("interactive_repl", wait=False) is None
         assert sess.alive
         next(iter(gov.residents.values())).runtime_state_required = False
@@ -480,10 +492,14 @@ async def test_project_delivery_after_antiban_pacing(scene, monkeypatch):
 
 async def test_reconcile_docker_and_waiting_render(sandbox):
     gov = sandbox.governor
-    sandbox._docker.return_value = (0, "one\ntwo\n")
+    sandbox._docker.return_value = (0, "one\ntwo\nthree\n")
     await gov.reconcile(sandbox)
     assert "label=slavik.scope_mode=project" in sandbox._docker.call_args.args
-    assert not await gov.acquire("interactive_repl", wait=False)
+    assert not await gov.acquire("interactive_repl", wait=False, evict=False)
+    # Reconciled orphans have unload wired so interactive_repl can evict one when needed
+    tok = await gov.acquire("interactive_repl", wait=False, evict=True)
+    assert tok is not None
+    await gov.release(tok)
     sandbox._docker.side_effect = FileNotFoundError
     await gov.reconcile(sandbox)
     async with gov.reserve("media_render_ffmpeg"):

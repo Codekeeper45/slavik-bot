@@ -869,14 +869,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_image_search",
-            "description": "КОГДА: Картинки, обратный поиск фото/видео (yandex, saucenao, ascii2d, iqdb, tracemoe; crop, regions, frame_secs).",
+            "description": "КОГДА: Картинки и обратный поиск (yandex/saucenao/ascii2d/iqdb/tracemoe; crop, frame_secs).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "artifact": {"type": "string"},
                     "query": {"type": "string"},
                     "queries": {"type": "array", "items": {"type": "string"}},
-                    "image_providers": {"type": "array", "items": {"type": "string", "enum": ["pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru"]}},
+                    "image_providers": {"type": "array", "items": {"type": "string", "enum": ["pages", "bing_images", "ddgs_images", "commons", "danbooru", "safebooru", "artstation", "konachan", "zerochan"]}},
                     "source": {"type": "string", "enum": ["all", "web", "booru", "anime", "x", "instagram", "tiktok", "telegram"]},
                     "prefer_canon": {"type": "boolean"},
                     "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
@@ -938,7 +938,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "send_web_image",
-            "description": "КОГДА: Веб-фото или альбом 2–10, save_to_vault.",
+            "description": "КОГДА: Веб-фото/альбом 2–20 (по ≤10), save_to_vault.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -1,6 +1,7 @@
 """Selection and persisted anchors for the strided dialogue window."""
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -29,13 +30,21 @@ async def resolve_sliding_window(
     fetch_lim = win_size + stride + 20
 
     ro = self.ro_conn
+    mem_anchors = getattr(self, "_window_anchor_mem", None)
+    if mem_anchors is None:
+        mem_anchors = {}
+        self._window_anchor_mem = mem_anchors
     cur_a = await ro.execute(
         "SELECT anchor_msg_id, window_size FROM chat_window_state WHERE chat_id = ? AND thread_id = ?",
         (cid, tid),
     )
     st_row = await cur_a.fetchone()
-    saved_anchor = int(st_row["anchor_msg_id"]) if st_row else 0
-    saved_wsize = int(st_row["window_size"]) if st_row else win_size
+    mem_pair = mem_anchors.get((cid, tid))
+    if mem_pair and (not st_row or int(mem_pair[0]) >= int(st_row["anchor_msg_id"] or 0)):
+        saved_anchor, saved_wsize = int(mem_pair[0]), int(mem_pair[1])
+    else:
+        saved_anchor = int(st_row["anchor_msg_id"]) if st_row else 0
+        saved_wsize = int(st_row["window_size"]) if st_row else win_size
 
     # Fetch latest (W + S + margin) messages chronologically in one query
     if tid > 0:
@@ -118,15 +127,28 @@ async def resolve_sliding_window(
     earlier_count = int(ec_row["cnt"] if ec_row else 0)
 
     if not dry_run and (advanced or not st_row):
-        async with self.db._write_lock:
-            await self.conn.execute(
-                """INSERT INTO chat_window_state(chat_id, thread_id, anchor_msg_id, window_size, updated_at)
-                   VALUES(?, ?, ?, ?, ?)
-                   ON CONFLICT(chat_id, thread_id) DO UPDATE SET
-                     anchor_msg_id=excluded.anchor_msg_id, window_size=excluded.window_size, updated_at=excluded.updated_at""",
-                (cid, tid, new_anchor, win_size, time.time()),
-            )
-            await self.conn.commit()
+        mem_anchors[(cid, tid)] = (new_anchor, win_size)
+        _ts_now = time.time()
+
+        async def _persist_anchor() -> None:
+            try:
+                async with self.db._write_lock:
+                    await self.conn.execute(
+                        """INSERT INTO chat_window_state(chat_id, thread_id, anchor_msg_id, window_size, updated_at)
+                           VALUES(?, ?, ?, ?, ?)
+                           ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+                             anchor_msg_id=excluded.anchor_msg_id, window_size=excluded.window_size, updated_at=excluded.updated_at""",
+                        (cid, tid, new_anchor, win_size, _ts_now),
+                    )
+                    await self.conn.commit()
+            except Exception:
+                pass
+
+        # Avoid stalling live pre-turn history reads for 25s behind a contested SQLite _write_lock!
+        if self.db._write_lock.locked():
+            asyncio.create_task(_persist_anchor(), name=f"win_anchor_{cid}_{tid}")
+        else:
+            await _persist_anchor()
 
     return {
         "messages": window_msgs,

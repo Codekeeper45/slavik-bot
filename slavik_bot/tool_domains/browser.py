@@ -239,7 +239,7 @@ async def _snapshot(api, user, tab, offset):
     data = await _request(api, user, "GET", f"/tabs/{tab}/snapshot", offset=offset)
     url = data.get("url") or ""
     if not check_url_static(url)[0]:
-        raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
+        raise ValueError("Во вкладке нет открытой публичной страницы.")
     raw = data.get("snapshot") or ""
     _cache_snapshot_refs(user, tab, raw)
     result = {"tab": tab, "url": url, "snapshot": raw[:PAGE]}
@@ -499,7 +499,7 @@ async def _run(api, user, ctx, args, executor=None):
         rd = await command("read", offset=0, limit=5500)
         url_rd = str(rd.get("url") or source)
         if url_rd and not check_url_static(url_rd)[0]:
-            raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
+            raise ValueError("Во вкладке нет открытой публичной страницы.")
         out_fb = {
             "tab": tab,
             "url": url_rd,
@@ -595,7 +595,7 @@ async def _run(api, user, ctx, args, executor=None):
         rd = await command("read", offset=offset, limit=int(args.get("limit") or 7500))
         url_rd = str(rd.get("url") or source)
         if url_rd and not check_url_static(url_rd)[0]:
-            raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
+            raise ValueError("Во вкладке нет открытой публичной страницы.")
         return {
             "tab": tab, "url": url_rd, "title": rd.get("title", ""),
             "text": rd.get("text", ""), "total_chars": rd.get("totalChars", 0),
@@ -607,7 +607,7 @@ async def _run(api, user, ctx, args, executor=None):
         fd = await command("find", query=str(args.get("query") or ""), limit=int(args.get("limit") or 20))
         url_fd = str(fd.get("url") or source)
         if url_fd and not check_url_static(url_fd)[0]:
-            raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
+            raise ValueError("Во вкладке нет открытой публичной страницы.")
         return {"tab": tab, **fd}
     if action == "wait_text":
         wt = await _exec_interactive("wait_text", args)
@@ -733,7 +733,7 @@ async def _run(api, user, ctx, args, executor=None):
             headers={"Content-Type": "application/octet-stream"},
         )
         if resp_u.status_code == 404:
-            raise ValueError("Вкладка закрыта или устарела. Проверь tabs.")
+            raise ValueError("Вкладка закрыта или устарела.")
         if resp_u.status_code == 422:
             det_u = ""
             try:
@@ -876,7 +876,7 @@ async def _run(api, user, ctx, args, executor=None):
         open_timings["read_ms"] = int(round((time.monotonic() - t_view) * 1000))
         url_rd = str(rd.get("url") or source)
         if url_rd and not check_url_static(url_rd)[0]:
-            raise ValueError("Нет публичной страницы во вкладке. Проверь tabs.")
+            raise ValueError("Во вкладке нет открытой публичной страницы.")
         return {
             "tab": tab, "url": url_rd, "title": rd.get("title", ""),
             "text": rd.get("text", ""), "total_chars": rd.get("totalChars", 0),
@@ -914,7 +914,7 @@ async def _run(api, user, ctx, args, executor=None):
     except (ValueError, httpx.HTTPError):
         if action == "snapshot":
             raise
-        raise ValueError(f"{action} принят, результат не виден. Проверь tabs и snapshot/read перед повтором. tab={tab}") from None
+        raise ValueError(f"{action} принят, результат не виден в текущем состоянии вкладки (tab={tab}).") from None
 
 
 async def run(ctx, args, *, executor=None):
@@ -927,10 +927,18 @@ async def run(ctx, args, *, executor=None):
     if (endpoint.username is not None or endpoint.query or endpoint.fragment or not endpoint.hostname
             or not (endpoint.scheme == "https" or (endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1"))):
         raise ValueError("Некорректный адрес сервиса")
+    act_name_top = str((args or {}).get("action") or "browser").strip().lower()
+    http_to = 30.0 if act_name_top == "open" else 40.0
     async with httpx.AsyncClient(base_url=BASE, headers={"Authorization": "Bearer " + key},
-                                 trust_env=False, timeout=40) as api:
+                                 trust_env=False, timeout=http_to) as api:
         try:
-            result = await _run(api, _scope(ctx, key), ctx, args, executor)
+            coro_run = _run(api, _scope(ctx, key), ctx, args, executor)
+            if act_name_top == "open":
+                result = await asyncio.wait_for(coro_run, timeout=35.0)
+            else:
+                result = await coro_run
+        except asyncio.TimeoutError:
+            raise ValueError("Браузер: действие 'open' превысило лимит 35с (сайт не ответил вовремя).") from None
         except httpx.HTTPError as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
             req_url = str(getattr(getattr(exc, "request", None), "url", "") or "")

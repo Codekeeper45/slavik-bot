@@ -236,21 +236,18 @@ class LLMSafety(LLMVision):
                 })
             except Exception as e:
                 err_low = str(e).lower()
-                if (not allow_nsfw) and any(k in err_low for k in ("input blocked", "prohibited use policy", "prohibited_content")):
-                    log.warning("Decision image safety policy-blocked image directly: %s", str(e)[:180])
-                    return _cache_and_return({
-                        "safe": False,
-                        "category": "provider_policy_block",
-                        "score": 1.0,
-                        "frames_checked": len(frames),
-                        "model": used_m,
-                        "latency_ms": int((time.monotonic() - t0) * 1000),
-                        "reason": "Изображение заблокировано встроенным фильтром безопасности модели (NSFW/недопустимый контент).",
-                    })
-                if any(k in err_low for k in ("429", "gousagelimiterror", "usage limit", "rate limit")):
-                    opencode_rate_limited = True
-                    self._opencode_429_until = time.monotonic() + 600.0
-                log.warning("Decision image safety failed (opencode_429=%s), trying vision backup: %s", opencode_rate_limited, e)
+                if any(k in err_low for k in ("input blocked", "prohibited use policy", "prohibited_content")):
+                    # v43: Google gemini-decision-2 frequently throws opaque PROHIBITED_CONTENT on benign anime fanart
+                    # (e.g. MiSide Mita). Instead of blind auto-rejection, delegate to the fail-closed vision backup!
+                    log.warning(
+                        "Decision image safety upstream policy-block (allow_nsfw=%s), delegating to fail-closed vision backup: %s",
+                        allow_nsfw, str(e)[:180],
+                    )
+                else:
+                    if any(k in err_low for k in ("429", "gousagelimiterror", "usage limit", "rate limit")):
+                        opencode_rate_limited = True
+                        self._opencode_429_until = time.monotonic() + 600.0
+                    log.warning("Decision image safety failed (opencode_429=%s), trying vision backup: %s", opencode_rate_limited, e)
 
         # Backup chain: OpenCode Go vision (unless 429) -> CliProxy vision -> direct Google GenAI vision; STILL strict fail-closed!
         if allow_nsfw:

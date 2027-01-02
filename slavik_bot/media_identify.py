@@ -166,6 +166,7 @@ async def identify_audio_track(
     clip = await asyncio.to_thread(_extract_audio_clip_sync, raw_media, start_sec, duration_sec)
     if not clip:
         return {"ok": False, "status": "no_audio_track"}
+    shazam = None
     try:
         shazam = Shazam()
         if hasattr(shazam, "recognize"):
@@ -177,6 +178,28 @@ async def identify_audio_track(
     except Exception as exc:
         log.debug("shazamio recognize failed: %s", exc)
         return {"ok": False, "status": f"error:{type(exc).__name__}"}
+    finally:
+        if shazam is not None:
+            _seen_close: set[int] = set()
+            for _obj in (
+                getattr(shazam, "http_client", None),
+                getattr(getattr(shazam, "http_client", None), "_client", None),
+                getattr(getattr(shazam, "http_client", None), "client", None),
+                getattr(getattr(shazam, "http_client", None), "_session", None),
+                getattr(shazam, "_client", None),
+                getattr(shazam, "_session", None),
+            ):
+                if _obj is None or id(_obj) in _seen_close:
+                    continue
+                _seen_close.add(id(_obj))
+                _close_fn = getattr(_obj, "close", None)
+                if callable(_close_fn):
+                    try:
+                        _maybe = _close_fn()
+                        if asyncio.iscoroutine(_maybe):
+                            await _maybe
+                    except Exception:
+                        pass
     track = res.get("track") if isinstance(res, dict) else None
     if not isinstance(track, dict) or not track.get("title"):
         return {"ok": False, "status": "no_match"}

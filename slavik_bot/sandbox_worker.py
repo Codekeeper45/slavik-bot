@@ -501,17 +501,34 @@ class SlavikSandboxAPI(SandboxAudioMashupMixin, ProjectCheckMixin):
         return str(_rpc_call("web_inspect_image", url=url, question=question))
 
     def send_web_image(
-        self, url: str, caption: str = "", save_to_vault: bool = False, title: str = "", tags: str = ""
+        self,
+        url: str = "",
+        caption: str = "",
+        save_to_vault: bool = False,
+        title: str = "",
+        tags: str = "",
+        urls: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Safety-check (fail-closed NSFW/extremism filter) and send a web image directly to THIS chat."""
-        return _rpc_call(
-            "send_web_image",
+        """Safety-check and send 1 web image or 2..20 URLs (auto-chunked into <=10-photo albums; stages cleanly in background projects)."""
+        kw: dict[str, Any] = dict(
             url=url,
             caption=caption,
             save_to_vault=bool(save_to_vault),
             title=title,
             tags=tags,
         )
+        if urls is not None:
+            kw["urls"] = list(urls)[:20]
+        return _rpc_call("send_web_image", **kw)
+
+    def list_project_artifacts(self) -> dict[str, Any]:
+        """List registered artifacts of the current project session (artifact_id, path, kind, mime, author, work_url)."""
+        return _rpc_call("list_project_artifacts")
+
+    def check_chat_duplicates(self, items: list[str] | str, max_hamming: int = 5) -> dict[str, Any]:
+        """Batch-check /workspace image paths or URLs against chat history (SHA-256 + perceptual dHash + URL) and each other."""
+        arr = [items] if isinstance(items, str) else list(items)
+        return _rpc_call("check_chat_duplicates", items=arr[:40], max_hamming=int(max_hamming))
 
     def save_web_image(self, url: str, title: str, tags: str = "", note: str = "") -> dict[str, Any]:
         """Safety-check (fail-closed NSFW/extremism filter) and save a web image to this chat's media vault."""
@@ -2428,7 +2445,7 @@ def main() -> None:
             "clean_plot_label", "read_skill", "list_skills", "chat_recent", "chat_history_by_date",
             "chat_sql", "compare_records", "live_quote",
             "chat_search", "count_mentions", "check_my_quota", "show", "save_image", "send_photo",
-            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "send_album", "fetch_file", "download_file", "download_gallery", "stage_media", "download_media", "search_music", "download_audio", "detect_beats",
+            "check_project", "package_files", "inspect_artifact", "render_preview", "look", "observe", "send_file", "send_video", "send_album", "fetch_file", "download_file", "download_gallery", "stage_media", "list_project_artifacts", "check_chat_duplicates", "download_media", "search_music", "download_audio", "detect_beats",
             "make_edit_clip", "build_beat_edit", "build_sentence_mashup", "fetch_archive_words", "fetch_synced_lyrics", "trim_to_words",
             "mark_bad_archive_clip", "verify_mashup_speakers", "load_mashup_clips",
             "build_song_mashup", "verify_mashup", "search_voices", "build_multivoice_track", "build_audio_pack", "dub_video",

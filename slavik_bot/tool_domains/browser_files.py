@@ -253,6 +253,6 @@ async def deliver(executor, user, args, name=None, raw=None):
         )
         mid = sent.get("sent_msg_id")
         if not sent.get("ok") or not mid:
-            raise ValueError(f"Файл сохранён, artifact={artifact}. " + (sent.get("error") or "Доставка не подтверждена, проверь чат перед повтором."))
+            raise ValueError(f"Файл сохранён, artifact={artifact}. " + (sent.get("error") or "Доставка не подтверждена (нет message_id)."))
         result.update(sent=True, sent_msg_id=mid, target_topic=ctx.delivery_topic, kind=sent.get("kind", method))
     return result

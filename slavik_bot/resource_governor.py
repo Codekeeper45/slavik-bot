@@ -3,15 +3,24 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
-MAX_HEAVY_CONTAINERS = 2
+log = logging.getLogger("slavik.governor")
+
+MAX_HEAVY_CONTAINERS = 3
 MAX_HEAVY_MEDIA_RENDERS = 1
 MAX_ACTIVE_PROJECTS = 8
-MIN_MEM_AVAILABLE_BYTES = int(1.8 * 1024**3)
+MIB = 1024**2
 GIB = 1024**3
+# Kubik (12 GiB host running Jellyfin/OnlyOffice/Navidrome/Camofox/Blood/Redis/Postgres)
+# routinely sits at 2.4-3.0 GiB MemAvailable while each idle Python sandbox uses ~60-140 MiB RSS.
+# Previously 1.8 GiB floor + 1.0 GiB claim = 2.8 GiB starved EVERY project_repl at 2.56 GiB until 690s timeout!
+MIN_MEM_AVAILABLE_BYTES = 900 * MIB
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,10 +32,10 @@ class ResourceClaim:
 
 
 STEP_RESOURCE_PROFILES = {
-    "interactive_repl": ResourceClaim(GIB, 1, 2.0),
-    "project_repl": ResourceClaim(GIB, 1, 2.0),
-    "media_render_ffmpeg": ResourceClaim(GIB, 0, 2.0, 1),
-    "browser_session": ResourceClaim(GIB, 0, 1.0),
+    "interactive_repl": ResourceClaim(320 * MIB, 1, 2.0),
+    "project_repl": ResourceClaim(320 * MIB, 1, 2.0),
+    "media_render_ffmpeg": ResourceClaim(512 * MIB, 0, 2.0, 1),
+    "browser_session": ResourceClaim(320 * MIB, 0, 1.0),
     "remote_api_wait": ResourceClaim(),
     "waiting_child": ResourceClaim(),
 }
@@ -68,16 +77,38 @@ class ResourceGovernor:
                 and (not claim.ram_bytes or
                      self.memory() - sum(a.ram_bytes for a in active) - claim.ram_bytes >= MIN_MEM_AVAILABLE_BYTES))
 
-    async def acquire(self, profile, *, wait=True, on_wait=None, evict=True):
+    def status_snapshot(self) -> dict[str, int]:
+        active = list(self.active.values())
+        res_slots = sum(r.claim.docker_slots for r in self.residents.values())
+        act_slots = sum(a.docker_slots for a in active)
+        return {
+            "mem_available_mb": int(self.memory() // MIB),
+            "min_mem_floor_mb": int(MIN_MEM_AVAILABLE_BYTES // MIB),
+            "docker_slots_used": int(res_slots + act_slots),
+            "docker_slots_max": int(MAX_HEAVY_CONTAINERS),
+            "residents_count": len(self.residents),
+            "active_claims": len(active),
+        }
+
+    async def acquire(
+        self,
+        profile,
+        *,
+        wait: bool = True,
+        on_wait=None,
+        evict: bool = True,
+        timeout_sec: Optional[float] = None,
+    ):
         claim = STEP_RESOURCE_PROFILES[profile]
         token = object()
+        deadline = (time.monotonic() + float(timeout_sec)) if (timeout_sec is not None and float(timeout_sec) > 0) else None
         while True:
             async with self.admission_lock:
                 if self._fits(claim):
                     self.active[token] = claim
                     return token
                 victim = next(((key, r) for key, r in self.residents.items()
-                               if r.unload and not r.runtime_state_required and not r.busy()
+                               if r.unload and not r.runtime_state_required and not (r.busy and r.busy())
                                and (claim.docker_slots or self.memory() < MIN_MEM_AVAILABLE_BYTES + claim.ram_bytes)), None)
                 if victim and evict:
                     key, resident = victim
@@ -87,14 +118,24 @@ class ResourceGovernor:
                     continue
                 if not wait:
                     return None
+                if deadline is not None and time.monotonic() >= deadline:
+                    log.warning("ResourceGovernor admission timed out for %s: %s", profile, self.status_snapshot())
+                    return None
                 self.changed.clear()
             if on_wait:
                 result = on_wait()
                 if inspect.isawaitable(result):
                     await result
                 on_wait = None
+            wait_step = 1.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    log.warning("ResourceGovernor admission timed out for %s: %s", profile, self.status_snapshot())
+                    return None
+                wait_step = min(1.0, rem)
             try:
-                await asyncio.wait_for(self.changed.wait(), 1)
+                await asyncio.wait_for(self.changed.wait(), wait_step)
             except TimeoutError:
                 pass  # MemAvailable can change independently.
 
@@ -154,5 +195,13 @@ class ResourceGovernor:
                     self.drop_resident(key)
                 self._discovered = set(out.splitlines())
                 for name in out.splitlines():
-                    if name:
-                        self.residents.setdefault(name, Resident(STEP_RESOURCE_PROFILES["project_repl"]))
+                    if name and name not in self.residents:
+                        async def _unload_orphan(_n=name):
+                            if hasattr(sandbox, "_force_rm_container"):
+                                await sandbox._force_rm_container(_n)
+                        self.residents[name] = Resident(
+                            STEP_RESOURCE_PROFILES["project_repl"],
+                            unload=_unload_orphan,
+                            busy=lambda: False,
+                            runtime_state_required=False,
+                        )

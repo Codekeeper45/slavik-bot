@@ -514,8 +514,41 @@ async def handle_memory_tool(
             except Exception:
                 pass
 
-            if not versions:
-                gaps.append("записей в art_generations для этого артефакта не найдено (возможно, это чужое фото/файл или старая генерация до включения журнала)")
+            # Match non-art artifact_versions (audio/voice/python_repl files + voices_used provenance)
+            artifact_versions: list[dict[str, Any]] = []
+            if getattr(c, "memory_engine", None) is not None and hasattr(c.memory_engine, "list_artifact_versions"):
+                try:
+                    av_rows = await c.memory_engine.list_artifact_versions(
+                        c.chat_id, limit=40, include_owner_only=bool(c.is_owner)
+                    )
+                    for av in av_rows:
+                        av_mid = int(av.get("msg_id") or 0)
+                        av_meta = av.get("meta") if isinstance(av.get("meta"), dict) else {}
+                        match_mid = (target_mid > 0 and av_mid == target_mid) or (av_mid > 0 and av_mid in delivered_mids)
+                        match_q = bool(
+                            q_m
+                            and target_mid <= 0
+                            and (
+                                q_m.lower() in str(av.get("artifact_key") or "").lower()
+                                or q_m.lower() in str(av_meta.get("filename") or "").lower()
+                            )
+                        )
+                        if match_mid or match_q or (mode_ah == "recent_index" and len(artifact_versions) < 6):
+                            artifact_versions.append({
+                                "id": int(av.get("id") or 0),
+                                "msg_id": av_mid,
+                                "artifact_key": str(av.get("artifact_key") or ""),
+                                "version_num": int(av.get("version_num") or 1),
+                                "file_path": str(av.get("file_path") or ""),
+                                "media_type": str(av_meta.get("media_type") or ""),
+                                "filename": str(av_meta.get("filename") or ""),
+                                **({"voices_used": av_meta["voices_used"]} if av_meta.get("voices_used") else {}),
+                            })
+                except Exception:
+                    pass
+
+            if not versions and not artifact_versions:
+                gaps.append("записей в art_generations и artifact_versions для этого артефакта не найдено")
             if not critiques:
                 gaps.append("прямых реплаев-замечаний на доставленные версии в локальной БД пока нет")
 
@@ -527,6 +560,7 @@ async def handle_memory_tool(
                 "target_message": target_msg_info,
                 "versions_count": len(versions),
                 "versions": versions,
+                "artifact_versions": artifact_versions,
                 "vault_links": vault_links,
                 "human_critiques": critiques,
                 "provenance_gaps": gaps,
@@ -819,8 +853,7 @@ async def handle_memory_tool(
                         "ok": False,
                         "error": "target_user_not_found",
                         "detail": (
-                            f"Не удалось однозначно определить участника «{target_u}» — запись НЕ сохранена, "
-                            "чтобы случайно не записать её на автора просьбы. Уточни @username или проверь через chat_members/chat_search."
+                            f"Участник «{target_u}» не найден однозначно — запись не сохранена (0 точных совпадений)."
                         ),
                         "candidates": cands_u,
                     },

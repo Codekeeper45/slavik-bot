@@ -904,8 +904,7 @@ class ToolDispatchMixin:
                     return "Ошибка: подпись до 180 знаков доступна у обычных изображений."
                 bad_signs = unsupported_signs(exact) if exact else []
                 if bad_signs:
-                    return (f"Ошибка: шрифт подписи не умеет {' '.join(bad_signs[:8])}. Рисование не начато. "
-                            "Убери эти знаки из exact_caption или опиши всю надпись в prompt, тогда её нарисует сама модель.")
+                    return f"Шрифт точной подписи не поддерживает символы: {' '.join(bad_signs[:8])}. Рисование не начато."
                 # A correction of a picture that is still being drawn, when Slavik says so (he sees the running orders).
                 amend_id = str(args.get("amend_job_id") or "").strip().lstrip("#")
                 if amend_id:

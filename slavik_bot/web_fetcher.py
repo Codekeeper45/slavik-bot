@@ -545,6 +545,53 @@ async def download_gallery_items(
         return {"ok": False, "error": f"URL заблокирован: {se}"}
 
     lim = max(1, min(20, int(max_items or 10)))
+    # Fast-path JSON/oEmbed art resolver (DeviantArt oEmbed, ArtStation JSON, Pixiv AJAX, Zerochan JSON)
+    # Completes in <1s without spawning 60s gallery-dl subprocesses!
+    try:
+        from .art_platforms import host_download_semaphore, resolve_art_platform_url
+        from .social_media import social_download_headers
+        resolved = await resolve_art_platform_url(raw, timeout=min(15.0, float(timeout)))
+        if resolved and resolved.get("images"):
+            td_fast = Path(tempfile.mkdtemp(prefix="slavik_artfast_"))
+            fast_files: list[Path] = []
+            for idx_r, img_u in enumerate(list(resolved["images"])[:lim], 1):
+                try:
+                    hdrs = dict(social_download_headers(img_u))
+                    if resolved.get("referer") and "Referer" not in hdrs:
+                        hdrs["Referer"] = str(resolved["referer"])
+                    hsem = host_download_semaphore(img_u)
+                    if hsem is not None:
+                        async with hsem:
+                            ir = await safe_get(img_u, max_bytes=max_bytes_per_file, timeout=20.0, headers=hdrs or None)
+                    else:
+                        ir = await safe_get(img_u, max_bytes=max_bytes_per_file, timeout=20.0, headers=hdrs or None)
+                    if ir.is_success and not ir.truncated and 128 <= len(ir.content) <= max_bytes_per_file:
+                        ext_r = Path(urlsplit(ir.url or img_u).path).suffix.lower()
+                        if ext_r not in _GALLERY_MEDIA_EXTS:
+                            ct_r = (ir.content_type or "").lower()
+                            ext_r = ".png" if "png" in ct_r else (".webp" if "webp" in ct_r else (".gif" if "gif" in ct_r else ".jpg"))
+                        site_s = re.sub(r"[^a-z0-9]+", "_", str(resolved.get("site") or "art").lower()).strip("_")
+                        auth_s = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(resolved.get("author") or "artist"))[:36].strip("_") or "artist"
+                        out_p = td_fast / f"{idx_r:02d}_{site_s}_{auth_s}{ext_r}"
+                        out_p.write_bytes(ir.content)
+                        fast_files.append(out_p)
+                except Exception:
+                    continue
+            if fast_files:
+                return {
+                    "ok": True,
+                    "files": fast_files,
+                    "temp_dir": td_fast,
+                    "backend": f"art_api({resolved.get('site', 'fast')})",
+                    "author": str(resolved.get("author") or ""),
+                    "author_url": str(resolved.get("author_url") or ""),
+                    "work_url": str(resolved.get("work_url") or raw),
+                    "title": str(resolved.get("title") or ""),
+                }
+            shutil.rmtree(td_fast, ignore_errors=True)
+    except Exception:
+        pass
+
     gdl_bin = shutil.which("gallery-dl") or str(Path(sys.executable).parent / "gallery-dl")
     use_module = not Path(gdl_bin).is_file()
     if use_module:

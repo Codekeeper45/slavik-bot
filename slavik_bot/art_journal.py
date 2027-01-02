@@ -33,7 +33,10 @@ def attempt(run, stage, *, model="", manifest=None):
 
 async def render_attempt(run, stage, llm, prompt, **kwargs):
     meta = kwargs["meta_out"]
-    manifest = dict(prompt=prompt, slots=[entry.get("slot") for entry in kwargs["ref_entries"]])
+    manifest = dict(
+        prompt=prompt,
+        slots=[entry.get("slot") if entry.get("slot") is not None else "draft" for entry in kwargs["ref_entries"]],
+    )
     with attempt(run, stage, model=kwargs["model"], manifest=manifest) as row:
         if stage == "clarification":
             row["revision"] = max(run.job.requested_revision, run.job.rendered_revision + 1)
@@ -80,6 +83,7 @@ async def sync_job_state(
     *,
     spec_id: str | None = None,
     artifact_id: str | None = None,
+    delivery_key: str | None = None,
     delivered_msg_id: int | None = None,
     quota_state: str | None = None,
 ) -> None:
@@ -97,6 +101,7 @@ async def sync_job_state(
             execution_key=f"{int(job.chat_id)}:{job.job_id}:{rev}",
             spec_id=spec_id,
             artifact_id=artifact_id,
+            delivery_key=delivery_key,
             delivered_msg_id=delivered_msg_id,
             quota_state=quota_state,
         )
@@ -124,18 +129,28 @@ def delivery_spec(run, parent):
     brief = replace(brief, selected_visual_sources=[], participant_sources=[])
     digest = hashlib.sha256(run.img_bytes).hexdigest()
     selected = next((a for a in reversed(run.attempts) if a.get("artifact_id") == digest
-                     and a["stage"] in ("render", "repair", "clarification")), {})
-    selected_meta = selected.get("result", {})
+                     and a["stage"] in ("composite", "render", "repair", "clarification")), {})
+    # When final image came from local_composite / take_zones (stage="composite") or derived crop,
+    # inherit renderer receipt fields (requested_model, mapping, masks, fallback_history) from parent render/repair!
+    render_src = selected if selected.get("stage") in ("render", "repair", "clarification") else next(
+        (a for a in reversed(run.attempts) if a.get("stage") in ("repair", "clarification", "render")), {}
+    )
+    if not selected:
+        selected = render_src
+    selected_meta = (render_src or selected).get("result") or {}
     receipt = RenderReceipt(
-        attempt_id=selected.get("attempt_id", ""), requested_model=selected.get("requested_model", ""),
-        actual_model=meta.get("actual_model", ""), requested_size=run.size, actual_size=meta.get("size"),
+        attempt_id=selected.get("attempt_id", "") or render_src.get("attempt_id", ""),
+        requested_model=render_src.get("requested_model", "") or selected.get("requested_model", ""),
+        actual_model=meta.get("actual_model", "") or render_src.get("actual_model", ""),
+        requested_size=run.size, actual_size=meta.get("size"),
         artifact_id=str(run.sent_id), digest=digest,
         mask_requested=selected_meta.get("mask_requested", False), mask_applied=selected_meta.get("mask_applied", False),
         mask_rejected_by_provider=selected_meta.get("mask_rejected_by_provider", False),
         rejected_parameters=selected_meta.get("rejected_parameters", []), fallback_history=selected_meta.get("fallback_history", []),
     )
-    if selected:
-        receipt.elapsed_ms = round(1000 * (selected["finished_at"] - selected["started_at"]))
+    timing_row = render_src if (render_src and render_src.get("finished_at") and render_src.get("started_at")) else selected
+    if timing_row and timing_row.get("finished_at") and timing_row.get("started_at"):
+        receipt.elapsed_ms = round(1000 * (timing_row["finished_at"] - timing_row["started_at"]))
     bindings = []
     for entry, (raw, _) in zip(run.ref_entries, run.ref_images):
         slot = entry["slot"]
@@ -150,11 +165,17 @@ def delivery_spec(run, parent):
         brief.selected_visual_sources.append(source)
         if source.kind == "avatar":
             brief.participant_sources.append(source)
+    _raw_gaps = getattr(run, "gaps", "") or ""
+    if isinstance(_raw_gaps, str) and _raw_gaps.strip():
+        plan["ref_gaps"] = _raw_gaps.strip()[:600]
+    elif isinstance(_raw_gaps, (list, tuple)) and _raw_gaps:
+        plan["ref_gaps"] = " | ".join(str(x).strip() for x in _raw_gaps if str(x).strip())[:600]
     # The selected renderer may only have received the draft and a subset.
-    manifest = selected.get("input_manifest") or {}
+    manifest = (render_src or selected).get("input_manifest") or {}
     for slot, place in zip(manifest.get("slots", []), selected_meta.get("mapping", [])):
+        is_draft = (slot is None or slot == "draft")
         receipt.reference_map.append(ReferencePlacement(
-            f"{job.job_id}:{slot}" if slot is not None else "draft", receipt.attempt_id,
+            "draft" if is_draft else f"{job.job_id}:{slot}", receipt.attempt_id,
             place.get("physical_slot"), place.get("board_id"), place.get("tile_id")))
     return ArtSpecV2(
         job_id=job.job_id, revision=job.rendered_revision, parent_spec_id=parent.spec_id if parent else None,

@@ -17,10 +17,13 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     # IHKDEV (USD per million tokens)
     "custom/qwen3.8-max-0902": {"in": 0.015, "out": 0.06},
     "custom/deepseek-v4.1-flash-1214": {"in": 0.05, "out": 0.20},
+    "custom/deepseek-v4.1-flash-1017": {"in": 0.05, "out": 0.20},
     "custom/kimi-k3.1-pro": {"in": 0.3125, "out": 3.125},
     "custom/deepseek-v4.1-flash-1214-uncensored": {"in": 0.10, "out": 0.36},
+    "custom/gemini-4-helium": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
     # OpenCode Go primary chat & aux models
     "opencode-go/deepseek-v4.1-flash": {"in": 0.27, "cached_in": 0.07, "out": 1.10},
+    "opencode-go/deepseek-v4.1-flash-fast": {"in": 0.27, "cached_in": 0.07, "out": 1.10},
     "opencode-go/glm-5.3-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
     "opencode-go/qwen4-max": {"in": 0.40, "cached_in": 0.10, "out": 1.60},
     "opencode-go/mimo-v2.6-flash": {"in": 0.10, "cached_in": 0.025, "out": 0.40},
@@ -55,6 +58,7 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-3.5-flash-lite": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "gemini-2.5-flash": {"in": 0.15, "cached_in": 0.04, "out": 0.60},
     "gemini-2.5-pro": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
+    "gpt-6.3-astra": {"in": 2.00, "cached_in": 0.50, "out": 16.00},
     "gpt-6.2-sol": {"in": 1.75, "cached_in": 0.44, "out": 14.00},
     "gpt-6.1-terra": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
     "gpt-5.6-terra": {"in": 1.25, "cached_in": 0.31, "out": 10.00},
@@ -64,6 +68,10 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "gemini-3-pro-image-preview": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
     "gemini-2.5-flash-image": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
     "gpt-image-1": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
+    "gpt-image-2.6": {"in": 0.50, "cached_in": 0.12, "out": 2.00, "per_image": 0.04},
+    "gpt-image-2.6-flare": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
+    "custom/gpt-image-2.6-flare": {"in": 0.30, "cached_in": 0.08, "out": 1.20, "per_image": 0.03},
+    "custom/gpt-image-2": {"in": 0.40, "cached_in": 0.10, "out": 1.60, "per_image": 0.04},
     # OpenCode Go native multimodal video+image+PDF understanding (Muse Ember 1.1, successor to muse-spark-1.3-contributor)
     "opencode-go/muse-ember-1.1": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
     "opencode-go/muse-spark-1.3-contributor": {"in": 0.0, "cached_in": 0.0, "out": 0.0},
@@ -74,6 +82,10 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
     "meta/muse-ember-1.1": {"in": 0.07, "cached_in": 0.002, "out": 0.35},
     "openrouter/meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
     "meta/muse-ember": {"in": 0.10, "cached_in": 0.004, "out": 0.50},
+    # NanoGPT Google Lyria music generation (flat per-generation request pricing)
+    "nanogpt/google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.11},
+    "nanogpt/google/lyria-3.5": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.11},
+    "nanogpt/google/lyria-3-pro/music": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.08},
     # OpenRouter Google Lyria music generation & editing (flat per-song/edit request pricing)
     "openrouter/google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.10},
     "google/lyria-4": {"in": 0.0, "cached_in": 0.0, "out": 0.0, "per_request": 0.10},
@@ -281,6 +293,8 @@ _HEAVY_LATENCY_TOOLS = frozenset({
     "web_map", "search_chat_history", "send_voice", "find_character_ref",
     "find_chat_references", "video_to_meme", "get_chat_digest",
     "video_director", "toster_archive", "inspect_video", "web_extract",
+    "web_search", "chat_search", "web_image_search", "chat_analytics",
+    "chat_sql", "browser", "reverse_image_search",
 })
 _BATCHABLE_TOOLS = frozenset({
     "chat_inspect_image", "web_inspect_image", "web_image_search", "web_search",
@@ -326,6 +340,9 @@ def evaluate_turn_anomalies(
     tool_steps: list[dict[str, Any]] | None = None,
     error: str = "",
     final_text: str = "",
+    ttfr_ms: int = 0,
+    queue_wait_ms: int = 0,
+    trigger_text_len: int = 0,
 ) -> tuple[list[str], int, dict[str, Any]]:
     """Detect both hard failures AND silent irrationality/waste on zero-error turns.
 
@@ -410,9 +427,13 @@ def evaluate_turn_anomalies(
         score += 20 if (burn_tok < 45_000 and tot_tok < 250_000) else 30
 
     slow_thr = 45_000 if has_heavy_tool else 20_000
-    if str(trigger_kind or "") not in ("art_bg", "bg_task") and wall >= slow_thr:
+    eff_slow_ms = max(0, int(ttfr_ms or 0)) if int(ttfr_ms or 0) > 0 else wall
+    if str(trigger_kind or "") not in ("art_bg", "bg_task") and eff_slow_ms >= slow_thr:
         flags.append("slow_turn")
-        score += 15 if wall < slow_thr * 2 else 25
+        score += 15 if eff_slow_ms < slow_thr * 2 else 25
+    if int(ttfr_ms or 0) > 0 and (wall - int(ttfr_ms or 0)) >= 5_000:
+        flags.append("slow_epilogue")
+        score += 10
 
     if rounds >= 2 and pt >= 6_000 and cache_pct < 25.0:
         flags.append("cache_drop")
@@ -436,11 +457,15 @@ def evaluate_turn_anomalies(
         flags.append("wasted_autonomy")
         score += 15
 
+    _is_tiny_backchannel = 0 < int(trigger_text_len or 0) <= 10
+    _is_post_queue_dedup = int(queue_wait_ms or 0) >= 5_000
     if (
         trigger_kind == "direct"
         and suppressed_reason == "silent_opt_out"
         and not has_delivered_artifact
         and not error
+        and not _is_tiny_backchannel
+        and not _is_post_queue_dedup
     ):
         flags.append("direct_silent_opt_out")
         score += 20

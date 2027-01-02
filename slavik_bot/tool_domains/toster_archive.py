@@ -1698,8 +1698,7 @@ async def _collect(ctx: Any, arch: "TosterArchive", qs: list[str], vecs: list[li
         res["next_offset"] = off+n
     if len(moments) > 1 or (len(moments) <= 2 and len(partial) >= 3):
         res["candidates_note"] = (
-            f"Найдено {len(moments)} прямых и {len(partial)} частичных кандидатов (отсортированы по силе совпадения score). "
-            "Не своди ответ к одному случайному выпуску: проверь и перечисли ВСЕ реально подходящие варианты со ссылками."
+            f"Найдено {len(moments)} прямых и {len(partial)} частичных кандидатов (отсортированы по score)."
         )
     res["checked"] = {"candidates": len(ranked), "judged": judged, "stopped": stop, "seconds": round(time.monotonic() - t0, 1),
                       "found_per_100": " ".join(per_band)}

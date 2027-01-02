@@ -33,7 +33,7 @@ SANDBOX_PIDS_LIMIT = 96
 SANDBOX_TMPFS_MB = 256
 DEFAULT_EXEC_TIMEOUT_SEC = 150.0
 RPC_EXTRA_BUDGET_SEC = 540.0  # RPC time (art/video/TTS/web/TG history) is not "CPU time", capped at 9 min
-IDLE_TTL_SEC = 7200.0  # 2 hours warm persistence (eliminates frequent cold Docker starts)
+IDLE_TTL_SEC = 1200.0  # 20 min warm persistence (releases idle RAM on 12 GiB Kubik)
 REAP_INTERVAL_SEC = 300.0
 MAX_RPC_PER_EXEC = 80
 MAX_RPC_PER_EXEC_OWNER = 160
@@ -568,7 +568,10 @@ class SandboxManager:
                     continue
                 resident = self.governor.residents.get(sess.container_name)
                 if resident:
-                    resident.unload = None
+                    async def _unload_claimed(_cid=int(chat_id), _role=bool(is_owner), _s=sess):
+                        await self.reset_session(_cid, wipe_files=False, only=_s, is_owner=_role)
+                    resident.unload = _unload_claimed
+                    resident.busy = sess.lock.locked
                 sess.chat_id = int(chat_id)
                 sess.is_owner = bool(is_owner)
                 sess.workspace_dir = target_ws
@@ -708,14 +711,25 @@ class SandboxManager:
             cname = f"{self.container_prefix}{abs(cid)}-{role_tag}-{uuid.uuid4().hex[:6]}"
             chat_ws_ro = self.workspace_for(cid, is_owner=False) if is_owner and not scope else None
             profile = "project_repl" if scope else "interactive_repl"
-            async with self.governor.reserve(profile, on_wait=on_wait) as token:
+            async with self.governor.reserve(profile, on_wait=on_wait, timeout_sec=45.0) as token:
+                if token is None:
+                    snap = self.governor.status_snapshot()
+                    raise RuntimeError(
+                        f"Свободный слот песочницы ({profile}) не освободился за 45с "
+                        f"(mem_available_mb={snap['mem_available_mb']}, "
+                        f"docker_slots={snap['docker_slots_used']}/{snap['docker_slots_max']}, "
+                        f"residents={snap['residents_count']})."
+                    )
                 sess = await self._spawn_container_proc(
                     cname=cname, ws=ws, chat_ws_ro=chat_ws_ro, chat_id=cid, is_owner=is_owner,
                     scope=scope, attempt=attempt)
                 async def unload():
-                    await self.reset_session(scope, wipe_files=False, only=sess)
+                    if scope is not None:
+                        await self.reset_session(scope, wipe_files=False, only=sess)
+                    else:
+                        await self.reset_session(cid, wipe_files=False, only=sess, is_owner=is_owner)
                 await self.governor.materialize(
-                    token, cname, unload=unload if scope else None, busy=sess.lock.locked,
+                    token, cname, unload=unload, busy=sess.lock.locked,
                     runtime_state_required=runtime_state_required)
             boot_ms = int((time.monotonic() - t_boot) * 1000)
             self._last_boot_ms = boot_ms

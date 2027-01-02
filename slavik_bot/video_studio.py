@@ -505,6 +505,58 @@ async def download_external_media(
                         last_err = str(ye)[:220]
                         if idx_p < len(profiles) - 1:
                             continue
+                # 4b. HTML media-candidate fallback for extensionless GIF/clip pages (Tenor, Giphy, Imgur, etc.)
+                # when yt-dlp has no extractor and step 3 skipped because URL had no file extension!
+                if got_file is None and platform == "web":
+                    try:
+                        from .web_fetcher import extract_direct_download_candidates
+                        from .web_documents import extract_media_candidates, parse_html_document
+                        ir_fb = await safe_get(canon, max_bytes=2_000_000, timeout=18.0, max_redirects=5)
+                        if ir_fb.is_success and (ir_fb.content_type or "").lower() in ("text/html", "application/xhtml+xml", ""):
+                            html_txt = ir_fb.text()[:250_000]
+                            cands_fb: list[str] = [
+                                ch["url"] for ch in extract_direct_download_candidates(html_txt, ir_fb.url or canon)
+                                if ch.get("kind") != "hls_stream" and not _is_unsafe_host(ch["url"])
+                            ]
+                            try:
+                                doc_fb = parse_html_document(html_txt, ir_fb.url or canon)
+                                for im_c in extract_media_candidates(doc_fb, allow_nsfw=True):
+                                    cu = str(im_c.get("url") or "").strip()
+                                    if cu and cu not in cands_fb and not _is_unsafe_host(cu):
+                                        cands_fb.append(cu)
+                            except Exception:
+                                pass
+                            # Prefer MP4/WebM/GIF direct assets first (e.g. media1.tenor.com/...mp4 or .gif)
+                            cands_fb.sort(key=lambda u: (
+                                0 if re.search(r"\.(?:mp4|webm)(?:[?#]|$)", u, re.I) else
+                                1 if re.search(r"\.gif(?:[?#]|$)", u, re.I) else 2
+                            ))
+                            for cu in cands_fb[:4]:
+                                try:
+                                    ir_m = await safe_get(
+                                        cu, max_bytes=MAX_STUDIO_DOWNLOAD_BYTES, timeout=25.0,
+                                        max_redirects=5, headers={"Referer": ir_fb.url or canon},
+                                    )
+                                    ct_m = (ir_m.content_type or "").lower()
+                                    if not ir_m.is_success or ir_m.truncated or len(ir_m.content) < 512:
+                                        continue
+                                    if ct_m in ("text/html", "application/xhtml+xml"):
+                                        continue
+                                    ext_m = Path(urlsplit(ir_m.url or cu).path).suffix.lower()
+                                    if ext_m not in (MEDIA_EXTS | {".gif", ".webp"}):
+                                        ext_m = ".mp4" if "mp4" in ct_m else (".webm" if "webm" in ct_m else (".gif" if "gif" in ct_m else ".bin"))
+                                    if ext_m == ".bin":
+                                        continue
+                                    raw_fb = work_dir / f"html_media{ext_m}"
+                                    raw_fb.write_bytes(ir_m.content)
+                                    got_file = raw_fb
+                                    title = title or Path(urlsplit(ir_fb.url or canon).path).stem[:120]
+                                    backend = "html_og_media"
+                                    break
+                                except Exception:
+                                    continue
+                    except Exception as fb_e:
+                        log.debug("HTML media fallback failed for %s: %s", canon, fb_e)
                 if got_file is None:
                     return {"ok": False, "error": f"Не удалось скачать медиа ({platform}): {last_err or 'источник недоступен'}"}
 

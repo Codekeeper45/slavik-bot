@@ -79,15 +79,25 @@ async def run_turn_epilogue(self, ts: TurnState) -> None:
                 if rid in cited_m_ids:
                     verified_ids[rid] = "cited_and_delivered"
         if verified_ids:
-            for ts.vid, ukind in list(sorted(verified_ids.items()))[:12]:
-                try:
-                    if not await self.memory_engine.citation_eligible(ts.vid):
-                        continue
-                    await self.memory_engine.record_verified_use(
-                        turn_id=ts.turn_id, item_version_id=ts.vid, use_kind=ukind
-                    )
-                except Exception:
-                    pass
+            _v_items = list(sorted(verified_ids.items()))[:12]
+
+            async def _record_verified_batch() -> None:
+                for _vid, _ukind in _v_items:
+                    try:
+                        if not await self.memory_engine.citation_eligible(_vid):
+                            continue
+                        await self.memory_engine.record_verified_use(
+                            turn_id=ts.turn_id, item_version_id=_vid, use_kind=_ukind
+                        )
+                    except Exception:
+                        pass
+
+            # Offload post-delivery citation writes when _write_lock is contested so epilogue doesn't inflate turn latency
+            _wlock = getattr(self.db, "_write_lock", None)
+            if _wlock is not None and _wlock.locked() and not getattr(self, "_historical_shadow", False) and hasattr(self, "_spawn_bg"):
+                self._spawn_bg(_record_verified_batch(), name=f"ver_use_{ts.turn_id[:8]}")
+            else:
+                await _record_verified_batch()
 
     _failed_steps = [
         st for st in (ts.trace_steps or [])
@@ -224,7 +234,16 @@ async def run_turn_epilogue(self, ts: TurnState) -> None:
     reasoning_joined = "\n---\n".join(ts.reasoning_parts)[:2000]
     effective_final_preview = ts.final_text or (" | ".join(ts.tctx.sent_texts_in_turn)[:4000] if ts.tctx.sent_texts_in_turn else "")
 
-    if all_sent_ids or ts.tctx.sent_media_in_turn or ts.tctx.sent_voice_in_turn or ts.tctx.replied_in_turn or ts.sent_inline_reaction or ts.tctx.ledger.has_reaction() or ts.tctx.clicked_bot_button_in_turn:
+    if (
+        all_sent_ids
+        or ts.tctx.sent_media_in_turn
+        or ts.tctx.sent_voice_in_turn
+        or ts.tctx.replied_in_turn
+        or ts.sent_inline_reaction
+        or ts.tctx.ledger.has_reaction()
+        or ts.tctx.clicked_bot_button_in_turn
+        or bool(getattr(ts.tctx, "dm_sent_targets_in_turn", None))
+    ):
         delivery_status = "delivered"
     elif ts.tctx.progress_sent_in_turn and ("generate_art" in ts.ok_tool_names or "generate_sticker_set" in ts.ok_tool_names):
         delivery_status = "queued_bg"
@@ -274,6 +293,7 @@ async def run_turn_epilogue(self, ts: TurnState) -> None:
         "first_llm_started_ms": int(ts.first_llm_started_ms),
         "first_useful_delivery_ms": int(getattr(ts.tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
         "ttfr_ms": int(getattr(ts.tctx.ledger, "first_useful_ms", 0) or total_wall_ms),
+        "epilogue_ms": max(0, int(total_wall_ms) - int(getattr(ts.tctx.ledger, "first_useful_ms", 0) or total_wall_ms)),
         "media_funnel": {
             "stickers_shown": len(ts.matched_stickers),
             "gifs_shown": len(ts.matched_gifs),
@@ -345,8 +365,15 @@ async def run_turn_epilogue(self, ts: TurnState) -> None:
         suppressed_reason=ts.suppressed_reason,
         final_text_len=len(effective_final_preview),
         final_text=effective_final_preview,
-        sent_media_or_voice=bool(ts.tctx.sent_media_in_turn or ts.tctx.sent_voice_in_turn),
+        sent_media_or_voice=bool(
+            ts.tctx.sent_media_in_turn
+            or ts.tctx.sent_voice_in_turn
+            or getattr(ts.tctx, "dm_sent_targets_in_turn", None)
+        ),
         error=ts.err_txt,
+        ttfr_ms=int(turn_phases.get("ttfr_ms") or 0),
+        queue_wait_ms=int(ts._queue_wait_ms or 0),
+        trigger_text_len=len(str(ts.clean_trig or "").strip()),
     )
     flight.record("answer.result", dict(
         final=effective_final_preview, sent_ids=all_sent_ids, suppressed=ts.suppressed_reason,

@@ -317,6 +317,7 @@ def _motif_root_key(tok: str, *, minimum: int = 4) -> str:
 
 _MOTIF_NUM = re.compile(r"\d[\d.,]*(?:-?[а-яё]{1,3}|%)?")
 _MOTIF_WORD = re.compile(r"[а-яёa-z]+")
+_MOTIF_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
 
 
 def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats: int = 2) -> list[tuple[str, int]]:
@@ -327,7 +328,7 @@ def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats
     counts: dict[str, int] = {}
     sample_word: dict[str, str] = {}
     for rep in list(recent_bot_replies or [])[-10:]:
-        txt = str(rep or "").strip()
+        txt = _MOTIF_URL_RE.sub(" ", str(rep or "")).strip()
         if not txt:
             continue
         seen_in_msg: set[str] = set()
@@ -351,7 +352,7 @@ def detect_overused_bot_motifs(recent_bot_replies: Sequence[str], *, min_repeats
     # (ForgetMe 13.12, #5888–5901). A figure or a phrase met in two replies is a running bit, not chance.
     extra: dict[str, int] = {}
     for rep in list(recent_bot_replies or [])[-10:]:
-        low = str(rep or "").lower()
+        low = _MOTIF_URL_RE.sub(" ", str(rep or "")).lower()
         nums = {m.group(0) for m in _MOTIF_NUM.finditer(low) if len(m.group(0).strip("-%")) >= 2}
         words = [w for w in _MOTIF_WORD.findall(low)]
         pairs = {f"{a} {b}" for a, b in zip(words, words[1:])
@@ -731,6 +732,12 @@ def pick_style_coach_model(
     prim = str(primary_model or "").strip() or DEFAULT_STYLE_COACH_MODEL
     h_mdl = str(helium_model or "").strip()
     if allow_nsfw:
+        prim_l = prim.lower()
+        is_strict_prim = any(
+            k in prim_l for k in ("gemini", "helium", "google/", "claude", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra")
+        )
+        if not is_strict_prim:
+            return prim
         from .llm import IHKDEV_TEXT_CHAIN
         return next((m for m in IHKDEV_TEXT_CHAIN if _is_custom_model_available(llm, m)
                      and not _is_style_model_cooled(llm, m)), prim)

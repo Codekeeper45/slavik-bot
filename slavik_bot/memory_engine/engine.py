@@ -1942,6 +1942,13 @@ class MemoryEngine:
                         cur = await self.conn.execute(
                             "SELECT user_id FROM memory_item_people WHERE item_version_id=?", (pid,))
                         people.update(int(p[0]) for p in await cur.fetchall())
+                    # Archive this proposal's own parents inside the SAVEPOINT before upsert so consolidating
+                    # into a phrasing matching one of the proposal's OWN parents does not self-dedup and abort
+                    # the batch, while external duplicates still raise and roll back the SAVEPOINT cleanly.
+                    await self.conn.executemany(
+                        """UPDATE memory_items SET status='archived', valid_to=?, modified_at=?,
+                           version_num=version_num+1 WHERE id=?""", [(now, now, pid) for pid in ids])
+                    await self.conn.executemany("DELETE FROM memory_fts_v3 WHERE item_id=?", [(pid,) for pid in ids])
                     result = await self.upsert_memory_item(
                         chat_id=chat_id, family="experience", provenance="inferred",
                         authority_tier=int(AuthorityTier.PEER_ASSERTION), mentioned_user_ids=sorted(people),
@@ -1951,10 +1958,6 @@ class MemoryEngine:
                     if not result.get("ok") or result.get("status") != "active" or result.get("deduped"):
                         raise ValueError("Lesson not saved")
                     new_items.append((result["id"], proposal))
-                await self.conn.executemany(
-                    """UPDATE memory_items SET status='archived', valid_to=?, modified_at=?,
-                       version_num=version_num+1 WHERE id=?""", [(now, now, pid) for pid in parents])
-                await self.conn.executemany("DELETE FROM memory_fts_v3 WHERE item_id=?", [(pid,) for pid in parents])
                 await self.conn.execute("RELEASE lesson_replacement")
             except BaseException:
                 await self.conn.execute("ROLLBACK TO lesson_replacement")
@@ -2760,13 +2763,16 @@ class MemoryEngine:
             # CRITICAL: NEVER tile 30 probes x34! Each probe appears AT MOST ONCE in M=999 (padded with 0.0)
             # so a single accidental domain-word collision yields p=2/1000 instead of 34/1000 blackout!
             raw_scores: list[float] = []
+            # Keep 30 sequential FTS5 null-calibration probes strictly off the live RO pool (bg_ro_conn)
+            # so background/first-turn calibration never starves concurrent live pre-turn gather queries!
+            null_ro = getattr(self.db, "bg_ro_conn", None) or self.ro_conn
             for nq in _NULL_QUERY_SEED_PHRASES:
                 m_q = _build_multi_scope_fts_match(scopes, nq)
                 if not m_q:
                     raw_scores.append(0.0)
                     continue
                 try:
-                    cur = await self.ro_conn.execute(
+                    cur = await null_ro.execute(
                         """SELECT (-bm25(memory_fts_v3, 0.0, 6.0, 3.0, 1.0)) AS s
                            FROM memory_fts_v3
                            WHERE memory_fts_v3 MATCH ?
@@ -2775,6 +2781,7 @@ class MemoryEngine:
                         (m_q,),
                     )
                     r = await cur.fetchone()
+                    await cur.close()
                     raw_scores.append(float(r["s"]) if r and r["s"] is not None else 0.0)
                 except Exception:
                     raw_scores.append(0.0)
@@ -2807,13 +2814,15 @@ class MemoryEngine:
         # Capture corpus revision BEFORE reading SQLite so any write landing mid-rebuild
         # leaves `self._corpus_revs[cid] > rev_snap` and is never hidden as up-to-date!
         rev_snap = self._corpus_revs.get(cid, rev)
-        cur = await self.ro_conn.execute(
+        bg_ro = getattr(self.db, "bg_ro_conn", None) or self.ro_conn
+        cur = await bg_ro.execute(
             """SELECT id, statement, associative_cues FROM memory_items
                WHERE scope_chat_id = ? AND status IN ('active', 'cooling') AND superseded_by_id IS NULL
                ORDER BY authored_at DESC LIMIT 2500""",
             (cid,),
         )
         rows = [(int(r["id"]), f"{r['statement']} {r['associative_cues'] or ''}") for r in await cur.fetchall()]
+        await cur.close()
         await asyncio.to_thread(self.local_dense.build_chat_matrix, cid, rev_snap, rows)
         self._dense_built_at[cid] = time.monotonic()
 

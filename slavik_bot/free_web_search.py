@@ -334,6 +334,20 @@ sys.stdout.write(json.dumps({"ok": True, "rows": rows[:limit]}, ensure_ascii=Fal
 """
 
 
+_DDGS_LOOP_SEMS: dict[int, asyncio.Semaphore] = {}
+
+
+def _ddgs_sem() -> asyncio.Semaphore:
+    lid = id(asyncio.get_running_loop())
+    sem = _DDGS_LOOP_SEMS.get(lid)
+    if sem is None:
+        if len(_DDGS_LOOP_SEMS) > 16:
+            _DDGS_LOOP_SEMS.clear()
+        sem = asyncio.Semaphore(2)
+        _DDGS_LOOP_SEMS[lid] = sem
+    return sem
+
+
 async def _run_ddgs_subprocess(
     mode: str,
     query: str,
@@ -346,7 +360,7 @@ async def _run_ddgs_subprocess(
     type_image: str = "",
     timeout: float = 18.0,
 ) -> list[dict[str, Any]]:
-    """Run `ddgs` inside a disposable subprocess with hard kill timeout (mirrors Hermes #68096)."""
+    """Run `ddgs` inside a disposable subprocess with hard kill timeout and concurrency cap."""
     payload = json.dumps(
         {
             "mode": mode,
@@ -360,31 +374,35 @@ async def _run_ddgs_subprocess(
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        _DDGS_WORKER_CODE,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    async with _ddgs_sem():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            _DDGS_WORKER_CODE,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
         try:
-            proc.terminate()
-            await asyncio.wait_for(proc.wait(), timeout=1.5)
-        except Exception:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
             try:
-                proc.kill()
-                await proc.wait()
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
             except Exception:
-                pass
-        if isinstance(sys.exc_info()[1], asyncio.CancelledError):
-            raise
-        raise FreeWebError(f"ddgs {mode} timed out after {timeout:.0f}s")
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                raise
+            raise FreeWebError(f"ddgs {mode} timed out after {timeout:.0f}s")
     if proc.returncode != 0:
-        err_s = stderr_b.decode("utf-8", errors="replace").strip()[:240]
+        raw_err = stderr_b.decode("utf-8", errors="replace").strip()
+        # Capture the tail (actual exception class & message), not the boilerplate "Traceback (most recent call last):" header!
+        err_lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+        err_s = (err_lines[-1] if err_lines else raw_err)[-240:]
         raise FreeWebError(f"ddgs {mode} exited {proc.returncode}: {err_s}")
     try:
         parsed = json.loads(stdout_b.decode("utf-8", errors="replace"))

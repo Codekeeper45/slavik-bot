@@ -508,7 +508,7 @@ class LLMChat(LLMDecisions):
             else ()
         )
         custom_bg_fast_fb = (
-            ("custom/gpt-6-luna", "custom/glm-5.3-flash", "custom/deepseek-v4.1-flash-1214")
+            ("custom/deepseek-v4.1-flash-1214", "custom/gpt-6-luna", "custom/glm-5.3-flash")
             if has_custom
             else ()
         )

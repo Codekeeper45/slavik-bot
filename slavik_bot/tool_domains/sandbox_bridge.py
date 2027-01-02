@@ -50,12 +50,14 @@ def _parse_stage_source(raw: Any) -> dict[str, Any]:
             if not tail.isdigit() or int(tail) <= 0:
                 raise ValueError("invalid_media_id")
             return {"kind": "vault", "media_id": int(tail)}
+        if re.fullmatch(r"A-[0-9a-fA-F]{32}", s):
+            return {"kind": "artifact", "artifact_id": s}
         if s.startswith(("avatar:", "A-")):
             return {"kind": "avatar", "ref": s}
         raise ValueError("invalid_stage_source")
     if isinstance(raw, dict):
         kind = str(raw.get("kind") or "").strip().lower()
-        if kind not in ("message", "vault", "avatar"):
+        if kind not in ("message", "vault", "avatar", "artifact"):
             raise ValueError("invalid_stage_source")
         return dict(raw, kind=kind)
     raise ValueError("invalid_stage_source")
@@ -500,6 +502,39 @@ class SandboxBridgeMixin:
                 source_meta["source_msg_id"] = src_mid
             default_name = f"vault_{vid}.{ext}"
 
+        elif kind == "artifact":
+            art_id = str(spec.get("artifact_id") or spec.get("ref") or "").strip()
+            if not art_id:
+                raise ValueError("invalid_artifact_id")
+            src_fp: Optional[Path] = None
+            mime_hint = ""
+            reg = None
+            if getattr(c, "project_runtime", None) is not None:
+                reg = getattr(c.project_runtime, "registry", None)
+            if reg is not None:
+                for ref in getattr(reg, "refs", ()) or ():
+                    if str(ref.get("artifact_id") or "") == art_id:
+                        cpath = str(ref.get("container_path") or "")
+                        rel = str(ref.get("rel_path") or "")
+                        mime_hint = str(ref.get("mime") or "")
+                        if cpath.startswith("/artifacts/") and hasattr(reg, "target"):
+                            cand = reg.target.artifacts / rel
+                        elif hasattr(reg, "target"):
+                            cand = reg.target.workspace / rel
+                        else:
+                            cand = None
+                        if cand is not None and cand.is_file():
+                            src_fp = cand
+                            break
+            if src_fp is None:
+                raise FileNotFoundError(
+                    f"Артефакт проекта {art_id} не найден в реестре текущей сессии (проверь api.list_project_artifacts())."
+                )
+            raw = await asyncio.to_thread(safe_read_workspace, src_fp, 55_000_000)
+            ext = _safe_fname(src_fp.suffix.lstrip("."), "bin")[:8] or "bin"
+            source_meta = {"kind": "artifact", "artifact_id": art_id, "orig_name": src_fp.name}
+            default_name = _safe_fname(src_fp.name, f"{art_id[:12]}.{ext}")
+
         elif kind == "avatar":
             from ..avatar_catalog import catalog_for
 
@@ -651,9 +686,92 @@ class SandboxBridgeMixin:
         if method == "web_inspect_image":
             return await self._do_web_inspect_image(str(args.get("url") or ""), question=str(args.get("question") or ""),
                                                     view=str(args.get("view") or "describe"))
+        if method == "list_project_artifacts":
+            reg = getattr(getattr(c, "project_runtime", None), "registry", None)
+            refs = list(getattr(reg, "refs", ()) or ()) if reg is not None else []
+            out_a = [
+                {
+                    "artifact_id": str(r.get("artifact_id") or ""),
+                    "path": str(r.get("container_path") or ""),
+                    "rel_path": str(r.get("rel_path") or ""),
+                    "kind": str(r.get("kind") or ""),
+                    "mime": str(r.get("mime") or ""),
+                    "bytes": int(r.get("bytes") or 0),
+                    "delivered": bool(r.get("delivered", False)),
+                    "author": str(r.get("author") or ""),
+                    "work_url": str(r.get("work_url") or r.get("source_url") or ""),
+                }
+                for r in refs
+            ]
+            return {"ok": True, "count": len(out_a), "artifacts": out_a}
+
+        if method == "check_chat_duplicates":
+            raw_items = args.get("items") or []
+            if isinstance(raw_items, str):
+                raw_items = [raw_items]
+            if not isinstance(raw_items, list):
+                raise ValueError("items должен быть списком путей /workspace или URL")
+            from ..media_gate import compute_dhash
+            results_dup: list[dict[str, Any]] = []
+            seen_local_sha: dict[str, int] = {}
+            seen_local_dh: list[tuple[int, int]] = []
+            max_ham = max(0, min(12, int(args.get("max_hamming") or 5)))
+            for idx_d, it in enumerate(raw_items[:40]):
+                s_it = str(it or "").strip()
+                if not s_it:
+                    continue
+                entry: dict[str, Any] = {"item": s_it, "already_in_chat": False, "duplicate_in_batch": False}
+                sha_d = ""
+                dh_d = ""
+                if s_it.startswith(("http://", "https://")):
+                    if getattr(c, "db", None) is not None and hasattr(c.db, "check_chat_visual_duplicate"):
+                        hit_u = await c.db.check_chat_visual_duplicate(c.chat_id, canonical_url=s_it, work_url=s_it, max_hamming=max_ham)
+                        if hit_u:
+                            entry["already_in_chat"] = True
+                            entry["chat_duplicate"] = hit_u
+                else:
+                    try:
+                        _fp_d, raw_d = self._read_ws_file(s_it, max_bytes=20 * 1024 * 1024)
+                        sha_d = hashlib.sha256(raw_d).hexdigest()
+                        dh_d = await asyncio.to_thread(compute_dhash, raw_d)
+                        entry["sha256"] = sha_d[:16]
+                        entry["dhash"] = dh_d
+                        if sha_d in seen_local_sha:
+                            entry["duplicate_in_batch"] = True
+                            entry["batch_dup_of_index"] = seen_local_sha[sha_d]
+                        else:
+                            seen_local_sha[sha_d] = idx_d
+                        if dh_d and len(dh_d) == 16:
+                            dh_i = int(dh_d, 16)
+                            if not entry["duplicate_in_batch"]:
+                                for prev_idx, prev_dh in seen_local_dh:
+                                    if (dh_i ^ prev_dh).bit_count() <= max_ham:
+                                        entry["duplicate_in_batch"] = True
+                                        entry["batch_dup_of_index"] = prev_idx
+                                        break
+                            seen_local_dh.append((idx_d, dh_i))
+                        if getattr(c, "db", None) is not None and hasattr(c.db, "check_chat_visual_duplicate"):
+                            hit_d = await c.db.check_chat_visual_duplicate(
+                                c.chat_id, sha256=sha_d, dhash=dh_d, max_hamming=max_ham,
+                            )
+                            if hit_d:
+                                entry["already_in_chat"] = True
+                                entry["chat_duplicate"] = hit_d
+                    except Exception as de:
+                        entry["error"] = str(de)[:120]
+                results_dup.append(entry)
+            fresh = [r["item"] for r in results_dup if not r.get("already_in_chat") and not r.get("duplicate_in_batch") and not r.get("error")]
+            return {"ok": True, "checked": len(results_dup), "fresh_count": len(fresh), "fresh_items": fresh, "results": results_dup}
+
         if method == "send_web_image":
+            urls_rpc = args.get("urls")
+            if isinstance(urls_rpc, list) and len(urls_rpc) >= 2:
+                return await self._do_send_web_album(
+                    [str(x) for x in urls_rpc if str(x).strip()][:20],
+                    caption=str(args.get("caption") or ""),
+                )
             return await self._do_send_web_image(
-                str(args.get("url") or ""),
+                str(args.get("url") or (urls_rpc[0] if isinstance(urls_rpc, list) and urls_rpc else "") or ""),
                 caption=str(args.get("caption") or ""),
                 save_to_vault=bool(args.get("save_to_vault", False)),
                 title=str(args.get("title") or ""),
@@ -1162,6 +1280,19 @@ class SandboxBridgeMixin:
                          model=model, requested_voice=explicit_v)
             if not ogg or (explicit_v and actual != voice):
                 return dict(facts, ok=False, error="voice_mismatch" if ogg else "empty_audio")
+            _v_rec = {
+                "provider": str(provider),
+                "voice_id": str(actual),
+                "requested_voice": str(explicit_v),
+                "model": str(model),
+                "url": (f"https://fish.audio/m/{actual}" if str(provider) == "fish" and str(actual) else ""),
+            }
+            _v_list = getattr(c, "synthesized_voices_in_turn", None)
+            if isinstance(_v_list, list) and not any(
+                x.get("provider") == _v_rec["provider"] and x.get("voice_id") == _v_rec["voice_id"]
+                for x in _v_list
+            ):
+                _v_list.append(_v_rec)
             workspace = bool(args.get("workspace_only"))
             raw_fn = args.get("filename")
             fname = str(raw_fn) if args.get("_canonical_filename") and raw_fn else _tts_filename(raw_fn, workspace, project_output)
@@ -1708,9 +1839,10 @@ class SandboxBridgeMixin:
                     "already_sent": True,
                     "error": f"Файл '{fp.name}' с таким же SHA-256 уже отправлен в этом ходе.",
                 }
-            if not is_voice and not c.chat.get("allow_nsfw", 0):
+            if not is_voice:
                 await self._assert_media_safe(data, label=f"repl:{fp.name}")
             img_mime = ""
+            is_raw_gif = False
             if not is_voice:
                 if data[:8] == b"\x89PNG\r\n\x1a\n":
                     img_mime = "image/png"
@@ -1718,13 +1850,38 @@ class SandboxBridgeMixin:
                     img_mime = "image/jpeg"
                 elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
                     img_mime = "image/webp"
+                elif data[:6] in (b"GIF87a", b"GIF89a"):
+                    is_raw_gif = True
+            # Auto-convert animated .gif to muted faststart H.264 MP4 when sent via send_file/send_photo
+            # (unless as_document=True), so Telegram plays it smoothly inline instead of a dead static document!
+            force_original = bool(args.get("as_document"))
+            if is_raw_gif and not force_original and not is_voice:
+                ff_g = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+                if Path(ff_g).is_file():
+                    with tempfile.TemporaryDirectory(prefix="slavik_gif2mp4_") as td_g:
+                        in_g = Path(td_g) / "in.gif"
+                        out_g = Path(td_g) / "out.mp4"
+                        in_g.write_bytes(data)
+                        proc_g = await asyncio.create_subprocess_exec(
+                            ff_g, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                            "-i", str(in_g), "-movflags", "+faststart", "-pix_fmt", "yuv420p",
+                            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-an", str(out_g),
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        try:
+                            await asyncio.wait_for(proc_g.wait(), timeout=25.0)
+                        except asyncio.TimeoutError:
+                            proc_g.kill()
+                        if proc_g.returncode == 0 and out_g.is_file() and out_g.stat().st_size > 256:
+                            data = out_g.read_bytes()
+                            fp = fp.with_suffix(".mp4")
+                            args = dict(args, as_gif=True)
             is_gif_video = (
-                method == "send_file"
+                method in ("send_file", "send_photo")
                 and not is_voice
                 and bool(args.get("as_gif", False))
                 and ((len(data) >= 8 and data[4:8] == b"ftyp") or fp.suffix.lower() in (".mp4", ".mov", ".m4v"))
             )
-            force_original = bool(browser_file and args.get("as_document"))
             is_doc_upload = (method == "send_file") and not is_voice and (force_original or not img_mime) and not is_gif_video
             if is_doc_upload and self.is_chat_docs_forbidden(c.chat_id):
                 return {
@@ -1732,7 +1889,7 @@ class SandboxBridgeMixin:
                     "docs_forbidden": True,
                     "error": (
                         "В этом чате администраторы Telegram запретили отправку файлов/документов (ChatSendDocsForbidden). "
-                        "НЕ вызывай send_file повторно и НЕ обещай прислать файл — отдай результат текстом или картинкой (send_photo)."
+                        "Доступна отправка текстом или картинкой (send_photo)."
                     ),
                 }
             # Check budget BEFORE sending, consume ONLY AFTER Telegram accepts the upload!
@@ -1852,7 +2009,7 @@ class SandboxBridgeMixin:
                         "docs_forbidden": True,
                         "error": (
                             "В этом чате администраторы Telegram запретили отправку файлов/документов (ChatSendDocsForbidden). "
-                            "НЕ повторяй send_file и НЕ обещай прислать файл — отдай результат текстом или картинкой (send_photo)."
+                            "Доступна отправка текстом или картинкой (send_photo)."
                         ),
                     }
                 if any(k in err_sig for k in ("chatsendmediaforbidden", "chat_send_media_forbidden", "chatsendphotosforbidden")):
@@ -1870,6 +2027,42 @@ class SandboxBridgeMixin:
                 mtype = "photo"
             from ..flight import record
             record("file.delivery", dict(sent_id=sent_id, format=mtype, name=bio_now.name, size=len(_data_snap), replaced=bool(_replace_mid)), artifact=f_sha, ok=bool(sent_id))
+            voices_used: list[dict[str, Any]] = []
+            _is_av_file = is_voice or fp.suffix.lower() in (AUDIO_EXTS | {".mp4", ".mov", ".mkv", ".webm"})
+            if _is_av_file:
+                _seen_vp: set[tuple[str, str]] = set()
+                for _vr in list(getattr(c, "synthesized_voices_in_turn", None) or ()):
+                    if isinstance(_vr, dict) and _vr.get("voice_id"):
+                        _k = (str(_vr.get("provider") or ""), str(_vr.get("voice_id") or ""))
+                        if _k not in _seen_vp:
+                            _seen_vp.add(_k)
+                            voices_used.append(dict(_vr))
+                _pr_rt = getattr(c, "project_runtime", None)
+                _pr_reg = getattr(_pr_rt, "registry", None) if _pr_rt is not None else None
+                if _pr_reg is not None and hasattr(_pr_reg, "list_artifacts"):
+                    try:
+                        for _ar in _pr_reg.list_artifacts():
+                            if isinstance(_ar, dict) and _ar.get("producer") == "voice" and _ar.get("voice_id"):
+                                _prov_a = str(_ar.get("provider") or "")
+                                _vid_a = str(_ar.get("voice_id") or "")
+                                if (_prov_a, _vid_a) not in _seen_vp:
+                                    _seen_vp.add((_prov_a, _vid_a))
+                                    voices_used.append({
+                                        "provider": _prov_a,
+                                        "voice_id": _vid_a,
+                                        "requested_voice": "",
+                                        "model": "",
+                                        "url": (f"https://fish.audio/m/{_vid_a}" if _prov_a == "fish" else ""),
+                                    })
+                    except Exception:
+                        pass
+            _voice_desc_suffix = ""
+            if voices_used:
+                _v_bits = [
+                    (f"{v['provider']}:{v['voice_id']}" + (f" ({v['url']})" if v.get("url") else ""))
+                    for v in voices_used[:8]
+                ]
+                _voice_desc_suffix = " | голоса: " + ", ".join(_v_bits)
             if mtype == "document":
                 sz_lbl = f"{len(_data_snap) / 1024.0:.1f} КБ" if len(_data_snap) >= 1024 else f"{len(_data_snap)} Б"
                 preview_ln = ""
@@ -1880,9 +2073,9 @@ class SandboxBridgeMixin:
                         preview_ln = next((ln.strip() for ln in txt_p.splitlines() if ln.strip()), "")[:140]
                     except Exception:
                         preview_ln = ""
-                saved_desc = f"файл: {bio_now.name} ({sz_lbl})" + (f" | {preview_ln}" if preview_ln else "")
+                saved_desc = f"файл: {bio_now.name} ({sz_lbl})" + (f" | {preview_ln}" if preview_ln else "") + _voice_desc_suffix
             else:
-                saved_desc = f"Из браузера ({bio_now.name})" if browser_file else f"Создано в python_repl ({bio_now.name})"
+                saved_desc = (f"Из браузера ({bio_now.name})" if browser_file else f"Создано в python_repl ({bio_now.name})") + _voice_desc_suffix
             if _replace_mid > 0 and getattr(c, "db", None) is not None and hasattr(c.db, "update_message_media_desc"):
                 try:
                     await c.db.update_message_media_desc(c.chat_id, int(sent_id), saved_desc)
@@ -1890,6 +2083,17 @@ class SandboxBridgeMixin:
                     pass
             else:
                 await self._record_bot_media(sent_id, mtype, saved_desc, caption=cap or "")
+            if img_mime and sent_id and getattr(c, "db", None) is not None and hasattr(c.db, "record_chat_visual"):
+                try:
+                    from ..media_gate import compute_dhash
+                    dh_sp = await asyncio.to_thread(compute_dhash, _data_snap)
+                    await c.db.record_chat_visual(
+                        c.chat_id, msg_id=int(sent_id), thread_id=int(c.delivery_topic or c.thread_id or 0),
+                        sender_id=0, is_bot=True,
+                        sha256=hashlib.sha256(_data_snap).hexdigest(), dhash=dh_sp,
+                    )
+                except Exception:
+                    pass
             # Non-blocking async L0 media_desc enrichment (v5.1: NEVER stalls send_photo RPC synchronously!)
             if not browser_file and img_mime and c.llm is not None and len(_data_snap) <= 6_000_000 and sent_id:
                 async def _bg_describe_sent(_sid: int = int(sent_id), _raw: bytes = _data_snap, _mime: str = img_mime, _bname: str = bio_now.name) -> None:
@@ -1932,13 +2136,16 @@ class SandboxBridgeMixin:
                 # v6.0 Artifact Versioning: persist exact recipe_code & file_path for future surgical revisions!
                 if not browser_file and c.memory_engine is not None:
                     try:
+                        _art_meta: dict[str, Any] = {"filename": bio_now.name, "media_type": mtype, "bytes": len(_data_snap), "owner_only": bool(c.is_owner)}
+                        if voices_used:
+                            _art_meta["voices_used"] = voices_used[:12]
                         await c.memory_engine.record_artifact_version(
                             chat_id=c.chat_id,
                             artifact_key=fp.stem[:64] or "artifact",
                             file_path=_ws_path_snap,
                             recipe_code=_recipe_snap,
                             msg_id=int(sent_id),
-                            meta={"filename": bio_now.name, "media_type": mtype, "bytes": len(_data_snap), "owner_only": bool(c.is_owner)},
+                            meta=_art_meta,
                         )
                     except Exception as ae:
                         log.warning("record_artifact_version failed: %s", ae)
@@ -1961,7 +2168,7 @@ class SandboxBridgeMixin:
                 out_send["replaced_msg_id"] = int(sent_id)
             return out_send
 
-        if method == "list_artifacts":
+        if method == "list_project_artifacts":
             if c.memory_engine is None:
                 return []
             return await c.memory_engine.list_artifact_versions(
@@ -2360,8 +2567,7 @@ class SandboxBridgeMixin:
                     total_bytes += len(data)
                     if total_bytes > max_album_bytes:
                         raise ValueError(f"Суммарный размер альбома превышает {max_album_bytes // (1024 * 1024)} МБ")
-                    if not c.chat.get("allow_nsfw", 0):
-                        await self._assert_media_safe(data, mime=m_mime, label=f"album:{fp.name}")
+                    await self._assert_media_safe(data, mime=m_mime, label=f"album:{fp.name}")
                     b = io.BytesIO(data)
                     b.name = _safe_fname(fp.name, "clip.mp4" if m_kind == "video" else "img.png")
                     bios.append(b)
@@ -2444,6 +2650,18 @@ class SandboxBridgeMixin:
                     aid, m_t, f"{lbl_a} ({idx_a + 1}/{len(ids)}: {names[idx_a] if idx_a < len(names) else 'item'})",
                     caption=(cap or "") if idx_a == 0 else "",
                 )
+                if m_t == "photo" and idx_a < len(bios) and getattr(c, "db", None) is not None and hasattr(c.db, "record_chat_visual"):
+                    try:
+                        from ..media_gate import compute_dhash
+                        raw_ab = bios[idx_a].getvalue()
+                        dh_ab = await asyncio.to_thread(compute_dhash, raw_ab)
+                        await c.db.record_chat_visual(
+                            c.chat_id, msg_id=int(aid), thread_id=int(c.delivery_topic or c.thread_id or 0),
+                            sender_id=0, is_bot=True,
+                            sha256=hashlib.sha256(raw_ab).hexdigest(), dhash=dh_ab,
+                        )
+                    except Exception:
+                        pass
             c.sent_media_in_turn = True
             if cap:
                 c.sent_media_caption_in_turn = True
@@ -2703,7 +2921,7 @@ class SandboxBridgeMixin:
                 target_dir.mkdir(parents=True, exist_ok=True)
                 for idx_f, src_f in enumerate(dl_g["files"], 1):
                     raw_f = await asyncio.to_thread(src_f.read_bytes)
-                    if not allow_nsfw_g and self._sniff_img_bytes(raw_f)[0]:
+                    if self._sniff_img_bytes(raw_f)[0]:
                         try:
                             await self._assert_media_safe(raw_f, mime=mimetypes.guess_type(src_f.name)[0] or "", label=f"gallery:{src_f.name}")
                         except Exception:
@@ -2724,6 +2942,7 @@ class SandboxBridgeMixin:
                 "skipped_safety": skipped_safety,
                 "backend": dl_g.get("backend", "gallery-dl"),
                 "ready_for_send_album": 2 <= len(saved_paths) <= 10,
+                **({k: dl_g[k] for k in ("author", "author_url", "work_url", "title") if dl_g.get(k)}),
             }
 
         if method in ("fetch_file", "download_file"):
