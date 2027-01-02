@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:d2c61b162b6f7f517800dfba0b8b11f15de26f4bef7c4ef2328c8df4a47d2929",
+  "pageVersion": "sha256:8494ff5a83316346b4632362382f99111b8c8f0e25728f1c7d005b1a283fb1fb",
   "claims": [
     {
       "id": "claim_e86a91e2be32414caf3d6afe4bcd00e7",
@@ -524,23 +524,23 @@
     },
     {
       "id": "claim_d87e684d68294ecda015dc50fc69783f",
-      "statement": "Мультимодельная музыкальная студия поддерживает 6 моделей NanoGPT (google/lyria-4, google/lyria-3.5 с image_url, ACE-Step-v1.5-XL-Turbo в режимах text/cover/repaint/extend с защитой steps 10..20 и контролем strength, yue2-3b/music-to-music, minimax/music-cover и minimax/music-3), временную HTTPS-загрузку референсов через tmpfile.link/tmpfiles.org, авто-роутинг по задаче и автоматический fallback с OpenRouter при HTTP 402; изоляция/удаление отдельных стемов выполняется через OpenRouter Lyria 4.",
+      "statement": "Мультимодельная музыкальная студия поддерживает сфокусированную четвёрку NanoGPT (google/lyria-4 для генерации, ACE-Step-v1.5-XL-Turbo в режимах text/cover/repaint/extend с защитой steps 10..20 и контролем strength, yue2-3b/music-to-music и minimax/music-cover), временную HTTPS-загрузку референсов через tmpfile.link/tmpfiles.org, авто-роутинг по задаче и автоматический fallback с OpenRouter при HTTP 402; изоляция/удаление отдельных стемов выполняется через OpenRouter Lyria 4.",
       "evidence": [
         {
           "resource": "repo://slavik_bot/config.py#L40-L44",
           "version": "repo-lines-v1:sha256:9670a854b14a2dc6836861ddb745b36119c32ba0a021d0729d302b4e5f5ce411:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjdlNmI1NjM2Yjk2YWI3NzY2YzAwODA1YWViZTgxYzRjMjQ0ZDA4NDIxNWFhNDcwMGYxNDdlOWU4YzkwNzUzYSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiY2RjMzE4NzVjOTYzNTM1ZDliYzA1NGY2ZWI1ZDliM2QzNmU3ZTRhMmQxZmE0YjAwYWJkZWI5OTE5YWY5MTc5NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMDg3MGM3ZDFhMGI4OWVjNzVmNmFjYWQ2OWEyZDI1ZTllYzJiMGJiYTY5M2YzNTFiMDkwNDk1MjM4NDdkNzkzMSJ9"
         },
         {
-          "resource": "repo://slavik_bot/music_studio.py#L1762-L1855",
-          "version": "repo-lines-v1:sha256:a6d83f8da0e69dd5725a655d75420dae7802cea4146e6536e03016e873ba4b4a:eyJzZWxlY3RlZExpbmVDb3VudCI6OTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5MTA5YTM5NDBlMWNjODA3ZDRmMTgxMmRhYjFkMGM5NTExMzQ0OWZkZWNiYmJhOTAyZDllMGNhNGM1ODEzMTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIxYTljZTUxY2FmNmNjMTBmZWZmM2FiMmNjODI4ODY2ZWM1MGFiYzhmNDkwMmNlNTI2ZDIwMDBjNWMxNmEzZmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc4M2IzMjRmMDA1YmE1ZmI2ZGI1NDk1Y2FiMGRlOWJhM2JhMmZmYzdjOGExY2ZlY2QyOGFlYTQ3YjllMWE0NjIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU2MzQ3YTdkYmMzZjQ4NjVhZDQ4YTIwYWU2OGM0ODQ2NjRlZDY4M2UxMzNiNTU3ODlhNjk1MWYwNDljNGVjOWIifQ"
+          "resource": "repo://slavik_bot/music_studio.py#L1653-L1745",
+          "version": "repo-lines-v1:sha256:ba8884ad16060d7167bb34b0b8e3122c8587d41e53c8078c5605dce394b529c3:eyJzZWxlY3RlZExpbmVDb3VudCI6OTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5MTA5YTM5NDBlMWNjODA3ZDRmMTgxMmRhYjFkMGM5NTExMzQ0OWZkZWNiYmJhOTAyZDllMGNhNGM1ODEzMTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAzMmYzZWY0OTFkODU3OTZmZmIyZDRhYjM5ZDJlYWE1OTg1MTQ1MWFlN2YzMTQ4ZmViMTcxMzQ5YWY5YThmMmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRmZWI4YTIwMDY5OGMzYjEwNDVmZDE2ZTRjMmM4YmZmNDkzNTE1ZTZmMGQ2OTdiOGY3NTk2MGMwNzA4ZjkwNDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU5N2YyY2QwNDNiZTIwMjM1OTFjMjcyYmMxMDMxZDdjYzViYjNiYTkzNWEzNGU1NDA1Yzc2MmYxNzM4YWQ4OWMifQ"
         },
         {
-          "resource": "repo://slavik_bot/music_studio.py#L305-L312",
+          "resource": "repo://slavik_bot/music_studio.py#L293-L300",
           "version": "repo-lines-v1:sha256:d80144c65b11aebdc2c89094d3ecec5af7827346e61e9494684b8dfe7f6accdf:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDE3ZjE4ZGJhMGQ0OTNiN2I4NjlkNDRiN2JlYjc1YzNhODk0YTUxNmZmZDA1YzUxNDIxNzMxNWI4ZDY4NjQyOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMDlmOTMwODNjMTk3MTIxYjk4MjcwMGJhOGFmYWJkMTcyMmNmMWQzZTc0MDQ1MDllODBlZmEyNzI0N2Y2MmYwNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjI3ODg3YWY4MzM5MjMzNmM0Yjc1Y2M3MTAxOWQ1ZDNiOGJhYjY0NTIzMzkzNWM2MjkwNjVkY2NjMzc3YWEzOCJ9"
         },
         {
-          "resource": "repo://slavik_bot/music_studio.py#L560-L1072",
-          "version": "repo-lines-v1:sha256:fd7788bc4e2cb6e5b99b6d765087e2e5a0374fe9838ca1f325a16bdddbf1dd24:eyJzZWxlY3RlZExpbmVDb3VudCI6NTEzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI2ZjlkNDI1MTMxYjM0YTAxY2QwZTJkMDgyOGYyOWY5YjhjMGNiNTVkZTlmNDkyMzJlNzNjZGVmN2Q3NjhhYzQ5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIxYTM1NzZmMjA4MzdkOTc1N2I1NDk5NTc1Njc2N2UzM2NiNjJmMjc2MDZjNjFlNGU1MGE0ZjhkY2I2ZjVlMjkxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjNWMzYjkzYjEyODhiNTE1ZGE5NTVhZDAxMGM4ZjAyMTRhMDgzYzQ0ZjAzNmIxYWU2NDI5NjZlMjM0MDY0NTM5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJmOTkzNDg4ZDhlMTY3Y2RjMDk4YWM1N2ZjNzUyMTBjMjQ1MjBjZTg2NTUxZDczMWQ4NjYwZDhiNGJmMzk3MmQ2In0"
+          "resource": "repo://slavik_bot/music_studio.py#L548-L1045",
+          "version": "repo-lines-v1:sha256:d2037eb731c81d1881b99d9bfbe6771b6cf707d86337bc35309c0d87434af3e8:eyJzZWxlY3RlZExpbmVDb3VudCI6NDk4LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI2ZjlkNDI1MTMxYjM0YTAxY2QwZTJkMDgyOGYyOWY5YjhjMGNiNTVkZTlmNDkyMzJlNzNjZGVmN2Q3NjhhYzQ5IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwNmIxNTI5OGRiZDFmMTAxMDVlY2E1YzliNmZlMWRiODliYmM2MTI1OGYxMTQ1N2NjZWYzM2FkNzdmNmUxNmFiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiJjNWMzYjkzYjEyODhiNTE1ZGE5NTVhZDAxMGM4ZjAyMTRhMDgzYzQ0ZjAzNmIxYWU2NDI5NjZlMjM0MDY0NTM5IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI1YzhkYzI5NjJiOTRmNGRkZDAyMTc5ZjliZDFhMWVhNzcyNjRkNGI4MDQ2ZGQ2ZTE2MmZlNTdiM2E1ZDRmZjEyIn0"
         }
       ]
     },
@@ -584,15 +584,15 @@
     },
     {
       "id": "claim_472b166e854d4732b1b861e26b98b8a5",
-      "statement": "pricing.py содержит тарифы всех музыкальных моделей NanoGPT (lyria-4, lyria-3.5, ACE-Step-v1.5-XL-Turbo, yue2-3b/music-to-music, minimax/music-cover, minimax/music-3), gpt-6.3-astra и gpt-image-2.6, включает generate_music в _HEAVY_LATENCY_TOOLS, оценивает slow_turn по ttfr_ms с отдельным флагом slow_epilogue и не помечает как direct_silent_opt_out короткие реплики (<=10 символов) и дедупликацию после ожидания очереди (>=5 с).",
+      "statement": "pricing.py содержит тарифы музыкальных моделей NanoGPT (lyria-4, ACE-Step-v1.5-XL-Turbo, yue2-3b/music-to-music, minimax/music-cover), gpt-6.3-astra и gpt-image-2.6, включает generate_music в _HEAVY_LATENCY_TOOLS, оценивает slow_turn по ttfr_ms с отдельным флагом slow_epilogue и не помечает как direct_silent_opt_out короткие реплики (<=10 символов) и дедупликацию после ожидания очереди (>=5 с).",
       "evidence": [
         {
-          "resource": "repo://slavik_bot/pricing.py#L295-L475",
+          "resource": "repo://slavik_bot/pricing.py#L292-L472",
           "version": "repo-lines-v1:sha256:9a2f9893ddd126e679f91ebaab939c2352e97efb7ae458d36e78f8334751c06f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI2ZmUwMDkxNzhiNzkxZmFlOWI2NGQyOWUzOGI4MjdiY2M5NmE5ZTA0N2VkMTJlNTliYWQ3NWJkMjg2M2M3YjEwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3OTNlNzRjZjFlNTc5Yjk0NDJkMjY0ZmY5YmM1NzY2ODM3ZmY1NGMwMzg5ODZjZDFiMmEyZmMwMzc4MjQ5ZDI5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI5ZDBiZTMxNGI0ODkyZDYwZmI0MjM5YWU3M2JmZWI2YjBjYjQxZDk2Njk4NGRlOTZmZTM0NTBmM2Q2NDAzNTgxIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI0OTY3Y2U0NGIyMTJlOGFjYTUzMDU5YmJjMmFiNTEwZjdmOWJjMzE2MmUzMDJhYmE4YzdjMTVlMjc5ZDBiYTFmIn0"
         },
         {
-          "resource": "repo://slavik_bot/pricing.py#L84-L100",
-          "version": "repo-lines-v1:sha256:4df2732ea54717fc430bec5f8275e3e29f5fb61ac68f0ba89b871099efd279ec:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhYjI0MTkzZjFjZTM2YjQ4MGZkM2Q3ZTI0MzdmZjcyNWViZjRiYjQzZWZmZDQ4MWZhOWVhYmZlNDQ2MjMwMmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdhZGJhZGNhMzE5YjA1MGY2MzczYmFlMGYyYWNjZmU1NzUxNThlN2FlYWI2ZWRkZDg4Y2M3N2U5Yjg1MWVmNjEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJkN2ExN2FlNDdhNWYyMmI5NDA2YTg2Yjg5MTNmOTIwYzczMDk2NjY1NTliMGQ2OGJkNDMzYWM1NzZkYTUwOWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjViOGI3NGVmMzhhOGJlOTZhNWJiZmFiN2QzMjBmMjJjMTBhZWE3YTU2ODRjM2M5ZTFlNTlmNDE0Y2EzMGUyMDQifQ"
+          "resource": "repo://slavik_bot/pricing.py#L84-L97",
+          "version": "repo-lines-v1:sha256:51bf7f6475d7af27132f396d9b4f65816bfb266f7ed37004b1c2f22ff0cb92cf:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhYjI0MTkzZjFjZTM2YjQ4MGZkM2Q3ZTI0MzdmZjcyNWViZjRiYjQzZWZmZDQ4MWZhOWVhYmZlNDQ2MjMwMmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdhZGJhZGNhMzE5YjA1MGY2MzczYmFlMGYyYWNjZmU1NzUxNThlN2FlYWI2ZWRkZDg4Y2M3N2U5Yjg1MWVmNjEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJkN2ExN2FlNDdhNWYyMmI5NDA2YTg2Yjg5MTNmOTIwYzczMDk2NjY1NTliMGQ2OGJkNDMzYWM1NzZkYTUwOWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjViOGI3NGVmMzhhOGJlOTZhNWJiZmFiN2QzMjBmMjJjMTBhZWE3YTU2ODRjM2M5ZTFlNTlmNDE0Y2EzMGUyMDQifQ"
         }
       ]
     },
@@ -617,6 +617,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2027-01-02T10:42:08.814Z"
+    "at": "2027-01-02T10:51:06.069Z"
   }
 }

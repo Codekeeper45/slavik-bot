@@ -1,7 +1,7 @@
 ---
 type: "Механизм"
 title: "LLM-модели, голос, музыкальная студия и StyleCoach"
-description: "Маршруты LLMClient (OpenCode Go, CliProxy, OpenRouter, custom/*, NanoGPT), приоритет opencode-go/muse-ember-1.1 для vision, дуэт GPT ↔ GLM с 18+ защитой StyleCoach, мультимодельная музыкальная студия NanoGPT + OpenRouter (Lyria 4, Lyria 3.5 image_to_music, ACE-Step, Yue2, MiniMax Cover/3 и лимит 3 песни/день), голосовой контур Fish/Gemini/STT/Shazam и прайсинг с TTFR-телеметрией."
+description: "Маршруты LLMClient (OpenCode Go, CliProxy, OpenRouter, custom/*, NanoGPT), приоритет opencode-go/muse-ember-1.1 для vision, дуэт GPT ↔ GLM с 18+ защитой StyleCoach, мультимодельная музыкальная студия NanoGPT + OpenRouter (Lyria 4, ACE-Step, Yue2, MiniMax Cover и лимит 3 песни/день), голосовой контур Fish/Gemini/STT/Shazam и прайсинг с TTFR-телеметрией."
 tags:
   - llm
   - decision-1
@@ -17,7 +17,7 @@ tags:
   - safety
 verified:
   - by: openwiki/0.9.0
-    at: 2027-01-02T10:42:08.814Z
+    at: 2027-01-02T10:51:06.069Z
 sources:
   - id: openwiki-source-49d7f243b2f8cc493553bb43
     resource: repo://scripts/pre_deploy_check.py
@@ -87,7 +87,7 @@ sources:
     resource: repo://tests/test_peak8.py
   - id: openwiki-source-fa5cf57af13032f516c18c2a
     resource: repo://tests/test_v400_wave2_dm_and_helium_fallback.py
-generated: { by: "antigravity", at: "2027-01-02T10:42:08.814Z" }
+generated: { by: "antigravity", at: "2027-01-02T10:51:06.069Z" }
 ---
 
 # Маршрутизация моделей и голос Славика
@@ -251,17 +251,15 @@ flowchart TD
 
 ## Мультимодельная музыкальная студия (NanoGPT + OpenRouter) и обновления v43
 
-### Генерация, каверы, редакция и музыка по картинке (`slavik_bot/music_studio.py`, `config.py`, `web_ui.html`)
+### Генерация, каверы и редакция песен (`slavik_bot/music_studio.py`, `config.py`, `web_ui.html`)
 - `Settings` поддерживает `NANOGPT_API_KEY` и `NANOGPT_BASE_URL` (по умолчанию `https://api.nano-gpt.com/api/v1`), а `music_studio.offered(settings, chat)` активирует студию при наличии либо `nanogpt_api_key`, либо `openrouter_api_key` (если `allow_music=1`).
-- **Шесть моделей NanoGPT в едином диспетчере `MusicStudio.call_nanogpt_music()`:**
+- **Четыре модели NanoGPT в едином диспетчере `MusicStudio.call_nanogpt_music()`:**
   - `nanogpt/google/lyria-4` (`POST /api/v1/audio/speech`, `$0.11`) — флагманская генерация новых песен с нуля до 5 минут;
-  - `nanogpt/google/lyria-3.5` (`POST /api/tts` с `image_url`, `$0.11`) — генерация саундтрека/песни по картинке (`ref_image_msg_id`, `ref_image_media_id`, `ref_image_url`, `ref_image_workspace_path`);
   - `nanogpt/ACE-Step-v1.5-XL-Turbo` (`POST /api/tts` -> `202` + опрос `GET /api/tts/status`, `~$0.005`) — быстрый и точный аудио-кавер (`cover`, в т.ч. треков с вокалом!), репейнт участка (`inpaint`/`repaint` через `repainting_start`/`repainting_end`), продление концовки (`extend`) и допись интро (`prepend`), с контролем `strength` (0..1), защитой `steps` в диапазоне `10..20` (обход ошибки сервера `TTS_INVALID_STEPS` при `steps < 10`), `bpm`, `key_scale`, `time_signature`, `vocal_language`, `lyrics` и `seed`;
   - `nanogpt/yue2-3b/music-to-music` (`POST /api/tts`, `$0.15`) — полная вокальная перепевка / кавер с новым или переведённым текстом (обязательно требует `lyrics` + `audio` + `style`);
-  - `nanogpt/minimax/music-cover` (`POST /api/tts`, `$0.15`) — жанровый трансфер стиля с сохранением мелодии (`audio` + `text`);
-  - `nanogpt/minimax/music-3` (`POST /api/tts`, `$0.15`) — альтернативная text-to-music генерация.
-- **Эфемерный HTTPS-аплоадер и источники референсов:** для audio-to-audio / image-to-music моделей NanoGPT, требующих публичный HTTPS URL, `_upload_ephemeral_file()` загружает нормализованный локальный MP3/WAV (или картинку) на `tmpfile.link` с резервом на `tmpfiles.org` (а `.ogg`-треки предварительно перекодирует в MP3). `_prepare_instrumental_ref()` принимает сообщение из чата (`ref_message_id`), внешнюю ссылку (`ref_url` — YouTube/SoundCloud/TikTok/MP3 через `video_studio.download_external_media`), `ref_media_id`, `ref_workspace_path` или прошлый `track_id`/`ref_track_id`.
-- **Авто-роутинг и квота 3 песни/день:** при `model='auto'` `execute_tool()` выбирает `lyria-3.5` при передаче картинки, настроенную модель (`lyria-4`) для `generate`, `ACE-Step-v1.5-XL-Turbo` для `cover` и NanoGPT-правок (`edit`, `style_reference`, `direct_arrange`), а OpenRouter `google/lyria-4` — для изоляции/замены отдельных стемов при наличии `thought_signature` и ключа OpenRouter (с автоматическим fallback на NanoGPT при `HTTP 402`). Базовый дневной лимит песен повышен до **3 песен/день на участника** во всех чатах и ЛС (`db_schema.py`, `quotas.py`, `dm_bridge.py`, `commands.py`, `web_ui.html`); каталог `MUSIC_MODELS` в веб-панели включает все 6 моделей NanoGPT.
+  - `nanogpt/minimax/music-cover` (`POST /api/tts`, `$0.15`) — жанровый трансфер стиля с сохранением мелодии (`audio` + `text`).
+- **Эфемерный HTTPS-аплоадер и источники референсов:** для audio-to-audio моделей NanoGPT, требующих публичный HTTPS URL, `_upload_ephemeral_file()` загружает нормализованный локальный MP3/WAV на `tmpfile.link` с резервом на `tmpfiles.org` (а `.ogg`-треки предварительно перекодирует в MP3). `_prepare_instrumental_ref()` принимает сообщение из чата (`ref_message_id`), внешнюю ссылку (`ref_url` — YouTube/SoundCloud/TikTok/MP3 через `video_studio.download_external_media`), `ref_media_id`, `ref_workspace_path` или прошлый `track_id`/`ref_track_id`.
+- **Авто-роутинг и квота 3 песни/день:** при `model='auto'` `execute_tool()` выбирает настроенную модель (`lyria-4`) для `generate`, `ACE-Step-v1.5-XL-Turbo` для `cover` и NanoGPT-правок (`edit`, `style_reference`, `direct_arrange`), а OpenRouter `google/lyria-4` — для изоляции/замены отдельных стемов при наличии `thought_signature` и ключа OpenRouter (с автоматическим fallback на NanoGPT при `HTTP 402`). Базовый дневной лимит песен повышен до **3 песен/день на участника** во всех чатах и ЛС (`db_schema.py`, `quotas.py`, `dm_bridge.py`, `commands.py`, `web_ui.html`); каталог `MUSIC_MODELS` в веб-панели включает эти 4 модели NanoGPT и OpenRouter `google/lyria-4`.
 - **Обучение агента:** скиллы `skills/lyria_music_studio.md` и `skills/songwriting_and_genres.md`, схема `TOOL_SCHEMA` (`generate_music`) и матрица в `persona.py` описывают выбор моделей, калибровку `strength`/`steps`, правила написания текстов в ритм кавера/пародии и цепочки правок через `send_to_chat=False`.
 
 ### Приоритет Vision, фоновый fallback, StyleCoach 18+, Shazam и прайсинг (`v43`)
@@ -269,7 +267,7 @@ flowchart TD
 - **Быстрый фоновый fallback (`llm_chat.py`):** в `custom_bg_fast_fb` первым идёт нестрогий рабочий `custom/deepseek-v4.1-flash-1214`, а уже за ним `custom/gpt-6-luna` и `custom/glm-5.3-flash`.
 - **StyleCoach 18+ и очистка мотивов (`style_coach.py`):** в `pick_style_coach_model(..., allow_nsfw=True)` переключение на `IHKDEV_TEXT_CHAIN` выполняется только для строгих моделей (`gemini`, `helium`, `google/`, `claude`, `gpt-6-*`); быстрые нестрогие модели вроде `opencode-go/deepseek-v4.1-flash-fast` сохраняются без подмены. В `detect_overused_bot_motifs()` URL предварительно вырезаются (`_MOTIF_URL_RE`), чтобы `https` не помечался как повторяющийся мотив.
 - **Закрытие HTTP-сессий Shazam (`media_identify.py`):** `identify_audio_track()` гарантированно закрывает `shazam.http_client` и вложенную aiohttp-сессию в блоке `finally`, устраняя утечки `Unclosed client session`.
-- **Прайсинг и TTFR-телеметрия (`pricing.py`, `turn_epilogue.py`):** в `DEFAULT_MODEL_PRICING` добавлены тарифы `nanogpt/google/lyria-4`, `nanogpt/google/lyria-3.5`, `nanogpt/ACE-Step-v1.5-XL-Turbo`, `nanogpt/yue2-3b/music-to-music`, `nanogpt/minimax/music-cover`, `nanogpt/minimax/music-3`, `gpt-6.3-astra`, `gpt-image-2.6`, `gpt-image-2.6-flare`, `opencode-go/deepseek-v4.1-flash-fast`, `custom/gemini-4-helium`. Расширен `_HEAVY_LATENCY_TOOLS` (включая `generate_music`); `evaluate_turn_anomalies()` оценивает `slow_turn` по `ttfr_ms` (вынося медленный эпилог `>= 5 с` в отдельный флаг `slow_epilogue`) и не поднимает ложный `direct_silent_opt_out` на коротких репликах (`<= 10` символов) и дедупликации после ожидания очереди (`>= 5 с`).
+- **Прайсинг и TTFR-телеметрия (`pricing.py`, `turn_epilogue.py`):** в `DEFAULT_MODEL_PRICING` добавлены тарифы `nanogpt/google/lyria-4`, `nanogpt/ACE-Step-v1.5-XL-Turbo`, `nanogpt/yue2-3b/music-to-music`, `nanogpt/minimax/music-cover`, `gpt-6.3-astra`, `gpt-image-2.6`, `gpt-image-2.6-flare`, `opencode-go/deepseek-v4.1-flash-fast`, `custom/gemini-4-helium`. Расширен `_HEAVY_LATENCY_TOOLS` (включая `generate_music`); `evaluate_turn_anomalies()` оценивает `slow_turn` по `ttfr_ms` (вынося медленный эпилог `>= 5 с` в отдельный флаг `slow_epilogue`) и не поднимает ложный `direct_silent_opt_out` на коротких репликах (`<= 10` символов) и дедупликации после ожидания очереди (`>= 5 с`).
 
 ## Связанные страницы
 - [Глобальная архитектура и карта подсистем Slavik Bot](../architecture/system-map.md)
