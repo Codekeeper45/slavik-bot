@@ -1072,6 +1072,10 @@ const VISION_MODEL_RE = /(?:gemini|gpt-4o|gpt-5|gpt-6|o3|o4|claude|qwen|grok|kim
 const MUSIC_MODELS = [
   'nanogpt/google/lyria-4',
   'nanogpt/google/lyria-3.5',
+  'nanogpt/ACE-Step-v1.5-XL-Turbo',
+  'nanogpt/yue2-3b/music-to-music',
+  'nanogpt/minimax/music-cover',
+  'nanogpt/minimax/music-3',
   'openrouter/google/lyria-4',
   'openrouter/google/lyria-3.5',
   'openrouter/google/lyria-3-clip-preview',
@@ -1651,7 +1655,7 @@ function chatBodyHtml(c, name, ctxOn, ctxThrPct) {
         <h3 class="grp">За день на человека</h3>
         ${numRowHtml(`cudm_${cid}`, 'Сообщений', c.user_daily_msg_limit ?? 10, { max: 1000 })}
         ${numRowHtml(`cuda_${cid}`, 'Артов', c.user_daily_art_limit ?? 2, { max: 200 })}
-        ${numRowHtml(`cudmus_${cid}`, 'Песен', c.user_daily_music_limit ?? 1, { max: 50 })}
+        ${numRowHtml(`cudmus_${cid}`, 'Песен', c.user_daily_music_limit ?? 3, { max: 50 })}
       </div>
       <div class="chat-cube-rail">
         <h3 class="grp">Как считать</h3>

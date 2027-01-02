@@ -309,7 +309,7 @@ async def test_lyria4_full_lifecycle_generate_multiturn_edit_ref_and_quotas(tmp_
             summary_row={}, matched_lore=[],
             recent_music_tracks=await db.list_recent_music_tracks(cid, limit=3),
         )
-        assert "НЕДАВНИЕ ПЕСНИ LYRIA 4" in dyn and "Night Drive" in dyn
+        assert "НЕДАВНИЕ ПЕСНИ СТУДИИ" in dyn and "Night Drive" in dyn
 
         # 6. Non-owner quota & allow_music=0 gating
         tc_u = ToolContext(

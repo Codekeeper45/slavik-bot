@@ -54,7 +54,7 @@ TZ_LOCAL = timezone(timedelta(hours=5))
 # Separate DM base limits (Option A2: mirrors normal group FREE base, strictly separate counter & no group throttle)
 DM_DEFAULT_BASE_MSG = 24
 DM_DEFAULT_BASE_ART = 6
-DM_DEFAULT_BASE_MUSIC = 1
+DM_DEFAULT_BASE_MUSIC = 3
 
 # In-memory live membership cache: user_id -> (monotonic_ts, set_of_group_chat_ids)
 _COMMON_CHATS_CACHE: dict[int, tuple[float, set[int]]] = {}
@@ -93,7 +93,7 @@ def is_native_vision_enabled(chat: Optional[dict[str, Any]]) -> bool:
 
 
 async def get_dm_base_limits(db: Any) -> tuple[int, int, int]:
-    """Read configurable base FREE limits for DMs from settings (defaults: 24 msg, 6 art, 1 music)."""
+    """Read configurable base FREE limits for DMs from settings (defaults: 24 msg, 6 art, 3 music)."""
     if db is None or not hasattr(db, "get_setting"):
         return DM_DEFAULT_BASE_MSG, DM_DEFAULT_BASE_ART, DM_DEFAULT_BASE_MUSIC
 

@@ -710,7 +710,7 @@ class CommandHandler:
                 await _reply(f"Задал дневной лимит картинок <b>{val}</b>:\n{st}")
             else:
                 raw_mu = chat.get("user_daily_music_limit")
-                base_mu = (1 if raw_mu is None else max(0, int(raw_mu))) * max(1, int(spec.get("music_mult", 1)))
+                base_mu = (3 if raw_mu is None else max(0, int(raw_mu))) * max(1, int(spec.get("music_mult", 1)))
                 await self.db.set_subscription(chat_id, target_id, eff_tier, exp, cur_bm, cur_ba, bonus_music=val - base_mu)
                 st = await self.quotas.format_user_status(chat_id, target_id)
                 await _reply(f"Задал дневной лимит песен Lyria <b>{val}</b>:\n{st}")
@@ -1705,7 +1705,7 @@ class CommandHandler:
             raw_mu = chat.get("user_daily_music_limit")
             base_m = (24 if is_dm_sub else 10) if raw_m is None else max(0, int(raw_m))
             base_a = (6 if is_dm_sub else 2) if raw_a is None else max(0, int(raw_a))
-            base_mu = 1 if raw_mu is None else max(0, int(raw_mu))
+            base_mu = 3 if raw_mu is None else max(0, int(raw_mu))
             tier_bits = [
                 f"<b>{k.upper()}</b> — x{TIER_SPECS[k]['msg_mult']} сообщ., x{TIER_SPECS[k]['art_mult']} арт."
                 for k in TIER_ORDER if k != "free"

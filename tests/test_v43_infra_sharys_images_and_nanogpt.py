@@ -674,3 +674,333 @@ async def test_v43_voice_provenance_recorded_and_recalled_in_artifact_history(tm
         assert "https://fish.audio/m/abc123def456" in raw
     finally:
         await db.close()
+
+
+# ---------------------------------------------------------------------------
+# Wave 5: Multi-Model NanoGPT Music Studio (ACE-Step, Yue2, MiniMax Cover, Lyria 3.5) + 3-song limit
+# ---------------------------------------------------------------------------
+
+def test_v43_music_helpers_time_range_key_scale_aliases_and_pricing():
+    from slavik_bot import dm_bridge, music_studio, pricing
+
+    assert music_studio.normalize_music_model_spec("auto") == ""
+    assert music_studio.normalize_music_model_spec("ace-step") == "nanogpt/ACE-Step-v1.5-XL-Turbo"
+    assert music_studio.normalize_music_model_spec("yue2") == "nanogpt/yue2-3b/music-to-music"
+    assert music_studio.normalize_music_model_spec("minimax-cover") == "nanogpt/minimax/music-cover"
+    assert music_studio.normalize_music_model_spec("minimax-3") == "nanogpt/minimax/music-3"
+    assert music_studio.normalize_music_model_spec("lyria-3.5") == "nanogpt/google/lyria-3.5"
+    assert music_studio.normalize_music_model_spec("lyria-4") == "nanogpt/google/lyria-4"
+
+    assert music_studio.parse_time_range_sec("1:15 - 1:45") == (75.0, 105.0)
+    assert music_studio.parse_time_range_sec("30..55") == (30.0, 55.0)
+    assert music_studio.parse_time_range_sec("-15 - 0.5") == (-15.0, 0.5)
+    t0, t1 = music_studio.parse_time_range_sec("0:40", track_dur=120.0)
+    assert t0 == 40.0 and t1 == 55.0
+
+    assert music_studio._normalize_key_scale("d minor") == "D minor"
+    assert music_studio._normalize_key_scale("F# мин") == "F# minor"
+    assert music_studio._normalize_key_scale("Bb major") == "Bb major"
+    assert music_studio._normalize_key_scale("invalid") == ""
+
+    assert dm_bridge.DM_DEFAULT_BASE_MUSIC == 3
+    for m_id, expected_usd in (
+        ("nanogpt/ACE-Step-v1.5-XL-Turbo", 0.005),
+        ("nanogpt/yue2-3b/music-to-music", 0.15),
+        ("nanogpt/minimax/music-cover", 0.15),
+        ("nanogpt/minimax/music-3", 0.15),
+    ):
+        usd, _ = pricing.estimate_usage_cost(model=m_id)
+        assert usd == pytest.approx(expected_usd, abs=1e-6)
+    assert "generate_music" in pricing._HEAVY_LATENCY_TOOLS
+
+
+@pytest.mark.asyncio
+async def test_v43_nanogpt_music_cover_edit_models_and_steps_guard(tmp_path, monkeypatch):
+    import subprocess
+    from slavik_bot import music_studio
+    from slavik_bot.config import Settings
+
+    ref_mp3 = tmp_path / "ref.mp3"
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0",
+            "-ar", "48000", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(ref_mp3),
+        ],
+        check=True,
+    )
+    fake_out_mp3 = ref_mp3.read_bytes()
+
+    captured_posts: list[tuple[str, dict]] = []
+    poll_state = {"calls": 0}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body=None, content: bytes = b"", ctype: str = "application/json"):
+            self.status_code = status_code
+            self._body = body
+            self.content = content if content else (json.dumps(body).encode() if body is not None else b"")
+            self.text = self.content.decode("utf-8", errors="replace") if ctype == "application/json" else ""
+            self.headers = {"content-type": ctype}
+
+        def json(self):
+            return self._body
+
+    class _FakeHttp:
+        async def post(self, url, headers=None, json=None, timeout=None):
+            captured_posts.append((url, json or {}))
+            poll_state["calls"] = 0
+            return _FakeResp(202, {
+                "status": "pending",
+                "runId": "run_test_123",
+                "model": (json or {}).get("model", ""),
+                "cost": 0.00495,
+                "paymentSource": "USD",
+                "isApiRequest": True,
+            })
+
+        async def get(self, url, headers=None, params=None, timeout=None):
+            if "/tts/status" in url:
+                poll_state["calls"] += 1
+                if poll_state["calls"] == 1:
+                    return _FakeResp(200, {"status": "processing", "runId": "run_test_123"})
+                return _FakeResp(200, {
+                    "status": "completed",
+                    "runId": "run_test_123",
+                    "cost": 0.00495,
+                    "audioUrl": "https://cdn.example.com/done.mp3",
+                })
+            return _FakeResp(200, content=fake_out_mp3, ctype="audio/mpeg")
+
+    st = Settings(db_path=tmp_path / "m2.db", nanogpt_api_key="ng-test-key", openrouter_api_key="")
+    usage_calls: list[dict] = []
+    llm = SimpleNamespace(_http=_FakeHttp(), _dispatch_usage=lambda **kw: usage_calls.append(kw))
+    studio = music_studio.MusicStudio(st, db=MagicMock(), llm=llm)
+
+    monkeypatch.setattr(studio, "_upload_ephemeral_file", AsyncMock(return_value="https://tmpfile.link/dl/ref.mp3"))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    # 1. ACE-Step cover enforces steps >= 10 even if caller passes steps=8!
+    res_cov = await studio.call_nanogpt_music(
+        model_spec="nanogpt/ACE-Step-v1.5-XL-Turbo",
+        action="cover",
+        prompt="heavy metal cover",
+        raw_prompt="heavy metal cover",
+        lyrics="[Chorus]\nСтальной рифф и огонь в ночи",
+        language="ru",
+        bpm=148,
+        musical_key="E minor",
+        time_signature=4,
+        strength=0.72,
+        steps=8,
+        seed=42,
+        ref_audio_path=ref_mp3,
+        ref_audio_dur=40.0,
+    )
+    assert res_cov["audio_bytes"] == fake_out_mp3
+    assert res_cov["cost_usd"] == pytest.approx(0.00495, abs=1e-6)
+    url_cov, p_cov = captured_posts[-1]
+    assert url_cov == "https://api.nano-gpt.com/api/tts"
+    assert p_cov["model"] == "ACE-Step-v1.5-XL-Turbo"
+    assert p_cov["music_mode"] == "cover"
+    assert p_cov["audio_url"] == "https://tmpfile.link/dl/ref.mp3"
+    assert p_cov["steps"] == 10  # clamped up from 8 to prevent TTS_INVALID_STEPS!
+    assert p_cov["strength"] == 0.72
+    assert p_cov["bpm"] == 148
+    assert p_cov["key_scale"] == "E minor"
+    assert p_cov["time_signature"] == 4
+    assert p_cov["vocal_language"] == "ru"
+    assert p_cov["seed"] == 42
+    assert "Стальной рифф" in p_cov["lyrics"]
+
+    # 2. ACE-Step repaint (inpaint) + extend + prepend
+    await studio.call_nanogpt_music(
+        model_spec="nanogpt/ACE-Step-v1.5-XL-Turbo",
+        action="edit",
+        edit_kind="inpaint",
+        raw_prompt="guitar solo",
+        time_range="0:30 - 0:55",
+        ref_audio_path=ref_mp3,
+        ref_audio_dur=120.0,
+    )
+    p_rep = captured_posts[-1][1]
+    assert p_rep["music_mode"] == "repaint"
+    assert p_rep["repainting_start"] == 30.0 and p_rep["repainting_end"] == 55.0
+
+    await studio.call_nanogpt_music(
+        model_spec="nanogpt/ACE-Step-v1.5-XL-Turbo",
+        action="edit",
+        edit_kind="extend",
+        raw_prompt="epic outro",
+        duration_sec=30,
+        ref_audio_path=ref_mp3,
+        ref_audio_dur=90.0,
+    )
+    p_ext = captured_posts[-1][1]
+    assert p_ext["music_mode"] == "extend"
+    assert p_ext["repainting_start"] == 90.0 and p_ext["repainting_end"] == 120.0
+
+    await studio.call_nanogpt_music(
+        model_spec="nanogpt/ACE-Step-v1.5-XL-Turbo",
+        action="edit",
+        edit_kind="prepend",
+        raw_prompt="cinematic piano intro",
+        duration_sec=20,
+        ref_audio_path=ref_mp3,
+        ref_audio_dur=90.0,
+    )
+    p_pre = captured_posts[-1][1]
+    assert p_pre["music_mode"] == "extend"
+    assert p_pre["repainting_start"] == -20.0 and p_pre["repainting_end"] == 0.5
+
+    # 3. Yue2 requires lyrics; passes `audio` + `style` + `lyrics`
+    with pytest.raises(ValueError, match="lyrics"):
+        await studio.call_nanogpt_music(
+            model_spec="nanogpt/yue2-3b/music-to-music",
+            action="cover",
+            raw_prompt="rock ballad",
+            lyrics="",
+            ref_audio_path=ref_mp3,
+        )
+    await studio.call_nanogpt_music(
+        model_spec="nanogpt/yue2-3b/music-to-music",
+        action="cover",
+        raw_prompt="Russian rock vocal cover",
+        lyrics="[verse]\nНовая строка поверх мелодии",
+        ref_audio_path=ref_mp3,
+    )
+    p_y2 = captured_posts[-1][1]
+    assert p_y2["model"] == "yue2-3b/music-to-music"
+    assert p_y2["audio"] == "https://tmpfile.link/dl/ref.mp3"
+    assert p_y2["style"] == "Russian rock vocal cover"
+    assert "Новая строка" in p_y2["lyrics"]
+
+    # 4. MiniMax cover uses `audio` (not `audio_url`)
+    await studio.call_nanogpt_music(
+        model_spec="nanogpt/minimax/music-cover",
+        action="cover",
+        raw_prompt="bossa nova acoustic cover",
+        ref_audio_path=ref_mp3,
+    )
+    p_mm = captured_posts[-1][1]
+    assert p_mm["model"] == "minimax/music-cover"
+    assert p_mm["audio"] == "https://tmpfile.link/dl/ref.mp3"
+    assert "audio_url" not in p_mm
+
+    # 5. Google Lyria 3.5 image_to_music passes `image_url` to /api/tts
+    await studio.call_nanogpt_music(
+        model_spec="nanogpt/google/lyria-3.5",
+        action="generate",
+        raw_prompt="cyberpunk neon rain soundtrack",
+        ref_image_url="https://cdn.example.com/neon.jpg",
+    )
+    p_35 = captured_posts[-1][1]
+    assert p_35["model"] == "google/lyria-3.5"
+    assert p_35["image_url"] == "https://cdn.example.com/neon.jpg"
+
+
+@pytest.mark.asyncio
+async def test_v43_music_studio_auto_routing_image_cover_and_edit_chain(tmp_path, monkeypatch):
+    import subprocess
+    from slavik_bot import music_studio, netguard
+    from slavik_bot.config import Settings
+    from slavik_bot.db import Database
+    from slavik_bot.tools import ToolContext, ToolExecutor
+
+    mp3_path = tmp_path / "song.mp3"
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0",
+            "-ar", "48000", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(mp3_path),
+        ],
+        check=True,
+    )
+    mp3_bytes = mp3_path.read_bytes()
+
+    db = Database(tmp_path / "auto_route.db")
+    await db.connect()
+    try:
+        cid = -100555432
+        await db.upsert_chat(cid, "Studio Auto Route", "supergroup")
+        chat = await db.get_chat(cid)
+        assert int(chat["user_daily_music_limit"]) == 3
+
+        settings = Settings(db_path=tmp_path / "auto_route.db", nanogpt_api_key="ng-key", openrouter_api_key="")
+        llm = SimpleNamespace(_http=None, _dispatch_usage=lambda **kw: None)
+        studio = music_studio.MusicStudio(settings, db, llm)
+
+        routed_calls: list[dict] = []
+
+        async def _fake_ng_music(**kw):
+            routed_calls.append(kw)
+            return {
+                "audio_bytes": mp3_bytes,
+                "song_plan": f"# Track {len(routed_calls)}",
+                "reasoning_details": [],
+                "model": kw["model_spec"],
+                "latency_ms": 1200,
+                "cost_usd": 0.005,
+                "usage": {"provider": "nanogpt"},
+                "finish_reason": "stop",
+            }
+
+        monkeypatch.setattr(studio, "call_nanogpt_music", _fake_ng_music)
+        monkeypatch.setattr(netguard, "assert_public_url", AsyncMock())
+
+        class _FakeSender:
+            async def send_file_safe(self, *a, **kw):
+                return 7000 + len(routed_calls)
+
+        class _FakeClient:
+            async def get_me(self):
+                return SimpleNamespace(id=6783932220, username="slavik_sweet")
+
+        tc = ToolContext(
+            client=_FakeClient(), db=db, llm=llm, memory=None, quotas=None, sender=_FakeSender(),
+            art=None, fish=None, sandbox=None, settings=settings, music=studio,
+            chat=chat, chat_id=cid, msg_id=10, sender_id=1529155574, sender_name="Embro",
+        )
+        ex = ToolExecutor(tc)
+
+        # 1. Image ref with model='auto' -> auto-routes to nanogpt/google/lyria-3.5!
+        r1 = json.loads(await ex.execute("generate_music", {
+            "action": "generate",
+            "prompt": "ambient neon night",
+            "ref_image_url": "https://cdn.example.com/art.png",
+        }))
+        assert r1["ok"] is True
+        assert r1["model"] == "nanogpt/google/lyria-3.5"
+        assert r1["editable_next_turn"] is True
+        assert routed_calls[-1]["ref_image_url"] == "https://cdn.example.com/art.png"
+
+        # 2. Edit prior NanoGPT track (no thought_signature) -> auto-routes to ACE-Step!
+        r2 = json.loads(await ex.execute("generate_music", {
+            "action": "edit",
+            "track_id": r1["track_id"],
+            "edit_kind": "extend",
+            "duration_sec": 25,
+            "prompt": "epic synth outro",
+        }))
+        assert r2["ok"] is True
+        assert r2["model"] == "nanogpt/ACE-Step-v1.5-XL-Turbo"
+        assert r2["parent_track_id"] == r1["track_id"]
+        assert routed_calls[-1]["ref_audio_path"].is_file()
+
+        # 3. Cover via ref_url (mocked download_external_media) -> auto-routes to ACE-Step!
+        from slavik_bot import video_studio
+        monkeypatch.setattr(
+            video_studio,
+            "download_external_media",
+            AsyncMock(return_value={"ok": True, "path": str(mp3_path), "title": "Original Hit"}),
+        )
+        r3 = json.loads(await ex.execute("generate_music", {
+            "action": "cover",
+            "ref_url": "https://youtu.be/dQw4w9WgXcQ",
+            "prompt": "1980s synthwave cover",
+            "strength": 0.65,
+        }))
+        assert r3["ok"] is True
+        assert r3["model"] == "nanogpt/ACE-Step-v1.5-XL-Turbo"
+        assert "Original Hit" in r3["ref_summary"]
+    finally:
+        await db.close()

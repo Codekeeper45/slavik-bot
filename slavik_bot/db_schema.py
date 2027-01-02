@@ -873,7 +873,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     # v29.5–v29.6: Lyria 4 music studio chat controls & fully independent song quotas (1 song/user default)
     ("chats", "allow_music", "INTEGER NOT NULL DEFAULT 1"),
     ("chats", "daily_music_limit", "INTEGER NOT NULL DEFAULT 0"),
-    ("chats", "user_daily_music_limit", "INTEGER NOT NULL DEFAULT 1"),
+    ("chats", "user_daily_music_limit", "INTEGER NOT NULL DEFAULT 3"),
     ("chats", "music_model_override", "TEXT NOT NULL DEFAULT ''"),
     ("subscriptions", "bonus_music", "INTEGER NOT NULL DEFAULT 0"),
     ("usage_daily", "music_used", "INTEGER NOT NULL DEFAULT 0"),

@@ -126,7 +126,7 @@ class QuotaSnapshot:
     warned_music: bool = False
     base_msg: int = 10
     base_art: int = 2
-    base_music: int = 1
+    base_music: int = 3
 
     def blocked_reason(self, kind: str = "msg", *, skip_cooldown: bool = False) -> str:
         if kind == "music" and not self.allow_music:
@@ -231,7 +231,7 @@ _REASON_FALLBACK_RU: dict[str, str] = {
     "chat_art_cooldown": "действует кулдаун на рисование в чате — нужно немного подождать",
     "music_disabled": "генерация песен Lyria 4 отключена в настройках этого чата",
     "chat_daily_music_limit": "исчерпан общий дневной лимит песен Lyria 4 по чату на сегодня",
-    "user_daily_music_limit": "исчерпан личный дневной лимит песен Lyria 4 на сегодня (каждому доступна 1 песня в день)",
+    "user_daily_music_limit": "исчерпан личный дневной лимит песен в студии на сегодня",
     "chat_daily_msg_limit": "исчерпан общий дневной лимит сообщений по чату на сегодня",
     "user_daily_msg_limit": "исчерпан личный дневной лимит сообщений участника на сегодня",
     "user_5h_msg_limit": "исчерпан 5-часовой лимит сообщений участника",
@@ -432,10 +432,10 @@ class QuotaManager:
         bonus_music: int,
         dynamic_active: bool,
     ) -> int:
-        """Dedicated Lyria 4 daily song cap per user — strictly decoupled from msg/art quotas and `art_mult`.
-        Default is 1 song/user across all tiers unless Embro changes chat limit, tier `music_mult`, or `bonus_music`."""
+        """Dedicated daily song cap per user — strictly decoupled from msg/art quotas and `art_mult`.
+        Default is 3 songs/user across all tiers unless Embro changes chat limit, tier `music_mult`, or `bonus_music`."""
         raw_mu = (chat or {}).get("user_daily_music_limit")
-        base_mu = 1 if raw_mu is None else max(0, int(raw_mu))
+        base_mu = 3 if raw_mu is None else max(0, int(raw_mu))
         if bool((chat or {}).get("strict_hard_limits")):
             return base_mu
         eff_tier = "free" if (dynamic_active and tier != "free") else tier
@@ -502,7 +502,7 @@ class QuotaManager:
         raw_mu = eff_chat.get("user_daily_music_limit")
         base_msg = (24 if eff_is_dm else 10) if raw_m is None else max(0, int(raw_m))
         base_art = (6 if eff_is_dm else 2) if raw_a is None else max(0, int(raw_a))
-        base_music = 1 if raw_mu is None else max(0, int(raw_mu))
+        base_music = 3 if raw_mu is None else max(0, int(raw_mu))
 
         if dyn_state is not None:
             dyn_active, act_users, pct = dyn_state
@@ -1202,7 +1202,7 @@ class QuotaManager:
                 mu_tail = f"осталось {mu_rem}" if mu_rem > 0 else "исчерпан до 00:00 ⚠️"
                 mu_line = f"\n• Песни Lyria: <b>{mu_used}/{mu_cap}</b> ({mu_tail})"
             else:
-                mu_line = f"\n• Песни Lyria: <b>{mu_used}</b> (без общего лимита; на юзера: {chat.get('user_daily_music_limit', 1)})"
+                mu_line = f"\n• Песни Lyria: <b>{mu_used}</b> (без общего лимита; на юзера: {chat.get('user_daily_music_limit', 3)})"
         else:
             mu_line = ""
 
@@ -1238,7 +1238,7 @@ class QuotaManager:
             f"<b>Бюджет чата за {day}:</b>",
             f"• Сообщения: <b>{cb['msg_used']}</b> / {m_cap_s} (на юзера/бота: {chat.get('user_daily_msg_limit', 10)})",
             f"• Картинки: <b>{cb['art_used']}</b> / {a_cap_s} (на юзера: {chat.get('user_daily_art_limit', 2)}, кулдаун: {chat.get('art_cooldown_sec', 30)}с)",
-            f"• Песни Lyria: <b>{int(cb.get('music_used') or 0)}</b> / {mu_cap_s} (на юзера: {chat.get('user_daily_music_limit', 1)}{'' if int(chat.get('allow_music', 1)) else ', ВЫКЛ'})",
+            f"• Песни Lyria: <b>{int(cb.get('music_used') or 0)}</b> / {mu_cap_s} (на юзера: {chat.get('user_daily_music_limit', 3)}{'' if int(chat.get('allow_music', 1)) else ', ВЫКЛ'})",
             f"• Динамический лимит: <b>{'АКТИВЕН ⚠️' if dyn_active else 'спокойно ✅'}</b> ({act_users} чел. за 5ч, бюджет {pct}%)",
         ]
         if strict_flags:

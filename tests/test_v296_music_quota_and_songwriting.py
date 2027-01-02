@@ -1,4 +1,4 @@
-"""v29.6 tests: Dedicated independent Lyria 4 music quota (1 song/user default) + songwriting_and_genres skill."""
+"""v29.6 tests: Dedicated independent music studio quota (3 songs/user default) + songwriting_and_genres skill."""
 from __future__ import annotations
 
 import asyncio
@@ -57,10 +57,10 @@ async def test_independent_lyria_quota_one_song_per_user_and_refund_on_failure(t
         await db.upsert_chat(cid, "Lyria Quota Lab", "supergroup")
         await db.update_chat(cid, art_cooldown_sec=0, user_daily_art_limit=2)
         chat = await db.get_chat(cid)
-        assert int(chat["user_daily_music_limit"]) == 1
+        assert int(chat["user_daily_music_limit"]) == 3
         assert int(chat["daily_music_limit"]) == 0  # no chat-wide bottleneck blocking other users
 
-        # Even MAX tier subscriber gets strictly 1 song/day by default (completely decoupled from art_mult=15!)
+        # Even MAX tier subscriber gets strictly 3 songs/day by default (completely decoupled from art_mult=15!)
         u_max = 1001
         u_free = 1002
         u_bonus = 1003
@@ -74,40 +74,42 @@ async def test_independent_lyria_quota_one_song_per_user_and_refund_on_failure(t
         q_art_deny = await qm.check_and_consume(cid, u_free, kind="art")
         assert q_art_deny.allowed is False
 
-        # u_free STILL gets their 1 Lyria song even with 0 arts left!
-        q_mu1 = await qm.check_and_consume(cid, u_free, kind="music")
-        assert q_mu1.allowed is True
-        assert q_mu1.remaining_music == 0
-        assert q_mu1.charged == "user"
+        # u_free STILL gets their 3 songs even with 0 arts left!
+        for expected_rem in (2, 1, 0):
+            q_mu = await qm.check_and_consume(cid, u_free, kind="music")
+            assert q_mu.allowed is True
+            assert q_mu.remaining_music == expected_rem
+            assert q_mu.charged == "user"
 
-        # Second song for u_free is denied
-        q_mu2 = await qm.check_and_consume(cid, u_free, kind="music")
-        assert q_mu2.allowed is False
-        assert q_mu2.reason == "user_daily_music_limit"
+        # 4th song for u_free is denied
+        q_mu_deny = await qm.check_and_consume(cid, u_free, kind="music")
+        assert q_mu_deny.allowed is False
+        assert q_mu_deny.reason == "user_daily_music_limit"
 
-        # u_max (art_mult=15, bonus_art=10) ALSO gets strictly 1 song/day by default!
-        q_max1 = await qm.check_and_consume(cid, u_max, kind="music")
-        assert q_max1.allowed is True and q_max1.remaining_music == 0
-        q_max2 = await qm.check_and_consume(cid, u_max, kind="music")
-        assert q_max2.allowed is False and q_max2.reason == "user_daily_music_limit"
+        # u_max (art_mult=15, bonus_art=10) ALSO gets strictly 3 songs/day by default!
+        for expected_rem in (2, 1, 0):
+            q_max = await qm.check_and_consume(cid, u_max, kind="music")
+            assert q_max.allowed is True and q_max.remaining_music == expected_rem
+        q_max_deny = await qm.check_and_consume(cid, u_max, kind="music")
+        assert q_max_deny.allowed is False and q_max_deny.reason == "user_daily_music_limit"
 
-        # Concurrent race test on u_bonus (cap = 1 base + 1 bonus_music = 2): 4 parallel calls -> exactly 2 succeed!
-        res_race = await asyncio.gather(*(qm.check_and_consume(cid, u_bonus, kind="music") for _ in range(4)))
+        # Concurrent race test on u_bonus (cap = 3 base + 1 bonus_music = 4): 6 parallel calls -> exactly 4 succeed!
+        res_race = await asyncio.gather(*(qm.check_and_consume(cid, u_bonus, kind="music") for _ in range(6)))
         allowed_cnt = sum(1 for r in res_race if r.allowed)
-        assert allowed_cnt == 2, f"Expected atomic cap=2, got {allowed_cnt}"
+        assert allowed_cnt == 4, f"Expected atomic cap=4, got {allowed_cnt}"
 
         # Refund returns 1 song slot cleanly
         charged_one = next(r for r in res_race if r.allowed)
         assert await qm.refund_music(cid, u_bonus, charged_one) is True
         rem_b, cap_b, _ = await qm.peek_music_remaining(cid, u_bonus)
-        assert rem_b == 1 and cap_b == 2
+        assert rem_b == 1 and cap_b == 4
 
         # Owner Embro stays unlimited unless limit_owner=1
-        for _ in range(3):
+        for _ in range(5):
             q_own = await qm.check_and_consume(cid, owner_id, kind="music")
             assert q_own.allowed is True
 
-        # MusicStudio integration: failed Lyria API call MUST refund the user's 1 song!
+        # MusicStudio integration: failed Lyria API call MUST refund the user's song!
         u_fail = 1004
         mp3_ok = _make_real_mp3(tmp_path, "ok.mp3", duration=3.5)
 
@@ -141,6 +143,8 @@ async def test_independent_lyria_quota_one_song_per_user_and_refund_on_failure(t
         queue = [
             _FakeStreamResp(status=500, err_text="upstream temporary error"),
             _FakeStreamResp(status=200, audio_b=mp3_ok),
+            _FakeStreamResp(status=200, audio_b=mp3_ok),
+            _FakeStreamResp(status=200, audio_b=mp3_ok),
         ]
         settings = Settings(db_path=db_path, openrouter_api_key="or-test", owner_id=owner_id)
         llm = LLMClient(settings)
@@ -164,38 +168,39 @@ async def test_independent_lyria_quota_one_song_per_user_and_refund_on_failure(t
 
         # Call 1 fails upstream -> refunded!
         err_out = await ex.execute("generate_music", {"action": "generate", "prompt": "1980s post-punk"})
-        assert "Не удалось сгенерировать трек" in err_out
+        assert "Не удалось сгенерировать" in err_out
         rem_after_err, _, _ = await qm.peek_music_remaining(cid, u_fail)
-        assert rem_after_err == 1, "Failed Lyria call must refund the user's 1 song!"
+        assert rem_after_err == 3, "Failed Lyria call must refund the user's song!"
 
-        # Call 2 succeeds -> consumes the 1 song!
-        ok_out = json.loads(await ex.execute("generate_music", {"action": "generate", "prompt": "1980s post-punk"}))
-        assert ok_out["ok"] is True
-        assert ok_out["remaining_music_today"] == 0
+        # Calls 2..4 succeed -> consume all 3 songs!
+        for idx, exp_rem in enumerate((2, 1, 0), start=1):
+            ok_out = json.loads(await ex.execute("generate_music", {"action": "generate", "prompt": f"1980s post-punk track {idx}"}))
+            assert ok_out["ok"] is True
+            assert ok_out["remaining_music_today"] == exp_rem
 
-        # Call 3 is denied (1/1 used)
+        # Call 5 is denied (3/3 used)
         deny_out = await ex.execute("generate_music", {"action": "generate", "prompt": "another song"})
-        assert "ОТКАЗ" in deny_out and "1/1" in deny_out
+        assert "ОТКАЗ" in deny_out and "3/3" in deny_out
 
         # Quota visibility across all formatters + check_my_quota + Web activity rows
         st_html = await qm.format_user_status(cid, u_fail, "Алиса")
-        assert "Песни Lyria" in st_html and "1/1" in st_html
+        assert "Песни Lyria" in st_html and "3/3" in st_html
         st_plain = await ex.execute("check_my_quota", {})
-        assert "Песни Lyria" in st_plain and "1/1" in st_plain
+        assert "Песни Lyria" in st_plain and "3/3" in st_plain
         hint = await qm.format_compact_quota_hint(cid, u_fail)
-        assert "песни 1/1" in hint
+        assert "песни 3/3" in hint
         chat_sum = await qm.format_chat_budget_summary(cid)
         assert "Песни Lyria" in chat_sum
         chat_lim = await qm.format_chat_limits(cid)
         assert "Песни Lyria" in chat_lim
         act = await qm.get_chat_activity_rows(cid)
         alice_row = next(r for r in act["users"] if r["user_id"] == u_fail)
-        assert alice_row["music_used"] == 1 and alice_row["music_available"] == 1 and alice_row["music_remaining"] == 0
+        assert alice_row["music_used"] == 3 and alice_row["music_available"] == 3 and alice_row["music_remaining"] == 0
 
         # Custom tier music_mult override works independently of art_mult
         await qm.save_tier_specs({**TIER_SPECS, "pro": {**TIER_SPECS["pro"], "music_mult": 3}})
-        assert qm.compute_user_music_cap(chat, "pro", 0, False) == 3
-        assert qm.compute_user_music_cap(chat, "free", 0, False) == 1
+        assert qm.compute_user_music_cap(chat, "pro", 0, False) == 9
+        assert qm.compute_user_music_cap(chat, "free", 0, False) == 3
         await qm.reset_tier_specs()
     finally:
         await db.close()
